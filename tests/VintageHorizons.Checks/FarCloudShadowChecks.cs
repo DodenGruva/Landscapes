@@ -18,7 +18,8 @@ namespace VintageHorizons.Checks;
 public static class FarCloudShadowChecks
 {
     static readonly string[] Uniforms =
-        ["vhCloudShadowEnabled", "vhCloudMap", "vhCloudOrigin", "vhCloudLevel", "vhCloudTileSize", "vhCloudWidth"];
+        ["vhCloudShadowEnabled", "vhCloudMap", "vhCloudOrigin", "vhCloudLevel", "vhCloudTileSize", "vhCloudWidth",
+         "vhCloudShadowDepth"];
 
     public static void Run(Check c)
     {
@@ -160,15 +161,20 @@ public static class FarCloudShadowChecks
 
     static void DarknessMatchesVanillaAndFadesAtTheSeam(Check c)
     {
-        // fogandlight.fsh: b = 1 - shadowIntensity * covered * w * 0.5 for the far cascade, then
-        // b = min(b, normal shade).
-        c.Near(0.5, FarCloudShadowMath.Shade(1.0, 1.0, 1.0, 0.0), 1e-9, "full cover at a high sun is vanilla's distant block shadow, 0.5");
-        c.Near(0.8, FarCloudShadowMath.Shade(1.0, 0.4, 1.0, 0.0), 1e-9, "and follows shadowIntensity down as the sun sets");
-        c.Near(1.0, FarCloudShadowMath.Shade(1.0, 0.0, 1.0, 0.0), 1e-9, "and is gone when vanilla's shadows are gone");
-        c.Near(0.45, FarCloudShadowMath.Shade(0.45, 1.0, 1.0, 0.0), 1e-9, "a face already darker than the shadow keeps its own shade, as vanilla's min does");
-        c.Near(1.0, FarCloudShadowMath.Shade(1.0, 1.0, 1.0, 1.0), 1e-9, "none at the seam, where vanilla's own ground has no cloud shadow");
-        c.Near(0.75, FarCloudShadowMath.Shade(1.0, 1.0, 1.0, 0.5), 1e-9, "half across the band");
-        c.Near(1.0, FarCloudShadowMath.Shade(1.0, 1.0, 0.0, 0.0), 1e-9, "a clear sky changes nothing");
+        // At full cover the cloud takes its strength of the light; vanilla's min with the facing shade.
+        double depth = FarCloudShadows.DefaultDepth;
+        c.Near(1.0 - depth, FarCloudShadowMath.Shade(1.0, depth, 1.0, 0.0), 1e-6, "full cover at a high sun takes the depth of the light");
+        c.Near(1.0 - 0.4 * depth, FarCloudShadowMath.Shade(1.0, 0.4 * depth, 1.0, 0.0), 1e-6, "and less as the sun sets");
+        c.Near(1.0, FarCloudShadowMath.Shade(1.0, 0.0, 1.0, 0.0), 1e-9, "and is gone at night");
+        c.Near(0.3, FarCloudShadowMath.Shade(0.3, depth, 1.0, 0.0), 1e-9, "a face already darker than the shadow keeps its own shade, as vanilla's min does");
+        c.Near(1.0, FarCloudShadowMath.Shade(1.0, depth, 1.0, 1.0), 1e-9, "none at the seam, where vanilla's own ground has no cloud shadow");
+        c.Near(1.0 - 0.5 * depth, FarCloudShadowMath.Shade(1.0, depth, 1.0, 0.5), 1e-6, "half across the band");
+        c.Near(1.0, FarCloudShadowMath.Shade(1.0, depth, 0.0, 0.0), 1e-9, "a clear sky changes nothing");
+        string finish = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes",
+            "shaderincludes", "lodsurfacefinish.fsh"));
+        c.True(finish.Contains("vhCloudBright = 1.0 - vhCloudStrength * vhCloudBlocked * (1.0 - bandWeight);", StringComparison.Ordinal)
+                && !finish.Contains("0.5 * shadowIntensity * vhCloudBlocked", StringComparison.Ordinal),
+            "the shader's darkness is this rule, and no longer follows the weather where the player stands");
     }
 
     static Dictionary<string, HashSet<string>> UniformsByProgram()

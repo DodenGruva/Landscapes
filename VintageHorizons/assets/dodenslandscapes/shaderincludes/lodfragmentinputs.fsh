@@ -275,6 +275,8 @@ uniform vec2 vhCloudOrigin;
 uniform float vhCloudLevel;
 uniform float vhCloudTileSize;
 uniform int vhCloudWidth;
+// How much light full cover takes while the sun is up, 0-1 (`.dlclouds shadowdepth`).
+uniform float vhCloudShadowDepth;
 uniform float blockTextureStrength;
 uniform float blockTextureMipLimit;
 

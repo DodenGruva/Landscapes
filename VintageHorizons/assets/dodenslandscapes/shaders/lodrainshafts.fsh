@@ -17,7 +17,7 @@
 // of the way opaque across a whole storm. dev.10-dev.12 cut the rain into separate columns with a
 // 640/160-block cell pattern and a sharp threshold, and coloured it a quarter of the fog colour:
 // that drew hard-edged dark boxes floating under thin cloud. Now nothing is thresholded: broad
-// folds 160 blocks across vary the curtain softly, and striations 28 blocks across, stretched 420
+// folds 160 blocks across vary the curtain softly, and striations 56 blocks across, stretched 420
 // along the fall and leaning with the wind, scroll down so it reads as falling rain. Thin cloud
 // rains nothing. Snow is paler and its grain softer.
 //
@@ -31,6 +31,12 @@ uniform sampler2D rainTable;
 // The game's volumetric cloud map, sampled linearly through a sampler object: r opacity, b and a
 // the cloud slab's bottom and top in tiles above the cloud level.
 uniform sampler2D cloudMap;
+// The game's lit colour of each cloud tile, beside the map (cloudmap.fsh's second output), read
+// with the same sampler; unread when cloudColourOk is 0, and the fog colour stands in.
+uniform sampler2D cloudColour;
+uniform int cloudColourOk;
+// Rain's brightness as a share of the cloud above it (`.dlclouds raintone`).
+uniform float rainTone;
 uniform mat4 invProjection;
 uniform mat4 invView;
 // The camera's world height, and its world X and Z modulo the noise period (a whole number of
@@ -147,10 +153,8 @@ void main()
     float stepLength = (marchEnd - marchStart) / float(steps);
     float rainTableBlocks = rainTileBlocks * rainWidth;
     float cloudMapBlocks = cloudTileBlocks * cloudWidth;
-    // Neutral grey from the fog colour, so it dims at dusk and night with everything else.
-    float fogGrey = dot(rgbaFogIn.rgb, vec3(0.299, 0.587, 0.114));
-    vec3 rainColour = mix(rgbaFogIn.rgb, vec3(fogGrey), 0.6) * 0.68;
-    vec3 snowColour = mix(rgbaFogIn.rgb, vec3(fogGrey), 0.4) * 0.88;
+    // Without the cloud colours: the fog colour, darkened as the cloud base is darker than the fog.
+    vec3 fogBase = rgbaFogIn.rgb * 0.75;
     float transmittance = 1.0;
     vec3 colour = vec3(0.0);
     for (int s = 0; s < steps; s++)
@@ -164,6 +168,13 @@ void main()
         vec2 cloudUv = (p.xz - cloudOrigin) / cloudMapBlocks;
         if (!vhRainInside(cloudUv)) continue;
         vec4 cloud = texture(cloudMap, cloudUv);
+        // Rain is a darker, greyer share of the cloud it falls from (dev.13 took the fog colour,
+        // which in rain is far brighter than a cloud's underside, and read as white mist); snow
+        // is paler. So it follows the clouds through dusk, night and the weather's own tint.
+        vec3 base = cloudColourOk == 1 ? texture(cloudColour, cloudUv).rgb : fogBase;
+        base = mix(base, vec3(dot(base, vec3(0.299, 0.587, 0.114))), 0.5);
+        vec3 rainColour = base * rainTone;
+        vec3 snowColour = base * min(1.0, rainTone * 1.35);
         float worldY = cameraY + p.y;
         float below = cloudLevel + cloud.b * cloudTileBlocks - worldY;
         if (below <= 0.0) continue;
@@ -179,9 +190,10 @@ void main()
         float folds = vhRainNoise(vec3(world / 160.0, 3.5));
         float fallen = worldY + rainFall;
         vec2 slanted = world + rainSlant * fallen;
-        float streak = vhRainNoise(vec3(slanted.x / 28.0, fallen / 420.0, slanted.y / 28.0));
+        // Streaks 56 blocks across: 28 averaged away at a kilometre or more (dev.13).
+        float streak = vhRainNoise(vec3(slanted.x / 56.0, fallen / 420.0, slanted.y / 56.0));
         float grain = mix(0.65, 1.35, folds)
-            * mix(mix(0.5, 1.5, streak), mix(0.85, 1.15, streak), rain.g);
+            * mix(mix(0.35, 1.65, streak), mix(0.8, 1.2, streak), rain.g);
         float strength = smoothstep(0.0, 0.35, rain.r);
         float density = shaftStrength * strength * covered * underBase * nearFade * edgeFade * grain;
         // About 0.6 opaque across 500 blocks of full rain: the land behind a storm shows through.

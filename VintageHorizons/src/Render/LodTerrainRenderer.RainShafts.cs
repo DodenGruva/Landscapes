@@ -27,11 +27,11 @@ public partial class LodTerrainRenderer
     internal const float RainFallBlocksPerSecond = 40f;
 
     /// <summary>
-    /// The shader's noise scales, in blocks: soft folds 160 across, striations 28 across and 420
+    /// The shader's noise scales, in blocks: soft folds 160 across, striations 56 across and 420
     /// along the fall (lodrainshafts.fsh). Every horizontal scale divides the wrap period, which is
     /// still a whole number of the 640-block cells dev.10-dev.12's columns used.
     /// </summary>
-    internal static readonly float[] RainNoiseScales = { 160f, 28f };
+    internal static readonly float[] RainNoiseScales = { 160f, 56f };
     internal const float RainNoiseCellBlocks = 640f;
     internal const float RainNoiseFallCellBlocks = 420f;
 
@@ -62,6 +62,7 @@ public partial class LodTerrainRenderer
     int rainFramebuffer, rainAttachedColor = -1;
     int rainTableTexture, rainTableTextureWidth;
     int rainCloudSampler;
+    bool rainColourKnown = true;
     float rainFallBlocks;
 
     // Reused every frame: the draw allocates nothing.
@@ -71,6 +72,18 @@ public partial class LodTerrainRenderer
 
     /// <summary>Set from the config and `.dlclouds rain`.</summary>
     public bool RainShaftsEnabled { get; set; } = true;
+
+    /// <summary>
+    /// Rain's brightness as a share of the cloud above it (`.dlclouds raintone`, not saved). 0.62 from
+    /// Ghostchunks' storm, whose curtain is about two thirds of its cloud base (owner, 2026-11-17).
+    /// </summary>
+    internal const float DefaultRainTone = 0.62f;
+    float rainTone = DefaultRainTone;
+    internal float RainTone { get => rainTone; set => rainTone = Math.Clamp(value, 0f, 1.5f); }
+
+    /// <summary>How thick the rain is, 1 the default (`.dlclouds raindensity`, not saved).</summary>
+    float rainDensity = 1f;
+    internal float RainDensity { get => rainDensity; set => rainDensity = Math.Clamp(value, 0f, 4f); }
 
     /// <summary>What `.dlclouds` says about the shafts.</summary>
     internal string RainShaftsStatus
@@ -82,7 +95,8 @@ public partial class LodTerrainRenderer
             if (rainOffReason != null) return $"rain shafts on but not drawing: {rainOffReason}";
             FarRainTable.Result? latest = rainTable.Latest;
             return latest is { } table
-                ? $"rain shafts drawing over {table.RainyTiles} rainy tiles (heaviest {table.Heaviest * 100f:0}%)"
+                ? $"rain shafts drawing over {table.RainyTiles} rainy tiles (heaviest {table.Heaviest * 100f:0}%), "
+                    + $"tone {rainTone:0.00}, density {rainDensity:0.00}{(rainColourKnown ? "" : ", grey from the fog: the game's cloud colours are not readable")}"
                 : "rain shafts drawing";
         }
     }
@@ -204,6 +218,9 @@ public partial class LodTerrainRenderer
         GL.ActiveTexture(TextureUnit.Texture2);
         int textureUnit2 = GL.GetInteger(GetPName.TextureBinding2D);
         int samplerUnit2 = GL.GetInteger(GetPName.SamplerBinding);
+        GL.ActiveTexture(TextureUnit.Texture3);
+        int textureUnit3 = GL.GetInteger(GetPName.TextureBinding2D);
+        int samplerUnit3 = GL.GetInteger(GetPName.SamplerBinding);
         GL.ActiveTexture((TextureUnit)state.ActiveTexture);
         IShaderProgram? incoming = ShaderProgramBase.CurrentShaderProgram;
         bool depthTest = GL.IsEnabled(EnableCap.DepthTest);
@@ -273,7 +290,10 @@ public partial class LodTerrainRenderer
             p.Uniform("shaftFade", RainShaftFadeBlocks);
             // Inside the game's own fade at 90-95% of the cloud grid's half-width.
             p.Uniform("shaftReach", map.Width * map.TileSize * 0.5f * 0.92f);
-            p.Uniform("shaftStrength", 1f);
+            p.Uniform("shaftStrength", rainDensity);
+            p.Uniform("rainTone", rainTone);
+            rainColourKnown = map.ColourTextureId != 0;
+            p.Uniform("cloudColourOk", rainColourKnown ? 1 : 0);
             p.Uniform("rainFall", rainFallBlocks);
             // The wind where the player is, read once a second; the game's rain leans 0.8 blocks
             // sideways per block of fall at wind speed one.
@@ -291,9 +311,14 @@ public partial class LodTerrainRenderer
             p.BindTexture2D("rainTable", rainTableTexture, 1);
             p.BindTexture2D("cloudMap", map.TextureId, 2);
             GL.BindSampler(2, rainCloudSampler);
+            // The cloud's own lit colour, beside the map in the game's framebuffer; the map's
+            // texture stands in when it is unreadable, and cloudColourOk keeps it unread.
+            p.BindTexture2D("cloudColour", rainColourKnown ? map.ColourTextureId : map.TextureId, 3);
+            GL.BindSampler(3, rainCloudSampler);
             GL.ActiveTexture(TextureUnit.Texture0);
             GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
             GL.BindSampler(2, 0);
+            GL.BindSampler(3, 0);
             p.Stop();
 
             // Pass two: rebuilt at full resolution over the primary colour, depth-aware.
@@ -336,6 +361,9 @@ public partial class LodTerrainRenderer
             GL.Viewport(rainViewport[0], rainViewport[1], rainViewport[2], rainViewport[3]);
             GL.ColorMask(rainColorMask[0], rainColorMask[1], rainColorMask[2], rainColorMask[3]);
             GL.BindSampler(2, samplerUnit2);
+            GL.BindSampler(3, samplerUnit3);
+            GL.ActiveTexture(TextureUnit.Texture3);
+            GL.BindTexture(TextureTarget.Texture2D, textureUnit3);
             GL.ActiveTexture(TextureUnit.Texture1);
             GL.BindTexture(TextureTarget.Texture2D, textureUnit1);
             GL.ActiveTexture(TextureUnit.Texture2);

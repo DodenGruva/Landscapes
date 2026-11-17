@@ -4875,7 +4875,11 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "terrain. No argument reports it. on | off | a reach in blocks ("
                 + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | shadows on|off | rain on|off | climate on|off | fill on|local|off "
                 + "(where the game has no weather: on follows the land's climate, local copies yours) | here (the rain where "
-                + "you stand, the game's against the far weather's; logged). Saved.")
+                + "you stand, the game's against the far weather's; logged). Saved. For tuning, not saved: shadowdepth 0-1 "
+                + "(light a covering cloud takes, default " + FarCloudShadows.DefaultDepth.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)
+                + ") | raintone 0-1.5 (rain's brightness as a share of its cloud, default "
+                + LodTerrainRenderer.DefaultRainTone.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)
+                + ") | raindensity 0-4 (default 1).")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("value"),
                       capi.ChatCommands.Parsers.OptionalWord("fill"))
             .HandleWith(args =>
@@ -4884,6 +4888,27 @@ public partial class VintageHorizonsModSystem : ModSystem
                 // Not installed, nothing is changed or saved: the reply says why.
                 if (value == "" || (!FarClouds.Installed && value != "climate"))
                     return TextCommandResult.Success("[Landscapes] " + CloudsStatus());
+
+                if (value is "shadowdepth" or "raintone" or "raindensity")
+                {
+                    string number = args.Parsers[1].IsMissing ? "" : (string)args[1];
+                    bool parsed = TryParseSetting(number, out float dial);
+                    if (value != "shadowdepth" && renderer == null)
+                        return TextCommandResult.Success("[Landscapes] the distant-terrain renderer did not start; the client log says why.");
+                    if (parsed)
+                    {
+                        if (value == "shadowdepth") FarCloudShadows.Depth = dial;
+                        else if (value == "raintone") renderer!.RainTone = dial;
+                        else renderer!.RainDensity = dial;
+                    }
+                    string dials = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                        "[Landscapes] {0}cloud shadow depth {1:0.00}, rain tone {2:0.00}, rain density {3:0.00} (for tuning; not saved, "
+                            + "so a restart goes back to the defaults).",
+                        parsed ? "" : "use a number, as in .dlclouds " + value + " 0.6. Now: ",
+                        FarCloudShadows.Depth, renderer?.RainTone ?? LodTerrainRenderer.DefaultRainTone, renderer?.RainDensity ?? 1f);
+                    if (parsed) Mod.Logger.Notification(dials);
+                    return TextCommandResult.Success(dials);
+                }
 
                 if (value == "here")
                 {

@@ -27,10 +27,15 @@ namespace VintageHorizons.Render;
 internal static class FarCloudShadows
 {
     /// <summary>One frame's answer, handed to every cached-terrain program.</summary>
+    /// <remarks>
+    /// <paramref name="ColourTextureId"/> is the map's second image (<c>CloudRendererMap.TextureCol</c>):
+    /// each tile's lit cloud colour as cloudmap.fsh works it out, which rain shafts take their grey
+    /// from. 0 when this game version has no such member; the shafts then fall back to the fog colour.
+    /// </remarks>
     internal readonly record struct Frame(bool On, int TextureId, int Width, float TileSize,
-        float OriginX, float OriginZ, float CloudLevel);
+        float OriginX, float OriginZ, float CloudLevel, int ColourTextureId = 0);
 
-    static AccessTools.FieldRef<object, int>? textureRef, lengthRef;
+    static AccessTools.FieldRef<object, int>? textureRef, lengthRef, colourRef;
     static AccessTools.FieldRef<object, double>? windXRef, windZRef;
     static AccessTools.FieldRef<object, bool>? drawingRef, firstTickRef;
     static AccessTools.FieldRef<object, object>? committedRef;
@@ -44,6 +49,15 @@ internal static class FarCloudShadows
     static volatile bool on = true;
 
     internal static bool On => on;
+
+    /// <summary>
+    /// How much light a fully covering cloud takes while the sun is up (`.dlclouds shadowdepth`, not
+    /// saved). 0.55 from Ghostchunks' storm beside ours (owner, 2026-11-17); dev.4-dev.13 took at
+    /// most half, and less still whenever the player stood under cloud.
+    /// </summary>
+    internal const float DefaultDepth = 0.55f;
+    static volatile float depth = DefaultDepth;
+    internal static float Depth { get => depth; set => depth = Math.Clamp(value, 0f, 1f); }
     internal static bool Available { get; private set; }
     internal static string? NotAvailableReason { get; private set; } = "Far Clouds is not installed";
 
@@ -86,6 +100,9 @@ internal static class FarCloudShadows
                 centreRef = AccessTools.FieldRefAccess<Vec3i>(committed!.FieldType, "CenterTilePos");
                 weatherField = AccessTools.Field(mapType, "weatherSys");
                 tileSizeProperty = AccessTools.Property(mapType, "CloudTileSize");
+                // Optional: only the rain shafts' colour reads it, and they fall back without it.
+                colourRef = AccessTools.Field(mapType, "TextureCol")?.FieldType == typeof(int)
+                    ? AccessTools.FieldRefAccess<int>(mapType!, "TextureCol") : null;
             }
             Available = reason == null;
             NotAvailableReason = reason;
@@ -203,7 +220,8 @@ internal static class FarCloudShadows
         double originZ = GridOrigin(centre.Z, windZRef!(map), width, tileSize);
         float cloudLevel = (float)(weather.CloudLevelRel * mapSizeY + 0.5);
         frame = new Frame(true, texture, width, tileSize,
-            (float)(originX - camera.X), (float)(originZ - camera.Z), cloudLevel);
+            (float)(originX - camera.X), (float)(originZ - camera.Z), cloudLevel,
+            colourRef == null ? 0 : colourRef(map));
         return null;
     }
 
@@ -267,13 +285,13 @@ internal static class FarCloudShadowMath
     }
 
     /// <summary>
-    /// The shade a fragment ends with: vanilla's far shadow cascade at full cover is
-    /// <c>1 - 0.5 * shadowIntensity</c> and vanilla takes the darker of that and the facing shade,
-    /// so a cloud does the same with its blocked share, faded out toward the seam by the band.
+    /// The shade a fragment ends with: at full cover the cloud takes <paramref name="strength"/> of
+    /// the light (the depth, faded as the sun sets), and vanilla's rule takes the darker of that and
+    /// the facing shade; faded out toward the seam by the band.
     /// </summary>
-    internal static double Shade(double shade, double shadowIntensity, double blocked, double bandWeight) =>
-        Math.Min(shade, CloudBrightness(shadowIntensity, blocked, bandWeight));
+    internal static double Shade(double shade, double strength, double blocked, double bandWeight) =>
+        Math.Min(shade, CloudBrightness(strength, blocked, bandWeight));
 
-    internal static double CloudBrightness(double shadowIntensity, double blocked, double bandWeight) =>
-        1.0 - 0.5 * shadowIntensity * blocked * (1.0 - bandWeight);
+    internal static double CloudBrightness(double strength, double blocked, double bandWeight) =>
+        1.0 - strength * blocked * (1.0 - bandWeight);
 }
