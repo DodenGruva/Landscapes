@@ -277,6 +277,8 @@ uniform float vhCloudTileSize;
 uniform int vhCloudWidth;
 // How much light full cover takes while the sun is up, 0-1 (`.dlclouds shadowdepth`).
 uniform float vhCloudShadowDepth;
+// How much of it fades out across the seam band toward vanilla, 0-1 (`.dlclouds seamfade`).
+uniform float vhCloudShadowSeamFade;
 uniform float blockTextureStrength;
 uniform float blockTextureMipLimit;
 

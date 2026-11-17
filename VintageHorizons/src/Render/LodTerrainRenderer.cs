@@ -6370,6 +6370,7 @@ public partial class LodTerrainRenderer : IRenderer
             prog.Uniform("vhCloudTileSize", cloudShadow.TileSize);
             prog.Uniform("vhCloudWidth", cloudShadow.Width);
             prog.Uniform("vhCloudShadowDepth", VintageHorizons.Render.FarCloudShadows.Depth);
+            prog.Uniform("vhCloudShadowSeamFade", VintageHorizons.Render.FarCloudShadows.SeamFade);
         }
 
         bool blockLightOn = DistantLightsEnabled && blockLightTiles.TextureId != 0;

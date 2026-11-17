@@ -37,6 +37,10 @@ uniform sampler2D cloudColour;
 uniform int cloudColourOk;
 // Rain's brightness as a share of the cloud above it (`.dlclouds raintone`).
 uniform float rainTone;
+// How gradually a curtain's sides fade, 0 sharp to 1 soft (`.dlclouds rainedge`). The game's rain
+// field changes slowly across the land, so dev.13-dev.14's gentle ramps on it spread a curtain's
+// side over hundreds of blocks and the rain read as a general fog (owner, dev.14).
+uniform float rainEdgeSoftness;
 uniform mat4 invProjection;
 uniform mat4 invView;
 // The camera's world height, and its world X and Z modulo the noise period (a whole number of
@@ -181,7 +185,10 @@ void main()
 
         // The game's tile opacity runs 0-2 for ordinary cloud (cloudmap.fsh); rain cloud is
         // thick, and a thin sheet rains nothing, so a curtain never hangs from clear-looking sky.
-        float covered = smoothstep(0.3, 1.4, cloud.r);
+        // Sharp (softness 0), a curtain's side is where the cloud turns solid, within about one
+        // 50-block tile; soft (1) is dev.14's gradual 0.3-1.4.
+        float soft = clamp(rainEdgeSoftness, 0.0, 1.0);
+        float covered = smoothstep(mix(0.95, 0.3, soft), mix(1.1, 1.4, soft), cloud.r);
         float underBase = smoothstep(0.0, 12.0, below);
         float across = length(p.xz);
         float nearFade = smoothstep(shaftStart, shaftStart + shaftFade, across);
@@ -194,7 +201,10 @@ void main()
         float streak = vhRainNoise(vec3(slanted.x / 56.0, fallen / 420.0, slanted.y / 56.0));
         float grain = mix(0.65, 1.35, folds)
             * mix(mix(0.35, 1.65, streak), mix(0.8, 1.2, streak), rain.g);
-        float strength = smoothstep(0.0, 0.35, rain.r);
+        // The rain front's edge is where the game's precipitation leaves zero: sharp, a contour
+        // line; soft, dev.14's ramp up to 0.35. Light rain is still thinner inside the curtain.
+        float strength = smoothstep(0.0, mix(0.03, 0.35, soft), rain.r)
+            * mix(0.7, 1.0, smoothstep(0.05, 0.4, rain.r));
         float density = shaftStrength * strength * covered * underBase * nearFade * edgeFade * grain;
         // About 0.6 opaque across 500 blocks of full rain: the land behind a storm shows through.
         float absorbed = 1.0 - exp(-density * 0.0018 * stepLength);

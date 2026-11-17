@@ -51,13 +51,16 @@ internal static class FarCloudShadows
     internal static bool On => on;
 
     /// <summary>
-    /// How much light a fully covering cloud takes while the sun is up (`.dlclouds shadowdepth`, not
-    /// saved). 0.55 from Ghostchunks' storm beside ours (owner, 2026-11-17); dev.4-dev.13 took at
-    /// most half, and less still whenever the player stood under cloud.
+    /// How much light a fully covering cloud takes while the sun is up (<see cref="CloudLook"/>).
+    /// dev.4-dev.13 took at most half, and less still whenever the player stood under cloud.
     /// </summary>
-    internal const float DefaultDepth = 0.55f;
+    internal static readonly float DefaultDepth = CloudLook.Default.ShadowDepth;
     static volatile float depth = DefaultDepth;
     internal static float Depth { get => depth; set => depth = Math.Clamp(value, 0f, 1f); }
+
+    /// <summary>How much of the shadow fades out across the seam band (<see cref="CloudLook"/>); 0 keeps it to the seam.</summary>
+    static volatile float seamFade = CloudLook.Default.ShadowSeamFade;
+    internal static float SeamFade { get => seamFade; set => seamFade = Math.Clamp(value, 0f, 1f); }
     internal static bool Available { get; private set; }
     internal static string? NotAvailableReason { get; private set; } = "Far Clouds is not installed";
 
@@ -287,11 +290,11 @@ internal static class FarCloudShadowMath
     /// <summary>
     /// The shade a fragment ends with: at full cover the cloud takes <paramref name="strength"/> of
     /// the light (the depth, faded as the sun sets), and vanilla's rule takes the darker of that and
-    /// the facing shade; faded out toward the seam by the band.
+    /// the facing shade; across the seam band <paramref name="seamFade"/> of it fades out toward vanilla.
     /// </summary>
-    internal static double Shade(double shade, double strength, double blocked, double bandWeight) =>
-        Math.Min(shade, CloudBrightness(strength, blocked, bandWeight));
+    internal static double Shade(double shade, double strength, double blocked, double bandWeight, double seamFade) =>
+        Math.Min(shade, CloudBrightness(strength, blocked, bandWeight, seamFade));
 
-    internal static double CloudBrightness(double strength, double blocked, double bandWeight) =>
-        1.0 - strength * blocked * (1.0 - bandWeight);
+    internal static double CloudBrightness(double strength, double blocked, double bandWeight, double seamFade) =>
+        1.0 - strength * blocked * (1.0 - seamFade * bandWeight);
 }

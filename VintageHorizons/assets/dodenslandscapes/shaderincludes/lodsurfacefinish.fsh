@@ -40,14 +40,17 @@
     // around it are blended by hand (the map is NEAREST), and the cloud stops 1 - exp(-opacity *
     // path through its slab), the model cloudvolumetric.fsh draws the clouds with. At full cover
     // it takes vhCloudShadowDepth of the light while the sun is up, taken as the darker of that and
-    // the facing shade as vanilla takes it, and it is gone at the seam. Not the game's
+    // the facing shade as vanilla takes it. Across the seam band vhCloudShadowSeamFade of it fades
+    // out; 0, the default, keeps it to the seam, because fading it made shaded ground brighten as
+    // the player came near and darken again once vanilla took over (owner, dev.14). Not the game's
     // shadowIntensity (dev.4-dev.13): that follows the weather where the player stands, so under
     // an overcast sky every far storm lost its shadow, and at best it took half the light (owner,
     // 2026-11-17: Ghostchunks' storm darkens the ground under it, ours did not).
     float vhCloudBright = 1.0;
     float vhCloudStrength = vhCloudShadowDepth * smoothstep(0.0, 0.15, lightVec.y)
         * smoothstep(0.15, 0.5, dayLight);
-    if (vhCloudShadowEnabled == 1 && vhCloudStrength > 0.0 && lightVec.y > 0.0 && bandWeight < 1.0)
+    float vhCloudKeep = 1.0 - vhCloudShadowSeamFade * bandWeight;
+    if (vhCloudShadowEnabled == 1 && vhCloudStrength > 0.0 && lightVec.y > 0.0 && vhCloudKeep > 0.0)
     {
         float vhCloudLightY = max(lightVec.y, 0.05);
         vec2 vhCloudAt = (worldPos.xz + lightVec.xz * (max(vhCloudLevel - yLevel, 0.0) / vhCloudLightY)
@@ -68,7 +71,7 @@
             float vhCloudPath = max(0.0, vhCloudLevel + vhCloud.a * vhCloudTileSize - vhCloudBelow)
                 / vhCloudLightY / vhCloudTileSize;
             float vhCloudBlocked = 1.0 - exp(-max(vhCloud.r, 0.0) * vhCloudPath);
-            vhCloudBright = 1.0 - vhCloudStrength * vhCloudBlocked * (1.0 - bandWeight);
+            vhCloudBright = 1.0 - vhCloudStrength * vhCloudBlocked * vhCloudKeep;
             shade = min(shade, vhCloudBright);
         }
     }

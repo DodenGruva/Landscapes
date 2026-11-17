@@ -19,7 +19,7 @@ public static class FarCloudShadowChecks
 {
     static readonly string[] Uniforms =
         ["vhCloudShadowEnabled", "vhCloudMap", "vhCloudOrigin", "vhCloudLevel", "vhCloudTileSize", "vhCloudWidth",
-         "vhCloudShadowDepth"];
+         "vhCloudShadowDepth", "vhCloudShadowSeamFade"];
 
     public static void Run(Check c)
     {
@@ -163,16 +163,20 @@ public static class FarCloudShadowChecks
     {
         // At full cover the cloud takes its strength of the light; vanilla's min with the facing shade.
         double depth = FarCloudShadows.DefaultDepth;
-        c.Near(1.0 - depth, FarCloudShadowMath.Shade(1.0, depth, 1.0, 0.0), 1e-6, "full cover at a high sun takes the depth of the light");
-        c.Near(1.0 - 0.4 * depth, FarCloudShadowMath.Shade(1.0, 0.4 * depth, 1.0, 0.0), 1e-6, "and less as the sun sets");
-        c.Near(1.0, FarCloudShadowMath.Shade(1.0, 0.0, 1.0, 0.0), 1e-9, "and is gone at night");
-        c.Near(0.3, FarCloudShadowMath.Shade(0.3, depth, 1.0, 0.0), 1e-9, "a face already darker than the shadow keeps its own shade, as vanilla's min does");
-        c.Near(1.0, FarCloudShadowMath.Shade(1.0, depth, 1.0, 1.0), 1e-9, "none at the seam, where vanilla's own ground has no cloud shadow");
-        c.Near(1.0 - 0.5 * depth, FarCloudShadowMath.Shade(1.0, depth, 1.0, 0.5), 1e-6, "half across the band");
-        c.Near(1.0, FarCloudShadowMath.Shade(1.0, depth, 0.0, 0.0), 1e-9, "a clear sky changes nothing");
+        c.Near(1.0 - depth, FarCloudShadowMath.Shade(1.0, depth, 1.0, 0.0, 0.0), 1e-6, "full cover at a high sun takes the depth of the light");
+        c.Near(1.0 - 0.4 * depth, FarCloudShadowMath.Shade(1.0, 0.4 * depth, 1.0, 0.0, 0.0), 1e-6, "and less as the sun sets");
+        c.Near(1.0, FarCloudShadowMath.Shade(1.0, 0.0, 1.0, 0.0, 0.0), 1e-9, "and is gone at night");
+        c.Near(0.3, FarCloudShadowMath.Shade(0.3, depth, 1.0, 0.0, 0.0), 1e-9, "a face already darker than the shadow keeps its own shade, as vanilla's min does");
+        c.Near(1.0 - depth, FarCloudShadowMath.Shade(1.0, depth, 1.0, 1.0, 0.0), 1e-6,
+            "with no seam fade (the default) it holds to the seam, so shaded ground does not brighten as the player nears it");
+        c.Near(1.0, FarCloudShadowMath.Shade(1.0, depth, 1.0, 1.0, 1.0), 1e-9, "full seam fade: none at the seam");
+        c.Near(1.0 - 0.5 * depth, FarCloudShadowMath.Shade(1.0, depth, 1.0, 0.5, 1.0), 1e-6, "and half across the band");
+        c.Near(1.0, FarCloudShadowMath.Shade(1.0, depth, 0.0, 0.0, 0.0), 1e-9, "a clear sky changes nothing");
+        c.Eq(0f, CloudLook.Default.ShadowSeamFade, "the default keeps the shadow to the seam (owner, dev.14)");
         string finish = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes",
             "shaderincludes", "lodsurfacefinish.fsh"));
-        c.True(finish.Contains("vhCloudBright = 1.0 - vhCloudStrength * vhCloudBlocked * (1.0 - bandWeight);", StringComparison.Ordinal)
+        c.True(finish.Contains("float vhCloudKeep = 1.0 - vhCloudShadowSeamFade * bandWeight;", StringComparison.Ordinal)
+                && finish.Contains("vhCloudBright = 1.0 - vhCloudStrength * vhCloudBlocked * vhCloudKeep;", StringComparison.Ordinal)
                 && !finish.Contains("0.5 * shadowIntensity * vhCloudBlocked", StringComparison.Ordinal),
             "the shader's darkness is this rule, and no longer follows the weather where the player stands");
     }
