@@ -636,10 +636,12 @@ void main()
         || marchEnd <= max(0.0, marchStart)) return;
 
     float baseStep = mix(6.0, 2.5, clamp(fogLayerDetail, 0.0, 1.0));
-    // Spatial dithering turns the residual fixed-step error into fine grain instead of coherent
-    // view-facing bands. The field and density remain world anchored.
-    float rayDistance = max(0.0, marchStart)
-        + baseStep * vhFogHash(vec3(gl_FragCoord.xy, 0.731));
+    // Half a step in, the same for every pixel (0.5.3). The march used to start at a fraction of a
+    // step hashed from the pixel's screen position, which turned the step error into grain; that
+    // grain is fixed to the screen, so it stayed put while the world moved behind it and read as
+    // a splotchy shimmer over the fog (owner, 2026-11-17, seen first in the rain shafts that
+    // copied it). Any error left now lies in smooth bands that move with the view.
+    float rayDistance = max(0.0, marchStart) + 0.5 * baseStep;
     float transmittance = 1.0;
     vec3 scattered = vec3(0.0);
     // The strip's widest sideways reach: its band, its wander and its cut-off fringe.

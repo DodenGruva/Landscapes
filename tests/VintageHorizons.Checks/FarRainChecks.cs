@@ -114,6 +114,9 @@ public static class FarRainChecks
         // Owner, dev.10: a dither keyed to screen pixels stays on the screen while the world moves.
         c.False(Regex.IsMatch(march, @"Hash\s*\(\s*vec\d\s*\(\s*gl_FragCoord"),
             "the march has no dither keyed to screen pixels");
+        string seamFog = File.ReadAllText(Path.Combine(shaders, "lodsilhouettefogvolume.fsh"));
+        c.False(Regex.IsMatch(seamFog, @"Hash\s*\(\s*vec\d\s*\(\s*gl_FragCoord"),
+            "nor has the seam fog: its splotchy shimmer was the same screen-keyed dither (owner, 2026-11-17)");
 
         static string Body(string source) => source[source.IndexOf("uniform sampler2D sceneDepth;", StringComparison.Ordinal)..];
         string fogUpsample = File.ReadAllText(Path.Combine(shaders, "lodsilhouettefogupsample.fsh")).Replace("\r\n", "\n");

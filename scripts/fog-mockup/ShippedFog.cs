@@ -317,8 +317,8 @@ sealed class ShippedFog
         lands &= anchor;
 
         float baseStep = Mix(6f, 2.5f, Clamp01(d.Quality));
-        float rayDistance = MathF.Max(0f, marchStart)
-            + baseStep * Hash(new Vector3(px + 0.5f, py + 0.5f, 0.731f));
+        // Half a step in, as the shader does since 0.5.3 (no screen-keyed dither).
+        float rayDistance = MathF.Max(0f, marchStart) + 0.5f * baseStep;
         float transmittance = 1f;
         Vector3 scattered = Vector3.Zero;
         float stripReach = stripHalfBlocks + 2f * K("StripWanderBlocks") + 3.5f * K("StripFalloffBlocks");
