@@ -94,6 +94,7 @@ public static class HzbField
         public double MoveBlocks;
         public double TurnDegrees;
         public bool Help;
+        public double Lift;
     }
 
     public static int Run(string[] args)
@@ -220,6 +221,8 @@ public static class HzbField
                 case "--max-distance":
                     o.MaxDistance = double.Parse(Next(), CultureInfo.InvariantCulture); break;
                 case "--far": o.Far = double.Parse(Next(), CultureInfo.InvariantCulture); break;
+                // Camera height above the eye-level default, for a player on a rise or flying.
+                case "--lift": o.Lift = double.Parse(Next(), CultureInfo.InvariantCulture); break;
                 case "--vanilla": o.Vanilla = double.Parse(Next(), CultureInfo.InvariantCulture); break;
                 case "--occlude-all": o.OccludeAll = true; break;
                 case "--motion":
@@ -415,7 +418,8 @@ public static class HzbField
 
         public MeshCache(CacheSections sections) => this.sections = sections;
 
-        public sealed record Entry(float[] Xyz, int[] Indices, int IndexCount, LodHeightSpan Span);
+        public sealed record Entry(float[] Xyz, int[] Indices, int IndexCount, LodHeightSpan Span,
+            LodPackedCluster[] Clusters);
 
         public Entry? Get(long key)
         {
@@ -452,7 +456,8 @@ public static class HzbField
             });
 
             if (mesh.IndexCount == 0) return null;
-            return new Entry(mesh.Xyz, mesh.Indices, mesh.IndexCount, mesh.Heights.Opaque);
+            return new Entry(mesh.Xyz, mesh.Indices, mesh.IndexCount, mesh.Heights.Opaque,
+                mesh.PackedOpaqueClusters);
         }
     }
 
@@ -490,7 +495,7 @@ public static class HzbField
             // Eye height above the section's own highest surface. A camera buried inside
             // terrain would measure an occluder that fills the screen and prove nothing.
             chosen.Add(new Camera(
-                originX + footprint / 2.0, surface + 1.7, originZ + footprint / 2.0, yaws));
+                originX + footprint / 2.0, surface + 1.7 + o.Lift, originZ + footprint / 2.0, yaws));
         }
 
         return chosen.ToArray();
@@ -549,6 +554,7 @@ public static class HzbField
         public readonly Tally All = new();
         public int Views;
         public long DepthSaturated;
+        public double SpanFloorSum, SpanCeilingSum, CameraYSum;
 
         public RadiusRun(double radius)
         {
@@ -572,6 +578,15 @@ public static class HzbField
         // choose between once, they are a cheap change and a possible follow-on, and the only
         // number that justifies the follow-on is what it adds AFTER the cheap one is taken.
         public long SubCellsAfterWideTested, SubCellsAfterWideHidden;
+
+        /// <summary>
+        /// What the shipped cull actually tests: one command per packed cluster, each with its
+        /// own fitted box (LodGpuCullBounds.FromCluster), at the shipped eight-texel width and
+        /// depth band. Counted over every cluster of every judged section, including sections
+        /// the whole-box test already hid, because a cluster is the unit that is skipped.
+        /// Quads weight the share by the geometry a skipped command would not draw.
+        /// </summary>
+        public long ClustersJudged, ClustersHidden, ClusterQuadsJudged, ClusterQuadsHidden;
 
         /// <summary>
         /// Of the sections wide-8 called hidden, how many stop being hidden once the box's
@@ -723,7 +738,30 @@ public static class HzbField
 
                 band.Tested++;
                 run.All.Tested++;
+                run.SpanFloorSum += mesh.Span.MinY;
+                run.SpanCeilingSum += mesh.Span.MaxY;
+                run.CameraYSum += camera.Y;
                 if (bounds.NearestDepth >= 0.999999f) run.DepthSaturated++;
+
+                foreach (LodPackedCluster cluster in mesh.Clusters)
+                {
+                    if (!cluster.HasGeometry) continue;
+                    LodHzbScreenBounds clusterBounds = LodHzbProjection.Project(
+                        vp,
+                        relX + cluster.MinX, cluster.MinY - camera.Y, relZ + cluster.MinZ,
+                        relX + cluster.MaxX, cluster.MaxY - camera.Y, relZ + cluster.MaxZ);
+                    band.ClustersJudged++; run.All.ClustersJudged++;
+                    band.ClusterQuadsJudged += cluster.QuadCount;
+                    run.All.ClusterQuadsJudged += cluster.QuadCount;
+                    if (clusterBounds.Usable && LodHzbProjection.IsOccluded(
+                            clusterBounds, pyramid, o.Width, o.Height,
+                            LodHzbProjection.DefaultTexelsPerAxis, out _))
+                    {
+                        band.ClustersHidden++; run.All.ClustersHidden++;
+                        band.ClusterQuadsHidden += cluster.QuadCount;
+                        run.All.ClusterQuadsHidden += cluster.QuadCount;
+                    }
+                }
 
                 // Every tested section, and deliberately BEFORE the baseline filter below.
                 // Behind it the comparison would only ever see sections the narrow test could
@@ -1126,6 +1164,30 @@ public static class HzbField
         Console.WriteLine();
 
         Tally all = run.All;
+        if (all.Tested > 0)
+        {
+            Console.WriteLine("    judged boxes: mean floor y="
+                + (run.SpanFloorSum / all.Tested).ToString("0.0", CultureInfo.InvariantCulture)
+                + ", mean ceiling y="
+                + (run.SpanCeilingSum / all.Tested).ToString("0.0", CultureInfo.InvariantCulture)
+                + ", mean camera y="
+                + (run.CameraYSum / all.Tested).ToString("0.0", CultureInfo.InvariantCulture));
+        }
+        Console.WriteLine("    shipped cull (packed clusters, wide 8, depth band):");
+        for (int i = 0; i < run.Bands.Length; i++)
+        {
+            Tally t = run.Bands[i];
+            if (t.ClustersJudged == 0) continue;
+            Console.WriteLine("      " + BandNames[i].PadRight(7)
+                + t.ClustersJudged.ToString(CultureInfo.InvariantCulture).PadLeft(9) + " clusters, "
+                + Percent(t.ClustersHidden, t.ClustersJudged).PadLeft(6) + " hidden, "
+                + Percent(t.ClusterQuadsHidden, t.ClusterQuadsJudged).PadLeft(6) + " of quads");
+        }
+        Console.WriteLine("      all    "
+            + all.ClustersJudged.ToString(CultureInfo.InvariantCulture).PadLeft(9) + " clusters, "
+            + Percent(all.ClustersHidden, all.ClustersJudged).PadLeft(6) + " hidden, "
+            + Percent(all.ClusterQuadsHidden, all.ClusterQuadsJudged).PadLeft(6) + " of quads");
+        Console.WriteLine();
         long undecided = all.NearPlane + all.OffScreen + all.Degenerate;
         Console.WriteLine("    " + all.Candidates.ToString(CultureInfo.InvariantCulture)
             + " section tests over " + run.Views + " views; "

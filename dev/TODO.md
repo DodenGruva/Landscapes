@@ -29,6 +29,31 @@ fast tier passes (27,056 assertions at 0.5.2-dev.52). Session 118 built the ModD
 is solved for him by the all-cores garbage collector, an opt-in switch on General (0.4.134, settled
 decision 54), and the game's chunk thread rests when it has nothing to do (0.4.132, settled decision 53).
 
+### Reported after 0.5.2
+
+- **Kapok leaves draw grey/purple at distance** (owner, 2026-11-06). They should be green. Not investigated: no screenshot,
+  world or distance recorded yet, and not known whether Dense Leaves, the leaf shape or the stored block colour is
+  involved. Start from the cache's stored colour for the kapok leaf blocks (decision 36, G180-G183, G328) before reading
+  shaders.
+- **Generate looks like it slows down mid-run** (owner, 2026-11-06; logs read, nothing changed). His run: 8,497-column
+  circle, 47 tiles, queue target 120, world `71c0c6af` with Watersheds 7.0.4, TerraPrety, BetterRuins and others; stopped
+  at 4,674 columns when he logged out (13:09-13:30, his own pause 13:28-13:29 excluded). Measured from the 5% steps and the
+  silhouette line's 30-second column count:
+  - Steady about 4.0 columns/s overall: 4.4/s for the first half, 3.7/s for the second. No collapse.
+  - One real stall, 13:16:55-13:17:55: the engine completed nothing for about a minute while its queue sat at 195/120.
+    Our side was idle by design (EngineQueue gate) and kept saving about 9 sections/s. No dungeon, save, overload or
+    pause in that window. Suspected Watersheds, unproven: it warned "Chunk cache thrash detected ... resident budget is
+    below the generation working set" at 13:20:34 (about where the slower half starts), took 8.4 minutes to its first
+    chunk, holds a 671 MB database for this world, logs nothing of its own work and has no cache-size setting.
+  - **Our part, cheap:** the status line's speed and ETA use only the last 60 seconds (`LodWorldGenJob.Snapshot`), so
+    the one stall swung the ETA 14 -> 79 -> 17 minutes. Base the ETA on the run's average (excluding pauses) and say
+    plainly when the engine has completed nothing for a while.
+  - **Telemetry:** log every 10 seconds the columns completed, engine queue, kept columns and gate, so stalls and tile
+    boundaries show exactly. At each tile boundary the job waits for its kept columns and their durable rows
+    (`BoundaryGate`); the engine queue read 0/120 at 13:19:17, cost unmeasured at 30-second resolution.
+  - **To settle the cause:** a headless A/B on a copy of the world with and without Watersheds over the same area
+    (standing test-server permission; about 30-40 minutes). Reporting to the Watersheds author is the owner's call.
+
 ### What Session 125 left open
 
 - **Crops drawn from several layers** use a late-inserted picture (G343) and may show as flat patches on two-page atlases;
@@ -36,8 +61,21 @@ decision 54), and the game's chunk thread rests when it has nothing to do (0.4.1
   does not reach them as it stands.
 - **`.dlgpu off` then `on`** left cached terrain undrawn on the RTX 3060 Ti until the next session; it works on AMD. A
   diagnostic command, not investigated.
-- **The depth pyramid** is still built every frame for culling, and its classification found 0% hidden in every log. Whether
-  it should stay on by default is open.
+- **The depth pyramid stays on: settled 2026-11-06.** Owner A/B on 0.5.2 (AMD, standing still): `.dlhzb off` took about
+  340 FPS to 230, about 1.4 ms a frame, against the pyramid's own ~0.04 ms. The "0% hidden" this line used to quote came
+  from the shadow classifier, which tests one bedrock-to-top box per section; the real cull tests 16 fitted cluster boxes
+  per section, and the classifier read 0 even on 2026-08-25 when the live cull removed 26.5-33% (Session 52). Offline,
+  `hzbfield` on his cache hides 74% of far clusters at eye height, 54% at +10 blocks, 30% at +30, 9% at +80. No per-piece
+  live percentage was logged: the counters arm only after typing `.dlhzb on`.
+- **`.dlhzb` wording is misleading; fix in the next build (owner, 2026-11-06; not worth a build of its own).** The command
+  description and its on/off reply say "Measurement only; hides nothing", "off by default" and "nothing reads the result
+  yet", but the pyramid is on by default and `.dlhzb off` turns off the real cull and the near/far split with it. Say that
+  off stops culling distant terrain behind hills, and that `on` also starts the measurement counters (which read back from
+  the card). The `GpuCullEnabled` and `DepthPyramidEnabled` source comments say off by default too. Session 125's
+  "`.dlhzb off` lowered the spikes most" was also a culling-off test.
+- **The shadow classifier measures the wrong unit.** It should test the cluster boxes the cull uses, or be retired in
+  favour of the live counters; its whole-section figure says nothing about what the cull removes.
+- **`hzbfield` gained a cluster column and `--lift <blocks>`** (2026-11-06, uncommitted until the next build commit).
 - **Leaf pictures outside `block/plant/leaves`** and bushes without a `leavescenter1` sheet fall back to the late insert.
 - **Mod page link:** fixed in 0.5.2. `modinfo.json` pointed at the slug address, which 404s; it now names
   `/show/mod/75034`. (An earlier line here said the ModDB page still said Ultra; it never did.)
