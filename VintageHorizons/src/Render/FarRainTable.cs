@@ -31,7 +31,9 @@ internal sealed class FarRainTable
         int RainyTiles, float Heaviest);
 
     Task<Result>? running;
-    long lastStartMs = long.MinValue;
+    // Null until the first start. Not long.MinValue: "now - MinValue" overflows to a negative
+    // number and the table never started (0.5.3-dev.8).
+    long? lastStartMs;
     byte[]? buffer;
 
     /// <summary>The last table taken, for the status line; null before the first.</summary>
@@ -46,7 +48,7 @@ internal sealed class FarRainTable
     internal bool TryStart(long nowMs, WeatherSystemBase weather, CloudClimateSnapshot climate,
         double totalDays, int seaLevel, double cameraX, double cameraZ, int width)
     {
-        if (running != null || width < 2 || nowMs - lastStartMs < RefreshMs) return false;
+        if (running != null || width < 2 || !Due(nowMs, lastStartMs)) return false;
         lastStartMs = nowMs;
         int originX = FloorDiv((int)Math.Floor(cameraX), TileBlocks) - width / 2;
         int originZ = FloorDiv((int)Math.Floor(cameraZ), TileBlocks) - width / 2;
@@ -91,10 +93,14 @@ internal sealed class FarRainTable
         return true;
     }
 
+    /// <summary>Whether a new table is due: at once the first time, then every <see cref="RefreshMs"/>.</summary>
+    internal static bool Due(long nowMs, long? lastStartMs) =>
+        lastStartMs is not long last || nowMs - last >= RefreshMs;
+
     /// <summary>Forget everything: the next start is immediate.</summary>
     internal void Reset()
     {
-        lastStartMs = long.MinValue;
+        lastStartMs = null;
         Latest = null;
     }
 

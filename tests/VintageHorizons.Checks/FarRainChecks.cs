@@ -18,6 +18,7 @@ public static class FarRainChecks
         Snow(c);
         TableLaysOutWorldTiles(c);
         Wrapping(c);
+        Schedule(c);
         ShaderWiring(c);
     }
 
@@ -63,6 +64,14 @@ public static class FarRainChecks
         c.Near(0.5, heaviest, 1e-6, "with the game's precipitation for cloudness one");
         c.True(texels[0] == 128 && texels[1] == 0, "a warm rainy tile is rain");
         c.True(texels[2 * 3] == 0 && texels[2 * 3 + 1] == 0, "a dry tile holds nothing, not even its snow share");
+    }
+
+    static void Schedule(Check c)
+    {
+        c.True(FarRainTable.Due(0, null), "the first table is due at once, even at time zero");
+        c.True(FarRainTable.Due(long.MaxValue / 2, null), "and at any later time");
+        c.False(FarRainTable.Due(5000, 4000), "the next waits out the refresh");
+        c.True(FarRainTable.Due(4000 + FarRainTable.RefreshMs, 4000), "and is due when it has passed");
     }
 
     static void Wrapping(Check c)
