@@ -5882,6 +5882,8 @@ public partial class LodTerrainRenderer : IRenderer
         if (rapi.FrameWidth == 0) return;
 
         camPos = capi.World.Player.Entity.CameraPos;
+        // Once a frame, before any cached terrain draws: where the game's last cloud map lies.
+        cloudShadow = Render.FarCloudShadows.Read(capi, camPos);
         frameCounter++;
         ConfigureRenderPaths();
         // Before anything reads a threshold: radial demand, residency and traversal all do.
@@ -6157,6 +6159,10 @@ public partial class LodTerrainRenderer : IRenderer
     const int ClimateFieldUnit = LodTerrainSamplerLayout.ClimateField;
     const int ClimateMapsUnit = LodTerrainSamplerLayout.ClimateMaps;
     const int SeasonColumnUnit = LodTerrainSamplerLayout.SeasonColumn;
+    const int CloudMapUnit = LodTerrainSamplerLayout.CloudMap;
+
+    /// <summary>This frame's Far Clouds shadow; off (all zero) unless the game's cloud map is fresh.</summary>
+    Render.FarCloudShadows.Frame cloudShadow;
 
     /// <summary>
     /// Upload one of this renderer's own CPU-built tables, with its destination unit made
@@ -6350,6 +6356,18 @@ public partial class LodTerrainRenderer : IRenderer
         // whatever texture happened to be on unit 0.
         if (blockTexturesLive && blockTableTexture != 0)
             prog.BindTexture2D("blockTable", blockTableTexture, BlockTableUnit);
+
+        // Far Clouds' shadow. Declared in the fragment inputs every one of these programs shares (G174);
+        // the map is bound only when the shader may read it.
+        prog.Uniform("vhCloudShadowEnabled", cloudShadow.On ? 1 : 0);
+        if (cloudShadow.On)
+        {
+            prog.BindTexture2D("vhCloudMap", cloudShadow.TextureId, CloudMapUnit);
+            prog.Uniform("vhCloudOrigin", cloudShadow.OriginX, cloudShadow.OriginZ);
+            prog.Uniform("vhCloudLevel", cloudShadow.CloudLevel);
+            prog.Uniform("vhCloudTileSize", cloudShadow.TileSize);
+            prog.Uniform("vhCloudWidth", cloudShadow.Width);
+        }
 
         bool blockLightOn = DistantLightsEnabled && blockLightTiles.TextureId != 0;
         prog.Uniform("blockLightEnabled", blockLightOn ? 1 : 0);
@@ -7319,6 +7337,8 @@ public partial class LodTerrainRenderer : IRenderer
         if (seasonColumnTexture != null)
             target.BindTexture2D("seasonColumn", seasonColumnTexture.TextureId,
                 SeasonColumnUnit);
+        if (cloudShadow.On)
+            target.BindTexture2D("vhCloudMap", cloudShadow.TextureId, CloudMapUnit);
         BindExactWaterDepth(target);
     }
 

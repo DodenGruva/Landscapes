@@ -24,6 +24,7 @@ internal static class LodTerrainSamplerLayout
     internal const int VanillaOitRevealage = 15;
     internal const int ShoreDepth = 16;
     internal const int CachedWaterDepth = 17;
+    internal const int CloudMap = 18;
 
     internal static readonly (string Name, int Unit)[] Bindings =
     [
@@ -35,7 +36,7 @@ internal static class LodTerrainSamplerLayout
         ("slotTable", SlotTable), ("climateField", ClimateField),
         ("climateMaps", ClimateMaps), ("seasonColumn", SeasonColumn),
         ("vanillaOitRevealage", VanillaOitRevealage), ("vhShoreDepth", ShoreDepth),
-        ("vhCachedWaterDepth", CachedWaterDepth)
+        ("vhCachedWaterDepth", CachedWaterDepth), ("vhCloudMap", CloudMap)
     ];
 
     internal static void Configure(IShaderProgram program)

@@ -293,6 +293,12 @@ public class VintageHorizonsConfig
     public bool FarCloudsFillLocal;
 
     /// <summary>
+    /// With Far Clouds on, the game's clouds shade distant cached terrain and water
+    /// (<see cref="Render.FarCloudShadows"/>). On by default; `.dlclouds shadows off` compares without them.
+    /// </summary>
+    public bool FarCloudsShadows = true;
+
+    /// <summary>
     /// The settings window shows its Developer tab, with every tuning dial. Off by default
     /// (owner, 2026-10-19); the dials' values stay in force whether or not it is shown.
     /// </summary>
@@ -533,7 +539,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         // Before LevelFinalize, where the game builds its cloud renderers and first sizes the grid.
         // A game without the members it needs gets one warning and unchanged clouds.
         FarClouds.Install(Mod.Logger, config.FarClouds, config.FarCloudsReachBlocks,
-            config.FarCloudsFill, config.FarCloudsFillLocal);
+            config.FarCloudsFill, config.FarCloudsFillLocal, config.FarCloudsShadows);
 
         // The saved setting applies unless the environment variable has taken a side, which
         // is how the benchmark harness pins one path for a controlled comparison. The
@@ -4737,7 +4743,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         capi.ChatCommands.Create("dlclouds")
             .WithDescription("Far Clouds: the game's volumetric clouds reach further, over distant "
                 + "terrain. No argument reports it. on | off | a reach in blocks ("
-                + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | fill on|local|off "
+                + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | shadows on|off | fill on|local|off "
                 + "(where the game has no weather: on follows the land's climate, local copies yours). Saved.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("value"),
                       capi.ChatCommands.Parsers.OptionalWord("fill"))
@@ -4747,6 +4753,20 @@ public partial class VintageHorizonsModSystem : ModSystem
                 // Not installed, nothing is changed or saved: the reply says why.
                 if (value == "" || !FarClouds.Installed)
                     return TextCommandResult.Success("[Landscapes] " + FarClouds.Describe(capi));
+
+                if (value == "shadows")
+                {
+                    string shadows = args.Parsers[1].IsMissing ? "" : ((string)args[1]).ToLowerInvariant();
+                    if (shadows != "on" && shadows != "off")
+                        return TextCommandResult.Success("[Landscapes] use .dlclouds shadows on or .dlclouds shadows off.");
+                    // Read again every frame: the next frame draws with or without them.
+                    FarCloudShadows.Set(shadows == "on");
+                    config.FarCloudsShadows = FarCloudShadows.On;
+                    SaveConfig();
+                    string shadowReply = "[Landscapes] " + FarClouds.Describe(capi);
+                    Mod.Logger.Notification(shadowReply);
+                    return TextCommandResult.Success(shadowReply);
+                }
 
                 if (value == "fill")
                 {
@@ -4775,7 +4795,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                     reach = FarClouds.ClampReach(blocks);
                 else
                     return TextCommandResult.Success(
-                        "[Landscapes] use .dlclouds on, .dlclouds off, .dlclouds <blocks> or .dlclouds fill on|local|off.");
+                        "[Landscapes] use .dlclouds on, .dlclouds off, .dlclouds <blocks>, .dlclouds shadows on|off or .dlclouds fill on|local|off.");
 
                 FarClouds.Apply(capi, on, reach);
                 config.FarClouds = FarClouds.Enabled;

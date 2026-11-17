@@ -264,6 +264,17 @@ uniform int blockTextureEnabled;
 // Lit sections' block light (LodBlockLightTiles), and whether there is any to read.
 uniform sampler2D blockLightTiles;
 uniform int blockLightEnabled;
+
+// Far Clouds' shadow (FarCloudShadows): the game's own volumetric cloud map, one texel per cloud
+// tile, r the opacity and b, a the cloud slab's bottom and top in tiles above the cloud level.
+// The origin is texel 0's near corner, camera-relative. Enabled is 0 whenever the map is not a
+// fresh image of the clouds on screen, and the map is never read then.
+uniform int vhCloudShadowEnabled;
+uniform sampler2D vhCloudMap;
+uniform vec2 vhCloudOrigin;
+uniform float vhCloudLevel;
+uniform float vhCloudTileSize;
+uniform int vhCloudWidth;
 uniform float blockTextureStrength;
 uniform float blockTextureMipLimit;
 

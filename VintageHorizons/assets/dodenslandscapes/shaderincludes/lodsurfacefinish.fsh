@@ -36,6 +36,38 @@
     }
 #endif
 
+    // Far Clouds' shadow. The light ray is followed up to the cloud level, the four map texels
+    // around it are blended by hand (the map is NEAREST), and the cloud stops 1 - exp(-opacity *
+    // path through its slab), the model cloudvolumetric.fsh draws the clouds with. At full cover
+    // it is as dark as vanilla's distant block shadow, 1 - 0.5 * shadowIntensity, taken as the
+    // darker of that and the facing shade as vanilla takes it, and it is gone at the seam.
+    float vhCloudBright = 1.0;
+    if (vhCloudShadowEnabled == 1 && shadowIntensity > 0.0 && lightVec.y > 0.0 && bandWeight < 1.0)
+    {
+        float vhCloudLightY = max(lightVec.y, 0.05);
+        vec2 vhCloudAt = (worldPos.xz + lightVec.xz * (max(vhCloudLevel - yLevel, 0.0) / vhCloudLightY)
+            - vhCloudOrigin) / vhCloudTileSize - 0.5;
+        vec2 vhCloudCell = floor(vhCloudAt);
+        if (all(greaterThanEqual(vhCloudCell, vec2(0.0)))
+            && all(lessThan(vhCloudCell, vec2(float(vhCloudWidth - 1)))))
+        {
+            ivec2 vhCloudTexel = ivec2(vhCloudCell);
+            vec2 vhCloudMix = vhCloudAt - vhCloudCell;
+            vec4 vhCloud = mix(
+                mix(texelFetch(vhCloudMap, vhCloudTexel, 0),
+                    texelFetch(vhCloudMap, vhCloudTexel + ivec2(1, 0), 0), vhCloudMix.x),
+                mix(texelFetch(vhCloudMap, vhCloudTexel + ivec2(0, 1), 0),
+                    texelFetch(vhCloudMap, vhCloudTexel + ivec2(1, 1), 0), vhCloudMix.x),
+                vhCloudMix.y);
+            float vhCloudBelow = max(yLevel, vhCloudLevel + vhCloud.b * vhCloudTileSize);
+            float vhCloudPath = max(0.0, vhCloudLevel + vhCloud.a * vhCloudTileSize - vhCloudBelow)
+                / vhCloudLightY / vhCloudTileSize;
+            float vhCloudBlocked = 1.0 - exp(-max(vhCloud.r, 0.0) * vhCloudPath);
+            vhCloudBright = 1.0 - 0.5 * shadowIntensity * vhCloudBlocked * (1.0 - bandWeight);
+            shade = min(shade, vhCloudBright);
+        }
+    }
+
     vec4 terraColor = vec4(albedo, outAlpha);
     terraColor.rgb *= shade * light;
 
@@ -124,7 +156,8 @@
                     * clamp(1.5 - vhSunPosRel.y, 0.0, 1.0) * vhSunSpecular;
                 float specular = pow(p, 50.0) * sunb;
                 float weight = upness
-                    * clamp(specular * clamp(1.5 * shadowIntensity, 0.0, 1.0), 0.0, 1.0)
+                    * clamp(specular * clamp(1.5 * shadowIntensity, 0.0, 1.0)
+                        * pow(vhCloudBright, 4.0), 0.0, 1.0)
                     * waterAmount * waterGlint;
                 // chunkliquid.fsh fogs the reflected sky here, then fogs the finished liquid
                 // below. Keep that exact ordering at the handoff even though it looks like a

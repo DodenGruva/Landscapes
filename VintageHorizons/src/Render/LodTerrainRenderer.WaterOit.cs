@@ -136,6 +136,9 @@ public partial class LodTerrainRenderer
                 prog = waterOitProg;
                 indirectPassActive = false;
                 prog.Use();
+                // This pass draws after the game's cloud map (OIT 0.3 before our 0.38), so the map
+                // is this frame's: read its placement again, now that the game has moved it.
+                cloudShadow = Render.FarCloudShadows.Read(capi, camPos);
                 ApplyFrameUniforms(prog, ApprovedViewDistance());
                 RebindOwnSamplers(prog);
                 prog.Uniform("waterJunctionDepth", junctionReady ? 1 : 0);

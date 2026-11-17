@@ -88,12 +88,14 @@ internal static class FarClouds
     /// Installs the hook for this client's lifetime, with the saved settings. False, having said
     /// why in the log, when this game's clouds are not the ones this build knows.
     /// </summary>
-    internal static bool Install(ILogger log, bool on, int reach, bool fill = true, bool fillLocal = false)
+    internal static bool Install(ILogger log, bool on, int reach, bool fill = true, bool fillLocal = false,
+        bool shadows = true)
     {
         lock (gate)
         {
             enabled = on;
             reachBlocks = ClampReach(reach);
+            FarCloudShadows.Set(shadows);
             if (patched != null)
             {
                 FarCloudFill.Install(log, fill, fillLocal, tileLengthField!);
@@ -135,6 +137,8 @@ internal static class FarClouds
                 on ? "on" : "off", reachBlocks);
             // Optional: a game without the fill's members keeps Far Clouds and says so once.
             FarCloudFill.Install(log, fill, fillLocal, tileLengthField!);
+            // Optional too: shadows need only the map's own members.
+            FarCloudShadows.Resolve(log);
             return true;
         }
     }
@@ -145,6 +149,7 @@ internal static class FarClouds
         lock (gate)
         {
             FarCloudFill.Uninstall();
+            FarCloudShadows.Uninstall();
             MethodInfo? target = patched;
             if (target == null) return;
             try
@@ -237,6 +242,10 @@ internal static class FarClouds
         if (map != null) rebuildField!.SetValue(map, true);
     }
 
+    /// <summary>The game's cloud map held by its cloud mod system, or null. A reference read: nothing is boxed.</summary>
+    internal static object? MapOf(ModSystem? system) =>
+        system == null || mapField == null ? null : mapField.GetValue(system);
+
     static object? FindMap(ICoreClientAPI? capi)
     {
         if (capi == null || mapField == null) return null;
@@ -250,7 +259,7 @@ internal static class FarClouds
         string request = $"Far Clouds {(enabled ? "on" : "off")}, requested reach {reachBlocks} blocks";
         if (!Installed)
             return $"{request}. Not available on this game version: {NotAvailableReason}.";
-        request += "; far-weather " + FarCloudFill.Describe();
+        request += "; far-weather " + FarCloudFill.Describe() + "; " + FarCloudShadows.Describe();
 
         string mode = "unknown";
         if (capi != null)
