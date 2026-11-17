@@ -111,6 +111,9 @@ public static class FarRainChecks
                 && march.Contains("layout(location = 1) out float outDistance;", StringComparison.Ordinal),
             "the march writes what the rebuild reads: premultiplied colour and the ray's length");
         c.True(march.All(ch => ch < 128), "the march is plain ASCII");
+        // Owner, dev.10: a dither keyed to screen pixels stays on the screen while the world moves.
+        c.False(Regex.IsMatch(march, @"Hash\s*\(\s*vec\d\s*\(\s*gl_FragCoord"),
+            "the march has no dither keyed to screen pixels");
 
         static string Body(string source) => source[source.IndexOf("uniform sampler2D sceneDepth;", StringComparison.Ordinal)..];
         string fogUpsample = File.ReadAllText(Path.Combine(shaders, "lodsilhouettefogupsample.fsh")).Replace("\r\n", "\n");

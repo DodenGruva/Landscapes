@@ -18,6 +18,13 @@
 // 28 blocks across, stretched 420 blocks along the fall and leaning with the wind, scroll down so
 // the column reads as falling rain at a distance where a finer grain would average away. Rain is a
 // dark slate grey from the fog colour; snow is paler and its grain softer.
+//
+// Dense, as rain is from inside it: any rain at all is most of the way to full density (vanilla's
+// own rain is near-opaque even when light), and a column's core can hide what is behind it
+// (owner, dev.10). No per-pixel jitter: a dither fixed to screen pixels showed as a pattern that
+// stayed on the screen while the world moved behind it (owner, dev.10; the seam fog's
+// lodsilhouettefogvolume.fsh has the same dither). Samples are evenly spaced along each ray, so a
+// shortfall shows as smooth bands in the world instead of noise on the screen.
 
 uniform sampler2D sceneDepth;
 // RG per 50-block world tile, sampled linearly: precipitation 0-1, then the share that is snow.
@@ -134,9 +141,8 @@ void main()
     }
     if (marchEnd <= marchStart) return;
 
-    const int steps = 24;
+    const int steps = 40;
     float stepLength = (marchEnd - marchStart) / float(steps);
-    float jitter = vhRainHash(vec3(gl_FragCoord.xy, 0.37));
     float rainTableBlocks = rainTileBlocks * rainWidth;
     float cloudMapBlocks = cloudTileBlocks * cloudWidth;
     vec3 rainColour = rgbaFogIn.rgb * vec3(0.40, 0.43, 0.49);
@@ -145,7 +151,7 @@ void main()
     vec3 colour = vec3(0.0);
     for (int s = 0; s < steps; s++)
     {
-        float t = marchStart + (float(s) + jitter) * stepLength;
+        float t = marchStart + (float(s) + 0.5) * stepLength;
         vec3 p = rayDirection * t;
         vec2 rainUv = (p.xz - rainOrigin) / rainTableBlocks;
         if (!vhRainInside(rainUv)) continue;
@@ -170,16 +176,17 @@ void main()
         vec2 slanted = world + rainSlant * fallen;
         float streak = vhRainNoise(vec3(slanted.x / 28.0, fallen / 420.0, slanted.y / 28.0));
         float grain = mix(mix(0.35, 1.65, streak), mix(0.8, 1.2, streak), rain.g);
-        float density = shaftStrength * rain.r * covered * underBase * nearFade * edgeFade
+        float strength = smoothstep(0.0, 0.3, rain.r);
+        float density = shaftStrength * strength * covered * underBase * nearFade * edgeFade
             * (0.06 + 0.94 * column) * grain;
-        float absorbed = 1.0 - exp(-density * 0.005 * stepLength);
+        float absorbed = 1.0 - exp(-density * 0.02 * stepLength);
         colour += transmittance * absorbed * mix(rainColour, snowColour, rain.g);
         transmittance *= 1.0 - absorbed;
         if (transmittance < 0.02) break;
     }
 
     float opacity = 1.0 - transmittance;
-    float alpha = min(opacity, 0.85);
+    float alpha = min(opacity, 0.95);
     if (alpha <= 0.0) return;
     outFog = vec4(colour * (alpha / max(opacity, 0.0001)), alpha);
 }
