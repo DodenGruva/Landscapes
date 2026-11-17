@@ -51,6 +51,31 @@ decision 54), and the game's chunk thread rests when it has nothing to do (0.4.1
   200-tile grid (gen0 pauses at most 3 ms on his machine).
 - **The `.dlhzb` wording fix** listed under Session 125 below is still not done.
 
+### Compared with Ghostchunks (owner, 2026-11-17)
+
+The owner set Ghostchunks 1.6.24 beside us in one world (shots 2026-11-17 16:13-16:58 in `Pictures\Vintagestory`;
+side-by-side crop in the git-ignored `notes/ghostchunks-vs-ours-rain-scene.png`). Its log names what it patches into
+the game's cloud shader: "volumetric clouds: globe, height, reach, haze and lightning". Rain comes first (owner); the rest
+waits. Write our own; never copy its mechanism (the clean-room rule in `dev/plans/PLAN_TERRAIN_HORIZON_WALL_ONLY.md`).
+
+- **Distance haze on cached terrain.** Their far land fades toward the sky colour with distance, heavily in that one
+  rainy scene (mountains measured 151 grey against a 164 sky; ours 119 and full colour). Owner: theirs is not that hazy
+  all the time; that scene was notable. Ours uses only the game's fog, which is sized for its own view distance and
+  barely touches land 1-3 km out. This reverses part of the Session 63-64 rule that the game's atmosphere stays exactly
+  as the game makes it, so get the owner's call first. Shape to propose: haze on cached terrain only, zero at the seam,
+  growing with distance and with rain or fog, thinner with height. A matched pair in the same weather is still wanted:
+  their nearer treeline was also grey, which may mean they change the game's own fog too.
+- **Shadows on distant terrain.** We have each face lit by which way it faces, and cloud shadows (dev.4). Missing: shadows
+  cast by terrain onto terrain (a ridge darkening the valley behind it; the game's shadow map reaches only a short way)
+  and ambient occlusion (creases, gullies, under forest). Their wide shot shows much stronger slope-to-slope shading.
+  Options: trace the sun over a coarse height map of cached terrain (real GPU cost), or bake occlusion into the mesh
+  when a section is built (almost free while playing). Ask for a clear-day pair of one hillside first.
+- **Speckle on far slopes and trees:** ours sparkles like static where theirs is smooth. Haze will hide part of it; the
+  rest is our own smoothing.
+- **Overcast sky:** ours shows streaks fanning toward the horizon and a bright white strip behind far mountains; theirs
+  is smooth.
+- **Speed is ours to keep:** in the same rainy scene they ran 159 FPS average (111 low), we ran 248 (193).
+
 ### Reported after 0.5.2
 
 - **Kapok leaves draw grey/purple at distance** (owner, 2026-11-06). They should be green. Not investigated: no screenshot,
