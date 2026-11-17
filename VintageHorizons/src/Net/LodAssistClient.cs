@@ -67,6 +67,36 @@ public sealed class LodAssistClient
     /// <summary>True only when this server advertised silhouette tiles (plan 4.6).</summary>
     public bool SilhouettesAvailable => LodAssist.SilhouettesAvailable(serverProtocol, serverFeatures);
 
+    /// <summary>Whether the server answers far climate (0.5.3).</summary>
+    public bool FarClimateAvailable => LodAssist.FarClimateAvailable(serverProtocol, serverFeatures);
+
+    readonly System.Collections.Concurrent.ConcurrentQueue<AssistClimateReply> climateReplies = new();
+
+    void OnClimateReply(AssistClimateReply reply) => climateReplies.Enqueue(reply);
+
+    /// <summary>Main thread: the next far-climate reply, whichever thread it arrived on.</summary>
+    public bool TryTakeClimateReply(out AssistClimateReply reply) => climateReplies.TryDequeue(out reply!);
+
+    /// <summary>
+    /// Main thread. Sent only to a server that advertised far climate, never more regions than it
+    /// accepts in one request.
+    /// </summary>
+    public bool SendClimateRequest(long[] regions)
+    {
+        if (regions.Length == 0 || regions.Length > LodAssist.MaxClimateRegionsPerRequest
+            || channel == null || !channel.Connected || !FarClimateAvailable) return false;
+        try
+        {
+            channel.SendPacket(new AssistClimateRequest { Regions = regions });
+            return true;
+        }
+        catch (Exception e)
+        {
+            logger.Warning("Doden's Landscapes: the far climate request failed: {0}", e.Message);
+            return false;
+        }
+    }
+
     /// <summary>
     /// Where this server's Farseer heights come from, from the welcome. Unknown from servers that
     /// offer no silhouettes and from every older server.
@@ -119,13 +149,17 @@ public sealed class LodAssistClient
             .RegisterMessageType<AssistSilhouetteTile>()
             // Last, as on the server: older types keep their numbers.
             .RegisterMessageType<AssistImportStatus>()
+            // 0.5.3, far climate: after every older type, in the server's order.
+            .RegisterMessageType<AssistClimateRequest>()
+            .RegisterMessageType<AssistClimateReply>()
             .SetMessageHandler<AssistWelcome>(OnWelcome)
             .SetMessageHandler<AssistKeyManifest>(OnKeyManifest)
             .SetMessageHandler<AssistSection>(OnSection)
             .SetMessageHandler<AssistWorldGenStatus>(OnWorldGenStatus)
             .SetMessageHandler<AssistSilhouetteManifest>(OnSilhouetteManifest)
             .SetMessageHandler<AssistSilhouetteTile>(OnSilhouetteTile)
-            .SetMessageHandler<AssistImportStatus>(OnImportStatus);
+            .SetMessageHandler<AssistImportStatus>(OnImportStatus)
+            .SetMessageHandler<AssistClimateReply>(OnClimateReply);
     }
 
     AssistImportStatus? importStatus;
@@ -758,6 +792,7 @@ public sealed class LodAssistClient
         NegotiatedProtocol = 0;
         serverProtocol = 0;
         serverFeatures = 0;
+        while (climateReplies.TryDequeue(out _)) { }
         Status = "not connected yet";
         ServerSettings = null;
         ServerCacheGeneration = "";

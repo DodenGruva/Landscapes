@@ -107,6 +107,36 @@ public static class LodAssist
     public const int FeatureSilhouetteTiles = 1 << 2;
 
     /// <summary>
+    /// The server answers what the land's climate is in map regions the client has not been sent
+    /// (<see cref="AssistClimateRequest"/>, 0.5.3): from its own map regions where it holds them,
+    /// otherwise from the world's climate generator once that has matched real regions.
+    /// </summary>
+    public const int FeatureFarClimate = 1 << 3;
+
+    /// <summary>Regions one climate request may name. The client never asks for more.</summary>
+    public const int MaxClimateRegionsPerRequest = 32;
+
+    /// <summary>Regions one player may have waiting on the server; past it a request is dropped unanswered.</summary>
+    public const int MaxClimateRegionsQueuedPerPlayer = 256;
+
+    /// <summary>A region's climate cells per side: the terrain climate field's 64-block cells in a 512-block region.</summary>
+    public const int ClimateCellsPerRegionSide = 8;
+
+    /// <summary>Bytes one region takes in a reply: temperature then rainfall per cell, row by row.</summary>
+    public const int ClimateBytesPerRegion = ClimateCellsPerRegionSide * ClimateCellsPerRegionSide * 2;
+
+    /// <summary>Far climate messages flow only when the server advertised the feature.</summary>
+    public static bool FarClimateAvailable(int serverProtocol, int features) =>
+        serverProtocol > 0 && (features & FeatureFarClimate) != 0;
+
+    /// <summary>One map region as a request key: X in the high half, Z in the low.</summary>
+    public static long ClimateRegionKey(int regionX, int regionZ) =>
+        ((long)regionX << 32) | (uint)regionZ;
+
+    public static int ClimateRegionX(long key) => (int)(key >> 32);
+    public static int ClimateRegionZ(long key) => (int)(key & 0xFFFFFFFF);
+
+    /// <summary>
     /// Silhouette messages flow only when both sides agree: a usable protocol and the server's
     /// feature bit. A client that sends without the bit would be talking to a server that never
     /// registered the handler.
@@ -558,4 +588,34 @@ public class AssistSilhouetteTile
     /// coordinates instead.
     /// </summary>
     [ProtoMember(7)] public long Key;
+}
+
+/// <summary>
+/// Client -> server: the land's climate in these map regions, which the client does not hold.
+/// At most <see cref="LodAssist.MaxClimateRegionsPerRequest"/> keys; a longer request is dropped.
+/// </summary>
+[ProtoContract]
+public class AssistClimateRequest
+{
+    [ProtoMember(1)] public long[] Regions = Array.Empty<long>();
+}
+
+/// <summary>
+/// Server -> client: one answer per requested region, in request order. <see cref="Status"/> per
+/// region: <see cref="Known"/> with its cells in <see cref="Cells"/>, <see cref="NotYet"/> (ask
+/// again later) or <see cref="Unknown"/> (do not ask again this session). Cells hold
+/// <see cref="LodAssist.ClimateBytesPerRegion"/> bytes per Known region, in the order the Known
+/// regions appear: raw temperature then raw rainfall for each 64-block cell, X fastest, sampled at
+/// the cell's centre exactly as a client reads its own map regions.
+/// </summary>
+[ProtoContract]
+public class AssistClimateReply
+{
+    public const byte Unknown = 0;
+    public const byte Known = 1;
+    public const byte NotYet = 2;
+
+    [ProtoMember(1)] public long[] Regions = Array.Empty<long>();
+    [ProtoMember(2)] public byte[] Status = Array.Empty<byte>();
+    [ProtoMember(3)] public byte[] Cells = Array.Empty<byte>();
 }

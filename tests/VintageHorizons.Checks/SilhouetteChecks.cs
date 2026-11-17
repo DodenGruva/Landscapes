@@ -1927,9 +1927,9 @@ public static class SilhouetteChecks
             "AssistHello", "AssistWelcome", "AssistKeyManifest", "AssistSectionRequest", "AssistSection",
             "AssistWorldGenRequest", "AssistWorldGenStatus", "AssistSilhouetteRequest",
             "AssistSilhouetteManifest", "AssistSilhouetteTileRequest", "AssistSilhouetteTile",
-            "AssistImportStatus",
+            "AssistImportStatus", "AssistClimateRequest", "AssistClimateReply",
         }, client, "the silhouette messages are appended after the world-generation pair, in the plan's "
-            + "order, and the 0.5.1 import status after them");
+            + "order, the 0.5.1 import status after them, and 0.5.3's far climate pair last");
     }
 
     static void PreviewsNeverReachCapture(Check c)

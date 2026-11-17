@@ -47,6 +47,9 @@ public sealed class LodClimateMemory
     readonly Dictionary<long, Patch> patches = new();
     readonly HashSet<long> requested = new();
 
+    /// <summary>Patches the store has answered for this session, with its blob or with nothing.</summary>
+    readonly HashSet<long> loaded = new();
+
     public int PatchCount => patches.Count;
     public int PendingRequests => requested.Count;
 
@@ -124,8 +127,19 @@ public sealed class LodClimateMemory
     public void AcceptEmpty(long key)
     {
         requested.Remove(key);
+        loaded.Add(key);
         patches.TryAdd(key, new Patch());
     }
+
+    /// <summary>
+    /// Whether the store has answered for this patch this session. Far climate from the server is
+    /// written only into such a patch, so a later save cannot replace cells an earlier session stored
+    /// with a patch that never read them.
+    /// </summary>
+    public bool IsLoaded(long key) => loaded.Contains(key);
+
+    /// <summary>True when the patch has neither been loaded nor asked for: the caller asks the store now.</summary>
+    public bool NeedsLoad(long key) => !loaded.Contains(key) && requested.Add(key);
 
     /// <summary>
     /// Take a blob from the store. A blob that is not the length or format this build writes is
@@ -135,6 +149,7 @@ public sealed class LodClimateMemory
     public bool Accept(long key, byte[]? blob)
     {
         requested.Remove(key);
+        loaded.Add(key);
         if (blob == null || blob.Length != BlobBytes || blob[0] != BlobFormat)
         {
             patches.TryAdd(key, new Patch());
@@ -145,6 +160,23 @@ public sealed class LodClimateMemory
         Array.Copy(blob, 1, patch.Mask, 0, MaskBytes);
         Array.Copy(blob, 1 + MaskBytes, patch.Temperature, 0, CellsPerPatch);
         Array.Copy(blob, 1 + MaskBytes + CellsPerPatch, patch.Rainfall, 0, CellsPerPatch);
+
+        // Cells learned this session, before the store answered, are newer than what it stored:
+        // they stay, and the stored cells fill the rest. Replacing the patch lost them until the
+        // next refresh, and lost far climate from the server for good.
+        if (patches.TryGetValue(key, out Patch? learned))
+        {
+            for (int i = 0; i < CellsPerPatch; i++)
+            {
+                int bit = 1 << (i & 7);
+                if ((learned.Mask[i >> 3] & bit) != 0 || (patch.Mask[i >> 3] & bit) == 0) continue;
+                learned.Mask[i >> 3] |= (byte)bit;
+                learned.Temperature[i] = patch.Temperature[i];
+                learned.Rainfall[i] = patch.Rainfall[i];
+            }
+            return true;
+        }
+
         patches[key] = patch;
         return true;
     }
@@ -203,5 +235,6 @@ public sealed class LodClimateMemory
     {
         patches.Clear();
         requested.Clear();
+        loaded.Clear();
     }
 }

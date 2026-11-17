@@ -293,6 +293,13 @@ public class VintageHorizonsConfig
     public bool FarCloudsFillLocal;
 
     /// <summary>
+    /// Ask a server that offers it for the land's climate in regions this client has not been sent
+    /// (0.5.3), so far clouds, the distant terrain tint and the snow line follow the real land there.
+    /// On by default; `.dlclouds climate off` keeps borrowing the nearest known climate instead.
+    /// </summary>
+    public bool FarCloudsServerClimate = true;
+
+    /// <summary>
     /// With Far Clouds on, the game's clouds shade distant cached terrain and water
     /// (<see cref="Render.FarCloudShadows"/>). On by default; `.dlclouds shadows off` compares without them.
     /// </summary>
@@ -389,6 +396,49 @@ public partial class VintageHorizonsModSystem : ModSystem
 
     /// <summary>Optional server assist (DESIGN.md §10).</summary>
     LodAssistClient? assist;
+
+    /// <summary>Far climate from the server (0.5.3); main thread.</summary>
+    readonly LodClimateFeed climateFeed = new();
+    readonly List<AssistClimateReply> climateReplies = new();
+
+    /// <summary>
+    /// Once a second: hands the server's far-climate answers to the climate memory and asks for the
+    /// next regions the client lacks inside the climate field's window.
+    /// </summary>
+    void PumpClimateFeed()
+    {
+        climateReplies.Clear();
+        if (assist != null)
+        {
+            while (assist.TryTakeClimateReply(out AssistClimateReply reply)) climateReplies.Add(reply);
+        }
+        LodClimateField? field = renderer?.ClimateFieldForClouds;
+        if (!config.FarCloudsServerClimate || assist?.FarClimateAvailable != true || renderer == null
+            || field == null || field.Capacity <= 0 || capi.World?.Player?.Entity == null)
+        {
+            return;
+        }
+
+        IBlockAccessor blocks = capi.World.BlockAccessor;
+        LodStorageThread? storage = renderer.ClimateStorage;
+        var input = new LodClimateFeed.Inputs(
+            renderer.ClimateMemory, field.MinCellX, field.MinCellZ, field.Capacity,
+            (int)capi.World.Player.Entity.Pos.X, (int)capi.World.Player.Entity.Pos.Z,
+            (x, z) => LodClimateProbe.HasClimate(blocks, x, z),
+            storage == null ? null : key => storage.RequestClimate(key),
+            capi.World.ElapsedMilliseconds);
+        long[] next = climateFeed.Pass(input, climateReplies);
+        if (next.Length > 0) assist.SendClimateRequest(next);
+    }
+
+    /// <summary>What `.dlclouds` reports: Far Clouds, its fill and shadows, then far climate.</summary>
+    string CloudsStatus() => FarClouds.Describe(capi) + " " + FarClimateStatus();
+
+    string FarClimateStatus() =>
+        !config.FarCloudsServerClimate ? "Far climate from the server off."
+        : assist?.FarClimateAvailable != true
+            ? "The server does not offer far climate (it needs Doden's Landscapes 0.5.3 or later)."
+        : $"Far climate from the server: {climateFeed.Describe()}.";
 
     /// <summary>
     /// How far this client has caught up with a dedicated server's section cache, and which held
@@ -605,6 +655,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         capi.Event.RegisterGameTickListener(_ =>
         {
             if (FarClouds.Enabled) CloudClimateSnapshot.Publish(renderer?.ClimateFieldForClouds);
+            PumpClimateFeed();
         }, 1000);
 
         // On by default while the 1% low is being chased: the owner cannot keep count of
@@ -3702,6 +3753,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         settingsIntegration?.CancelActivePage();
         configDialog?.TryClose();
         assist?.Reset();
+        climateFeed.Reset();
         importHud?.TryClose();
         importHud = null;
         importPresenter = new LodImportPresenter();
@@ -3855,7 +3907,7 @@ public partial class VintageHorizonsModSystem : ModSystem
             FarClouds.Installed ? FarClouds.Enabled : config.FarClouds,
             FarCloudFill.Installed ? FarCloudFill.On : config.FarCloudsFill,
             config.FarCloudsShadows,
-            () => "[Landscapes] " + FarClouds.Describe(capi),
+            () => "[Landscapes] " + CloudsStatus(),
             SaveCloudSettings);
         return requestRecompose != null && requestClose != null
             ? new VintageHorizonsConfigDialog(
@@ -4770,7 +4822,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         capi.ChatCommands.Create("dlclouds")
             .WithDescription("Far Clouds: the game's volumetric clouds reach further, over distant "
                 + "terrain. No argument reports it. on | off | a reach in blocks ("
-                + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | shadows on|off | fill on|local|off "
+                + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | shadows on|off | climate on|off | fill on|local|off "
                 + "(where the game has no weather: on follows the land's climate, local copies yours). Saved.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("value"),
                       capi.ChatCommands.Parsers.OptionalWord("fill"))
@@ -4778,8 +4830,20 @@ public partial class VintageHorizonsModSystem : ModSystem
             {
                 string value = args.Parsers[0].IsMissing ? "" : ((string)args[0]).ToLowerInvariant();
                 // Not installed, nothing is changed or saved: the reply says why.
-                if (value == "" || !FarClouds.Installed)
-                    return TextCommandResult.Success("[Landscapes] " + FarClouds.Describe(capi));
+                if (value == "" || (!FarClouds.Installed && value != "climate"))
+                    return TextCommandResult.Success("[Landscapes] " + CloudsStatus());
+
+                if (value == "climate")
+                {
+                    string climate = args.Parsers[1].IsMissing ? "" : ((string)args[1]).ToLowerInvariant();
+                    if (climate != "on" && climate != "off")
+                        return TextCommandResult.Success("[Landscapes] use .dlclouds climate on or .dlclouds climate off.");
+                    config.FarCloudsServerClimate = climate == "on";
+                    SaveConfig();
+                    string climateReply = "[Landscapes] " + CloudsStatus();
+                    Mod.Logger.Notification(climateReply);
+                    return TextCommandResult.Success(climateReply);
+                }
 
                 if (value == "shadows")
                 {
@@ -4790,7 +4854,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                     FarCloudShadows.Set(shadows == "on");
                     config.FarCloudsShadows = FarCloudShadows.On;
                     SaveConfig();
-                    string shadowReply = "[Landscapes] " + FarClouds.Describe(capi);
+                    string shadowReply = "[Landscapes] " + CloudsStatus();
                     Mod.Logger.Notification(shadowReply);
                     return TextCommandResult.Success(shadowReply);
                 }
@@ -4809,7 +4873,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                     config.FarCloudsFill = FarCloudFill.On;
                     config.FarCloudsFillLocal = FarCloudFill.CurrentMode == FarCloudFill.Mode.Local;
                     SaveConfig();
-                    string fillReply = "[Landscapes] " + FarClouds.Describe(capi);
+                    string fillReply = "[Landscapes] " + CloudsStatus();
                     Mod.Logger.Notification(fillReply);
                     return TextCommandResult.Success(fillReply);
                 }
@@ -4828,7 +4892,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 config.FarClouds = FarClouds.Enabled;
                 config.FarCloudsReachBlocks = FarClouds.ReachBlocks;
                 SaveConfig();
-                string reply = "[Landscapes] " + FarClouds.Describe(capi);
+                string reply = "[Landscapes] " + CloudsStatus();
                 Mod.Logger.Notification(reply);
                 return TextCommandResult.Success(reply);
             });

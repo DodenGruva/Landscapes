@@ -41,6 +41,9 @@ public class LodAssistServerSystem : ModSystem
     /// </summary>
     bool silhouettesOffered;
 
+    /// <summary>Far climate for clients (0.5.3); null until the world runs, or when it cannot be offered.</summary>
+    LodClimateServer? farClimate;
+
     /// <summary>Where the silhouette heights come from, told to each player in the welcome.</summary>
     EnumSilhouetteHeightSource silhouetteHeightSource;
 
@@ -77,18 +80,24 @@ public class LodAssistServerSystem : ModSystem
             .RegisterMessageType<AssistSilhouetteManifest>()
             .RegisterMessageType<AssistSilhouetteTileRequest>()
             .RegisterMessageType<AssistSilhouetteTile>()
-            // Last, always: message types are numbered in registration order, and every type an
-            // older client knows must keep its number.
+            // Message types are numbered in registration order, and every type an older client
+            // knows must keep its number: new types go after these, never between them.
             .RegisterMessageType<AssistImportStatus>()
+            // 0.5.3, far climate; sent only to and from a peer that advertised FeatureFarClimate.
+            .RegisterMessageType<AssistClimateRequest>()
+            .RegisterMessageType<AssistClimateReply>()
             .SetMessageHandler<AssistHello>(OnHello)
             .SetMessageHandler<AssistSectionRequest>(OnSectionRequest)
             .SetMessageHandler<AssistWorldGenRequest>(OnWorldGenRequest)
             .SetMessageHandler<AssistSilhouetteRequest>(OnSilhouetteRequest)
-            .SetMessageHandler<AssistSilhouetteTileRequest>(OnSilhouetteTileRequest);
+            .SetMessageHandler<AssistSilhouetteTileRequest>(OnSilhouetteTileRequest)
+            .SetMessageHandler<AssistClimateRequest>(OnClimateRequest);
 
         // Decided when the world runs rather than here: the server config is loaded by the
         // capture system, and nothing orders its start before this one's.
         api.Event.ServerRunPhase(EnumServerRunPhase.RunGame, StartSilhouettes);
+        // After the world generator has set up its layers, which far climate's generation reads.
+        api.Event.ServerRunPhase(EnumServerRunPhase.RunGame, StartFarClimate);
 
         // Accumulate the configured per-second rates across normal ticks. Each allowance
         // is capped at one tick's share, so a slow tick cannot cause a catch-up burst.
@@ -204,7 +213,8 @@ public class LodAssistServerSystem : ModSystem
             ServerSettings = AssistServerSettings.From(config),
             Features = (capture != null && config.EnableCapture && config.WorldGenerationEnabled
                     ? LodAssist.FeatureWorldGeneration : 0)
-                | (silhouettesOffered ? LodAssist.FeatureSilhouetteTiles : 0),
+                | (silhouettesOffered ? LodAssist.FeatureSilhouetteTiles : 0)
+                | (farClimate != null ? LodAssist.FeatureFarClimate : 0),
             CanControlWorldGeneration = player.HasPrivilege(Privilege.controlserver),
             CacheGeneration = generation,
             SilhouetteHeightSource = silhouettesOffered ? (int)silhouetteHeightSource : 0,
@@ -577,6 +587,7 @@ public class LodAssistServerSystem : ModSystem
         ledger.Forget(player.PlayerUID);
         syncLedger.Forget(player.PlayerUID);
         silhouettes?.Forget(player.PlayerUID);
+        farClimate?.Forget(player.PlayerUID);
         pendingByPlayer.Remove(player.PlayerUID);
         serveAllowanceByPlayer.Remove(player.PlayerUID);
         sessionByPlayer.Remove(player.PlayerUID);
@@ -1239,6 +1250,9 @@ public class LodAssistServerSystem : ModSystem
         }
         // Saves the tiles changed since the last world save, then closes the tile store.
         silhouettes?.Dispose();
+        // Before the map-layer lock comes off: its worker may be generating under it.
+        farClimate?.Dispose();
+        farClimate = null;
         if (sapi != null) EngineMapGate.Uninstall(sapi.Logger);
         blobReader?.Dispose();
         blobReader = null;
@@ -1251,6 +1265,34 @@ public class LodAssistServerSystem : ModSystem
     /// server loads. That costs a copy of one height map, because the column is in memory
     /// anyway (plan 4.4). Tiles persist in their own file, written at every world save.
     /// </summary>
+    void StartFarClimate()
+    {
+        farClimate = LodClimateServer.TryStart(sapi, Mod.Logger);
+        if (farClimate != null)
+            sapi.Event.RegisterGameTickListener(
+                LodHitchActivity.Measured("far climate tick", _ => farClimate?.Tick()), 100);
+    }
+
+    void OnClimateRequest(IServerPlayer fromPlayer, AssistClimateRequest request)
+    {
+        // Dropped here, before it becomes owning-thread work, when it is larger than the mod sends.
+        int regions = request.Regions?.Length ?? 0;
+        if (regions > LodAssist.MaxClimateRegionsPerRequest)
+        {
+            WarnRequestFlood(fromPlayer, $"asked for the climate of {regions} regions in one message; the mod "
+                + $"never asks for more than {LodAssist.MaxClimateRegionsPerRequest}");
+            return;
+        }
+        sapi.Event.EnqueueMainThreadTask(() =>
+        {
+            if (farClimate == null || !ledger.HasGreeted(fromPlayer.PlayerUID)) return;
+            farClimate.Request(fromPlayer, request.Regions);
+        }, "dodenslandscapes-climate-request");
+    }
+
+    /// <summary>What `.dlclouds` says about the server's far climate, in singleplayer.</summary>
+    internal string? FarClimateStatus => farClimate?.Describe();
+
     void StartSilhouettes()
     {
         RegisterSilhouetteCommand();

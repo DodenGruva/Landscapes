@@ -43,6 +43,7 @@ public static class Program
         ("pure", "chunk thread rest", ChunkThreadRestChecks.Run),
         ("pure", "engine map gate", EngineMapGateChecks.Run),
         ("pure", "far clouds", FarCloudsChecks.Run),
+        ("pure", "far climate", FarClimateChecks.Run),
         ("fixture", "far cloud shadows", FarCloudShadowChecks.Run),
         ("fixture", "all-cores collector setting", GameCollectorChecks.Run),
         ("fixture", "mod identity and rename", ModIdentityChecks.Run),
