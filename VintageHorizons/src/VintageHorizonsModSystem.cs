@@ -300,6 +300,12 @@ public class VintageHorizonsConfig
     public bool FarCloudsServerClimate = true;
 
     /// <summary>
+    /// Rain shafts under distant rain clouds (0.5.3), while Far Clouds is on. On by default;
+    /// `.dlclouds rain off` and Developer > Clouds switch them off.
+    /// </summary>
+    public bool FarCloudsRainShafts = true;
+
+    /// <summary>
     /// With Far Clouds on, the game's clouds shade distant cached terrain and water
     /// (<see cref="Render.FarCloudShadows"/>). On by default; `.dlclouds shadows off` compares without them.
     /// </summary>
@@ -432,7 +438,8 @@ public partial class VintageHorizonsModSystem : ModSystem
     }
 
     /// <summary>What `.dlclouds` reports: Far Clouds, its fill and shadows, then far climate.</summary>
-    string CloudsStatus() => FarClouds.Describe(capi) + " " + FarClimateStatus();
+    string CloudsStatus() => FarClouds.Describe(capi) + " " + FarClimateStatus()
+        + " " + (renderer?.RainShaftsStatus ?? "rain shafts: no terrain renderer") + ".";
 
     string FarClimateStatus() =>
         !config.FarCloudsServerClimate ? "Far climate from the server off."
@@ -554,6 +561,7 @@ public partial class VintageHorizonsModSystem : ModSystem
             CropShapesEnabled = startupVisuals.CropShapesOn,
             LeafShape = startupVisuals.LeafShapeOn,
             BlendPipelineEnabled = config.BlendPipeline,
+            RainShaftsEnabled = config.FarCloudsRainShafts,
             OpaqueBackfaceCulling =
                 Environment.GetEnvironmentVariable("VINTAGEHORIZONS_BACKFACE_CULLING") != "0",
             OpaqueFrontToBack =
@@ -3907,6 +3915,7 @@ public partial class VintageHorizonsModSystem : ModSystem
             FarClouds.Installed ? FarClouds.Enabled : config.FarClouds,
             FarCloudFill.Installed ? FarCloudFill.On : config.FarCloudsFill,
             config.FarCloudsShadows,
+            config.FarCloudsRainShafts,
             () => "[Landscapes] " + CloudsStatus(),
             SaveCloudSettings);
         return requestRecompose != null && requestClose != null
@@ -3926,8 +3935,10 @@ public partial class VintageHorizonsModSystem : ModSystem
     /// an untouched group neither rebuilds the cloud grid nor snaps its tiles. Without the hook
     /// (a game version it does not know) only the saved settings change.
     /// </summary>
-    void SaveCloudSettings(bool farClouds, bool fill, bool shadows)
+    void SaveCloudSettings(bool farClouds, bool fill, bool shadows, bool rain)
     {
+        config.FarCloudsRainShafts = rain;
+        if (renderer != null) renderer.RainShaftsEnabled = rain;
         if (FarClouds.Installed)
         {
             FarClouds.Apply(capi, farClouds, FarClouds.ReachBlocks);
@@ -4822,7 +4833,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         capi.ChatCommands.Create("dlclouds")
             .WithDescription("Far Clouds: the game's volumetric clouds reach further, over distant "
                 + "terrain. No argument reports it. on | off | a reach in blocks ("
-                + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | shadows on|off | climate on|off | fill on|local|off "
+                + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | shadows on|off | rain on|off | climate on|off | fill on|local|off "
                 + "(where the game has no weather: on follows the land's climate, local copies yours). Saved.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("value"),
                       capi.ChatCommands.Parsers.OptionalWord("fill"))
@@ -4832,6 +4843,19 @@ public partial class VintageHorizonsModSystem : ModSystem
                 // Not installed, nothing is changed or saved: the reply says why.
                 if (value == "" || (!FarClouds.Installed && value != "climate"))
                     return TextCommandResult.Success("[Landscapes] " + CloudsStatus());
+
+                if (value == "rain")
+                {
+                    string rain = args.Parsers[1].IsMissing ? "" : ((string)args[1]).ToLowerInvariant();
+                    if (rain != "on" && rain != "off")
+                        return TextCommandResult.Success("[Landscapes] use .dlclouds rain on or .dlclouds rain off.");
+                    config.FarCloudsRainShafts = rain == "on";
+                    if (renderer != null) renderer.RainShaftsEnabled = config.FarCloudsRainShafts;
+                    SaveConfig();
+                    string rainReply = "[Landscapes] " + CloudsStatus();
+                    Mod.Logger.Notification(rainReply);
+                    return TextCommandResult.Success(rainReply);
+                }
 
                 if (value == "climate")
                 {

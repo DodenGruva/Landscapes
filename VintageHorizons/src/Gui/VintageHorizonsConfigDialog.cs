@@ -42,8 +42,8 @@ internal sealed record DeveloperOptionsTuning(bool Initial, Action<bool> Remembe
 /// Developer > Clouds (owner, 2026-11-17): Far Clouds, its far-weather fill and its shadows as they
 /// stand when the window opens, what `.dlclouds` would report, and Save, which applies all three.
 /// </summary>
-internal sealed record CloudTuning(bool FarClouds, bool Fill, bool Shadows, Func<string> Status,
-    Action<bool, bool, bool> Save);
+internal sealed record CloudTuning(bool FarClouds, bool Fill, bool Shadows, bool Rain, Func<string> Status,
+    Action<bool, bool, bool, bool> Save);
 
 /// <summary>
 /// <summary>
@@ -305,6 +305,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     bool pendingFarClouds;
     bool pendingCloudFill;
     bool pendingCloudShadows;
+    bool pendingRainShafts;
     bool showDeveloper;
     readonly bool embedded;
     readonly Action? requestEmbeddedRecompose;
@@ -409,6 +410,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         pendingFarClouds = clouds.FarClouds;
         pendingCloudFill = clouds.Fill;
         pendingCloudShadows = clouds.Shadows;
+        pendingRainShafts = clouds.Rain;
         showDeveloper = developerOptions.Initial;
         pendingAllCores = collector.Initial;
         vanillaViewDistance = Math.Clamp(vanilla.Initial,
@@ -1090,8 +1092,13 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         + "vanilla shadow, fading out toward vanilla terrain, at low sun and at night. Independent "
         + "of the game's own shadow setting. Needs Far Clouds. (.dlclouds shadows)";
 
+    const string RainShaftsTip =
+        "Grey veils of rain, or paler ones of snow, under distant rain clouds, from a little past "
+        + "the game's own rain out to the edge of the clouds. They follow the game's rain fronts. "
+        + "Needs Far Clouds. (.dlclouds rain)";
+
     /// <summary>
-    /// Developer > Clouds (owner, 2026-11-17): the three switches down the left column, and below
+    /// Developer > Clouds (owner, 2026-11-17): the switches down the left column, and below
     /// them what <c>.dlclouds</c> reports, as it stood when the group was opened.
     /// </summary>
     void ComposeCloudSwitches(GuiComposer composer)
@@ -1103,8 +1110,10 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             on => pendingCloudFill = on);
         AddToggle(composer, 0, y + 2 * RowHeight, "cloud-shadows", "Cloud shadows", "", CloudShadowsTip,
             on => pendingCloudShadows = on);
+        AddToggle(composer, 0, y + 3 * RowHeight, "rain-shafts", "Rain shafts", "", RainShaftsTip,
+            on => pendingRainShafts = on);
         composer.AddStaticText(clouds.Status(), CairoFont.WhiteSmallText(),
-            ElementBounds.Fixed(Margin, Y(y + 3 * RowHeight + 24), Width - 2 * Margin, 150));
+            ElementBounds.Fixed(Margin, Y(y + 4 * RowHeight + 24), Width - 2 * Margin, 190));
     }
 
     void SetCloudValues()
@@ -1113,6 +1122,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         activeComposer!.GetSwitch("far-clouds").On = pendingFarClouds;
         activeComposer.GetSwitch("far-weather").On = pendingCloudFill;
         activeComposer.GetSwitch("cloud-shadows").On = pendingCloudShadows;
+        activeComposer.GetSwitch("rain-shafts").On = pendingRainShafts;
     }
 
     void OnPlantDetailChanged(bool on)
@@ -2345,6 +2355,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             pendingFarClouds = false;
             pendingCloudFill = true;
             pendingCloudShadows = true;
+            pendingRainShafts = true;
             SetCloudValues();
             return true;
         }
@@ -2453,7 +2464,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         saved = true;
         worldGen.Save(pendingWorldGen.Normalize(ServerWorldGenMaxRadius()));
         collector.Save(pendingAllCores);
-        clouds.Save(pendingFarClouds, pendingCloudFill, pendingCloudShadows);
+        clouds.Save(pendingFarClouds, pendingCloudFill, pendingCloudShadows, pendingRainShafts);
         save(pendingThresholds, pendingAutomatic, pendingFarCap, pendingLoadWhilePaused,
             pendingVisuals, pendingTaa, pendingSilhouettes.Normalize(), pendingTargetPixels);
         if (embedded)

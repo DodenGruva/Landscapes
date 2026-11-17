@@ -207,10 +207,11 @@ public static class SettingsWindowChecks
                 && dialog.Contains("\"far-clouds\"", StringComparison.Ordinal)
                 && dialog.Contains("\"far-weather\"", StringComparison.Ordinal)
                 && dialog.Contains("\"cloud-shadows\"", StringComparison.Ordinal)
-                && dialog.Contains("clouds.Save(pendingFarClouds, pendingCloudFill, pendingCloudShadows);", StringComparison.Ordinal)
+                && dialog.Contains("\"rain-shafts\"", StringComparison.Ordinal)
+                && dialog.Contains("clouds.Save(pendingFarClouds, pendingCloudFill, pendingCloudShadows, pendingRainShafts);", StringComparison.Ordinal)
                 && VintageHorizonsConfigDialog.DeveloperGroupNamed("Clouds") == 5
                 && VintageHorizonsConfigDialog.TabNamed("clouds") == VintageHorizonsConfigDialog.TabNamed("developer"),
-            "Developer > Clouds holds the three Far Clouds switches, saved together; .dlconfig clouds opens it");
+            "Developer > Clouds holds the Far Clouds switches and rain shafts, saved together; .dlconfig clouds opens it");
         c.True(dialog.Contains("if (shownTab == DeveloperTab && developerGroup != PlantsGroup)", StringComparison.Ordinal),
             "Defaults on Developer > Plants resets the plants, not the Farseer look dials");
 

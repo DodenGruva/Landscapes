@@ -44,6 +44,7 @@ public static class Program
         ("pure", "engine map gate", EngineMapGateChecks.Run),
         ("pure", "far clouds", FarCloudsChecks.Run),
         ("pure", "far climate", FarClimateChecks.Run),
+        ("pure", "rain shafts", FarRainChecks.Run),
         ("fixture", "far cloud shadows", FarCloudShadowChecks.Run),
         ("fixture", "all-cores collector setting", GameCollectorChecks.Run),
         ("fixture", "mod identity and rename", ModIdentityChecks.Run),
