@@ -6276,3 +6276,106 @@ plane showed, and canopies read as stepped squares (owner, dev.38).
 edge, or tile boundaries up a stack open a seam (dev.39). Flat tops stay whole.
 
 **Found:** 2026-11-03, Session 125.
+
+### G346 - A client has no weather where it holds no map region
+
+**Trigger:** anything that reads the game's weather far from the player, such as a bigger cloud grid.
+
+**Trap:** `WeatherSystemBase.getOrCreateWeatherSimForRegion` returns null where the client has no map region and the reader
+substitutes `dummySim`, whose cloud thickness is 0 and whose patterns never began. The client holds only the regions the
+server sent with chunks (plus a ring it has loaded), so Far Clouds' 5,000-block grid was empty past about 1 km.
+
+**Safer action:** supply far weather yourself (decision 83) and far climate from the server (decision 84); test a far-weather
+change on tiles whose region is not held.
+
+**Found:** 2026-11-16, Session 126 (sub-agent finding, confirmed in decompiled 1.22.7).
+
+### G347 - A world remembers `/weather setprecip`
+
+**Trigger:** "no rain anywhere", or a far-weather status that counts 0 rainy tiles.
+
+**Trap:** the server saves the precipitation override with the world (`overrideprecipitation`) and sends it to clients; it
+lasts until `/weather setprecipa`. While set, `GetRainCloudness` returns the override everywhere, so there are no rain
+fronts, near or far. The weather GUI's slider issues a burst of `setprecip` commands.
+
+**Safer action:** read `server-audit.log` for `/weather setprecip` before suspecting the code; `.dlclouds` names a fixed
+precipitation.
+
+**Found:** 2026-11-17, Session 126.
+
+### G348 - A dither keyed to screen pixels stays on the screen
+
+**Trigger:** a ray march that offsets each pixel's samples by a hash of `gl_FragCoord`, to trade banding for grain.
+
+**Trap:** the grain is fixed to the screen, so it stays put while the world moves behind it: a splotchy shimmer over the seam
+fog once its cost was cut, and a pattern "that stays with my screen" over rain shafts that copied it (owner, dev.10). At
+half resolution the grain is larger.
+
+**Safer action:** no screen-keyed offset (decision 85; a check guards both shaders): evenly spaced samples, enough of them,
+so a shortfall is smooth bands that belong to the world.
+
+**Found:** 2026-11-17, Session 126.
+
+### G349 - `long.MinValue` as "never" overflows
+
+**Trigger:** a timer that starts at `long.MinValue` and tests `now - last >= interval`.
+
+**Trap:** `now - long.MinValue` overflows to a negative number, so the test is never true and the work never starts; rain
+shafts showed "working out where it rains" for good (dev.8).
+
+**Safer action:** a nullable last time, or a separate "never ran" flag; test the first call at time zero.
+
+**Found:** 2026-11-17, Session 126.
+
+### G350 - The game's cloud map is drawn after opaque terrain, nearest-filtered
+
+**Trigger:** reading `CloudRendererMap.TextureMap` from this mod's passes.
+
+**Trap:** the game renders it at OIT order 0.3. Opaque-stage readers see the previous frame's image, so its placement must
+come from the values that drew it (`committedState.CenterTilePos`, the wind offset), not from `offset`, which is relative to
+last frame's player; passes at or after OIT 0.3 see this frame's. The texture is NEAREST for the game's own `texelFetch`.
+
+**Safer action:** opaque readers use the stored placement, AfterOIT readers re-read it; read it linearly through a GL sampler
+object bound to the unit, never by changing the texture's own parameters.
+
+**Found:** 2026-11-16..17, Session 126.
+
+### G351 - Watersheds makes climate with its own generator and lock
+
+**Trigger:** reproducing a region's climate map on the server.
+
+**Trap:** with Watersheds loaded, regions come from `WatershedsGenMaps.OnMapRegionGen`, which runs its own `climateGen` under
+`lock(climateGen)` (the base game's layer only when another mod patches it); the base game's `GenMaps` never locks its
+`climateGen`, so it needs `EngineMapGate`. Both apply story locations' forced climate afterwards, with
+`TerraGenConfig.landformMapPadding` as the pad, not the climate map's own padding of 2.
+
+**Safer action:** use the loaded generator's `climateGen` under the lock its own region generation takes, apply forced climate
+as it does, and trust the result only once it reproduces held regions exactly (decision 84).
+
+**Found:** 2026-11-17, Session 126.
+
+### G352 - The client's own temperature reading is truncated
+
+**Trigger:** comparing or storing raw climate from another source beside what the client reads itself.
+
+**Trap:** the client stores `DescaleTemperature(GetScaledAdjustedTemperatureFloatClient(t, 0))`, and the descale truncates,
+so a raw byte can come back one lower. Its region reads also come from either the cached `BiLerpColorMap` or
+`GetColorLerpedCorrectly`, which can differ by one.
+
+**Safer action:** store a foreign temperature through the same round trip (`LodClimateFeed.ClientTemperature`), and never
+let a foreign value replace one the client read itself.
+
+**Found:** 2026-11-17, Session 126.
+
+### G353 - Distant rain must be judged in on-screen pixels, against a bright sky
+
+**Trigger:** tuning anything meant to read as rain from kilometres away.
+
+**Trap:** a 7-block streak is under a pixel past about 1 km and averages into mist; columns that fill half the area overlap
+along a long line of sight into one veil; a colour taken from the daytime fog colour is near white, and a half see-through
+dark veil over sky reads light grey. dev.9-dev.11 each fixed one of these and the owner still saw mist (dev.12 unplayed).
+
+**Safer action:** size features for their distance on screen, keep columns sparse with clear gaps, judge colour and opacity
+together over the sky, and compare with the owner's paired shots of the same storm far off and from inside it.
+
+**Found:** 2026-11-17, Session 126.

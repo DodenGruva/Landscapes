@@ -8,6 +8,19 @@ first.
 
 ## [Unreleased]
 
+## [0.5.3-dev.12] - 2026-11-17
+
+Test build, not released (Session 126). Rain shafts are still being tuned.
+
+- **Far Clouds** (Developer > Clouds, `.dlclouds`, off by default): the game's own volumetric clouds reach 5,000 blocks, over distant terrain, instead of four times your view distance.
+- **Far weather:** where the game has no weather (land the server has not sent), far clouds follow the land's climate: the game's own rain fronts, and a weather type per region from its climate. `.dlclouds fill local` copies your own weather instead; `fill off` leaves that sky empty.
+- **Cloud shadows** on distant cached ground and water, as dark as a vanilla shadow at most, fading out toward vanilla terrain, at low sun and at night; independent of the game's shadow setting. `.dlclouds shadows`.
+- **Far climate from the server:** a server with the mod answers the real climate of regions a client lacks, from its own regions or, once checked against them, the world's climate generator (Watersheds supported). Distant terrain colours, snow lines and far clouds follow the real land. `.dlclouds climate`.
+- **Rain shafts** under distant rain clouds (`.dlclouds rain`, Developer > Clouds), on with Far Clouds. Still being tuned.
+- **Seam fog:** the splotchy shimmer that stayed on the screen while the view moved is gone (its march no longer offsets each pixel by a screen-keyed amount).
+- **Fixed:** Defaults on Developer > Plants reset the Farseer look dials instead of the plant switches.
+- `.dlclouds` says when a world's saved `/weather setprecip` makes rain the same everywhere.
+
 ## [0.5.2] - 2026-11-03
 
 **Trees and plants in the distance, lights at night, measured presets, and a smoother picture on NVIDIA

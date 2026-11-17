@@ -4,7 +4,10 @@
 
 ## Start here
 
-Read [Session 125](sessions/SESSION_125.md), then [Session 124](sessions/SESSION_124.md). **0.5.2-dev.52**
+Read [Session 126](sessions/SESSION_126.md) first: **0.5.3-dev.12** (`2bd6e1d`) is the last test build, with Far
+Clouds, far weather, cloud shadows, far climate from the server and rain shafts (decisions 82-85); its open work is the
+section "What Session 126 left open" below. Before it, read [Session 125](sessions/SESSION_125.md), then
+[Session 124](sessions/SESSION_124.md). **0.5.2-dev.52**
 (`6395851`) was the last test build, played and accepted on the owner's AMD card and on an NVIDIA RTX 3060 Ti:
 the settings window pass, Dense Leaves with rounded tiles, the NVIDIA read-back stalls removed (decision 81), pictures
 packed with the game's atlas (decision 80) and Finds Stay Visible, on top of Session 124's presets and Farseer coverage;
@@ -28,6 +31,25 @@ login, and made Generate's Settings button unpause the game; it carries Session 
 fast tier passes (27,056 assertions at 0.5.2-dev.52). Session 118 built the ModDB page (private tooling in `notes/moddb/`, G297). The stutter while exploring
 is solved for him by the all-cores garbage collector, an opt-in switch on General (0.4.134, settled
 decision 54), and the game's chunk thread rests when it has nothing to do (0.4.132, settled decision 53).
+
+### What Session 126 left open
+
+- **Rain shafts are unsatisfactory (owner, 2026-11-17).** Continue in a new session from his paired screenshots of one storm
+  far off and from inside vanilla's rain (2026-11-17 14:34-14:53 in `Pictures\Vintagestory`). dev.9 read as a pale mist,
+  dev.10 had a screen-fixed pattern and see-through columns, dev.11 dense but still bright and misty; dev.12 (rain a
+  quarter of the fog colour, columns 640/160 blocks with clear gaps, full height) is unplayed. G353 lists what each round
+  learned. Options not tried: shafts shaped by the game's own cloud cells (the cloud map) instead of a separate noise,
+  darkening by how covered the sky above is, a lighter veil at the foot, and a mock-up in the style of `scripts/fog-mockup`
+  so the look can be judged before a build. Snow is judged 30 blocks above sea level, not at the ground.
+- **Measure rain shafts' cost:** a `.dlhitch` with `.dlclouds rain off` and `on`, a storm in view (40 half-resolution steps).
+- **The seam fog without its dither (dev.12) is unseen in game.** Ask whether the splotchy shimmer is gone and whether
+  smooth bands replaced it; the mock-up only covers full resolution (G348).
+- **Developer > Clouds** has not been seen on screen (four switches and the status text).
+- **Far climate:** unverified on a dedicated server, with a second player, and on a world without Watersheds; the server's
+  minute line in `server-debug.log` says what it generated and matched.
+- **Far Clouds' default (off) and cost on a weaker machine;** the game's cloud thread allocates 22-33 MB/s of `Vec3d` on the
+  200-tile grid (gen0 pauses at most 3 ms on his machine).
+- **The `.dlhzb` wording fix** listed under Session 125 below is still not done.
 
 ### Reported after 0.5.2
 

@@ -28,6 +28,8 @@ Current message types:
 - `AssistSilhouetteTileRequest`
 - `AssistSilhouetteTile`
 - `AssistImportStatus` (0.5.1; sent only to a client that asked)
+- `AssistClimateRequest` (0.5.3; sent only to a server with feature bit 3)
+- `AssistClimateReply` (0.5.3; sent only in answer to a request)
 
 Protobuf fields are append-compatible. Bump the protocol when an existing message or field changes meaning, required sequencing changes, or old peers would interpret a valid exchange incorrectly.
 
@@ -213,6 +215,23 @@ message or field changed meaning:
 - `AssistServerSettings` field 7 `SweepRadiusChunks` is retired: a 0.5.1 server sends 0 because the
   sweep covers all explored land. An older client's diagnostics window then shows "0 chunks"; a 0.5.1
   client shows "all explored land" for 0 and the old square for anything else.
+
+**Append-compatible protocol-1 additions for far climate (0.5.3-dev.6, Session 126).** No existing
+message or field changed meaning:
+- `LodAssist.FeatureFarClimate` = bit 3 of `AssistWelcome.Features`, set when the server can answer; an older
+  server sends 0 and is never asked.
+- `AssistClimateRequest`, client to server, registered after `AssistImportStatus` on both sides: field 1
+  `Regions` (int64 keys, region X in the high half and Z in the low). More than 32 keys, or a client that has
+  not greeted, gets no reply; at most 256 regions wait per player.
+- `AssistClimateReply`, server to client, registered after the request: field 1 `Regions`, 2 `Status` (one
+  byte per region: 0 unknown, 1 known, 2 not yet), 3 `Cells` (128 bytes per known region, in order: raw
+  temperature then raw rainfall for each 64-block cell, X fastest). A reply whose arrays disagree, that names
+  more than 32 regions or a region not asked for, is dropped whole.
+
+**Client config (0.5.3).** `dodenslandscapes.json` gains `FarClouds` (false), `FarCloudsReachBlocks` (5,000),
+`FarCloudsFill` (true), `FarCloudsFillLocal` (false), `FarCloudsShadows` (true), `FarCloudsServerClimate`
+(true) and `FarCloudsRainShafts` (true); an older file reads the defaults. The climate memory's stored
+patches keep their format; a patch now merges stored cells under cells learned before it loaded.
 
 **Server settings file (0.5.1).** `dodenslandscapes-server.json` no longer carries `SweepRadiusChunks`.
 An existing file's value is read once: 0 (the documented off switch) becomes `SweepSavegame: false`,

@@ -3,17 +3,40 @@
 > Tier 2: current state and verification evidence. Historical measurements and development
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
-**Status date:** `2026-11-03`
-**Mod version:** `0.5.2` - the latest release of **Doden's Landscapes** (renamed from Vintage Horizons in 0.4.138; mod id `dodenslandscapes`, `.dl` commands, `[Landscapes]` in chat and log, `DodensLandscapes.dll`), licensed GPL-3.0 only with a Vintage Story exception; the owner-played 0.5.2-dev.52 (`6395851`) renumbered, with the mod page link fixed, promoted on 2026-11-03 (commit `f8043b9`), tagged `v0.5.2` and pushed; fast tier 27,056 assertions, 0 failures on game 1.22.0 and 1.22.7. **0.5.1** was the owner-played 0.5.1-dev.7 renumbered (commit `7959339`, not tagged). 0.5.0 (`2826b2e`, tag `v0.5.0`) was the owner-played 0.4.175. Development builds are numbered `<next release>-dev.N`; promotion to a release number is the owner's call
+**Status date:** `2026-11-17`
+**Mod version:** `0.5.3-dev.12` - the last test build (`2bd6e1d`, Session 126, copy-installed, not pushed; fast tier 27,400 assertions, 0 failures on 1.22.0 and 1.22.7). 0.5.2 is the latest release of **Doden's Landscapes** (renamed from Vintage Horizons in 0.4.138; mod id `dodenslandscapes`, `.dl` commands, `[Landscapes]` in chat and log, `DodensLandscapes.dll`), licensed GPL-3.0 only with a Vintage Story exception; the owner-played 0.5.2-dev.52 (`6395851`) renumbered, with the mod page link fixed, promoted on 2026-11-03 (commit `f8043b9`), tagged `v0.5.2` and pushed; fast tier 27,056 assertions, 0 failures on game 1.22.0 and 1.22.7. **0.5.1** was the owner-played 0.5.1-dev.7 renumbered (commit `7959339`, not tagged). 0.5.0 (`2826b2e`, tag `v0.5.0`) was the owner-played 0.4.175. Development builds are numbered `<next release>-dev.N`; promotion to a release number is the owner's call
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main` (renamed from `codex/water-depth-light` on 2026-10-13); recent checkpoints 0.4.128 `6e1d718`, 0.4.129 `5e4d72c`, 0.4.130 `5fe56a8`, 0.4.131 `bceed3e`, 0.4.132 `92e47ac`, 0.4.133 `f2e47e9`, 0.4.134 `ad6b02b`, 0.4.135 `9951c05`, 0.4.136 `49df945`, 0.4.137 `ed1faa3`, 0.4.138 `346265a`, 0.4.139 `d9c99a9`, 0.4.140 `bbed35b`, 0.4.141 `8f66b6a`, 0.4.142 `f7cc8cd`, 0.4.143 `a0c4633`, 0.4.144 `c23e260`, 0.4.145 `33ce676`, 0.4.146 `934ab3f`, 0.4.147 `789790a`, 0.4.148 `2f1b3ca`, 0.4.149 `dde1c9d`, 0.4.150 `6ac97ef`, 0.4.151 `1b91990`, 0.4.152 `bc5016b`, 0.4.153 `857d24d`, 0.4.154 `39ea1a3`, 0.4.155 `49d7ce5`, 0.4.156 `295c22c`, 0.4.157 `a6e0024`, 0.4.158 `be83144`, 0.4.159 `d947570`, 0.4.160 `f3efb97`, 0.4.161 `a82a1f7`, 0.4.162 `bd12ffe`, 0.4.163 `774e9a4`, 0.4.164 `e057a00`, 0.4.165 `5d0e0b4`, 0.4.166 `e62f602`, 0.4.167 `1e7990e`, 0.4.168 `84bdbb7`, 0.4.169 `09a79e7`, 0.4.170 `0cf3032`, 0.4.171 `7d16b6e`, 0.4.172 `2788609`, 0.4.173 `f91c389`, 0.4.174 `b5c99b7`, 0.4.175 `ff9a083`, 0.5.0 `2826b2e`, 0.5.1-dev.2 `621ac7c`, 0.5.1-dev.3 `6b46739`, 0.5.1-dev.4 `102d1e1`, 0.5.1-dev.5 `939af75`, 0.5.1-dev.6 `4421cc3`, 0.5.1-dev.7 `9fa0026`, 0.5.1 `7959339`, 0.5.2-dev.1 `0fc55ef`, 0.5.2-dev.2 `ccd72be`, 0.5.2-dev.3 `07f1aed`, 0.5.2-dev.4 `8216b6f`, 0.5.2-dev.5 `21730b3`, 0.5.2-dev.6 `e2fb684`, 0.5.2-dev.7 `5b595dd`, 0.5.2-dev.18 `39d14bd`, 0.5.2-dev.19 `a331c86`, 0.5.2-dev.20 `6205660`, 0.5.2-dev.21 `c59e268`, 0.5.2-dev.22 `37cf29d`, 0.5.2-dev.23 `e482117`, 0.5.2-dev.24 `239b0f5`, 0.5.2-dev.25 `6551457`, 0.5.2-dev.26 `ece970d`, 0.5.2-dev.27 `61885d3`, 0.5.2-dev.28 `fa66720`, 0.5.2-dev.29 `7d845ac`, 0.5.2-dev.30 `c20b06f`, 0.5.2-dev.31 `38c0bd1`, 0.5.2-dev.32 `a99b88e`; everything through 0.5.1 pushed to `main` on `DodenGruva/Landscapes` (now public) on 2026-10-22; the history was rewritten to his GitHub no-reply address on 2026-10-13
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
-**Source files:** `167` C# files under `VintageHorizons/src`
-**Assist protocol:** `1`
+**Source files:** `174` C# files under `VintageHorizons/src`
+**Assist protocol:** `1` (feature bit 3 and the append-only far-climate pair since 0.5.3-dev.6)
 **Blob format:** `4`
 **Database schema:** `6` (column fingerprints carry their own rule version, now `2`)
 
 ## Current result
+
+**0.5.3-dev.12, clouds past vanilla's (2026-11-17).** Session 126, dev.1 to dev.12. Copy-installed to both Mods folders,
+not pushed. 27,400 assertions, 0 failures on 1.22.0 and 1.22.7. Blob and schema stay 4/6; protocol 1 gains feature bit 3
+and `AssistClimateRequest`/`AssistClimateReply` (append-only); the client config gains seven `FarClouds*` keys. The owner
+played dev.3, dev.4, dev.6 and dev.8-dev.11; dev.12 is not seen.
+
+- **Far Clouds (decision 82):** the game's own volumetric cloud grid out to 5,000 blocks (`.dlclouds`, Developer > Clouds),
+  off by default. Owner, dev.3: "Clouds look great", no measurable cost; the game's cloud thread allocates 22-33 MB/s of
+  `Vec3d` on the bigger grid, gen0 pauses at most 3 ms, no frame held 10 ms or more.
+- **Far weather (decision 83, G346):** where a client has only dummy weather, rain fronts are the game's own world-wide field
+  fed the climate field's rainfall, and each far region gets a weather pattern with the game's weights. A saved
+  `/weather setprecip` makes rain uniform everywhere (G347); `.dlclouds` says so.
+- **Cloud shadows (decision 85):** on cached ground and water, from the game's cloud map, as dark as vanilla's far shadow,
+  independent of the game's shadow setting (owner). Owner: "pretty good".
+- **Far climate from the server (decision 84, G351-G352):** held regions first, the world's generator once it reproduces
+  them; on his Watersheds world 9 of 9 regions matched, 270 regions answered in about 100 ms of work, and far climate is
+  real under 100% of the far sky.
+- **Rain shafts (decision 85, G348-G349, G353):** columns under distant rain clouds, on with Far Clouds; working since dev.9
+  and without a screen-fixed pattern since dev.11, but the owner still finds them too bright and misty; dev.12 is darker and
+  sparser and unplayed. Their cost is unmeasured.
+- **Seam fog:** its screen-keyed dither, the cause of its splotchy shimmer, is removed (dev.12); the mock-up shows the seam
+  hidden as before (1.0% average and worst) and the same cost; unseen in game.
+- **Fixed:** Defaults on Developer > Plants reset the Farseer look dials.
 
 **0.5.2-dev.52, the settings window, Dense Leaves and the NVIDIA stalls (2026-11-03).** Session 125, dev.33 to dev.52.
 Copy-installed to both Mods folders, not pushed. 27,056 assertions, 0 failures on 1.22.0 and 1.22.7. Compatibility numbers
@@ -1286,8 +1309,9 @@ It covers:
 
 ## Next work
 
-Begin with [Session 125](dev/sessions/SESSION_125.md) and the top of [TODO](dev/TODO.md). 0.5.2 is released and pushed;
-what comes next is the owner's call.
+Begin with [Session 126](dev/sessions/SESSION_126.md) and the top of [TODO](dev/TODO.md). 0.5.2 is released and pushed;
+0.5.3-dev.12 is the last test build. The owner will continue the rain shafts in a new session (TODO, "What Session 126
+left open"); everything else below is still open and the owner's call.
 
 1. **Publishing, on the owner's calls:** 0.5.2 is the latest release, tagged `v0.5.2` and pushed to the public
    `DodenGruva/Landscapes` on 2026-11-03; the owner uploads the zip and the changelog's [0.5.2] entry to ModDB

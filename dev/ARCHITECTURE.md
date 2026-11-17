@@ -873,6 +873,30 @@ live until the exact replacement persistence revision is acknowledged.
     the cull pass's live counters read results back from the card, and on NVIDIA each read held the frame 14-19 ms even
     when fenced (G342). They run only while `.dlhzb on` asks for the measurement (`DepthPyramidClassifying`,
     `CountersWanted`); the pyramid itself stays on for culling. A new GPU-to-CPU read follows the same rule.
+82. **Far Clouds extends the game's own clouds** (owner, 2026-11-16; 0.5.3-dev.1). A prefix on
+    `CloudRendererMap.InitCloudTiles` builds the game's volumetric grid out to a requested reach under the game's 200-tile
+    cap (5,000 blocks); the mod never calls it, and a live change sets the game's own `requireTileRebuild`, consumed while
+    the cloud thread is idle. Off by default, Developer > Clouds and `.dlclouds`. Rejected: a second cloud layer, which would
+    need its own seam with the game's clouds.
+83. **Far weather follows the game's rules fed the land's climate** (2026-11-16..17; 0.5.3-dev.2-dev.3). Where the client
+    has only dummy weather (G346): rain cloud is the game's world-wide `GetRainCloudness` with the climate field's rainfall
+    (a `LoadLerp` postfix), and each far region gets a weather pattern drawn with the game's `getWeight` per 3x3 group and
+    7.5-hour epoch, as one stand-in simulation per pattern swapped into the cloud pass's own reader on its own thread only
+    (`FarCloudFill`). Large methods are hooked, never the small shared getters (G262). `fill local` keeps copying the
+    player's weather for comparison.
+84. **Far climate comes from the server's own regions first** (2026-11-17; 0.5.3-dev.6). The server answers a region a
+    client lacks from its held map region, otherwise from the world's climate generator with forced climate, but only once
+    that generator has reproduced held regions exactly (at least three, four matches per mismatch; G351). Generation runs on
+    its own thread under the generator's lock; packets and map regions stay on the main thread. The client writes a cell
+    only where it cannot read the region itself and does not hold the cell, only into a patch the store has answered for,
+    and stores temperature as it reads its own (G352). Feature bit 3; requests of at most 32 regions, 256 queued per player.
+    Rejected: Algernon's `SampleColumn` as the source (far more work, climate read at a distorted position).
+85. **Cloud shadows and rain shafts read the game's cloud map; no march keys a dither to the screen** (owner, 2026-11-17;
+    0.5.3-dev.4, dev.8-dev.12). Shadows: `1 - exp(-opacity * slab path)` along the light, as dark as vanilla's far block
+    shadow at most, faded across the seam band, independent of the game's shadow setting (owner). Rain shafts: an AfterOIT
+    half-resolution march at 0.95 under the cloud map, rebuilt with the seam fog's depth-aware upsample, skipped while no tile
+    has rain; their look is still being tuned (G353). Neither the shafts nor the seam fog offsets samples by a hash of the
+    pixel's screen position (G348), and a check keeps it out.
 
 ## Concurrency invariants
 
