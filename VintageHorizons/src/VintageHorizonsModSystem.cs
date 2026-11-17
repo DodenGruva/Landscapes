@@ -441,6 +441,46 @@ public partial class VintageHorizonsModSystem : ModSystem
     string CloudsStatus() => FarClouds.Describe(capi) + " " + FarClimateStatus()
         + " " + (renderer?.RainShaftsStatus ?? "rain shafts: no terrain renderer") + ".";
 
+    /// <summary>
+    /// `.dlclouds here`: the rain where the player stands, as the game has it and as the far weather
+    /// works it out. The game holds the climate here, so a difference between the two names which part
+    /// of the far rain is wrong: the rule (game rainfall through our rule disagrees with the game's own
+    /// precipitation) or the far climate (our rainfall disagrees with the game's).
+    /// </summary>
+    string RainHereStatus()
+    {
+        EntityPlayer? player = capi.World?.Player?.Entity;
+        Vintagestory.GameContent.WeatherSystemClient? weather = capi.ModLoader.GetModSystem<Vintagestory.GameContent.WeatherSystemClient>();
+        if (player == null || weather == null) return "no world or weather yet";
+        int x = (int)Math.Floor(player.Pos.X);
+        int z = (int)Math.Floor(player.Pos.Z);
+        int sea = capi.World!.SeaLevel;
+        double days = capi.World.Calendar.TotalDays;
+        var at = new BlockPos(x, sea, z);
+        ClimateCondition? land = capi.World.BlockAccessor.GetClimateAt(at, EnumGetClimateMode.WorldGenValues);
+        ClimateCondition? now = capi.World.BlockAccessor.GetClimateAt(at, EnumGetClimateMode.NowValues);
+        if (land == null || now == null) return "the game has no climate here yet";
+        var scratch = new ClimateCondition();
+        float gameRule = FarRainTable.Precipitation(FarWeatherPick.RainCloudness(weather, scratch, land.Rainfall, x, z, days));
+        string text = $"Rain here: the game's land rainfall {land.Rainfall:0.00}, precipitation now {now.Rainfall:0.00}; "
+            + $"the far-weather rule on the game's rainfall gives {gameRule:0.00}";
+        if (CloudClimateSnapshot.Current is { } snapshot)
+        {
+            snapshot.At(x, z, out _, out float rawRainfall, out bool real);
+            float ours = FarWeatherPick.GameRainfall(rawRainfall, sea);
+            float oursRain = FarRainTable.Precipitation(FarWeatherPick.RainCloudness(weather, scratch, ours, x, z, days));
+            text += $"; far climate rainfall {ours:0.00} ({(real ? "a real answer" : "spread from the nearest known")}), "
+                + $"which gives {oursRain:0.00}";
+        }
+        else
+        {
+            text += "; no far climate yet";
+        }
+        float? table = renderer?.RainTableAt(player.Pos.X, player.Pos.Z);
+        text += table is float shown ? $"; the rain shafts' table holds {shown:0.00}." : "; the rain shafts have no table yet.";
+        return text;
+    }
+
     string FarClimateStatus() =>
         !config.FarCloudsServerClimate ? "Far climate from the server off."
         : assist?.FarClimateAvailable != true
@@ -4834,7 +4874,8 @@ public partial class VintageHorizonsModSystem : ModSystem
             .WithDescription("Far Clouds: the game's volumetric clouds reach further, over distant "
                 + "terrain. No argument reports it. on | off | a reach in blocks ("
                 + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | shadows on|off | rain on|off | climate on|off | fill on|local|off "
-                + "(where the game has no weather: on follows the land's climate, local copies yours). Saved.")
+                + "(where the game has no weather: on follows the land's climate, local copies yours) | here (the rain where "
+                + "you stand, the game's against the far weather's; logged). Saved.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("value"),
                       capi.ChatCommands.Parsers.OptionalWord("fill"))
             .HandleWith(args =>
@@ -4844,9 +4885,16 @@ public partial class VintageHorizonsModSystem : ModSystem
                 if (value == "" || (!FarClouds.Installed && value != "climate"))
                     return TextCommandResult.Success("[Landscapes] " + CloudsStatus());
 
+                if (value == "here")
+                {
+                    string here = "[Landscapes] " + RainHereStatus();
+                    Mod.Logger.Notification(here);
+                    return TextCommandResult.Success(here);
+                }
+
                 if (value == "rain")
                 {
-                    string rain = args.Parsers[1].IsMissing ? "" : ((string)args[1]).ToLowerInvariant();
+                    string rain =args.Parsers[1].IsMissing ? "" : ((string)args[1]).ToLowerInvariant();
                     if (rain != "on" && rain != "off")
                         return TextCommandResult.Success("[Landscapes] use .dlclouds rain on or .dlclouds rain off.");
                     config.FarCloudsRainShafts = rain == "on";

@@ -9,23 +9,21 @@
 //
 // The medium lives below the cloud base and above the ground the ray ends on, from a little past
 // the game's own rain particles out to the cloud grid's edge. Its density is the precipitation
-// times how covered the sky is there, thinned for the first blocks under the cloud base and faded
-// in near the player and out at the grid's edge.
+// times how thick the cloud above is, so the rain hangs from the clouds' own shapes and starts at
+// their base; faded in near the player and out at the grid's edge.
 //
-// Seen from kilometres away, rain is dark columns, not mist (owner, dev.9-dev.11 screenshots). A
-// coarse world-anchored cell pattern, 640 and 160 blocks across, gathers the rain into a few
-// separate columns with clear gaps; columns that filled half the area merged into one veil along a
-// line of sight kilometres long (dev.10-dev.11). Inside a column, striations
-// 28 blocks across, stretched 420 blocks along the fall and leaning with the wind, scroll down so
-// the column reads as falling rain at a distance where a finer grain would average away. Rain is a
-// dark slate grey from the fog colour; snow is paler and its grain softer.
+// The look is a soft grey curtain the land shows through (owner, 2026-11-17, from Ghostchunks'
+// storm beside ours): about two thirds of the cloud base's brightness, neutral grey, at most most
+// of the way opaque across a whole storm. dev.10-dev.12 cut the rain into separate columns with a
+// 640/160-block cell pattern and a sharp threshold, and coloured it a quarter of the fog colour:
+// that drew hard-edged dark boxes floating under thin cloud. Now nothing is thresholded: broad
+// folds 160 blocks across vary the curtain softly, and striations 28 blocks across, stretched 420
+// along the fall and leaning with the wind, scroll down so it reads as falling rain. Thin cloud
+// rains nothing. Snow is paler and its grain softer.
 //
-// Dense, as rain is from inside it: any rain at all is most of the way to full density (vanilla's
-// own rain is near-opaque even when light), and a column's core can hide what is behind it
-// (owner, dev.10). No per-pixel jitter: a dither fixed to screen pixels showed as a pattern that
-// stayed on the screen while the world moved behind it (owner, dev.10; the seam fog's
-// lodsilhouettefogvolume.fsh has the same dither). Samples are evenly spaced along each ray, so a
-// shortfall shows as smooth bands in the world instead of noise on the screen.
+// No per-pixel jitter: a dither fixed to screen pixels showed as a pattern that stayed on the
+// screen while the world moved behind it (owner, dev.10; G348). Samples are evenly spaced along
+// each ray, so a shortfall shows as smooth bands in the world instead of noise on the screen.
 
 uniform sampler2D sceneDepth;
 // RG per 50-block world tile, sampled linearly: precipitation 0-1, then the share that is snow.
@@ -149,8 +147,10 @@ void main()
     float stepLength = (marchEnd - marchStart) / float(steps);
     float rainTableBlocks = rainTileBlocks * rainWidth;
     float cloudMapBlocks = cloudTileBlocks * cloudWidth;
-    vec3 rainColour = rgbaFogIn.rgb * vec3(0.25, 0.27, 0.31);
-    vec3 snowColour = rgbaFogIn.rgb * vec3(0.55, 0.57, 0.60);
+    // Neutral grey from the fog colour, so it dims at dusk and night with everything else.
+    float fogGrey = dot(rgbaFogIn.rgb, vec3(0.299, 0.587, 0.114));
+    vec3 rainColour = mix(rgbaFogIn.rgb, vec3(fogGrey), 0.6) * 0.68;
+    vec3 snowColour = mix(rgbaFogIn.rgb, vec3(fogGrey), 0.4) * 0.88;
     float transmittance = 1.0;
     vec3 colour = vec3(0.0);
     for (int s = 0; s < steps; s++)
@@ -168,30 +168,31 @@ void main()
         float below = cloudLevel + cloud.b * cloudTileBlocks - worldY;
         if (below <= 0.0) continue;
 
-        float covered = smoothstep(0.05, 0.5, cloud.r);
-        float underBase = smoothstep(0.0, 24.0, below);
+        // The game's tile opacity runs 0-2 for ordinary cloud (cloudmap.fsh); rain cloud is
+        // thick, and a thin sheet rains nothing, so a curtain never hangs from clear-looking sky.
+        float covered = smoothstep(0.3, 1.4, cloud.r);
+        float underBase = smoothstep(0.0, 12.0, below);
         float across = length(p.xz);
         float nearFade = smoothstep(shaftStart, shaftStart + shaftFade, across);
         float edgeFade = 1.0 - smoothstep(0.85 * shaftReach, shaftReach, across);
         vec2 world = p.xz + cameraNoiseXZ;
-        float cells = vhRainNoise(vec3(world / 640.0, 0.5)) * 0.7
-            + vhRainNoise(vec3(world / 160.0, 3.5)) * 0.3;
+        float folds = vhRainNoise(vec3(world / 160.0, 3.5));
         float fallen = worldY + rainFall;
         vec2 slanted = world + rainSlant * fallen;
         float streak = vhRainNoise(vec3(slanted.x / 28.0, fallen / 420.0, slanted.y / 28.0));
-        float grain = mix(mix(0.35, 1.65, streak), mix(0.8, 1.2, streak), rain.g);
-        float strength = smoothstep(0.0, 0.3, rain.r);
-        float column = smoothstep(0.62 - 0.08 * strength, 0.68 - 0.08 * strength, cells);
-        float density = shaftStrength * strength * covered * underBase * nearFade * edgeFade
-            * column * grain;
-        float absorbed = 1.0 - exp(-density * 0.02 * stepLength);
+        float grain = mix(0.65, 1.35, folds)
+            * mix(mix(0.5, 1.5, streak), mix(0.85, 1.15, streak), rain.g);
+        float strength = smoothstep(0.0, 0.35, rain.r);
+        float density = shaftStrength * strength * covered * underBase * nearFade * edgeFade * grain;
+        // About 0.6 opaque across 500 blocks of full rain: the land behind a storm shows through.
+        float absorbed = 1.0 - exp(-density * 0.0018 * stepLength);
         colour += transmittance * absorbed * mix(rainColour, snowColour, rain.g);
         transmittance *= 1.0 - absorbed;
         if (transmittance < 0.02) break;
     }
 
     float opacity = 1.0 - transmittance;
-    float alpha = min(opacity, 0.95);
+    float alpha = min(opacity, 0.85);
     if (alpha <= 0.0) return;
     outFog = vec4(colour * (alpha / max(opacity, 0.0001)), alpha);
 }

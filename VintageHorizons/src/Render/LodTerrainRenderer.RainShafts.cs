@@ -27,10 +27,11 @@ public partial class LodTerrainRenderer
     internal const float RainFallBlocksPerSecond = 40f;
 
     /// <summary>
-    /// The shader's noise scales, in blocks: columns 640 and 160 across, striations 28 across and
-    /// 420 along the fall (lodrainshafts.fsh). Every horizontal scale divides the wrap period.
+    /// The shader's noise scales, in blocks: soft folds 160 across, striations 28 across and 420
+    /// along the fall (lodrainshafts.fsh). Every horizontal scale divides the wrap period, which is
+    /// still a whole number of the 640-block cells dev.10-dev.12's columns used.
     /// </summary>
-    internal static readonly float[] RainNoiseScales = { 640f, 160f, 28f };
+    internal static readonly float[] RainNoiseScales = { 160f, 28f };
     internal const float RainNoiseCellBlocks = 640f;
     internal const float RainNoiseFallCellBlocks = 420f;
 
@@ -84,6 +85,16 @@ public partial class LodTerrainRenderer
                 ? $"rain shafts drawing over {table.RainyTiles} rainy tiles (heaviest {table.Heaviest * 100f:0}%)"
                 : "rain shafts drawing";
         }
+    }
+
+    /// <summary>The last table's precipitation at a world position, for `.dlclouds here`; null without one or outside it.</summary>
+    internal float? RainTableAt(double x, double z)
+    {
+        if (rainTable.Latest is not { } table) return null;
+        int i = (int)Math.Floor(x / FarRainTable.TileBlocks) - table.OriginTileX;
+        int j = (int)Math.Floor(z / FarRainTable.TileBlocks) - table.OriginTileZ;
+        if (i < 0 || j < 0 || i >= table.Width || j >= table.Width) return null;
+        return table.Texels[(j * table.Width + i) * 2] / 255f;
     }
 
     void LoadRainShaftShaders()
