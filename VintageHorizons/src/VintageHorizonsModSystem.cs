@@ -287,6 +287,12 @@ public class VintageHorizonsConfig
     public bool FarCloudsFill = true;
 
     /// <summary>
+    /// The fill copies the player's own weather to the far sky (0.5.3-dev.2) instead of following
+    /// the land's climate. Off by default; `.dlclouds fill local` and `.dlclouds fill on` switch it.
+    /// </summary>
+    public bool FarCloudsFillLocal;
+
+    /// <summary>
     /// The settings window shows its Developer tab, with every tuning dial. Off by default
     /// (owner, 2026-10-19); the dials' values stay in force whether or not it is shown.
     /// </summary>
@@ -526,7 +532,8 @@ public partial class VintageHorizonsModSystem : ModSystem
 
         // Before LevelFinalize, where the game builds its cloud renderers and first sizes the grid.
         // A game without the members it needs gets one warning and unchanged clouds.
-        FarClouds.Install(Mod.Logger, config.FarClouds, config.FarCloudsReachBlocks, config.FarCloudsFill);
+        FarClouds.Install(Mod.Logger, config.FarClouds, config.FarCloudsReachBlocks,
+            config.FarCloudsFill, config.FarCloudsFillLocal);
 
         // The saved setting applies unless the environment variable has taken a side, which
         // is how the benchmark harness pins one path for a controlled comparison. The
@@ -587,6 +594,12 @@ public partial class VintageHorizonsModSystem : ModSystem
         tickListenerId = capi.Event.RegisterGameTickListener(
             LodHitchActivity.Measured("client tick", OnGameTick), 50);
         capi.Event.RegisterGameTickListener(_ => UpdateImportProgress(), 1000);
+        // Far Clouds' climate for the game's cloud thread: a copy of the terrain climate field,
+        // taken here on the main thread when the field has published a new build.
+        capi.Event.RegisterGameTickListener(_ =>
+        {
+            if (FarClouds.Enabled) CloudClimateSnapshot.Publish(renderer?.ClimateFieldForClouds);
+        }, 1000);
 
         // On by default while the 1% low is being chased: the owner cannot keep count of
         // hitches by eye, and a report he had to remember to start would miss the ones
@@ -4724,8 +4737,8 @@ public partial class VintageHorizonsModSystem : ModSystem
         capi.ChatCommands.Create("dlclouds")
             .WithDescription("Far Clouds: the game's volumetric clouds reach further, over distant "
                 + "terrain. No argument reports it. on | off | a reach in blocks ("
-                + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | fill on|off "
-                + "(continue the weather around you where the game has none). Saved.")
+                + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | fill on|local|off "
+                + "(where the game has no weather: on follows the land's climate, local copies yours). Saved.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("value"),
                       capi.ChatCommands.Parsers.OptionalWord("fill"))
             .HandleWith(args =>
@@ -4738,11 +4751,16 @@ public partial class VintageHorizonsModSystem : ModSystem
                 if (value == "fill")
                 {
                     string fill = args.Parsers[1].IsMissing ? "" : ((string)args[1]).ToLowerInvariant();
-                    if (fill != "on" && fill != "off")
-                        return TextCommandResult.Success("[Landscapes] use .dlclouds fill on or .dlclouds fill off.");
+                    if (fill != "on" && fill != "off" && fill != "local")
+                        return TextCommandResult.Success("[Landscapes] use .dlclouds fill on (far weather follows "
+                            + "the land), .dlclouds fill local (copies your own weather) or .dlclouds fill off.");
                     // No rebuild: the game's next cloud pass jumps every tile to its new target.
-                    FarClouds.SetFill(capi, fill == "on");
+                    // Off keeps the chosen mode for the next "on".
+                    bool local = fill == "local"
+                        || (fill == "off" && FarCloudFill.CurrentMode == FarCloudFill.Mode.Local);
+                    FarClouds.SetFill(capi, fill != "off", local);
                     config.FarCloudsFill = FarCloudFill.On;
+                    config.FarCloudsFillLocal = FarCloudFill.CurrentMode == FarCloudFill.Mode.Local;
                     SaveConfig();
                     string fillReply = "[Landscapes] " + FarClouds.Describe(capi);
                     Mod.Logger.Notification(fillReply);
@@ -4757,7 +4775,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                     reach = FarClouds.ClampReach(blocks);
                 else
                     return TextCommandResult.Success(
-                        "[Landscapes] use .dlclouds on, .dlclouds off, .dlclouds <blocks> or .dlclouds fill on|off.");
+                        "[Landscapes] use .dlclouds on, .dlclouds off, .dlclouds <blocks> or .dlclouds fill on|local|off.");
 
                 FarClouds.Apply(capi, on, reach);
                 config.FarClouds = FarClouds.Enabled;

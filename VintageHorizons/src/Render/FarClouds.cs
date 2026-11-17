@@ -88,7 +88,7 @@ internal static class FarClouds
     /// Installs the hook for this client's lifetime, with the saved settings. False, having said
     /// why in the log, when this game's clouds are not the ones this build knows.
     /// </summary>
-    internal static bool Install(ILogger log, bool on, int reach, bool fill = true)
+    internal static bool Install(ILogger log, bool on, int reach, bool fill = true, bool fillLocal = false)
     {
         lock (gate)
         {
@@ -96,7 +96,7 @@ internal static class FarClouds
             reachBlocks = ClampReach(reach);
             if (patched != null)
             {
-                FarCloudFill.Install(log, fill, tileLengthField!);
+                FarCloudFill.Install(log, fill, fillLocal, tileLengthField!);
                 return true;
             }
 
@@ -134,7 +134,7 @@ internal static class FarClouds
             log.Detail("[Landscapes] Far Clouds hook installed, {0}, reach {1} blocks.",
                 on ? "on" : "off", reachBlocks);
             // Optional: a game without the fill's members keeps Far Clouds and says so once.
-            FarCloudFill.Install(log, fill, tileLengthField!);
+            FarCloudFill.Install(log, fill, fillLocal, tileLengthField!);
             return true;
         }
     }
@@ -226,9 +226,9 @@ internal static class FarClouds
         if (changed && Installed) RequestRebuild(capi);
     }
 
-    /// <summary>Switches the far-weather fill; no rebuild, the next cloud pass shows it. Main thread only.</summary>
-    internal static void SetFill(ICoreClientAPI capi, bool on) =>
-        FarCloudFill.SetOn(on, Installed ? FindMap(capi) : null);
+    /// <summary>Switches the far-weather fill and its mode; no rebuild, the next cloud pass shows it. Main thread only.</summary>
+    internal static void SetFill(ICoreClientAPI capi, bool on, bool local) =>
+        FarCloudFill.Set(on, local, Installed ? FindMap(capi) : null);
 
     static void RequestRebuild(ICoreClientAPI capi)
     {

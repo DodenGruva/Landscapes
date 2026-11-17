@@ -1958,6 +1958,9 @@ public partial class LodTerrainRenderer : IRenderer
     /// spread rather than drawing an edge.
     /// </summary>
     readonly LodClimateField climateField = new(128);
+
+    /// <summary>The published climate field, for Far Clouds to copy on this thread (<see cref="CloudClimateSnapshot"/>). Read only.</summary>
+    internal LodClimateField ClimateFieldForClouds => climateField;
     readonly LodClimateMapPages climatePages = new();
     readonly LodSeasonMapPages seasonPages = new();
 
