@@ -79,7 +79,13 @@ public static class FarRainChecks
         double period = LodTerrainRenderer.RainNoiseWrapBlocks;
         c.Near(5.0, LodTerrainRenderer.RainWrap(-period + 5, period), 1e-9, "a negative coordinate wraps onto the period");
         c.Near(5.0, LodTerrainRenderer.RainWrap(3 * period + 5, period), 1e-9, "and a large one too");
-        c.Eq(0.0, period % LodTerrainRenderer.RainNoiseCellBlocks, "the camera wraps on whole noise cells");
+        c.True(LodTerrainRenderer.RainNoiseScales.All(scale => period % scale == 0),
+            "the camera wraps on whole cells of every noise scale");
+        string shader = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets",
+            "dodenslandscapes", "shaders", "lodrainshafts.fsh"));
+        c.True(LodTerrainRenderer.RainNoiseScales.All(scale => shader.Contains($"/ {scale:0}.0", StringComparison.Ordinal))
+                && shader.Contains($"/ {LodTerrainRenderer.RainNoiseFallCellBlocks:0}.0", StringComparison.Ordinal),
+            "and those are the scales the shader uses");
         c.Eq(0f, LodTerrainRenderer.RainFallWrapBlocks % LodTerrainRenderer.RainNoiseFallCellBlocks,
             "and the fall on whole cells");
     }

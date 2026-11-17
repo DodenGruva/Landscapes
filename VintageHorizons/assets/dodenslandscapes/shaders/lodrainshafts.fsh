@@ -10,9 +10,14 @@
 // The medium lives below the cloud base and above the ground the ray ends on, from a little past
 // the game's own rain particles out to the cloud grid's edge. Its density is the precipitation
 // times how covered the sky is there, thinned for the first blocks under the cloud base and faded
-// in near the player and out at the grid's edge. A world-anchored value noise, stretched along the
-// fall and leaning with the wind, scrolls down through it so the veil reads as falling rain; snow
-// takes a paler colour and a softer grain.
+// in near the player and out at the grid's edge.
+//
+// Seen from kilometres away, rain is dark columns, not mist (owner, dev.9 screenshots). A coarse
+// world-anchored cell pattern, 224 and 56 blocks across, gathers the rain into separate columns with
+// nearly clear gaps between them; heavier rain fills more of the area. Inside a column, striations
+// 28 blocks across, stretched 420 blocks along the fall and leaning with the wind, scroll down so
+// the column reads as falling rain at a distance where a finer grain would average away. Rain is a
+// dark slate grey from the fog colour; snow is paler and its grain softer.
 
 uniform sampler2D sceneDepth;
 // RG per 50-block world tile, sampled linearly: precipitation 0-1, then the share that is snow.
@@ -129,13 +134,13 @@ void main()
     }
     if (marchEnd <= marchStart) return;
 
-    const int steps = 16;
+    const int steps = 24;
     float stepLength = (marchEnd - marchStart) / float(steps);
     float jitter = vhRainHash(vec3(gl_FragCoord.xy, 0.37));
     float rainTableBlocks = rainTileBlocks * rainWidth;
     float cloudMapBlocks = cloudTileBlocks * cloudWidth;
-    vec3 rainColour = rgbaFogIn.rgb * 0.66;
-    vec3 snowColour = rgbaFogIn.rgb * 0.92 + vec3(0.04) * clamp(dayLight, 0.0, 1.0);
+    vec3 rainColour = rgbaFogIn.rgb * vec3(0.40, 0.43, 0.49);
+    vec3 snowColour = rgbaFogIn.rgb * 0.82 + vec3(0.03) * clamp(dayLight, 0.0, 1.0);
     float transmittance = 1.0;
     vec3 colour = vec3(0.0);
     for (int s = 0; s < steps; s++)
@@ -157,19 +162,24 @@ void main()
         float underBase = smoothstep(0.0, 24.0, below);
         float nearFade = smoothstep(shaftStart, shaftStart + shaftFade, t);
         float edgeFade = 1.0 - smoothstep(0.85 * shaftReach, shaftReach, t);
+        vec2 world = p.xz + cameraNoiseXZ;
+        float cells = vhRainNoise(vec3(world / 224.0, 0.5)) * 0.65
+            + vhRainNoise(vec3(world / 56.0, 3.5)) * 0.35;
+        float column = smoothstep(0.60 - 0.25 * rain.r, 0.74 - 0.25 * rain.r, cells);
         float fallen = worldY + rainFall;
-        vec2 anchored = p.xz + cameraNoiseXZ + rainSlant * fallen;
-        float streak = vhRainNoise(vec3(anchored.x / 7.0, fallen / 90.0, anchored.y / 7.0));
-        float grain = mix(mix(0.45, 1.55, streak), mix(0.85, 1.15, streak), rain.g);
-        float density = shaftStrength * rain.r * covered * underBase * nearFade * edgeFade * grain;
-        float absorbed = 1.0 - exp(-density * 0.0016 * stepLength);
+        vec2 slanted = world + rainSlant * fallen;
+        float streak = vhRainNoise(vec3(slanted.x / 28.0, fallen / 420.0, slanted.y / 28.0));
+        float grain = mix(mix(0.35, 1.65, streak), mix(0.8, 1.2, streak), rain.g);
+        float density = shaftStrength * rain.r * covered * underBase * nearFade * edgeFade
+            * (0.06 + 0.94 * column) * grain;
+        float absorbed = 1.0 - exp(-density * 0.005 * stepLength);
         colour += transmittance * absorbed * mix(rainColour, snowColour, rain.g);
         transmittance *= 1.0 - absorbed;
         if (transmittance < 0.02) break;
     }
 
     float opacity = 1.0 - transmittance;
-    float alpha = min(opacity, 0.75);
+    float alpha = min(opacity, 0.85);
     if (alpha <= 0.0) return;
     outFog = vec4(colour * (alpha / max(opacity, 0.0001)), alpha);
 }

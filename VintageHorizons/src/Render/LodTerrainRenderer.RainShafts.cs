@@ -26,16 +26,20 @@ public partial class LodTerrainRenderer
     /// <summary>Blocks the streaks fall per second.</summary>
     internal const float RainFallBlocksPerSecond = 40f;
 
-    /// <summary>The streak noise's cells: 7 blocks across, 90 blocks tall.</summary>
-    internal const float RainNoiseCellBlocks = 7f;
-    internal const float RainNoiseFallCellBlocks = 90f;
+    /// <summary>
+    /// The shader's noise scales, in blocks: columns 224 and 56 across, striations 28 across and
+    /// 420 along the fall (lodrainshafts.fsh). Every horizontal scale divides the wrap period.
+    /// </summary>
+    internal static readonly float[] RainNoiseScales = { 224f, 56f, 28f };
+    internal const float RainNoiseCellBlocks = 224f;
+    internal const float RainNoiseFallCellBlocks = 420f;
 
     /// <summary>
     /// The camera position and the fall are wrapped on whole numbers of noise cells, so the shader's
     /// coordinates stay small and the streaks jump only once in this many blocks.
     /// </summary>
-    internal const double RainNoiseWrapBlocks = RainNoiseCellBlocks * 1024;
-    internal const float RainFallWrapBlocks = RainNoiseFallCellBlocks * 1024;
+    internal const double RainNoiseWrapBlocks = RainNoiseCellBlocks * 32;
+    internal const float RainFallWrapBlocks = RainNoiseFallCellBlocks * 256;
 
     /// <summary>Shafts begin past the game's own rain particles (about 30 blocks around the player).</summary>
     internal const float RainShaftStartBlocks = 96f;
