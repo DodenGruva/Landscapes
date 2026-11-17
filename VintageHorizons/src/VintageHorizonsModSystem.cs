@@ -3851,15 +3851,42 @@ public partial class VintageHorizonsModSystem : ModSystem
             config.ShowDeveloperOptions = on;
             SaveConfig();
         });
+        var clouds = new CloudTuning(
+            FarClouds.Installed ? FarClouds.Enabled : config.FarClouds,
+            FarCloudFill.Installed ? FarCloudFill.On : config.FarCloudsFill,
+            config.FarCloudsShadows,
+            () => "[Landscapes] " + FarClouds.Describe(capi),
+            SaveCloudSettings);
         return requestRecompose != null && requestClose != null
             ? new VintageHorizonsConfigDialog(
                 capi, thresholds, automaticThresholds, automatic, farCap,
                 loadWhilePaused, CurrentVisualSettings(), vanilla, detail, taaTuning, silhouetteTuning, worldGen,
-                collector, developerOptions, requestRecompose, requestClose, ApplyGuiConfig)
+                collector, developerOptions, clouds, requestRecompose, requestClose, ApplyGuiConfig)
             : new VintageHorizonsConfigDialog(
                 capi, thresholds, automaticThresholds, automatic, farCap,
                 loadWhilePaused, CurrentVisualSettings(), vanilla, detail, taaTuning, silhouetteTuning, worldGen,
-                collector, developerOptions, ApplyGuiConfig);
+                collector, developerOptions, clouds, ApplyGuiConfig);
+    }
+
+    /// <summary>
+    /// Developer > Clouds' Save: the same changes `.dlclouds on|off`, `fill on|off` and `shadows on|off`
+    /// make, applied at once and saved. A switch that does not change asks the game for nothing, so
+    /// an untouched group neither rebuilds the cloud grid nor snaps its tiles. Without the hook
+    /// (a game version it does not know) only the saved settings change.
+    /// </summary>
+    void SaveCloudSettings(bool farClouds, bool fill, bool shadows)
+    {
+        if (FarClouds.Installed)
+        {
+            FarClouds.Apply(capi, farClouds, FarClouds.ReachBlocks);
+            if (FarCloudFill.Installed && fill != FarCloudFill.On)
+                FarClouds.SetFill(capi, fill, FarCloudFill.CurrentMode == FarCloudFill.Mode.Local);
+        }
+        FarCloudShadows.Set(shadows);
+        config.FarClouds = FarClouds.Installed ? FarClouds.Enabled : farClouds;
+        config.FarCloudsFill = FarCloudFill.Installed ? FarCloudFill.On : fill;
+        config.FarCloudsShadows = shadows;
+        SaveConfig();
     }
 
     LodWorldGenPreferences ConfiguredWorldGenPreferences()

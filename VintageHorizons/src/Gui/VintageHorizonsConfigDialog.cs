@@ -39,6 +39,13 @@ internal sealed record CollectorTuning(bool Initial, Func<bool> InEffect, Func<b
 internal sealed record DeveloperOptionsTuning(bool Initial, Action<bool> Remember);
 
 /// <summary>
+/// Developer > Clouds (owner, 2026-11-17): Far Clouds, its far-weather fill and its shadows as they
+/// stand when the window opens, what `.dlclouds` would report, and Save, which applies all three.
+/// </summary>
+internal sealed record CloudTuning(bool FarClouds, bool Fill, bool Shadows, Func<string> Status,
+    Action<bool, bool, bool> Save);
+
+/// <summary>
 /// <summary>
 /// One set of coordinates for both the standalone command window and the page embedded in
 /// vanilla Settings. Keeping the row edges here makes clipping a testable rule instead of a
@@ -256,7 +263,8 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     const int SeamFogGroup = 2;
     const int SeamBandGroup = 3;
     const int PlantsGroup = 4;
-    static readonly string[] DeveloperGroupNames = { "Anti-aliasing", "Farseer look", "Seam fog", "Seam band", "Plants" };
+    const int CloudsGroup = 5;
+    static readonly string[] DeveloperGroupNames = { "Anti-aliasing", "Farseer look", "Seam fog", "Seam band", "Plants", "Clouds" };
 
     // The anti-aliasing rows: where each slider starts, how wide it is, and the row pitch.
     const double DialSliderX = VintageHorizonsConfigLayout.DialSliderX;
@@ -293,6 +301,10 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     readonly SilhouetteTuning silhouettes;
     readonly CollectorTuning collector;
     readonly DeveloperOptionsTuning developerOptions;
+    readonly CloudTuning clouds;
+    bool pendingFarClouds;
+    bool pendingCloudFill;
+    bool pendingCloudShadows;
     bool showDeveloper;
     readonly bool embedded;
     readonly Action? requestEmbeddedRecompose;
@@ -347,11 +359,11 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         IReadOnlyList<int> automaticThresholds, bool automatic, int farCap,
         bool loadWhilePaused, LodVisualSettings visuals, VanillaDistanceTuning vanilla,
         DetailTuning detail, TaaTuning taa, SilhouetteTuning silhouettes, WorldGenTuning worldGen,
-        CollectorTuning collector, DeveloperOptionsTuning developerOptions,
+        CollectorTuning collector, DeveloperOptionsTuning developerOptions, CloudTuning clouds,
         Action<int[], bool, int, bool, LodVisualSettings, LodTaaDials,
             LodSilhouetteSettings, float> save)
         : this(capi, thresholds, automaticThresholds, automatic, farCap, loadWhilePaused,
-            visuals, vanilla, detail, taa, silhouettes, worldGen, collector, developerOptions, false,
+            visuals, vanilla, detail, taa, silhouettes, worldGen, collector, developerOptions, clouds, false,
             null, null, save)
     {
         ComposeDialog();
@@ -365,12 +377,12 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         IReadOnlyList<int> automaticThresholds, bool automatic, int farCap,
         bool loadWhilePaused, LodVisualSettings visuals, VanillaDistanceTuning vanilla,
         DetailTuning detail, TaaTuning taa, SilhouetteTuning silhouettes, WorldGenTuning worldGen,
-        CollectorTuning collector, DeveloperOptionsTuning developerOptions,
+        CollectorTuning collector, DeveloperOptionsTuning developerOptions, CloudTuning clouds,
         Action requestRecompose, Action requestClose,
         Action<int[], bool, int, bool, LodVisualSettings, LodTaaDials,
             LodSilhouetteSettings, float> save)
         : this(capi, thresholds, automaticThresholds, automatic, farCap, loadWhilePaused,
-            visuals, vanilla, detail, taa, silhouettes, worldGen, collector, developerOptions, true,
+            visuals, vanilla, detail, taa, silhouettes, worldGen, collector, developerOptions, clouds, true,
             requestRecompose, requestClose, save)
     {
     }
@@ -379,7 +391,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         IReadOnlyList<int> automaticThresholds, bool automatic, int farCap,
         bool loadWhilePaused, LodVisualSettings visuals, VanillaDistanceTuning vanilla,
         DetailTuning detail, TaaTuning taa, SilhouetteTuning silhouettes, WorldGenTuning worldGen,
-        CollectorTuning collector, DeveloperOptionsTuning developerOptions, bool embedded,
+        CollectorTuning collector, DeveloperOptionsTuning developerOptions, CloudTuning clouds, bool embedded,
         Action? requestRecompose, Action? requestClose,
         Action<int[], bool, int, bool, LodVisualSettings, LodTaaDials,
             LodSilhouetteSettings, float> save) : base(capi)
@@ -393,6 +405,10 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         this.worldGen = worldGen;
         this.collector = collector;
         this.developerOptions = developerOptions;
+        this.clouds = clouds;
+        pendingFarClouds = clouds.FarClouds;
+        pendingCloudFill = clouds.Fill;
+        pendingCloudShadows = clouds.Shadows;
         showDeveloper = developerOptions.Initial;
         pendingAllCores = collector.Initial;
         vanillaViewDistance = Math.Clamp(vanilla.Initial,
@@ -852,6 +868,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     {
         "general" or "farseer" or "performance" => GeneralTab,
         "plants" or "plant" or "leaves" => DeveloperTab,
+        "clouds" or "cloud" => DeveloperTab,
         "generate" => GenerateTab,
         "developer" or "dev" or "antialiasing" or "anti-aliasing" or "aa" => DeveloperTab,
         _ => null,
@@ -861,6 +878,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     internal static int? DeveloperGroupNamed(string name) => name.Trim().ToLowerInvariant() switch
     {
         "plants" or "plant" or "leaves" => PlantsGroup,
+        "clouds" or "cloud" => CloudsGroup,
         "antialiasing" or "anti-aliasing" or "aa" => AntiAliasingGroup,
         _ => null,
     };
@@ -1056,6 +1074,45 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             .SetSelectedIndex(Array.IndexOf(LeafShapes, pendingVisuals.LeafShape));
         activeComposer.GetDynamicText("leaf-shape-note")
             .SetNewText(LeafShapeNote(pendingVisuals.LeafShape), false, true, false);
+    }
+
+    const string FarCloudsTip =
+        "The game's own volumetric clouds reach 5,000 blocks out, over distant terrain, instead of "
+        + "four times your view distance. Only in the game's volumetric cloud mode. (.dlclouds)";
+
+    const string FarWeatherTip =
+        "Where the game has no weather, past the land the server has sent, far clouds follow the "
+        + "land's climate: rain fronts are the game's own, and each region gets a weather type from "
+        + "its climate. Off leaves that sky empty. Needs Far Clouds. (.dlclouds fill)";
+
+    const string CloudShadowsTip =
+        "Distant cached ground and water darken under the clouds above them: at most as dark as a "
+        + "vanilla shadow, fading out toward vanilla terrain, at low sun and at night. Independent "
+        + "of the game's own shadow setting. Needs Far Clouds. (.dlclouds shadows)";
+
+    /// <summary>
+    /// Developer > Clouds (owner, 2026-11-17): the three switches down the left column, and below
+    /// them what <c>.dlclouds</c> reports, as it stood when the group was opened.
+    /// </summary>
+    void ComposeCloudSwitches(GuiComposer composer)
+    {
+        double y = VintageHorizonsConfigLayout.DialRowsY;
+        AddToggle(composer, 0, y, "far-clouds", "Far Clouds", "", FarCloudsTip,
+            on => pendingFarClouds = on);
+        AddToggle(composer, 0, y + RowHeight, "far-weather", "Far weather", "", FarWeatherTip,
+            on => pendingCloudFill = on);
+        AddToggle(composer, 0, y + 2 * RowHeight, "cloud-shadows", "Cloud shadows", "", CloudShadowsTip,
+            on => pendingCloudShadows = on);
+        composer.AddStaticText(clouds.Status(), CairoFont.WhiteSmallText(),
+            ElementBounds.Fixed(Margin, Y(y + 3 * RowHeight + 24), Width - 2 * Margin, 150));
+    }
+
+    void SetCloudValues()
+    {
+        if (!ShowingGroup(CloudsGroup)) return;
+        activeComposer!.GetSwitch("far-clouds").On = pendingFarClouds;
+        activeComposer.GetSwitch("far-weather").On = pendingCloudFill;
+        activeComposer.GetSwitch("cloud-shadows").On = pendingCloudShadows;
     }
 
     void OnPlantDetailChanged(bool on)
@@ -1358,12 +1415,15 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             "developer-groups");
         composer.AddStaticText(developerGroup == PlantsGroup
                 ? "Each plant feature on its own, under Plant Detail on General. Save applies them, Defaults resets this group."
+                : developerGroup == CloudsGroup
+                ? "The game's own clouds over distant terrain, and their shadows. Save applies them, Defaults resets this group."
                 : "Tuning dials. Changes show at once: Save keeps them, Cancel puts them back, Defaults resets this group.",
             CairoFont.WhiteSmallText(), ElementBounds.Fixed(Margin, Y(78), Width - 2 * Margin, 22));
 
         if (developerGroup == AntiAliasingGroup) ComposeAntiAliasingDials(composer);
         else if (developerGroup == SeamBandGroup) ComposeSeamBandDials(composer);
         else if (developerGroup == PlantsGroup) ComposePlantDials(composer);
+        else if (developerGroup == CloudsGroup) ComposeCloudSwitches(composer);
         else ComposeSilhouetteDials(composer, developerGroup == SeamFogGroup);
     }
 
@@ -1536,6 +1596,11 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         if (developerGroup == PlantsGroup)
         {
             SetPlantValues();
+            return;
+        }
+        if (developerGroup == CloudsGroup)
+        {
+            SetCloudValues();
             return;
         }
         if (developerGroup == AntiAliasingGroup)
@@ -2274,7 +2339,17 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     /// </summary>
     bool OnDefaults()
     {
-        if (shownTab == DeveloperTab)
+        if (shownTab == DeveloperTab && developerGroup == CloudsGroup)
+        {
+            // What a fresh install has: Far Clouds off, its fill and shadows on for when it is on.
+            pendingFarClouds = false;
+            pendingCloudFill = true;
+            pendingCloudShadows = true;
+            SetCloudValues();
+            return true;
+        }
+
+        if (shownTab == DeveloperTab && developerGroup != PlantsGroup)
         {
             if (developerGroup == AntiAliasingGroup)
             {
@@ -2378,6 +2453,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         saved = true;
         worldGen.Save(pendingWorldGen.Normalize(ServerWorldGenMaxRadius()));
         collector.Save(pendingAllCores);
+        clouds.Save(pendingFarClouds, pendingCloudFill, pendingCloudShadows);
         save(pendingThresholds, pendingAutomatic, pendingFarCap, pendingLoadWhilePaused,
             pendingVisuals, pendingTaa, pendingSilhouettes.Normalize(), pendingTargetPixels);
         if (embedded)

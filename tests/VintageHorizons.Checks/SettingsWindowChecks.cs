@@ -198,8 +198,21 @@ public static class SettingsWindowChecks
             "Farseer stays Low and the seam fog says Varies, its cost following how much fog is on screen (owner)");
         c.True(dialog.Contains("\"Plant Detail\", \"Low\", PlantDetailTip, OnPlantDetailChanged", StringComparison.Ordinal)
                 && dialog.Contains("else if (developerGroup == PlantsGroup) ComposePlantDials(composer);", StringComparison.Ordinal)
-                && dialog.Contains("\"Seam band\", \"Plants\" }", StringComparison.Ordinal),
+                && dialog.Contains("\"Seam band\", \"Plants\", \"Clouds\" }", StringComparison.Ordinal),
             "Plant Detail is on General and each plant feature under Developer > Plants (owner, 2026-11-03)");
+
+        // Owner, 2026-11-17: Far Clouds, its far weather and its shadows are switches under Developer > Clouds,
+        // and the shadows do not follow the game's own shadow setting.
+        c.True(dialog.Contains("else if (developerGroup == CloudsGroup) ComposeCloudSwitches(composer);", StringComparison.Ordinal)
+                && dialog.Contains("\"far-clouds\"", StringComparison.Ordinal)
+                && dialog.Contains("\"far-weather\"", StringComparison.Ordinal)
+                && dialog.Contains("\"cloud-shadows\"", StringComparison.Ordinal)
+                && dialog.Contains("clouds.Save(pendingFarClouds, pendingCloudFill, pendingCloudShadows);", StringComparison.Ordinal)
+                && VintageHorizonsConfigDialog.DeveloperGroupNamed("Clouds") == 5
+                && VintageHorizonsConfigDialog.TabNamed("clouds") == VintageHorizonsConfigDialog.TabNamed("developer"),
+            "Developer > Clouds holds the three Far Clouds switches, saved together; .dlconfig clouds opens it");
+        c.True(dialog.Contains("if (shownTab == DeveloperTab && developerGroup != PlantsGroup)", StringComparison.Ordinal),
+            "Defaults on Developer > Plants resets the plants, not the Farseer look dials");
 
         // An open drop-down list lies over rows whose tips showed through it (owner, 2026-11-03).
         c.True(!dialog.Contains(".AddHoverText(", StringComparison.Ordinal)
