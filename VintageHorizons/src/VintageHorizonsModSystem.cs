@@ -274,6 +274,13 @@ public class VintageHorizonsConfig
     public bool AllCoresGarbageCollection;
 
     /// <summary>
+    /// Far Clouds: the game builds its volumetric cloud grid out to this many blocks each way
+    /// (<see cref="Render.FarClouds"/>). Off by default: its cost is unmeasured. `.dlclouds` writes both.
+    /// </summary>
+    public bool FarClouds;
+    public int FarCloudsReachBlocks = Render.FarClouds.DefaultReachBlocks;
+
+    /// <summary>
     /// The settings window shows its Developer tab, with every tuning dial. Off by default
     /// (owner, 2026-10-19); the dials' values stay in force whether or not it is shown.
     /// </summary>
@@ -510,6 +517,10 @@ public partial class VintageHorizonsModSystem : ModSystem
             horizonEffects.Dispose();
             horizonEffects = null;
         }
+
+        // Before LevelFinalize, where the game builds its cloud renderers and first sizes the grid.
+        // A game without the members it needs gets one warning and unchanged clouds.
+        FarClouds.Install(Mod.Logger, config.FarClouds, config.FarCloudsReachBlocks);
 
         // The saved setting applies unless the environment variable has taken a side, which
         // is how the benchmark harness pins one path for a controlled comparison. The
@@ -4704,6 +4715,37 @@ public partial class VintageHorizonsModSystem : ModSystem
                 return TextCommandResult.Success("[Landscapes] stand-in fix " + state + ".");
             });
 
+        capi.ChatCommands.Create("dlclouds")
+            .WithDescription("Far Clouds: the game's volumetric clouds reach further, over distant "
+                + "terrain. No argument reports it. on | off | a reach in blocks ("
+                + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + "). Saved.")
+            .WithArgs(capi.ChatCommands.Parsers.OptionalWord("value"))
+            .HandleWith(args =>
+            {
+                string value = args.Parsers[0].IsMissing ? "" : ((string)args[0]).ToLowerInvariant();
+                // Not installed, nothing is changed or saved: the reply says why.
+                if (value == "" || !FarClouds.Installed)
+                    return TextCommandResult.Success("[Landscapes] " + FarClouds.Describe(capi));
+
+                bool on = FarClouds.Enabled;
+                int reach = FarClouds.ReachBlocks;
+                if (value == "on" || value == "off") on = value == "on";
+                else if (int.TryParse(value, System.Globalization.NumberStyles.Integer,
+                             System.Globalization.CultureInfo.InvariantCulture, out int blocks))
+                    reach = FarClouds.ClampReach(blocks);
+                else
+                    return TextCommandResult.Success(
+                        "[Landscapes] use .dlclouds on, .dlclouds off or .dlclouds <blocks>.");
+
+                FarClouds.Apply(capi, on, reach);
+                config.FarClouds = FarClouds.Enabled;
+                config.FarCloudsReachBlocks = FarClouds.ReachBlocks;
+                SaveConfig();
+                string reply = "[Landscapes] " + FarClouds.Describe(capi);
+                Mod.Logger.Notification(reply);
+                return TextCommandResult.Success(reply);
+            });
+
         capi.ChatCommands.Create("dltexture")
             .WithDescription("Draw distant ground with the game's own block textures inside the "
                 + "blending band, instead of one flat colour per block. "
@@ -6298,6 +6340,7 @@ public partial class VintageHorizonsModSystem : ModSystem
 
         // Stops the storage writer before the connection it writes through.
         Quietly(() => horizonEffects?.Dispose());
+        Quietly(() => FarClouds.Uninstall(Mod.Logger));
         Quietly(() => pipeline?.Dispose());
         Quietly(() =>
         {

@@ -42,6 +42,7 @@ public static class Program
         ("pure", "hitch recorder", HitchRecorderChecks.Run),
         ("pure", "chunk thread rest", ChunkThreadRestChecks.Run),
         ("pure", "engine map gate", EngineMapGateChecks.Run),
+        ("pure", "far clouds", FarCloudsChecks.Run),
         ("fixture", "all-cores collector setting", GameCollectorChecks.Run),
         ("fixture", "mod identity and rename", ModIdentityChecks.Run),
         ("runtime", "allocation sampler", AllocationSamplerChecks.Run),
