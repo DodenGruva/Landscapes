@@ -78,6 +78,9 @@ internal static class FarCloudFill
     /// <summary>What the cloud thread keeps between passes. Replaced, never mutated, by the main thread.</summary>
     static FillState? state;
 
+    /// <summary>The weather system the last pass ran with, for the status line; written by the cloud thread.</summary>
+    static volatile WeatherSystemBase? lastWeather;
+
     /// <summary>The state of the pass running on this thread; null on every other thread.</summary>
     [ThreadStatic] static FillState? active;
 
@@ -365,7 +368,8 @@ internal static class FarCloudFill
         string text = $"fill {mode}; last pass continued {s.Continued} tiles";
         if (climate)
         {
-            text += $", {s.Types} weather types in the far sky, {s.Rainy} far tiles with rain cloud. ";
+            text += $", {s.Types} weather types in the far sky, {s.Rainy} far tiles with rain cloud";
+            text += FixedPrecipitationNote(lastWeather?.OverridePrecipitation) + ". ";
             text += CloudClimateSnapshot.Current is { } snap
                 ? $"Far climate from the terrain climate field: real under {Percent(s.RealClimate, s.Continued)} of continued tiles, "
                     + $"{snap.KnownCells} of {snap.Cells} field cells known, the rest spread from the nearest known"
@@ -373,6 +377,17 @@ internal static class FarCloudFill
         }
         return text;
     }
+
+    /// <summary>
+    /// A world's `/weather setprecip` value is saved with it and lasts until `/weather setprecipa`. While
+    /// it is set the game's rain cloud is the same everywhere, near and far, so there are no rain fronts
+    /// to see; the status says so rather than leave it looking like a fault.
+    /// </summary>
+    internal static string FixedPrecipitationNote(float? overridePrecipitation) =>
+        overridePrecipitation is not float fixedTo ? ""
+        : $" (precipitation is fixed at {fixedTo.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)} by "
+            + "/weather setprecip, so rain cloud is the same everywhere and there are no rain fronts; "
+            + "/weather setprecipa lets the weather choose again)";
 
     static string Percent(int part, int whole) => whole <= 0 ? "0%" : $"{100.0 * part / whole:0}%";
 
@@ -392,6 +407,7 @@ internal static class FarCloudFill
                 return;
             }
 
+            lastWeather = ws;
             if (s.Begin(reader, ws, center, lengthRef!(__instance),
                     localPatterns: localMode || !PatternsAvailable, rain: !localMode && RainAvailable))
                 active = s;

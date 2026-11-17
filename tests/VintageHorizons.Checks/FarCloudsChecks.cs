@@ -29,6 +29,7 @@ public static class FarCloudsChecks
         PickFollowsTheGameWeights(c);
         PickIsDeterministicByGroupAndEpoch(c);
         RainMatchesTheGameClimateEvent(c);
+        FarRainThroughTheHooks(c);
         SnapshotReadsTheFieldsCells(c);
         RainReusesTheStoredValueOnReusePasses(c);
         StandInsRunTheGameCode(c);
@@ -491,6 +492,66 @@ public static class FarCloudsChecks
         b.Roll(0, 9);
         c.Eq(a.Source.State.nowbaseOpaqueness, b.Source.State.nowbaseOpaqueness, "a roll is repeatable for the same pattern and epoch");
         c.Eq(a.Source.State.ActiveUntilTotalHours, b.Source.State.ActiveUntilTotalHours, "including its duration");
+    }
+
+    /// <summary>
+    /// The whole far-rain path as the cloud pass runs it: the fill's hooks installed, a pass marked
+    /// active, and the game's own reader asked for far tiles' adjacent simulations and climate lerp.
+    /// Far tiles must come out with the game's rain cloud for their climate, and some of them rainy.
+    /// </summary>
+    static void FarRainThroughTheHooks(Check c)
+    {
+        var log = new CaptureLogger();
+        WeatherPatternConfig[] configs = GameWeatherConfigs();
+        WeatherSystemBase ws = FixtureWeather(configs, null);
+        ws.dummySim = Dummy();
+        LodClimateField field = FieldWithClimate(16, (_, _) => true);
+        CloudClimateSnapshot.Clear();
+        CloudClimateSnapshot.Publish(field);
+        var reader = new WeatherDataReaderPreLoad(ws.api, ws);
+        var state = new FarCloudFill.FillState();
+        FieldInfo active = typeof(FarCloudFill).GetField("active", BindingFlags.NonPublic | BindingFlags.Static)!;
+        FarClouds.Install(log, on: true, reach: 5000, fill: true);
+        int rainy = 0, tiles = 0, differing = 0;
+        string? failure = null;
+        try
+        {
+            state.Begin(reader, ws, new Vec3i(0, 0, 0), 40, localPatterns: false, rain: true);
+            state.Reader = reader;
+            active.SetValue(null, state);
+            for (int x = -2000; x <= 2000; x += 250)
+            {
+                for (int z = -2000; z <= 2000; z += 250)
+                {
+                    var pos = new Vec3d(x, FixtureSeaLevel, z);
+                    reader.LoadAdjacentSims(pos);
+                    reader.LoadLerp(pos);
+                    float ours = reader.lerpRainCloudOverlay;
+                    CloudClimateSnapshot.Current!.At(x, z, out _, out float raw, out _);
+                    float game = GameRainCloudOverlay(ws, (int)raw, x, FixtureSeaLevel, z, 1234.5 / 24);
+                    tiles++;
+                    if (ours > 0) rainy++;
+                    if (Math.Abs(ours - game) > 1e-6f) differing++;
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            failure = e.ToString();
+        }
+        finally
+        {
+            active.SetValue(null, null);
+            FarClouds.Uninstall(log);
+            CloudClimateSnapshot.Clear();
+        }
+        c.True(failure == null, "far tiles run through the hooked reader" + (failure == null ? "" : ": " + failure));
+        c.True(FarCloudFill.Failed == false, "and the fill did not stop itself");
+        c.Eq(0, differing, $"every far tile gets the game's rain cloud for its climate ({tiles} tiles)");
+        c.True(rainy > 0, $"and some far tiles are rainy ({rainy} of {tiles})");
+        c.Eq("", FarCloudFill.FixedPrecipitationNote(null), "the status adds nothing while the weather chooses the rain");
+        c.True(FarCloudFill.FixedPrecipitationNote(-1f).Contains("fixed at -1 by /weather setprecip", StringComparison.Ordinal),
+            "and says so when a saved setprecip fixes it");
     }
 
     static void ClimateModeReplacesDummies(Check c)
