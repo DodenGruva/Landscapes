@@ -88,13 +88,17 @@ internal static class FarClouds
     /// Installs the hook for this client's lifetime, with the saved settings. False, having said
     /// why in the log, when this game's clouds are not the ones this build knows.
     /// </summary>
-    internal static bool Install(ILogger log, bool on, int reach)
+    internal static bool Install(ILogger log, bool on, int reach, bool fill = true)
     {
         lock (gate)
         {
             enabled = on;
             reachBlocks = ClampReach(reach);
-            if (patched != null) return true;
+            if (patched != null)
+            {
+                FarCloudFill.Install(log, fill, tileLengthField!);
+                return true;
+            }
 
             if (!Resolve(out MethodInfo? target, out string? reason))
             {
@@ -129,6 +133,8 @@ internal static class FarClouds
             Volatile.Write(ref patched, target);
             log.Detail("[Landscapes] Far Clouds hook installed, {0}, reach {1} blocks.",
                 on ? "on" : "off", reachBlocks);
+            // Optional: a game without the fill's members keeps Far Clouds and says so once.
+            FarCloudFill.Install(log, fill, tileLengthField!);
             return true;
         }
     }
@@ -138,6 +144,7 @@ internal static class FarClouds
     {
         lock (gate)
         {
+            FarCloudFill.Uninstall();
             MethodInfo? target = patched;
             if (target == null) return;
             try
@@ -219,6 +226,10 @@ internal static class FarClouds
         if (changed && Installed) RequestRebuild(capi);
     }
 
+    /// <summary>Switches the far-weather fill; no rebuild, the next cloud pass shows it. Main thread only.</summary>
+    internal static void SetFill(ICoreClientAPI capi, bool on) =>
+        FarCloudFill.SetOn(on, Installed ? FindMap(capi) : null);
+
     static void RequestRebuild(ICoreClientAPI capi)
     {
         object? map = FindMap(capi);
@@ -239,6 +250,7 @@ internal static class FarClouds
         string request = $"Far Clouds {(enabled ? "on" : "off")}, requested reach {reachBlocks} blocks";
         if (!Installed)
             return $"{request}. Not available on this game version: {NotAvailableReason}.";
+        request += "; far-weather " + FarCloudFill.Describe();
 
         string mode = "unknown";
         if (capi != null)
