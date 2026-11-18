@@ -22,6 +22,34 @@ public static class TerrainShadowChecks
         Wiring(c);
         SteadyLight(c);
         LowSun(c);
+        Haze(c);
+    }
+
+    static void Haze(Check c)
+    {
+        string finish = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes",
+            "shaderincludes", "lodsurfacefinish.fsh"));
+        int haze = finish.IndexOf("terraColor.rgb = mix(terraColor.rgb, vhHazeColour, vhHaze);", StringComparison.Ordinal);
+        int fade = finish.IndexOf("float fade = max(smoothstep(0.75, 1.0, dist), edgeFade);", StringComparison.Ordinal);
+        c.True(haze > 0 && fade > haze,
+            "distance haze is laid on before the far edge fades into Farseer's colour, so that join is unchanged");
+        c.True(finish.Contains("float vhBeyond = length(worldPos.xz) - vhHazeFrom;", StringComparison.Ordinal)
+                && finish.Contains("if (vhBeyond > 0.0)", StringComparison.Ordinal),
+            "and it starts at nothing at the vanilla edge");
+        string[] uniforms = ["vhHazeStrength", "vhHazeDistance", "vhHazeFrom", "vhHazeColour"];
+        foreach ((string variant, HashSet<string> names) in FarCloudShadowChecks.UniformsByProgram())
+            foreach (string uniform in uniforms)
+                c.True(names.Contains(uniform), $"{variant} declares {uniform}");
+        string renderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render", "LodTerrainRenderer.cs"));
+        foreach (string uniform in uniforms)
+            c.True(renderer.Contains($"prog.Uniform(\"{uniform}\"", StringComparison.Ordinal), $"the frame uniforms hand over {uniform}");
+        CloudLook look = new CloudLook(0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.9f, 9f);
+        CloudLook cloudsReset = look.WithCloudDefaults(), hazeReset = look.WithHazeDefaults();
+        c.True(cloudsReset.HazeStrength == 0.9f && cloudsReset.ShadowDepth == CloudLook.Default.ShadowDepth
+                && hazeReset.HazeStrength == CloudLook.Default.HazeStrength && hazeReset.ShadowDepth == 0.1f,
+            "Defaults on Clouds leaves the haze alone, and Defaults on Haze leaves the clouds alone");
+        c.True(look with { HazeDistanceKm = 0f } is { } tooShort && tooShort.Normalize().HazeDistanceKm == 0.5f,
+            "the haze distance never falls below half a kilometre");
     }
 
     /// <summary>A modifier with only an ambient colour and scene brightness, at the given weights.</summary>

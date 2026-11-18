@@ -276,6 +276,27 @@
     if (!translucent && waterGroundMurk == 1)
         terraColor.rgb = applyUnderwaterEffects(terraColor.rgb, groundMurk);
 
+    // Distance haze (dev.20; owner: "a haze effect to LOD that increases with distance, so things in
+    // front of each other will look closer"). Zero at the vanilla edge, so the seam is untouched, and
+    // growing as 1 - exp(-distance / vhHazeDistance) beyond it toward vhHazeStrength: the air a ray
+    // crosses. Thinner when that air is high: the mean of the camera's and the ground's height above
+    // sea level, falling off over 400 blocks, so from a peak the far valleys still haze while a
+    // flight over the clouds sees further. In the seam fog's steady colour, which follows the time
+    // of day and only part of the weather where the player stands, so haze and fog bank agree. Before
+    // the far edge's fade below, which still ends in Farseer's colour, so there is no line there.
+    if (vhHazeStrength > 0.0)
+    {
+        float vhBeyond = length(worldPos.xz) - vhHazeFrom;
+        if (vhBeyond > 0.0)
+        {
+            float vhCameraY = yLevel - worldPos.y;
+            float vhAirY = max(0.0, 0.5 * (yLevel + vhCameraY) - float(silhouetteSeaLevel));
+            float vhThin = exp(-vhAirY / 400.0);
+            float vhHaze = vhHazeStrength * (1.0 - exp(-vhBeyond * vhThin / vhHazeDistance));
+            terraColor.rgb = mix(terraColor.rgb, vhHazeColour, vhHaze);
+        }
+    }
+
     // Dissolve both the far edge of the cache and the edges of the explored area
     // into the sky, so neither ends in a visible wall.
     float fade = max(smoothstep(0.75, 1.0, dist), edgeFade);

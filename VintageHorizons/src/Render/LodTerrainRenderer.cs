@@ -641,6 +641,17 @@ public partial class LodTerrainRenderer : IRenderer
     /// </summary>
     readonly Vec3f steadyAmbient = new();
     float steadyShadowIntensity;
+
+    /// <summary>
+    /// Distance haze (dev.20; owner: "a haze effect to LOD that increases with distance, so things in
+    /// front of each other will look closer"): how far toward the haze colour the horizon goes, 0 off,
+    /// and the distance past the vanilla edge at which it has reached about two thirds of that.
+    /// Its colour is the seam fog's steady fog colour, worked out once a frame.
+    /// </summary>
+    public float HazeStrength { get; set; } = Render.CloudLook.Default.HazeStrength;
+    public float HazeDistanceBlocks { get; set; } = Render.CloudLook.Default.HazeDistanceKm * 1000f;
+    readonly Vec4f hazeColour = new();
+    readonly Vec3f hazeRgb = new();
     internal const float SteadyLightBlendBlocks = 512f;
 
     /// <summary>Small terrain shadows' finer map, level 0 only (dev.18).</summary>
@@ -5935,6 +5946,8 @@ public partial class LodTerrainRenderer : IRenderer
         cloudShadow = Render.FarCloudShadows.Read(capi, camPos);
         // Distant terrain's light without the player's own weather (dev.19), once a frame.
         LodSteadyFogColour.SteadyAmbient(capi.Ambient.Base, capi.Ambient.CurrentModifiers, steadyAmbient);
+        LodSteadyFogColour.Blend(capi.Ambient.Base, capi.Ambient.CurrentModifiers, LodSteadyFogColour.LocalShare, hazeColour);
+        hazeRgb.Set(hazeColour.X, hazeColour.Y, hazeColour.Z);
         steadyShadowIntensity = LodSteadyFogColour.SteadyShadowIntensity(capi.World.Calendar.SunPosition.Y,
             capi.World.Calendar.MoonPosition.Y, capi.World.Calendar.MoonPhaseBrightness);
         // Terrain shadows' height map: follow the camera, then send a few changed rows. Its
@@ -6372,6 +6385,11 @@ public partial class LodTerrainRenderer : IRenderer
         prog.Uniform("vhSteadyShadowIntensity", steadyShadowIntensity);
         prog.Uniform("vhSteadyFrom", viewDistance);
         prog.Uniform("vhSteadySpan", SteadyLightBlendBlocks);
+        // Distance haze (dev.20): from the vanilla edge outward, in the seam fog's steady colour.
+        prog.Uniform("vhHazeStrength", HazeStrength);
+        prog.Uniform("vhHazeDistance", Math.Max(1f, HazeDistanceBlocks));
+        prog.Uniform("vhHazeFrom", viewDistance);
+        prog.Uniform("vhHazeColour", hazeRgb);
         // 1 is exactly what the shader assumed before this correction, so the switch needs
         // no branch of its own on the GPU side.
         float sunLevel = LightSunLevel ? SunLightLevel() : 1f;

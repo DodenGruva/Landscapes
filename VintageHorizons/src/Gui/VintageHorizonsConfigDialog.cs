@@ -267,7 +267,8 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     const int SeamBandGroup = 3;
     const int PlantsGroup = 4;
     const int CloudsGroup = 5;
-    static readonly string[] DeveloperGroupNames = { "Anti-aliasing", "Farseer look", "Seam fog", "Seam band", "Plants", "Clouds" };
+    const int HazeGroup = 6;
+    static readonly string[] DeveloperGroupNames = { "Anti-aliasing", "Farseer look", "Seam fog", "Seam band", "Plants", "Clouds", "Haze" };
 
     // The anti-aliasing rows: where each slider starts, how wide it is, and the row pitch.
     const double DialSliderX = VintageHorizonsConfigLayout.DialSliderX;
@@ -876,6 +877,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         "general" or "farseer" or "performance" => GeneralTab,
         "plants" or "plant" or "leaves" => DeveloperTab,
         "clouds" or "cloud" => DeveloperTab,
+        "haze" => DeveloperTab,
         "generate" => GenerateTab,
         "developer" or "dev" or "antialiasing" or "anti-aliasing" or "aa" => DeveloperTab,
         _ => null,
@@ -886,6 +888,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     {
         "plants" or "plant" or "leaves" => PlantsGroup,
         "clouds" or "cloud" => CloudsGroup,
+        "haze" => HazeGroup,
         "antialiasing" or "anti-aliasing" or "aa" => AntiAliasingGroup,
         _ => null,
     };
@@ -1102,9 +1105,65 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         + "the game's own rain out to the edge of the clouds. They follow the game's rain fronts. "
         + "Needs Far Clouds. (.dlclouds rain)";
 
-    /// <summary>One dial of the clouds' look: a whole-percent slider over one <see cref="CloudLook"/> number.</summary>
+    /// <summary>
+    /// One dial of the clouds' look: a whole-percent slider over one <see cref="CloudLook"/> number
+    /// (the number times 100), from <paramref name="Min"/> to <paramref name="Max"/>, shown as a
+    /// percentage unless <paramref name="Label"/> says otherwise.
+    /// </summary>
     sealed record CloudDial(string Key, string Title, string Tip, int Max,
-        Func<CloudLook, float> Read, Func<CloudLook, float, CloudLook> Write);
+        Func<CloudLook, float> Read, Func<CloudLook, float, CloudLook> Write, int Min = 0,
+        Func<int, string>? Label = null);
+
+    /// <summary>Developer > Haze (dev.20): distance haze's two dials.</summary>
+    static readonly CloudDial[] HazeDials =
+    {
+        new("haze-strength", "Distance haze",
+            "How far distant land goes toward the colour of the air at the horizon, so nearer hills stand "
+            + "out in front of further ones. It starts at nothing where vanilla terrain ends, grows with "
+            + "distance and is thinner from high up. In the seam fog's colour. 0% is off. (.dlclouds haze)",
+            100, look => look.HazeStrength, (look, v) => look with { HazeStrength = v }),
+        new("haze-distance", "Haze distance",
+            "How quickly the haze builds: how far past vanilla terrain it reaches about two thirds of its "
+            + "strength. Shorter is hazier, as on a humid day. (.dlclouds hazedistance, in kilometres)",
+            1600, look => look.HazeDistanceKm, (look, v) => look with { HazeDistanceKm = v }, Min: 50,
+            Label: value => string.Create(CultureInfo.InvariantCulture, $"{value / 100f:0.0} km")),
+    };
+
+    void ComposeHazeDials(GuiComposer composer)
+    {
+        double y = VintageHorizonsConfigLayout.DialRowsY;
+        foreach (CloudDial dial in HazeDials)
+        {
+            composer.AddStaticText(dial.Title, CairoFont.WhiteSmallishText(),
+                ElementBounds.Fixed(Margin, Y(y + 3), DialSliderX - Margin - 12, 26));
+            AddTip(composer, dial.Tip, CairoFont.WhiteSmallText(), 380,
+                ElementBounds.Fixed(Margin, Y(y - 2), DialSliderX - Margin - 12, 34), $"tip-{dial.Key}");
+            composer.AddSlider(value => OnCloudDialChanged(dial, value),
+                ElementBounds.Fixed(DialSliderX, Y(y), DialSliderWidth, 30), dial.Key);
+            composer.AddDynamicText(CloudDialLabel(dial), CairoFont.WhiteSmallText(),
+                ElementBounds.Fixed(DialSliderX + DialSliderWidth + 15, Y(y + 4), 110, 22), $"{dial.Key}-label");
+            y += DialRowHeight;
+        }
+    }
+
+    void SetHazeValues()
+    {
+        if (!ShowingGroup(HazeGroup)) return;
+        SetDialValues(HazeDials);
+    }
+
+    void SetDialValues(CloudDial[] dials)
+    {
+        foreach (CloudDial dial in dials)
+        {
+            GuiElementSlider slider = activeComposer!.GetSlider(dial.Key);
+            slider.SetValues(CloudDialPercent(dial, pendingCloudLook), dial.Min, dial.Max, 1);
+            slider.ShowTextWhenResting = false;
+            CloudDial shown = dial;
+            slider.OnSliderTooltip = value => shown.Label?.Invoke(value) ?? $"{value}%";
+            activeComposer.GetDynamicText($"{dial.Key}-label").SetNewText(CloudDialLabel(dial), false, true, false);
+        }
+    }
 
     /// <summary>
     /// Developer > Clouds' dials (owner, 2026-11-17: "any settings, put them on a dial"). Percent of
@@ -1187,14 +1246,18 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
 
     static int CloudDialPercent(CloudDial dial, CloudLook look) => (int)MathF.Round(dial.Read(look) * 100);
 
-    string CloudDialLabel(CloudDial dial) => $"{CloudDialPercent(dial, pendingCloudLook)}%";
+    string CloudDialLabel(CloudDial dial)
+    {
+        int value = CloudDialPercent(dial, pendingCloudLook);
+        return dial.Label?.Invoke(value) ?? $"{value}%";
+    }
 
     /// <summary>The look shows at once as a dial moves; Save keeps it, closing without Save puts it back.</summary>
     bool OnCloudDialChanged(CloudDial dial, int percent)
     {
-        pendingCloudLook = dial.Write(pendingCloudLook, Math.Clamp(percent, 0, dial.Max) / 100f).Normalize();
+        pendingCloudLook = dial.Write(pendingCloudLook, Math.Clamp(percent, dial.Min, dial.Max) / 100f).Normalize();
         clouds.PreviewLook(pendingCloudLook);
-        if (ShowingGroup(CloudsGroup))
+        if (ShowingGroup(CloudsGroup) || ShowingGroup(HazeGroup))
             activeComposer!.GetDynamicText($"{dial.Key}-label").SetNewText(CloudDialLabel(dial), false, true, false);
         return true;
     }
@@ -1206,14 +1269,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         activeComposer.GetSwitch("far-weather").On = pendingCloudFill;
         activeComposer.GetSwitch("cloud-shadows").On = pendingCloudShadows;
         activeComposer.GetSwitch("rain-shafts").On = pendingRainShafts;
-        foreach (CloudDial dial in CloudDials)
-        {
-            GuiElementSlider slider = activeComposer.GetSlider(dial.Key);
-            slider.SetValues(CloudDialPercent(dial, pendingCloudLook), 0, dial.Max, 1);
-            slider.ShowTextWhenResting = false;
-            slider.OnSliderTooltip = value => $"{value}%";
-            activeComposer.GetDynamicText($"{dial.Key}-label").SetNewText(CloudDialLabel(dial), false, true, false);
-        }
+        SetDialValues(CloudDials);
     }
 
     void OnPlantDetailChanged(bool on)
@@ -1525,6 +1581,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         else if (developerGroup == SeamBandGroup) ComposeSeamBandDials(composer);
         else if (developerGroup == PlantsGroup) ComposePlantDials(composer);
         else if (developerGroup == CloudsGroup) ComposeCloudSwitches(composer);
+        else if (developerGroup == HazeGroup) ComposeHazeDials(composer);
         else ComposeSilhouetteDials(composer, developerGroup == SeamFogGroup);
     }
 
@@ -1702,6 +1759,11 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         if (developerGroup == CloudsGroup)
         {
             SetCloudValues();
+            return;
+        }
+        if (developerGroup == HazeGroup)
+        {
+            SetHazeValues();
             return;
         }
         if (developerGroup == AntiAliasingGroup)
@@ -2447,9 +2509,17 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             pendingCloudFill = true;
             pendingCloudShadows = true;
             pendingRainShafts = true;
-            pendingCloudLook = CloudLook.Default;
+            pendingCloudLook = pendingCloudLook.WithCloudDefaults();
             clouds.PreviewLook(pendingCloudLook);
             SetCloudValues();
+            return true;
+        }
+
+        if (shownTab == DeveloperTab && developerGroup == HazeGroup)
+        {
+            pendingCloudLook = pendingCloudLook.WithHazeDefaults();
+            clouds.PreviewLook(pendingCloudLook);
+            SetHazeValues();
             return true;
         }
 

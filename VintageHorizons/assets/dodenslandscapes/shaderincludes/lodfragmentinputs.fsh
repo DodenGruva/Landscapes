@@ -357,6 +357,14 @@ uniform float vhSteadyShadowIntensity;
 uniform float vhSteadyFrom;
 uniform float vhSteadySpan;
 
+// Distance haze (dev.20): from the vanilla edge (vhHazeFrom) outward the ground goes toward
+// vhHazeColour, reaching about two thirds of vhHazeStrength vhHazeDistance blocks further, thinner
+// where the air between is high above sea level. Strength 0 is off.
+uniform float vhHazeStrength;
+uniform float vhHazeDistance;
+uniform float vhHazeFrom;
+uniform vec3 vhHazeColour;
+
 // 1 applies vanilla's daylight brightening, 1 + max(0, shadowIntensity * 2 - 1.66)/1.5.
 // shadowIntensity is the engine's DropShadowIntensity, which is 1 while the sun is high
 // and falls to 0 as it sets, so this is worth 22.7% extra brightness at midday and
