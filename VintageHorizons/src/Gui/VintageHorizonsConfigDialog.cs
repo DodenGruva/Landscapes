@@ -1129,10 +1129,11 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             "How thick the rain is: 100% is the default; higher hides more of what is behind a storm. "
             + "(.dlclouds raindensity)",
             400, look => look.RainDensity, (look, v) => look with { RainDensity = v }),
-        new("rain-edge", "Rain edge softness",
-            "How gradually a curtain's sides fade. Low draws a curtain with clear sides where the cloud "
-            + "and the rain front end; high spreads it into a haze. (.dlclouds rainedge)",
-            100, look => look.RainEdgeSoftness, (look, v) => look with { RainEdgeSoftness = v }),
+        new("rain-clouds", "Rain clouds",
+            "Wherever it rains, the cloud above is built up to a thick, dark rain cloud: 100% the whole way, "
+            + "0% leaves the game's own clouds as they are. Applies near you too. Needs Far Clouds. "
+            + "(.dlclouds rainclouds)",
+            100, look => look.RainClouds, (look, v) => look with { RainClouds = v }),
     };
 
     /// <summary>The cloud group's dial rows are closer than other groups' so the status still fits.</summary>

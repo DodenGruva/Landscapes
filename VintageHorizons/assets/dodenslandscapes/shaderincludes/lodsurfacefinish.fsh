@@ -49,7 +49,10 @@
     float vhCloudBright = 1.0;
     float vhCloudStrength = vhCloudShadowDepth * smoothstep(0.0, 0.15, lightVec.y)
         * smoothstep(0.15, 0.5, dayLight);
-    float vhCloudKeep = 1.0 - vhCloudShadowSeamFade * bandWeight;
+    // Under its own cloud the game dims the whole view, vanilla terrain with it, so near the seam the
+    // shadow also gives way by how solid the cloud over the player is: no hard line at vanilla's
+    // edge then, and full shadows still reach the seam while the player stands in sun.
+    float vhCloudKeep = 1.0 - max(vhCloudShadowSeamFade, vhCloudPlayerCover) * bandWeight;
     if (vhCloudShadowEnabled == 1 && vhCloudStrength > 0.0 && lightVec.y > 0.0 && vhCloudKeep > 0.0)
     {
         float vhCloudLightY = max(lightVec.y, 0.05);

@@ -279,6 +279,8 @@ uniform int vhCloudWidth;
 uniform float vhCloudShadowDepth;
 // How much of it fades out across the seam band toward vanilla, 0-1 (`.dlclouds seamfade`).
 uniform float vhCloudShadowSeamFade;
+// How solid the cloud over the player's own tile is, 0-1 (RainClouds.PlayerCover).
+uniform float vhCloudPlayerCover;
 uniform float blockTextureStrength;
 uniform float blockTextureMipLimit;
 

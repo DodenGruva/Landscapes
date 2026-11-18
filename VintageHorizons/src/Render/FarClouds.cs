@@ -139,6 +139,8 @@ internal static class FarClouds
             FarCloudFill.Install(log, fill, fillLocal, tileLengthField!);
             // Optional too: shadows need only the map's own members.
             FarCloudShadows.Resolve(log);
+            // Optional: rain clouds over every raining tile (0.5.3-dev.16).
+            RainClouds.Install(log, target!.DeclaringType!);
             return true;
         }
     }
@@ -150,6 +152,7 @@ internal static class FarClouds
         {
             FarCloudFill.Uninstall();
             FarCloudShadows.Uninstall();
+            RainClouds.Uninstall();
             MethodInfo? target = patched;
             if (target == null) return;
             try
@@ -259,7 +262,7 @@ internal static class FarClouds
         string request = $"Far Clouds {(enabled ? "on" : "off")}, requested reach {reachBlocks} blocks";
         if (!Installed)
             return $"{request}. Not available on this game version: {NotAvailableReason}.";
-        request += "; far-weather " + FarCloudFill.Describe() + "; " + FarCloudShadows.Describe();
+        request += "; far-weather " + FarCloudFill.Describe() + "; " + FarCloudShadows.Describe() + "; " + RainClouds.Describe();
 
         string mode = "unknown";
         if (capi != null)

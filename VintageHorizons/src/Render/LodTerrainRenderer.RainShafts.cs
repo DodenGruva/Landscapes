@@ -73,14 +73,12 @@ public partial class LodTerrainRenderer
     /// <summary>Set from the config and `.dlclouds rain`.</summary>
     public bool RainShaftsEnabled { get; set; } = true;
 
-    // The look (CloudLook): rain's brightness as a share of the cloud above it, how thick it is, and
-    // how gradually a curtain's sides fade. Set from the config, Developer > Clouds and `.dlclouds`.
+    // The look (CloudLook): rain's brightness as a share of the cloud above it, and how thick it is.
+    // Set from the config, Developer > Clouds and `.dlclouds`.
     float rainTone = CloudLook.Default.RainTone;
     internal float RainTone { get => rainTone; set => rainTone = Math.Clamp(value, 0f, 1.5f); }
     float rainDensity = CloudLook.Default.RainDensity;
     internal float RainDensity { get => rainDensity; set => rainDensity = Math.Clamp(value, 0f, 4f); }
-    float rainEdgeSoftness = CloudLook.Default.RainEdgeSoftness;
-    internal float RainEdgeSoftness { get => rainEdgeSoftness; set => rainEdgeSoftness = Math.Clamp(value, 0f, 1f); }
 
     /// <summary>What `.dlclouds` says about the shafts.</summary>
     internal string RainShaftsStatus
@@ -93,7 +91,7 @@ public partial class LodTerrainRenderer
             FarRainTable.Result? latest = rainTable.Latest;
             return latest is { } table
                 ? $"rain shafts drawing over {table.RainyTiles} rainy tiles (heaviest {table.Heaviest * 100f:0}%), "
-                    + $"tone {rainTone:0.00}, density {rainDensity:0.00}, edge softness {rainEdgeSoftness:0.00}{(rainColourKnown ? "" : ", grey from the fog: the game's cloud colours are not readable")}"
+                    + $"tone {rainTone:0.00}, density {rainDensity:0.00}{(rainColourKnown ? "" : ", grey from the fog: the game's cloud colours are not readable")}"
                 : "rain shafts drawing";
         }
     }
@@ -289,7 +287,7 @@ public partial class LodTerrainRenderer
             p.Uniform("shaftReach", map.Width * map.TileSize * 0.5f * 0.92f);
             p.Uniform("shaftStrength", rainDensity);
             p.Uniform("rainTone", rainTone);
-            p.Uniform("rainEdgeSoftness", rainEdgeSoftness);
+            p.Uniform("seaLevel", (float)world.SeaLevel);
             rainColourKnown = map.ColourTextureId != 0;
             p.Uniform("cloudColourOk", rainColourKnown ? 1 : 0);
             p.Uniform("rainFall", rainFallBlocks);

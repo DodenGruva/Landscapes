@@ -1,25 +1,30 @@
 #version 330 core
 
-// Rain shafts (0.5.3): grey veils hanging from distant rain clouds to the ground, where the
-// game's own rain field says it rains (FarRainTable), under clouds the game's own cloud map says
-// are there. Half resolution, like the seam fog: each pixel marches the ray of one texel of its
-// 2x2 block, alternately the farthest and the nearest, and records that ray's length so
-// lodrainupsample.fsh can rebuild full resolution without spreading rain across depth edges.
-// Output is premultiplied: colour times opacity, and opacity.
+// Rain shafts (0.5.3): grey curtains hanging from rain clouds to the ground wherever the game's own
+// rain field says it actually rains (FarRainTable). Every raining tile has a thick rain cloud above
+// it (RainClouds raises the game's own cloud there), so the rain does not depend on the cloud map
+// for where it falls (owner, dev.15: "rain requires clouds"). Half resolution, like the seam fog:
+// each pixel marches the ray of one texel of its 2x2 block, alternately the farthest and the
+// nearest, and records that ray's length so lodrainupsample.fsh can rebuild full resolution
+// without spreading rain across depth edges. Output is premultiplied: colour times opacity, and
+// opacity.
 //
 // The medium lives below the cloud base and above the ground the ray ends on, from a little past
-// the game's own rain particles out to the cloud grid's edge. Its density is the precipitation
-// times how thick the cloud above is, so the rain hangs from the clouds' own shapes and starts at
-// their base; faded in near the player and out at the grid's edge.
+// the game's own rain particles out to the cloud grid's edge. It is densest just under the base and
+// thins toward the ground, so a curtain hangs from its cloud rather than standing as a slab. Its
+// side is where the game's rain stops: a contour of the rain field, not a ramp on it, which spread
+// a side over hundreds of blocks into a fog (dev.13-dev.15).
 //
-// The look is a soft grey curtain the land shows through (owner, 2026-11-17, from Ghostchunks'
-// storm beside ours): about two thirds of the cloud base's brightness, neutral grey, at most most
-// of the way opaque across a whole storm. dev.10-dev.12 cut the rain into separate columns with a
-// 640/160-block cell pattern and a sharp threshold, and coloured it a quarter of the fog colour:
-// that drew hard-edged dark boxes floating under thin cloud. Now nothing is thresholded: broad
-// folds 160 blocks across vary the curtain softly, and striations 56 blocks across, stretched 420
-// along the fall and leaning with the wind, scroll down so it reads as falling rain. Thin cloud
-// rains nothing. Snow is paler and its grain softer.
+// Clouds hide rain behind them. The game's clouds are already in the picture when this pass runs,
+// and they are not in the depth buffer, so dev.8-dev.15 painted far storms over nearer white
+// clouds (owner, dev.15). The ray is also marched through the cloud slab, with the game's own model
+// (1 - exp(-opacity * path in tiles), as cloudvolumetric.fsh and the cloud shadows use), up to
+// where the rain begins, and the rain is dimmed by what that leaves.
+//
+// Colour: a darker, greyer share of the cloud the rain falls from (the game's own lit cloud colour),
+// so it follows the clouds through dusk, night and the weather's tint; snow is paler. Folds 160
+// blocks across vary the curtain softly, and striations 56 blocks across, stretched 420 along the
+// fall and leaning with the wind, scroll down so it reads as falling rain.
 //
 // No per-pixel jitter: a dither fixed to screen pixels showed as a pattern that stayed on the
 // screen while the world moved behind it (owner, dev.10; G348). Samples are evenly spaced along
@@ -37,10 +42,8 @@ uniform sampler2D cloudColour;
 uniform int cloudColourOk;
 // Rain's brightness as a share of the cloud above it (`.dlclouds raintone`).
 uniform float rainTone;
-// How gradually a curtain's sides fade, 0 sharp to 1 soft (`.dlclouds rainedge`). The game's rain
-// field changes slowly across the land, so dev.13-dev.14's gentle ramps on it spread a curtain's
-// side over hundreds of blocks and the rain read as a general fog (owner, dev.14).
-uniform float rainEdgeSoftness;
+// The world's sea level: a curtain thins from its cloud base down toward it.
+uniform float seaLevel;
 uniform mat4 invProjection;
 uniform mat4 invView;
 // The camera's world height, and its world X and Z modulo the noise period (a whole number of
@@ -98,6 +101,44 @@ float vhRainNoise(vec3 p)
 bool vhRainInside(vec2 uv)
 {
     return uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0;
+}
+
+// How much light the game's clouds let through along the ray from the camera out to `until`:
+// exp(-opacity * path in tiles), marched through the slab the clouds can occupy (from a tile below
+// the cloud level to the tallest tower cloudmap.fsh draws, 10.25 tiles above it).
+float vhCloudsInFront(vec3 rayDirection, float until, float cloudMapBlocks)
+{
+    float slabLow = cloudLevel - cloudTileBlocks - cameraY;
+    float slabHigh = cloudLevel + 10.5 * cloudTileBlocks - cameraY;
+    float from = 0.0;
+    float to = until;
+    if (abs(rayDirection.y) > 0.00001)
+    {
+        float a = slabLow / rayDirection.y;
+        float b = slabHigh / rayDirection.y;
+        from = max(from, min(a, b));
+        to = min(to, max(a, b));
+    }
+    else if (slabLow > 0.0 || slabHigh < 0.0)
+    {
+        return 1.0;
+    }
+    if (to <= from) return 1.0;
+
+    const int cloudSteps = 24;
+    float stepLength = (to - from) / float(cloudSteps);
+    float opticalDepth = 0.0;
+    for (int s = 0; s < cloudSteps; s++)
+    {
+        vec3 p = rayDirection * (from + (float(s) + 0.5) * stepLength);
+        vec2 cloudUv = (p.xz - cloudOrigin) / cloudMapBlocks;
+        if (!vhRainInside(cloudUv)) continue;
+        vec4 cloud = texture(cloudMap, cloudUv);
+        float height = cameraY + p.y - cloudLevel;
+        if (cloud.r > 0.0 && height >= cloud.b * cloudTileBlocks && height <= cloud.a * cloudTileBlocks)
+            opticalDepth += cloud.r * stepLength / cloudTileBlocks;
+    }
+    return exp(-opticalDepth);
 }
 
 void main()
@@ -161,6 +202,7 @@ void main()
     vec3 fogBase = rgbaFogIn.rgb * 0.75;
     float transmittance = 1.0;
     vec3 colour = vec3(0.0);
+    float firstRain = -1.0;
     for (int s = 0; s < steps; s++)
     {
         float t = marchStart + (float(s) + 0.5) * stepLength;
@@ -170,26 +212,20 @@ void main()
         vec2 rain = texture(rainTable, rainUv).rg;
         if (rain.r < 0.004) continue;
         vec2 cloudUv = (p.xz - cloudOrigin) / cloudMapBlocks;
-        if (!vhRainInside(cloudUv)) continue;
-        vec4 cloud = texture(cloudMap, cloudUv);
-        // Rain is a darker, greyer share of the cloud it falls from (dev.13 took the fog colour,
-        // which in rain is far brighter than a cloud's underside, and read as white mist); snow
-        // is paler. So it follows the clouds through dusk, night and the weather's own tint.
-        vec3 base = cloudColourOk == 1 ? texture(cloudColour, cloudUv).rgb : fogBase;
+        bool underMap = vhRainInside(cloudUv);
+        vec4 cloud = underMap ? texture(cloudMap, cloudUv) : vec4(0.0);
+        vec3 base = cloudColourOk == 1 && underMap ? texture(cloudColour, cloudUv).rgb : fogBase;
         base = mix(base, vec3(dot(base, vec3(0.299, 0.587, 0.114))), 0.5);
         vec3 rainColour = base * rainTone;
         vec3 snowColour = base * min(1.0, rainTone * 1.35);
         float worldY = cameraY + p.y;
-        float below = cloudLevel + cloud.b * cloudTileBlocks - worldY;
+        float cloudBase = cloudLevel + cloud.b * cloudTileBlocks;
+        float below = cloudBase - worldY;
         if (below <= 0.0) continue;
 
-        // The game's tile opacity runs 0-2 for ordinary cloud (cloudmap.fsh); rain cloud is
-        // thick, and a thin sheet rains nothing, so a curtain never hangs from clear-looking sky.
-        // Sharp (softness 0), a curtain's side is where the cloud turns solid, within about one
-        // 50-block tile; soft (1) is dev.14's gradual 0.3-1.4.
-        float soft = clamp(rainEdgeSoftness, 0.0, 1.0);
-        float covered = smoothstep(mix(0.95, 0.3, soft), mix(1.1, 1.4, soft), cloud.r);
+        // Densest just under the base, thinning toward the ground to about half.
         float underBase = smoothstep(0.0, 12.0, below);
+        float hang = mix(1.0, 0.5, clamp(below / max(cloudBase - seaLevel, 16.0), 0.0, 1.0));
         float across = length(p.xz);
         float nearFade = smoothstep(shaftStart, shaftStart + shaftFade, across);
         float edgeFade = 1.0 - smoothstep(0.85 * shaftReach, shaftReach, across);
@@ -201,20 +237,24 @@ void main()
         float streak = vhRainNoise(vec3(slanted.x / 56.0, fallen / 420.0, slanted.y / 56.0));
         float grain = mix(0.65, 1.35, folds)
             * mix(mix(0.35, 1.65, streak), mix(0.8, 1.2, streak), rain.g);
-        // The rain front's edge is where the game's precipitation leaves zero: sharp, a contour
-        // line; soft, dev.14's ramp up to 0.35. Light rain is still thinner inside the curtain.
-        float strength = smoothstep(0.0, mix(0.03, 0.35, soft), rain.r)
-            * mix(0.7, 1.0, smoothstep(0.05, 0.4, rain.r));
-        float density = shaftStrength * strength * covered * underBase * nearFade * edgeFade * grain;
-        // About 0.6 opaque across 500 blocks of full rain: the land behind a storm shows through.
-        float absorbed = 1.0 - exp(-density * 0.0018 * stepLength);
+        // The side is where the game's rain stops; light rain is still thinner inside the curtain.
+        float strength = smoothstep(0.0, 0.03, rain.r) * mix(0.7, 1.0, smoothstep(0.05, 0.4, rain.r));
+        float density = shaftStrength * strength * underBase * hang * nearFade * edgeFade * grain;
+        if (density <= 0.0) continue;
+        if (firstRain < 0.0) firstRain = t;
+        // About 0.7 opaque across 500 blocks of full rain under the base: what stands inside a
+        // storm is mostly hidden, as rain hides it.
+        float absorbed = 1.0 - exp(-density * 0.0025 * stepLength);
         colour += transmittance * absorbed * mix(rainColour, snowColour, rain.g);
         transmittance *= 1.0 - absorbed;
         if (transmittance < 0.02) break;
     }
 
     float opacity = 1.0 - transmittance;
-    float alpha = min(opacity, 0.85);
-    if (alpha <= 0.0) return;
-    outFog = vec4(colour * (alpha / max(opacity, 0.0001)), alpha);
+    float alpha = min(opacity, 0.9);
+    if (alpha <= 0.0 || firstRain < 0.0) return;
+    // Whatever cloud lies between the camera and the rain hides it as it hides the sky.
+    float clear = vhCloudsInFront(rayDirection, firstRain, cloudMapBlocks);
+    if (clear <= 0.002) return;
+    outFog = vec4(colour * (alpha / max(opacity, 0.0001)), alpha) * clear;
 }
