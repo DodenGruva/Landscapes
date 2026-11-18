@@ -317,7 +317,7 @@ public static class LodMesher
         // Terrain shadows (LodShadowHeightField): each column's top in half blocks, leaves
         // included and plants and snow left out, or -1. Only levels whose columns fit an 8-block
         // cell take part.
-        bool shadowTops = step <= LodShadowHeightField.CellBlocks;
+        bool shadowTops = step <= LodShadowHeightField.Coarse.CellBlocks;
         Span<short> columnTops = shadowTops ? stackalloc short[gs * gs] : Span<short>.Empty;
         columnTops.Fill(-1);
         opaque.Clear();
@@ -558,7 +558,12 @@ public static class LodMesher
 
         int sectionTopsSide = 0;
         ushort[]? sectionTops = shadowTops
-            ? LodShadowHeightField.FromColumnTops(columnTops, gs, step, out sectionTopsSide)
+            ? LodShadowHeightField.FromColumnTops(columnTops, gs, step, LodShadowHeightField.Coarse, out sectionTopsSide)
+            : null;
+        // The fine map: the highest top per 2-block cell, level 0 only (dev.18).
+        int fineTopsSide = 0;
+        ushort[]? fineTops = shadowTops && level <= LodShadowHeightField.Fine.MaxLevel
+            ? LodShadowHeightField.FromColumnTops(columnTops, gs, step, LodShadowHeightField.Fine, out fineTopsSide)
             : null;
 
         return new MeshResult
@@ -576,6 +581,8 @@ public static class LodMesher
             OpaqueGroundCoverage = LodMeshGroundCoverage.Build(level, opaqueTopColumns),
             ShadowTops = sectionTops,
             ShadowTopsSide = sectionTopsSide,
+            FineShadowTops = fineTops,
+            FineShadowTopsSide = fineTopsSide,
             PackedOpaqueQuads = Output(opaque.Packed, pooledOutput),
             PackedOpaqueQuadCount = opaque.Packed.Count / LodPackedQuadFormat.WordsPerQuad,
             HasTextureSlots = opaque.HasTextureSlots,

@@ -291,6 +291,13 @@ uniform float vhTerrainShadowStrength;
 uniform vec2 vhShadowWrap;
 uniform float vhShadowSpan;
 uniform float vhShadowReach;
+// Small terrain shadows (dev.18): the same, the highest top per 2-block cell, level 0 only, about a
+// kilometre each way. Share 0 is off, and that map is read only above it.
+uniform sampler2D vhFineShadowHeights;
+uniform float vhSmallShadowShare;
+uniform vec2 vhFineShadowWrap;
+uniform float vhFineShadowSpan;
+uniform float vhFineShadowReach;
 uniform float blockTextureStrength;
 uniform float blockTextureMipLimit;
 

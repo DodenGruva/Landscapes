@@ -3,7 +3,7 @@ namespace VintageHorizons.Render;
 /// <summary>
 /// The look of far cloud shadows, rain clouds, rain shafts and terrain shadows: the dials on
 /// Developer > Clouds and the numbers `.dlclouds shadowdepth|seamfade|raintone|raindensity|rainclouds|
-/// terrainshadows` set. Saved in the config.
+/// terrainshadows|smallshadows` set. Saved in the config.
 /// </summary>
 /// <param name="ShadowDepth">How much light a fully covering cloud takes while the sun is up, 0-1.</param>
 /// <param name="ShadowSeamFade">How much of the shadow fades out across the seam band toward vanilla
@@ -15,13 +15,16 @@ namespace VintageHorizons.Render;
 /// 0 leaving the game's clouds as they are, 1 the whole floor.</param>
 /// <param name="TerrainShadows">How much light land and forests take from the ground they shade
 /// (<see cref="LodShadowHeightField"/>), 0 off, 0-1.</param>
+/// <param name="SmallShadows">Small terrain shadows' share of that: small hills and trees within
+/// level 0 (the fine map), 0 off, 0-1.</param>
 internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float RainTone, float RainDensity,
-    float RainClouds, float TerrainShadows)
+    float RainClouds, float TerrainShadows, float SmallShadows)
 {
     /// <summary>Shadow depth 0.55 and rain tone 0.35 are the owner's own, set by hand against Ghostchunks' storm (2026-11-17).</summary>
-    internal static readonly CloudLook Default = new(0.55f, 0f, 0.35f, 1f, 1f, 0.6f);
+    internal static readonly CloudLook Default = new(0.55f, 0f, 0.35f, 1f, 1f, 0.6f, 1f);
 
     internal CloudLook Normalize() => new(
         Math.Clamp(ShadowDepth, 0f, 1f), Math.Clamp(ShadowSeamFade, 0f, 1f), Math.Clamp(RainTone, 0f, 1.5f),
-        Math.Clamp(RainDensity, 0f, 4f), Math.Clamp(RainClouds, 0f, 1f), Math.Clamp(TerrainShadows, 0f, 1f));
+        Math.Clamp(RainDensity, 0f, 4f), Math.Clamp(RainClouds, 0f, 1f), Math.Clamp(TerrainShadows, 0f, 1f),
+        Math.Clamp(SmallShadows, 0f, 1f));
 }

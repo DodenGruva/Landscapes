@@ -106,6 +106,29 @@
                 if (vhShadowed >= 1.0) break;
                 vhAlong *= 1.45;
             }
+            // Small terrain shadows (dev.18): first eight short steps, 2 to about 43 blocks, over the
+            // fine map, where each cell is the highest top of its 2x2 columns, so small hills and
+            // every tree within level 0 shade the ground beyond them. A softer 2-block edge and a
+            // 0.6-block offset suit its scale. Faded out over the last stretch of its reach, where
+            // level 0 ends and the coarse map alone carries on.
+            if (vhSmallShadowShare > 0.0 && vhFromCamera < vhFineShadowReach)
+            {
+                float vhFineReachSq = vhFineShadowReach * vhFineShadowReach;
+                float vhSmall = 0.0;
+                float vhNear = 2.0;
+                for (int vhFineStep = 0; vhFineStep < 8; vhFineStep++)
+                {
+                    vec2 vhAt = worldPos.xz + vhSunDir * vhNear;
+                    if (dot(vhAt, vhAt) > vhFineReachSq) break;
+                    float vhLand = texture(vhFineShadowHeights, (vhAt + vhFineShadowWrap) / vhFineShadowSpan).r * 4096.0;
+                    float vhRay = yLevel + 0.6 + vhSunRise * vhNear;
+                    vhSmall = max(vhSmall, clamp((vhLand - vhRay) / 2.0, 0.0, 1.0));
+                    if (vhSmall >= 1.0) break;
+                    vhNear *= 1.55;
+                }
+                vhShadowed = max(vhShadowed, vhSmall * vhSmallShadowShare
+                    * (1.0 - smoothstep(0.85 * vhFineShadowReach, vhFineShadowReach, vhFromCamera)));
+            }
             float vhShadowFade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, vhFromCamera);
             shade = min(shade, 1.0 - vhTerrainShadowStrength * shadowIntensity * smoothstep(0.02, 0.12, lightVec.y)
                 * vhShadowed * vhShadowFade);

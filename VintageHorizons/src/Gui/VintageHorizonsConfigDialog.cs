@@ -1139,10 +1139,15 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             + "at a high sun in clear weather; overcast and a low sun soften them as they do vanilla's own "
             + "shadows. Single trees cast none. 0% is off. Works without Far Clouds. (.dlclouds terrainshadows)",
             100, look => look.TerrainShadows, (look, v) => look with { TerrainShadows = v }),
+        new("small-shadows", "Small terrain shadows",
+            "Shadows of small hills, bumps and trees on distant ground within level 0 (about the first "
+            + "kilometre past vanilla), as a share of Terrain shadows. Trees cast canopy-sized blobs. "
+            + "0% is off and saves their extra work. (.dlclouds smallshadows)",
+            100, look => look.SmallShadows, (look, v) => look with { SmallShadows = v }),
     };
 
     /// <summary>The cloud group's dial rows are closer than other groups' so the status still fits.</summary>
-    const double CloudDialRowHeight = 40;
+    const double CloudDialRowHeight = 38;
 
     /// <summary>
     /// Developer > Clouds (owner, 2026-11-17): the switches in two columns, the look's dials under

@@ -632,7 +632,16 @@ public partial class LodTerrainRenderer : IRenderer
     readonly LodBlockLightTiles blockLightTiles = new(LodTerrainSamplerLayout.BlockLightTiles);
 
     /// <summary>Terrain shadows' height map around the player (0.5.3-dev.17).</summary>
-    readonly LodShadowHeightField shadowHeights = new(LodTerrainSamplerLayout.ShadowHeights);
+    readonly LodShadowHeightField shadowHeights = new(LodTerrainSamplerLayout.ShadowHeights, LodShadowHeightField.Coarse);
+
+    /// <summary>Small terrain shadows' finer map, level 0 only (dev.18).</summary>
+    readonly LodShadowHeightField fineShadowHeights = new(LodTerrainSamplerLayout.FineShadowHeights, LodShadowHeightField.Fine);
+
+    /// <summary>
+    /// Small terrain shadows' share of the terrain shadow strength, 0-1 (CloudLook.SmallShadows):
+    /// small hills, bumps and trees within level 0; 0 is off and skips their extra steps.
+    /// </summary>
+    public float SmallShadowShare { get; set; } = Render.CloudLook.Default.SmallShadows;
 
     /// <summary>
     /// How much light the land and forests take from the ground they shade, 0-1, at a high sun in
@@ -645,7 +654,11 @@ public partial class LodTerrainRenderer : IRenderer
     internal string TerrainShadowStatus => TerrainShadowStrength <= 0f
         ? "terrain shadows off"
         : $"terrain shadows {TerrainShadowStrength * 100f:0}% from {shadowHeights.StampCount} terrain pieces"
-            + (shadowHeights.DirtyRows > 0 ? $", {shadowHeights.DirtyRows} rows waiting to upload" : "");
+            + (SmallShadowShare > 0f
+                ? $", small ones {SmallShadowShare * 100f:0}% from {fineShadowHeights.StampCount} level-0 pieces"
+                : ", small ones off")
+            + (shadowHeights.DirtyRows + fineShadowHeights.DirtyRows > 0
+                ? $", {shadowHeights.DirtyRows + fineShadowHeights.DirtyRows} rows waiting to upload" : "");
 
     /// <summary>The same for crops, whose flat patch is the opaque one.</summary>
     public bool CropShapesEnabled { get; set; } = true;
@@ -3285,6 +3298,9 @@ public partial class LodTerrainRenderer : IRenderer
                 shadowHeights.Put(result.Key, LodWorld.KeyLevel(result.Key),
                     LodWorld.KeySx(result.Key) * footprint, LodWorld.KeySz(result.Key) * footprint,
                     result.ShadowTops, result.ShadowTopsSide);
+                fineShadowHeights.Put(result.Key, LodWorld.KeyLevel(result.Key),
+                    LodWorld.KeySx(result.Key) * footprint, LodWorld.KeySz(result.Key) * footprint,
+                    result.FineShadowTops, result.FineShadowTopsSide);
             }
             finally
             {
@@ -3302,6 +3318,7 @@ public partial class LodTerrainRenderer : IRenderer
         renderPaths.Remove(currentWorldEpoch(), key);
         blockLightTiles.Release(key);
         shadowHeights.Remove(key);
+        fineShadowHeights.Remove(key);
     }
 
     void RemoveMeshesLegacy(long worldEpoch, long key)
@@ -5910,10 +5927,12 @@ public partial class LodTerrainRenderer : IRenderer
         // Terrain shadows' height map: follow the camera, then send a few changed rows. Its
         // upload uses its own texture unit, and the unit current before is put back.
         shadowHeights.Follow(camPos.X, camPos.Z);
+        fineShadowHeights.Follow(camPos.X, camPos.Z);
         if (TerrainShadowStrength > 0f)
         {
             int activeUnit = GL.GetInteger(GetPName.ActiveTexture);
             shadowHeights.Upload();
+            if (SmallShadowShare > 0f) fineShadowHeights.Upload();
             GL.ActiveTexture((TextureUnit)activeUnit);
         }
         frameCounter++;
@@ -6194,7 +6213,10 @@ public partial class LodTerrainRenderer : IRenderer
     const int CloudMapUnit = LodTerrainSamplerLayout.CloudMap;
     const int ShadowHeightsUnit = LodTerrainSamplerLayout.ShadowHeights;
 
+    const int FineShadowHeightsUnit = LodTerrainSamplerLayout.FineShadowHeights;
+
     bool TerrainShadowsDrawable => TerrainShadowStrength > 0f && shadowHeights.TextureId != 0;
+    bool SmallShadowsDrawable => TerrainShadowsDrawable && SmallShadowShare > 0f && fineShadowHeights.TextureId != 0;
 
     /// <summary>This frame's Far Clouds shadow; off (all zero) unless the game's cloud map is fresh.</summary>
     Render.FarCloudShadows.Frame cloudShadow;
@@ -6399,11 +6421,24 @@ public partial class LodTerrainRenderer : IRenderer
         prog.Uniform("vhTerrainShadowStrength", terrainShadows ? TerrainShadowStrength : 0f);
         if (terrainShadows)
         {
+            LodShadowHeightField.Shape coarse = LodShadowHeightField.Coarse;
             prog.BindTexture2D("vhShadowHeights", shadowHeights.TextureId, ShadowHeightsUnit);
-            prog.Uniform("vhShadowWrap", (float)RainWrap(camPos.X, LodShadowHeightField.SpanBlocks),
-                (float)RainWrap(camPos.Z, LodShadowHeightField.SpanBlocks));
-            prog.Uniform("vhShadowSpan", (float)LodShadowHeightField.SpanBlocks);
-            prog.Uniform("vhShadowReach", LodShadowHeightField.ReachBlocks);
+            prog.Uniform("vhShadowWrap", (float)RainWrap(camPos.X, coarse.SpanBlocks),
+                (float)RainWrap(camPos.Z, coarse.SpanBlocks));
+            prog.Uniform("vhShadowSpan", (float)coarse.SpanBlocks);
+            prog.Uniform("vhShadowReach", coarse.ReachBlocks);
+        }
+        // Small terrain shadows (dev.18): the fine map, read only while its share is above zero.
+        bool smallShadows = SmallShadowsDrawable;
+        prog.Uniform("vhSmallShadowShare", smallShadows ? SmallShadowShare : 0f);
+        if (smallShadows)
+        {
+            LodShadowHeightField.Shape fine = LodShadowHeightField.Fine;
+            prog.BindTexture2D("vhFineShadowHeights", fineShadowHeights.TextureId, FineShadowHeightsUnit);
+            prog.Uniform("vhFineShadowWrap", (float)RainWrap(camPos.X, fine.SpanBlocks),
+                (float)RainWrap(camPos.Z, fine.SpanBlocks));
+            prog.Uniform("vhFineShadowSpan", (float)fine.SpanBlocks);
+            prog.Uniform("vhFineShadowReach", fine.ReachBlocks);
         }
 
         // Far Clouds' shadow. Declared in the fragment inputs every one of these programs shares (G174);
@@ -7394,6 +7429,8 @@ public partial class LodTerrainRenderer : IRenderer
             target.BindTexture2D("vhCloudMap", cloudShadow.TextureId, CloudMapUnit);
         if (TerrainShadowsDrawable)
             target.BindTexture2D("vhShadowHeights", shadowHeights.TextureId, ShadowHeightsUnit);
+        if (SmallShadowsDrawable)
+            target.BindTexture2D("vhFineShadowHeights", fineShadowHeights.TextureId, FineShadowHeightsUnit);
         BindExactWaterDepth(target);
     }
 
@@ -9186,6 +9223,7 @@ public partial class LodTerrainRenderer : IRenderer
         DisposeBlockTableTexture();
         blockLightTiles.Dispose();
         shadowHeights.Dispose();
+        fineShadowHeights.Dispose();
         DisposeSkyWitnessResources();
         DisposeTaaResources();
         UnregisterSilhouetteFogStage();

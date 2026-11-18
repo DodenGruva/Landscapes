@@ -436,6 +436,10 @@ public class MeshResult
     internal ushort[]? ShadowTops;
     internal int ShadowTopsSide;
 
+    /// <summary>The highest top of each 2-block cell, level 0 only, for small terrain shadows (dev.18).</summary>
+    internal ushort[]? FineShadowTops;
+    internal int FineShadowTopsSide;
+
     // Exact worker-produced opaque quads for the optional Phase 7 renderer. Kept beside
     // the expanded arrays until the packed path has passed its visual/performance gates.
     public uint[] PackedOpaqueQuads = Array.Empty<uint>();
