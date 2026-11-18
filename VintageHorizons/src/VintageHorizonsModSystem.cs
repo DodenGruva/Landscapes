@@ -320,6 +320,7 @@ public class VintageHorizonsConfig
     public float FarCloudsRainTone = Render.CloudLook.Default.RainTone;
     public float FarCloudsRainDensity = Render.CloudLook.Default.RainDensity;
     public float FarCloudsRainClouds = Render.CloudLook.Default.RainClouds;
+    public float TerrainShadows = Render.CloudLook.Default.TerrainShadows;
 
     /// <summary>
     /// The settings window shows its Developer tab, with every tuning dial. Off by default
@@ -449,7 +450,8 @@ public partial class VintageHorizonsModSystem : ModSystem
 
     /// <summary>What `.dlclouds` reports: Far Clouds, its fill and shadows, then far climate.</summary>
     string CloudsStatus() => FarClouds.Describe(capi) + " " + FarClimateStatus()
-        + " " + (renderer?.RainShaftsStatus ?? "rain shafts: no terrain renderer") + ".";
+        + " " + (renderer?.RainShaftsStatus ?? "rain shafts: no terrain renderer")
+        + "; " + (renderer?.TerrainShadowStatus ?? "terrain shadows: no terrain renderer") + ".";
 
     /// <summary>
     /// `.dlclouds here`: the rain where the player stands, as the game has it and as the far weather
@@ -4007,7 +4009,7 @@ public partial class VintageHorizonsModSystem : ModSystem
     }
 
     CloudLook ConfiguredCloudLook() => new CloudLook(config.FarCloudsShadowDepth, config.FarCloudsShadowSeamFade,
-        config.FarCloudsRainTone, config.FarCloudsRainDensity, config.FarCloudsRainClouds).Normalize();
+        config.FarCloudsRainTone, config.FarCloudsRainDensity, config.FarCloudsRainClouds, config.TerrainShadows).Normalize();
 
     /// <summary>Puts a cloud look in force at once, without saving it: the dials preview with this.</summary>
     void ApplyCloudLook(CloudLook look)
@@ -4019,6 +4021,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         if (renderer == null) return;
         renderer.RainTone = look.RainTone;
         renderer.RainDensity = look.RainDensity;
+        renderer.TerrainShadowStrength = look.TerrainShadows;
     }
 
     /// <summary>Applies a cloud look and saves it: the dials' Save and the `.dlclouds` numbers.</summary>
@@ -4031,13 +4034,14 @@ public partial class VintageHorizonsModSystem : ModSystem
         config.FarCloudsRainTone = look.RainTone;
         config.FarCloudsRainDensity = look.RainDensity;
         config.FarCloudsRainClouds = look.RainClouds;
+        config.TerrainShadows = look.TerrainShadows;
         SaveConfig();
     }
 
     static string CloudLookText(CloudLook look) => string.Format(System.Globalization.CultureInfo.InvariantCulture,
         "cloud shadow depth {0:0.00}, shadow fade at the seam {1:0.00}, rain tone {2:0.00}, rain density {3:0.00}, "
-            + "rain clouds {4:0.00}", look.ShadowDepth, look.ShadowSeamFade, look.RainTone, look.RainDensity,
-        look.RainClouds);
+            + "rain clouds {4:0.00}, terrain shadows {5:0.00}", look.ShadowDepth, look.ShadowSeamFade, look.RainTone, look.RainDensity,
+        look.RainClouds, look.TerrainShadows);
 
     LodWorldGenPreferences ConfiguredWorldGenPreferences()
     {
@@ -4923,17 +4927,17 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | shadows on|off | rain on|off | climate on|off | fill on|local|off "
                 + "(where the game has no weather: on follows the land's climate, local copies yours) | here (the rain where "
                 + "you stand, the game's against the far weather's; logged). Saved. The look, also on Developer > Clouds: "
-                + "shadowdepth 0-1 | seamfade 0-1 | raintone 0-1.5 | raindensity 0-4 | rainclouds 0-1 (how strongly rain builds a cloud above itself).")
+                + "shadowdepth 0-1 | seamfade 0-1 | raintone 0-1.5 | raindensity 0-4 | rainclouds 0-1 (how strongly rain builds a cloud above itself) | terrainshadows 0-1 (land and forests shading distant ground; 0 off).")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("value"),
                       capi.ChatCommands.Parsers.OptionalWord("fill"))
             .HandleWith(args =>
             {
                 string value = args.Parsers[0].IsMissing ? "" : ((string)args[0]).ToLowerInvariant();
                 // Not installed, nothing is changed or saved: the reply says why.
-                if (value == "" || (!FarClouds.Installed && value != "climate"))
+                if (value == "" || (!FarClouds.Installed && value != "climate" && value != "terrainshadows"))
                     return TextCommandResult.Success("[Landscapes] " + CloudsStatus());
 
-                if (value is "shadowdepth" or "seamfade" or "raintone" or "raindensity" or "rainclouds")
+                if (value is "shadowdepth" or "seamfade" or "raintone" or "raindensity" or "rainclouds" or "terrainshadows")
                 {
                     string number = args.Parsers[1].IsMissing ? "" : (string)args[1];
                     if (!TryParseSetting(number, out float dial))
@@ -4946,7 +4950,8 @@ public partial class VintageHorizonsModSystem : ModSystem
                         "seamfade" => look with { ShadowSeamFade = dial },
                         "raintone" => look with { RainTone = dial },
                         "raindensity" => look with { RainDensity = dial },
-                        _ => look with { RainClouds = dial },
+                        "rainclouds" => look with { RainClouds = dial },
+                        _ => look with { TerrainShadows = dial },
                     };
                     SaveCloudLook(look);
                     string dials = "[Landscapes] " + CloudLookText(ConfiguredCloudLook()) + ". Saved.";

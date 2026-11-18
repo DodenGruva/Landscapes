@@ -314,6 +314,12 @@ public static class LodMesher
         Span<ulong> opaqueTopColumns = stackalloc ulong[
             LodSection.GridSize * LodSection.GridSize / 64];
         opaqueTopColumns.Clear();
+        // Terrain shadows (LodShadowHeightField): each column's top in half blocks, leaves
+        // included and plants and snow left out, or -1. Only levels whose columns fit an 8-block
+        // cell take part.
+        bool shadowTops = step <= LodShadowHeightField.CellBlocks;
+        Span<short> columnTops = shadowTops ? stackalloc short[gs * gs] : Span<short>.Empty;
+        columnTops.Fill(-1);
         opaque.Clear();
         water.Clear();
         hf.Clear();
@@ -358,6 +364,17 @@ public static class LodMesher
                         int rpid = LodSection.RunPaletteId(runs[r]);
                         if ((self.PaletteFlags[rpid] & LodPaletteEntry.FlagWater) == 0) continue;
                         waterSurface = TopHalf(self, runs, r, half, surfaceHalfOnly);
+                        break;
+                    }
+                }
+
+                if (shadowTops)
+                {
+                    for (int r = 0; r < runs.Length; r++)
+                    {
+                        if (IsSnowLayerRun(self, runs[r])) continue;
+                        if (IsThinRun(self, runs[r]) && !IsLeafPlaneRun(self, runs[r])) continue;
+                        columnTops[col] = (short)TopHalf(self, runs, r, half, surfaceHalfOnly);
                         break;
                     }
                 }
@@ -539,6 +556,11 @@ public static class LodMesher
             Interlocked.Add(ref AuditVerticesWithCulling, opaque.Xyz.Count / 3);
         }
 
+        int sectionTopsSide = 0;
+        ushort[]? sectionTops = shadowTops
+            ? LodShadowHeightField.FromColumnTops(columnTops, gs, step, out sectionTopsSide)
+            : null;
+
         return new MeshResult
         {
             WorldEpoch = job.WorldEpoch,
@@ -552,6 +574,8 @@ public static class LodMesher
             VertexCount = opaque.Xyz.Count / 3,
             IndexCount = opaque.Indices.Count,
             OpaqueGroundCoverage = LodMeshGroundCoverage.Build(level, opaqueTopColumns),
+            ShadowTops = sectionTops,
+            ShadowTopsSide = sectionTopsSide,
             PackedOpaqueQuads = Output(opaque.Packed, pooledOutput),
             PackedOpaqueQuadCount = opaque.Packed.Count / LodPackedQuadFormat.WordsPerQuad,
             HasTextureSlots = opaque.HasTextureSlots,

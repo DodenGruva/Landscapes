@@ -46,6 +46,7 @@ public static class Program
         ("pure", "far climate", FarClimateChecks.Run),
         ("pure", "rain shafts", FarRainChecks.Run),
         ("pure", "rain clouds", RainCloudChecks.Run),
+        ("fixture", "terrain shadows", TerrainShadowChecks.Run),
         ("fixture", "far cloud shadows", FarCloudShadowChecks.Run),
         ("fixture", "all-cores collector setting", GameCollectorChecks.Run),
         ("fixture", "mod identity and rename", ModIdentityChecks.Run),

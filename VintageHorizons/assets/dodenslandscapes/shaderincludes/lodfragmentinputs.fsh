@@ -281,6 +281,16 @@ uniform float vhCloudShadowDepth;
 uniform float vhCloudShadowSeamFade;
 // How solid the cloud over the player's own tile is, 0-1 (RainClouds.PlayerCover).
 uniform float vhCloudPlayerCover;
+
+// Terrain shadows (LodShadowHeightField): the mean top of the land and its canopy per 8-block
+// cell, height / 4096, 0 unknown, in a repeating ring. Strength 0 is off, and the map is read only
+// above it. Wrap is the camera's X and Z modulo the span; reach is how far from the camera the
+// ring always holds the cells it is asked for.
+uniform sampler2D vhShadowHeights;
+uniform float vhTerrainShadowStrength;
+uniform vec2 vhShadowWrap;
+uniform float vhShadowSpan;
+uniform float vhShadowReach;
 uniform float blockTextureStrength;
 uniform float blockTextureMipLimit;
 

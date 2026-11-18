@@ -428,6 +428,14 @@ public class MeshResult
     /// </summary>
     internal LodMeshGroundCoverage OpaqueGroundCoverage;
 
+    /// <summary>
+    /// The mean top of each 8-block cell of this section, leaves included, for terrain shadows
+    /// (<see cref="LodShadowHeightField"/>); <see cref="ShadowTopsSide"/> cells a side. Null at
+    /// levels whose columns are coarser than a cell.
+    /// </summary>
+    internal ushort[]? ShadowTops;
+    internal int ShadowTopsSide;
+
     // Exact worker-produced opaque quads for the optional Phase 7 renderer. Kept beside
     // the expanded arrays until the packed path has passed its visual/performance gates.
     public uint[] PackedOpaqueQuads = Array.Empty<uint>();

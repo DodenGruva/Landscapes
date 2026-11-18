@@ -79,6 +79,39 @@
         }
     }
 
+    // Terrain shadows (0.5.3-dev.17). From the fragment toward the sun, twelve steps that widen
+    // from 12 to about 700 blocks over the height map; any land or canopy above the ray shades it,
+    // softly over 6 blocks. The ray starts 12 blocks out and 1.5 up so a surface does not shade
+    // itself through its own 8-block cell. As dark as the strength at a high sun in clear weather,
+    // scaled by the game's shadowIntensity as vanilla's own shadows are, so overcast and a setting
+    // sun take them away. Never past the ring's reach, and faded out before it.
+    if (vhTerrainShadowStrength > 0.0 && shadowIntensity > 0.0 && lightVec.y > 0.02)
+    {
+        float vhSunFlat = length(lightVec.xz);
+        float vhFromCamera = length(worldPos.xz);
+        if (vhSunFlat > 0.001 && vhFromCamera < vhShadowReach)
+        {
+            vec2 vhSunDir = lightVec.xz / vhSunFlat;
+            float vhSunRise = lightVec.y / vhSunFlat;
+            float vhReachSq = vhShadowReach * vhShadowReach;
+            float vhShadowed = 0.0;
+            float vhAlong = 12.0;
+            for (int vhStep = 0; vhStep < 12; vhStep++)
+            {
+                vec2 vhAt = worldPos.xz + vhSunDir * vhAlong;
+                if (dot(vhAt, vhAt) > vhReachSq) break;
+                float vhLand = texture(vhShadowHeights, (vhAt + vhShadowWrap) / vhShadowSpan).r * 4096.0;
+                float vhRay = yLevel + 1.5 + vhSunRise * vhAlong;
+                vhShadowed = max(vhShadowed, clamp((vhLand - vhRay) / 6.0, 0.0, 1.0));
+                if (vhShadowed >= 1.0) break;
+                vhAlong *= 1.45;
+            }
+            float vhShadowFade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, vhFromCamera);
+            shade = min(shade, 1.0 - vhTerrainShadowStrength * shadowIntensity * smoothstep(0.02, 0.12, lightVec.y)
+                * vhShadowed * vhShadowFade);
+        }
+    }
+
     vec4 terraColor = vec4(albedo, outAlpha);
     terraColor.rgb *= shade * light;
 

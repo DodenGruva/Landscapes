@@ -181,7 +181,7 @@ public static class FarCloudShadowChecks
             "the shader's darkness is this rule, and no longer follows the weather where the player stands");
     }
 
-    static Dictionary<string, HashSet<string>> UniformsByProgram()
+    internal static Dictionary<string, HashSet<string>> UniformsByProgram()
     {
         var flags = BindingFlags.NonPublic | BindingFlags.Static;
         FieldInfo includes = typeof(ShaderRegistry).GetField("includes", flags)!;

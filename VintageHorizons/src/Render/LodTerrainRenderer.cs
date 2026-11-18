@@ -631,6 +631,22 @@ public partial class LodTerrainRenderer : IRenderer
     bool distantLightsEnabled = true;
     readonly LodBlockLightTiles blockLightTiles = new(LodTerrainSamplerLayout.BlockLightTiles);
 
+    /// <summary>Terrain shadows' height map around the player (0.5.3-dev.17).</summary>
+    readonly LodShadowHeightField shadowHeights = new(LodTerrainSamplerLayout.ShadowHeights);
+
+    /// <summary>
+    /// How much light the land and forests take from the ground they shade, 0-1, at a high sun in
+    /// clear weather (CloudLook.TerrainShadows); 0 is off. Scaled by the game's own shadow
+    /// strength, which fades with the sun and under overcast as vanilla's shadows do.
+    /// </summary>
+    public float TerrainShadowStrength { get; set; } = Render.CloudLook.Default.TerrainShadows;
+
+    /// <summary>What `.dlclouds` says about terrain shadows.</summary>
+    internal string TerrainShadowStatus => TerrainShadowStrength <= 0f
+        ? "terrain shadows off"
+        : $"terrain shadows {TerrainShadowStrength * 100f:0}% from {shadowHeights.StampCount} terrain pieces"
+            + (shadowHeights.DirtyRows > 0 ? $", {shadowHeights.DirtyRows} rows waiting to upload" : "");
+
     /// <summary>The same for crops, whose flat patch is the opaque one.</summary>
     public bool CropShapesEnabled { get; set; } = true;
 
@@ -3265,6 +3281,10 @@ public partial class LodTerrainRenderer : IRenderer
                     result.Heights,
                     result.HasTextureSlots,
                     result.OpaqueGroundCoverage);
+                int footprint = LodWorld.KeyFootprintBlocks(result.Key);
+                shadowHeights.Put(result.Key, LodWorld.KeyLevel(result.Key),
+                    LodWorld.KeySx(result.Key) * footprint, LodWorld.KeySz(result.Key) * footprint,
+                    result.ShadowTops, result.ShadowTopsSide);
             }
             finally
             {
@@ -3281,6 +3301,7 @@ public partial class LodTerrainRenderer : IRenderer
     {
         renderPaths.Remove(currentWorldEpoch(), key);
         blockLightTiles.Release(key);
+        shadowHeights.Remove(key);
     }
 
     void RemoveMeshesLegacy(long worldEpoch, long key)
@@ -5886,6 +5907,15 @@ public partial class LodTerrainRenderer : IRenderer
         camPos = capi.World.Player.Entity.CameraPos;
         // Once a frame, before any cached terrain draws: where the game's last cloud map lies.
         cloudShadow = Render.FarCloudShadows.Read(capi, camPos);
+        // Terrain shadows' height map: follow the camera, then send a few changed rows. Its
+        // upload uses its own texture unit, and the unit current before is put back.
+        shadowHeights.Follow(camPos.X, camPos.Z);
+        if (TerrainShadowStrength > 0f)
+        {
+            int activeUnit = GL.GetInteger(GetPName.ActiveTexture);
+            shadowHeights.Upload();
+            GL.ActiveTexture((TextureUnit)activeUnit);
+        }
         frameCounter++;
         ConfigureRenderPaths();
         // Before anything reads a threshold: radial demand, residency and traversal all do.
@@ -6162,6 +6192,9 @@ public partial class LodTerrainRenderer : IRenderer
     const int ClimateMapsUnit = LodTerrainSamplerLayout.ClimateMaps;
     const int SeasonColumnUnit = LodTerrainSamplerLayout.SeasonColumn;
     const int CloudMapUnit = LodTerrainSamplerLayout.CloudMap;
+    const int ShadowHeightsUnit = LodTerrainSamplerLayout.ShadowHeights;
+
+    bool TerrainShadowsDrawable => TerrainShadowStrength > 0f && shadowHeights.TextureId != 0;
 
     /// <summary>This frame's Far Clouds shadow; off (all zero) unless the game's cloud map is fresh.</summary>
     Render.FarCloudShadows.Frame cloudShadow;
@@ -6358,6 +6391,20 @@ public partial class LodTerrainRenderer : IRenderer
         // whatever texture happened to be on unit 0.
         if (blockTexturesLive && blockTableTexture != 0)
             prog.BindTexture2D("blockTable", blockTableTexture, BlockTableUnit);
+
+        // Terrain shadows (LodShadowHeightField). The height map is bound only while the strength
+        // is above zero, and the shader reads it only then. The camera's X and Z modulo the ring's
+        // span place the repeating texture in the world without large coordinates in the shader.
+        bool terrainShadows = TerrainShadowsDrawable;
+        prog.Uniform("vhTerrainShadowStrength", terrainShadows ? TerrainShadowStrength : 0f);
+        if (terrainShadows)
+        {
+            prog.BindTexture2D("vhShadowHeights", shadowHeights.TextureId, ShadowHeightsUnit);
+            prog.Uniform("vhShadowWrap", (float)RainWrap(camPos.X, LodShadowHeightField.SpanBlocks),
+                (float)RainWrap(camPos.Z, LodShadowHeightField.SpanBlocks));
+            prog.Uniform("vhShadowSpan", (float)LodShadowHeightField.SpanBlocks);
+            prog.Uniform("vhShadowReach", LodShadowHeightField.ReachBlocks);
+        }
 
         // Far Clouds' shadow. Declared in the fragment inputs every one of these programs shares (G174);
         // the map is bound only when the shader may read it.
@@ -7345,6 +7392,8 @@ public partial class LodTerrainRenderer : IRenderer
                 SeasonColumnUnit);
         if (cloudShadow.On)
             target.BindTexture2D("vhCloudMap", cloudShadow.TextureId, CloudMapUnit);
+        if (TerrainShadowsDrawable)
+            target.BindTexture2D("vhShadowHeights", shadowHeights.TextureId, ShadowHeightsUnit);
         BindExactWaterDepth(target);
     }
 
@@ -9136,6 +9185,7 @@ public partial class LodTerrainRenderer : IRenderer
         DisposeSeamFieldTexture();
         DisposeBlockTableTexture();
         blockLightTiles.Dispose();
+        shadowHeights.Dispose();
         DisposeSkyWitnessResources();
         DisposeTaaResources();
         UnregisterSilhouetteFogStage();
