@@ -2,8 +2,7 @@
 
 Windows, Python standard library, and the game's Lib/glfw3.dll; no game process is started.
 Usage: python scripts/rain-curtain-check.py --game GAME --out notes/rain-curtain
-Optional --before FILE renders a previous fragment shader for comparison.
-The PNGs are diagnostic scenes, not evidence of the effect's appearance in game.
+The PNG shows the geometry rendered by the diagnostic shader against a synthetic scene.
 """
 
 import argparse
@@ -11,7 +10,6 @@ import ctypes as C
 import json
 import math
 from pathlib import Path
-import statistics
 import struct
 import zlib
 
@@ -103,54 +101,50 @@ class GL:
         else:
             self.fn('Uniform1f', None, C.c_int, C.c_float)(loc, value)
 
-    def render(self, program, rain=True, snow=0., cloud=None, end=3000., fall=0., strength=1.,
-               camera_x=0., camera_y=200., reverse=False):
-        width, height, grid = 512, 192, 200
+    def render(self, program, scene):
+        width, height = scene.width, scene.height
         self.fn('UseProgram', None, C.c_uint)(program)
-        identity = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.]
-        if reverse:
-            identity[0] = identity[10] = -1.
-        self.uniform(program, 'invView', identity)
-        # A synthetic pinhole view of a storm 1.5 km away, cloud base 425, camera height 200.
-        projection = [end * 0.8, 0., 0., 0., 0., end * 0.18, 0., 0., 0., 0., 1., 0., 0., 0., end, 1.]
-        self.uniform(program, 'invProjection', projection)
-        for name, value in dict(cameraY=camera_y, cameraNoiseXZ=(camera_x, 0.), rainOrigin=(-5000. - camera_x, -5000.),
-                                rainTileBlocks=50., rainWidth=200., cloudOrigin=(-5000. - camera_x, -5000.),
-                                cloudTileBlocks=50., cloudWidth=200., cloudLevel=450., shaftStart=96., shaftFade=96.,
-                                shaftReach=4600., shaftStrength=strength, rainTone=0.35, seaLevel=110.,
-                                rainFall=fall, rainSlant=(0., 0.), rgbaFogIn=(0.7, 0.7, 0.7, 1.), dayLight=1.).items():
-            self.uniform(program, name, value)
-        self.uniform(program, 'cloudColourOk', 1, integer=True)
+        direction = scene.direction
+        inverse_view = [direction, 0., 0., 0., 0., 1., 0., 0., 0., 0., direction, 0., 0., 0., 0., 1.]
+        self.uniform(program, 'invView', inverse_view)
+        # Fixed pixel directions. Scene depth controls the endpoint via homogeneous W.
+        inverse_projection = [600., 0., 0., 0., 0., 360., 0., 0., 0., 0., 0., -10., 0., 0., 1500., 10.5]
+        self.uniform(program, 'invProjection', inverse_projection)
+        self.uniform(program, 'cameraY', scene.camera[1])
+        self.uniform(program, 'rainOrigin', scene.relative_origin)
+        self.uniform(program, 'rainTileBlocks', 50.)
+        self.uniform(program, 'rainParity', (scene.origin[0] // 50 + scene.origin[1] // 50) & 1, integer=True)
+        self.uniform(program, 'cloudOrigin', (scene.relative_origin[0] + 5., scene.relative_origin[1] - 4.))
+        self.uniform(program, 'cloudTileBlocks', 50.)
+        self.uniform(program, 'cloudLevel', 250.)
+
+        depth_values = [component for y in range(height) for x in range(width)
+                        for component in (scene.depth(x, y), 0., 0., 1.)]
         rain_values, clouds = [], []
-        for j in range(grid):
-            for i in range(grid):
-                x, z = -4975. + i * 50., -4975. + j * 50.
-                # Reverse scene mirrors the world too, exercising negative traversal steps.
-                scene_x, scene_z = (-x, -z) if reverse else (x, z)
-                wet = rain and abs(scene_x) < 950. and 1500. <= scene_z < 4000.
-                rain_values.extend((0.3 if wet else 0., snow, 0., 0.))
-                clouds.extend(cloud(scene_x, scene_z) if cloud else (2. if wet else 0., 0., -0.5, 2.))
+        for z in range(scene.size):
+            for x in range(scene.size):
+                rain_values.extend((*scene.rain.get((x, z), (0., 0.)), 0., 0.))
+                clouds.extend((1., 0., (scene.base(x, z) - 250.) / 50., 2.))
         textures = []
         for unit, (name, w, h, data) in enumerate([
-            ('sceneDepth', width * 2, height * 2, [0.5, 0., 0., 1.] * (width * height * 4)),
-            ('rainTable', grid, grid, rain_values), ('cloudMap', grid, grid, clouds),
-            ('cloudColour', grid, grid, [0.6, 0.6, 0.6, 1.] * (grid * grid))]):
+            ('sceneDepth', width, height, depth_values), ('rainTable', scene.size, scene.size, rain_values),
+            ('cloudMap', scene.size, scene.size, clouds)
+        ]):
             self.fn('ActiveTexture', None, C.c_uint)(0x84C0 + unit)
             textures.append(self.texture(w, h, data))
             self.uniform(program, name, unit, integer=True)
         framebuffer = self.make('Framebuffers')
         self.fn('BindFramebuffer', None, C.c_uint, C.c_uint)(0x8D40, framebuffer)
         self.fn('ActiveTexture', None, C.c_uint)(0x84C0 + 4)
-        for attachment in range(2):
-            target = self.texture(width, height)
-            textures.append(target)
-            self.fn('FramebufferTexture2D', None, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_int)(
-                0x8D40, 0x8CE0 + attachment, 0x0DE1, target, 0)
-        self.fn('DrawBuffers', None, C.c_int, C.POINTER(C.c_uint))(2, (C.c_uint * 2)(0x8CE0, 0x8CE1))
+        target = self.texture(width, height)
+        textures.append(target)
+        self.fn('FramebufferTexture2D', None, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_int)(
+            0x8D40, 0x8CE0, 0x0DE1, target, 0)
         assert self.fn('CheckFramebufferStatus', C.c_uint, C.c_uint)(0x8D40) == 0x8CD5
         vao = self.make('VertexArrays')
         self.fn('BindVertexArray', None, C.c_uint)(vao)
         self.fn('Viewport', None, C.c_int, C.c_int, C.c_int, C.c_int)(0, 0, width, height)
+        self.fn('Clear', None, C.c_uint)(0x4000)
         self.fn('DrawArrays', None, C.c_uint, C.c_int, C.c_int)(4, 0, 3)
         pixels = (C.c_float * (width * height * 4))()
         self.fn('ReadBuffer', None, C.c_uint)(0x8CE0)
@@ -167,100 +161,95 @@ class GL:
         self.glfw.glfwTerminate()
 
 
-def preview(path, result):
-    width, height, values = result
-    data = bytearray()
-    for i in range(width * height):
-        y = i // width
-        background = 0.62 if y > height / 2 else 0.38
-        alpha = values[i * 4 + 3]
-        for channel in range(3):
-            linear = values[i * 4 + channel] + (1. - alpha) * background
-            data.append(round(255 * max(0., min(1., linear)) ** (1. / 2.2)))
-    png(path, width, height, data)
+class Scene:
+    width, height, size = 320, 180, 16
+    origin = (-350, -50)
+    rain = {
+        (5, 7): (0.3, 0.), (6, 7): (0.0001, 0.), (7, 7): (0.3, 1.),
+        (8, 7): (0.3, 0.99), (7, 8): (0.3, 0.), (9, 11): (0.8, 0.)
+    }
+
+    def __init__(self, camera, direction=1., foreground=False):
+        self.camera = camera
+        self.direction = direction
+        self.foreground = foreground
+        self.relative_origin = (self.origin[0] - camera[0], self.origin[1] - camera[2])
+
+    def depth(self, x, y):
+        # Foreground ridge occludes the lower portion and the left side of the volume.
+        if self.foreground and y < 30 + x / 8:
+            return 0.05
+        return 0.99 if y > 18 else 0.82
+
+    def base(self, x, z):
+        return 210. + (x % 4) * 14. + (z % 3) * 4.
+
+    def expected(self, x, y):
+        # Independent brute-force slab intersection against each rain box, with no grid traversal.
+        ray = (self.direction * 0.4 * ((x + 0.5) * 2 / self.width - 1),
+               0.24 * ((y + 0.5) * 2 / self.height - 1), self.direction)
+        endpoint = 1500. / (20.5 - self.depth(x, y) * 20.)
+        nearest = None
+        for (cell_x, cell_z), (amount, snow) in self.rain.items():
+            if amount == 0. or snow == 1.:
+                continue
+            west = self.origin[0] + cell_x * 50.
+            north = self.origin[1] + cell_z * 50.
+            bounds = [(west, west + 50.), (0., self.base(cell_x, cell_z)), (north, north + 50.)]
+            enter, leave = 0., endpoint
+            for (low, high), camera, direction in zip(bounds, self.camera, ray):
+                if direction == 0.:
+                    if not low <= camera < high:
+                        leave = -1.
+                else:
+                    first, last = sorted(((low - camera) / direction, (high - camera) / direction))
+                    enter, leave = max(enter, first), min(leave, last)
+            if enter < leave and (nearest is None or enter < nearest[0]):
+                parity = (self.origin[0] // 50 + self.origin[1] // 50 + cell_x + cell_z) & 1
+                nearest = enter, parity
+        return 0 if nearest is None else nearest[1] + 1
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--game', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--before', type=Path)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     shaders = Path(__file__).resolve().parents[1] / 'VintageHorizons/assets/dodenslandscapes/shaders'
     gl = GL(args.game)
     try:
-        vertex = (shaders / 'lodrainshafts.vsh').read_text()
-        program = gl.program(vertex, (shaders / 'lodrainshafts.fsh').read_text())
-        # Compile/link the full-resolution composition program too.
-        gl.program((shaders / 'lodrainupsample.vsh').read_text(), (shaders / 'lodrainupsample.fsh').read_text())
-        current = gl.render(program)
-        w, h, values = current
-        assert all(math.isfinite(x) and -1e-5 <= x <= 1.00001 for x in values), 'Invalid output'
-        assert max(values[3::4]) > 0.3, 'No substantial rain'
-        for name, options in [('dry', dict(rain=False)), ('foreground', dict(end=1000.)), ('off', dict(strength=0.))]:
-            assert max(gl.render(program, **options)[2][3::4]) == 0., name + ' received rain'
-        assert max(values[(h * 15 // 16) * w * 4 + 3::4]) == 0., 'Rain drawn through cloud ceiling'
-        # A cloud only one tile wide in depth, before the rain, must attenuate it by exp(-2).
-        # This also tests horizontal rays, where a fixed 24-probe march can skip the tile.
-        def narrow_cloud(x, z):
-            return (2., 0., -0.5, 2.) if 800. <= z < 850. else (0., 0., 0., 2.)
-        clear = gl.render(program, camera_y=430., cloud=lambda x, z: (0., 0., 0., 2.))
-        blocked = gl.render(program, camera_y=430., cloud=narrow_cloud)
-        mid = ((h // 2) * w + w // 2) * 4 + 3
-        ratio = blocked[2][mid] / clear[2][mid]
-        assert abs(ratio - math.exp(-2.)) < 0.005, ('Thin cloud visibility', ratio)
-        # Signed X and Z crossings, with analytical attenuation through the same 50-block slab.
-        for reverse in [False, True]:
-            if reverse:
-                clear = gl.render(program, camera_y=430., reverse=True, cloud=lambda x, z: (0., 0., 0., 2.))
-                blocked = gl.render(program, camera_y=430., reverse=True, cloud=narrow_cloud)
-            for x in [w // 3, w // 2, w * 2 // 3]:
-                index = ((h // 2) * w + x) * 4 + 3
-                direction_x = ((x * 2 + 0.5) / (w * 2) * 2. - 1.) * 0.8
-                direction_y = (((h // 2) * 2 + 0.5) / (h * 2) * 2. - 1.) * 0.18
-                expected = math.exp(-2. * math.sqrt(1. + direction_x ** 2 + direction_y ** 2))
-                actual = blocked[2][index] / clear[2][index]
-                assert abs(actual - expected) < 0.005, ('Signed cloud traversal', reverse, x, actual, expected)
-        # Adjacent cloud cells with different bases: rain must start below the exact tile, with
-        # no interpolated strip leaking into the low cloud on the left.
-        stepped = gl.render(program, camera_y=430., cloud=lambda x, z: (0., 0., -1. if x < 0. else 0., 2.))
-        row = [stepped[2][((h // 2) * w + x) * 4 + 3] for x in range(w)]
-        assert max(row[:w // 2]) == 0. and max(row[w // 2:]) > 0.2, 'Rain crossed a stepped cloud base'
-        # Test the curtain face across several depths: its openings must remain present as the
-        # wet path grows, and its vertical structure must survive rather than average to a veil.
-        def stats(result):
-            width, height, data = result
-            row = [data[((height // 2) * width + x) * 4 + 3] for x in range(width // 3, width * 2 // 3)]
-            return dict(mean=statistics.mean(row), spread=statistics.pstdev(row), minimum=min(row), maximum=max(row))
-        shallow = stats(gl.render(program, end=2200.))
-        deep = stats(gl.render(program, end=3900.))
-        assert deep['spread'] / deep['mean'] > 0.35, ('Streaks averaged away', deep)
-        assert deep['minimum'] < 0.12 and deep['maximum'] > 0.3, ('Openings filled', deep)
-        assert deep['minimum'] <= shallow['minimum'] + 0.05, 'Deeper rain filled thin folds'
-        moved = gl.render(program, camera_x=25.)
-        # At the flat front z=1500, translating camera +25 matches shifting the old image by
-        # 25 / (2 * 0.8 * 1500 / width) pixels. Compare to linear interpolation at that location.
-        shift = 25. / (2. * 0.8 * 1500. / w)
-        errors = []
-        for x in range(w // 3, w * 2 // 3 - 8):
-            sample = x + shift
-            a = int(sample)
-            u = sample - a
-            before = values[((h // 2) * w + a) * 4 + 3] * (1. - u) + values[((h // 2) * w + a + 1) * 4 + 3] * u
-            errors.append(abs(before - moved[2][((h // 2) * w + x) * 4 + 3]))
-        assert statistics.mean(errors) < 0.04, ('Pattern follows camera', statistics.mean(errors))
-        falling = gl.render(program, fall=80.)
-        assert max(abs(a-b) for a, b in zip(values[3::4], falling[2][3::4])) > 0.02, 'Fall animation frozen'
-        snow = gl.render(program, snow=1.)
-        assert statistics.mean(snow[2][3::4]) > statistics.mean(values[3::4]), 'Snow lost its softer veil'
-        preview(args.out / 'after.png', current)
-        report = dict(after=stats(current), shallow=shallow, deep=deep, thin_cloud_transmission=ratio,
-                      camera_translation_error=statistics.mean(errors), result='PASS')
-        if args.before:
-            previous = gl.render(gl.program(vertex, args.before.read_text()))
-            preview(args.out / 'before.png', previous)
-            report['before'] = stats(previous)
+        program = gl.program((shaders / 'lodrainshafts.vsh').read_text(), (shaders / 'lodrainshafts.fsh').read_text())
+        report = {}
+        for name, scene in [
+            ('outside', Scene((4.13, 180.19, 0.17))),
+            ('foreground', Scene((4.13, 180.19, 0.17), foreground=True)),
+            ('above', Scene((40.13, 300.19, 110.17))),
+            ('reverse', Scene((40.13, 180.19, 700.17), direction=-1.)),
+            ('inside', Scene((10.13, 180.19, 370.17))),
+            ('outside-grid', Scene((-10.13, 185.19, -110.17))),
+        ]:
+            w, h, values = gl.render(program, scene)
+            data = bytearray()
+            counts = [0, 0, 0]
+            for y in range(h):
+                for x in range(w):
+                    i = (y * w + x) * 4
+                    red, green, blue, alpha = values[i:i + 4]
+                    assert all(math.isfinite(value) for value in (red, green, blue, alpha))
+                    assert alpha in (0., 1.), ('Non-binary opacity', name, x, y, alpha)
+                    observed = 0 if alpha == 0. else (1 if green > 0.5 else 2)
+                    expected = scene.expected(x, y)
+                    assert observed == expected, (name, x, y, observed, expected)
+                    counts[observed] += 1
+                    if alpha == 0.:
+                        data.extend((100, 108, 104))
+                    else:
+                        data.extend(round(value * 255.) for value in (red, green, blue))
+            assert sum(counts[1:]) > 0, ('Fixture never hit rain', name)
+            report[name] = dict(clear=counts[0], bright_column=counts[1], dark_column=counts[2])
+            png(args.out / f'{name}.png', w, h, data)
+        assert report['foreground']['clear'] > report['outside']['clear'], 'Foreground failed to hide columns'
         (args.out / 'results.json').write_text(json.dumps(report, indent=2) + '\n')
         print(json.dumps(report, indent=2))
     finally:

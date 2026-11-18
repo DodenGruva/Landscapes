@@ -12,8 +12,7 @@ namespace VintageHorizons.Render;
 /// fronts the clouds darken for. A world's <c>/weather setprecip</c> applies here as in the game.
 ///
 /// <para>The grid is the world's own: tiles of <see cref="TileBlocks"/> blocks, the texel's world
-/// tile index <c>origin + i</c>, values at tile centres, so a linear sampler blends between centres
-/// and a shaft's edge is soft. The camera's tile sits in the middle.</para>
+/// tile index <c>origin + i</c>, values at tile centres. The camera's tile sits in the middle.</para>
 ///
 /// One worker at a time; the main thread starts it, takes its finished table and uploads it, so the
 /// one buffer is never written while it is read.
@@ -28,7 +27,7 @@ internal sealed class FarRainTable
 
     /// <summary>A finished table: texels RG, row by row, X fastest.</summary>
     internal readonly record struct Result(byte[] Texels, int Width, int OriginTileX, int OriginTileZ,
-        int RainyTiles, float Heaviest);
+        int RainyTiles);
 
     Task<Result>? running;
     // Null until the first start. Not long.MinValue: "now - MinValue" overflows to a negative
@@ -65,8 +64,8 @@ internal sealed class FarRainTable
                 },
                 (rawRainfall, x, z) => FarWeatherPick.RainCloudness(weather, scratch,
                     FarWeatherPick.GameRainfall(rawRainfall, seaLevel), x, z, totalDays),
-                out int rainy, out float heaviest);
-            return new Result(texels, width, originX, originZ, rainy, heaviest);
+                out int rainy);
+            return new Result(texels, width, originX, originZ, rainy);
         });
         return true;
     }
@@ -111,10 +110,9 @@ internal sealed class FarRainTable
     internal static void ComputeInto(byte[] texels, int width, int originTileX, int originTileZ,
         System.Func<int, int, (float Temperature, float Rainfall)> climateAt,
         System.Func<float, int, int, float> cloudness,
-        out int rainyTiles, out float heaviest)
+        out int rainyTiles)
     {
         rainyTiles = 0;
-        heaviest = 0f;
         int at = 0;
         for (int j = 0; j < width; j++)
         {
@@ -125,10 +123,10 @@ internal sealed class FarRainTable
                 (float temperature, float rainfall) = climateAt(x, z);
                 float precipitation = Precipitation(cloudness(rainfall, x, z));
                 float snow = precipitation > 0f ? SnowShare(temperature) : 0f;
-                texels[at++] = ToByte(precipitation);
-                texels[at++] = ToByte(snow);
-                if (precipitation > 0f) rainyTiles++;
-                if (precipitation > heaviest) heaviest = precipitation;
+                // Preserve dry versus wet and mixed versus pure snow after byte quantization.
+                texels[at++] = precipitation > 0f ? Math.Max((byte)1, ToByte(precipitation)) : (byte)0;
+                texels[at++] = snow < 1f ? Math.Min((byte)254, ToByte(snow)) : (byte)255;
+                if (precipitation > 0f && snow < 1f) rainyTiles++;
             }
         }
     }

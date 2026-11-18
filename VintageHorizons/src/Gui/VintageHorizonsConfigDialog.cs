@@ -1101,8 +1101,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         + "of the game's own shadow setting. Needs Far Clouds. (.dlclouds shadows)";
 
     const string RainShaftsTip =
-        "Grey veils of rain, or paler ones of snow, under distant rain clouds, from a little past "
-        + "the game's own rain out to the edge of the clouds. They follow the game's rain fronts. "
+        "Shows a solid square column beneath the clouds in each 50-block weather cell where it rains. "
         + "Needs Far Clouds. (.dlclouds rain)";
 
     /// <summary>
@@ -1181,12 +1180,10 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             + "near; raise it if a hard edge shows at the seam. (.dlclouds seamfade)",
             100, look => look.ShadowSeamFade, (look, v) => look with { ShadowSeamFade = v }),
         new("rain-tone", "Rain tone",
-            "Rain's brightness as a share of the cloud above it. Lower is darker; your own 35% is the "
-            + "default. Snow is a little paler. (.dlclouds raintone)",
+            "Saved rain brightness for the normal effect. The diagnostic columns use fixed colours. (.dlclouds raintone)",
             150, look => look.RainTone, (look, v) => look with { RainTone = v }),
         new("rain-density", "Rain density",
-            "How thick the rain is: 100% is the default; higher hides more of what is behind a storm. "
-            + "(.dlclouds raindensity)",
+            "Saved rain density for the normal effect. The diagnostic columns are always solid. (.dlclouds raindensity)",
             400, look => look.RainDensity, (look, v) => look with { RainDensity = v }),
         new("rain-clouds", "Rain clouds",
             "Wherever it rains, the cloud above is built up to a thick, dark rain cloud: 100% the whole way, "

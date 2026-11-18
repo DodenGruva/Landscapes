@@ -1,7 +1,6 @@
 #version 330 core
 
-// One full-screen triangle, as for the seam fog: the shafts' shape and depth come from the rain
-// table, the cloud map and the scene's depth texture, not from geometry.
+// One full-screen triangle for exact per-pixel intersection with the rain debug columns.
 void main()
 {
     vec2 corner = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));

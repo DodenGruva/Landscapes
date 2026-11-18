@@ -4023,8 +4023,6 @@ public partial class VintageHorizonsModSystem : ModSystem
         FarCloudShadows.SeamFade = look.ShadowSeamFade;
         RainClouds.Strength = look.RainClouds;
         if (renderer == null) return;
-        renderer.RainTone = look.RainTone;
-        renderer.RainDensity = look.RainDensity;
         renderer.TerrainShadowStrength = look.TerrainShadows;
         renderer.SmallShadowShare = look.SmallShadows;
         renderer.HazeStrength = look.HazeStrength;
