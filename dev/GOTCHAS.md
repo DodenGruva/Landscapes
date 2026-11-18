@@ -6379,3 +6379,104 @@ dark veil over sky reads light grey. dev.9-dev.11 each fixed one of these and th
 together over the sky, and compare with the owner's paired shots of the same storm far off and from inside it.
 
 **Found:** 2026-11-17, Session 126.
+
+### G354 - The game's shadow intensity is the player's, and fades at a low sun
+
+**Trigger:** scaling anything on distant terrain by `shadowIntensity` (the engine's `DropShadowIntensity`).
+
+**Trap:** `SystemRenderShadowMap` (decompiled 1.22.7) sets it from the sun's height (`SunPosition.Y / 20`), less the fog
+density of the `weather` and `serverambient` modifiers where the player stands, and below 0.12 lets it fall to nothing over a
+few seconds. Cloud shadows scaled by it vanished whenever the player stood under cloud (dev.4-dev.13); terrain shadows
+scaled by it vanished at sunrise and sunset, when they should be longest (dev.17-dev.18).
+
+**Safer action:** for a far effect, take the sun's own height (`SunPositionNormalized`) and the clouds over that spot;
+keep `shadowIntensity` only where matching vanilla's own term at the seam (the daylight boost, blended out with distance).
+
+**Found:** 2026-11-17, Session 127.
+
+### G355 - The game's ambient colour carries the player's own weather
+
+**Trigger:** lighting distant terrain with `Ambient.BlendedAmbientColor` (or the fog colour).
+
+**Trap:** `AmbientManager.UpdateAmbient` blends every modifier in order, among them `weather`, `lightningambient`,
+`desertstorm` and `blackfogincaves`, which describe only where the player stands. A storm overhead dimmed every mountain to
+the horizon (owner, dev.18).
+
+**Safer action:** repeat the blend without those (`LodSteadyFogColour.SteadyAmbient`; the seam fog keeps them at 30%), and
+move from the game's own value at the vanilla edge to the steady one with distance, so the seam still matches (decision 88).
+
+**Found:** 2026-11-17, Session 127.
+
+### G356 - A pass after the clouds is painted over them
+
+**Trigger:** drawing something distant in AfterOIT, such as rain shafts, against the scene depth.
+
+**Trap:** the game's volumetric clouds are composited in OIT and write no depth, so a far storm drawn later lands on top of
+every nearer white cloud: the horizon went dark through the clouds in front of it (owner, dev.15).
+
+**Safer action:** march the ray through the cloud slab with the game's own model (`1 - exp(-opacity * path in tiles)` from
+the cloud map) up to where the effect begins, and dim the effect by what that leaves.
+
+**Found:** 2026-11-17, Session 127.
+
+### G357 - Light rain falls from a thin cloud
+
+**Trigger:** expecting the game's cloud map to hold a rain cloud wherever it rains.
+
+**Trap:** a tile's thickness, opacity and brightness are its weather patterns' values only leaned toward the rain overlay
+pattern by the tile's rain cloudiness (`WeatherDataReaderBase.pgetBlendedCloudThicknessAt` and siblings), and rain begins at
+half way, so light rain falls under a thin sheet or near-clear sky.
+
+**Safer action:** raise the tile's targets after the game's pass where it rains (`RainClouds`), easing from the value before
+the pass at the game's own speed; never patch the small shared getters (G262).
+
+**Found:** 2026-11-17, Session 127.
+
+### G358 - The fog colour in rain is far brighter than a cloud's underside
+
+**Trigger:** colouring rain, or anything under a cloud, from `rgbaFogIn`.
+
+**Trap:** rain coloured at 0.68 of the fog colour came out as bright as the cloud above it (208 against 219 on screen): white
+mist, not rain (dev.13). The cloud's lit grey is much darker than the fog.
+
+**Safer action:** take the colour from the game's own cloud colour per tile (`CloudRendererMap.TextureCol`, beside the map),
+times a tone the owner sets.
+
+**Found:** 2026-11-17, Session 127.
+
+### G359 - A ramp on the rain field draws fog, not curtains
+
+**Trigger:** fading rain in where the game's rain field begins.
+
+**Trap:** the field changes slowly across the land, so any ramp on it spreads a curtain's side over hundreds of blocks, and
+rain over whole fronts seen from above reads as a general fog (owner, dev.14-dev.15); an edge-softness dial did not help.
+
+**Safer action:** make the side a contour of the field, give every raining tile a cloud above it, and hang the rain from that
+cloud's base, densest just under it.
+
+**Found:** 2026-11-17, Session 127.
+
+### G360 - Vanilla terrain has no cloud shadows
+
+**Trigger:** fading a distant-terrain effect to nothing across the seam band to match vanilla.
+
+**Trap:** the game's terrain shaders have no cloud term at all, so a cloud shadow faded toward the seam made shaded ground
+brighten as the player came near and darken again once vanilla's own (globally dimmed) terrain took over (owner, dev.14).
+Holding the shadow to the seam instead draws a stepped line at vanilla's edge when the player is in sun.
+
+**Safer action:** hold it to the seam and give way by how solid the cloud over the player is (dev.16); a full answer would
+put cloud shadows on vanilla terrain too.
+
+**Found:** 2026-11-17, Session 127.
+
+### G361 - A mean height map averages small hills and trees away
+
+**Trigger:** sampling terrain shadows from cell means.
+
+**Trap:** an 8-block cell's mean top flattens a 4-block hill and turns a lone tree into a few tenths of a block, so nothing
+small casts a shadow (owner, dev.17). The first step 12 blocks out also skips short shadows.
+
+**Safer action:** keep a finer ring of each cell's HIGHEST top for level 0 (2-block cells) and march it first in short steps;
+keep the mean for the coarse ring, where forests should shade as a mass and single trees should not.
+
+**Found:** 2026-11-17, Session 127.

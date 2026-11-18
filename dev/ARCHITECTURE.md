@@ -892,11 +892,38 @@ live until the exact replacement persistence revision is acknowledged.
     and stores temperature as it reads its own (G352). Feature bit 3; requests of at most 32 regions, 256 queued per player.
     Rejected: Algernon's `SampleColumn` as the source (far more work, climate read at a distorted position).
 85. **Cloud shadows and rain shafts read the game's cloud map; no march keys a dither to the screen** (owner, 2026-11-17;
-    0.5.3-dev.4, dev.8-dev.12). Shadows: `1 - exp(-opacity * slab path)` along the light, as dark as vanilla's far block
-    shadow at most, faded across the seam band, independent of the game's shadow setting (owner). Rain shafts: an AfterOIT
-    half-resolution march at 0.95 under the cloud map, rebuilt with the seam fog's depth-aware upsample, skipped while no tile
-    has rain; their look is still being tuned (G353). Neither the shafts nor the seam fog offsets samples by a hash of the
-    pixel's screen position (G348), and a check keeps it out.
+    0.5.3-dev.4, dev.8-dev.16). Shadows: `1 - exp(-opacity * slab path)` along the light, taking their own depth of the light
+    (0.55 by default, the owner's) faded by the sun's height and daylight only, never by the game's `shadowIntensity`, which
+    follows the player's weather (G354). They hold to the seam (Shadow fade at seam, default 0), since vanilla terrain has no
+    cloud shadows and fading them made ground brighten on approach (G360), and there give way by how solid the cloud over the
+    player is. Rain shafts: an AfterOIT half-resolution march at 0.95, rebuilt with the seam fog's depth-aware upsample.
+    Neither the shafts nor the seam fog offsets samples by a hash of the pixel's screen position (G348), and a check keeps it out.
+86. **Rain falls where the game says it rains, from a cloud, behind nearer clouds** (owner, 2026-11-17; 0.5.3-dev.13-dev.16).
+    The shafts' extent is the game's own rain field (`FarRainTable`), its side a contour of that field; they hang from the
+    cloud base, densest under it and thinning toward the ground, in a share of the game's own lit cloud colour
+    (`CloudRendererMap.TextureCol`, Rain tone 0.35, the owner's; G358). Every raining tile gets a rain cloud: after the game's
+    tile pass `RainClouds` floors its targets (thick, nearly opaque, darker, not flat) by the game's rain rule, near tiles too,
+    and eases it from its pre-pass value at the game's speed (G357; owner: "rain requires clouds", changing vanilla to fit is
+    fine). The march dims the rain by the game's clouds between the camera and the rain (G356). Rejected: rain only under the
+    cloud map's cores, columns from a separate noise (dev.10-dev.12), ramps on the rain field (G359).
+87. **Terrain shadows come from height maps of land and canopy** (owner, 2026-11-17; 0.5.3-dev.17-dev.19). `LodShadowHeightField`
+    rings: coarse, 8-block cells to about 4 km, each the MEAN top of levels 0-3 (forests shade as a mass, lone trees not);
+    fine, 2-block cells to about 1 km, level 0 only, each the HIGHEST top (small hills and every tree shade, trees as a
+    canopy-sized blob; G361). The mesher notes column tops as it walks them; the renderer stamps sections, the finer level
+    winning, refills strips as the ring follows the camera, and uploads a bounded number of rows a frame. The fragment shader
+    marches eight short fine steps then twelve widening coarse ones toward the sun, by the sun's own height (not
+    `shadowIntensity`, G354), faded under a cloud hiding the sun. Rejected: screen-space shadows (lose off-screen casters,
+    follow the view), baked shading (the packed quad has no spare bit and merges greedily), tree shadows true to shape
+    (a height map holds one top per cell).
+88. **Distant terrain is lit without the player's own weather** (owner, 2026-11-17; 0.5.3-dev.19). `LodSteadyFogColour.SteadyAmbient`
+    repeats the game's ambient blend without the local modifiers (G355), and the daylight boost uses the game's drop-shadow
+    intensity from sun and moon alone; ground takes the game's own values at the vanilla edge and these 512 blocks beyond,
+    so the seam matches and far ground is darkened by the clouds over it instead.
+89. **Distance haze on cached terrain** (owner, 2026-11-17; 0.5.3-dev.20). Toward the seam fog's steady colour, zero at the
+    vanilla edge, `strength * (1 - exp(-distance / haze distance))`, thinner where the air between camera and ground is high
+    (400-block falloff), applied before the far edge fades into Farseer's colour. This reverses for distant terrain the
+    Session 63-64 rule that the game's atmosphere stays exactly as the game makes it; vanilla terrain's own fog and haze are
+    untouched. Developer > Haze (60%, 3 km).
 
 ## Concurrency invariants
 

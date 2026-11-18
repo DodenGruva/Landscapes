@@ -8,6 +8,29 @@ first.
 
 ## [Unreleased]
 
+## [0.5.3-dev.20] - 2026-11-17
+
+Test build, not released (Session 127). Distance haze is not yet played.
+
+- **Terrain shadows** (on by default): hills, mountains and forests shade the distant ground behind them, from a height map
+  of the land and its canopy around you out to about 4 km. Within level 0 (about the first kilometre) small hills, bumps and
+  every tree cast shadows too, trees as canopy-sized blobs. They follow the sun, longest at sunrise and sunset, and fade
+  under a cloud that hides the sun there. Developer > Clouds: Terrain shadows and Small terrain shadows;
+  `.dlclouds terrainshadows | smallshadows`.
+- **Distance haze:** distant land fades toward the colour of the air the further away it is, starting at nothing where
+  vanilla terrain ends and thinner from high up, so ridges behind one another separate. New Developer > Haze group:
+  Distance haze and Haze distance; `.dlclouds haze | hazedistance`.
+- **Distant light no longer follows your own weather:** a storm or cloud over you no longer dims every mountain to the
+  horizon. Far ground is lit by the time of day and darkened by the clouds over it instead, and matches vanilla terrain at
+  the edge.
+- **Rain:** rain falls wherever the game says it rains, always from a thick, dark rain cloud (rain now builds one where the
+  cloud was thin, near you too), hangs from the cloud's base as a grey curtain in the cloud's own colour, and is hidden by
+  clouds in front of it. Developer > Clouds: Rain tone, Rain density and Rain clouds.
+- **Cloud shadows** are deeper (55% of the light by default) and no longer disappear when you stand under cloud or fade out
+  as you approach them. Developer > Clouds: Cloud shadow depth and Shadow fade at seam.
+- Every new setting is a dial on the Developer tab, shown at once as it moves; Save keeps it.
+- `.dlclouds here` compares the game's rain where you stand with what the far weather works out there.
+
 ## [0.5.3-dev.12] - 2026-11-17
 
 Test build, not released (Session 126). Rain shafts are still being tuned.

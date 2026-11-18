@@ -4,9 +4,11 @@
 
 ## Start here
 
-Read [Session 126](sessions/SESSION_126.md) first: **0.5.3-dev.12** (`2bd6e1d`) is the last test build, with Far
-Clouds, far weather, cloud shadows, far climate from the server and rain shafts (decisions 82-85); its open work is the
-section "What Session 126 left open" below. Before it, read [Session 125](sessions/SESSION_125.md), then
+Read [Session 127](sessions/SESSION_127.md) first: **0.5.3-dev.20** (`bfb979d`) is the last test build, with rain from
+its own clouds behind nearer clouds, terrain shadows from height maps, distant light without the player's weather and
+distance haze (decisions 85-89); its open work is the section "What Sessions 126 and 127 left open" below. Before it,
+read [Session 126](sessions/SESSION_126.md) (0.5.3-dev.12: Far Clouds, far weather, cloud shadows, far climate from the
+server, decisions 82-85), then [Session 125](sessions/SESSION_125.md), then
 [Session 124](sessions/SESSION_124.md). **0.5.2-dev.52**
 (`6395851`) was the last test build, played and accepted on the owner's AMD card and on an NVIDIA RTX 3060 Ti:
 the settings window pass, Dense Leaves with rounded tiles, the NVIDIA read-back stalls removed (decision 81), pictures
@@ -32,48 +34,48 @@ fast tier passes (27,056 assertions at 0.5.2-dev.52). Session 118 built the ModD
 is solved for him by the all-cores garbage collector, an opt-in switch on General (0.4.134, settled
 decision 54), and the game's chunk thread rests when it has nothing to do (0.4.132, settled decision 53).
 
-### What Session 126 left open
+### What Sessions 126 and 127 left open
 
-- **Rain shafts are unsatisfactory (owner, 2026-11-17).** Continue in a new session from his paired screenshots of one storm
-  far off and from inside vanilla's rain (2026-11-17 14:34-14:53 in `Pictures\Vintagestory`). dev.9 read as a pale mist,
-  dev.10 had a screen-fixed pattern and see-through columns, dev.11 dense but still bright and misty; dev.12 (rain a
-  quarter of the fog colour, columns 640/160 blocks with clear gaps, full height) is unplayed. G353 lists what each round
-  learned. Options not tried: shafts shaped by the game's own cloud cells (the cloud map) instead of a separate noise,
-  darkening by how covered the sky above is, a lighter veil at the foot, and a mock-up in the style of `scripts/fog-mockup`
-  so the look can be judged before a build. Snow is judged 30 blocks above sea level, not at the ground.
-- **Measure rain shafts' cost:** a `.dlhitch` with `.dlclouds rain off` and `on`, a storm in view (40 half-resolution steps).
+- **Distance haze (dev.20) is unplayed.** Ask for the look at midday, sunset and night, whether 60% at 3 km suits, any line
+  at the vanilla edge or where cached terrain meets Farseer, and whether the seven-tab Developer strip fits. Not done: haze
+  that thickens in rain or fog, as in Ghostchunks' stormy scene, without following the player's own weather (G355).
+- **Rain (dev.16) is unjudged.** The owner set rain aside after dev.15 ("let's take a break from rain"); dev.16's rain clouds
+  over every raining tile, occlusion by nearer clouds and curtains hanging from their base have not been looked at. If they
+  still read as fog, G359 and decision 86 say where the last attempts stood; a mock-up in the style of `scripts/fog-mockup`
+  would let the look be judged before a build. Snow is judged 30 blocks above sea level, not at the ground.
+- **A far storm the game holds was missing** from the far sky at one spot where vanilla rained (owner, dev.12). `.dlclouds
+  here`, run standing in the game's rain, compares the game's rain rule and rainfall with the far climate's; not yet run.
+- **The line at vanilla's edge under a cloud shadow** (owner's 18:21 shot, dev.15): dev.16 gives way by the player's own
+  cover, resting on the game dimming the whole view under that cloud. Unconfirmed. The full answer would be cloud shadows
+  on vanilla terrain itself (patching the game's terrain shaders, which the owner allows "to sensibly fit").
+- **Low-sun speckle:** terrain shadows at a grazing sun may stripe voxel slopes (dev.19 is their first real low-sun test).
+- **Measure the new costs:** a `.dlhitch` pair each for rain shafts (`.dlclouds rain off`/`on`, a storm in view: 40 + 24
+  half-resolution steps) and terrain shadows (`.dlclouds terrainshadows 0` against 0.6, and `smallshadows` 0 against 1).
+  The owner says performance "seems good" through dev.18.
+- **The fast tier's count on 1.22.7 varied** on single runs (27,300-27,504 against 27,607, 0 failures, full on rerun);
+  find which group runs fewer assertions sometimes.
 - **The seam fog without its dither (dev.12) is unseen in game.** Ask whether the splotchy shimmer is gone and whether
   smooth bands replaced it; the mock-up only covers full resolution (G348).
-- **Developer > Clouds** has not been seen on screen (four switches and the status text).
 - **Far climate:** unverified on a dedicated server, with a second player, and on a world without Watersheds; the server's
   minute line in `server-debug.log` says what it generated and matched.
 - **Far Clouds' default (off) and cost on a weaker machine;** the game's cloud thread allocates 22-33 MB/s of `Vec3d` on the
-  200-tile grid (gen0 pauses at most 3 ms on his machine).
+  200-tile grid (gen0 pauses at most 3 ms on his machine). Terrain shadows, haze and the steady light work without Far
+  Clouds; rain clouds, rain shafts and cloud shadows need it.
 - **The `.dlhzb` wording fix** listed under Session 125 below is still not done.
 
 ### Compared with Ghostchunks (owner, 2026-11-17)
 
 The owner set Ghostchunks 1.6.24 beside us in one world (shots 2026-11-17 16:13-16:58 in `Pictures\Vintagestory`;
-side-by-side crop in the git-ignored `notes/ghostchunks-vs-ours-rain-scene.png`). Its log names what it patches into
-the game's cloud shader: "volumetric clouds: globe, height, reach, haze and lightning". Rain comes first (owner); the rest
-waits. Write our own; never copy its mechanism (the clean-room rule in `dev/plans/PLAN_TERRAIN_HORIZON_WALL_ONLY.md`).
+side-by-side crop in the git-ignored `notes/ghostchunks-vs-ours-rain-scene.png`). Write our own; never copy its mechanism
+(the clean-room rule in `dev/plans/PLAN_TERRAIN_HORIZON_WALL_ONLY.md`). Distance haze and terrain shadows are done
+(Session 127, decisions 87 and 89). Still open:
 
-- **Distance haze on cached terrain.** Their far land fades toward the sky colour with distance, heavily in that one
-  rainy scene (mountains measured 151 grey against a 164 sky; ours 119 and full colour). Owner: theirs is not that hazy
-  all the time; that scene was notable. Ours uses only the game's fog, which is sized for its own view distance and
-  barely touches land 1-3 km out. This reverses part of the Session 63-64 rule that the game's atmosphere stays exactly
-  as the game makes it, so get the owner's call first. Shape to propose: haze on cached terrain only, zero at the seam,
-  growing with distance and with rain or fog, thinner with height. A matched pair in the same weather is still wanted:
-  their nearer treeline was also grey, which may mean they change the game's own fog too.
-- **Shadows on distant terrain.** We have each face lit by which way it faces, and cloud shadows (dev.4). Missing: shadows
-  cast by terrain onto terrain (a ridge darkening the valley behind it; the game's shadow map reaches only a short way)
-  and ambient occlusion (creases, gullies, under forest). Their wide shot shows much stronger slope-to-slope shading.
-  Options: trace the sun over a coarse height map of cached terrain (real GPU cost), or bake occlusion into the mesh
-  when a section is built (almost free while playing). Ask for a clear-day pair of one hillside first.
-- **Speckle on far slopes and trees:** ours sparkles like static where theirs is smooth. Haze will hide part of it; the
+- **Speckle on far slopes and trees:** ours sparkles like static where theirs is smooth. Haze may hide part of it; the
   rest is our own smoothing.
 - **Overcast sky:** ours shows streaks fanning toward the horizon and a bright white strip behind far mountains; theirs
   is smooth.
+- **Ambient occlusion** (creases, gullies, forest floors darker whatever the sun): the fine height map could give a soft
+  version cheaply, so small terrain still reads under overcast when sun shadows are gone. Offered, not asked for.
 - **Speed is ours to keep:** in the same rainy scene they ran 159 FPS average (111 low), we ran 248 (193).
 
 ### Reported after 0.5.2
