@@ -68,7 +68,7 @@ public partial class LodTerrainRenderer
     // Reused every frame: the draw allocates nothing.
     readonly Vec2f rainNoiseXZ = new(), rainOriginXZ = new(), rainCloudOriginXZ = new(), rainSlantXZ = new();
     WeatherSystemClient? rainWeather;
-    long rainWindReadMs = long.MinValue;
+    long? rainWindReadMs;
 
     /// <summary>Set from the config and `.dlclouds rain`.</summary>
     public bool RainShaftsEnabled { get; set; } = true;
@@ -293,7 +293,7 @@ public partial class LodTerrainRenderer
             p.Uniform("rainFall", rainFallBlocks);
             // The wind where the player is, read once a second; the game's rain leans 0.8 blocks
             // sideways per block of fall at wind speed one.
-            if (capi.ElapsedMilliseconds - rainWindReadMs >= 1000)
+            if (rainWindReadMs is not long lastWind || capi.ElapsedMilliseconds - lastWind >= 1000)
             {
                 rainWindReadMs = capi.ElapsedMilliseconds;
                 Vec3d wind = world.BlockAccessor.GetWindSpeedAt(cam);
