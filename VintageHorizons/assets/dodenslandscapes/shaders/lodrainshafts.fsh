@@ -62,8 +62,8 @@ void main()
         float end = min(leave, min(next.x, next.y));
         if (end > enter)
         {
-            vec2 precip = texelFetch(rainTable, cell, 0).rg;
-            if (precip.r > 0.0 && precip.g < 1.0)
+            // Green is the game's rain eligibility computed before amount quantization.
+            if (texelFetch(rainTable, cell, 0).g > 0.0)
             {
                 vec2 centre = rainOrigin + (vec2(cell) + 0.5) * rainTileBlocks;
                 ivec2 cloudCell = ivec2(floor((centre - cloudOrigin) / cloudTileBlocks));

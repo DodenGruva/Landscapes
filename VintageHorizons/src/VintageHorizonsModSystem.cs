@@ -456,44 +456,50 @@ public partial class VintageHorizonsModSystem : ModSystem
         + " " + (renderer?.RainShaftsStatus ?? "rain shafts: no terrain renderer")
         + "; " + (renderer?.TerrainShadowStatus ?? "terrain shadows: no terrain renderer") + ".";
 
-    /// <summary>
-    /// `.dlclouds here`: the rain where the player stands, as the game has it and as the far weather
-    /// works it out. The game holds the climate here, so a difference between the two names which part
-    /// of the far rain is wrong: the rule (game rainfall through our rule disagrees with the game's own
-    /// precipitation) or the far climate (our rainfall disagrees with the game's).
-    /// </summary>
+    /// <summary>Compare the actual inputs to vanilla's local particles with the published rain cell.</summary>
     string RainHereStatus()
     {
-        EntityPlayer? player = capi.World?.Player?.Entity;
-        Vintagestory.GameContent.WeatherSystemClient? weather = capi.ModLoader.GetModSystem<Vintagestory.GameContent.WeatherSystemClient>();
-        if (player == null || weather == null) return "no world or weather yet";
-        int x = (int)Math.Floor(player.Pos.X);
-        int z = (int)Math.Floor(player.Pos.Z);
-        int sea = capi.World!.SeaLevel;
-        double days = capi.World.Calendar.TotalDays;
-        var at = new BlockPos(x, sea, z);
-        ClimateCondition? land = capi.World.BlockAccessor.GetClimateAt(at, EnumGetClimateMode.WorldGenValues);
-        ClimateCondition? now = capi.World.BlockAccessor.GetClimateAt(at, EnumGetClimateMode.NowValues);
-        if (land == null || now == null) return "the game has no climate here yet";
-        var scratch = new ClimateCondition();
-        float gameRule = FarRainTable.Precipitation(FarWeatherPick.RainCloudness(weather, scratch, land.Rainfall, x, z, days));
-        string text = $"Rain here: the game's land rainfall {land.Rainfall:0.00}, precipitation now {now.Rainfall:0.00}; "
-            + $"the far-weather rule on the game's rainfall gives {gameRule:0.00}";
-        if (CloudClimateSnapshot.Current is { } snapshot)
+        IClientWorldAccessor? clientWorld = capi.World;
+        EntityPlayer? player = clientWorld?.Player?.Entity;
+        var weather = capi.ModLoader.GetModSystem<Vintagestory.GameContent.WeatherSystemClient>();
+        if (clientWorld == null || player == null || weather == null) return "no world or weather yet";
+        string text = "Vanilla rain here: waiting for weather.";
+        if (weather.clientClimateCond is { } local && weather.WeatherDataAtPlayer != null
+            && weather.BlendedWeatherData is { } blended)
         {
-            snapshot.At(x, z, out _, out float rawRainfall, out bool real);
-            float ours = FarWeatherPick.GameRainfall(rawRainfall, sea);
-            float oursRain = FarRainTable.Precipitation(FarWeatherPick.RainCloudness(weather, scratch, ours, x, z, days));
-            text += $"; far climate rainfall {ours:0.00} ({(real ? "a real answer" : "spread from the nearest known")}), "
-                + $"which gives {oursRain:0.00}";
+            float amount = FarRainTable.PlayerAmount(local.Rainfall, player.Pos.Y, clientWorld.SeaLevel);
+            var type = FarRainTable.ResolveType(blended.BlendedPrecType, local.Temperature, blended.snowThresholdTemp);
+            int particles = capi.Settings.Int["particleLevel"];
+            bool eligible = amount > FarRainTable.DropletCutoff
+                && type == Vintagestory.GameContent.EnumPrecipitationType.Rain;
+            bool spawn = eligible && weather.playerChunkLoaded && particles > 0;
+            text = $"Vanilla here: {amount:0.000} {type} at player Y {player.Pos.Y:0.0}, "
+                + $"rain spawn {(spawn ? "yes" : "no")} (particle level {particles}%, chunk ready {weather.playerChunkLoaded}).";
         }
-        else
+
+        if (renderer?.WeatherField is not { } field
+            || !field.TryAt(player.Pos.X, player.Pos.Z, out var cell, out var centre))
+            return text + " Weather field has no sample here yet.";
+
+        var spawnPos = clientWorld.DefaultSpawnPosition;
+        string location = LodSpawnCoordinates.Describe(centre.X, centre.Z, (int)spawnPos.X, (int)spawnPos.Z);
+        string height = cell.Height switch
         {
-            text += "; no far climate yet";
-        }
-        float? table = renderer?.RainTableAt(player.Pos.X, player.Pos.Z);
-        text += table is float shown ? $"; the rain shafts' table holds {shown:0.00}." : "; the rain shafts have no table yet.";
-        return text;
+            FarRainTable.HeightSource.VanillaRainMap => "vanilla rain map",
+            FarRainTable.HeightSource.CachedTerrain => "cached terrain",
+            _ => "sea-level estimate"
+        };
+        string climate = cell.Climate switch
+        {
+            FarRainTable.ClimateSource.VanillaMap => "vanilla climate map",
+            FarRainTable.ClimateSource.ClimateField => "cached or assisted climate",
+            _ => "estimated climate"
+        };
+        double age = Math.Max(0, capi.ElapsedMilliseconds - field.SampledMs) / 1000d;
+        string column = renderer.RainFieldDisplayed ? (cell.DrawsRain ? "yes" : "no") : "field not displayed";
+        return text + $" Cell {location}, Y {cell.Y} ({height}): {cell.Amount:0.000} {cell.Type} "
+            + $"({climate}, {(cell.TypeKnown ? "regional weather" : "type estimated")}), "
+            + $"column {column}, sample {age:0.0}s old, worker {field.BuildMs:0.0}ms.";
     }
 
     string FarClimateStatus() =>

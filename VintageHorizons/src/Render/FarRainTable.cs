@@ -1,151 +1,226 @@
+using System.Diagnostics;
 using Vintagestory.API.Common;
 using Vintagestory.GameContent;
 
 namespace VintageHorizons.Render;
 
-/// <summary>
-/// Where it rains or snows over the cloud grid, for rain shafts (0.5.3): one texel per 50-block
-/// tile, red the precipitation (0-1, the game's own: rain cloud above half way) and green the share
-/// of it that is snow. Worked out on a background thread every <see cref="RefreshMs"/> from the
-/// game's rain field (<c>WeatherSystemBase.GetRainCloudness</c>, the same call the game's climate
-/// event makes) and the climate the far-clouds snapshot holds, so shafts stand under the same rain
-/// fronts the clouds darken for. A world's <c>/weather setprecip</c> applies here as in the game.
-///
-/// <para>The grid is the world's own: tiles of <see cref="TileBlocks"/> blocks, the texel's world
-/// tile index <c>origin + i</c>, values at tile centres. The camera's tile sits in the middle.</para>
-///
-/// One worker at a time; the main thread starts it, takes its finished table and uploads it, so the
-/// one buffer is never written while it is read.
-/// </summary>
+/// <summary>World-anchored weather samples. The render thread gathers map inputs in a bounded
+/// slice, then a worker evaluates precipitation. Each completed field owns its data.</summary>
 internal sealed class FarRainTable
 {
     internal const int TileBlocks = 50;
     internal const long RefreshMs = 3000;
+    internal const float DropletCutoff = 0.02f;
+    internal const float DefaultSnowThreshold = 4f;
+    const double MaxCalendarDrift = 0.025; // game days, catches clock jumps before reusing stale weather
+    const int MaxInputsPerFrame = 768;
+    static readonly long CaptureBudget = Math.Max(1, Stopwatch.Frequency / 2000); // 0.5 ms
 
-    /// <summary>The height above sea level a shaft's rain-or-snow is judged at, in blocks.</summary>
-    internal const int SnowJudgedAboveSea = 30;
+    internal enum HeightSource : byte { SeaLevel, CachedTerrain, VanillaRainMap }
+    internal enum ClimateSource : byte { Estimated, ClimateField, VanillaMap }
 
-    /// <summary>A finished table: texels RG, row by row, X fastest.</summary>
-    internal readonly record struct Result(byte[] Texels, int Width, int OriginTileX, int OriginTileZ,
-        int RainyTiles);
+    internal readonly record struct Input(int Y, HeightSource Height, ClimateSource Climate,
+        float Temperature, float Rainfall, EnumPrecipitationType Type, float SnowThreshold,
+        bool TypeKnown);
 
-    Task<Result>? running;
-    // Null until the first start. Not long.MinValue: "now - MinValue" overflows to a negative
-    // number and the table never started (0.5.3-dev.8).
-    long? lastStartMs;
-    byte[]? buffer;
-
-    /// <summary>The last table taken, for the status line; null before the first.</summary>
-    internal Result? Latest { get; private set; }
-
-    internal bool Running => running != null;
-
-    /// <summary>
-    /// Main thread: starts a new table when the last has been taken and <see cref="RefreshMs"/> has
-    /// passed. False when nothing was started.
-    /// </summary>
-    internal bool TryStart(long nowMs, WeatherSystemBase weather, CloudClimateSnapshot climate,
-        double totalDays, int seaLevel, double cameraX, double cameraZ, int width)
+    internal readonly record struct Cell(float Amount, float Cloudiness, int Y,
+        HeightSource Height, ClimateSource Climate, EnumPrecipitationType Type, bool TypeKnown)
     {
-        if (running != null || width < 2 || !Due(nowMs, lastStartMs)) return false;
-        lastStartMs = nowMs;
-        int originX = FloorDiv((int)Math.Floor(cameraX), TileBlocks) - width / 2;
-        int originZ = FloorDiv((int)Math.Floor(cameraZ), TileBlocks) - width / 2;
-        if (buffer == null || buffer.Length != width * width * 2) buffer = new byte[width * width * 2];
-        byte[] texels = buffer;
-        running = Task.Run(() =>
-        {
-            var scratch = new ClimateCondition();
-            ComputeInto(texels, width, originX, originZ,
-                (x, z) =>
-                {
-                    climate.At(x, z, out float temperature, out float rainfall, out _);
-                    return (temperature, rainfall);
-                },
-                (rawRainfall, x, z) => FarWeatherPick.RainCloudness(weather, scratch,
-                    FarWeatherPick.GameRainfall(rawRainfall, seaLevel), x, z, totalDays),
-                out int rainy);
-            return new Result(texels, width, originX, originZ, rainy);
-        });
-        return true;
+        internal bool DrawsRain => Amount > DropletCutoff && Type == EnumPrecipitationType.Rain;
     }
 
-    /// <summary>
-    /// Main thread: the finished table, once. A worker that failed gives nothing and lets the next
-    /// start try again; the exception is handed back for the log.
-    /// </summary>
-    internal bool TryTake(out Result result, out Exception? failure)
+    internal readonly record struct Grid(int Width, int OriginTileX, int OriginTileZ)
     {
-        result = default;
-        failure = null;
-        Task<Result>? task = running;
-        if (task == null || !task.IsCompleted) return false;
-        running = null;
-        if (task.IsFaulted)
+        internal static Grid Around(double x, double z, int width) =>
+            new(width, TileOf(x) - width / 2, TileOf(z) - width / 2);
+
+        internal bool StillCovers(Grid desired) =>
+            Width == desired.Width
+            && Math.Abs(OriginTileX - desired.OriginTileX) < Math.Max(2, Width / 4)
+            && Math.Abs(OriginTileZ - desired.OriginTileZ) < Math.Max(2, Width / 4);
+
+        internal (int X, int Z) Centre(int index) =>
+            ((OriginTileX + index % Width) * TileBlocks + TileBlocks / 2,
+             (OriginTileZ + index / Width) * TileBlocks + TileBlocks / 2);
+
+        internal int IndexAt(double x, double z)
         {
-            failure = task.Exception?.GetBaseException();
-            return false;
+            int i = TileOf(x) - OriginTileX;
+            int j = TileOf(z) - OriginTileZ;
+            return (uint)i < Width && (uint)j < Width ? j * Width + i : -1;
         }
-        if (task.IsCanceled) return false;
-        result = task.Result;
-        Latest = result;
-        return true;
+
+        static int TileOf(double block) => (int)Math.Floor(block / TileBlocks);
     }
 
-    /// <summary>Whether a new table is due: at once the first time, then every <see cref="RefreshMs"/>.</summary>
+    internal readonly record struct WeatherRevision(float? Override, double Offset)
+    {
+        internal static WeatherRevision Read(WeatherSystemBase weather) =>
+            new(weather.OverridePrecipitation, weather.RainCloudDaysOffset);
+    }
+
+    internal sealed class Result
+    {
+        readonly Cell[] cells;
+        readonly byte[] texels;
+        internal readonly Grid Grid;
+        internal readonly long Epoch, SampledMs;
+        internal readonly double TotalDays;
+        internal readonly WeatherRevision Weather;
+        internal readonly int RainyTiles;
+        internal readonly double BuildMs;
+        internal ReadOnlySpan<byte> Texels => texels;
+
+        internal Result(Grid grid, long epoch, long sampledMs, double days, WeatherRevision weather,
+            Cell[] cells, byte[] texels, int rainyTiles, double buildMs)
+        {
+            Grid = grid;
+            Epoch = epoch;
+            SampledMs = sampledMs;
+            TotalDays = days;
+            Weather = weather;
+            this.cells = cells;
+            this.texels = texels;
+            RainyTiles = rainyTiles;
+            BuildMs = buildMs;
+        }
+
+        internal bool TryAt(double x, double z, out Cell cell, out (int X, int Z) centre)
+        {
+            int index = Grid.IndexAt(x, z);
+            cell = index < 0 ? default : cells[index];
+            centre = index < 0 ? default : Grid.Centre(index);
+            return index >= 0;
+        }
+
+        internal bool IsCurrent(Grid desired, long epoch, WeatherRevision weather, double days) =>
+            Epoch == epoch && Grid.StillCovers(desired) && Weather == weather
+            && Math.Abs(days - TotalDays) <= MaxCalendarDrift;
+    }
+
+    sealed class Capture(Grid grid, long epoch)
+    {
+        internal readonly Grid Grid = grid;
+        internal readonly long Epoch = epoch;
+        internal readonly Input[] Cells = new Input[grid.Width * grid.Width];
+        internal int Next;
+    }
+
+    Capture? capture;
+    Task<Result>? running;
+    Result? latest;
+    long? lastStartMs;
+    WeatherRevision lastWeather;
+
+    internal Result? Latest => Volatile.Read(ref latest);
+
+    /// <summary>Owning thread only. One input gathering slice or one finished result per call.</summary>
+    internal void Update(long nowMs, long epoch, Grid desired, WeatherSystemBase weather,
+        CloudClimateSnapshot? climate, double days, int seaLevel, System.Func<int, int, Input> readInput)
+    {
+        WeatherRevision revision = WeatherRevision.Read(weather);
+        if (Latest is { } previous && !previous.IsCurrent(desired, epoch, revision, days))
+            Volatile.Write(ref latest, null);
+        if (running is { } task)
+        {
+            if (!task.IsCompleted) return;
+            running = null;
+            Result result = task.GetAwaiter().GetResult();
+            if (result.IsCurrent(desired, epoch, revision, days))
+                Volatile.Write(ref latest, result);
+            else
+                lastStartMs = null;
+            return;
+        }
+
+        if (capture is { } inProgress && (inProgress.Epoch != epoch || !inProgress.Grid.StillCovers(desired)))
+        {
+            capture = null;
+            lastStartMs = null;
+        }
+        if (capture == null && Latest != null && lastWeather == revision && !Due(nowMs, lastStartMs)) return;
+        if (desired.Width < 2) return;
+
+        if (capture == null)
+        {
+            capture = new Capture(desired, epoch);
+            lastStartMs = nowMs;
+        }
+        Capture batch = capture;
+        long started = Stopwatch.GetTimestamp();
+        int stop = Math.Min(batch.Next + MaxInputsPerFrame, batch.Cells.Length);
+        while (batch.Next < stop)
+        {
+            (int x, int z) = batch.Grid.Centre(batch.Next);
+            batch.Cells[batch.Next++] = readInput(x, z);
+            if (Stopwatch.GetTimestamp() - started >= CaptureBudget) break;
+        }
+        if (batch.Next < batch.Cells.Length) return;
+
+        capture = null;
+        lastWeather = revision;
+        running = Task.Run(() => Build(batch.Grid, batch.Epoch, nowMs, days, revision, batch.Cells,
+            climate, seaLevel, weather));
+    }
+
+    internal static Result Build(Grid grid, long epoch, long nowMs, double days, WeatherRevision revision,
+        Input[] inputs, CloudClimateSnapshot? climate, int seaLevel, WeatherSystemBase weather)
+    {
+        long started = Stopwatch.GetTimestamp();
+        var cells = new Cell[inputs.Length];
+        var texels = new byte[cells.Length * 2];
+        int rainy = 0;
+        var scratch = new ClimateCondition();
+        for (int i = 0; i < cells.Length; i++)
+        {
+            Input input = inputs[i];
+            (int x, int z) = grid.Centre(i);
+            if (input.Climate != ClimateSource.VanillaMap)
+            {
+                float rawTemperature = Climate.DescaleTemperature(10f), rawRainfall = 0.6f * 255;
+                bool known = false;
+                climate?.At(x, z, out rawTemperature, out rawRainfall, out known);
+                input = input with
+                {
+                    Climate = known ? ClimateSource.ClimateField : ClimateSource.Estimated,
+                    Temperature = Climate.GetScaledAdjustedTemperatureFloatClient((int)rawTemperature, input.Y - seaLevel),
+                    Rainfall = FarWeatherPick.GameRainfall(rawRainfall, input.Y)
+                };
+            }
+            float cloudiness = revision.Override is float forced
+                ? forced + 0.5f
+                : FarWeatherPick.RainCloudness(weather, scratch, input.Rainfall, x, z, days);
+            cells[i] = CreateCell(input, cloudiness);
+            texels[2 * i] = (byte)Math.Clamp((int)MathF.Round(cells[i].Amount * 255f), 0, 255);
+            texels[2 * i + 1] = cells[i].DrawsRain ? (byte)255 : (byte)0;
+            if (cells[i].DrawsRain) rainy++;
+        }
+        return new Result(grid, epoch, nowMs, days, revision, cells, texels, rainy,
+            Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+    }
+
+    internal static Cell CreateCell(Input input, float cloudiness) =>
+        new(Precipitation(cloudiness), Math.Clamp(cloudiness, 0f, 1f), input.Y, input.Height, input.Climate,
+            ResolveType(input.Type, input.Temperature, input.SnowThreshold), input.TypeKnown);
+
+    internal static EnumPrecipitationType ResolveType(EnumPrecipitationType type, float temperature, float snowThreshold) =>
+        type != EnumPrecipitationType.Auto ? type
+        : temperature < snowThreshold ? EnumPrecipitationType.Snow : EnumPrecipitationType.Rain;
+
+    internal static float PlayerAmount(float precipitation, double playerY, int seaLevel) =>
+        Math.Max(0f, precipitation - (float)Math.Max(0, (playerY - seaLevel - 5000) / 10000));
+
     internal static bool Due(long nowMs, long? lastStartMs) =>
         lastStartMs is not long last || nowMs - last >= RefreshMs;
 
-    /// <summary>Forget everything: the next start is immediate.</summary>
     internal void Reset()
     {
+        capture = null;
         lastStartMs = null;
-        Latest = null;
+        // A job owns its arrays. Its old result has no route back into a disposed renderer.
+        running = null;
+        Volatile.Write(ref latest, null);
     }
 
-    /// <summary>
-    /// Fills one table. <paramref name="climateAt"/> gives raw temperature and rainfall (0-255) at a
-    /// block; <paramref name="cloudness"/> the game's rain cloudness there from raw rainfall.
-    /// </summary>
-    internal static void ComputeInto(byte[] texels, int width, int originTileX, int originTileZ,
-        System.Func<int, int, (float Temperature, float Rainfall)> climateAt,
-        System.Func<float, int, int, float> cloudness,
-        out int rainyTiles)
-    {
-        rainyTiles = 0;
-        int at = 0;
-        for (int j = 0; j < width; j++)
-        {
-            int z = (originTileZ + j) * TileBlocks + TileBlocks / 2;
-            for (int i = 0; i < width; i++)
-            {
-                int x = (originTileX + i) * TileBlocks + TileBlocks / 2;
-                (float temperature, float rainfall) = climateAt(x, z);
-                float precipitation = Precipitation(cloudness(rainfall, x, z));
-                float snow = precipitation > 0f ? SnowShare(temperature) : 0f;
-                // Preserve dry versus wet and mixed versus pure snow after byte quantization.
-                texels[at++] = precipitation > 0f ? Math.Max((byte)1, ToByte(precipitation)) : (byte)0;
-                texels[at++] = snow < 1f ? Math.Min((byte)254, ToByte(snow)) : (byte)255;
-                if (precipitation > 0f && snow < 1f) rainyTiles++;
-            }
-        }
-    }
-
-    /// <summary>The game's precipitation from rain cloudness: what rises above half way (the climate event's Rainfall).</summary>
     internal static float Precipitation(float rainCloudness) => Math.Clamp(rainCloudness - 0.5f, 0f, 1f);
-
-    /// <summary>
-    /// How much of it falls as snow: the game turns rain to snow below about 4 degrees, judged here
-    /// <see cref="SnowJudgedAboveSea"/> blocks above sea level, blended over three degrees so a
-    /// snow line is a soft change, not an edge.
-    /// </summary>
-    internal static float SnowShare(float rawTemperature)
-    {
-        float degrees = Climate.GetScaledAdjustedTemperatureFloatClient((int)rawTemperature, SnowJudgedAboveSea);
-        return Math.Clamp((4.5f - degrees) / 3f, 0f, 1f);
-    }
-
-    static byte ToByte(float value) => (byte)Math.Clamp((int)MathF.Round(value * 255f), 0, 255);
-
-    static int FloorDiv(int a, int b) => (int)Math.Floor((double)a / b);
 }

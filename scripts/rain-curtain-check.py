@@ -123,7 +123,8 @@ class GL:
         rain_values, clouds = [], []
         for z in range(scene.size):
             for x in range(scene.size):
-                rain_values.extend((*scene.rain.get((x, z), (0., 0.)), 0., 0.))
+                amount, is_rain = scene.rain.get((x, z), (0., False))
+                rain_values.extend((amount, float(is_rain), 0., 0.))
                 clouds.extend((1., 0., (scene.base(x, z) - 250.) / 50., 2.))
         textures = []
         for unit, (name, w, h, data) in enumerate([
@@ -165,8 +166,8 @@ class Scene:
     width, height, size = 320, 180, 16
     origin = (-350, -50)
     rain = {
-        (5, 7): (0.3, 0.), (6, 7): (0.0001, 0.), (7, 7): (0.3, 1.),
-        (8, 7): (0.3, 0.99), (7, 8): (0.3, 0.), (9, 11): (0.8, 0.)
+        (5, 7): (0.3, True), (6, 7): (0.02001, True), (7, 7): (0.3, False),
+        (8, 7): (0.3, True), (7, 8): (0.3, True), (9, 11): (0.8, True), (8, 6): (0.02, False)
     }
 
     def __init__(self, camera, direction=1., foreground=False):
@@ -190,8 +191,8 @@ class Scene:
                0.24 * ((y + 0.5) * 2 / self.height - 1), self.direction)
         endpoint = 1500. / (20.5 - self.depth(x, y) * 20.)
         nearest = None
-        for (cell_x, cell_z), (amount, snow) in self.rain.items():
-            if amount == 0. or snow == 1.:
+        for (cell_x, cell_z), (_, is_rain) in self.rain.items():
+            if not is_rain:
                 continue
             west = self.origin[0] + cell_x * 50.
             north = self.origin[1] + cell_z * 50.

@@ -1,3 +1,4 @@
+using HarmonyLib;
 using OpenTK.Graphics.OpenGL4;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
@@ -33,6 +34,16 @@ public partial class LodTerrainRenderer
 
     readonly Vec2f rainOriginXZ = new(), rainCloudOriginXZ = new();
     WeatherSystemClient? rainWeather;
+    readonly BlockPos rainSamplePos = new(0);
+    System.Func<int, int, FarRainTable.Input>? readRainInput;
+    FarRainTable.Result? uploadedRain;
+    internal FarRainTable.Result? WeatherField => rainTable.Latest;
+    internal bool RainFieldDisplayed => RainShaftsEnabled && !rainShaftsFailed
+        && (rainOffReason == null || WeatherField is { RainyTiles: 0 })
+        && ReferenceEquals(uploadedRain, WeatherField);
+    static readonly System.Reflection.FieldInfo? WeatherRegionGate =
+        AccessTools.Field(typeof(WeatherSystemBase), "weatherSimByMapRegionLock");
+    object? weatherRegionGate;
 
     /// <summary>Set from the config and `.dlclouds rain`.</summary>
     public bool RainShaftsEnabled { get; set; } = true;
@@ -52,14 +63,84 @@ public partial class LodTerrainRenderer
         }
     }
 
-    /// <summary>The last table's precipitation at a world position, for `.dlclouds here`; null without one or outside it.</summary>
-    internal float? RainTableAt(double x, double z)
+    FarRainTable.Input ReadRainInput(int x, int z)
     {
-        if (rainTable.Latest is not { } table) return null;
-        int i = (int)Math.Floor(x / FarRainTable.TileBlocks) - table.OriginTileX;
-        int j = (int)Math.Floor(z / FarRainTable.TileBlocks) - table.OriginTileZ;
-        if (i < 0 || j < 0 || i >= table.Width || j >= table.Width) return null;
-        return table.Texels[(j * table.Width + i) * 2] / 255f;
+        var blocks = capi.World.BlockAccessor;
+        int y = capi.World.SeaLevel;
+        var height = FarRainTable.HeightSource.SeaLevel;
+        var climate = FarRainTable.ClimateSource.Estimated;
+        float temperature = 0f, rainfall = 0f;
+        var type = EnumPrecipitationType.Auto;
+        float threshold = FarRainTable.DefaultSnowThreshold;
+        bool typeKnown = false;
+        if ((uint)x >= blocks.MapSizeX || (uint)z >= blocks.MapSizeZ)
+            return new(y, height, climate, temperature, rainfall, type, threshold, typeKnown);
+
+        const int chunk = VanillaReadinessMask.ChunkBlocks;
+        ushort[]? rainMap = blocks.GetMapChunk(x / chunk, z / chunk)?.RainHeightMap;
+        int index = z % chunk * chunk + x % chunk;
+        if (rainMap != null && index < rainMap.Length && rainMap[index] < blocks.MapSizeY)
+        {
+            y = rainMap[index];
+            height = FarRainTable.HeightSource.VanillaRainMap;
+        }
+        else if (TryCachedRainHeight(x, z, out int cached))
+        {
+            y = cached;
+            height = FarRainTable.HeightSource.CachedTerrain;
+        }
+
+        if (LodClimateProbe.HasClimate(blocks, x, z))
+        {
+            rainSamplePos.Set(x, y, z);
+            if (blocks.GetClimateAt(rainSamplePos, EnumGetClimateMode.WorldGenValues) is { } land)
+            {
+                climate = FarRainTable.ClimateSource.VanillaMap;
+                temperature = land.Temperature;
+                rainfall = land.Rainfall;
+            }
+        }
+        if (weatherRegionGate != null && rainWeather is { } weather)
+        {
+            int size = blocks.RegionSize;
+            long key = weather.MapRegionIndex2D(x / size, z / size);
+            lock (weatherRegionGate)
+            {
+                if (weather.weatherSimByMapRegion.TryGetValue(key, out var region)
+                    && region.IsInitialized && !region.IsDummy && region.CurWeatherEvent != null)
+                {
+                    type = region.CurWeatherEvent.State.PrecType;
+                    threshold = region.weatherData.snowThresholdTemp;
+                    typeKnown = true;
+                }
+            }
+        }
+        return new(y, height, climate, temperature, rainfall, type, threshold, typeKnown);
+    }
+
+    bool TryCachedRainHeight(int x, int z, out int height)
+    {
+        const byte excluded = LodPaletteEntry.FlagCutout | LodPaletteEntry.FlagThin
+            | LodPaletteEntry.FlagSkip | LodPaletteEntry.FlagSnowLayer;
+        for (int level = 0; level <= LodWorld.MaxLevel; level++)
+        {
+            int span = LodSection.SectionBlocks << level;
+            int step = LodWorld.ColumnStepBlocks(level);
+            if (!world.Sections.TryGetValue(LodWorld.SectionKey(level, x / span, z / span), out var section))
+                continue;
+            int col = LodSection.ColumnIndex(x % span / step, z % span / step);
+            if (!section.Captured[col]) continue;
+            foreach (ulong run in section.ColumnRuns(col))
+            {
+                if ((section.Palette[LodSection.RunPaletteId(run)].Flags & excluded) != 0) continue;
+                // Runs are top-down and their upper endpoint is exclusive.
+                height = LodSection.RunYTop(run) - 1;
+                return true;
+            }
+            break;
+        }
+        height = 0;
+        return false;
     }
 
     void LoadRainShaftShaders()
@@ -92,12 +173,20 @@ public partial class LodTerrainRenderer
         if (rainVao != 0) GL.DeleteVertexArray(rainVao);
         rainVao = rainFramebuffer = rainTableTexture = rainTableTextureWidth = 0;
         rainAttachedColor = -1;
+        uploadedRain = null;
         rainTable.Reset();
     }
 
     void DrawRainShafts(float _)
     {
-        if (rainShaftsFailed || !RainShaftsEnabled) return;
+        var timing = LodHitchMarks.Enter("vs:before rain columns", "dl:rain-columns");
+        try { DrawRainColumns(); }
+        finally { timing.Leave(); }
+    }
+
+    void DrawRainColumns()
+    {
+        if (rainShaftsFailed) return;
         if (!rainShaderOk || rainShaftProg == null || rainShaftProg.LoadError)
         {
             rainOffReason = "its shader did not compile";
@@ -119,27 +208,42 @@ public partial class LodTerrainRenderer
             return;
         }
 
-        // The table: start the next one when due, take a finished one. It is uploaded below,
-        // inside the state guard.
-        bool upload = rainTable.TryTake(out FarRainTable.Result table, out Exception? tableFailure);
-        if (tableFailure != null)
-            capi.Logger.Warning("[Landscapes] a rain table could not be worked out; the next one will try again: {0}",
-                tableFailure.Message);
-        WeatherSystemClient? weather = rainWeather ??= capi.ModLoader.GetModSystem<WeatherSystemClient>();
-        CloudClimateSnapshot? climate = CloudClimateSnapshot.Current;
-        if (!upload && weather != null && climate != null)
+        if (rainWeather == null)
         {
-            rainTable.TryStart(capi.ElapsedMilliseconds, weather, climate, world.Calendar.TotalDays,
-                world.SeaLevel, cam.X, cam.Z, map.Width);
+            rainWeather = capi.ModLoader.GetModSystem<WeatherSystemClient>();
+            if (rainWeather == null) return;
+            weatherRegionGate = WeatherRegionGate?.GetValue(rainWeather);
         }
-        FarRainTable.Result? shown = rainTable.Latest;
-        if (shown is not { } current)
+        try
         {
-            rainOffReason = climate == null ? "no far climate yet" : "working out where it rains";
+            rainTable.Update(capi.ElapsedMilliseconds, currentWorldEpoch(),
+                FarRainTable.Grid.Around(cam.X, cam.Z, map.Width), rainWeather,
+                CloudClimateSnapshot.Current, world.Calendar.TotalDays, world.SeaLevel,
+                readRainInput ??= ReadRainInput);
+        }
+        catch (Exception e)
+        {
+            rainTable.Reset();
+            uploadedRain = null;
+            rainShaftsFailed = true;
+            capi.Logger.Warning("[Landscapes] rain weather sampling stopped: {0}", e.Message);
+            return;
+        }
+        if (rainTable.Latest is not { } current)
+        {
+            uploadedRain = null;
+            rainOffReason = "working out where it rains";
+            return;
+        }
+        if (!RainShaftsEnabled)
+        {
+            uploadedRain = null;
+            rainOffReason = "diagnostic is off";
             return;
         }
         if (current.RainyTiles == 0)
         {
+            uploadedRain = current; // An empty field is displayed without drawing any columns.
             rainOffReason = "no rain falls under the far clouds";
             return;
         }
@@ -170,7 +274,11 @@ public partial class LodTerrainRenderer
         try
         {
             incoming?.Stop();
-            if (upload) UploadRainTable(table);
+            if (!ReferenceEquals(uploadedRain, current))
+            {
+                UploadRainTable(current);
+                uploadedRain = current;
+            }
             if (rainTableTexture == 0) return;
             if (rainVao == 0) rainVao = GL.GenVertexArray();
             AttachRainFramebuffer(primary);
@@ -189,11 +297,11 @@ public partial class LodTerrainRenderer
             p.UniformMatrix("invProjection", rainInvProjection);
             p.UniformMatrix("invView", rainInvView);
             p.Uniform("cameraY", (float)cam.Y);
-            rainOriginXZ.X = (float)(current.OriginTileX * (double)FarRainTable.TileBlocks - cam.X);
-            rainOriginXZ.Y = (float)(current.OriginTileZ * (double)FarRainTable.TileBlocks - cam.Z);
+            rainOriginXZ.X = (float)(current.Grid.OriginTileX * (double)FarRainTable.TileBlocks - cam.X);
+            rainOriginXZ.Y = (float)(current.Grid.OriginTileZ * (double)FarRainTable.TileBlocks - cam.Z);
             p.Uniform("rainOrigin", rainOriginXZ);
             p.Uniform("rainTileBlocks", (float)FarRainTable.TileBlocks);
-            p.Uniform("rainParity", (current.OriginTileX ^ current.OriginTileZ) & 1);
+            p.Uniform("rainParity", (current.Grid.OriginTileX ^ current.Grid.OriginTileZ) & 1);
             rainCloudOriginXZ.X = map.OriginX;
             rainCloudOriginXZ.Y = map.OriginZ;
             p.Uniform("cloudOrigin", rainCloudOriginXZ);
@@ -249,8 +357,8 @@ public partial class LodTerrainRenderer
         return wrapped < 0 ? wrapped + period : wrapped;
     }
 
-    /// <summary>Inside the state guard: the table's RG texels, unfiltered and clamped, one texel per tile.</summary>
-    void UploadRainTable(FarRainTable.Result table)
+    /// <summary>Red is precipitation amount and green is the precomputed rain eligibility.</summary>
+    unsafe void UploadRainTable(FarRainTable.Result table)
     {
         GL.ActiveTexture(TextureUnit.Texture0);
         if (rainTableTexture == 0)
@@ -260,20 +368,24 @@ public partial class LodTerrainRenderer
         }
         GL.BindTexture(TextureTarget.Texture2D, rainTableTexture);
         GL.PixelStore(PixelStoreParameter.UnpackAlignment, 1);
-        if (rainTableTextureWidth != table.Width)
+        int width = table.Grid.Width;
+        fixed (byte* texels = table.Texels)
         {
-            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
-            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
-            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
-            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
-            GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rg8, table.Width, table.Width, 0,
-                PixelFormat.Rg, PixelType.UnsignedByte, table.Texels);
-            rainTableTextureWidth = table.Width;
-        }
-        else
-        {
-            GL.TexSubImage2D(TextureTarget.Texture2D, 0, 0, 0, table.Width, table.Width,
-                PixelFormat.Rg, PixelType.UnsignedByte, table.Texels);
+            if (rainTableTextureWidth != width)
+            {
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+                GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rg8, width, width, 0,
+                    PixelFormat.Rg, PixelType.UnsignedByte, (IntPtr)texels);
+                rainTableTextureWidth = width;
+            }
+            else
+            {
+                GL.TexSubImage2D(TextureTarget.Texture2D, 0, 0, 0, width, width,
+                    PixelFormat.Rg, PixelType.UnsignedByte, (IntPtr)texels);
+            }
         }
     }
 

@@ -1,4 +1,6 @@
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
+using Vintagestory.GameContent;
 using Vintagestory.API.Common;
 using VintageHorizons.Render;
 
@@ -14,8 +16,8 @@ public static class FarRainChecks
     public static void Run(Check c)
     {
         Precipitation(c);
-        Snow(c);
-        TableLaysOutWorldTiles(c);
+        ParticleRule(c);
+        PublishedField(c);
         Schedule(c);
         ShaderWiring(c);
     }
@@ -28,45 +30,50 @@ public static class FarRainChecks
         c.Eq(1f, FarRainTable.Precipitation(2.5f), "and it tops out at one");
     }
 
-    static void Snow(Check c)
+    static void ParticleRule(Check c)
     {
-        // Raw temperatures for 10 degrees and -5 degrees at the judged height.
-        int Warm(float degrees) => Climate.DescaleTemperature(degrees) + (int)MathF.Ceiling(FarRainTable.SnowJudgedAboveSea / 1.5f);
-        c.Eq(0f, FarRainTable.SnowShare(Warm(10f)), "ten degrees falls as rain");
-        c.Eq(1f, FarRainTable.SnowShare(Warm(-5f)), "five below falls as snow");
-        float previous = 2f;
-        bool falling = true;
-        for (int t = 0; t < 256; t++)
-        {
-            float share = FarRainTable.SnowShare(t);
-            if (share > previous + 1e-6f) falling = false;
-            previous = share;
-        }
-        c.True(falling, "snow gives way to rain steadily as it warms");
+        var source = new FarRainTable.Input(127, FarRainTable.HeightSource.VanillaRainMap,
+            FarRainTable.ClimateSource.VanillaMap, 4f, 0.6f, EnumPrecipitationType.Auto, 4f, true);
+        c.False(FarRainTable.CreateCell(source, 0.51999f).DrawsRain, "a trace of precipitation emits no droplets");
+        c.True(FarRainTable.CreateCell(source, 0.52001f).DrawsRain, "just above 0.02, Auto at the snow threshold becomes rain");
+        c.False(FarRainTable.CreateCell(source with { Temperature = 3.9f }, 1f).DrawsRain,
+            "Auto below the local threshold is snow even in heavy precipitation");
+        c.False(FarRainTable.CreateCell(source with { Type = EnumPrecipitationType.Hail, Temperature = 20f }, 1f).DrawsRain,
+            "an explicit hail event stays hail in warm air");
+        c.True(FarRainTable.CreateCell(source with { Type = EnumPrecipitationType.Rain, Temperature = -10f }, 1f).DrawsRain,
+            "an explicit rain event stays rain in cold air");
+        c.Near(0.1, FarRainTable.PlayerAmount(0.1f, 111, 110), 1e-6, "local precipitation uses the game's amount");
+        c.Near(0.01, FarRainTable.PlayerAmount(0.1f, 6010, 110), 1e-6, "vanilla high-altitude particle reduction");
     }
 
-    static void TableLaysOutWorldTiles(Check c)
+    static void PublishedField(Check c)
     {
-        const int width = 6;
-        var texels = new byte[width * width * 2];
-        var asked = new List<(int X, int Z)>();
-        FarRainTable.ComputeInto(texels, width, -3, 10,
-            (x, z) => { asked.Add((x, z)); return (x < 0 ? 200f : 30f, 100f); },
-            (rawRainfall, x, z) => x < 0 ? 1.0f : 0.2f,
-            out int rainy);
-        c.Eq(width * width, asked.Count, "one climate read per tile");
-        c.True(asked[0] == (-3 * 50 + 25, 10 * 50 + 25) && asked[1] == (-2 * 50 + 25, 10 * 50 + 25)
-                && asked[width] == (-3 * 50 + 25, 11 * 50 + 25),
-            "at each world tile's centre, X fastest, from the origin tile");
-        c.Eq(3 * width, rainy, "the three western columns are rainy");
-        c.True(texels[0] == 128 && texels[1] == 0, "a warm rainy tile is rain");
-        c.True(texels[2 * 3] == 0 && texels[2 * 3 + 1] == 0, "a dry tile holds nothing, not even its snow share");
-
-        FarRainTable.ComputeInto(texels, width, -3, 10,
-            (x, _) => (x < 0 ? 255f : 0f, 100f), (_, _, _) => 0.5001f, out rainy);
-        c.Eq(3 * width, rainy, "count light rain but exclude pure snow from the column count");
-        c.True(texels[0] == 1 && texels[1] == 0, "positive rain remains visible after quantization");
-        c.True(texels[6] == 1 && texels[7] == 255, "snow-only precipitation is recorded without becoming rain");
+        var grid = FarRainTable.Grid.Around(-0.1, 550, 2);
+        float forced = 0.0201f; // Its encoded amount rounds down, its eligibility must remain intact.
+        var revision = new FarRainTable.WeatherRevision(forced, 0);
+        var weather = (WeatherSystemClient)RuntimeHelpers.GetUninitializedObject(typeof(WeatherSystemClient));
+        var input = new FarRainTable.Input(230, FarRainTable.HeightSource.CachedTerrain,
+            FarRainTable.ClimateSource.VanillaMap, 10f, 0.6f, EnumPrecipitationType.Auto, 4f, false);
+        FarRainTable.Input[] cells = [input, input with { Type = EnumPrecipitationType.Snow }, input, input];
+        var first = FarRainTable.Build(grid, 1, 1000, 2.0, revision, cells, null, 110, weather);
+        c.Eq(3, first.RainyTiles, "only eligible rain is counted");
+        c.True(first.TryAt(-0.1, 525, out var snowy, out var centre) && centre == (-25, 525),
+            "the negative world cell uses floor coordinates and the published centre");
+        c.Eq(EnumPrecipitationType.Snow, snowy.Type, "the snapshot preserves explicit precipitation type");
+        c.Eq(230, snowy.Y, "the snapshot preserves the sample height");
+        c.Eq((byte)5, first.Texels[0], "amount is kept separately from rain eligibility");
+        c.Eq((byte)255, first.Texels[1], "quantization cannot erase an eligible light rain column");
+        c.Eq((byte)0, first.Texels[3], "snow is not uploaded as eligible rain");
+        var second = FarRainTable.Build(grid, 1, 1010, 2.0, revision with { Override = 0 },
+            cells, null, 110, weather);
+        c.Eq(0, second.RainyTiles, "zero override produces a dry field");
+        c.Eq((byte)255, first.Texels[1], "building a new field does not overwrite the published data");
+        c.True(first.IsCurrent(grid, 1, revision, 2.001), "small calendar advance preserves a field");
+        c.False(first.IsCurrent(grid, 1, revision, 3), "a clock jump rejects stale weather");
+        c.False(first.IsCurrent(grid, 2, revision, 2), "a world change rejects the old field");
+        c.False(first.IsCurrent(grid, 1, revision with { Override = 0 }, 2), "an override change expires the old field");
+        c.False(first.IsCurrent(grid with { OriginTileX = 80 }, 1, revision, 2), "a teleport expires the old footprint");
+        c.False(first.IsCurrent(grid with { Width = 20 }, 1, revision, 2), "a grid rebuild expires the old footprint");
     }
 
     static void Schedule(Check c)
