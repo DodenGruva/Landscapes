@@ -1792,11 +1792,14 @@ public static class StaticAssetChecks
         // `1.05 * lightColor.a * ambientColor`. Reading that factor as 1 made every cached
         // surface 1.24x too bright at every hour; the assertion is spelled out here because
         // a check that agrees with the bug is worse than no check.
-        c.True(fragment.Contains("1.05 * sunLightLevel * rgbaAmbientIn", StringComparison.Ordinal),
+        // dev.19: the ambient is vanilla's at the seam and the steady one (without the player's own
+        // weather) beyond it; the term itself is unchanged.
+        c.True(fragment.Contains("1.05 * sunLightLevel * vhAmbient", StringComparison.Ordinal)
+                && fragment.Contains("vec3 vhAmbient = mix(rgbaAmbientIn, vhSteadyAmbient, vhSteady);", StringComparison.Ordinal),
             "the light colour is vanilla's ambient times its contrast constant and the sun light level");
 
-        // fogandlight.fsh applyFogAndShadowFromBrightness, verbatim.
-        c.True(fragment.Contains("1.0 + max(0.0, shadowIntensity * 2.0 - 1.66) / 1.5",
+        // fogandlight.fsh applyFogAndShadowFromBrightness, verbatim, with vanilla's intensity at the seam.
+        c.True(fragment.Contains("1.0 + max(0.0, mix(shadowIntensity, vhSteadyShadowIntensity, vhSteady) * 2.0 - 1.66) / 1.5",
                 StringComparison.Ordinal),
             "the daylight brightening matches vanilla's");
         c.True(fragment.Contains("if (lightDayBoost == 1 && band != 1)",
@@ -1895,7 +1898,7 @@ public static class StaticAssetChecks
 
         c.True(fragment.Contains("uniform float brightnessFloorScale;", StringComparison.Ordinal),
             "the fragment shader declares the floor");
-        c.True(fragment.Contains("1.05 * sunLightLevel * rgbaAmbientIn * brightnessFloorScale",
+        c.True(fragment.Contains("1.05 * sunLightLevel * vhAmbient * brightnessFloorScale",
                 StringComparison.Ordinal),
             "the floor scales the vanilla light term, before the daylight boost");
         c.True(fragment.Contains(": clamp(sunColor * dayLight, 0.02, 1.0);", StringComparison.Ordinal),

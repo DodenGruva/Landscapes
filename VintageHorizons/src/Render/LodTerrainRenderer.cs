@@ -634,6 +634,15 @@ public partial class LodTerrainRenderer : IRenderer
     /// <summary>Terrain shadows' height map around the player (0.5.3-dev.17).</summary>
     readonly LodShadowHeightField shadowHeights = new(LodTerrainSamplerLayout.ShadowHeights, LodShadowHeightField.Coarse);
 
+    /// <summary>
+    /// Distant terrain's light without the player's own weather (dev.19), worked out once a frame:
+    /// the ambient colour and the daylight-brightening intensity. The shader moves from the game's
+    /// own values at the vanilla edge to these over <see cref="SteadyLightBlendBlocks"/>.
+    /// </summary>
+    readonly Vec3f steadyAmbient = new();
+    float steadyShadowIntensity;
+    internal const float SteadyLightBlendBlocks = 512f;
+
     /// <summary>Small terrain shadows' finer map, level 0 only (dev.18).</summary>
     readonly LodShadowHeightField fineShadowHeights = new(LodTerrainSamplerLayout.FineShadowHeights, LodShadowHeightField.Fine);
 
@@ -5924,6 +5933,10 @@ public partial class LodTerrainRenderer : IRenderer
         camPos = capi.World.Player.Entity.CameraPos;
         // Once a frame, before any cached terrain draws: where the game's last cloud map lies.
         cloudShadow = Render.FarCloudShadows.Read(capi, camPos);
+        // Distant terrain's light without the player's own weather (dev.19), once a frame.
+        LodSteadyFogColour.SteadyAmbient(capi.Ambient.Base, capi.Ambient.CurrentModifiers, steadyAmbient);
+        steadyShadowIntensity = LodSteadyFogColour.SteadyShadowIntensity(capi.World.Calendar.SunPosition.Y,
+            capi.World.Calendar.MoonPosition.Y, capi.World.Calendar.MoonPhaseBrightness);
         // Terrain shadows' height map: follow the camera, then send a few changed rows. Its
         // upload uses its own texture unit, and the unit current before is put back.
         shadowHeights.Follow(camPos.X, camPos.Z);
@@ -6353,6 +6366,12 @@ public partial class LodTerrainRenderer : IRenderer
         // fogandlight.fsh, and the engine's own Use() uploads both to any program that
         // does. Only the ambient colour has no such carrier.
         prog.Uniform("rgbaAmbientIn", capi.Ambient.BlendedAmbientColor);
+        // Distant terrain's own light (dev.19): the same blend without the weather where the player
+        // stands, taken in from the vanilla edge outward so the seam still matches (LodSteadyFogColour).
+        prog.Uniform("vhSteadyAmbient", steadyAmbient);
+        prog.Uniform("vhSteadyShadowIntensity", steadyShadowIntensity);
+        prog.Uniform("vhSteadyFrom", viewDistance);
+        prog.Uniform("vhSteadySpan", SteadyLightBlendBlocks);
         // 1 is exactly what the shader assumed before this correction, so the switch needs
         // no branch of its own on the GPU side.
         float sunLevel = LightSunLevel ? SunLightLevel() : 1f;

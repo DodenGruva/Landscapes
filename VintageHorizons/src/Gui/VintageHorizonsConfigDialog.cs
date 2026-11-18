@@ -1135,9 +1135,9 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             + "(.dlclouds rainclouds)",
             100, look => look.RainClouds, (look, v) => look with { RainClouds = v }),
         new("terrain-shadows", "Terrain shadows",
-            "How dark distant ground gets where hills, mountains or forests stand between it and the sun, "
-            + "at a high sun in clear weather; overcast and a low sun soften them as they do vanilla's own "
-            + "shadows. Single trees cast none. 0% is off. Works without Far Clouds. (.dlclouds terrainshadows)",
+            "How dark distant ground gets where hills, mountains or forests stand between it and the sun. "
+            + "They stay until the sun is nearly down, longest at sunrise and sunset, and fade under a cloud "
+            + "that hides the sun there. 0% is off. Works without Far Clouds. (.dlclouds terrainshadows)",
             100, look => look.TerrainShadows, (look, v) => look with { TerrainShadows = v }),
         new("small-shadows", "Small terrain shadows",
             "Shadows of small hills, bumps and trees on distant ground within level 0 (about the first "

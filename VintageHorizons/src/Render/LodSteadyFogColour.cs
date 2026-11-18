@@ -68,4 +68,52 @@ internal static class LodSteadyFogColour
         into.Set(r * brightness, g * brightness, b * brightness, 1f);
         return into;
     }
+
+    /// <summary>
+    /// Distant terrain's light (dev.19; owner: "we seem to be lighting LOD terrain based on the light
+    /// of the current position of the player"): the game's ambient colour blend
+    /// (AmbientManager.UpdateAmbient: each modifier's AmbientColor and SceneBrightness in order, the
+    /// colour then times the scene brightness), with the local modifiers left out entirely. Time of
+    /// day, sunglow, the world's saved ambient and water or lava over the eyes count whole; the
+    /// weather where the player stands does not, since far ground is darkened by the clouds over it
+    /// (FarCloudShadows) instead. The shader returns to the game's own colour near the seam.
+    /// </summary>
+    internal static Vec3f SteadyAmbient(AmbientModifier baseModifier,
+        IEnumerable<KeyValuePair<string, AmbientModifier>> modifiers, Vec3f into)
+    {
+        float[] baseColour = baseModifier.AmbientColor.Value;
+        float r = baseColour[0], g = baseColour[1], b = baseColour[2];
+        float scene = baseModifier.SceneBrightness.Value;
+        foreach (KeyValuePair<string, AmbientModifier> pair in modifiers)
+        {
+            AmbientModifier modifier = pair.Value;
+            if (modifier == null || IsLocal(pair.Key)) continue;
+            if (modifier.AmbientColor != null && modifier.AmbientColor.Value is { Length: >= 3 } colour)
+            {
+                float w = modifier.AmbientColor.Weight;
+                r = w * colour[0] + (1f - w) * r;
+                g = w * colour[1] + (1f - w) * g;
+                b = w * colour[2] + (1f - w) * b;
+            }
+            if (modifier.SceneBrightness != null)
+            {
+                float w = modifier.SceneBrightness.Weight;
+                scene = w * modifier.SceneBrightness.Value + (1f - w) * scene;
+            }
+        }
+        into.Set(r * scene, g * scene, b * scene);
+        return into;
+    }
+
+    /// <summary>
+    /// The game's drop-shadow intensity from the sun and moon alone (SystemRenderShadowMap, decompiled
+    /// 1.22.7), without its fog term, which is the weather where the player stands. Below 0.12 the
+    /// game fades its own to nothing; this is 0 there.
+    /// </summary>
+    internal static float SteadyShadowIntensity(float sunY, float moonY, float moonPhaseBrightness)
+    {
+        float intensity = Math.Max(Math.Clamp(sunY / 20f, 0f, 1f),
+            Math.Clamp(moonY / 4f, 0f, 1f) * Math.Min(1f, 2f * moonPhaseBrightness - 0.2f));
+        return intensity < 0.12f ? 0f : intensity;
+    }
 }

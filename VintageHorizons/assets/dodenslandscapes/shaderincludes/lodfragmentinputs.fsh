@@ -348,6 +348,15 @@ uniform int lightVanillaRamp;
 uniform int lightAmbientColor;
 uniform vec3 rgbaAmbientIn;
 
+// Distant terrain's own light (dev.19): the game's ambient blend and daylight-brightening
+// intensity without the weather where the player stands (LodSteadyFogColour). Ground takes the
+// game's own values at the vanilla edge (vhSteadyFrom, the view distance) and these from
+// vhSteadySpan blocks beyond it, so a storm over the player no longer dims the horizon.
+uniform vec3 vhSteadyAmbient;
+uniform float vhSteadyShadowIntensity;
+uniform float vhSteadyFrom;
+uniform float vhSteadySpan;
+
 // 1 applies vanilla's daylight brightening, 1 + max(0, shadowIntensity * 2 - 1.66)/1.5.
 // shadowIntensity is the engine's DropShadowIntensity, which is 1 while the sun is high
 // and falls to 0 as it sets, so this is worth 22.7% extra brightness at midday and

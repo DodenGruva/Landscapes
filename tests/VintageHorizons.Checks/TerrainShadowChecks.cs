@@ -20,6 +20,65 @@ public static class TerrainShadowChecks
         Stamping(c);
         RingFollowsTheCamera(c);
         Wiring(c);
+        SteadyLight(c);
+        LowSun(c);
+    }
+
+    /// <summary>A modifier with only an ambient colour and scene brightness, at the given weights.</summary>
+    static Vintagestory.API.Common.AmbientModifier Modifier(float r, float g, float b, float colourWeight,
+        float scene, float sceneWeight)
+    {
+        var m = new Vintagestory.API.Common.AmbientModifier().EnsurePopulated();
+        m.AmbientColor = Vintagestory.API.MathTools.WeightedFloatArray.New(new[] { r, g, b }, colourWeight);
+        m.SceneBrightness = Vintagestory.API.MathTools.WeightedFloat.New(scene, sceneWeight);
+        return m;
+    }
+
+    static void SteadyLight(Check c)
+    {
+        var baseModifier = Modifier(1f, 1f, 1f, 1f, 1f, 1f);
+        var modifiers = new List<KeyValuePair<string, Vintagestory.API.Common.AmbientModifier>>
+        {
+            new("sunglow", Modifier(1f, 0.8f, 0.6f, 0.5f, 1f, 0f)),
+            new("weather", Modifier(0.5f, 0.5f, 0.5f, 1f, 0.4f, 1f)),
+            new("night", Modifier(0f, 0f, 0f, 0f, 0.2f, 0.25f)),
+        };
+        var steady = LodSteadyFogColour.SteadyAmbient(baseModifier, modifiers, new Vintagestory.API.MathTools.Vec3f());
+        // By hand: sunglow takes the colour half way to (1, 0.8, 0.6) = (1, 0.9, 0.8); weather is
+        // skipped; night pulls the scene a quarter of the way to 0.2 = 0.8.
+        c.True(Math.Abs(steady.X - 0.8f) < 1e-5 && Math.Abs(steady.Y - 0.72f) < 1e-5 && Math.Abs(steady.Z - 0.64f) < 1e-5,
+            $"distant light is the game's blend without the player's own weather ({steady.X:0.###}, {steady.Y:0.###}, {steady.Z:0.###})");
+        modifiers.RemoveAt(1);
+        var noWeather = LodSteadyFogColour.SteadyAmbient(baseModifier, modifiers, new Vintagestory.API.MathTools.Vec3f());
+        c.True(noWeather.X == steady.X && noWeather.Y == steady.Y && noWeather.Z == steady.Z,
+            "and with no weather modifier at all it is the same light");
+        c.Eq(1f, LodSteadyFogColour.SteadyShadowIntensity(40f, -10f, 1f), "a high sun gives the whole intensity");
+        c.Eq(0f, LodSteadyFogColour.SteadyShadowIntensity(1f, -10f, 1f), "below the game's 0.12 it is none, as the game's own fades");
+        string finish = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes",
+            "shaderincludes", "lodsurfacefinish.fsh"));
+        c.True(finish.Contains("vec3 vhAmbient = mix(rgbaAmbientIn, vhSteadyAmbient, vhSteady);", StringComparison.Ordinal)
+                && finish.Contains("1.05 * sunLightLevel * vhAmbient * brightnessFloorScale", StringComparison.Ordinal),
+            "the shader lights far ground with the steady light and the seam with the game's own");
+        string[] uniforms = ["vhSteadyAmbient", "vhSteadyShadowIntensity", "vhSteadyFrom", "vhSteadySpan"];
+        foreach ((string variant, HashSet<string> names) in FarCloudShadowChecks.UniformsByProgram())
+            foreach (string uniform in uniforms)
+                c.True(names.Contains(uniform), $"{variant} declares {uniform}");
+        string renderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render", "LodTerrainRenderer.cs"));
+        foreach (string uniform in uniforms)
+            c.True(renderer.Contains($"prog.Uniform(\"{uniform}\"", StringComparison.Ordinal), $"the frame uniforms hand over {uniform}");
+    }
+
+    static void LowSun(Check c)
+    {
+        string finish = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes",
+            "shaderincludes", "lodsurfacefinish.fsh"));
+        int start = finish.IndexOf("vec3 vhSun = normalize(sunPosition);", StringComparison.Ordinal);
+        int end = finish.IndexOf("vec4 terraColor", StringComparison.Ordinal);
+        string march = start >= 0 && end > start ? finish[start..end] : "";
+        c.True(march.Length > 0 && !march.Contains("shadowIntensity", StringComparison.Ordinal),
+            "terrain shadows follow the sun's own height, not the game's shadowIntensity, which fades at low sun and with the player's fog");
+        c.True(march.Contains("(1.0 - vhSunCloudBlocked)", StringComparison.Ordinal),
+            "and a cloud hiding the sun there takes them away");
     }
 
     static short[] EmptyColumns()

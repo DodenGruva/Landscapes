@@ -6,14 +6,20 @@
     // so nothing here has to re-derive any of them; sunLightLevel is the sun level, and
     // the comment on it says why treating it as 1 was worth 24% brightness everywhere.
     // brightnessFloorScale is the game's minbrightness setting as a factor on that term.
+    // dev.19: the game's ambient colour and shadow intensity describe the weather where the player
+    // stands, so a storm overhead dimmed every mountain to the horizon (owner). At the vanilla edge
+    // ground takes them as vanilla's does; over vhSteadySpan blocks beyond it, the steady values
+    // without that weather, and the clouds over far ground darken it instead (cloud shadows).
+    float vhSteady = smoothstep(vhSteadyFrom, vhSteadyFrom + vhSteadySpan, length(worldPos.xz));
+    vec3 vhAmbient = mix(rgbaAmbientIn, vhSteadyAmbient, vhSteady);
     vec3 light = lightAmbientColor == 1
-        ? 1.05 * sunLightLevel * rgbaAmbientIn * brightnessFloorScale
+        ? 1.05 * sunLightLevel * vhAmbient * brightnessFloorScale
         : clamp(sunColor * dayLight, 0.02, 1.0);
     // Vanilla ground receives this factor through applyFogAndShadowWithNormal. Liquid calls
     // getBrightnessFromShadowMap directly and never applies the daylight multiplier, so
     // sharing ground's boost made cached water up to 22.7% brighter at the handoff.
     if (lightDayBoost == 1 && band != 1)
-        light *= 1.0 + max(0.0, shadowIntensity * 2.0 - 1.66) / 1.5;
+        light *= 1.0 + max(0.0, mix(shadowIntensity, vhSteadyShadowIntensity, vhSteady) * 2.0 - 1.66) / 1.5;
 
 #ifdef VH_BLOCK_LIGHT
     // Lamps, torches and lava, mixed in as applyLight in fogandlight.vsh mixes them: colour by
@@ -47,6 +53,8 @@
     // an overcast sky every far storm lost its shadow, and at best it took half the light (owner,
     // 2026-11-17: Ghostchunks' storm darkens the ground under it, ours did not).
     float vhCloudBright = 1.0;
+    // How much of the sun the cloud above stops, for terrain shadows below: none under solid cloud.
+    float vhSunCloudBlocked = 0.0;
     float vhCloudStrength = vhCloudShadowDepth * smoothstep(0.0, 0.15, lightVec.y)
         * smoothstep(0.15, 0.5, dayLight);
     // Under its own cloud the game dims the whole view, vanilla terrain with it, so near the seam the
@@ -76,23 +84,29 @@
             float vhCloudBlocked = 1.0 - exp(-max(vhCloud.r, 0.0) * vhCloudPath);
             vhCloudBright = 1.0 - vhCloudStrength * vhCloudBlocked * vhCloudKeep;
             shade = min(shade, vhCloudBright);
+            vhSunCloudBlocked = vhCloudBlocked;
         }
     }
 
     // Terrain shadows (0.5.3-dev.17). From the fragment toward the sun, twelve steps that widen
     // from 12 to about 700 blocks over the height map; any land or canopy above the ray shades it,
     // softly over 6 blocks. The ray starts 12 blocks out and 1.5 up so a surface does not shade
-    // itself through its own 8-block cell. As dark as the strength at a high sun in clear weather,
-    // scaled by the game's shadowIntensity as vanilla's own shadows are, so overcast and a setting
-    // sun take them away. Never past the ring's reach, and faded out before it.
-    if (vhTerrainShadowStrength > 0.0 && shadowIntensity > 0.0 && lightVec.y > 0.02)
+    // itself through its own 8-block cell. Never past the ring's reach, and faded out before it.
+    //
+    // Toward the SUN, whatever the light vector follows, and as dark as the strength until the sun
+    // is within about three degrees of the horizon, then gone by its last third of a degree. Not the
+    // game's shadowIntensity (dev.17-dev.18): the game takes its own shadows away as the sun gets
+    // low, and by the fog where the player stands, so the longest shadows of the day never showed
+    // (owner). Under cloud there is no direct sun, so the cloud above takes them away instead.
+    vec3 vhSun = normalize(sunPosition);
+    if (vhTerrainShadowStrength > 0.0 && vhSun.y > 0.003)
     {
-        float vhSunFlat = length(lightVec.xz);
+        float vhSunFlat = length(vhSun.xz);
         float vhFromCamera = length(worldPos.xz);
         if (vhSunFlat > 0.001 && vhFromCamera < vhShadowReach)
         {
-            vec2 vhSunDir = lightVec.xz / vhSunFlat;
-            float vhSunRise = lightVec.y / vhSunFlat;
+            vec2 vhSunDir = vhSun.xz / vhSunFlat;
+            float vhSunRise = vhSun.y / vhSunFlat;
             float vhReachSq = vhShadowReach * vhShadowReach;
             float vhShadowed = 0.0;
             float vhAlong = 12.0;
@@ -130,8 +144,8 @@
                     * (1.0 - smoothstep(0.85 * vhFineShadowReach, vhFineShadowReach, vhFromCamera)));
             }
             float vhShadowFade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, vhFromCamera);
-            shade = min(shade, 1.0 - vhTerrainShadowStrength * shadowIntensity * smoothstep(0.02, 0.12, lightVec.y)
-                * vhShadowed * vhShadowFade);
+            shade = min(shade, 1.0 - vhTerrainShadowStrength * smoothstep(0.003, 0.05, vhSun.y)
+                * (1.0 - vhSunCloudBlocked) * vhShadowed * vhShadowFade);
         }
     }
 
