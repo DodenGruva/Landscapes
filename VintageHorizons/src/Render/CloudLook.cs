@@ -24,7 +24,7 @@ namespace VintageHorizons.Render;
 internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float RainTone, float RainDensity,
     float RainClouds, float TerrainShadows, float SmallShadows, float HazeStrength, float HazeDistanceKm)
 {
-    /// <summary>Shadow depth 0.55 and rain tone 0.35 are the owner's own, set by hand against Ghostchunks' storm (2026-11-17).</summary>
+    /// <summary>Shadow depth 0.55 and rain tone 0.35 are the owner's own, set by hand against his reference screenshots (2026-11-17).</summary>
     internal static readonly CloudLook Default = new(0.55f, 0f, 0.35f, 1f, 1f, 0.6f, 1f, 0.6f, 3f);
 
     internal CloudLook Normalize() => new(

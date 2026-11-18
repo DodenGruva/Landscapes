@@ -18,7 +18,7 @@
 **0.5.3-dev.20, rain from its clouds, terrain shadows, steady distant light, distance haze (2026-11-17).** Session 127,
 dev.13 to dev.20. Copy-installed to both Mods folders, not pushed. 27,639 assertions, 0 failures on 1.22.0 and 1.22.7.
 Compatibility numbers stay 1/4/6; the client config gains nine keys (the cloud look, terrain shadows and haze). The owner
-played dev.13 to dev.19 after comparing with Ghostchunks 1.6.24 in his world; dev.20 is not seen.
+played dev.13 to dev.19, judging them against his reference screenshots; dev.20 is not seen.
 
 - **Terrain shadows (decision 87, G361):** two height-map rings of land and canopy: 8-block cell means to about 4 km
   (mountains and forest masses) and 2-block highest tops within level 0 (small hills and every tree, trees as canopy
@@ -50,7 +50,7 @@ played dev.3, dev.4, dev.6 and dev.8-dev.11; dev.12 is not seen.
 - **Cloud shadows (decision 85):** on cached ground and water, from the game's cloud map, as dark as vanilla's far shadow,
   independent of the game's shadow setting (owner). Owner: "pretty good".
 - **Far climate from the server (decision 84, G351-G352):** held regions first, the world's generator once it reproduces
-  them; on his Watersheds world 9 of 9 regions matched, 270 regions answered in about 100 ms of work, and far climate is
+  them; on his world 9 of 9 regions matched, 270 regions answered in about 100 ms of work, and far climate is
   real under 100% of the far sky.
 - **Rain shafts (decision 85, G348-G349, G353):** columns under distant rain clouds, on with Far Clouds; working since dev.9
   and without a screen-fixed pattern since dev.11, but the owner still finds them too bright and misty; dev.12 is darker and

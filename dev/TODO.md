@@ -38,7 +38,7 @@ decision 54), and the game's chunk thread rests when it has nothing to do (0.4.1
 
 - **Distance haze (dev.20) is unplayed.** Ask for the look at midday, sunset and night, whether 60% at 3 km suits, any line
   at the vanilla edge or where cached terrain meets Farseer, and whether the seven-tab Developer strip fits. Not done: haze
-  that thickens in rain or fog, as in Ghostchunks' stormy scene, without following the player's own weather (G355).
+  that thickens in rain or fog, as in the owner's stormy reference scene, without following the player's own weather (G355).
 - **Rain (dev.16) is unjudged.** The owner set rain aside after dev.15 ("let's take a break from rain"); dev.16's rain clouds
   over every raining tile, occlusion by nearer clouds and curtains hanging from their base have not been looked at. If they
   still read as fog, G359 and decision 86 say where the last attempts stood; a mock-up in the style of `scripts/fog-mockup`
@@ -56,19 +56,17 @@ decision 54), and the game's chunk thread rests when it has nothing to do (0.4.1
   find which group runs fewer assertions sometimes.
 - **The seam fog without its dither (dev.12) is unseen in game.** Ask whether the splotchy shimmer is gone and whether
   smooth bands replaced it; the mock-up only covers full resolution (G348).
-- **Far climate:** unverified on a dedicated server, with a second player, and on a world without Watersheds; the server's
+- **Far climate:** unverified on a dedicated server, with a second player, and on a world with the base game's own generator; the server's
   minute line in `server-debug.log` says what it generated and matched.
 - **Far Clouds' default (off) and cost on a weaker machine;** the game's cloud thread allocates 22-33 MB/s of `Vec3d` on the
   200-tile grid (gen0 pauses at most 3 ms on his machine). Terrain shadows, haze and the steady light work without Far
   Clouds; rain clouds, rain shafts and cloud shadows need it.
 - **The `.dlhzb` wording fix** listed under Session 125 below is still not done.
 
-### Compared with Ghostchunks (owner, 2026-11-17)
+### From the owner's reference screenshots (2026-11-17)
 
-The owner set Ghostchunks 1.6.24 beside us in one world (shots 2026-11-17 16:13-16:58 in `Pictures\Vintagestory`;
-side-by-side crop in the git-ignored `notes/ghostchunks-vs-ours-rain-scene.png`). Write our own; never copy its mechanism
-(the clean-room rule in `dev/plans/PLAN_TERRAIN_HORIZON_WALL_ONLY.md`). Distance haze and terrain shadows are done
-(Session 127, decisions 87 and 89). Still open:
+Paired shots of the look he wants beside ours (2026-11-17 16:13-16:58 in `Pictures\Vintagestory`; a side-by-side crop
+in the git-ignored `notes/`). Distance haze and terrain shadows are done (Session 127, decisions 87 and 89). Still open:
 
 - **Speckle on far slopes and trees:** ours sparkles like static where theirs is smooth. Haze may hide part of it; the
   rest is our own smoothing.

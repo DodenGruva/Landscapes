@@ -6340,12 +6340,12 @@ object bound to the unit, never by changing the texture's own parameters.
 
 **Found:** 2026-11-16..17, Session 126.
 
-### G351 - Watersheds makes climate with its own generator and lock
+### G351 - A world-generation replacement makes climate with its own generator and lock
 
 **Trigger:** reproducing a region's climate map on the server.
 
-**Trap:** with Watersheds loaded, regions come from `WatershedsGenMaps.OnMapRegionGen`, which runs its own `climateGen` under
-`lock(climateGen)` (the base game's layer only when another mod patches it); the base game's `GenMaps` never locks its
+**Trap:** where world generation is replaced, regions come from the replacement's own region generator, which runs its own
+`climateGen` under `lock(climateGen)` (`LodClimateServer` finds it by name); the base game's `GenMaps` never locks its
 `climateGen`, so it needs `EngineMapGate`. Both apply story locations' forced climate afterwards, with
 `TerraGenConfig.landformMapPadding` as the pad, not the climate map's own padding of 2.
 

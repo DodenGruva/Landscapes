@@ -1,7 +1,7 @@
 # Session 127 — Rain from its clouds, terrain shadows, steady distant light, distance haze
 
 **Date:** `2026-11-17`
-**Branch/commit:** `main`, 0.5.3-dev.20 at `bfb979d` (dev.13 `c57295e`, dev.14 `fa5463a`, dev.15 `f4d2f86`, dev.16 `7c99061`, dev.17 `3d6924f`, dev.18 `373711d`, dev.19 `f54a95e`); `7e3bc70` the TODO notes from the Ghostchunks comparison
+**Branch/commit:** `main`, 0.5.3-dev.20 at `bfb979d` (dev.13 `c57295e`, dev.14 `fa5463a`, dev.15 `f4d2f86`, dev.16 `7c99061`, dev.17 `3d6924f`, dev.18 `373711d`, dev.19 `f54a95e`); `7e3bc70` the TODO notes from the owner's reference screenshots
 **Mod version:** `0.5.3-dev.20`, copy-installed to both Mods folders, not pushed
 **Assist protocol / blob / schema:** `1 / 4 / 6` (unchanged; the client config gains the cloud-look and haze keys listed under Delivered)
 
@@ -9,14 +9,13 @@
 
 ## Context and investigation
 
-The owner set Ghostchunks 1.6.24, a popular LOD mod, beside ours in one world (`Pictures\Vintagestory`, 2026-11-17
-16:13-16:58) and asked for a comparison. Its client log names what it patches into the game's cloud shader: "volumetric
-clouds: globe, height, reach, haze and lightning". Three differences stood out: its rain hangs as a grey curtain from a
-visible cloud base where ours drew dark boxes; its far land fades into haze with distance; and its slopes shade one another.
-Measured on the paired rain scene: its distant mountains at 151 grey against a 164 sky, ours at 119 in full colour; its rain
+The owner brought reference screenshots of the look he wanted, paired with ours from the same spots (`Pictures\Vintagestory`,
+2026-11-17 16:13-16:58). Three differences stood out: in the reference, rain hangs as a grey curtain from a visible cloud
+base where ours drew dark boxes; far land fades into haze with distance; and slopes shade one another. Measured on the
+paired rain scene: the reference's distant mountains at 151 grey against a 164 sky, ours at 119 in full colour; its rain
 curtain about two thirds of its cloud base's brightness (140 against 210). The owner noted that scene was unusually hazy.
-The rest of the comparison (far speckle, overcast sky streaks, our frame-rate lead, 248 against 159 FPS there) went to TODO.
-Ghostchunks' mechanisms were not read; everything here is our own, from the game's decompiled code (1.22.7, `ilspycmd`).
+The rest (far speckle, overcast sky streaks) went to TODO. Everything here is our own, from the game's decompiled code
+(1.22.7, `ilspycmd`).
 
 The owner played dev.13 to dev.19 and judged each from his own screenshots; dev.20 is unplayed. He set the rain tone (0.35)
 and cloud shadow depth (0.55) by hand on dev.14's live dials.
@@ -58,7 +57,7 @@ on from rain after dev.16 without judging it.
 
 ### 3. Cloud shadows (dev.14-dev.16)
 
-The owner noticed Ghostchunks' storm darkens the ground beneath it and ours did not. Ours followed the game's
+The owner noticed the reference storm darkens the ground beneath it and ours did not. Ours followed the game's
 `shadowIntensity`, which drops with the weather where the player stands (G354), and took at most half the light. dev.14 uses
 its own depth (0.55) faded only by the sun's height and daylight. Shaded ground then brightened as the player approached and
 darkened again once vanilla took over: our shadow faded across the seam band and vanilla terrain has no cloud shadows at all

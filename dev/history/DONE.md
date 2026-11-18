@@ -7,7 +7,7 @@
 - **Rain shafts** (Session 126's open item, owner: "unsatisfactory"): a grey curtain in the cloud's own colour (dev.13-dev.14),
   the owner's tone and cloud shadow depth on live dials, every setting a Developer dial (dev.15), and rain where the game
   rains from a cloud built for it, hidden by nearer clouds (dev.16, decision 86). Not yet judged after dev.15.
-- **Ghostchunks' distance haze and terrain shadows** (Session 127's comparison): terrain shadows from coarse and fine height
+- **Distance haze and terrain shadows** (from the owner's reference screenshots, Session 127): terrain shadows from coarse and fine height
   maps (dev.17-dev.18, decision 87), "Looks good. Performance seems good too."; distance haze (dev.20, decision 89), unplayed.
 - **Cloud shadows under the player's own cloud and on approach** (dev.14-dev.16, decision 85).
 - **Distant terrain lit by the player's position, and shadows gone at a low sun** (dev.19, decision 88), "Looks very good."

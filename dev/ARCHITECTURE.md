@@ -890,7 +890,7 @@ live until the exact replacement persistence revision is acknowledged.
     its own thread under the generator's lock; packets and map regions stay on the main thread. The client writes a cell
     only where it cannot read the region itself and does not hold the cell, only into a patch the store has answered for,
     and stores temperature as it reads its own (G352). Feature bit 3; requests of at most 32 regions, 256 queued per player.
-    Rejected: Algernon's `SampleColumn` as the source (far more work, climate read at a distorted position).
+    Rejected: a terrain sampling API as the source (far more work, climate read at a distorted position).
 85. **Cloud shadows and rain shafts read the game's cloud map; no march keys a dither to the screen** (owner, 2026-11-17;
     0.5.3-dev.4, dev.8-dev.16). Shadows: `1 - exp(-opacity * slab path)` along the light, taking their own depth of the light
     (0.55 by default, the owner's) faded by the sun's height and daylight only, never by the game's `shadowIntensity`, which

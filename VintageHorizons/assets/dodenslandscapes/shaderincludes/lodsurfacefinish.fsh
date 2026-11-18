@@ -51,7 +51,7 @@
     // the player came near and darken again once vanilla took over (owner, dev.14). Not the game's
     // shadowIntensity (dev.4-dev.13): that follows the weather where the player stands, so under
     // an overcast sky every far storm lost its shadow, and at best it took half the light (owner,
-    // 2026-11-17: Ghostchunks' storm darkens the ground under it, ours did not).
+    // 2026-11-17: in his reference screenshots a storm darkens the ground under it, ours did not).
     float vhCloudBright = 1.0;
     // How much of the sun the cloud above stops, for terrain shadows below: none under solid cloud.
     float vhSunCloudBlocked = 0.0;

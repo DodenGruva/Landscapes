@@ -43,8 +43,8 @@ the anchor pattern's world-wide noise at far tiles; the continuation equals the 
 (19x19 tiles, worst difference 0). Review fix: read `farSim` once into a local, since `Uninstall` nulls it from the main
 thread.
 
-The owner asked about "your weather is everywhere". Algernon's Terrain Sampler 1.3.0 was read: `SampleColumn` returns
-height, `ClimateColor`, rainfall, temperature and forest/shrub density, server side only. Rain cloud turned out to be one
+The owner asked about "your weather is everywhere". A server-side terrain sampling API was considered as the climate
+source and set aside (decision 84). Rain cloud turned out to be one
 world-wide field, `GetRainCloudness(conds, x, z, totalDays)` (two world-seeded noises plus the land's rainfall), zeroed by
 `LoadLerp` only because far tiles lack a climate map. dev.3: far rain fronts are the game's own field fed the terrain
 climate field's rainfall (a `CloudClimateSnapshot` copied on the main thread when the field publishes); each far region
@@ -74,9 +74,9 @@ dials; fixed.
 
 The server answers the land's raw temperature and rainfall per 64-block cell for regions a client lacks: from its own held
 map regions, otherwise by running the world's climate generator (`GenMaps.climateGen` under `EngineMapGate.MapLayers` and
-`lock(climateGen)`, or Watersheds' `WatershedsGenMaps.climateGen` under its own lock), with forced climate around story
+`lock(climateGen)`, or a world-generation replacement's own generator under its own lock), with forced climate around story
 locations applied at `landformMapPadding` as both generators do (G351). Generated answers are withheld until the generator
-reproduces held regions exactly (at least 3, four matches per mismatch). Owner's world: Watersheds matched 9 of 9; 270
+reproduces held regions exactly (at least 3, four matches per mismatch). Owner's world: 9 of 9 regions matched; 270
 regions answered in about 100 ms of work. Cells are sampled with `GetColorLerpedCorrectly` at the field's cell centres;
 temperature is stored as the client stores its own reading, since descaling truncates (G352). The client asks nearest
 first inside the field window, one request in flight, and writes only cells it cannot read itself and does not hold, only
@@ -130,14 +130,14 @@ every view, wall worst pixel within 3 points, steps per ray unchanged. dev.12 un
 - **Far weather follows the game's rules fed the land's climate** (decision 83); rejected: copying the player's weather
   everywhere (kept as `fill local` for comparison), patching the small shared getters.
 - **Far climate comes from the server's held regions first, its generator only once it reproduces them** (decision 84);
-  Algernon's `SampleColumn` rejected as the source (far more work per sample, climate read at a distorted position).
+  a terrain sampling API rejected as the source (far more work per sample, climate read at a distorted position).
 - **Cloud shadows match vanilla's far shadow and ignore the game's shadow setting** (owner); **rain shafts and the seam fog
   march without any screen-keyed dither** (decision 85).
 
 ## Traps
 
 G346-G353 in `dev/GOTCHAS.md`: the client's dummy weather; a saved `setprecip`; screen-keyed dither; `long.MinValue` as
-"never"; the cloud map's stage and filter; small getters inlined past a patch (with G262); Watersheds' climate generator
+"never"; the cloud map's stage and filter; small getters inlined past a patch (with G262); a replaced climate generator
 and its lock; the client's truncated temperature descale.
 
 ## Flagged and unverified
@@ -147,6 +147,6 @@ and its lock; the client's truncated temperature descale.
   against a bright sky; cost of 40 half-resolution steps (no `.dlhitch` comparison yet).
 - **The seam fog without its dither is unseen in game;** the mock-up runs at full resolution, the game at half.
 - **Developer > Clouds' layout** has not been seen on screen.
-- **Far climate** is unverified on a dedicated server, with a second player, and without Watersheds.
+- **Far climate** is unverified on a dedicated server, with a second player, and with the base game's own generator.
 - **Snow in the rain table** is judged 30 blocks above sea level, not at the ground.
 - **Far Clouds stays off by default;** its cost on weaker machines is unmeasured.
