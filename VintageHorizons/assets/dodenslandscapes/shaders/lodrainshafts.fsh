@@ -68,9 +68,9 @@ void main()
         {
             // Only liquid rain (255) gets a diagnostic column.
             vec2 cellOrigin = rainOrigin + vec2(cell) * rainTileBlocks;
-            vec2 nearest = clamp(precipitationHandoff.xy, cellOrigin, cellOrigin + rainTileBlocks);
-            vec2 fromPlayer = nearest - precipitationHandoff.xy;
-            if (dot(fromPlayer, fromPlayer) >= precipitationHandoff.z * precipitationHandoff.z
+            vec2 nearest = clamp(precipitationPlayerOffset, cellOrigin, cellOrigin + rainTileBlocks);
+            vec2 fromPlayer = nearest - precipitationPlayerOffset;
+            if (dot(fromPlayer, fromPlayer) >= localPrecipitationRadius * localPrecipitationRadius
                 && texelFetch(rainTable, cell, 0).g == 1.0)
             {
                 vec2 centre = cellOrigin + rainTileBlocks * 0.5;

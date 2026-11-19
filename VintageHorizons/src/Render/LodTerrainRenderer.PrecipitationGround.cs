@@ -13,7 +13,7 @@ public partial class LodTerrainRenderer
     const int PrecipitationGroundUnit = 9;
     const int GroundWordsPerTile = 8;
     readonly Vec2f precipitationGroundOrigin = new();
-    readonly Vec4f precipitationHandoff = new();
+    readonly Vec2f precipitationPlayerOffset = new();
     uint[] precipitationGroundData = [];
     uint[] uploadedPrecipitationGround = [];
     int precipitationGroundTexture, groundTextureWidth, groundTextureHeight;
@@ -131,20 +131,12 @@ public partial class LodTerrainRenderer
         GL.BindSampler(PrecipitationGroundUnit, 0);
     }
 
-    // Vanilla rain starts in a 60-block square and leads the player's horizontal motion by
-    // 80 times the engine's motion vector. Leave extra room for the square's corners and drift.
-    internal static float LocalPrecipitationRadius(double motionX, double motionZ) =>
-        64f + (float)Math.Min(96, 80 * Math.Sqrt(motionX * motionX + motionZ * motionZ));
-
     void BindPrecipitationHandoff(IShaderProgram shader, Vec3d camera, EntityPlayer player)
     {
         var pos = player.Pos;
-        float radius = LocalPrecipitationRadius(pos.Motion.X, pos.Motion.Z);
-        precipitationHandoff.X = (float)(pos.X - camera.X);
-        precipitationHandoff.Y = (float)(pos.Z - camera.Z);
-        precipitationHandoff.Z = radius;
-        precipitationHandoff.W = radius + 64f;
-        shader.Uniform("precipitationHandoff", precipitationHandoff);
+        precipitationPlayerOffset.X = (float)(pos.X - camera.X);
+        precipitationPlayerOffset.Y = (float)(pos.Z - camera.Z);
+        shader.Uniform("precipitationPlayerOffset", precipitationPlayerOffset);
     }
 
     void ReleasePrecipitationGround()

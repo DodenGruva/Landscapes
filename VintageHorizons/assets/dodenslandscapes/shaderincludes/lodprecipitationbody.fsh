@@ -160,9 +160,9 @@ void integrateFall(inout vec4 result, float from, float to, vec3 ray,
         float below = max(0.0, base - world.y);
         float underside = mix(0.6, 1.0, smoothstep(0.0, 10.0, below))
             * mix(1.0, 0.68, smoothstep(35.0, 200.0, below));
-        vec2 fromPlayer = point.xz - precipitationHandoff.xy;
-        float handoff = smoothstep(precipitationHandoff.z * precipitationHandoff.z,
-            precipitationHandoff.w * precipitationHandoff.w, dot(fromPlayer, fromPlayer));
+        vec2 fromPlayer = point.xz - precipitationPlayerOffset;
+        float handoff = smoothstep(localPrecipitationRadius * localPrecipitationRadius,
+            fullPrecipitationRadius * fullPrecipitationRadius, dot(fromPlayer, fromPlayer));
         float detail = 1.0 - smoothstep(230.0, 750.0, distance);
         float extinction;
         vec3 colour;

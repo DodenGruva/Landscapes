@@ -2,7 +2,12 @@ uniform float precipitationReach;
 uniform float farseerGroundReach;
 uniform vec2 farseerGroundOrigin;
 uniform usampler2D farseerGround;
-uniform vec4 precipitationHandoff; // Player-relative XZ origin, dry core radius, full-density radius.
+uniform vec2 precipitationPlayerOffset; // Player XZ relative to the camera.
+
+// Leave room for the vanilla 60-block spawn square, drift and flight lead. A fixed size
+// keeps the same rain along a sightline as the player starts or stops moving.
+const float localPrecipitationRadius = 104.0;
+const float fullPrecipitationRadius = localPrecipitationRadius + 64.0;
 
 struct GroundWalk
 {
@@ -23,10 +28,9 @@ float precipitationDistance(vec2 direction, float blocks)
 // interval means the ray misses it, which also covers an offset third-person camera.
 vec2 localPrecipitationInterval(vec2 direction)
 {
-    vec2 centre = precipitationHandoff.xy;
-    float radius = precipitationHandoff.z;
+    vec2 centre = precipitationPlayerOffset;
     float a = dot(direction, direction);
-    float c = dot(centre, centre) - radius * radius;
+    float c = dot(centre, centre) - localPrecipitationRadius * localPrecipitationRadius;
     if (a < 1e-12) return c < 0.0 ? vec2(-1e30, 1e30) : vec2(1e30, -1e30);
     float b = dot(direction, centre);
     float discriminant = b * b - a * c;
