@@ -106,18 +106,21 @@ public static class LodHitchMarks
         readonly string? job;
         readonly long startBytes;
         readonly bool tally;
+        readonly LodFrameCapture.Scope gpu;
 
-        internal Scope(FrameProfilerUtil profiler, string job, bool tally = true)
+        internal Scope(FrameProfilerUtil profiler, string job, bool tally = true, bool timeGpu = true)
         {
             this.profiler = profiler;
             this.job = job;
             this.tally = tally;
             startBytes = tally ? GC.GetAllocatedBytesForCurrentThread() : 0;
+            gpu = timeGpu ? LodFrameCapture.BeginGpu(job) : default;
         }
 
         public void Leave()
         {
             if (profiler == null || job == null) return;
+            gpu.End();
             profiler.Leave();
             if (tally) LodHitchActivity.AddJob(job, GC.GetAllocatedBytesForCurrentThread() - startBytes);
         }
@@ -137,13 +140,13 @@ public static class LodHitchMarks
     }
 
     /// <summary>Opens a range, or returns an empty scope when not recording.</summary>
-    public static Scope Enter(string vanillaBefore, string ours)
+    public static Scope Enter(string vanillaBefore, string ours, bool timeGpu = true)
     {
         FrameProfilerUtil? recording = profiler;
         if (recording == null) return default;
         recording.Mark(vanillaBefore);
         recording.Enter(ours);
-        return new Scope(recording, ours);
+        return new Scope(recording, ours, timeGpu: timeGpu);
     }
 }
 
@@ -232,6 +235,7 @@ public sealed class LodHitchRecorder : IRenderer
 
     struct FrameRecord
     {
+        public long ProfileStart;
         public float PeriodMs;
         public float BaselineMs;
         public float GcMs;
@@ -353,7 +357,7 @@ public sealed class LodHitchRecorder : IRenderer
                 return;
             }
 
-            range = LodHitchMarks.Enter(OwnBefore, OwnName);
+            range = LodHitchMarks.Enter(OwnBefore, OwnName, timeGpu: false);
             Observe(engineProfiler);
         }
         catch (Exception e)
@@ -576,6 +580,7 @@ public sealed class LodHitchRecorder : IRenderer
         current[idUntracked] += Math.Max(0, profiledMs - leavesMs);
         current[idBetween] += Math.Max(0, periodMs - profiledMs);
         current[idGc] += gcMs;
+        LodFrameCapture.RecordCpu(frame.Start, periodMs, profiledMs, names, current);
 
         // Every step against its own average, then the frame folded into the averages.
         short id0 = -1, id1 = -1, id2 = -1;
@@ -627,6 +632,7 @@ public sealed class LodHitchRecorder : IRenderer
 
         var record = new FrameRecord
         {
+            ProfileStart = frame.Start,
             PeriodMs = (float)periodMs,
             BaselineMs = (float)baseline,
             GcMs = (float)gcMs,
@@ -1054,7 +1060,7 @@ public sealed class LodHitchRecorder : IRenderer
             .OrderByDescending(r => r.PeriodMs);
         foreach (FrameRecord record in ordered)
         {
-            lines.Add("   worst: " + Describe(record, w.Names));
+            lines.Add($"   worst: {Describe(record, w.Names)} (frame profile tick {record.ProfileStart})");
         }
         return lines;
     }

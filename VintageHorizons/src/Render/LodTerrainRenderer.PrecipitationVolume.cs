@@ -258,7 +258,12 @@ public partial class LodTerrainRenderer
             rainOriginXZ.Y = field == null ? frame.OriginZ : (float)(field.Grid.OriginTileZ * (double)FarRainTable.TileBlocks - camera.Z);
             rainCloudOriginXZ.X = frame.OriginX;
             rainCloudOriginXZ.Y = frame.OriginZ;
-            if (useBounds) DrawWeatherBounds(frame, field != null, saved.DrawFramebuffer);
+            if (useBounds)
+            {
+                var profile = OrderedWeatherCapturePart("dl:weather bounds");
+                try { DrawWeatherBounds(frame, field != null, saved.DrawFramebuffer); }
+                finally { profile.Leave(); }
+            }
 
             shader.Use();
             shader.UniformMatrix("invProjection", rainInvProjection);
@@ -293,7 +298,9 @@ public partial class LodTerrainRenderer
             shader.Uniform("traceMode", 0);
             if (field != null)
             {
-                TraceOrderedWeatherHalf(shader, primary.Width, primary.Height, frame.TextureId, saved.DrawFramebuffer);
+                var profile = OrderedWeatherCapturePart("dl:weather half trace");
+                try { TraceOrderedWeatherHalf(shader, primary.Width, primary.Height, frame.TextureId, saved.DrawFramebuffer); }
+                finally { profile.Leave(); }
                 shader.Uniform("traceMode", 2);
                 for (int i = 0; i < halfWeatherTextures.Length; i++)
                     shader.BindTexture2D(HalfWeatherSamplers[i], halfWeatherTextures[i], 5 + i);
@@ -309,7 +316,9 @@ public partial class LodTerrainRenderer
             }
             ErrorCode before = GL.GetError();
             if (before != ErrorCode.NoError) throw new InvalidOperationException("transparency setup: " + before);
-            GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
+            var drawProfile = OrderedWeatherCapturePart(field != null ? "dl:weather resolve" : "dl:clouds full trace");
+            try { GL.DrawArrays(PrimitiveType.Triangles, 0, 3); }
+            finally { drawProfile.Leave(); }
             submitted = true;
             ErrorCode after = GL.GetError();
             if (after != ErrorCode.NoError) throw new InvalidOperationException("ordered cloud draw: " + after);
@@ -341,6 +350,9 @@ public partial class LodTerrainRenderer
                 throw new InvalidOperationException(failure);
         }
     }
+
+    static LodHitchMarks.Scope OrderedWeatherCapturePart(string part) =>
+        LodFrameCapture.IsRecording ? LodHitchMarks.EnterPart("dl:weather setup", part) : default;
 
     void TraceOrderedWeatherHalf(IShaderProgram shader, int width, int height, int safeTexture, int engineFramebuffer)
     {

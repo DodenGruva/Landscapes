@@ -1,5 +1,9 @@
 using System.Diagnostics;
+using System.Reflection;
+using System.Text.Json;
 using System.Text.RegularExpressions;
+using HarmonyLib;
+using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 
 namespace VintageHorizons.Checks;
@@ -24,6 +28,65 @@ public static class HitchRecorderChecks
         SurvivesManyStepNames(c);
         WritesTheMinuteOffTheCallingThread(c);
         NamesTheCollector(c);
+        WritesCorrelatedCpuFrames(c);
+    }
+
+    static void WritesCorrelatedCpuFrames(Check c)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "dl-frame-check-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var profiler = new FrameProfilerUtil("frame check");
+        var world = FarCloudsChecks.FakeGame.Make<IClientWorldAccessor>(("get_FrameProfiler", profiler));
+        var api = FarCloudsChecks.FakeGame.Make<ICoreClientAPI>(("get_World", world), ("GetOrCreateDataPath", dir));
+        var logger = new CaptureLogger();
+        using var hitches = new LodHitchRecorder(null, logger);
+        var capture = new LodFrameCapture(api, logger);
+        try
+        {
+            c.True(capture.Start(10, gpu: false, hitchEnabled: true).StartsWith("Recording"),
+                "the CPU-only capture starts through the public path without a graphics context");
+            var hooks = LodFrameCapture.HookTargets();
+            c.True(hooks.All(target => Harmony.GetPatchInfo(target)?.Owners.Contains("dodenslandscapes.framecapture") == true),
+                "the shipped game's frame and render methods can all be patched");
+            MethodInfo prefix = AccessTools.DeclaredMethod(typeof(LodFrameCapture), "FramePrefix");
+            MethodInfo postfix = AccessTools.DeclaredMethod(typeof(LodFrameCapture), "FramePostfix");
+            hitches.BeginWindowForChecks();
+            long start = 100;
+            for (int i = 0; i < 4; i++)
+            {
+                prefix.Invoke(null, null);
+                var root = Frame(start, [("gametick", 3), ("end", 11)]);
+                profiler.PrevRootEntry = root;
+                postfix.Invoke(null, null);
+                hitches.Feed(root, 0, 0);
+                start += root.ElapsedTicks;
+            }
+            capture.Close("test complete");
+            c.True(SpinWait.SpinUntil(() => capture.Status().StartsWith("Most recent frame capture", StringComparison.Ordinal),
+                TimeSpan.FromSeconds(5)), "the writer finishes publishing the frame capture");
+            string? saved = Directory.EnumerateFiles(dir, "*.json").FirstOrDefault();
+            c.True(saved != null, "the completed capture is available under its final name");
+            if (saved == null) return;
+            using var result = JsonDocument.Parse(File.ReadAllText(saved));
+            JsonElement rootJson = result.RootElement;
+            c.False(rootJson.GetProperty("gpuRequested").GetBoolean(), "CPU-only mode never asks for GPU samples");
+            JsonElement frames = rootJson.GetProperty("frames");
+            c.Eq(4, frames.GetArrayLength(), "all submitted frames remain in order");
+            c.Eq(100L, frames[0].GetProperty("profileStartTicks").GetInt64(), "frame carries the engine identity");
+            int end = Array.IndexOf(rootJson.GetProperty("cpuPhaseNames").EnumerateArray()
+                .Select(value => value.GetString()).ToArray(), "end");
+            c.True(end >= 0, "the report includes presentation separately");
+            if (end >= 0)
+                c.True(Math.Abs(frames[0].GetProperty("cpuMs")[end].GetDouble() - 11) < 0.01,
+                    "the recorded presentation time is attached to the originating frame");
+            c.False(frames[3].TryGetProperty("cpuMs", out _), "an incomplete final CPU profile stays absent");
+        }
+        finally
+        {
+            capture.Close("test cleanup");
+            foreach (string file in Directory.EnumerateFiles(dir)) File.Delete(file);
+            Directory.Delete(dir);
+        }
     }
 
     /// <summary>

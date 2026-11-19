@@ -15,6 +15,7 @@ public static class GpuRendererChecks
         GlStateOwnership(c);
         DelayedTimerRing(c);
         DelayedTimestampRing(c);
+        FrameTimestampCorrelation(c);
         BenchmarkWiring(c);
         FailureInjectionPolicy(c);
         DiscardedTimingNeverReachesTheTotal(c);
@@ -626,6 +627,50 @@ public static class GpuRendererChecks
         ring.End();
         c.False(ring.TryBegin(), "a full timestamp ring skips timing instead of waiting");
         c.Eq(1, ring.UnavailableSlots, "timestamp ring-full skips are observable");
+    }
+
+    static void FrameTimestampCorrelation(Check c)
+    {
+        var api = new FakeGpuTimestampApi();
+        using var ring = new LodFrameGpuQueries(api);
+        ring.BeginFrame(17, 21);
+        api.NextTimestamp = 100;
+        int oit = ring.Begin("OIT");
+        api.NextTimestamp = 130;
+        int rain = ring.Begin("rain");
+        api.NextTimestamp = 180;
+        ring.End(rain);
+        api.NextTimestamp = 300;
+        ring.End(oit);
+        ring.EndFrame();
+
+        c.False(ring.TryRead(23, out _, out _), "two frames are too soon to poll GPU work");
+        c.False(ring.TryRead(24, out _, out _), "an unavailable result stays pending");
+        api.ResultsAvailable = true;
+        c.True(ring.TryRead(25, out int frame, out var spans), "the delayed GPU read succeeds");
+        c.Eq(17, frame, "results belong to the frame that issued the commands");
+        c.SeqEq(new[] { new LodFrameGpuQueries.Span("OIT", 100, 300), new("rain", 130, 180) },
+            spans, "nested spans keep their own start and end");
+
+        for (int i = 0; i < 13; i++)
+        {
+            ring.BeginFrame(i, 30 + i);
+            ring.EndFrame();
+        }
+        c.Eq(1, ring.DroppedFrames, "a full frame ring drops the new sample without waiting");
+        for (int i = 0; i < 12; i++)
+        {
+            c.True(ring.TryRead(50, out frame, out _), "every queued slot retires in order");
+            c.Eq(i, frame, "slot reuse preserves frame identity");
+        }
+        ring.BeginFrame(99, 51);
+        for (int i = 0; i < LodFrameGpuQueries.MaxSpans; i++) ring.End(ring.Begin("busy"));
+        c.Eq(-1, ring.Begin("overflow"), "excess GPU marks are skipped");
+        c.Eq(1, ring.DroppedSpans, "the capture can report a truncated GPU sample");
+        ring.EndFrame();
+        c.True(ring.TryRead(54, out frame, out spans), "retired slots can be reused");
+        c.Eq(99, frame, "reused timestamps have the new frame identity");
+        c.Eq(LodFrameGpuQueries.MaxSpans, spans.Length, "all in-budget spans survive");
     }
 
     static LodGpuCapabilityFacts FullCapabilities(

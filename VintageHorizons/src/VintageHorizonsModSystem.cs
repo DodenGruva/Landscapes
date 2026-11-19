@@ -375,6 +375,7 @@ public partial class VintageHorizonsModSystem : ModSystem
     LodPipeline pipeline = null!;
     LodTerrainRenderer renderer = null!;
     LodHitchRecorder? hitches;
+    LodFrameCapture? frameCapture;
     VanillaHorizonEffects? horizonEffects;
     VintageHorizonsSettingsIntegration? settingsIntegration;
 
@@ -3833,6 +3834,7 @@ public partial class VintageHorizonsModSystem : ModSystem
     void OnLeaveWorld()
     {
         hitches?.Flush("leaving the world");
+        frameCapture?.Close("leaving the world");
         settingsIntegration?.CancelActivePage();
         configDialog?.TryClose();
         assist?.Reset();
@@ -4212,12 +4214,35 @@ public partial class VintageHorizonsModSystem : ModSystem
                 if (hitches == null)
                     return TextCommandResult.Success("[Landscapes] no hitch recorder: the distant-terrain renderer did not start.");
                 string word = args.Parsers[0].IsMissing ? "" : (string)args[0];
+                if (word.Equals("off", StringComparison.OrdinalIgnoreCase))
+                    frameCapture?.Close("hitch recorder switched off");
                 string reply = word.Equals("on", StringComparison.OrdinalIgnoreCase)
                     ? hitches.SetEnabled(true)
                     : word.Equals("off", StringComparison.OrdinalIgnoreCase)
                         ? hitches.SetEnabled(false)
                         : hitches.ReportNow();
                 Mod.Logger.Notification("[Landscapes] .dlhitch {0}: {1}", word, reply);
+                return TextCommandResult.Success("[Landscapes] " + reply);
+            });
+
+        capi.ChatCommands.Create("dlframe")
+            .WithDescription("Record per-frame CPU and GPU timings. .dlframe [1-30 seconds] [cpu|gpu], "
+                + ".dlframe stop, or .dlframe status. Defaults to 10 seconds of CPU and GPU timings.")
+            .WithArgs(capi.ChatCommands.Parsers.OptionalWord("seconds|stop|status"),
+                capi.ChatCommands.Parsers.OptionalWord("cpu|gpu"))
+            .HandleWith(args =>
+            {
+                frameCapture ??= new LodFrameCapture(capi, Mod.Logger);
+                string first = args.Parsers[0].IsMissing ? "" : ((string)args[0]).ToLowerInvariant();
+                string mode = args.Parsers[1].IsMissing ? "gpu" : ((string)args[1]).ToLowerInvariant();
+                if (first == "status") return TextCommandResult.Success("[Landscapes] " + frameCapture.Status());
+                if (first == "stop") return TextCommandResult.Success("[Landscapes] " + frameCapture.Stop());
+                int seconds = 10;
+                if ((first.Length > 0 && (!int.TryParse(first, out seconds) || seconds is < 1 or > 30))
+                    || mode is not ("cpu" or "gpu"))
+                    return TextCommandResult.Success("[Landscapes] Use .dlframe [1-30 seconds] [cpu|gpu], stop, or status.");
+                string reply = frameCapture.Start(seconds, mode == "gpu", hitches?.Enabled == true);
+                Mod.Logger.Notification("[Landscapes] .dlframe {0} {1} entered. {2}", seconds, mode, reply);
                 return TextCommandResult.Success("[Landscapes] " + reply);
             });
 
@@ -6726,6 +6751,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         Quietly(() => horizonEffects?.Dispose());
         Quietly(() => FarClouds.Uninstall(Mod.Logger));
         Quietly(() => pipeline?.Dispose());
+        Quietly(() => frameCapture?.Close("game closing"));
         Quietly(() =>
         {
             if (hitches == null) return;
