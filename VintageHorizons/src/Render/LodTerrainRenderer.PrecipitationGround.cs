@@ -1,6 +1,7 @@
 using OpenTK.Graphics.OpenGL4;
 using Vintagestory.API.Client;
 using Vintagestory.API.MathTools;
+using Vintagestory.Client.NoObf;
 using VintageHorizons.Render;
 using VintageHorizons.Silhouette;
 
@@ -97,13 +98,35 @@ public partial class LodTerrainRenderer
         return groundReach;
     }
 
-    void BindPrecipitationGround(IShaderProgram shader, Vec3d camera, bool hasWeather)
+    // The engine's uniform collector skips usampler2D, so resolve the linked location on reload.
+    static int PrecipitationGroundSampler(IShaderProgram shader) => shader is ShaderProgramBase native
+        ? GL.GetUniformLocation(native.ProgramId, "farseerGround") : -1;
+
+    static (int Texture, int Sampler) CapturePrecipitationGroundBinding()
+    {
+        GL.ActiveTexture(TextureUnit.Texture0 + PrecipitationGroundUnit);
+        return (GL.GetInteger(GetPName.TextureBinding2D), GL.GetInteger(GetPName.SamplerBinding));
+    }
+
+    static void RestorePrecipitationGroundBinding((int Texture, int Sampler) binding)
+    {
+        GL.ActiveTexture(TextureUnit.Texture0 + PrecipitationGroundUnit);
+        GL.BindTexture(TextureTarget.Texture2D, binding.Texture);
+        GL.BindSampler(PrecipitationGroundUnit, binding.Sampler);
+    }
+
+    void BindPrecipitationGround(IShaderProgram shader, int samplerLocation, Vec3d camera, bool hasWeather)
     {
         float groundReach = hasWeather ? UploadPrecipitationGround(camera) : 0f;
         shader.Uniform("precipitationReach", (float)RainReachBlocks);
         shader.Uniform("farseerGroundReach", groundReach);
         shader.Uniform("farseerGroundOrigin", precipitationGroundOrigin);
-        shader.BindTexture2D("farseerGround", groundReach > 0f ? precipitationGroundTexture : 0, PrecipitationGroundUnit);
+        // Assign a dedicated unit even on a dry frame. Active samplers of different types cannot
+        // share the default unit, and a leftover linear sampler makes an integer texture incomplete.
+        GL.Uniform1(samplerLocation, PrecipitationGroundUnit);
+        GL.ActiveTexture(TextureUnit.Texture0 + PrecipitationGroundUnit);
+        GL.BindTexture(TextureTarget.Texture2D, groundReach > 0f ? precipitationGroundTexture : 0);
+        GL.BindSampler(PrecipitationGroundUnit, 0);
     }
 
     void ReleasePrecipitationGround()

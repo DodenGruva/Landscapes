@@ -4,6 +4,7 @@ using HarmonyLib;
 using Vintagestory.API.Client;
 using Vintagestory.GameContent;
 using Vintagestory.API.Common;
+using Vintagestory.Client.NoObf;
 using VintageHorizons.Render;
 
 namespace VintageHorizons.Checks;
@@ -22,6 +23,7 @@ public static class FarRainChecks
         PublishedField(c);
         Schedule(c);
         ShaderWiring(c);
+        GroundSamplerWiring(c);
         OrderedOitHook(c);
         PrecipitationModes(c);
     }
@@ -138,6 +140,37 @@ public static class FarRainChecks
         }
         finally { patch.Unpatch(target, HarmonyPatchType.All, patch.Id); }
         c.False(Harmony.GetPatchInfo(target)?.Owners.Contains(patch.Id) == true, "the ordered renderer hook can be removed");
+    }
+
+    static void GroundSamplerWiring(Check c)
+    {
+        string mod = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons");
+        string asset = File.ReadAllText(Path.Combine(mod, "assets", "dodenslandscapes", "shaderincludes",
+            "lodprecipitationground.fsh"));
+        string renderer = Path.Combine(mod, "src", "Render");
+        string shared = File.ReadAllText(Path.Combine(renderer, "LodTerrainRenderer.PrecipitationGround.cs"));
+        string columns = File.ReadAllText(Path.Combine(renderer, "LodTerrainRenderer.RainShafts.cs"));
+        string volume = File.ReadAllText(Path.Combine(renderer, "LodTerrainRenderer.PrecipitationVolume.cs"));
+
+        // Run the installed engine's uniform collector; it is separate from OpenGL's linker.
+        var names = new HashSet<string>();
+        var collect = AccessTools.DeclaredMethod(typeof(ShaderProgram), "collectUniformNames");
+        c.True(collect != null, "the engine uniform collector can be exercised offline");
+        collect?.Invoke(new ShaderProgram(), ["\n" + asset, names]);
+        var engineBindings = Regex.Matches(shared, "shader\\.Uniform\\(\"(\\w+)\"")
+            .Select(match => match.Groups[1].Value).ToArray();
+        c.True(engineBindings.Length == 3 && engineBindings.All(names.Contains),
+            "the game recognizes every ground uniform wired through its wrapper");
+        c.True(asset.Contains("uniform usampler2D farseerGround;", StringComparison.Ordinal)
+            && shared.Contains("GL.GetUniformLocation(native.ProgramId, \"farseerGround\")", StringComparison.Ordinal)
+            && shared.Contains("GL.Uniform1(samplerLocation, PrecipitationGroundUnit);", StringComparison.Ordinal)
+            && !shared.Contains("BindTexture2D(\"farseerGround\"", StringComparison.Ordinal),
+            "the integer ground sampler uses its linked OpenGL location even when the engine omits it");
+        c.True(columns.Contains("BindPrecipitationGround(p, columnsGroundSampler,", StringComparison.Ordinal)
+            && volume.Contains("BindPrecipitationGround(shader, orderedGroundSampler,", StringComparison.Ordinal)
+            && columns.Contains("PrecipitationGroundSampler(rainShaftProg)", StringComparison.Ordinal)
+            && volume.Contains("PrecipitationGroundSampler(orderedWeatherProgram)", StringComparison.Ordinal),
+            "both passes resolve their own linked sampler location on shader reload");
     }
 
     static void PrecipitationModes(Check c)

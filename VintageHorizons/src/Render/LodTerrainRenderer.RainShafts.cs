@@ -19,6 +19,7 @@ public partial class LodTerrainRenderer
 
     IShaderProgram? rainShaftProg;
     bool rainShaderOk;
+    int orderedGroundSampler = -1, columnsGroundSampler = -1;
     bool rainShaftsFailed;
     string? rainOffReason = "nothing has been drawn yet";
     BeforeStageRenderer? rainStageRenderer;
@@ -156,15 +157,15 @@ public partial class LodTerrainRenderer
     void LoadRainShaftShaders()
     {
         rainShaftProg = NewTaaProgram("lodrainshafts");
-        rainShaderOk = rainShaftProg.Compile();
+        columnsGroundSampler = rainShaftProg.Compile() ? PrecipitationGroundSampler(rainShaftProg) : -1;
+        rainShaderOk = columnsGroundSampler >= 0;
         // A reload is a fresh chance.
         rainShaftsFailed = false;
         rainFieldFailed = false;
         LoadOrderedWeatherShader();
         if (!rainShaderOk)
             capi.Logger.Error(
-                "[Landscapes] the rain column shader failed to compile; rain columns stay off and "
-                + "nothing else changes. This is ours, not your setup.");
+                "[Landscapes] the rain column shader or its ground sampler could not initialize; rain columns stay off.");
     }
 
     void RegisterRainShaftStage()
@@ -305,8 +306,7 @@ public partial class LodTerrainRenderer
         int textureUnit1 = GL.GetInteger(GetPName.TextureBinding2D);
         GL.ActiveTexture(TextureUnit.Texture2);
         int textureUnit2 = GL.GetInteger(GetPName.TextureBinding2D);
-        GL.ActiveTexture(TextureUnit.Texture0 + PrecipitationGroundUnit);
-        int incomingGround = GL.GetInteger(GetPName.TextureBinding2D);
+        var incomingGround = CapturePrecipitationGroundBinding();
         GL.ActiveTexture((TextureUnit)state.ActiveTexture);
         IShaderProgram? incoming = ShaderProgramBase.CurrentShaderProgram;
         bool depthTest = GL.IsEnabled(EnableCap.DepthTest);
@@ -357,7 +357,7 @@ public partial class LodTerrainRenderer
             p.BindTexture2D("sceneDepth", primary.DepthTextureId, 0);
             p.BindTexture2D("rainTable", rainTableTexture, 1);
             p.BindTexture2D("cloudMap", map.TextureId, 2);
-            BindPrecipitationGround(p, cam, true);
+            BindPrecipitationGround(p, columnsGroundSampler, cam, true);
             GL.ActiveTexture(TextureUnit.Texture0);
             GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
             p.Stop();
@@ -381,8 +381,7 @@ public partial class LodTerrainRenderer
             GL.ColorMask(rainColorMask[0], rainColorMask[1], rainColorMask[2], rainColorMask[3]);
             GL.ActiveTexture(TextureUnit.Texture1);
             GL.BindTexture(TextureTarget.Texture2D, textureUnit1);
-            GL.ActiveTexture(TextureUnit.Texture0 + PrecipitationGroundUnit);
-            GL.BindTexture(TextureTarget.Texture2D, incomingGround);
+            RestorePrecipitationGroundBinding(incomingGround);
             GL.ActiveTexture(TextureUnit.Texture2);
             GL.BindTexture(TextureTarget.Texture2D, textureUnit2);
             GL.ActiveTexture((TextureUnit)state.ActiveTexture);

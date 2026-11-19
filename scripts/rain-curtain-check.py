@@ -14,6 +14,8 @@ import re
 import struct
 import zlib
 
+FARSEER_GROUND_UNIT = 9
+
 
 def weather_fragment(shaders, name):
     include = (shaders.parent / 'shaderincludes/lodprecipitationground.fsh').read_text()
@@ -23,7 +25,10 @@ def weather_fragment(shaders, name):
 def ground_input(gl, program, camera, reach=6000., ground=None):
     # The runtime texture stores two groups of eight 32-block rows per Farseer tile.
     if ground is None:
-        ground = 0., (0, 0), 1, 1, lambda x, z: False
+        gl.uniform(program, 'precipitationReach', reach)
+        gl.uniform(program, 'farseerGroundReach', 0.)
+        gl.uniform(program, 'farseerGroundOrigin', (0., 0.))
+        return 'farseerGround', 0, 0, None, None, 0x8D70
     farseer_reach, (ox, oz), tiles_x, tiles_z, blocked = ground
     words = []
     for tz in range(tiles_z):
@@ -168,13 +173,20 @@ class GL:
 
     def render_target(self, program, width, height, inputs, outputs=1):
         textures = []
-        for unit, (name, w, h, data, *storage) in enumerate(inputs):
+        last_unit = 0
+        for index, (name, w, h, data, *storage) in enumerate(inputs):
+            unit = FARSEER_GROUND_UNIT if name == 'farseerGround' else index
+            last_unit = max(last_unit, unit)
             self.fn('ActiveTexture', None, C.c_uint)(0x84C0 + unit)
-            textures.append(self.texture(w, h, data, *storage))
+            if name == 'farseerGround' and data is None:
+                # The unsigned sampler needs its own unit even when no ground mask is used.
+                self.fn('BindTexture', None, C.c_uint, C.c_uint)(0x0DE1, 0)
+            else:
+                textures.append(self.texture(w, h, data, *storage))
             self.uniform(program, name, unit, integer=True)
         framebuffer = self.make('Framebuffers')
         self.fn('BindFramebuffer', None, C.c_uint, C.c_uint)(0x8D40, framebuffer)
-        self.fn('ActiveTexture', None, C.c_uint)(0x84C0 + len(inputs))
+        self.fn('ActiveTexture', None, C.c_uint)(0x84C0 + last_unit + 1)
         for slot in range(outputs):
             # Engine OIT uses RGB8 binned revealage, R16F overall revealage and RGBA16F
             # accumulation layers. Re-uploading them after readback preserves that quantization.
@@ -329,12 +341,12 @@ class VolumeScene:
             ('liquidDepth', water_width, water_height, [depth(water), 0., 0., 1.] * (water_width * water_height)),
             ('rainTable', self.size, self.size, weather), ('cloudMap', self.size, self.size, clouds),
             ('cloudColour', self.size, self.size, colours),
-            ground_input(gl, program, camera, reach, ground),
         ]
         half_width, half_height = (width + 1) // 2, (height + 1) // 2
         if trace_mode == 2:
             inputs.extend((name, half_width, half_height, data)
                           for name, data in zip(('halfNear', 'halfMiddle', 'halfFar', 'halfDepth'), half))
+        inputs.append(ground_input(gl, program, camera, reach, ground))
         if trace_mode == 1:
             return gl.render_target(program, half_width, half_height, inputs, 4)
         return gl.render_target(program, width, height, inputs, outputs)
