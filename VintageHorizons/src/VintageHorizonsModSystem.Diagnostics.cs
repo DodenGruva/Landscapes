@@ -234,6 +234,7 @@ public partial class VintageHorizonsModSystem
         Entry(lines, ".dlwater majority", renderer.WaterDepthMajority);
         Entry(lines, ".dlclouds rain", renderer.RainShaftsEnabled);
         Entry(lines, ".dlclouds volume", renderer.OrderedWeatherEnabled);
+        Entry(lines, ".dlclouds columns", renderer.RainColumnsEnabled);
     }
 
     void AddGpuConfiguration(List<string> lines)

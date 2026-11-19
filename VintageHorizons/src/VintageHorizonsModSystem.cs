@@ -304,7 +304,8 @@ public class VintageHorizonsConfig
     /// `.dlclouds rain off` and Developer > Clouds switch them off.
     /// </summary>
     public bool FarCloudsRainShafts = true;
-    public bool FarCloudsOrderedVolume;
+    // The dev.25 opt-in flag was experimental. This setting defaults existing installations to the volume.
+    public bool FarCloudsUseOrderedVolume = true;
 
     /// <summary>
     /// With Far Clouds on, the game's clouds shade distant cached terrain and water
@@ -627,7 +628,7 @@ public partial class VintageHorizonsModSystem : ModSystem
             LeafShape = startupVisuals.LeafShapeOn,
             BlendPipelineEnabled = config.BlendPipeline,
             RainShaftsEnabled = config.FarCloudsRainShafts,
-            OrderedWeatherEnabled = config.FarCloudsOrderedVolume,
+            OrderedWeatherEnabled = config.FarCloudsUseOrderedVolume,
             OpaqueBackfaceCulling =
                 Environment.GetEnvironmentVariable("VINTAGEHORIZONS_BACKFACE_CULLING") != "0",
             OpaqueFrontToBack =
@@ -4952,7 +4953,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         capi.ChatCommands.Create("dlclouds")
             .WithDescription("Far Clouds: the game's volumetric clouds reach further, over distant "
                 + "terrain. No argument reports it. on | off | a reach in blocks ("
-                + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | shadows on|off | rain on|off | volume on|off | climate on|off | fill on|local|off "
+                + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | shadows on|off | rain on|off | volume on|off | columns on|off (session diagnostic) | climate on|off | fill on|local|off "
                 + "(where the game has no weather: on follows the land's climate, local copies yours) | here (the rain where "
                 + "you stand, the game's against the far weather's; logged). Saved. The look, also on Developer > Clouds: "
                 + "shadowdepth 0-1 | seamfade 0-1 | raintone 0-1.5 | raindensity 0-4 | rainclouds 0-1 (storm cloud strength) "
@@ -5012,12 +5013,23 @@ public partial class VintageHorizonsModSystem : ModSystem
                     string mode = args.Parsers[1].IsMissing ? "" : ((string)args[1]).ToLowerInvariant();
                     if (mode != "on" && mode != "off")
                         return TextCommandResult.Success("[Landscapes] use .dlclouds volume on or .dlclouds volume off.");
-                    config.FarCloudsOrderedVolume = mode == "on";
-                    if (renderer != null) renderer.OrderedWeatherEnabled = config.FarCloudsOrderedVolume;
+                    config.FarCloudsUseOrderedVolume = mode == "on";
+                    if (renderer != null) renderer.OrderedWeatherEnabled = config.FarCloudsUseOrderedVolume;
                     SaveConfig();
-                    return TextCommandResult.Success(config.FarCloudsOrderedVolume
+                    return TextCommandResult.Success(config.FarCloudsUseOrderedVolume
                         ? "[Landscapes] ordered cloud and precipitation volume enabled when Far Clouds is on. Saved."
-                        : "[Landscapes] using the game's volumetric clouds. Rain shows the diagnostic columns when enabled. Saved.");
+                        : "[Landscapes] using the game's volumetric clouds and nearby precipitation. Saved.");
+                }
+
+                if (value == "columns")
+                {
+                    string mode = args.Parsers[1].IsMissing ? "" : ((string)args[1]).ToLowerInvariant();
+                    if (mode != "on" && mode != "off")
+                        return TextCommandResult.Success("[Landscapes] use .dlclouds columns on or .dlclouds columns off.");
+                    if (renderer == null)
+                        return TextCommandResult.Success("[Landscapes] rain columns need a world.");
+                    renderer.RainColumnsEnabled = mode == "on";
+                    return TextCommandResult.Success("[Landscapes] " + CloudsStatus());
                 }
 
                 if (value == "rain")

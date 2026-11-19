@@ -41,7 +41,7 @@ public partial class LodTerrainRenderer
     FarRainTable.Result? uploadedRain;
     FarRainTable.Result? displayedRain;
     internal FarRainTable.Result? WeatherField => rainTable.Latest;
-    internal bool RainFieldDisplayed => !OrderedWeatherEnabled && RainShaftsEnabled && !rainShaftsFailed
+    internal bool RainFieldDisplayed => RainColumnsEnabled && !rainShaftsFailed
         && displayedRain != null && ReferenceEquals(displayedRain, WeatherField);
     static readonly System.Reflection.FieldInfo? WeatherRegionGate =
         AccessTools.Field(typeof(WeatherSystemBase), "weatherSimByMapRegionLock");
@@ -50,19 +50,22 @@ public partial class LodTerrainRenderer
     /// <summary>Set from the config and `.dlclouds rain`.</summary>
     public bool RainShaftsEnabled { get; set; } = true;
 
-    /// <summary>What `.dlclouds` says about the shafts.</summary>
+    /// <summary>Session-only visual diagnostic, set by `.dlclouds columns`.</summary>
+    internal bool RainColumnsEnabled { get; set; }
+    internal bool DrawsFallingPrecipitation => OrderedWeatherEnabled && RainShaftsEnabled && !RainColumnsEnabled;
+
+    /// <summary>What `.dlclouds` reports about the selected renderer and column diagnostic.</summary>
     internal string RainShaftsStatus
     {
         get
         {
-            if (OrderedWeatherEnabled) return "ordered clouds: " + (FarClouds.Enabled ? orderedWeatherStatus : "Far Clouds is off");
-            if (rainShaftsFailed) return "rain columns stopped after an error this session (the client log says what)";
-            if (!RainShaftsEnabled) return "rain columns off";
-            if (rainOffReason != null) return $"rain columns on but not drawing: {rainOffReason}";
-            FarRainTable.Result? latest = rainTable.Latest;
-            return latest is { } table
-                ? $"opaque rain columns enabled for {table.RainyTiles} raining tiles"
-                : "opaque rain columns enabled";
+            string volume = OrderedWeatherEnabled
+                ? "ordered clouds: " + (FarClouds.Enabled ? orderedWeatherStatus : "Far Clouds is off")
+                : "game's volumetric clouds selected";
+            if (!RainColumnsEnabled) return volume;
+            if (rainShaftsFailed) return volume + "; rain columns stopped after a render error";
+            if (rainOffReason != null) return volume + $"; rain columns on but not drawing: {rainOffReason}";
+            return volume + $"; rain columns enabled for {rainTable.Latest?.RainyTiles ?? 0} raining tiles";
         }
     }
 
@@ -256,7 +259,7 @@ public partial class LodTerrainRenderer
             rainOffReason = "working out where it rains";
             return;
         }
-        if (!RainShaftsEnabled || OrderedWeatherEnabled)
+        if (!RainColumnsEnabled)
         {
             rainOffReason = "diagnostic is off";
             return;

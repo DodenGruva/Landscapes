@@ -1101,8 +1101,8 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         + "of the game's own shadow setting. Needs Far Clouds. (.dlclouds shadows)";
 
     const string RainShaftsTip =
-        "Shows rain, snow and hail with the ordered volume enabled (.dlclouds volume on). "
-        + "With the game's clouds selected, this shows the blue rain diagnostic columns. Needs Far Clouds. (.dlclouds rain)";
+        "Shows distant rain, snow and hail with Far Clouds. The blue rain diagnostic is available "
+        + "separately through .dlclouds columns on. (.dlclouds rain)";
 
     /// <summary>
     /// One dial of the clouds' look: a whole-percent slider over one <see cref="CloudLook"/> number

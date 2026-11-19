@@ -23,6 +23,7 @@ public static class FarRainChecks
         Schedule(c);
         ShaderWiring(c);
         OrderedOitHook(c);
+        PrecipitationModes(c);
     }
 
     static void Precipitation(Check c)
@@ -137,5 +138,30 @@ public static class FarRainChecks
         }
         finally { patch.Unpatch(target, HarmonyPatchType.All, patch.Id); }
         c.False(Harmony.GetPatchInfo(target)?.Owners.Contains(patch.Id) == true, "the ordered renderer hook can be removed");
+    }
+
+    static void PrecipitationModes(Check c)
+    {
+        var json = new System.Text.Json.JsonSerializerOptions { IncludeFields = true };
+        var upgraded = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>(
+            """{"FarCloudsOrderedVolume":false,"FarCloudsRainShafts":true}""", json)!;
+        c.True(upgraded.FarCloudsUseOrderedVolume && upgraded.FarCloudsRainShafts,
+            "old diagnostic-era settings start in the ordered volume");
+        var current = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>(
+            """{"FarCloudsUseOrderedVolume":false,"FarCloudsRainShafts":false}""", json)!;
+        c.False(current.FarCloudsUseOrderedVolume || current.FarCloudsRainShafts,
+            "the saved renderer choice and falling precipitation switch persist independently");
+
+        var renderer = (LodTerrainRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LodTerrainRenderer));
+        renderer.OrderedWeatherEnabled = upgraded.FarCloudsUseOrderedVolume;
+        renderer.RainShaftsEnabled = upgraded.FarCloudsRainShafts;
+        c.True(renderer.DrawsFallingPrecipitation && !renderer.RainColumnsEnabled,
+            "normal precipitation starts with the session diagnostic disabled");
+        renderer.RainColumnsEnabled = true;
+        c.False(renderer.DrawsFallingPrecipitation, "explicit columns replace the falling effect during diagnosis");
+        renderer.RainColumnsEnabled = false;
+        renderer.OrderedWeatherEnabled = false;
+        c.False(renderer.DrawsFallingPrecipitation || renderer.RainColumnsEnabled,
+            "switching back to vanilla never selects the solid columns");
     }
 }

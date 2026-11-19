@@ -27,7 +27,7 @@ public partial class LodTerrainRenderer
     readonly int[] orderedWeatherTextures = new int[5];
     readonly float[] orderedProjection = new float[16];
 
-    internal bool OrderedWeatherEnabled { get; set; }
+    internal bool OrderedWeatherEnabled { get; set; } = true;
     internal float OrderedRainTone { get; set; } = CloudLook.Default.RainTone;
     internal float OrderedPrecipitationDensity { get; set; } = CloudLook.Default.RainDensity;
 
@@ -146,7 +146,7 @@ public partial class LodTerrainRenderer
                 return false;
 
             FarRainTable.Result? field = null;
-            if (RainShaftsEnabled && OrderedPrecipitationDensity > 0f
+            if (DrawsFallingPrecipitation && OrderedPrecipitationDensity > 0f
                 && ReferenceEquals(rainFieldMap, cloudMap) && rainTable.Latest is { } current
                 && current.PrecipitatingTiles > 0 && rainWeather is { } weather
                 && current.IsCurrent(FarRainTable.Grid.Around(camera.X, camera.Z, frame.Width + 4),
