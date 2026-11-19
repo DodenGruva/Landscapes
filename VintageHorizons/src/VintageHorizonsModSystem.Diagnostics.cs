@@ -81,6 +81,9 @@ public partial class VintageHorizonsModSystem
 
         Heading(lines, "SAVED CLIENT MOD");
         Entry(lines, "login notice about LOD mods", !config.HideLodModNotice);
+        Entry(lines, "terrain import popup", !config.HideImportNotice);
+        Entry(lines, "Clouds reach", config.FarCloudsReachBlocks + " blocks");
+        Entry(lines, "Rain reach", config.FarCloudsRainReachBlocks + " blocks");
         Entry(lines, ".dlfar", DistanceOrUnlimited(config.FarViewDistanceCap));
         AddThresholds(lines, thresholds);
         Entry(lines, ".dldetail auto", config.AutoLodThresholds);
@@ -233,6 +236,7 @@ public partial class VintageHorizonsModSystem
         Entry(lines, ".dlwater repair", renderer.WaterDepthRepair);
         Entry(lines, ".dlwater majority", renderer.WaterDepthMajority);
         Entry(lines, ".dlclouds rain", renderer.RainShaftsEnabled);
+        Entry(lines, "Rain reach", renderer.RainReachBlocks + " blocks");
         Entry(lines, ".dlclouds volume", renderer.OrderedWeatherEnabled);
         Entry(lines, ".dlclouds columns", renderer.RainColumnsEnabled);
     }

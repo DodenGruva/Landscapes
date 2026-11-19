@@ -49,10 +49,12 @@ public partial class LodTerrainRenderer
 
     /// <summary>Set from the config and `.dlclouds rain`.</summary>
     public bool RainShaftsEnabled { get; set; } = true;
+    internal int RainReachBlocks { get; set; } = FarRainTable.DefaultReachBlocks;
 
     /// <summary>Session-only visual diagnostic, set by `.dlclouds columns`.</summary>
     internal bool RainColumnsEnabled { get; set; }
-    internal bool DrawsFallingPrecipitation => OrderedWeatherEnabled && RainShaftsEnabled && !RainColumnsEnabled;
+    internal bool DrawsFallingPrecipitation => OrderedWeatherEnabled && RainShaftsEnabled
+        && RainReachBlocks > 0 && !RainColumnsEnabled;
 
     /// <summary>What `.dlclouds` reports about the selected renderer and column diagnostic.</summary>
     internal string RainShaftsStatus
@@ -62,6 +64,8 @@ public partial class LodTerrainRenderer
             string volume = OrderedWeatherEnabled
                 ? "ordered clouds: " + (FarClouds.Enabled ? orderedWeatherStatus : "Far Clouds is off")
                 : "game's volumetric clouds selected";
+            volume += RainShaftsEnabled && RainReachBlocks > 0
+                ? $"; precipitation reach {RainReachBlocks} blocks" : "; falling precipitation off";
             if (!RainColumnsEnabled) return volume;
             if (rainShaftsFailed) return volume + "; rain columns stopped after a render error";
             if (rainOffReason != null) return volume + $"; rain columns on but not drawing: {rainOffReason}";
@@ -181,6 +185,7 @@ public partial class LodTerrainRenderer
         if (rainTableTexture != 0) GL.DeleteTexture(rainTableTexture);
         if (rainFramebuffer != 0) GL.DeleteFramebuffer(rainFramebuffer);
         if (rainVao != 0) GL.DeleteVertexArray(rainVao);
+        ReleasePrecipitationGround();
         rainVao = rainFramebuffer = rainTableTexture = rainTableTextureWidth = 0;
         rainAttachedColor = -1;
         ResetRainField();
@@ -264,6 +269,11 @@ public partial class LodTerrainRenderer
             rainOffReason = "diagnostic is off";
             return;
         }
+        if (RainReachBlocks == 0)
+        {
+            rainOffReason = "Rain reach is off";
+            return;
+        }
         if (rainShaftsFailed) return;
         if (!rainShaderOk || rainShaftProg == null || rainShaftProg.LoadError)
         {
@@ -295,6 +305,8 @@ public partial class LodTerrainRenderer
         int textureUnit1 = GL.GetInteger(GetPName.TextureBinding2D);
         GL.ActiveTexture(TextureUnit.Texture2);
         int textureUnit2 = GL.GetInteger(GetPName.TextureBinding2D);
+        GL.ActiveTexture(TextureUnit.Texture0 + PrecipitationGroundUnit);
+        int incomingGround = GL.GetInteger(GetPName.TextureBinding2D);
         GL.ActiveTexture((TextureUnit)state.ActiveTexture);
         IShaderProgram? incoming = ShaderProgramBase.CurrentShaderProgram;
         bool depthTest = GL.IsEnabled(EnableCap.DepthTest);
@@ -345,6 +357,7 @@ public partial class LodTerrainRenderer
             p.BindTexture2D("sceneDepth", primary.DepthTextureId, 0);
             p.BindTexture2D("rainTable", rainTableTexture, 1);
             p.BindTexture2D("cloudMap", map.TextureId, 2);
+            BindPrecipitationGround(p, cam, true);
             GL.ActiveTexture(TextureUnit.Texture0);
             GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
             p.Stop();
@@ -368,6 +381,8 @@ public partial class LodTerrainRenderer
             GL.ColorMask(rainColorMask[0], rainColorMask[1], rainColorMask[2], rainColorMask[3]);
             GL.ActiveTexture(TextureUnit.Texture1);
             GL.BindTexture(TextureTarget.Texture2D, textureUnit1);
+            GL.ActiveTexture(TextureUnit.Texture0 + PrecipitationGroundUnit);
+            GL.BindTexture(TextureTarget.Texture2D, incomingGround);
             GL.ActiveTexture(TextureUnit.Texture2);
             GL.BindTexture(TextureTarget.Texture2D, textureUnit2);
             GL.ActiveTexture((TextureUnit)state.ActiveTexture);

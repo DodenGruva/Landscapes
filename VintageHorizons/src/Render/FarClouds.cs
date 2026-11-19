@@ -15,7 +15,7 @@ namespace VintageHorizons.Render;
 /// square grid of 50-block tiles centred on the player. <c>InitCloudTiles(viewDistance)</c>
 /// sizes it to <c>Clamp(viewDistance / 50, 20, 200)</c> tiles, so it reaches viewDistance / 2
 /// blocks each way; the game passes 8 x the view distance, a reach of 4 x the view distance.
-/// A prefix raises that argument to at least twice the requested reach. The game's own cap of
+/// A prefix sets that argument to twice the requested reach when Far Clouds is on. The game's cap of
 /// 200 tiles (5,000 blocks each way) stays the ceiling.
 ///
 /// This mod never calls <c>InitCloudTiles</c>. A background thread walks the tile arrays that
@@ -71,11 +71,11 @@ internal static class FarClouds
     internal static int ClampReach(int blocks) => Math.Clamp(blocks, MinReachBlocks, MaxReachBlocks);
 
     /// <summary>
-    /// What <c>InitCloudTiles</c> is given: the game's own argument, or twice the requested reach
-    /// when that is larger. Never smaller than the game's, so Far Clouds cannot shrink the grid.
+    /// What <c>InitCloudTiles</c> is given: the game's own argument when Far Clouds is off,
+    /// and the configured grid size when it is on.
     /// </summary>
     internal static int GridArgument(int gameArgument, bool on, int requestedReach) =>
-        on ? Math.Max(gameArgument, 2 * ClampReach(requestedReach)) : gameArgument;
+        on ? 2 * ClampReach(requestedReach) : gameArgument;
 
     /// <summary>The game's tile count for an argument, as <c>InitCloudTiles</c> works it out.</summary>
     internal static int TilesFor(int argument, int tileSize) =>

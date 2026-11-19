@@ -15,6 +15,8 @@ uniform vec2 cloudOrigin;
 uniform float cloudTileBlocks;
 uniform float cloudLevel;
 
+#include lodprecipitationground.fsh
+
 layout(location = 0) out vec4 outColor;
 
 // Intersect an interval along a ray whose origin is zero on this axis.
@@ -40,6 +42,8 @@ void main()
     float leave = length(endpoint);
     if (leave < 1e-6) discard;
     vec3 ray = endpoint / leave;
+    leave = min(leave, precipitationDistance(ray.xz, precipitationReach));
+    GroundWalk ground = startGroundWalk(ray.xz);
 
     ivec2 size = textureSize(rainTable, 0);
     vec2 rainEnd = rainOrigin + vec2(size) * rainTileBlocks;
@@ -72,7 +76,9 @@ void main()
                     float base = cloudLevel + texelFetch(cloudMap, cloudCell, 0).b * cloudTileBlocks;
                     float from = enter;
                     float to = end;
-                    if (clipAxis(ray.y, -cameraY, base - cameraY, from, to))
+                    float visibleEnd;
+                    if (clipAxis(ray.y, -cameraY, base - cameraY, from, to)
+                        && nextPrecipitationSpan(ground, direction, to, from, visibleEnd))
                     {
                         // Alternate two solid colours so even adjacent wet cells show their boundaries.
                         bool alternate = ((cell.x + cell.y + rainParity) & 1) != 0;

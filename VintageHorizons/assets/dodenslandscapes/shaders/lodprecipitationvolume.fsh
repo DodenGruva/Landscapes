@@ -22,6 +22,8 @@ uniform float rainTone;
 uniform float precipitationDensity;
 uniform int hasWeather;
 
+#include lodprecipitationground.fsh
+
 #if USEOIT > 0
 layout(location = 0) out vec4 volumeRevealBins;
 layout(location = 1) out vec4 volumeReveal;
@@ -194,7 +196,7 @@ void integrateFall(inout vec4 result, float from, float to, vec3 ray,
 }
 
 void integrateCell(inout vec4 result, float from, float to, vec3 ray,
-    vec2 weather, vec4 cloud, vec3 litCloud)
+    vec2 weather, vec4 cloud, vec3 litCloud, inout GroundWalk ground)
 {
     float base = cloudLevel + cloud.b * cloudTileBlocks;
     float top = cloudLevel + cloud.a * cloudTileBlocks;
@@ -210,7 +212,16 @@ void integrateCell(inout vec4 result, float from, float to, vec3 ray,
     // A descending ray crosses the cloud before the falling phase in this cell.
     float cloudDistance = (cloudFrom + cloudTo) * 0.5;
     if (ray.y < 0.0 && cloudDepth > 0.0) composite(result, litCloud, cloudDepth, cloudDistance);
-    if (hasFall && result.a < 0.995) integrateFall(result, fallFrom, fallTo, ray, weather, litCloud, base);
+    if (hasFall)
+    {
+        float end;
+        for (int i = 0; i < 5 && result.a < 0.995; i++)
+        {
+            if (!nextPrecipitationSpan(ground, ray.xz, fallTo, fallFrom, end)) break;
+            integrateFall(result, fallFrom, end, ray, weather, litCloud, base);
+            fallFrom = end;
+        }
+    }
     if (ray.y >= 0.0 && cloudDepth > 0.0) composite(result, litCloud, cloudDepth, cloudDistance);
 }
 
@@ -243,8 +254,10 @@ void traceVolume(vec4 viewEnd)
         || !clipAxis(ray.y, -cameraY, cloudLevel + 11.0 * cloudTileBlocks - cameraY, from, to)) return;
     // The cloud grid can extend beyond a stale or smaller weather footprint. The weather walker
     // starts at its entry and ends at its exit; cloud layers still contribute on either side.
-    float weatherFrom = from, weatherTo = to;
-    bool crossesWeather = hasWeather != 0
+    float weatherFrom = from;
+    float weatherTo = min(to, precipitationDistance(ray.xz, precipitationReach));
+    GroundWalk ground = startGroundWalk(ray.xz);
+    bool crossesWeather = hasWeather != 0 && weatherTo > weatherFrom
         && clipGrid(ray.xz, rainOrigin, vec2(weatherSize) * rainTileBlocks, weatherFrom, weatherTo);
     GridWalk clouds = startGrid(ray.xz, cloudOrigin, cloudTileBlocks, cloudSize, from, to);
     GridWalk weather;
@@ -262,7 +275,8 @@ void traceVolume(vec4 viewEnd)
             vec2 amount = inWeather ? texelFetch(rainTable, weather.cell, 0).rg : vec2(0.0);
             vec4 cloud = texelFetch(cloudMap, clouds.cell, 0);
             if (amount.g > 0.0 || cloud.r > 0.0)
-                integrateCell(outVolume, from, end, ray, amount, cloud, texelFetch(cloudColour, clouds.cell, 0).rgb);
+                integrateCell(outVolume, from, end, ray, amount, cloud,
+                    texelFetch(cloudColour, clouds.cell, 0).rgb, ground);
         }
         if (end >= to || outVolume.a >= 0.995) break;
         if (inWeather) advanceGrid(weather, end);

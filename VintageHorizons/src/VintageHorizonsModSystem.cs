@@ -142,6 +142,7 @@ public class VintageHorizonsConfig
     /// still hold and the reader ignores: this mod no longer steps aside for anyone.
     /// </summary>
     public bool HideLodModNotice = false;
+    public bool HideImportNotice;
 
     /// <summary>
     /// The GPU render path switches, remembered per install.
@@ -304,6 +305,7 @@ public class VintageHorizonsConfig
     /// `.dlclouds rain off` and Developer > Clouds switch them off.
     /// </summary>
     public bool FarCloudsRainShafts = true;
+    public int FarCloudsRainReachBlocks = FarRainTable.DefaultReachBlocks;
     // The dev.25 opt-in flag was experimental. This setting defaults existing installations to the volume.
     public bool FarCloudsUseOrderedVolume = true;
 
@@ -628,6 +630,7 @@ public partial class VintageHorizonsModSystem : ModSystem
             LeafShape = startupVisuals.LeafShapeOn,
             BlendPipelineEnabled = config.BlendPipeline,
             RainShaftsEnabled = config.FarCloudsRainShafts,
+            RainReachBlocks = FarRainTable.ClampReach(config.FarCloudsRainReachBlocks),
             OrderedWeatherEnabled = config.FarCloudsUseOrderedVolume,
             OpaqueBackfaceCulling =
                 Environment.GetEnvironmentVariable("VINTAGEHORIZONS_BACKFACE_CULLING") != "0",
@@ -924,12 +927,16 @@ public partial class VintageHorizonsModSystem : ModSystem
         }
 
         // Not over the login notices: wait until no other window of this mod is open.
-        if (!importPresenter.PopupDue || AnyLoginDialogOpen()) return;
+        if (config.HideImportNotice || !importPresenter.PopupDue || AnyLoginDialogOpen()) return;
         importPresenter.PopupShown();
         var notice = new LodImportNotice(capi, LodImportNotice.Text(
             importPresenter.PendingNearby, cacheBlocks,
             LodImportView.Describe(importPresenter.SecondsNearby),
-            importPresenter.PaceMeasured, !capi.IsSinglePlayer));
+            importPresenter.PaceMeasured, !capi.IsSinglePlayer), () =>
+        {
+            config.HideImportNotice = true;
+            SaveConfig();
+        });
         if (!notice.TryOpen()) Mod.Logger.Warning("The import notice could not open.");
         Mod.Logger.Notification(
             "[Landscapes] Explored land still to import within this player's Cache distance: about {0} "
@@ -3984,6 +3991,8 @@ public partial class VintageHorizonsModSystem : ModSystem
             FarCloudFill.Installed ? FarCloudFill.On : config.FarCloudsFill,
             config.FarCloudsShadows,
             config.FarCloudsRainShafts,
+            FarClouds.ClampReach(config.FarCloudsReachBlocks),
+            FarRainTable.ClampReach(config.FarCloudsRainReachBlocks),
             () => "[Landscapes] " + CloudsStatus(),
             SaveCloudSettings,
             ConfiguredCloudLook(),
@@ -4006,13 +4015,19 @@ public partial class VintageHorizonsModSystem : ModSystem
     /// an untouched group neither rebuilds the cloud grid nor snaps its tiles. Without the hook
     /// (a game version it does not know) only the saved settings change.
     /// </summary>
-    void SaveCloudSettings(bool farClouds, bool fill, bool shadows, bool rain)
+    void SaveCloudSettings(bool farClouds, bool fill, bool shadows, bool rain, int cloudReach, int rainReach)
     {
         config.FarCloudsRainShafts = rain;
-        if (renderer != null) renderer.RainShaftsEnabled = rain;
+        config.FarCloudsReachBlocks = FarClouds.ClampReach(cloudReach);
+        config.FarCloudsRainReachBlocks = FarRainTable.ClampReach(rainReach);
+        if (renderer != null)
+        {
+            renderer.RainShaftsEnabled = rain;
+            renderer.RainReachBlocks = config.FarCloudsRainReachBlocks;
+        }
         if (FarClouds.Installed)
         {
-            FarClouds.Apply(capi, farClouds, FarClouds.ReachBlocks);
+            FarClouds.Apply(capi, farClouds, config.FarCloudsReachBlocks);
             if (FarCloudFill.Installed && fill != FarCloudFill.On)
                 FarClouds.SetFill(capi, fill, FarCloudFill.CurrentMode == FarCloudFill.Mode.Local);
         }
@@ -5038,7 +5053,13 @@ public partial class VintageHorizonsModSystem : ModSystem
                     if (rain != "on" && rain != "off")
                         return TextCommandResult.Success("[Landscapes] use .dlclouds rain on or .dlclouds rain off.");
                     config.FarCloudsRainShafts = rain == "on";
-                    if (renderer != null) renderer.RainShaftsEnabled = config.FarCloudsRainShafts;
+                    if (config.FarCloudsRainShafts && config.FarCloudsRainReachBlocks == 0)
+                        config.FarCloudsRainReachBlocks = FarRainTable.DefaultReachBlocks;
+                    if (renderer != null)
+                    {
+                        renderer.RainShaftsEnabled = config.FarCloudsRainShafts;
+                        renderer.RainReachBlocks = FarRainTable.ClampReach(config.FarCloudsRainReachBlocks);
+                    }
                     SaveConfig();
                     string rainReply = "[Landscapes] " + CloudsStatus();
                     Mod.Logger.Notification(rainReply);

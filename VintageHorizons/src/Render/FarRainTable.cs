@@ -9,6 +9,8 @@ namespace VintageHorizons.Render;
 internal sealed class FarRainTable
 {
     internal const int TileBlocks = 50;
+    internal const int DefaultReachBlocks = FarClouds.MaxReachBlocks;
+    internal static int ClampReach(int blocks) => Math.Clamp(blocks, 0, DefaultReachBlocks);
     internal const long RefreshMs = 3000;
     internal const float DropletCutoff = 0.02f;
     internal const float DefaultSnowThreshold = 4f;

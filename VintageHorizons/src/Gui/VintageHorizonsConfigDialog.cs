@@ -45,8 +45,9 @@ internal sealed record DeveloperOptionsTuning(bool Initial, Action<bool> Remembe
 /// </summary>
 /// The look (shadow depth, rain tone and the rest) moves at once as its dials move: Save keeps it,
 /// closing without Save puts back <paramref name="Look"/>.
-internal sealed record CloudTuning(bool FarClouds, bool Fill, bool Shadows, bool Rain, Func<string> Status,
-    Action<bool, bool, bool, bool> Save, CloudLook Look, Action<CloudLook> PreviewLook, Action<CloudLook> SaveLook);
+internal sealed record CloudTuning(bool FarClouds, bool Fill, bool Shadows, bool Rain, int CloudReach, int RainReach,
+    Func<string> Status, Action<bool, bool, bool, bool, int, int> Save, CloudLook Look,
+    Action<CloudLook> PreviewLook, Action<CloudLook> SaveLook);
 
 /// <summary>
 /// <summary>
@@ -310,6 +311,8 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     bool pendingCloudFill;
     bool pendingCloudShadows;
     bool pendingRainShafts;
+    int pendingCloudReach;
+    int pendingRainReach;
     CloudLook pendingCloudLook;
     bool showDeveloper;
     readonly bool embedded;
@@ -416,6 +419,8 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         pendingCloudFill = clouds.Fill;
         pendingCloudShadows = clouds.Shadows;
         pendingRainShafts = clouds.Rain;
+        pendingCloudReach = clouds.CloudReach;
+        pendingRainReach = clouds.RainReach;
         pendingCloudLook = clouds.Look;
         showDeveloper = developerOptions.Initial;
         pendingAllCores = collector.Initial;
@@ -965,8 +970,19 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
 
         scale = new LodThresholdScaleElement(capi, DisplayedThresholds(),
             vanillaViewDistance, pendingFarCap, pendingSilhouettes.ReachBlocks,
-            pendingSilhouettes.Enabled, OnThresholdChanged, OnVanillaDistanceChanged,
+            pendingSilhouettes.Enabled, pendingFarClouds ? pendingCloudReach : 0,
+            pendingRainShafts ? pendingRainReach : 0, OnThresholdChanged, OnVanillaDistanceChanged,
             blocks => OnDrawDistanceChanged(blocks), OnSilhouetteReachChanged,
+            blocks =>
+            {
+                pendingFarClouds = blocks > 0;
+                if (pendingFarClouds) pendingCloudReach = blocks;
+            },
+            blocks =>
+            {
+                pendingRainReach = blocks;
+                pendingRainShafts = blocks > 0;
+            },
             ElementBounds.Fixed(Margin, Y(VintageHorizonsConfigLayout.ScaleY),
                 Width - 2 * Margin, VintageHorizonsConfigLayout.ScaleHeight))
         {
@@ -1087,8 +1103,8 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     }
 
     const string FarCloudsTip =
-        "The game's own volumetric clouds reach 5,000 blocks out, over distant terrain, instead of "
-        + "four times your view distance. Only in the game's volumetric cloud mode. (.dlclouds)";
+        "Uses the Clouds distance on the Thresholds scale, up to 5,000 blocks. "
+        + "Only in the game's volumetric cloud mode. (.dlclouds)";
 
     const string FarWeatherTip =
         "Where the game has no weather, past the land the server has sent, far clouds follow the "
@@ -1101,8 +1117,8 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         + "of the game's own shadow setting. Needs Far Clouds. (.dlclouds shadows)";
 
     const string RainShaftsTip =
-        "Shows distant rain, snow and hail with Far Clouds. The blue rain diagnostic is available "
-        + "separately through .dlclouds columns on. (.dlclouds rain)";
+        "Shows distant rain, snow and hail with Far Clouds, up to the Rain distance on the Thresholds scale. "
+        + "Vanilla's nearby particles still draw. The blue rain diagnostic uses .dlclouds columns on.";
 
     /// <summary>
     /// One dial of the clouds' look: a whole-percent slider over one <see cref="CloudLook"/> number
@@ -1231,7 +1247,11 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         AddToggle(composer, 0, y + RowHeight, "cloud-shadows", "Cloud shadows", "", CloudShadowsTip,
             on => pendingCloudShadows = on);
         AddToggle(composer, 1, y + RowHeight, "rain-shafts", "Falling precipitation", "", RainShaftsTip,
-            on => pendingRainShafts = on);
+            on =>
+            {
+                pendingRainShafts = on;
+                if (on && pendingRainReach == 0) pendingRainReach = FarRainTable.DefaultReachBlocks;
+            });
 
         y += 2 * RowHeight + 18;
         foreach (CloudDial dial in CloudDials)
@@ -2465,8 +2485,9 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     /// <summary>The help line that used to stand under the title, now its hover.</summary>
     const string ScaleHelp =
         "Drag Vanilla (it applies immediately), Cache for how far cached terrain is drawn, or Farseer "
-        + "for its reach. L1-L6 can be dragged while Automatic is off. Grey is vanilla; blue is "
-        + "Farseer's reach.";
+        + "for its reach. L1-L6 can be dragged while Automatic is off. Drag Clouds to set the cloud grid "
+        + "size or select Vanilla at the far left. Rain sets how far falling rain, snow and hail draw "
+        + "with Far Clouds. Save to apply both weather distances.";
 
     void OnAutomaticChanged(bool on)
     {
@@ -2530,6 +2551,8 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             pendingCloudFill = true;
             pendingCloudShadows = true;
             pendingRainShafts = true;
+            pendingCloudReach = FarClouds.DefaultReachBlocks;
+            pendingRainReach = FarRainTable.DefaultReachBlocks;
             pendingCloudLook = pendingCloudLook.WithCloudDefaults();
             clouds.PreviewLook(pendingCloudLook);
             SetCloudValues();
@@ -2648,7 +2671,8 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         saved = true;
         worldGen.Save(pendingWorldGen.Normalize(ServerWorldGenMaxRadius()));
         collector.Save(pendingAllCores);
-        clouds.Save(pendingFarClouds, pendingCloudFill, pendingCloudShadows, pendingRainShafts);
+        clouds.Save(pendingFarClouds, pendingCloudFill, pendingCloudShadows, pendingRainShafts,
+            pendingCloudReach, pendingRainReach);
         clouds.SaveLook(pendingCloudLook);
         save(pendingThresholds, pendingAutomatic, pendingFarCap, pendingLoadWhilePaused,
             pendingVisuals, pendingTaa, pendingSilhouettes.Normalize(), pendingTargetPixels);

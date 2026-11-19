@@ -668,8 +668,8 @@ public static class FarCloudsChecks
 
         c.Eq(3000, FarClouds.ReachOfGrid(FarClouds.TilesFor(
             FarClouds.GridArgument(vanilla, true, 3000), 50), 50), "a 3,000-block request reaches 3,000");
-        c.Eq(8 * 512, FarClouds.GridArgument(8 * 512, true, 1000),
-            "a request smaller than vanilla's grid never shrinks it");
+        c.Eq(2_000, FarClouds.GridArgument(8 * 512, true, 1000),
+            "a small Clouds reach reduces the grid even at a long vanilla terrain distance");
 
         c.Eq(FarClouds.MinReachBlocks, FarClouds.ClampReach(0), "a reach below the game's smallest grid is raised");
         c.Eq(FarClouds.MaxReachBlocks, FarClouds.ClampReach(1_000_000), "and one above its cap is lowered");

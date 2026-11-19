@@ -155,11 +155,15 @@ public static class FarRainChecks
         var renderer = (LodTerrainRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LodTerrainRenderer));
         renderer.OrderedWeatherEnabled = upgraded.FarCloudsUseOrderedVolume;
         renderer.RainShaftsEnabled = upgraded.FarCloudsRainShafts;
+        renderer.RainReachBlocks = upgraded.FarCloudsRainReachBlocks;
         c.True(renderer.DrawsFallingPrecipitation && !renderer.RainColumnsEnabled,
             "normal precipitation starts with the session diagnostic disabled");
         renderer.RainColumnsEnabled = true;
         c.False(renderer.DrawsFallingPrecipitation, "explicit columns replace the falling effect during diagnosis");
         renderer.RainColumnsEnabled = false;
+        renderer.RainReachBlocks = 0;
+        c.False(renderer.DrawsFallingPrecipitation, "zero Rain reach skips the falling effect");
+        renderer.RainReachBlocks = FarRainTable.DefaultReachBlocks;
         renderer.OrderedWeatherEnabled = false;
         c.False(renderer.DrawsFallingPrecipitation || renderer.RainColumnsEnabled,
             "switching back to vanilla never selects the solid columns");

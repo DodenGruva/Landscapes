@@ -208,7 +208,7 @@ public static class SettingsWindowChecks
                 && dialog.Contains("\"far-weather\"", StringComparison.Ordinal)
                 && dialog.Contains("\"cloud-shadows\"", StringComparison.Ordinal)
                 && dialog.Contains("\"rain-shafts\"", StringComparison.Ordinal)
-                && dialog.Contains("clouds.Save(pendingFarClouds, pendingCloudFill, pendingCloudShadows, pendingRainShafts);", StringComparison.Ordinal)
+                && dialog.Contains("clouds.Save(pendingFarClouds, pendingCloudFill, pendingCloudShadows, pendingRainShafts,", StringComparison.Ordinal)
                 && VintageHorizonsConfigDialog.DeveloperGroupNamed("Clouds") == 5
                 && VintageHorizonsConfigDialog.TabNamed("clouds") == VintageHorizonsConfigDialog.TabNamed("developer"),
             "Developer > Clouds holds the Far Clouds switches and rain shafts, saved together; .dlconfig clouds opens it");
@@ -225,6 +225,12 @@ public static class SettingsWindowChecks
                 && dialog.Contains("new FrameHook(capi, OnFrame)", StringComparison.Ordinal),
             "while a drop-down list is open no tip on the page shows");
         string scaleElement = Source("Gui", "LodThresholdScaleElement.cs");
+        c.Eq(0, LodThresholdScaleLayout.SnapCloudReach(32), "far left selects vanilla clouds");
+        c.Eq(500, LodThresholdScaleLayout.SnapCloudReach(300), "the active Clouds grid has a 500-block minimum");
+        c.Eq(0, LodThresholdScaleLayout.SnapRainReach(LodThresholdScaleLayout.MinScaleDistance),
+            "far left turns the Rain reach off");
+        c.Eq(1_250, LodThresholdScaleLayout.SnapRainReach(1268), "Rain reach is independent of Clouds reach");
+        c.Eq(5_000, LodThresholdScaleLayout.SnapRainReach(9000), "Rain reach stops at the weather-grid limit");
         c.True(scaleElement.Contains("OnLockedMarkerGrabbed?.Invoke();", StringComparison.Ordinal)
                 && dialog.Contains("OnLockedMarkerGrabbed = FlashAutomatic,", StringComparison.Ordinal)
                 && dialog.Contains("\"auto-label\"", StringComparison.Ordinal),

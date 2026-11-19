@@ -1,0 +1,92 @@
+uniform float precipitationReach;
+uniform float farseerGroundReach;
+uniform vec2 farseerGroundOrigin;
+uniform usampler2D farseerGround;
+
+struct GroundWalk
+{
+    ivec2 size;
+    ivec2 group;
+    uvec4 words;
+    float reach;
+    float nextEdge;
+    bool blocked;
+};
+
+float precipitationDistance(vec2 direction, float blocks)
+{
+    return blocks * inversesqrt(max(dot(direction, direction), 1e-12));
+}
+
+GroundWalk startGroundWalk(vec2 direction)
+{
+    GroundWalk walk;
+    walk.reach = precipitationDistance(direction, farseerGroundReach);
+    walk.nextEdge = 0.0;
+    walk.blocked = false;
+    walk.group = ivec2(-1);
+    walk.words = uvec4(0);
+    walk.size = farseerGroundReach > 0.0 ? textureSize(farseerGround, 0) / ivec2(2, 1) : ivec2(0);
+    return walk;
+}
+
+void advanceGroundSpan(inout GroundWalk walk, vec2 direction, float from, float end)
+{
+    const vec2 groupSize = vec2(512.0, 256.0);
+    const uint full = 0xffffffffu;
+    float epsilon = max(0.001, from * 1e-6);
+    vec2 point = direction * (from + min(epsilon, (end - from) * 0.5)) - farseerGroundOrigin;
+    ivec2 cell = ivec2(floor(point / 32.0));
+    ivec2 group = cell >> ivec2(4, 3);
+    if (any(notEqual(group, walk.group)))
+    {
+        walk.group = group;
+        ivec2 tile = ivec2(group.x, group.y >> 1);
+        walk.words = all(greaterThanEqual(tile, ivec2(0))) && all(lessThan(tile, walk.size))
+            ? texelFetch(farseerGround, ivec2(tile.x * 2 + (group.y & 1), tile.y), 0) : uvec4(0);
+    }
+    // Skip an entire pack of 128 cells when it contains a single owner.
+    bool filled = all(equal(walk.words, uvec4(full)));
+    bool uniformGroup = filled || all(equal(walk.words, uvec4(0)));
+    ivec2 local = cell & ivec2(15, 7);
+    uint bits = walk.words[local.y >> 1];
+    walk.blocked = filled || ((bits >> ((local.y & 1) * 16 + local.x)) & 1u) != 0u;
+
+    vec2 delta = sign(direction);
+    vec2 offset = max(delta, vec2(0.0));
+    vec2 edge = farseerGroundOrigin + (uniformGroup
+        ? (vec2(group) + offset) * groupSize : (vec2(cell) + offset) * 32.0);
+    vec2 inverse = delta / max(abs(direction), vec2(1e-7));
+    vec2 hit = mix(edge * inverse, vec2(1e30), lessThan(abs(direction), vec2(1e-7)));
+    walk.nextEdge = min(walk.reach, max(from + epsilon, min(hit.x, hit.y)));
+}
+
+// A 50-block weather cell crosses at most two internal 32-block edges along each axis.
+// Reuse the last edge and its coverage across weather and cloud intervals on the same ray.
+bool nextPrecipitationSpan(inout GroundWalk walk, vec2 direction, float end, inout float from, out float to)
+{
+    to = end;
+    if (from >= end) return false;
+    if (from >= walk.reach) return true;
+    float cursor = from;
+    bool found = false;
+    for (int i = 0; i < 8 && cursor < min(end, walk.reach); i++)
+    {
+        if (cursor >= walk.nextEdge) advanceGroundSpan(walk, direction, cursor, end);
+        if (!walk.blocked && !found)
+        {
+            from = cursor;
+            found = true;
+        }
+        else if (walk.blocked && found)
+        {
+            to = cursor;
+            return true;
+        }
+        cursor = walk.nextEdge;
+    }
+    if (cursor < min(end, walk.reach)) to = cursor;
+    if (found) return true;
+    from = cursor;
+    return from < end;
+}

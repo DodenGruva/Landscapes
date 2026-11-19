@@ -15,6 +15,29 @@ import struct
 import zlib
 
 
+def weather_fragment(shaders, name):
+    include = (shaders.parent / 'shaderincludes/lodprecipitationground.fsh').read_text()
+    return (shaders / name).read_text().replace('#include lodprecipitationground.fsh', include)
+
+
+def ground_input(gl, program, camera, reach=6000., ground=None):
+    # The runtime texture stores two groups of eight 32-block rows per Farseer tile.
+    if ground is None:
+        ground = 0., (0, 0), 1, 1, lambda x, z: False
+    farseer_reach, (ox, oz), tiles_x, tiles_z, blocked = ground
+    words = []
+    for tz in range(tiles_z):
+        for tx in range(tiles_x):
+            for row in range(0, 16, 2):
+                words.append(sum(int(blocked(ox + tx * 512 + x * 32, oz + tz * 512 + z * 32))
+                                 << (x + (z & 1) * 16)
+                                 for z in (row, row + 1) for x in range(16)))
+    gl.uniform(program, 'precipitationReach', reach)
+    gl.uniform(program, 'farseerGroundReach', farseer_reach)
+    gl.uniform(program, 'farseerGroundOrigin', (ox - camera[0], oz - camera[2]))
+    return 'farseerGround', tiles_x * 2, tiles_z, words, None, 0x8D70
+
+
 def png(path, width, height, pixels):
     def chunk(kind, data):
         return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
@@ -84,12 +107,17 @@ class GL:
         texture = self.make('Textures')
         target = 0x0DE1 if layers is None else 0x8C1A
         self.fn('BindTexture', None, C.c_uint, C.c_uint)(target, texture)
-        for key, value in [(0x2801, 0x2601), (0x2800, 0x2601), (0x2802, 0x812F), (0x2803, 0x812F)]:
+        integer = internal_format == 0x8D70
+        filter_mode = 0x2600 if integer else 0x2601
+        for key, value in [(0x2801, filter_mode), (0x2800, filter_mode), (0x2802, 0x812F), (0x2803, 0x812F)]:
             self.fn('TexParameteri', None, C.c_uint, C.c_uint, C.c_int)(target, key, value)
-        data = (C.c_float * len(values))(*values) if values is not None else None
+        element = C.c_uint if integer else C.c_float
+        data = (element * len(values))(*values) if values is not None else None
+        format_code, element_code = (0x8D99, 0x1405) if integer else (0x1908, 0x1406)
         if layers is None:
             self.fn('TexImage2D', None, C.c_uint, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int,
-                    C.c_uint, C.c_uint, C.c_void_p)(target, 0, internal_format, width, height, 0, 0x1908, 0x1406, data)
+                    C.c_uint, C.c_uint, C.c_void_p)(
+                        target, 0, internal_format, width, height, 0, format_code, element_code, data)
         else:
             self.fn('TexImage3D', None, C.c_uint, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int,
                     C.c_uint, C.c_uint, C.c_void_p)(target, 0, internal_format, width, height, layers, 0, 0x1908, 0x1406, data)
@@ -107,7 +135,7 @@ class GL:
         else:
             self.fn('Uniform1f', None, C.c_int, C.c_float)(loc, value)
 
-    def render(self, program, scene):
+    def render(self, program, scene, ground=None):
         width, height = scene.width, scene.height
         self.fn('UseProgram', None, C.c_uint)(program)
         direction = scene.direction
@@ -134,14 +162,15 @@ class GL:
                 clouds.extend((1., 0., (scene.base(x, z) - 250.) / 50., 2.))
         return self.render_target(program, width, height, [
             ('sceneDepth', width, height, depth_values), ('rainTable', scene.size, scene.size, rain_values),
-            ('cloudMap', scene.size, scene.size, clouds)
+            ('cloudMap', scene.size, scene.size, clouds),
+            ground_input(self, program, scene.camera, ground=ground)
         ])
 
     def render_target(self, program, width, height, inputs, outputs=1):
         textures = []
-        for unit, (name, w, h, data, *layers) in enumerate(inputs):
+        for unit, (name, w, h, data, *storage) in enumerate(inputs):
             self.fn('ActiveTexture', None, C.c_uint)(0x84C0 + unit)
-            textures.append(self.texture(w, h, data, *layers))
+            textures.append(self.texture(w, h, data, *storage))
             self.uniform(program, name, unit, integer=True)
         framebuffer = self.make('Framebuffers')
         self.fn('BindFramebuffer', None, C.c_uint, C.c_uint)(0x8D40, framebuffer)
@@ -256,7 +285,7 @@ class VolumeScene:
 
     def render(self, gl, program, *, camera=None, direction=1., pitch=0., clock=0., wind=(0.12, 0.07),
                terrain=2200., water=6000., width=161, height=91, outputs=1, has_weather=True,
-               trace_mode=0, half=None):
+               trace_mode=0, half=None, reach=6000., ground=None):
         camera = camera or self.camera
         gl.fn('UseProgram', None, C.c_uint)(program)
         c, s = math.cos(pitch), math.sin(pitch)
@@ -300,6 +329,7 @@ class VolumeScene:
             ('liquidDepth', water_width, water_height, [depth(water), 0., 0., 1.] * (water_width * water_height)),
             ('rainTable', self.size, self.size, weather), ('cloudMap', self.size, self.size, clouds),
             ('cloudColour', self.size, self.size, colours),
+            ground_input(gl, program, camera, reach, ground),
         ]
         half_width, half_height = (width + 1) // 2, (height + 1) // 2
         if trace_mode == 2:
@@ -599,9 +629,41 @@ def half_volume_checks(gl, oit):
                 max_ordered_colour_error=max(colour_errors), reused_pixels_changed=changed)
 
 
+def precipitation_ground_checks(gl, program):
+    near = VolumeScene.band(6, 10, 0.75, VolumeScene.rain)
+    far = VolumeScene.band(13, 17, 0.75, VolumeScene.snow)
+    clouds = {(x, z): (0.88, 230., 304., (0.56, 0.63, 0.81))
+              for x in range(10, 20) for z in range(7, 10)}
+    scene = VolumeScene(near | far, clouds)
+    ground = (1500., (-512, 0), 2, 2, lambda x, z: 192 <= z < 416)
+    unrestricted = scene.render(gl, program)[2]
+    masked = scene.render(gl, program, ground=ground)[2]
+    far_only = VolumeScene(far, clouds).render(gl, program)[2]
+    assert max(abs(a - b) for a, b in zip(masked, far_only)) < 0.0001
+    assert max(abs(a - b) for a, b in zip(masked, unrestricted)) > 0.15
+
+    # The near range shows the same rain as a scene without the distant snow, while clouds
+    # still draw above the cutoff and over Farseer.
+    limited = scene.render(gl, program, reach=480.)[2]
+    near_only = VolumeScene(near, clouds).render(gl, program)[2]
+    assert max(abs(a - b) for a, b in zip(limited, near_only)) < 0.0001
+    dry = scene.render(gl, program, ground=ground, reach=480.)[2]
+    cloud_only = VolumeScene(clouds=clouds).render(gl, program)[2]
+    assert max(abs(a - b) for a, b in zip(dry, cloud_only)) < 0.0001
+    assert max(dry[3::4]) > 0.2
+
+    # Keep just the cached side of a storm that straddles a 32-block ownership edge.
+    partial = (1500., (-512, 0), 2, 2, lambda x, z: x >= 32 and 192 <= z < 416)
+    alpha = VolumeScene(near).render(gl, program, ground=partial, width=161, height=91)[2][3::4]
+    row = alpha[45 * 161:46 * 161]
+    assert max(row[:60]) > 0.2 and max(row[100:]) == 0
+    return dict(mask_matches_far_storm=True, reach_matches_near_storm=True, clouds_over_farseer=True,
+                rain_visible_only_on_cached_side=True)
+
+
 def volume_checks(gl, shaders, destination, game_assets):
     vertex = (shaders / 'lodprecipitationvolume.vsh').read_text()
-    fragment = (shaders / 'lodprecipitationvolume.fsh').read_text()
+    fragment = weather_fragment(shaders, 'lodprecipitationvolume.fsh')
     program = gl.program(vertex, fragment)
     report = {}
 
@@ -702,6 +764,7 @@ def volume_checks(gl, shaders, destination, game_assets):
     deck = {cell: (1.7, 205. + 12 * (cell[0] % 4) + 3 * (cell[1] % 3), 291.,
             (0.54, 0.58, 0.63)) for cell in shape}
     run('mixed-storm', VolumeScene(shape, deck), image=True, width=321, height=181)
+    report['precipitation_ground'] = precipitation_ground_checks(gl, program)
     report['cloud_ordering'] = cloud_order_checks(gl, program, destination)
     compose = native_compositor(gl, game_assets, vertex)
     report['stock_oit'] = probe_stock_oit(gl, game_assets, vertex, compose)
@@ -723,7 +786,8 @@ def main():
         if args.volume:
             volume_checks(gl, shaders, args.out, args.game / 'assets/game')
             return
-        program = gl.program((shaders / 'lodrainshafts.vsh').read_text(), (shaders / 'lodrainshafts.fsh').read_text())
+        program = gl.program((shaders / 'lodrainshafts.vsh').read_text(),
+                             weather_fragment(shaders, 'lodrainshafts.fsh'))
         report = {}
         for name, scene in [
             ('outside', Scene((4.13, 180.19, 0.17))),
@@ -754,6 +818,8 @@ def main():
             report[name] = dict(clear=counts[0], bright_column=counts[1], dark_column=counts[2])
             png(args.out / f'{name}.png', w, h, data)
         assert report['foreground']['clear'] > report['outside']['clear'], 'Foreground failed to hide columns'
+        ground = (1600., (-512, 0), 2, 2, lambda x, z: True)
+        assert not any(gl.render(program, Scene((4.13, 180.19, 0.17)), ground=ground)[2])
         (args.out / 'results.json').write_text(json.dumps(report, indent=2) + '\n')
         print(json.dumps(report, indent=2))
     finally:

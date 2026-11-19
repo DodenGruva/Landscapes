@@ -206,6 +206,8 @@ public partial class LodTerrainRenderer
         bool depthWrite = GL.GetBoolean(GetPName.DepthWritemask);
         bool cull = GL.IsEnabled(EnableCap.CullFace);
         int unpack = GL.GetInteger(GetPName.UnpackAlignment);
+        GL.ActiveTexture(TextureUnit.Texture0 + PrecipitationGroundUnit);
+        int incomingGround = GL.GetInteger(GetPName.TextureBinding2D);
         int textureCount = field == null ? 5 : orderedWeatherTextures.Length;
         for (int i = 0; i < textureCount; i++)
         {
@@ -252,6 +254,7 @@ public partial class LodTerrainRenderer
             shader.BindTexture2D("rainTable", field == null ? frame.TextureId : rainTableTexture, 2);
             shader.BindTexture2D("cloudMap", frame.TextureId, 3);
             shader.BindTexture2D("cloudColour", frame.ColourTextureId, 4);
+            BindPrecipitationGround(shader, camera, field != null);
 
             shader.Uniform("traceMode", 0);
             if (field != null)
@@ -287,6 +290,8 @@ public partial class LodTerrainRenderer
             GL.DepthMask(depthWrite);
             if (cull) GL.Enable(EnableCap.CullFace);
             GL.PixelStore(PixelStoreParameter.UnpackAlignment, unpack);
+            GL.ActiveTexture(TextureUnit.Texture0 + PrecipitationGroundUnit);
+            GL.BindTexture(TextureTarget.Texture2D, incomingGround);
             for (int i = 0; i < textureCount; i++)
             {
                 GL.ActiveTexture(TextureUnit.Texture0 + i);

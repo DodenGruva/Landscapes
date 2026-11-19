@@ -18,10 +18,12 @@ internal sealed class LodImportNotice : GuiDialog
     const double Margin = 20;
 
     readonly string text;
+    readonly Action onHide;
 
-    public LodImportNotice(ICoreClientAPI capi, string text) : base(capi)
+    public LodImportNotice(ICoreClientAPI capi, string text, Action onHide) : base(capi)
     {
         this.text = text;
+        this.onHide = onHide;
         Compose();
     }
 
@@ -69,10 +71,18 @@ internal sealed class LodImportNotice : GuiDialog
             .AddDialogTitleBar(Title, () => TryClose())
             .BeginChildElements()
             .AddStaticText(text, CairoFont.WhiteSmallText(), textBounds)
+            .AddButton("Don't Show Again", Hide,
+                ElementBounds.Fixed(Width - Margin - 350, buttonY, 200, 34), EnumButtonStyle.Normal, "hide")
             .AddButton("OK", () => TryClose(),
                 ElementBounds.Fixed(Width - Margin - 140, buttonY, 140, 34), EnumButtonStyle.Normal, "ok")
             .EndChildElements()
             .Compose();
+    }
+
+    bool Hide()
+    {
+        onHide();
+        return TryClose();
     }
 }
 

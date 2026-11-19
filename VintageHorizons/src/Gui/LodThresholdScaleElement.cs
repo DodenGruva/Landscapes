@@ -1,6 +1,7 @@
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
+using VintageHorizons.Render;
 
 namespace VintageHorizons;
 
@@ -73,6 +74,15 @@ internal static class LodThresholdScaleLayout
     // farther. Coupling the two made an 8,192-block cache pin this control at 8,192 forever.
     internal static int SnapSilhouetteReach(double value) =>
         LodSilhouetteSettings.ClampReach((int)Math.Round(value));
+
+    internal static int SnapCloudReach(double value) => value < FarClouds.MinReachBlocks / 2.0
+        ? 0 : FarClouds.ClampReach(SnapWeatherReach(value));
+
+    internal static int SnapRainReach(double value) => value < FarRainTable.TileBlocks
+        ? 0 : FarRainTable.ClampReach(SnapWeatherReach(value));
+
+    static int SnapWeatherReach(double value) =>
+        (int)Math.Round(value / FarRainTable.TileBlocks) * FarRainTable.TileBlocks;
 }
 
 /// <summary>
@@ -104,6 +114,8 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
     readonly Action<int> onVanillaChanged;
     readonly Action<int> onDrawDistanceChanged;
     readonly Action<int> onSilhouetteReachChanged;
+    readonly Action<int> onCloudReachChanged;
+    readonly Action<int> onRainReachChanged;
     readonly int[] values = new int[LodWorld.MaxLevel];
     readonly LoadedTexture[] markerLabels = new LoadedTexture[LodWorld.MaxLevel];
     readonly LoadedTexture[] bandLabels = new LoadedTexture[LodWorld.MaxLevel + 1];
@@ -111,27 +123,34 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
     LoadedTexture vanillaLabel;
     LoadedTexture drawLabel;
     LoadedTexture silhouetteLabel;
+    LoadedTexture cloudLabel, rainLabel;
+    readonly LoadedTexture? cloudIcon, rainIcon;
     LoadedTexture solidTexture;
     int vanillaViewDistance;
     int drawDistance;
     int silhouetteReach;
+    int cloudReach, rainReach;
     bool silhouettesEnabled;
     int vanillaAtDragStart;
     int dragging = NoMarker;
+    int weatherDragOffset;
 
     const int NoMarker = -1;
     const int VanillaMarker = LodWorld.MaxLevel;
     const int DrawMarker = LodWorld.MaxLevel + 1;
     const int SilhouetteMarker = LodWorld.MaxLevel + 2;
-    // Four lanes of marker boxes around the 34-tall band: Vanilla and Cache on top, L1/L3/L5
-    // above the band, L2/L4/L6 below it, Farseer at the bottom. A two-line LOD box is about 39
-    // tall and a one-line box about 23, so each lane starts clear of the one before: at 46 and 84
-    // the L4 box sat on the Farseer box (owner screenshot, 0.4.166). The element is 220 tall.
-    const double BandOffsetY = 100;
-    const double TopDistanceLabelOffsetY = -92;
-    const double UpperLodLabelOffsetY = -46;
-    const double LowerLodLabelOffsetY = 42;
-    const double BottomDistanceLabelOffsetY = 90;
+    const int CloudMarker = LodWorld.MaxLevel + 3;
+    const int RainMarker = LodWorld.MaxLevel + 4;
+    // Each weather handle has its own row so the handles stay usable at identical distances.
+    const double BandOffsetY = 112;
+    const double TopDistanceLabelOffsetY = -104;
+    const double CloudLabelOffsetY = -79;
+    const double RainLabelOffsetY = -60;
+    const double UpperLodLabelOffsetY = -40;
+    const double LowerLodLabelOffsetY = 37;
+    const double BottomDistanceLabelOffsetY = 79;
+    const int WeatherLabelWidth = 110;
+    const int WeatherLabelHeight = 16;
 
     public override bool Focusable => true;
 
@@ -146,20 +165,26 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
 
     public LodThresholdScaleElement(ICoreClientAPI api, IReadOnlyList<int> initialValues,
         int vanillaViewDistance, int drawDistance, int silhouetteReach, bool silhouettesEnabled,
+        int cloudReach, int rainReach,
         Action<int, int> onChanged, Action<int> onVanillaChanged,
         Action<int> onDrawDistanceChanged, Action<int> onSilhouetteReachChanged,
+        Action<int> onCloudReachChanged, Action<int> onRainReachChanged,
         ElementBounds bounds) : base(api, bounds)
     {
         this.onChanged = onChanged;
         this.onVanillaChanged = onVanillaChanged;
         this.onDrawDistanceChanged = onDrawDistanceChanged;
         this.onSilhouetteReachChanged = onSilhouetteReachChanged;
+        this.onCloudReachChanged = onCloudReachChanged;
+        this.onRainReachChanged = onRainReachChanged;
         this.vanillaViewDistance = Math.Clamp(vanillaViewDistance,
             LodThresholdScaleLayout.MinVanillaDistance,
             LodThresholdScaleLayout.MaxVanillaDistance);
         this.drawDistance = LodThresholdScaleLayout.SnapDrawDistance(drawDistance);
         this.silhouetteReach = LodThresholdScaleLayout.SnapSilhouetteReach(silhouetteReach);
         this.silhouettesEnabled = silhouettesEnabled;
+        this.cloudReach = cloudReach;
+        this.rainReach = rainReach;
         SetValues(initialValues);
         MouseOverCursor = "move";
 
@@ -187,6 +212,13 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
         vanillaLabel = NewVanillaLabel();
         drawLabel = NewDistanceLabel("Cache", this.drawDistance);
         silhouetteLabel = NewDistanceLabel("Farseer", this.silhouetteReach);
+        cloudLabel = NewWeatherLabel("Clouds", cloudReach, "Vanilla");
+        rainLabel = NewWeatherLabel("Rain", rainReach, "Off");
+        int iconSize = scaledi(14);
+        cloudIcon = api.Gui.LoadSvgWithPadding(new AssetLocation("dodenslandscapes:textures/gui/threshold-cloud.svg"),
+            iconSize, iconSize, 0, null);
+        rainIcon = api.Gui.LoadSvgWithPadding(new AssetLocation("dodenslandscapes:textures/gui/threshold-rain.svg"),
+            iconSize, iconSize, 0, null);
 
         solidTexture = new LoadedTexture(api, 0, 1, 1);
         api.Render.LoadOrUpdateTextureFromRgba(
@@ -365,6 +397,10 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
         if (silhouettesEnabled)
             RenderDistanceMarker(silhouetteReach, silhouetteLabel, BottomDistanceLabelOffsetY,
                 ColorUtil.ToRgba(255, 126, 177, 242), left, width, bandY, bandHeight, z);
+        RenderDistanceMarker(cloudReach, cloudLabel, CloudLabelOffsetY,
+            ColorUtil.ToRgba(255, 218, 227, 242), left, width, bandY, bandHeight, z, cloudIcon);
+        RenderDistanceMarker(rainReach, rainLabel, RainLabelOffsetY,
+            ColorUtil.ToRgba(255, 99, 196, 242), left, width, bandY, bandHeight, z, rainIcon);
     }
 
     public override void OnMouseDownOnElement(ICoreClientAPI api, MouseEvent args)
@@ -378,6 +414,18 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
             return;
         }
         vanillaAtDragStart = vanillaViewDistance;
+        weatherDragOffset = 0;
+        if (dragging is CloudMarker or RainMarker)
+        {
+            double left = Bounds.renderX + scaled(12);
+            double width = Math.Max(1, Bounds.InnerWidth - scaled(24));
+            int reach = dragging == CloudMarker ? cloudReach : rainReach;
+            double markerX = left + width * LodThresholdScaleLayout.FractionFor(reach);
+            double halfLabel = scaled(WeatherLabelWidth) / 2d;
+            double labelX = Math.Clamp(markerX, left + halfLabel, left + width - halfLabel);
+            if (Math.Abs(args.X - labelX) <= halfLabel + scaled(3))
+                weatherDragOffset = (int)Math.Round(markerX) - args.X;
+        }
         UpdateDragging(args.X);
         args.Handled = true;
     }
@@ -405,6 +453,9 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
         double left = Bounds.renderX + scaled(12);
         double width = Math.Max(1, Bounds.InnerWidth - scaled(24));
         double bandY = Bounds.renderY + scaled(BandOffsetY);
+        double relativeY = (mouseY - bandY) / scaled(1);
+        if (relativeY >= CloudLabelOffsetY && relativeY < RainLabelOffsetY) return CloudMarker;
+        if (relativeY >= RainLabelOffsetY && relativeY < RainLabelOffsetY + WeatherLabelHeight + 2) return RainMarker;
         int nearest = VanillaMarker;
         double nearestDistance = double.MaxValue;
 
@@ -452,7 +503,7 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
 
         double left = Bounds.renderX + scaled(12);
         double width = Math.Max(1, Bounds.InnerWidth - scaled(24));
-        double fraction = Math.Clamp((mouseX - left) / width, 0, 1);
+        double fraction = Math.Clamp((mouseX + weatherDragOffset - left) / width, 0, 1);
         double ratio = LodWorld.MaxLevelThreshold
             / (double)LodThresholdScaleLayout.MinScaleDistance;
         double raw = LodThresholdScaleLayout.MinScaleDistance * Math.Pow(ratio, fraction);
@@ -478,6 +529,26 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
             if (next == silhouetteReach) return;
             SetSilhouette(next, silhouettesEnabled);
             onSilhouetteReachChanged(silhouetteReach);
+            return;
+        }
+        if (dragging == CloudMarker)
+        {
+            int next = LodThresholdScaleLayout.SnapCloudReach(raw);
+            if (next == cloudReach) return;
+            cloudReach = next;
+            cloudLabel.Dispose();
+            cloudLabel = NewWeatherLabel("Clouds", cloudReach, "Vanilla");
+            onCloudReachChanged(cloudReach);
+            return;
+        }
+        if (dragging == RainMarker)
+        {
+            int next = LodThresholdScaleLayout.SnapRainReach(raw);
+            if (next == rainReach) return;
+            rainReach = next;
+            rainLabel.Dispose();
+            rainLabel = NewWeatherLabel("Rain", rainReach, "Off");
+            onRainReachChanged(rainReach);
             return;
         }
 
@@ -506,6 +577,10 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
         vanillaLabel.Dispose();
         drawLabel.Dispose();
         silhouetteLabel.Dispose();
+        cloudLabel.Dispose();
+        rainLabel.Dispose();
+        cloudIcon?.Dispose();
+        rainIcon?.Dispose();
         solidTexture?.Dispose();
         base.Dispose();
     }
@@ -518,6 +593,10 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
         $"{name} {value:N0}", CairoFont.WhiteDetailText(), scaledi(132), scaledi(20),
         null!, EnumTextOrientation.Center, true);
 
+    LoadedTexture NewWeatherLabel(string name, int value, string off) => api.Gui.TextTexture.GenTextTexture(
+        name + " " + (value > 0 ? value.ToString("N0") : off), CairoFont.WhiteDetailText().WithFontSize(12),
+        scaledi(WeatherLabelWidth), scaledi(WeatherLabelHeight), null!, EnumTextOrientation.Center, true);
+
     string MarkerText(int index) => $"L{index + 1}\n({values[index]})";
 
     void RefreshMarkerLabel(int index)
@@ -529,14 +608,15 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
     }
 
     void RenderDistanceMarker(int value, LoadedTexture label, double labelOffsetY, int color,
-        float left, float width, float bandY, float bandHeight, float z)
+        float left, float width, float bandY, float bandHeight, float z, LoadedTexture? icon = null)
     {
         float x = left + width * LodThresholdScaleLayout.FractionFor(value);
         float handleY = bandY + (float)scaled(labelOffsetY);
         bool below = labelOffsetY > 0;
         float connectorY = below ? bandY + bandHeight : handleY + label.Height;
         float connectorEndY = below ? handleY : bandY;
-        api.Render.RenderRectangle(x, Math.Min(connectorY, connectorEndY), z + 2,
+        float connectorZ = labelOffsetY is CloudLabelOffsetY or RainLabelOffsetY ? z + 0.5f : z + 2;
+        api.Render.RenderRectangle(x, Math.Min(connectorY, connectorEndY), connectorZ,
             2, Math.Abs(connectorEndY - connectorY) + (float)scaled(1), color);
         float labelX = Math.Clamp(x - label.Width / 2f, left, left + width - label.Width);
         api.Render.RenderRectangle(labelX - (float)scaled(3), handleY, z + 2,
@@ -544,7 +624,10 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
         api.Render.Render2DTexture(solidTexture.TextureId, labelX - (float)scaled(2),
             handleY + (float)scaled(1), label.Width + (float)scaled(4), label.Height, z + 2.1f,
             new Vec4f(0.08f, 0.08f, 0.08f, 0.94f));
-        api.Render.Render2DLoadedTexture(label, labelX, handleY, z + 3);
+        api.Render.Render2DLoadedTexture(label, labelX + (icon == null ? 0 : (float)scaled(7)), handleY, z + 3);
+        if (icon != null)
+            api.Render.Render2DLoadedTexture(icon, labelX + (float)scaled(4),
+                handleY + (label.Height - icon.Height) / 2f, z + 3);
     }
 
     void RenderBandBorder(float x, float y, float width, float height, float z, int color)
