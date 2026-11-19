@@ -1,8 +1,8 @@
-"""Render the shipped rain shader against synthetic weather, depth and cloud maps.
+"""Render the rain shaders against synthetic weather, depth and cloud maps.
 
 Windows, Python standard library, and the game's Lib/glfw3.dll; no game process is started.
 Usage: python scripts/rain-curtain-check.py --game GAME --out notes/rain-curtain
-The PNG shows the geometry rendered by the diagnostic shader against a synthetic scene.
+Use --volume to check the prototype cloud and precipitation compositor.
 """
 
 import argparse
@@ -10,6 +10,7 @@ import ctypes as C
 import json
 import math
 from pathlib import Path
+import re
 import struct
 import zlib
 
@@ -79,14 +80,19 @@ class GL:
             self.fn('DeleteShader', None, C.c_uint)(shader)
         return program
 
-    def texture(self, width, height, values=None):
+    def texture(self, width, height, values=None, layers=None, internal_format=0x8814):
         texture = self.make('Textures')
-        self.fn('BindTexture', None, C.c_uint, C.c_uint)(0x0DE1, texture)
+        target = 0x0DE1 if layers is None else 0x8C1A
+        self.fn('BindTexture', None, C.c_uint, C.c_uint)(target, texture)
         for key, value in [(0x2801, 0x2601), (0x2800, 0x2601), (0x2802, 0x812F), (0x2803, 0x812F)]:
-            self.fn('TexParameteri', None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, key, value)
+            self.fn('TexParameteri', None, C.c_uint, C.c_uint, C.c_int)(target, key, value)
         data = (C.c_float * len(values))(*values) if values is not None else None
-        self.fn('TexImage2D', None, C.c_uint, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int,
-                C.c_uint, C.c_uint, C.c_void_p)(0x0DE1, 0, 0x8814, width, height, 0, 0x1908, 0x1406, data)
+        if layers is None:
+            self.fn('TexImage2D', None, C.c_uint, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int,
+                    C.c_uint, C.c_uint, C.c_void_p)(target, 0, internal_format, width, height, 0, 0x1908, 0x1406, data)
+        else:
+            self.fn('TexImage3D', None, C.c_uint, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int,
+                    C.c_uint, C.c_uint, C.c_void_p)(target, 0, internal_format, width, height, layers, 0, 0x1908, 0x1406, data)
         return texture
 
     def uniform(self, program, name, value, integer=False):
@@ -123,39 +129,55 @@ class GL:
         rain_values, clouds = [], []
         for z in range(scene.size):
             for x in range(scene.size):
-                amount, is_rain = scene.rain.get((x, z), (0., False))
-                rain_values.extend((amount, float(is_rain), 0., 0.))
+                amount, code = scene.rain.get((x, z), (0., 0))
+                rain_values.extend((amount, code / 255., 0., 0.))
                 clouds.extend((1., 0., (scene.base(x, z) - 250.) / 50., 2.))
-        textures = []
-        for unit, (name, w, h, data) in enumerate([
+        return self.render_target(program, width, height, [
             ('sceneDepth', width, height, depth_values), ('rainTable', scene.size, scene.size, rain_values),
             ('cloudMap', scene.size, scene.size, clouds)
-        ]):
+        ])
+
+    def render_target(self, program, width, height, inputs, outputs=1):
+        textures = []
+        for unit, (name, w, h, data, *layers) in enumerate(inputs):
             self.fn('ActiveTexture', None, C.c_uint)(0x84C0 + unit)
-            textures.append(self.texture(w, h, data))
+            textures.append(self.texture(w, h, data, *layers))
             self.uniform(program, name, unit, integer=True)
         framebuffer = self.make('Framebuffers')
         self.fn('BindFramebuffer', None, C.c_uint, C.c_uint)(0x8D40, framebuffer)
-        self.fn('ActiveTexture', None, C.c_uint)(0x84C0 + 4)
-        target = self.texture(width, height)
-        textures.append(target)
-        self.fn('FramebufferTexture2D', None, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_int)(
-            0x8D40, 0x8CE0, 0x0DE1, target, 0)
+        self.fn('ActiveTexture', None, C.c_uint)(0x84C0 + len(inputs))
+        for slot in range(outputs):
+            # Engine OIT uses RGB8 binned revealage, R16F overall revealage and RGBA16F
+            # accumulation layers. Re-uploading them after readback preserves that quantization.
+            storage = (0x8051, 0x822D, 0x881A, 0x881A, 0x881A, 0x881A)[slot] if outputs == 6 else 0x8814
+            target = self.texture(width, height, internal_format=storage)
+            textures.append(target)
+            self.fn('FramebufferTexture2D', None, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_int)(
+                0x8D40, 0x8CE0 + slot, 0x0DE1, target, 0)
+        attachments = (C.c_uint * outputs)(*(0x8CE0 + slot for slot in range(outputs)))
+        self.fn('DrawBuffers', None, C.c_int, C.POINTER(C.c_uint))(outputs, attachments)
         assert self.fn('CheckFramebufferStatus', C.c_uint, C.c_uint)(0x8D40) == 0x8CD5
         vao = self.make('VertexArrays')
         self.fn('BindVertexArray', None, C.c_uint)(vao)
         self.fn('Viewport', None, C.c_int, C.c_int, C.c_int, C.c_int)(0, 0, width, height)
         self.fn('Clear', None, C.c_uint)(0x4000)
+        if outputs == 6:
+            ones = (C.c_float * 4)(1., 1., 1., 1.)
+            for slot in (0, 1):
+                self.fn('ClearBufferfv', None, C.c_uint, C.c_int, C.POINTER(C.c_float))(0x1800, slot, ones)
         self.fn('DrawArrays', None, C.c_uint, C.c_int, C.c_int)(4, 0, 3)
         pixels = (C.c_float * (width * height * 4))()
-        self.fn('ReadBuffer', None, C.c_uint)(0x8CE0)
-        self.fn('ReadPixels', None, C.c_int, C.c_int, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_void_p)(
-            0, 0, width, height, 0x1908, 0x1406, pixels)
+        result = []
+        for slot in range(outputs):
+            self.fn('ReadBuffer', None, C.c_uint)(0x8CE0 + slot)
+            self.fn('ReadPixels', None, C.c_int, C.c_int, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_void_p)(
+                0, 0, width, height, 0x1908, 0x1406, pixels)
+            result.append(list(pixels))
         assert self.fn('GetError', C.c_uint)() == 0, 'OpenGL error'
         self.fn('DeleteTextures', None, C.c_int, C.POINTER(C.c_uint))(len(textures), (C.c_uint * len(textures))(*textures))
         self.fn('DeleteFramebuffers', None, C.c_int, C.POINTER(C.c_uint))(1, C.byref(C.c_uint(framebuffer)))
         self.fn('DeleteVertexArrays', None, C.c_int, C.POINTER(C.c_uint))(1, C.byref(C.c_uint(vao)))
-        return width, height, list(pixels)
+        return width, height, result[0] if outputs == 1 else result
 
     def close(self):
         self.glfw.glfwDestroyWindow(self.window)
@@ -166,8 +188,8 @@ class Scene:
     width, height, size = 320, 180, 16
     origin = (-350, -50)
     rain = {
-        (5, 7): (0.3, True), (6, 7): (0.02001, True), (7, 7): (0.3, False),
-        (8, 7): (0.3, True), (7, 8): (0.3, True), (9, 11): (0.8, True), (8, 6): (0.02, False)
+        (5, 7): (0.3, 255), (6, 7): (0.02001, 255), (7, 7): (0.3, 128), (8, 8): (0.6, 64),
+        (8, 7): (0.3, 255), (7, 8): (0.3, 255), (9, 11): (0.8, 255), (8, 6): (0.02, 0)
     }
 
     def __init__(self, camera, direction=1., foreground=False):
@@ -191,8 +213,8 @@ class Scene:
                0.24 * ((y + 0.5) * 2 / self.height - 1), self.direction)
         endpoint = 1500. / (20.5 - self.depth(x, y) * 20.)
         nearest = None
-        for (cell_x, cell_z), (_, is_rain) in self.rain.items():
-            if not is_rain:
+        for (cell_x, cell_z), (_, kind) in self.rain.items():
+            if kind != 255:
                 continue
             west = self.origin[0] + cell_x * 50.
             north = self.origin[1] + cell_z * 50.
@@ -211,15 +233,442 @@ class Scene:
         return 0 if nearest is None else nearest[1] + 1
 
 
+class VolumeScene:
+    origin = (-700, -100)
+    size = 32
+    camera = (25, 180, 0)
+    cloud_origin = (-695, -104)
+    rain = 255
+    snow = 128
+    hail = 64
+    default_cloud = (0., 245., 280., (0.60, 0.65, 0.70))
+
+    def __init__(self, weather=None, clouds=None):
+        self.weather = weather or {}
+        self.clouds = clouds or {}
+
+    @staticmethod
+    def band(first, last, amount, kind, left=10, right=20):
+        return {(x, z): (amount, kind) for z in range(first, last) for x in range(left, right)}
+
+    def render(self, gl, program, *, camera=None, direction=1., pitch=0., clock=0., wind=(0.12, 0.07),
+               terrain=2200., water=6000., width=161, height=91, outputs=1, has_weather=True):
+        camera = camera or self.camera
+        gl.fn('UseProgram', None, C.c_uint)(program)
+        c, s = math.cos(pitch), math.sin(pitch)
+        inverse_view = [direction, 0., 0., 0., 0., c, -direction * s, 0.,
+                        0., s, direction * c, 0., 0., 0., 0., 1.]
+        near, far = 2., 6000.
+        inverse_projection = [0.42, 0., 0., 0., 0., 0.24, 0., 0.,
+                              0., 0., 0., (1/far - 1/near) / 2, 0., 0., 1., (1/near + 1/far) / 2]
+
+        def depth(z):
+            return (1/near - 1/z) / (1/near - 1/far)
+
+        for name, value in {
+            'invProjection': inverse_projection, 'invView': inverse_view, 'cameraY': camera[1],
+            'cameraNoiseXZ': (camera[0] % 8192., camera[2] % 8192.),
+            'rainOrigin': (self.origin[0] - camera[0], self.origin[1] - camera[2]),
+            'cloudOrigin': (self.cloud_origin[0] - camera[0], self.cloud_origin[1] - camera[2]),
+            'rainTileBlocks': 50., 'cloudTileBlocks': 50., 'cloudLevel': 250.,
+            'fallSeconds': clock, 'windSlant': wind, 'rainTone': 0.35, 'precipitationDensity': 1.,
+        }.items():
+            gl.uniform(program, name, value)
+        gl.uniform(program, 'hasWeather', int(has_weather), integer=True)
+
+        weather, clouds, colours = [], [], []
+        for z in range(self.size):
+            for x in range(self.size):
+                amount, kind = self.weather.get((x, z), (0., 0))
+                weather.extend((round(amount * 255) / 255, kind / 255, 0, 0))
+                opacity, base, top, colour = self.clouds.get((x, z), self.default_cloud)
+                clouds.extend((opacity, 0., (base - 250.) / 50., (top - 250.) / 50.))
+                colours.extend((*colour, 1.))
+        water_width, water_height = (width + 3) // 4, (height + 3) // 4
+        return gl.render_target(program, width, height, [
+            ('sceneDepth', width, height, [depth(terrain), 0., 0., 1.] * (width * height)),
+            ('liquidDepth', water_width, water_height, [depth(water), 0., 0., 1.] * (water_width * water_height)),
+            ('rainTable', self.size, self.size, weather), ('cloudMap', self.size, self.size, clouds),
+            ('cloudColour', self.size, self.size, colours),
+        ], outputs)
+
+
+def native_compositor(gl, game_assets, vertex):
+    compose_vertex = vertex.replace('void main()', 'out vec2 v_texcoord;\nvoid main()')
+    compose_vertex = compose_vertex.replace('gl_Position =', 'v_texcoord = corner;\n    gl_Position =')
+    return gl.program(compose_vertex, (game_assets / 'shaders/transparentcompose.fsh').read_text())
+
+
+def probe_stock_oit(gl, game_assets, vertex, compose):
+    includes = (game_assets / 'shaderincludes/oit.fsh').read_text()
+    native_clouds = (game_assets / 'shaders/cloudvolumetric.fsh').read_text()
+    # Run the game's cloud depth mapping and its bell curve, then feed the final compositor two
+    # known thin layers as independent reveal/accumulation contributions.
+    native_curve = re.search(r'float halfsmooth\([^}]+\}', native_clouds)[0]
+    bin_formula = re.search(r'float bin = (log\(halfsmooth.*?);', native_clouds)[1]
+    bin_formula = bin_formula.replace('(T + t) * 50.0', 'distanceToLayer')
+    bin_program = gl.program(vertex, f"""#version 330 core
+#define USEOIT 1
+{includes}
+{native_curve}
+uniform float distanceToLayer;
+void main() {{
+    float bin = {bin_formula};
+    OITreveal = vec4(0.0);
+    for (int i = 0; i < OIT_BINS; i++)
+        OITreveal[i] = (i == OIT_BINS - 1 && bin > float(i)) ? 1.0 : OITbellcurve(bin - float(i));
+}}
+""")
+    weights = []
+    for distance in (1800., 2300.):
+        gl.fn('UseProgram', None, C.c_uint)(bin_program)
+        gl.uniform(bin_program, 'distanceToLayer', distance)
+        weights.append(gl.render_target(bin_program, 1, 1, [])[2][:3])
+
+    opacity = 0.8
+    total = 1 - (1 - opacity) ** 2
+
+    def render(front, back):
+        reveal, accumulation = [], []
+        for near, far in zip(*weights):
+            reveal.append((1 - opacity * near) * (1 - opacity * far))
+            accumulated = opacity ** 2 * (near * front + far * back)
+            accumulation.extend((accumulated, accumulated, accumulated, opacity ** 2 * (near + far)))
+        gl.fn('UseProgram', None, C.c_uint)(compose)
+        return gl.render_target(compose, 1, 1, [
+            ('revealage', 1, 1, [1 - total, 0., 0., 1.]),
+            ('inGlow', 1, 1, [0.] * 4), ('OITreveal', 1, 1, [*reveal, 1.]),
+            ('OITaccumulation', 1, 1, accumulation, 3),
+        ])[2]
+
+    light_first = render(0.8, 0.2)
+    dark_first = render(0.2, 0.8)
+    expected = [0.7, 0.3]
+    assert all(abs(pixel[3] - total) < 1e-5 for pixel in (light_first, dark_first))
+    assert abs(light_first[0] - dark_first[0]) < 0.02
+    assert min(abs(actual - target) for actual, target in zip((light_first[0], dark_first[0]), expected)) > 0.15
+    return dict(depths=[1800, 2300], bin_weights=weights, native_colours=[light_first[0], dark_first[0]],
+                ordered_colours=expected)
+
+
+def cloud_fixture(scene, centre, radii, height, opacity, colour):
+    """Sample a shaped cloud into the cloud map, with one height interval per occupied tile."""
+    origin_x, origin_z = scene.cloud_origin
+    cx, cz = centre
+    rx, rz = radii
+    bottom, top = height
+    cells = {}
+    for z in range(scene.size):
+        for x in range(scene.size):
+            dx = (origin_x + (x + 0.5) * 50 - cx) / rx
+            dz = (origin_z + (z + 0.5) * 50 - cz) / rz
+            if dx * dx + dz * dz >= 1:
+                continue
+            core = math.sqrt(1 - dx * dx - dz * dz)
+            middle = (bottom + top) / 2
+            half_height = (top - bottom) / 2 * core
+            light = tuple(value * (0.87 + 0.13 * core) for value in colour)
+            cells[x, z] = (opacity * (0.55 + 0.45 * core), middle - half_height, middle + half_height, light)
+    return cells
+
+
+def cloud_box_hits(boxes, camera, ray, reach):
+    """Intersect and sort every occupied box independently of the GLSL grid walk."""
+    cx, cy, cz = camera
+    dx, dy, dz = ray
+    intersections = []
+
+    def slab(low, high, coordinate, speed):
+        if abs(speed) < 1e-12:
+            return (-math.inf, math.inf) if low <= coordinate < high else (math.inf, -math.inf)
+        a, b = (low - coordinate) / speed, (high - coordinate) / speed
+        return (min(a, b), max(a, b))
+
+    for x, z, bottom, top, opacity, colour, identity in boxes:
+        za, zb = slab(z, z + 50, cz, dz)
+        if za >= reach or zb <= 0:
+            continue
+        xa, xb = slab(x, x + 50, cx, dx)
+        entry, exit = max(xa, za, 0.), min(xb, zb, reach)
+        if exit <= entry:
+            continue
+        ya, yb = slab(bottom, top, cy, dy)
+        entry, exit = max(entry, ya), min(exit, yb)
+        if exit > entry:
+            intersections.append((entry, exit, opacity, colour, identity))
+    return sorted(intersections)
+
+
+def cloud_order_checks(gl, program, destination):
+    """Verify cloud identity, occlusion and ordering across whole synthetic views."""
+    scene = VolumeScene()
+    shapes = [
+        cloud_fixture(scene, (-46, 499), (218, 112), (185, 329), 0.52, (0.94, 0.91, 0.86)),
+        cloud_fixture(scene, (153, 880), (280, 166), (208, 391), 0.45, (0.69, 0.75, 0.83)),
+        cloud_fixture(scene, (365, 1149), (115, 108), (480, 532), 0.72, (0.83, 0.86, 0.91)),
+    ]
+    assert sum(map(len, shapes)) == len(shapes[0] | shapes[1] | shapes[2])
+    summary = {}
+    for name, camera, direction, reach, opacity_multiplier in (
+        ('forward', (25, 262, -125), 1., 2200., 1.),
+        ('reverse', (25, 262, 1650), -1., 2200., 1.),
+        ('far', (25, 262, -1400), 1., 4300., 1.),
+        ('same-colour', (25, 262, -125), 1., 2200., 1.),
+        ('opaque-foreground', (25, 262, -125), 1., 2200., 9.),
+    ):
+        clouds = shapes
+        if name == 'same-colour':
+            # A clear gap and exposed silhouettes must survive identical source colours.
+            clouds = [{cell: (opacity, base, top, (0.88, 0.88, 0.88))
+                       for cell, (opacity, base, top, _) in cloud.items()} for cloud in shapes]
+        if opacity_multiplier > 1:
+            # Give the foreground cloud a nearly opaque core for the leak test.
+            clouds = [{cell: (opacity * opacity_multiplier, base, top, colour)
+                       for cell, (opacity, base, top, colour) in shapes[0].items()}, *shapes[1:]]
+        scene = VolumeScene(clouds=clouds[0] | clouds[1] | clouds[2])
+        width, height, actual = scene.render(gl, program, camera=camera, direction=direction,
+                                             terrain=reach, width=221, height=133)
+        boxes = []
+        for identity, cloud in enumerate(clouds):
+            for (x, z), (opacity, base, top, colour) in cloud.items():
+                boxes.append((scene.cloud_origin[0] + x * 50, scene.cloud_origin[1] + z * 50,
+                              base, top, opacity, colour, identity))
+        # Also render the opaque foreground alone to detect a rear-cloud tint without the oracle.
+        first_only = VolumeScene(clouds=clouds[0]).render(gl, program, camera=camera, direction=direction,
+                                                          terrain=reach, width=width, height=height)[2] if opacity_multiplier > 1 else None
+        report = dict(pixels=width * height, uncovered=0, overlap=0, solo=[0] * len(shapes),
+                      front_of_overlap=[0] * len(shapes), opaque_core=0, max_channel_error=0.,
+                      max_rear_leak=0.)
+        occupied_rows = []
+        pixels = bytearray()
+        for y in range(height):
+            row_has_cloud = False
+            for x in range(width):
+                ray = (direction * 0.42 * (2 * (x + 0.5) / width - 1),
+                       0.24 * (2 * (y + 0.5) / height - 1), direction)
+                hits = cloud_box_hits(boxes, camera, ray, reach)
+                length_per_block = math.sqrt(sum(component * component for component in ray))
+                expected = [0.] * 4
+                front_depth = 0.
+                identities = set()
+                for entry, exit, opacity, colour, identity in hits:
+                    optical_depth = opacity * (exit - entry) * length_per_block / 50.
+                    weight = (1. - expected[3]) * -math.expm1(-optical_depth)
+                    for channel in range(3):
+                        expected[channel] += weight * colour[channel]
+                    expected[3] += weight
+                    identities.add(identity)
+                    if identity == 0:
+                        front_depth += optical_depth
+                at = (y * width + x) * 4
+                value = actual[at:at + 4]
+                row_has_cloud |= value[3] > 0
+                error = max(abs(a - b) for a, b in zip(value, expected))
+                report['max_channel_error'] = max(report['max_channel_error'], error)
+                assert error < (0.0051 if opacity_multiplier > 1 else 0.00035), (name, x, y, value, expected)
+                if not hits:
+                    assert value == [0.] * 4, (name, x, y, 'cloud painted into clear sky')
+                    report['uncovered'] += 1
+                elif len(identities) == 1 and expected[3] > 0.08:
+                    report['solo'][hits[0][-1]] += 1
+                elif 0 in identities and 1 in identities:
+                    report['overlap'] += 1
+                    report['front_of_overlap'][hits[0][-1]] += 1
+                    if first_only is not None and math.exp(-front_depth) < 0.0001:
+                        report['opaque_core'] += 1
+                        leak = max(abs(a - b) for a, b in zip(value, first_only[at:at + 4]))
+                        report['max_rear_leak'] = max(report['max_rear_leak'], leak)
+                        assert leak < 0.0001, (name, x, y, 'rear cloud leaks through opaque foreground')
+                sky = (0.33 + y / height * 0.10, 0.54 + y / height * 0.08, 0.74 + y / height * 0.05)
+                for channel in range(3):
+                    shaded = value[channel] + (1. - value[3]) * sky[channel]
+                    pixels.append(round(min(1., max(0., shaded)) * 255))
+            occupied_rows.append(row_has_cloud)
+        first_row = occupied_rows.index(True)
+        last_row = len(occupied_rows) - occupied_rows[::-1].index(True)
+        report['clear_gap_rows'] = occupied_rows[first_row:last_row].count(False)
+        assert report['uncovered'] > 1000 and report['overlap'] > 100, (name, report)
+        if name in ('forward', 'same-colour'):
+            assert min(report['solo']) > 100 and report['front_of_overlap'][0] == report['overlap'], report
+            assert report['clear_gap_rows'] > 0, report
+        if name == 'far':
+            assert report['front_of_overlap'][0] == report['overlap'], report
+        if name == 'reverse':
+            assert report['front_of_overlap'][1] == report['overlap'], report
+        if first_only is not None:
+            assert report['opaque_core'] > 100, report
+        png(destination / f'cloud-order-{name}.png', width, height, pixels)
+        summary[name] = report
+    return summary
+
+
+def ordered_oit_checks(gl, vertex, fragment, reference, compose):
+    """Run the actual engine compositor on all six outputs of the game shader variant."""
+    oit = gl.program(vertex, fragment.replace('#version 330 core', '#version 330 core\n#define USEOIT 1', 1))
+    dry_clouds = {(x, z): (0.8, 150., 277., colour)
+                  for x in range(11, 18)
+                  for z, colour in ((2, (0.91, 0.71, 0.46)), (3, (0.26, 0.51, 0.84)), (6, (0.50, 0.62, 0.81)))}
+    far_clouds = {(x, z): (0.47, 155., 257., colour)
+                  for x in range(10, 20)
+                  for z, colour in ((18, (0.79, 0.45, 0.41)), (21, (0.31, 0.73, 0.86)))}
+    results = {}
+    for name, scene, camera, has_weather in (
+        ('three-bins', VolumeScene(clouds=dry_clouds), (25, 180, 20), False),
+        ('far-overlap-and-rain', VolumeScene(VolumeScene.band(12, 26, 0.75, VolumeScene.rain), far_clouds),
+         (25, 180, 0), True),
+        ('empty', VolumeScene(), (25, 180, 20), False),
+    ):
+        width, height, attachments = scene.render(gl, oit, outputs=6, camera=camera, has_weather=has_weather)
+        bins, reveal, glow, *accumulation = attachments
+        gl.fn('UseProgram', None, C.c_uint)(compose)
+        rendered = gl.render_target(compose, width, height, [
+            ('OITreveal', width, height, bins), ('revealage', width, height, reveal),
+            ('inGlow', width, height, glow),
+            ('OITaccumulation', width, height, accumulation[0] + accumulation[1] + accumulation[2], 3),
+        ])[2]
+        direct = scene.render(gl, reference, camera=camera, has_weather=has_weather)[2]
+        max_error = 0.
+        for offset in range(0, len(direct), 4):
+            alpha = rendered[offset + 3]
+            rgba = [rendered[offset + channel] * alpha for channel in range(3)] + [alpha]
+            max_error = max(max_error, *(abs(a - b) for a, b in zip(rgba, direct[offset:offset + 4])))
+        assert max_error < 0.006, (name, max_error)
+        centre = (height // 2 * width + width // 2) * 4
+        centre_opacities = [buffer[centre + 3] for buffer in accumulation]
+        if name == 'three-bins':
+            assert min(centre_opacities) > 0.1, centre_opacities
+        if name == 'far-overlap-and-rain':
+            assert centre_opacities[2] > 0.8 and centre_opacities[0] == centre_opacities[1] == 0
+        if name == 'empty':
+            assert not any(rendered), 'empty weather contributes to transparency'
+        results[name] = dict(pixels=width * height, centre_opacities=centre_opacities, max_channel_error=max_error)
+    return results
+
+
+def volume_checks(gl, shaders, destination, game_assets):
+    vertex = (shaders / 'lodprecipitationvolume.vsh').read_text()
+    fragment = (shaders / 'lodprecipitationvolume.fsh').read_text()
+    program = gl.program(vertex, fragment)
+    report = {}
+
+    def run(name, scene, image=False, **settings):
+        width, height, data = scene.render(gl, program, **settings)
+        assert all(math.isfinite(value) for value in data), name
+        assert min(data[3::4]) >= 0 and max(data[3::4]) <= 1.000001, name
+        offset = (height // 2 * width + width // 2) * 4
+        centre = data[offset:offset + 4]
+        report[name] = dict(centre=centre, mean_opacity=sum(data[3::4]) / (width * height))
+        if image:
+            pixels = bytearray()
+            for i in range(0, len(data), 4):
+                x, y = (i // 4) % width, (i // 4) // width
+                background = (0.59, 0.65, 0.71) if y >= height * 0.40 else (
+                    (0.26, 0.31, 0.26) if (x // 18 + y // 13) % 3 else (0.31, 0.36, 0.32))
+                for channel in range(3):
+                    colour = data[i + channel] + (1.0 - data[i + 3]) * background[channel]
+                    pixels.append(round(min(1.0, max(0.0, colour)) * 255))
+            png(destination / f'{name}.png', width, height, pixels)
+        return centre, data
+
+    def alpha(name, scene, **settings):
+        return run(name, scene, **settings)[0][3]
+
+    band = VolumeScene.band
+    rain, snow, hail = VolumeScene.rain, VolumeScene.snow, VolumeScene.hail
+    light = VolumeScene(band(6, 11, 0.05, rain))
+    heavy = VolumeScene(band(6, 11, 0.75, rain))
+    long_path = VolumeScene(band(6, 20, 0.75, rain))
+    assert alpha('dry', VolumeScene(band(6, 11, 0.02, 0))) == 0
+    assert 0 < alpha('light', light) < alpha('heavy', heavy) < alpha('long-path', long_path)
+    assert alpha('barely-wet', VolumeScene(band(6, 11, 0.0201, rain))) > 0, 'typed threshold survives R8'
+    assert alpha('above', heavy, camera=(25, 320, 0)) == 0
+    assert alpha('inside', long_path, camera=(25, 180, 320)) > 0
+    assert alpha('inside-turn', long_path, camera=(25, 180, 500), direction=-1.) > 0
+    assert alpha('terrain-occlusion', long_path, terrain=180.) == 0
+    assert alpha('water-occlusion', long_path, water=180.) == 0
+    near = alpha('near-handoff', VolumeScene(band(2, 3, 0.75, rain)))
+    assert 0 < near < alpha('mid-handoff', VolumeScene(band(5, 6, 0.75, rain)))
+
+    def over(front, back):
+        return [a + (1.0 - front[3]) * b for a, b in zip(front, back)]
+
+    def compare(actual, expected):
+        assert max(abs(a - b) for a, b in zip(actual, expected)) < 2e-4, (actual, expected)
+
+    # All three layers are distant enough to mostly share the engine's furthest OIT bin.
+    foreground = band(14, 17, 0.8, rain)
+    background = band(23, 29, 0.85, snow)
+    middle = {(x, z): (0.95, 145., 228., (0.81, 0.60, 0.48))
+              for z in range(19, 21) for x in range(9, 21)}
+    front = run('ordering-front', VolumeScene(foreground))[0]
+    cloud = run('ordering-cloud', VolumeScene(clouds=middle))[0]
+    back = run('ordering-back', VolumeScene(background))[0]
+    hidden = run('ordering-cloud-before-fall', VolumeScene(background, middle))[0]
+    in_front = run('ordering-fall-before-cloud', VolumeScene(foreground, middle))[0]
+    combined = run('ordering-three-layers', VolumeScene(foreground | background, middle), image=True)[0]
+    assert min(front[3], cloud[3], back[3]) > 0.05
+    compare(hidden, over(cloud, back))
+    compare(in_front, over(front, cloud))
+    compare(combined, over(front, over(cloud, back)))
+    assert max(abs(a - b) for a, b in zip(combined, over(back, over(cloud, front)))) > 0.025
+
+    # A vertical ray intersects precipitation and cloud in the same horizontal cell.
+    cell = (14, 2)
+    precipitation_cell = {cell: (0.9, rain)}
+    cloud_cell = {cell: (1.0, *VolumeScene.default_cloud[1:])}
+    for name, pitch, y, cloud_first in [
+        ('looking-down', -math.pi / 2, 385, True), ('looking-up', math.pi / 2, 95, False)
+    ]:
+        pose = dict(camera=(25, y, 20), pitch=pitch)
+        fall = run(f'{name}-fall', VolumeScene(precipitation_cell), **pose)[0]
+        cloud = run(f'{name}-cloud', VolumeScene(clouds=cloud_cell), **pose)[0]
+        together = run(name, VolumeScene(precipitation_cell, cloud_cell), **pose)[0]
+        assert min(fall[3], cloud[3]) > 0.03, (name, fall, cloud)
+        compare(together, over(cloud, fall) if cloud_first else over(fall, cloud))
+
+    precipitation = {}
+    for name, kind in [('rain', rain), ('snow', snow), ('hail', hail)]:
+        scene = VolumeScene(band(4, 12, 0.75, kind))
+        centre, a = run(name, scene, image=True)
+        _, b = run(f'{name}-moving', scene, clock=0.23)
+        motion = sum(abs(before - after) for before, after in zip(a[3::4], b[3::4])) / (len(a) // 4)
+        assert motion > 0.0005, (name, motion)
+        assert all((before == 0) == (after == 0) for before, after in zip(a[3::4], b[3::4])), name
+        report[name]['mean_opacity_change'] = motion
+        precipitation[name] = centre[0] / centre[3]
+    assert precipitation['rain'] < precipitation['hail'] < precipitation['snow']
+
+    shifted = VolumeScene(heavy.weather)
+    shifted.origin = (heavy.origin[0] + 8192, heavy.origin[1] - 8192)
+    shifted.cloud_origin = (heavy.cloud_origin[0] + 8192, heavy.cloud_origin[1] - 8192)
+    compare(run('coordinate-wrap', shifted, camera=(25 + 8192, 180, -8192))[0], report['heavy']['centre'])
+
+    # Variable bases and shifted cloud placement exercise the two independent grid walkers.
+    shape = band(7, 14, 0.85, rain, 10, 15) | band(8, 14, 0.75, snow, 15, 19)
+    deck = {cell: (1.7, 205. + 12 * (cell[0] % 4) + 3 * (cell[1] % 3), 291.,
+            (0.54, 0.58, 0.63)) for cell in shape}
+    run('mixed-storm', VolumeScene(shape, deck), image=True, width=321, height=181)
+    report['cloud_ordering'] = cloud_order_checks(gl, program, destination)
+    compose = native_compositor(gl, game_assets, vertex)
+    report['stock_oit'] = probe_stock_oit(gl, game_assets, vertex, compose)
+    report['ordered_oit'] = ordered_oit_checks(gl, vertex, fragment, program, compose)
+    (destination / 'volume-results.json').write_text(json.dumps(report, indent=2) + '\n')
+    print(json.dumps(report, indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--game', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--volume', action='store_true')
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     shaders = Path(__file__).resolve().parents[1] / 'VintageHorizons/assets/dodenslandscapes/shaders'
     gl = GL(args.game)
     try:
+        if args.volume:
+            volume_checks(gl, shaders, args.out, args.game / 'assets/game')
+            return
         program = gl.program((shaders / 'lodrainshafts.vsh').read_text(), (shaders / 'lodrainshafts.fsh').read_text())
         report = {}
         for name, scene in [

@@ -18,6 +18,7 @@ internal sealed class FarRainTable
 
     internal enum HeightSource : byte { SeaLevel, CachedTerrain, VanillaRainMap }
     internal enum ClimateSource : byte { Estimated, ClimateField, VanillaMap }
+    internal enum PrecipitationCode : byte { Dry = 0, Hail = 64, Snow = 128, Rain = 255 }
 
     internal readonly record struct Input(int Y, HeightSource Height, ClimateSource Climate,
         float Temperature, float Rainfall, EnumPrecipitationType Type, float SnowThreshold,
@@ -26,7 +27,15 @@ internal sealed class FarRainTable
     internal readonly record struct Cell(float Amount, float Cloudiness, int Y,
         HeightSource Height, ClimateSource Climate, EnumPrecipitationType Type, bool TypeKnown)
     {
-        internal bool DrawsRain => Amount > DropletCutoff && Type == EnumPrecipitationType.Rain;
+        internal PrecipitationCode VisualType => Amount > DropletCutoff ? Type switch
+        {
+            EnumPrecipitationType.Rain => PrecipitationCode.Rain,
+            EnumPrecipitationType.Snow => PrecipitationCode.Snow,
+            EnumPrecipitationType.Hail => PrecipitationCode.Hail,
+            _ => PrecipitationCode.Dry
+        } : PrecipitationCode.Dry;
+
+        internal bool DrawsRain => VisualType == PrecipitationCode.Rain;
     }
 
     internal readonly record struct Grid(int Width, int OriginTileX, int OriginTileZ)
@@ -68,11 +77,12 @@ internal sealed class FarRainTable
         internal readonly double TotalDays;
         internal readonly WeatherRevision Weather;
         internal readonly int RainyTiles;
+        internal readonly int PrecipitatingTiles;
         internal readonly double BuildMs;
         internal ReadOnlySpan<byte> Texels => texels;
 
         internal Result(Grid grid, long epoch, long sampledMs, double days, WeatherRevision weather,
-            Cell[] cells, byte[] texels, int rainyTiles, double buildMs)
+            Cell[] cells, byte[] texels, int rainyTiles, int precipitatingTiles, double buildMs)
         {
             Grid = grid;
             Epoch = epoch;
@@ -82,6 +92,7 @@ internal sealed class FarRainTable
             this.cells = cells;
             this.texels = texels;
             RainyTiles = rainyTiles;
+            PrecipitatingTiles = precipitatingTiles;
             BuildMs = buildMs;
         }
 
@@ -175,7 +186,7 @@ internal sealed class FarRainTable
         long started = Stopwatch.GetTimestamp();
         var cells = new Cell[inputs.Length];
         var texels = new byte[cells.Length * 2];
-        int rainy = 0;
+        int rainy = 0, precipitating = 0;
         var scratch = new ClimateCondition();
         for (int i = 0; i < cells.Length; i++)
         {
@@ -198,10 +209,12 @@ internal sealed class FarRainTable
                 : FarWeatherPick.RainCloudness(weather, scratch, input.Rainfall, x, z, days);
             cells[i] = CreateCell(input, cloudiness);
             texels[2 * i] = (byte)Math.Clamp((int)MathF.Round(cells[i].Amount * 255f), 0, 255);
-            texels[2 * i + 1] = cells[i].DrawsRain ? (byte)255 : (byte)0;
-            if (cells[i].DrawsRain) rainy++;
+            PrecipitationCode code = cells[i].VisualType;
+            texels[2 * i + 1] = (byte)code;
+            if (code == PrecipitationCode.Rain) rainy++;
+            if (code != PrecipitationCode.Dry) precipitating++;
         }
-        return new Result(grid, epoch, nowMs, days, revision, cells, texels, rainy,
+        return new Result(grid, epoch, nowMs, days, revision, cells, texels, rainy, precipitating,
             Stopwatch.GetElapsedTime(started).TotalMilliseconds);
     }
 

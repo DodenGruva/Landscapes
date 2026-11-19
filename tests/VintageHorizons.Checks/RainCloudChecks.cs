@@ -91,7 +91,7 @@ public static class RainCloudChecks
         cells[1] = cells[0] with { Amount = 0.75f, Type = EnumPrecipitationType.Snow };
         cells[2] = cells[0] with { Amount = 0.45f, Type = EnumPrecipitationType.Hail };
         cells[3] = cells[0] with { Amount = 0.01f };
-        var snapshot = new FarRainTable.Result(new(4, 0, 0), 1, 0, 0, default, cells, new byte[32], 1, 0);
+        var snapshot = new FarRainTable.Result(new(4, 0, 0), 1, 0, 0, default, cells, new byte[32], 1, 3, 0);
         var table = new FarRainTable();
         AccessTools.Field(typeof(FarRainTable), "latest").SetValue(table, snapshot);
 

@@ -304,6 +304,7 @@ public class VintageHorizonsConfig
     /// `.dlclouds rain off` and Developer > Clouds switch them off.
     /// </summary>
     public bool FarCloudsRainShafts = true;
+    public bool FarCloudsOrderedVolume;
 
     /// <summary>
     /// With Far Clouds on, the game's clouds shade distant cached terrain and water
@@ -626,6 +627,7 @@ public partial class VintageHorizonsModSystem : ModSystem
             LeafShape = startupVisuals.LeafShapeOn,
             BlendPipelineEnabled = config.BlendPipeline,
             RainShaftsEnabled = config.FarCloudsRainShafts,
+            OrderedWeatherEnabled = config.FarCloudsOrderedVolume,
             OpaqueBackfaceCulling =
                 Environment.GetEnvironmentVariable("VINTAGEHORIZONS_BACKFACE_CULLING") != "0",
             OpaqueFrontToBack =
@@ -4033,6 +4035,8 @@ public partial class VintageHorizonsModSystem : ModSystem
         FarCloudShadows.SeamFade = look.ShadowSeamFade;
         RainClouds.Apply(look);
         if (renderer == null) return;
+        renderer.OrderedRainTone = look.RainTone;
+        renderer.OrderedPrecipitationDensity = look.RainDensity;
         renderer.TerrainShadowStrength = look.TerrainShadows;
         renderer.SmallShadowShare = look.SmallShadows;
         renderer.HazeStrength = look.HazeStrength;
@@ -4948,7 +4952,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         capi.ChatCommands.Create("dlclouds")
             .WithDescription("Far Clouds: the game's volumetric clouds reach further, over distant "
                 + "terrain. No argument reports it. on | off | a reach in blocks ("
-                + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | shadows on|off | rain on|off | climate on|off | fill on|local|off "
+                + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | shadows on|off | rain on|off | volume on|off | climate on|off | fill on|local|off "
                 + "(where the game has no weather: on follows the land's climate, local copies yours) | here (the rain where "
                 + "you stand, the game's against the far weather's; logged). Saved. The look, also on Developer > Clouds: "
                 + "shadowdepth 0-1 | seamfade 0-1 | raintone 0-1.5 | raindensity 0-4 | rainclouds 0-1 (storm cloud strength) "
@@ -5001,6 +5005,19 @@ public partial class VintageHorizonsModSystem : ModSystem
                     string here = "[Landscapes] " + RainHereStatus();
                     Mod.Logger.Notification(here);
                     return TextCommandResult.Success(here);
+                }
+
+                if (value == "volume")
+                {
+                    string mode = args.Parsers[1].IsMissing ? "" : ((string)args[1]).ToLowerInvariant();
+                    if (mode != "on" && mode != "off")
+                        return TextCommandResult.Success("[Landscapes] use .dlclouds volume on or .dlclouds volume off.");
+                    config.FarCloudsOrderedVolume = mode == "on";
+                    if (renderer != null) renderer.OrderedWeatherEnabled = config.FarCloudsOrderedVolume;
+                    SaveConfig();
+                    return TextCommandResult.Success(config.FarCloudsOrderedVolume
+                        ? "[Landscapes] ordered cloud and precipitation volume enabled when Far Clouds is on. Saved."
+                        : "[Landscapes] using the game's volumetric clouds. Rain shows the diagnostic columns when enabled. Saved.");
                 }
 
                 if (value == "rain")

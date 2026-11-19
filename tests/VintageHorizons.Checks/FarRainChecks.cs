@@ -1,5 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
+using HarmonyLib;
+using Vintagestory.API.Client;
 using Vintagestory.GameContent;
 using Vintagestory.API.Common;
 using VintageHorizons.Render;
@@ -20,6 +22,7 @@ public static class FarRainChecks
         PublishedField(c);
         Schedule(c);
         ShaderWiring(c);
+        OrderedOitHook(c);
     }
 
     static void Precipitation(Check c)
@@ -54,19 +57,24 @@ public static class FarRainChecks
         var weather = (WeatherSystemClient)RuntimeHelpers.GetUninitializedObject(typeof(WeatherSystemClient));
         var input = new FarRainTable.Input(230, FarRainTable.HeightSource.CachedTerrain,
             FarRainTable.ClimateSource.VanillaMap, 10f, 0.6f, EnumPrecipitationType.Auto, 4f, false);
-        FarRainTable.Input[] cells = [input, input with { Type = EnumPrecipitationType.Snow }, input, input];
+        FarRainTable.Input[] cells =
+            [input, input with { Type = EnumPrecipitationType.Snow }, input with { Type = EnumPrecipitationType.Hail }, input];
         var first = FarRainTable.Build(grid, 1, 1000, 2.0, revision, cells, null, 110, weather);
-        c.Eq(3, first.RainyTiles, "only eligible rain is counted");
+        c.Eq(2, first.RainyTiles, "only eligible liquid rain is counted for the diagnostic");
+        c.Eq(4, first.PrecipitatingTiles, "the volume also counts snow and hail");
         c.True(first.TryAt(-0.1, 525, out var snowy, out var centre) && centre == (-25, 525),
             "the negative world cell uses floor coordinates and the published centre");
         c.Eq(EnumPrecipitationType.Snow, snowy.Type, "the snapshot preserves explicit precipitation type");
         c.Eq(230, snowy.Y, "the snapshot preserves the sample height");
         c.Eq((byte)5, first.Texels[0], "amount is kept separately from rain eligibility");
         c.Eq((byte)255, first.Texels[1], "quantization cannot erase an eligible light rain column");
-        c.Eq((byte)0, first.Texels[3], "snow is not uploaded as eligible rain");
+        c.Eq((byte)128, first.Texels[3], "snow has a distinct GPU code");
+        c.Eq((byte)64, first.Texels[5], "hail has a distinct GPU code");
         var second = FarRainTable.Build(grid, 1, 1010, 2.0, revision with { Override = 0 },
             cells, null, 110, weather);
         c.Eq(0, second.RainyTiles, "zero override produces a dry field");
+        for (int i = 1; i < second.Texels.Length; i += 2)
+            c.Eq((byte)0, second.Texels[i], "all types use the dry code below the eligibility threshold");
         c.Eq((byte)255, first.Texels[1], "building a new field does not overwrite the published data");
         c.True(first.IsCurrent(grid, 1, revision, 2.001), "small calendar advance preserves a field");
         c.False(first.IsCurrent(grid, 1, revision, 3), "a clock jump rejects stale weather");
@@ -109,5 +117,25 @@ public static class FarRainChecks
         c.False(Regex.IsMatch(seamFog, @"Hash\s*\(\s*vec\d\s*\(\s*gl_FragCoord"),
             "nor has the seam fog: its splotchy shimmer was the same screen-keyed dither (owner, 2026-11-17)");
 
+    }
+
+    static void OrderedOitHook(Check c)
+    {
+        var target = LodTerrainRenderer.ResolveOrderedWeatherTarget();
+        c.True(target != null, "the game exposes the volumetric cloud draw and its own cloud map");
+        if (target == null) return;
+
+        var patch = new Harmony("dodenslandscapes.checks.orderedweather");
+        try
+        {
+            patch.Patch(target, prefix: new HarmonyMethod(AccessTools.DeclaredMethod(typeof(LodTerrainRenderer),
+                nameof(LodTerrainRenderer.BeforeStockClouds))));
+            c.True(Harmony.GetPatchInfo(target)?.Owners.Contains(patch.Id) == true,
+                "Harmony binds the ordered cloud renderer to the game's draw");
+            c.True(LodTerrainRenderer.BeforeStockClouds(0, EnumRenderStage.OIT, null!),
+                "the stock renderer runs if no custom renderer owns the pass");
+        }
+        finally { patch.Unpatch(target, HarmonyPatchType.All, patch.Id); }
+        c.False(Harmony.GetPatchInfo(target)?.Owners.Contains(patch.Id) == true, "the ordered renderer hook can be removed");
     }
 }

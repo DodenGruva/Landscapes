@@ -1101,8 +1101,8 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         + "of the game's own shadow setting. Needs Far Clouds. (.dlclouds shadows)";
 
     const string RainShaftsTip =
-        "Shows a solid square column beneath the clouds in each 50-block weather cell where it rains. "
-        + "Needs Far Clouds. (.dlclouds rain)";
+        "Shows rain, snow and hail with the ordered volume enabled (.dlclouds volume on). "
+        + "With the game's clouds selected, this shows the blue rain diagnostic columns. Needs Far Clouds. (.dlclouds rain)";
 
     /// <summary>
     /// One dial of the clouds' look: a whole-percent slider over one <see cref="CloudLook"/> number
@@ -1180,10 +1180,10 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             + "near; raise it if a hard edge shows at the seam. (.dlclouds seamfade)",
             100, look => look.ShadowSeamFade, (look, v) => look with { ShadowSeamFade = v }),
         new("rain-tone", "Rain tone",
-            "Saved rain brightness for the normal effect. The diagnostic columns use fixed colours. (.dlclouds raintone)",
+            "Brightness of liquid rain with the ordered volume enabled. (.dlclouds raintone)",
             150, look => look.RainTone, (look, v) => look with { RainTone = v }),
         new("rain-density", "Rain density",
-            "Saved rain density for the normal effect. The diagnostic columns are always solid. (.dlclouds raindensity)",
+            "Density of rain, snow and hail with the ordered volume enabled. (.dlclouds raindensity)",
             400, look => look.RainDensity, (look, v) => look with { RainDensity = v }),
         new("terrain-shadows", "Terrain shadows",
             "How dark distant ground gets where hills, mountains or forests stand between it and the sun. "
@@ -1230,7 +1230,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             on => pendingCloudFill = on);
         AddToggle(composer, 0, y + RowHeight, "cloud-shadows", "Cloud shadows", "", CloudShadowsTip,
             on => pendingCloudShadows = on);
-        AddToggle(composer, 1, y + RowHeight, "rain-shafts", "Rain shafts", "", RainShaftsTip,
+        AddToggle(composer, 1, y + RowHeight, "rain-shafts", "Falling precipitation", "", RainShaftsTip,
             on => pendingRainShafts = on);
 
         y += 2 * RowHeight + 18;

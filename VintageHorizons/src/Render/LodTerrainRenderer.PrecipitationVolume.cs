@@ -1,0 +1,276 @@
+using System.Reflection;
+using FluffyClouds;
+using HarmonyLib;
+using OpenTK.Graphics.OpenGL4;
+using Vintagestory.API.Client;
+using Vintagestory.API.MathTools;
+using Vintagestory.Client.NoObf;
+using VintageHorizons.Render;
+
+namespace VintageHorizons;
+
+public partial class LodTerrainRenderer
+{
+    const string OrderedWeatherHookId = FarClouds.HarmonyId + ".orderedweather";
+    static LodTerrainRenderer? orderedWeatherOwner;
+    static Harmony? orderedWeatherHarmony;
+    static MethodInfo? orderedWeatherTarget;
+
+    IShaderProgram? orderedWeatherProgram;
+    string orderedWeatherStatus = "waiting for the first volumetric cloud pass";
+    bool orderedWeatherFailed;
+    int verifiedWeatherFramebuffer;
+    double orderedWeatherClock;
+    long nextOrderedWindSample;
+    readonly Vec2f orderedWind = new();
+    readonly Vec2f orderedNoise = new();
+    readonly int[] orderedWeatherTextures = new int[5];
+    readonly float[] orderedProjection = new float[16];
+
+    internal bool OrderedWeatherEnabled { get; set; }
+    internal float OrderedRainTone { get; set; } = CloudLook.Default.RainTone;
+    internal float OrderedPrecipitationDensity { get; set; } = CloudLook.Default.RainDensity;
+
+    internal static MethodInfo? ResolveOrderedWeatherTarget()
+    {
+        Type type = typeof(CloudRendererVolumetric);
+        return AccessTools.DeclaredField(type, "map")?.FieldType == typeof(CloudRendererMap)
+            ? AccessTools.DeclaredMethod(type, nameof(CloudRendererVolumetric.OnRenderFrame),
+                [typeof(float), typeof(EnumRenderStage)])
+            : null;
+    }
+
+    void RegisterOrderedWeather()
+    {
+        try
+        {
+            MethodInfo? method = ResolveOrderedWeatherTarget();
+            if (method == null)
+                throw new InvalidOperationException("the game has an incompatible volumetric cloud renderer");
+            if (orderedWeatherTarget == null)
+            {
+                orderedWeatherHarmony ??= new Harmony(OrderedWeatherHookId);
+                orderedWeatherHarmony.Patch(method, prefix: new HarmonyMethod(
+                    AccessTools.DeclaredMethod(typeof(LodTerrainRenderer), nameof(BeforeStockClouds))));
+                orderedWeatherTarget = method;
+            }
+            orderedWeatherOwner = this;
+        }
+        catch (Exception e)
+        {
+            orderedWeatherStatus = "hook unavailable, using the game's clouds";
+            capi.Logger.Warning("[Landscapes] ordered cloud hook unavailable: {0}", e.Message);
+        }
+    }
+
+    void UnregisterOrderedWeather()
+    {
+        if (ReferenceEquals(orderedWeatherOwner, this))
+        {
+            orderedWeatherOwner = null;
+            if (orderedWeatherTarget is { } target)
+            {
+                try { orderedWeatherHarmony!.Unpatch(target, HarmonyPatchType.All, OrderedWeatherHookId); }
+                catch (Exception e) { capi.Logger.Warning("[Landscapes] unable to remove ordered clouds hook: {0}", e.Message); }
+                orderedWeatherTarget = null;
+            }
+        }
+        if (orderedWeatherProgram is IDisposable disposable) disposable.Dispose();
+        orderedWeatherProgram = null;
+    }
+
+    // Harmony runs the stock cloud draw unless the ordered pass claimed this frame.
+    internal static bool BeforeStockClouds(float __0, EnumRenderStage __1, CloudRendererMap ___map) =>
+        __1 != EnumRenderStage.OIT || orderedWeatherOwner?.TryDrawOrderedWeather(___map, __0) != true;
+
+    void LoadOrderedWeatherShader()
+    {
+        if (orderedWeatherProgram is IDisposable disposable) disposable.Dispose();
+        orderedWeatherProgram = NewTaaProgram("lodprecipitationvolume");
+        orderedWeatherFailed = false;
+        verifiedWeatherFramebuffer = 0;
+        if (orderedWeatherProgram.Compile()) return;
+        orderedWeatherStatus = "shader compilation failed, using the game's clouds";
+        orderedWeatherFailed = true;
+        capi.Logger.Warning("[Landscapes] the ordered cloud and precipitation shader could not compile.");
+    }
+
+    bool TryDrawOrderedWeather(CloudRendererMap cloudMap, float dt)
+    {
+        if (!OrderedWeatherEnabled || !FarClouds.Enabled || orderedWeatherFailed) return false;
+        if (orderedWeatherProgram is not { LoadError: false, Disposed: false } shader
+            || !FarCloudShadows.Available || capi.World?.Player?.Entity is not { } player)
+            return false;
+
+        bool submitted = false;
+        var timing = LodHitchMarks.Enter("vs:oit ordered clouds", "dl:ordered-weather");
+        try
+        {
+            var buffers = capi.Render.FrameBuffers;
+            var primary = PrimaryFrameBuffer();
+            if (primary == null || buffers.Count <= (int)EnumFrameBuffer.LiquidDepth
+                || buffers.Count <= (int)EnumFrameBuffer.Transparent
+                || buffers[(int)EnumFrameBuffer.LiquidDepth] is not { Disposed: false, DepthTextureId: > 0 } liquid
+                || buffers[(int)EnumFrameBuffer.Transparent] is not { Disposed: false, FboId: > 0 } target
+                || target.Width != primary.Width || target.Height != primary.Height)
+            {
+                orderedWeatherStatus = "waiting for terrain, water and transparency buffers";
+                return false;
+            }
+            Vec3d camera = player.CameraPos;
+            string? reason = FarCloudShadows.ReadPlacement(cloudMap, capi.World.BlockAccessor.MapSizeY, camera, out var frame);
+            if (reason != null || frame.ColourTextureId == 0)
+            {
+                orderedWeatherStatus = frame.On ? "waiting for cloud colours" : reason ?? "waiting for the cloud map";
+                return false;
+            }
+            if (GL.GetInteger(GetPName.DrawFramebufferBinding) != target.FboId
+                || !GL.IsEnabled(EnableCap.Blend) || ShaderProgramBase.CurrentShaderProgram != null)
+            {
+                orderedWeatherStatus = "waiting for the game's transparency pass";
+                return false;
+            }
+            if (target.FboId != verifiedWeatherFramebuffer)
+            {
+                if (shader is not ShaderProgramBase native || GL.GetFragDataLocation(native.ProgramId, "volumeFar") != 5
+                    || !HasOrderedWeatherAttachments())
+                    throw new InvalidOperationException("the game's six-output transparency layout is unavailable");
+                verifiedWeatherFramebuffer = target.FboId;
+            }
+            GL.GetFramebufferAttachmentParameter(FramebufferTarget.DrawFramebuffer, FramebufferAttachment.DepthAttachment,
+                FramebufferParameterName.FramebufferAttachmentObjectName, out int attachedDepth);
+            double[] projection = capi.Render.PerspectiveProjectionMat;
+            for (int i = 0; i < orderedProjection.Length; i++) orderedProjection[i] = (float)projection[i];
+            if (Mat4f.Invert(rainInvProjection, orderedProjection) == null
+                || Mat4f.Invert(rainInvView, capi.Render.CameraMatrixOriginf) == null)
+                return false;
+
+            FarRainTable.Result? field = null;
+            if (RainShaftsEnabled && OrderedPrecipitationDensity > 0f
+                && ReferenceEquals(rainFieldMap, cloudMap) && rainTable.Latest is { } current
+                && current.PrecipitatingTiles > 0 && rainWeather is { } weather
+                && current.IsCurrent(FarRainTable.Grid.Around(camera.X, camera.Z, frame.Width + 4),
+                    currentWorldEpoch(), FarRainTable.WeatherRevision.Read(weather), capi.World.Calendar.TotalDays))
+                field = current;
+
+            if (!capi.IsGamePaused) orderedWeatherClock = (orderedWeatherClock + Math.Max(dt, 0f)) % 4096.0;
+            if (field != null && capi.ElapsedMilliseconds >= nextOrderedWindSample)
+            {
+                Vec3d wind = capi.World.BlockAccessor.GetWindSpeedAt(player.Pos.XYZ);
+                orderedWind.X = (float)Math.Clamp(wind.X * 0.2, -0.6, 0.6);
+                orderedWind.Y = (float)Math.Clamp(wind.Z * 0.2, -0.6, 0.6);
+                nextOrderedWindSample = capi.ElapsedMilliseconds + 250;
+            }
+            DrawOrderedWeather(shader, primary, liquid, frame, field, camera,
+                attachedDepth == primary.DepthTextureId, ref submitted);
+            orderedWeatherStatus = field == null ? "drawing clouds" : "drawing clouds and precipitation";
+        }
+        catch (Exception e)
+        {
+            orderedWeatherFailed = true;
+            orderedWeatherStatus = "stopped after a render error, using the game's clouds";
+            capi.Logger.Warning("[Landscapes] ordered weather stopped: {0}", e.Message);
+        }
+        finally { timing.Leave(); }
+        return submitted;
+    }
+
+    static bool HasOrderedWeatherAttachments()
+    {
+        for (int i = 0; i < 6; i++)
+            if (GL.GetInteger((GetPName)((int)GetPName.DrawBuffer0 + i)) != (int)DrawBufferMode.ColorAttachment0 + i)
+                return false;
+        return true;
+    }
+
+    void DrawOrderedWeather(IShaderProgram shader, FrameBufferRef primary, FrameBufferRef liquid,
+        FarCloudShadows.Frame frame, FarRainTable.Result? field, Vec3d camera, bool detachSceneDepth, ref bool submitted)
+    {
+        var saved = LodGlStateGuard.Capture(rainStateApi,
+            LodGlStateMask.Program | LodGlStateMask.VertexArray | LodGlStateMask.Texture2DUnit0);
+        bool depthTest = GL.IsEnabled(EnableCap.DepthTest);
+        bool depthWrite = GL.GetBoolean(GetPName.DepthWritemask);
+        bool cull = GL.IsEnabled(EnableCap.CullFace);
+        int unpack = GL.GetInteger(GetPName.UnpackAlignment);
+        for (int i = 0; i < orderedWeatherTextures.Length; i++)
+        {
+            GL.ActiveTexture(TextureUnit.Texture0 + i);
+            orderedWeatherTextures[i] = GL.GetInteger(GetPName.TextureBinding2D);
+        }
+
+        bool depthDetached = false;
+        try
+        {
+            if (field != null && !ReferenceEquals(field, uploadedRain))
+            {
+                UploadRainTable(field);
+                uploadedRain = field;
+            }
+            if (rainVao == 0) rainVao = GL.GenVertexArray();
+            GL.BindVertexArray(rainVao);
+            GL.Disable(EnableCap.DepthTest);
+            GL.DepthMask(false);
+            GL.Disable(EnableCap.CullFace);
+            // The engine also attaches primary depth to this framebuffer. Avoid sampling an
+            // attached image during our fullscreen draw, then restore it for later renderers.
+            if (detachSceneDepth)
+            {
+                GL.FramebufferTexture2D(FramebufferTarget.DrawFramebuffer, FramebufferAttachment.DepthAttachment,
+                    TextureTarget.Texture2D, 0, 0);
+                depthDetached = true;
+            }
+            // Keep the engine's per-attachment blending and viewport intact.
+            shader.Use();
+            shader.UniformMatrix("invProjection", rainInvProjection);
+            shader.UniformMatrix("invView", rainInvView);
+            shader.Uniform("cameraY", (float)camera.Y);
+            orderedNoise.X = (float)RainWrap(camera.X, 8192.0);
+            orderedNoise.Y = (float)RainWrap(camera.Z, 8192.0);
+            shader.Uniform("cameraNoiseXZ", orderedNoise);
+            rainOriginXZ.X = field == null ? frame.OriginX : (float)(field.Grid.OriginTileX * (double)FarRainTable.TileBlocks - camera.X);
+            rainOriginXZ.Y = field == null ? frame.OriginZ : (float)(field.Grid.OriginTileZ * (double)FarRainTable.TileBlocks - camera.Z);
+            shader.Uniform("rainOrigin", rainOriginXZ);
+            shader.Uniform("rainTileBlocks", (float)FarRainTable.TileBlocks);
+            rainCloudOriginXZ.X = frame.OriginX;
+            rainCloudOriginXZ.Y = frame.OriginZ;
+            shader.Uniform("cloudOrigin", rainCloudOriginXZ);
+            shader.Uniform("cloudTileBlocks", frame.TileSize);
+            shader.Uniform("cloudLevel", frame.CloudLevel);
+            shader.Uniform("fallSeconds", (float)orderedWeatherClock);
+            shader.Uniform("windSlant", orderedWind);
+            shader.Uniform("rainTone", OrderedRainTone);
+            shader.Uniform("precipitationDensity", OrderedPrecipitationDensity);
+            shader.Uniform("hasWeather", field == null ? 0 : 1);
+            shader.BindTexture2D("sceneDepth", primary.DepthTextureId, 0);
+            shader.BindTexture2D("liquidDepth", liquid.DepthTextureId, 1);
+            shader.BindTexture2D("rainTable", field == null ? frame.TextureId : rainTableTexture, 2);
+            shader.BindTexture2D("cloudMap", frame.TextureId, 3);
+            shader.BindTexture2D("cloudColour", frame.ColourTextureId, 4);
+
+            ErrorCode before = GL.GetError();
+            if (before != ErrorCode.NoError) throw new InvalidOperationException("transparency setup: " + before);
+            GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
+            submitted = true;
+            ErrorCode after = GL.GetError();
+            if (after != ErrorCode.NoError) throw new InvalidOperationException("ordered cloud draw: " + after);
+        }
+        finally
+        {
+            if (ShaderProgramBase.CurrentShaderProgram == shader) shader.Stop();
+            if (depthDetached)
+                GL.FramebufferTexture2D(FramebufferTarget.DrawFramebuffer, FramebufferAttachment.DepthAttachment,
+                    TextureTarget.Texture2D, primary.DepthTextureId, 0);
+            if (depthTest) GL.Enable(EnableCap.DepthTest);
+            GL.DepthMask(depthWrite);
+            if (cull) GL.Enable(EnableCap.CullFace);
+            GL.PixelStore(PixelStoreParameter.UnpackAlignment, unpack);
+            for (int i = 0; i < orderedWeatherTextures.Length; i++)
+            {
+                GL.ActiveTexture(TextureUnit.Texture0 + i);
+                GL.BindTexture(TextureTarget.Texture2D, orderedWeatherTextures[i]);
+            }
+            if (!LodGlStateGuard.TryRestore(rainStateApi, saved, out string failure))
+                throw new InvalidOperationException(failure);
+        }
+    }
+}

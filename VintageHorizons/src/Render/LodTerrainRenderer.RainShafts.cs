@@ -39,10 +39,10 @@ public partial class LodTerrainRenderer
     readonly BlockPos rainSamplePos = new(0);
     System.Func<int, int, FarRainTable.Input>? readRainInput;
     FarRainTable.Result? uploadedRain;
+    FarRainTable.Result? displayedRain;
     internal FarRainTable.Result? WeatherField => rainTable.Latest;
-    internal bool RainFieldDisplayed => RainShaftsEnabled && !rainShaftsFailed
-        && (rainOffReason == null || WeatherField is { RainyTiles: 0 })
-        && ReferenceEquals(uploadedRain, WeatherField);
+    internal bool RainFieldDisplayed => !OrderedWeatherEnabled && RainShaftsEnabled && !rainShaftsFailed
+        && displayedRain != null && ReferenceEquals(displayedRain, WeatherField);
     static readonly System.Reflection.FieldInfo? WeatherRegionGate =
         AccessTools.Field(typeof(WeatherSystemBase), "weatherSimByMapRegionLock");
     object? weatherRegionGate;
@@ -55,6 +55,7 @@ public partial class LodTerrainRenderer
     {
         get
         {
+            if (OrderedWeatherEnabled) return "ordered clouds: " + (FarClouds.Enabled ? orderedWeatherStatus : "Far Clouds is off");
             if (rainShaftsFailed) return "rain columns stopped after an error this session (the client log says what)";
             if (!RainShaftsEnabled) return "rain columns off";
             if (rainOffReason != null) return $"rain columns on but not drawing: {rainOffReason}";
@@ -152,6 +153,7 @@ public partial class LodTerrainRenderer
         // A reload is a fresh chance.
         rainShaftsFailed = false;
         rainFieldFailed = false;
+        LoadOrderedWeatherShader();
         if (!rainShaderOk)
             capi.Logger.Error(
                 "[Landscapes] the rain column shader failed to compile; rain columns stay off and "
@@ -162,10 +164,12 @@ public partial class LodTerrainRenderer
     {
         rainStageRenderer = new BeforeStageRenderer(DrawRainShafts, RainShaftsAfterOitOrder, "rainshafts");
         capi.Event.RegisterRenderer(rainStageRenderer, EnumRenderStage.AfterOIT, "dodenslandscapes-rainshafts");
+        RegisterOrderedWeather();
     }
 
     void UnregisterRainShaftStage()
     {
+        UnregisterOrderedWeather();
         if (rainStageRenderer != null)
         {
             capi.Event.UnregisterRenderer(rainStageRenderer, EnumRenderStage.AfterOIT);
@@ -186,6 +190,7 @@ public partial class LodTerrainRenderer
         rainWeather = null;
         weatherRegionGate = null;
         uploadedRain = null;
+        displayedRain = null;
         rainTable.Reset();
     }
 
@@ -198,6 +203,7 @@ public partial class LodTerrainRenderer
 
     void DrawRainColumns()
     {
+        displayedRain = null;
         EntityPlayer? player = capi.World?.Player?.Entity;
         if (player == null)
         {
@@ -250,9 +256,8 @@ public partial class LodTerrainRenderer
             rainOffReason = "working out where it rains";
             return;
         }
-        if (!RainShaftsEnabled)
+        if (!RainShaftsEnabled || OrderedWeatherEnabled)
         {
-            uploadedRain = null;
             rainOffReason = "diagnostic is off";
             return;
         }
@@ -270,7 +275,7 @@ public partial class LodTerrainRenderer
         }
         if (current.RainyTiles == 0)
         {
-            uploadedRain = current; // An empty field is displayed without drawing any columns.
+            displayedRain = current; // An empty field is displayed without drawing any columns.
             rainOffReason = "no rain falls under the far clouds";
             return;
         }
@@ -341,6 +346,7 @@ public partial class LodTerrainRenderer
             GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
             p.Stop();
             rainOffReason = null;
+            displayedRain = current;
         }
         catch (Exception e)
         {
@@ -384,7 +390,7 @@ public partial class LodTerrainRenderer
         return wrapped < 0 ? wrapped + period : wrapped;
     }
 
-    /// <summary>Red is precipitation amount and green is the precomputed rain eligibility.</summary>
+    /// <summary>Red is precipitation amount and green is the type code, with ineligible cells coded dry.</summary>
     unsafe void UploadRainTable(FarRainTable.Result table)
     {
         GL.ActiveTexture(TextureUnit.Texture0);
