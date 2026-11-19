@@ -2,6 +2,7 @@ uniform float precipitationReach;
 uniform float farseerGroundReach;
 uniform vec2 farseerGroundOrigin;
 uniform usampler2D farseerGround;
+uniform vec4 precipitationHandoff; // Player-relative XZ origin, dry core radius, full-density radius.
 
 struct GroundWalk
 {
@@ -16,6 +17,22 @@ struct GroundWalk
 float precipitationDistance(vec2 direction, float blocks)
 {
     return blocks * inversesqrt(max(dot(direction, direction), 1e-12));
+}
+
+// Distance interval inside the local particle footprint at any altitude. An inverted
+// interval means the ray misses it, which also covers an offset third-person camera.
+vec2 localPrecipitationInterval(vec2 direction)
+{
+    vec2 centre = precipitationHandoff.xy;
+    float radius = precipitationHandoff.z;
+    float a = dot(direction, direction);
+    float c = dot(centre, centre) - radius * radius;
+    if (a < 1e-12) return c < 0.0 ? vec2(-1e30, 1e30) : vec2(1e30, -1e30);
+    float b = dot(direction, centre);
+    float discriminant = b * b - a * c;
+    if (discriminant <= 0.0) return vec2(1e30, -1e30);
+    float spread = sqrt(discriminant);
+    return vec2(b - spread, b + spread) / a;
 }
 
 GroundWalk startGroundWalk(vec2 direction)
@@ -89,4 +106,17 @@ bool nextPrecipitationSpan(inout GroundWalk walk, vec2 direction, float end, ino
     if (found) return true;
     from = cursor;
     return from < end;
+}
+
+bool nextDistantPrecipitationSpan(inout GroundWalk ground, vec2 direction, vec2 localInterval,
+    float end, inout float from, out float to)
+{
+    if (from < localInterval.x)
+    {
+        float beforeLocal = min(end, localInterval.x);
+        if (nextPrecipitationSpan(ground, direction, beforeLocal, from, to)) return true;
+        if (end <= localInterval.x) return false;
+    }
+    from = max(from, localInterval.y);
+    return nextPrecipitationSpan(ground, direction, end, from, to);
 }

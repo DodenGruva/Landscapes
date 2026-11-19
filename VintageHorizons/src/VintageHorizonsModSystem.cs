@@ -503,7 +503,7 @@ public partial class VintageHorizonsModSystem : ModSystem
             _ => "estimated climate"
         };
         double age = Math.Max(0, capi.ElapsedMilliseconds - field.SampledMs) / 1000d;
-        string column = renderer.RainFieldDisplayed ? (cell.DrawsRain ? "yes" : "no") : "field not displayed";
+        string column = renderer.RainFieldDisplayed ? (cell.DrawsRain ? "eligible, hidden near player" : "no") : "field not displayed";
         return text + $" Cell {location}, Y {cell.Y} ({height}): {cell.Amount:0.000} {cell.Type} "
             + $"({climate}, {(cell.TypeKnown ? "regional weather" : "type estimated")}), "
             + $"column {column}, sample {age:0.0}s old, worker {field.BuildMs:0.0}ms.";

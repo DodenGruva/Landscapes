@@ -67,9 +67,13 @@ void main()
         if (end > enter)
         {
             // Only liquid rain (255) gets a diagnostic column.
-            if (texelFetch(rainTable, cell, 0).g == 1.0)
+            vec2 cellOrigin = rainOrigin + vec2(cell) * rainTileBlocks;
+            vec2 nearest = clamp(precipitationHandoff.xy, cellOrigin, cellOrigin + rainTileBlocks);
+            vec2 fromPlayer = nearest - precipitationHandoff.xy;
+            if (dot(fromPlayer, fromPlayer) >= precipitationHandoff.z * precipitationHandoff.z
+                && texelFetch(rainTable, cell, 0).g == 1.0)
             {
-                vec2 centre = rainOrigin + (vec2(cell) + 0.5) * rainTileBlocks;
+                vec2 centre = cellOrigin + rainTileBlocks * 0.5;
                 ivec2 cloudCell = ivec2(floor((centre - cloudOrigin) / cloudTileBlocks));
                 if (all(greaterThanEqual(cloudCell, ivec2(0))) && all(lessThan(cloudCell, cloudSize)))
                 {

@@ -358,6 +358,7 @@ public partial class LodTerrainRenderer
             p.BindTexture2D("rainTable", rainTableTexture, 1);
             p.BindTexture2D("cloudMap", map.TextureId, 2);
             BindPrecipitationGround(p, columnsGroundSampler, cam, true);
+            BindPrecipitationHandoff(p, cam, player);
             GL.ActiveTexture(TextureUnit.Texture0);
             GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
             p.Stop();

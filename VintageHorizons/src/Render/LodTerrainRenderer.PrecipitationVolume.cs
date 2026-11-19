@@ -3,6 +3,7 @@ using FluffyClouds;
 using HarmonyLib;
 using OpenTK.Graphics.OpenGL4;
 using Vintagestory.API.Client;
+using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
 using Vintagestory.Client.NoObf;
 using VintageHorizons.Render;
@@ -187,7 +188,7 @@ public partial class LodTerrainRenderer
                 verifiedWeatherFramebuffer = target.FboId;
                 verifiedWeatherProgram = shader;
             }
-            DrawOrderedWeather(shader, primary, liquid, frame, field, camera, useBounds,
+            DrawOrderedWeather(shader, primary, liquid, frame, field, camera, player, useBounds,
                 attachedDepth == primary.DepthTextureId, ref submitted);
             orderedWeatherStatus = field == null ? "drawing clouds" : "drawing clouds and precipitation at half resolution";
             if (useBounds)
@@ -213,7 +214,8 @@ public partial class LodTerrainRenderer
     }
 
     void DrawOrderedWeather(IShaderProgram shader, FrameBufferRef primary, FrameBufferRef liquid,
-        FarCloudShadows.Frame frame, FarRainTable.Result? field, Vec3d camera, bool useBounds,
+        FarCloudShadows.Frame frame, FarRainTable.Result? field, Vec3d camera,
+        EntityPlayer player, bool useBounds,
         bool detachSceneDepth, ref bool submitted)
     {
         var saved = LodGlStateGuard.Capture(rainStateApi,
@@ -286,6 +288,7 @@ public partial class LodTerrainRenderer
                 shader.BindTexture2D("weatherBounds", weatherBoundsTexture, WeatherBoundsUnit);
             }
             BindPrecipitationGround(shader, useBounds ? skippingGroundSampler : orderedGroundSampler, camera, field != null);
+            BindPrecipitationHandoff(shader, camera, player);
 
             shader.Uniform("traceMode", 0);
             if (field != null)

@@ -160,6 +160,7 @@ class GL:
         self.uniform(program, 'cloudOrigin', (scene.relative_origin[0] + 5., scene.relative_origin[1] - 4.))
         self.uniform(program, 'cloudTileBlocks', 50.)
         self.uniform(program, 'cloudLevel', 250.)
+        self.uniform(program, 'precipitationHandoff', scene.handoff)
 
         depth_values = [component for y in range(height) for x in range(width)
                         for component in (scene.depth(x, y), 0., 0., 1.)]
@@ -235,6 +236,7 @@ class GL:
 class Scene:
     width, height, size = 320, 180, 16
     origin = (-350, -50)
+    handoff = (0., 0., 64., 128.)
     rain = {
         (5, 7): (0.3, 255), (6, 7): (0.02001, 255), (7, 7): (0.3, 128), (8, 8): (0.6, 64),
         (8, 7): (0.3, 255), (7, 8): (0.3, 255), (9, 11): (0.8, 255), (8, 6): (0.02, 0)
@@ -266,6 +268,12 @@ class Scene:
                 continue
             west = self.origin[0] + cell_x * 50.
             north = self.origin[1] + cell_z * 50.
+            player_x = self.camera[0] + self.handoff[0]
+            player_z = self.camera[2] + self.handoff[1]
+            dx = max(west - player_x, player_x - west - 50., 0.)
+            dz = max(north - player_z, player_z - north - 50., 0.)
+            if dx * dx + dz * dz < self.handoff[2] ** 2:
+                continue
             bounds = [(west, west + 50.), (0., self.base(cell_x, cell_z)), (north, north + 50.)]
             enter, leave = 0., endpoint
             for (low, high), camera, direction in zip(bounds, self.camera, ray):
@@ -301,7 +309,8 @@ class VolumeScene:
 
     def render(self, gl, program, *, camera=None, direction=1., pitch=0., clock=0., wind=(0.12, 0.07),
                terrain=2200., water=6000., width=161, height=91, outputs=1, has_weather=True,
-               trace_mode=0, half=None, reach=6000., ground=None, bounds=None):
+               trace_mode=0, half=None, reach=6000., ground=None, bounds=None,
+               handoff=(0., 0., 64., 128.)):
         camera = camera or self.camera
         gl.fn('UseProgram', None, C.c_uint)(program)
         c, s = math.cos(pitch), math.sin(pitch)
@@ -321,6 +330,7 @@ class VolumeScene:
             'cloudOrigin': (self.cloud_origin[0] - camera[0], self.cloud_origin[1] - camera[2]),
             'rainTileBlocks': 50., 'cloudTileBlocks': 50., 'cloudLevel': 250.,
             'fallSeconds': clock, 'windSlant': wind, 'rainTone': 0.35, 'precipitationDensity': 1.,
+            'precipitationHandoff': handoff,
         }.items():
             gl.uniform(program, name, value)
         gl.uniform(program, 'hasWeather', int(has_weather), integer=True)
@@ -650,6 +660,19 @@ def ordered_oit_checks(gl, vertex, fragment, direct_fragment, reference, compose
             assert not any(rendered), 'empty weather contributes to transparency'
         results[name] = dict(pixels=width * height, centre_opacities=centre_opacities, max_channel_error=max_error)
     results['half_resolution'] = half_volume_checks(gl, oit)
+    # The full-resolution centre lands between half-resolution taps. Flying directly above
+    # a wet cell should show just its cloud in both ordered programs after reconstruction.
+    local_cloud = {(14, 2): (1.0, *VolumeScene.default_cloud[1:])}
+    local_wet = VolumeScene({(14, 2): (0.9, VolumeScene.rain)}, local_cloud)
+    pose = dict(camera=(25, 385, 20), pitch=-math.pi / 2, width=163, height=93)
+    centre = (46 * 163 + 81) * 4
+    for name, shader in (('skipping', oit), ('direct', direct_oit)):
+        low = local_wet.render(gl, shader, trace_mode=1, **pose)[2]
+        wet = local_wet.render(gl, shader, outputs=6, trace_mode=2, half=low, **pose)[2]
+        dry = VolumeScene(clouds=local_cloud).render(gl, shader, outputs=6, **pose)[2]
+        assert dry[5][centre + 3] > 0.3
+        assert max(abs(a - b) for a, b in zip(wet[5][centre:centre + 4], dry[5][centre:centre + 4])) <= 0.001, name
+    results['overhead_handoff'] = 'cloud only in both ordered shaders'
     return results
 
 
@@ -765,7 +788,14 @@ def volume_checks(gl, shaders, destination, game_assets):
     assert alpha('terrain-occlusion', long_path, terrain=180.) == 0
     assert alpha('water-occlusion', long_path, water=180.) == 0
     near = alpha('near-handoff', VolumeScene(band(2, 3, 0.75, rain)))
-    assert 0 < near < alpha('mid-handoff', VolumeScene(band(5, 6, 0.75, rain)))
+    assert near == 0
+    approach = VolumeScene(band(3, 4, 0.75, rain))
+    assert 0 < alpha('mid-handoff', approach) < alpha('outside-handoff', approach, camera=(25, 180, -100))
+    assert alpha('flight-lead', approach, handoff=(0., 0., 104., 168.)) == 0
+    # A displaced camera can look through the player footprint and still see rain beyond it.
+    offset = (0., 150., 64., 128.)
+    assert alpha('through-handoff', VolumeScene(band(4, 5, 0.75, rain)), handoff=offset) == 0
+    assert alpha('beyond-handoff', VolumeScene(band(7, 8, 0.75, rain)), handoff=offset) > 0
 
     def over(front, back):
         return [a + (1.0 - front[3]) * b for a, b in zip(front, back)]
@@ -798,6 +828,12 @@ def volume_checks(gl, shaders, destination, game_assets):
         ('looking-down', -math.pi / 2, 385, True), ('looking-up', math.pi / 2, 95, False)
     ]:
         pose = dict(camera=(25, y, 20), pitch=pitch)
+        cloud = run(f'{name}-cloud', VolumeScene(clouds=cloud_cell), **pose)[0]
+        for kind in (rain, snow, hail):
+            local = run(f'{name}-local-{kind}', VolumeScene({cell: (0.9, kind)}, cloud_cell), **pose)[0]
+            compare(local, cloud)
+        # Follow the same ray with a detached camera outside the player's footprint.
+        pose['handoff'] = (-220., 0., 64., 128.)
         fall = run(f'{name}-fall', VolumeScene(precipitation_cell), **pose)[0]
         cloud = run(f'{name}-cloud', VolumeScene(clouds=cloud_cell), **pose)[0]
         together = run(name, VolumeScene(precipitation_cell, cloud_cell), **pose)[0]
@@ -877,7 +913,10 @@ def main():
                         data.extend((100, 108, 104))
                     else:
                         data.extend(round(value * 255.) for value in (red, green, blue))
-            assert sum(counts[1:]) > 0, ('Fixture never hit rain', name)
+            if name == 'inside':
+                assert sum(counts[1:]) == 0, 'diagnostic columns overlap the local player'
+            else:
+                assert sum(counts[1:]) > 0, ('Fixture never hit rain', name)
             report[name] = dict(clear=counts[0], bright_column=counts[1], dark_column=counts[2])
             png(args.out / f'{name}.png', w, h, data)
         assert report['foreground']['clear'] > report['outside']['clear'], 'Foreground failed to hide columns'

@@ -22,6 +22,9 @@ public static class FarRainChecks
         ParticleRule(c);
         PublishedField(c);
         Schedule(c);
+        c.Eq(64f, LodTerrainRenderer.LocalPrecipitationRadius(0, 0), "the standing handoff covers the vanilla rain square");
+        c.Eq(104f, LodTerrainRenderer.LocalPrecipitationRadius(0.3, -0.4),
+            "the handoff covers the engine's horizontal spawn lead while flying");
         ShaderWiring(c);
         GroundSamplerWiring(c);
         OrderedOitHook(c);
@@ -159,7 +162,7 @@ public static class FarRainChecks
         collect?.Invoke(new ShaderProgram(), ["\n" + asset, names]);
         var engineBindings = Regex.Matches(shared, "shader\\.Uniform\\(\"(\\w+)\"")
             .Select(match => match.Groups[1].Value).ToArray();
-        c.True(engineBindings.Length == 3 && engineBindings.All(names.Contains),
+        c.True(engineBindings.Length == 4 && engineBindings.All(names.Contains),
             "the game recognizes every ground uniform wired through its wrapper");
         c.True(asset.Contains("uniform usampler2D farseerGround;", StringComparison.Ordinal)
             && shared.Contains("GL.GetUniformLocation(native.ProgramId, \"farseerGround\")", StringComparison.Ordinal)

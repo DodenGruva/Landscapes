@@ -143,8 +143,7 @@ void integrateFall(inout vec4 result, float from, float to, vec3 ray,
     vec2 weather, vec3 litCloud, float base)
 {
     int kind = int(round(weather.g * 255.0));
-    if ((kind != Rain && kind != Snow && kind != Hail) || precipitationDensity <= 0.0 || to <= 36.0) return;
-    from = max(from, 36.0);
+    if ((kind != Rain && kind != Snow && kind != Hail) || precipitationDensity <= 0.0) return;
     vec3 neutral = vec3(dot(litCloud, vec3(0.299, 0.587, 0.114)));
     vec3 lit = mix(litCloud, neutral, 0.55);
     float strength = pow(weather.r, 0.72) * precipitationDensity;
@@ -161,7 +160,9 @@ void integrateFall(inout vec4 result, float from, float to, vec3 ray,
         float below = max(0.0, base - world.y);
         float underside = mix(0.6, 1.0, smoothstep(0.0, 10.0, below))
             * mix(1.0, 0.68, smoothstep(35.0, 200.0, below));
-        float handoff = smoothstep(36.0, 92.0, distance);
+        vec2 fromPlayer = point.xz - precipitationHandoff.xy;
+        float handoff = smoothstep(precipitationHandoff.z * precipitationHandoff.z,
+            precipitationHandoff.w * precipitationHandoff.w, dot(fromPlayer, fromPlayer));
         float detail = 1.0 - smoothstep(230.0, 750.0, distance);
         float extinction;
         vec3 colour;
@@ -198,7 +199,7 @@ void integrateFall(inout vec4 result, float from, float to, vec3 ray,
 }
 
 void integrateCell(inout vec4 result, float from, float to, vec3 ray,
-    vec2 weather, vec4 cloud, vec3 litCloud, inout GroundWalk ground)
+    vec2 weather, vec4 cloud, vec3 litCloud, inout GroundWalk ground, vec2 localInterval)
 {
     float base = cloudLevel + cloud.b * cloudTileBlocks;
     float top = cloudLevel + cloud.a * cloudTileBlocks;
@@ -219,7 +220,7 @@ void integrateCell(inout vec4 result, float from, float to, vec3 ray,
         float end;
         for (int i = 0; i < 5 && result.a < 0.995; i++)
         {
-            if (!nextPrecipitationSpan(ground, ray.xz, fallTo, fallFrom, end)) break;
+            if (!nextDistantPrecipitationSpan(ground, ray.xz, localInterval, fallTo, fallFrom, end)) break;
             integrateFall(result, fallFrom, end, ray, weather, litCloud, base);
             fallFrom = end;
         }
@@ -261,6 +262,7 @@ void traceVolume(vec4 viewEnd)
     GroundWalk ground = startGroundWalk(ray.xz);
     bool crossesWeather = hasWeather != 0 && weatherTo > weatherFrom
         && clipGrid(ray.xz, rainOrigin, vec2(weatherSize) * rainTileBlocks, weatherFrom, weatherTo);
+    vec2 localInterval = crossesWeather ? localPrecipitationInterval(ray.xz) : vec2(1e30, -1e30);
 #if USEOIT > 0 && VH_WEATHER_BOUNDS > 0
     vec4 bounds = texelFetch(weatherBounds, ivec2(0), 0);
     float cloudFrom = from, cloudTo = to;
@@ -269,6 +271,7 @@ void traceVolume(vec4 viewEnd)
             cloudLevel + bounds.y * cloudTileBlocks - cameraY, cloudFrom, cloudTo);
     float fallFrom = weatherFrom, fallTo = weatherTo;
     bool crossesFall = crossesWeather && bounds.w > 0.0
+        && !(weatherFrom >= localInterval.x && weatherTo <= localInterval.y)
         && clipAxis(ray.y, -cameraY, cloudLevel + bounds.z * cloudTileBlocks - cameraY, fallFrom, fallTo);
     if (!crossesCloud && !crossesFall) return;
     from = crossesCloud ? (crossesFall ? min(cloudFrom, fallFrom) : cloudFrom) : fallFrom;
@@ -328,7 +331,7 @@ void traceVolume(vec4 viewEnd)
             vec4 cloud = texelFetch(cloudMap, clouds.cell, 0);
             if (amount.g > 0.0 || cloud.r > 0.0)
                 integrateCell(outVolume, from, end, ray, amount, cloud,
-                    texelFetch(cloudColour, clouds.cell, 0).rgb, ground);
+                    texelFetch(cloudColour, clouds.cell, 0).rgb, ground, localInterval);
         }
         if (end >= to || outVolume.a >= 0.995) break;
         if (inWeather) advanceGrid(weather, end);
