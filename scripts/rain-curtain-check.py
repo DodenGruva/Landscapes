@@ -15,11 +15,15 @@ import struct
 import zlib
 
 FARSEER_GROUND_UNIT = 9
+WEATHER_TEXTURE_UNITS = dict(farseerGround=FARSEER_GROUND_UNIT, weatherGroups=10, weatherBounds=11)
 
 
 def weather_fragment(shaders, name):
-    include = (shaders.parent / 'shaderincludes/lodprecipitationground.fsh').read_text()
-    return (shaders / name).read_text().replace('#include lodprecipitationground.fsh', include)
+    def expand(source):
+        return re.sub(r'^#include (\S+)$',
+                      lambda m: expand((shaders.parent / 'shaderincludes' / m[1]).read_text()),
+                      source, flags=re.MULTILINE)
+    return expand((shaders / name).read_text())
 
 
 def ground_input(gl, program, camera, reach=6000., ground=None):
@@ -175,7 +179,7 @@ class GL:
         textures = []
         last_unit = 0
         for index, (name, w, h, data, *storage) in enumerate(inputs):
-            unit = FARSEER_GROUND_UNIT if name == 'farseerGround' else index
+            unit = WEATHER_TEXTURE_UNITS.get(name, index)
             last_unit = max(last_unit, unit)
             self.fn('ActiveTexture', None, C.c_uint)(0x84C0 + unit)
             if name == 'farseerGround' and data is None:
@@ -297,7 +301,7 @@ class VolumeScene:
 
     def render(self, gl, program, *, camera=None, direction=1., pitch=0., clock=0., wind=(0.12, 0.07),
                terrain=2200., water=6000., width=161, height=91, outputs=1, has_weather=True,
-               trace_mode=0, half=None, reach=6000., ground=None):
+               trace_mode=0, half=None, reach=6000., ground=None, bounds=None):
         camera = camera or self.camera
         gl.fn('UseProgram', None, C.c_uint)(program)
         c, s = math.cos(pitch), math.sin(pitch)
@@ -330,6 +334,11 @@ class VolumeScene:
                 opacity, base, top, colour = self.clouds.get((x, z), self.default_cloud)
                 clouds.extend((opacity, 0., (base - 250.) / 50., (top - 250.) / 50.))
                 colours.extend((*colour, 1.))
+        get_location = gl.fn('GetUniformLocation', C.c_int, C.c_uint, C.c_char_p)
+        if get_location(program, b'weatherBounds') >= 0:
+            if bounds is None:
+                bounds = self.render_bounds(gl, camera, clouds, weather, has_weather)
+                gl.fn('UseProgram', None, C.c_uint)(program)
         water_width, water_height = (width + 3) // 4, (height + 3) // 4
         if callable(terrain):
             depth_values = [component for y in range(height) for x in range(width)
@@ -347,9 +356,29 @@ class VolumeScene:
             inputs.extend((name, half_width, half_height, data)
                           for name, data in zip(('halfNear', 'halfMiddle', 'halfFar', 'halfDepth'), half))
         inputs.append(ground_input(gl, program, camera, reach, ground))
+        if bounds is not None:
+            inputs.extend(bounds)
         if trace_mode == 1:
             return gl.render_target(program, half_width, half_height, inputs, 4)
         return gl.render_target(program, width, height, inputs, outputs)
+
+    def render_bounds(self, gl, camera, clouds, weather, has_weather):
+        program = gl.weather_bounds_program
+        gl.fn('UseProgram', None, C.c_uint)(program)
+        gl.uniform(program, 'cloudOrigin', (self.cloud_origin[0] - camera[0], self.cloud_origin[1] - camera[2]))
+        gl.uniform(program, 'rainOrigin', (self.origin[0] - camera[0], self.origin[1] - camera[2]))
+        gl.uniform(program, 'cloudTileBlocks', 50.)
+        gl.uniform(program, 'rainTileBlocks', 50.)
+        gl.uniform(program, 'hasWeather', int(has_weather), integer=True)
+        gl.uniform(program, 'reduceBounds', 0, integer=True)
+        size = (self.size + 7) // 8
+        groups = gl.render_target(program, size, size, [
+            ('cloudMap', self.size, self.size, clouds),
+            ('rainTable', self.size, self.size, weather),
+        ])[2]
+        gl.uniform(program, 'reduceBounds', 1, integer=True)
+        global_bounds = gl.render_target(program, 1, 1, [('groupBounds', size, size, groups)])[2]
+        return [('weatherGroups', size, size, groups), ('weatherBounds', 1, 1, global_bounds)]
 
 
 def native_compositor(gl, game_assets, vertex):
@@ -561,23 +590,36 @@ def cloud_order_checks(gl, program, destination):
     return summary
 
 
-def ordered_oit_checks(gl, vertex, fragment, reference, compose):
+def ordered_oit_checks(gl, vertex, fragment, direct_fragment, reference, compose):
     """Run the actual engine compositor on all six outputs of the game shader variant."""
     oit = gl.program(vertex, fragment.replace('#version 330 core', '#version 330 core\n#define USEOIT 1', 1))
+    direct_oit = gl.program(vertex, direct_fragment.replace('#version 330 core', '#version 330 core\n#define USEOIT 1', 1))
     dry_clouds = {(x, z): (0.8, 150., 277., colour)
                   for x in range(11, 18)
                   for z, colour in ((2, (0.91, 0.71, 0.46)), (3, (0.26, 0.51, 0.84)), (6, (0.50, 0.62, 0.81)))}
     far_clouds = {(x, z): (0.47, 155., 257., colour)
                   for x in range(10, 20)
                   for z, colour in ((18, (0.79, 0.45, 0.41)), (21, (0.31, 0.73, 0.86)))}
+    class SparseScene(VolumeScene):
+        size = 33
+        cloud_origin = (-714.0, -109.0)
+
+    sparse = SparseScene(
+        VolumeScene.band(7, 8, 0.8, VolumeScene.rain, 13, 17)
+        | VolumeScene.band(23, 24, 0.8, VolumeScene.hail, 13, 17),
+        {(x, z): (0.52, 218., 294., colour) for x in range(13, 17)
+         for z, colour in ((6, (0.84, 0.72, 0.60)), (24, (0.50, 0.63, 0.82)))})
     results = {}
-    for name, scene, camera, has_weather in (
-        ('three-bins', VolumeScene(clouds=dry_clouds), (25, 180, 20), False),
+    for name, scene, camera, has_weather, direction in (
+        ('three-bins', VolumeScene(clouds=dry_clouds), (25, 180, 20), False, 1.),
         ('far-overlap-and-rain', VolumeScene(VolumeScene.band(12, 26, 0.75, VolumeScene.rain), far_clouds),
-         (25, 180, 0), True),
-        ('empty', VolumeScene(), (25, 180, 20), False),
+         (25, 180, 0), True, 1.),
+        ('sparse-forward', sparse, (25, 195, 0), True, 1.),
+        ('sparse-reverse', sparse, (25, 195, 1220), True, -1.),
+        ('empty', VolumeScene(), (25, 180, 20), False, 1.),
     ):
-        width, height, attachments = scene.render(gl, oit, outputs=6, camera=camera, has_weather=has_weather)
+        pose = dict(camera=camera, has_weather=has_weather, direction=direction)
+        width, height, attachments = scene.render(gl, oit, outputs=6, **pose)
         bins, reveal, glow, *accumulation = attachments
         gl.fn('UseProgram', None, C.c_uint)(compose)
         rendered = gl.render_target(compose, width, height, [
@@ -585,7 +627,7 @@ def ordered_oit_checks(gl, vertex, fragment, reference, compose):
             ('inGlow', width, height, glow),
             ('OITaccumulation', width, height, accumulation[0] + accumulation[1] + accumulation[2], 3),
         ])[2]
-        direct = scene.render(gl, reference, camera=camera, has_weather=has_weather)[2]
+        direct = scene.render(gl, reference, **pose)[2]
         max_error = 0.
         for offset in range(0, len(direct), 4):
             alpha = rendered[offset + 3]
@@ -598,6 +640,12 @@ def ordered_oit_checks(gl, vertex, fragment, reference, compose):
             assert min(centre_opacities) > 0.1, centre_opacities
         if name == 'far-overlap-and-rain':
             assert centre_opacities[2] > 0.8 and centre_opacities[0] == centre_opacities[1] == 0
+        if name.startswith('sparse'):
+            assert centre_opacities[2] > 0.1, (name, centre_opacities)
+            unbounded = scene.render(gl, direct_oit, outputs=6, **pose)[2]
+            for skipped, raw in zip(attachments[3:], unbounded[3:]):
+                delta = max(abs(a - b) for a, b in zip(skipped, raw))
+                assert delta <= 0.001, (name, 'ordered layer changed after skipping', delta)
         if name == 'empty':
             assert not any(rendered), 'empty weather contributes to transparency'
         results[name] = dict(pixels=width * height, centre_opacities=centre_opacities, max_channel_error=max_error)
@@ -674,6 +722,8 @@ def precipitation_ground_checks(gl, program):
 
 
 def volume_checks(gl, shaders, destination, game_assets):
+    gl.weather_bounds_program = gl.program((shaders / 'lodweatherbounds.vsh').read_text(),
+                                          (shaders / 'lodweatherbounds.fsh').read_text())
     vertex = (shaders / 'lodprecipitationvolume.vsh').read_text()
     fragment = weather_fragment(shaders, 'lodprecipitationvolume.fsh')
     program = gl.program(vertex, fragment)
@@ -780,7 +830,8 @@ def volume_checks(gl, shaders, destination, game_assets):
     report['cloud_ordering'] = cloud_order_checks(gl, program, destination)
     compose = native_compositor(gl, game_assets, vertex)
     report['stock_oit'] = probe_stock_oit(gl, game_assets, vertex, compose)
-    report['ordered_oit'] = ordered_oit_checks(gl, vertex, fragment, program, compose)
+    direct_fragment = weather_fragment(shaders, 'lodprecipitationdirect.fsh')
+    report['ordered_oit'] = ordered_oit_checks(gl, vertex, fragment, direct_fragment, program, compose)
     (destination / 'volume-results.json').write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report, indent=2))
 

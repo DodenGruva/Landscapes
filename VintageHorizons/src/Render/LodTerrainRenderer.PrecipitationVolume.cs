@@ -17,6 +17,8 @@ public partial class LodTerrainRenderer
     static MethodInfo? orderedWeatherTarget;
 
     IShaderProgram? orderedWeatherProgram;
+    IShaderProgram? skippingWeatherProgram, verifiedWeatherProgram;
+    int skippingGroundSampler = -1;
     string orderedWeatherStatus = "waiting for the first volumetric cloud pass";
     bool orderedWeatherFailed;
     int verifiedWeatherFramebuffer;
@@ -83,7 +85,10 @@ public partial class LodTerrainRenderer
             }
         }
         if (orderedWeatherProgram is IDisposable disposable) disposable.Dispose();
+        (skippingWeatherProgram as IDisposable)?.Dispose();
+        skippingWeatherProgram = verifiedWeatherProgram = null;
         orderedWeatherProgram = null;
+        ReleaseWeatherBounds();
         if (halfWeatherFramebuffer != 0) GL.DeleteFramebuffer(halfWeatherFramebuffer);
         halfWeatherFramebuffer = 0;
         foreach (int texture in halfWeatherTextures)
@@ -99,21 +104,24 @@ public partial class LodTerrainRenderer
     void LoadOrderedWeatherShader()
     {
         if (orderedWeatherProgram is IDisposable disposable) disposable.Dispose();
-        orderedWeatherProgram = NewTaaProgram("lodprecipitationvolume");
+        (skippingWeatherProgram as IDisposable)?.Dispose();
+        orderedWeatherProgram = NewTaaProgram("lodprecipitationdirect");
+        skippingWeatherProgram = NewTaaProgram("lodprecipitationvolume");
         orderedWeatherFailed = false;
         verifiedWeatherFramebuffer = 0;
+        verifiedWeatherProgram = null;
         orderedGroundSampler = orderedWeatherProgram.Compile() ? PrecipitationGroundSampler(orderedWeatherProgram) : -1;
-        if (orderedGroundSampler >= 0) return;
+        skippingGroundSampler = skippingWeatherProgram.Compile() ? PrecipitationGroundSampler(skippingWeatherProgram) : -1;
+        if (orderedGroundSampler >= 0 && skippingGroundSampler >= 0 && LoadWeatherBounds()) return;
         orderedWeatherStatus = "shader setup failed, using the game's clouds";
         orderedWeatherFailed = true;
-        capi.Logger.Warning("[Landscapes] the ordered cloud and precipitation shader or its ground sampler could not initialize.");
+        capi.Logger.Warning("[Landscapes] the ordered weather shaders could not initialize.");
     }
 
     bool TryDrawOrderedWeather(CloudRendererMap cloudMap, float dt)
     {
         if (!OrderedWeatherEnabled || !FarClouds.Enabled || orderedWeatherFailed) return false;
-        if (orderedWeatherProgram is not { LoadError: false, Disposed: false } shader
-            || !FarCloudShadows.Available || capi.World?.Player?.Entity is not { } player)
+        if (!FarCloudShadows.Available || capi.World?.Player?.Entity is not { } player)
             return false;
 
         bool submitted = false;
@@ -144,13 +152,6 @@ public partial class LodTerrainRenderer
                 orderedWeatherStatus = "waiting for the game's transparency pass";
                 return false;
             }
-            if (target.FboId != verifiedWeatherFramebuffer)
-            {
-                if (shader is not ShaderProgramBase native || GL.GetFragDataLocation(native.ProgramId, "volumeFar") != 5
-                    || !HasOrderedWeatherAttachments())
-                    throw new InvalidOperationException("the game's six-output transparency layout is unavailable");
-                verifiedWeatherFramebuffer = target.FboId;
-            }
             GL.GetFramebufferAttachmentParameter(FramebufferTarget.DrawFramebuffer, FramebufferAttachment.DepthAttachment,
                 FramebufferParameterName.FramebufferAttachmentObjectName, out int attachedDepth);
             double[] projection = capi.Render.PerspectiveProjectionMat;
@@ -175,9 +176,23 @@ public partial class LodTerrainRenderer
                 orderedWind.Y = (float)Math.Clamp(wind.Z * 0.2, -0.6, 0.6);
                 nextOrderedWindSample = capi.ElapsedMilliseconds + 250;
             }
-            DrawOrderedWeather(shader, primary, liquid, frame, field, camera,
+            bool useBounds = ShouldBuildWeatherBounds(field);
+            if ((useBounds ? skippingWeatherProgram : orderedWeatherProgram) is not { LoadError: false, Disposed: false } shader)
+                return false;
+            if (target.FboId != verifiedWeatherFramebuffer || !ReferenceEquals(shader, verifiedWeatherProgram))
+            {
+                if (shader is not ShaderProgramBase native || GL.GetFragDataLocation(native.ProgramId, "volumeFar") != 5
+                    || !HasOrderedWeatherAttachments())
+                    throw new InvalidOperationException("the game's six-output transparency layout is unavailable");
+                verifiedWeatherFramebuffer = target.FboId;
+                verifiedWeatherProgram = shader;
+            }
+            DrawOrderedWeather(shader, primary, liquid, frame, field, camera, useBounds,
                 attachedDepth == primary.DepthTextureId, ref submitted);
             orderedWeatherStatus = field == null ? "drawing clouds" : "drawing clouds and precipitation at half resolution";
+            if (useBounds)
+                orderedWeatherStatus = field == null ? "drawing clouds with empty-space skipping"
+                    : "drawing clouds and precipitation at half resolution with empty-space skipping";
         }
         catch (Exception e)
         {
@@ -198,7 +213,8 @@ public partial class LodTerrainRenderer
     }
 
     void DrawOrderedWeather(IShaderProgram shader, FrameBufferRef primary, FrameBufferRef liquid,
-        FarCloudShadows.Frame frame, FarRainTable.Result? field, Vec3d camera, bool detachSceneDepth, ref bool submitted)
+        FarCloudShadows.Frame frame, FarRainTable.Result? field, Vec3d camera, bool useBounds,
+        bool detachSceneDepth, ref bool submitted)
     {
         var saved = LodGlStateGuard.Capture(rainStateApi,
             LodGlStateMask.Program | LodGlStateMask.VertexArray | LodGlStateMask.Texture2DUnit0
@@ -208,6 +224,14 @@ public partial class LodTerrainRenderer
         bool cull = GL.IsEnabled(EnableCap.CullFace);
         int unpack = GL.GetInteger(GetPName.UnpackAlignment);
         var incomingGround = CapturePrecipitationGroundBinding();
+        int incomingGroups = 0, incomingBounds = 0;
+        if (useBounds)
+        {
+            GL.ActiveTexture(TextureUnit.Texture0 + WeatherGroupsUnit);
+            incomingGroups = GL.GetInteger(GetPName.TextureBinding2D);
+            GL.ActiveTexture(TextureUnit.Texture0 + WeatherBoundsUnit);
+            incomingBounds = GL.GetInteger(GetPName.TextureBinding2D);
+        }
         int textureCount = field == null ? 5 : orderedWeatherTextures.Length;
         for (int i = 0; i < textureCount; i++)
         {
@@ -228,6 +252,12 @@ public partial class LodTerrainRenderer
             GL.Disable(EnableCap.DepthTest);
             GL.DepthMask(false);
             GL.Disable(EnableCap.CullFace);
+            rainOriginXZ.X = field == null ? frame.OriginX : (float)(field.Grid.OriginTileX * (double)FarRainTable.TileBlocks - camera.X);
+            rainOriginXZ.Y = field == null ? frame.OriginZ : (float)(field.Grid.OriginTileZ * (double)FarRainTable.TileBlocks - camera.Z);
+            rainCloudOriginXZ.X = frame.OriginX;
+            rainCloudOriginXZ.Y = frame.OriginZ;
+            if (useBounds) DrawWeatherBounds(frame, field != null, saved.DrawFramebuffer);
+
             shader.Use();
             shader.UniformMatrix("invProjection", rainInvProjection);
             shader.UniformMatrix("invView", rainInvView);
@@ -235,12 +265,8 @@ public partial class LodTerrainRenderer
             orderedNoise.X = (float)RainWrap(camera.X, 8192.0);
             orderedNoise.Y = (float)RainWrap(camera.Z, 8192.0);
             shader.Uniform("cameraNoiseXZ", orderedNoise);
-            rainOriginXZ.X = field == null ? frame.OriginX : (float)(field.Grid.OriginTileX * (double)FarRainTable.TileBlocks - camera.X);
-            rainOriginXZ.Y = field == null ? frame.OriginZ : (float)(field.Grid.OriginTileZ * (double)FarRainTable.TileBlocks - camera.Z);
             shader.Uniform("rainOrigin", rainOriginXZ);
             shader.Uniform("rainTileBlocks", (float)FarRainTable.TileBlocks);
-            rainCloudOriginXZ.X = frame.OriginX;
-            rainCloudOriginXZ.Y = frame.OriginZ;
             shader.Uniform("cloudOrigin", rainCloudOriginXZ);
             shader.Uniform("cloudTileBlocks", frame.TileSize);
             shader.Uniform("cloudLevel", frame.CloudLevel);
@@ -254,7 +280,12 @@ public partial class LodTerrainRenderer
             shader.BindTexture2D("rainTable", field == null ? frame.TextureId : rainTableTexture, 2);
             shader.BindTexture2D("cloudMap", frame.TextureId, 3);
             shader.BindTexture2D("cloudColour", frame.ColourTextureId, 4);
-            BindPrecipitationGround(shader, orderedGroundSampler, camera, field != null);
+            if (useBounds)
+            {
+                shader.BindTexture2D("weatherGroups", weatherGroupsTexture, WeatherGroupsUnit);
+                shader.BindTexture2D("weatherBounds", weatherBoundsTexture, WeatherBoundsUnit);
+            }
+            BindPrecipitationGround(shader, useBounds ? skippingGroundSampler : orderedGroundSampler, camera, field != null);
 
             shader.Uniform("traceMode", 0);
             if (field != null)
@@ -291,6 +322,13 @@ public partial class LodTerrainRenderer
             if (cull) GL.Enable(EnableCap.CullFace);
             GL.PixelStore(PixelStoreParameter.UnpackAlignment, unpack);
             RestorePrecipitationGroundBinding(incomingGround);
+            if (useBounds)
+            {
+                GL.ActiveTexture(TextureUnit.Texture0 + WeatherGroupsUnit);
+                GL.BindTexture(TextureTarget.Texture2D, incomingGroups);
+                GL.ActiveTexture(TextureUnit.Texture0 + WeatherBoundsUnit);
+                GL.BindTexture(TextureTarget.Texture2D, incomingBounds);
+            }
             for (int i = 0; i < textureCount; i++)
             {
                 GL.ActiveTexture(TextureUnit.Texture0 + i);
