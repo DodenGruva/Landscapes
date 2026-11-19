@@ -1185,11 +1185,6 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         new("rain-density", "Rain density",
             "Saved rain density for the normal effect. The diagnostic columns are always solid. (.dlclouds raindensity)",
             400, look => look.RainDensity, (look, v) => look with { RainDensity = v }),
-        new("rain-clouds", "Rain clouds",
-            "Wherever it rains, the cloud above is built up to a thick, dark rain cloud: 100% the whole way, "
-            + "0% leaves the game's own clouds as they are. Applies near you too. Needs Far Clouds. "
-            + "(.dlclouds rainclouds)",
-            100, look => look.RainClouds, (look, v) => look with { RainClouds = v }),
         new("terrain-shadows", "Terrain shadows",
             "How dark distant ground gets where hills, mountains or forests stand between it and the sun. "
             + "They stay until the sun is nearly down, longest at sunrise and sunset, and fade under a cloud "
@@ -1202,8 +1197,25 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             100, look => look.SmallShadows, (look, v) => look with { SmallShadows = v }),
     };
 
-    /// <summary>The cloud group's dial rows are closer than other groups' so the status still fits.</summary>
-    const double CloudDialRowHeight = 38;
+    static readonly CloudDial[] StormCloudDials =
+    {
+        new("rain-clouds", "Storm clouds",
+            "Overall strength of the cloud added above rain, snow and hail. 0% leaves the game's clouds as they are. "
+            + "Needs Far Clouds. (.dlclouds rainclouds)",
+            100, look => look.RainClouds, (look, v) => look with { RainClouds = v }),
+        new("storm-darkening", "Storm darkening",
+            "How much the storm dims its cloud. At 100%, full-strength precipitation can dim it by up to 18%. "
+            + "(.dlclouds stormdarkening)",
+            100, look => look.StormDarkening, (look, v) => look with { StormDarkening = v }),
+        new("storm-coverage", "Storm coverage",
+            "How much the storm fills in thin or missing cloud cover. (.dlclouds stormcoverage)",
+            100, look => look.StormCoverage, (look, v) => look with { StormCoverage = v }),
+        new("storm-thickness", "Storm thickness",
+            "How much thickness and shape the storm adds to the cloud above it. (.dlclouds stormthickness)",
+            100, look => look.StormThickness, (look, v) => look with { StormThickness = v }),
+    };
+
+    const double CloudDialRowHeight = 34;
 
     /// <summary>
     /// Developer > Clouds (owner, 2026-11-17): the switches in two columns, the look's dials under
@@ -1224,21 +1236,32 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         y += 2 * RowHeight + 18;
         foreach (CloudDial dial in CloudDials)
         {
-            composer.AddStaticText(dial.Title, CairoFont.WhiteSmallishText(),
-                ElementBounds.Fixed(Margin, Y(y + 3), DialSliderX - Margin - 12, 26));
-            AddTip(composer, dial.Tip, CairoFont.WhiteSmallText(), 380,
-                ElementBounds.Fixed(Margin, Y(y - 2), DialSliderX - Margin - 12, 34), $"tip-{dial.Key}");
-            composer.AddSlider(value => OnCloudDialChanged(dial, value),
-                ElementBounds.Fixed(DialSliderX, Y(y), DialSliderWidth, 30), dial.Key);
-            composer.AddDynamicText(CloudDialLabel(dial), CairoFont.WhiteSmallText(),
-                ElementBounds.Fixed(DialSliderX + DialSliderWidth + 15, Y(y + 4), 110, 22), $"{dial.Key}-label");
+            ComposeCloudDial(composer, dial, y, Margin, DialSliderX, DialSliderWidth);
             y += CloudDialRowHeight;
         }
+        for (int i = 0; i < StormCloudDials.Length; i++)
+        {
+            double x = VintageHorizonsConfigLayout.ColumnX(i % 2);
+            ComposeCloudDial(composer, StormCloudDials[i], y + i / 2 * CloudDialRowHeight, x, x + 168, 165);
+        }
+        y += StormCloudDials.Length / 2 * CloudDialRowHeight;
 
         double statusY = y + 8;
         composer.AddStaticText(clouds.Status(), CairoFont.WhiteSmallText(),
             ElementBounds.Fixed(Margin, Y(statusY), Width - 2 * Margin,
                 VintageHorizonsConfigLayout.VersionY - 6 - statusY));
+    }
+
+    void ComposeCloudDial(GuiComposer composer, CloudDial dial, double y, double x, double sliderX, double sliderWidth)
+    {
+        composer.AddStaticText(dial.Title, CairoFont.WhiteSmallishText(),
+            ElementBounds.Fixed(x, Y(y + 3), sliderX - x - 12, 26));
+        AddTip(composer, dial.Tip, CairoFont.WhiteSmallText(), 380,
+            ElementBounds.Fixed(x, Y(y - 2), sliderX - x - 12, 34), $"tip-{dial.Key}");
+        composer.AddSlider(value => OnCloudDialChanged(dial, value),
+            ElementBounds.Fixed(sliderX, Y(y), sliderWidth, 30), dial.Key);
+        composer.AddDynamicText(CloudDialLabel(dial), CairoFont.WhiteSmallText(),
+            ElementBounds.Fixed(sliderX + sliderWidth + 10, Y(y + 4), 58, 22), $"{dial.Key}-label");
     }
 
     static int CloudDialPercent(CloudDial dial, CloudLook look) => (int)MathF.Round(dial.Read(look) * 100);
@@ -1267,6 +1290,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         activeComposer.GetSwitch("cloud-shadows").On = pendingCloudShadows;
         activeComposer.GetSwitch("rain-shafts").On = pendingRainShafts;
         SetDialValues(CloudDials);
+        SetDialValues(StormCloudDials);
     }
 
     void OnPlantDetailChanged(bool on)

@@ -320,6 +320,9 @@ public class VintageHorizonsConfig
     public float FarCloudsRainTone = Render.CloudLook.Default.RainTone;
     public float FarCloudsRainDensity = Render.CloudLook.Default.RainDensity;
     public float FarCloudsRainClouds = Render.CloudLook.Default.RainClouds;
+    public float FarCloudsStormCoverage = Render.CloudLook.Default.StormCoverage;
+    public float FarCloudsStormThickness = Render.CloudLook.Default.StormThickness;
+    public float FarCloudsStormDarkening = Render.CloudLook.Default.StormDarkening;
     public float TerrainShadows = Render.CloudLook.Default.TerrainShadows;
     public float SmallTerrainShadows = Render.CloudLook.Default.SmallShadows;
     public float HazeStrength = Render.CloudLook.Default.HazeStrength;
@@ -4019,7 +4022,8 @@ public partial class VintageHorizonsModSystem : ModSystem
 
     CloudLook ConfiguredCloudLook() => new CloudLook(config.FarCloudsShadowDepth, config.FarCloudsShadowSeamFade,
         config.FarCloudsRainTone, config.FarCloudsRainDensity, config.FarCloudsRainClouds, config.TerrainShadows,
-        config.SmallTerrainShadows, config.HazeStrength, config.HazeDistanceKm).Normalize();
+        config.SmallTerrainShadows, config.HazeStrength, config.HazeDistanceKm,
+        config.FarCloudsStormCoverage, config.FarCloudsStormThickness, config.FarCloudsStormDarkening).Normalize();
 
     /// <summary>Puts a cloud look in force at once, without saving it: the dials preview with this.</summary>
     void ApplyCloudLook(CloudLook look)
@@ -4027,7 +4031,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         look = look.Normalize();
         FarCloudShadows.Depth = look.ShadowDepth;
         FarCloudShadows.SeamFade = look.ShadowSeamFade;
-        RainClouds.Strength = look.RainClouds;
+        RainClouds.Apply(look);
         if (renderer == null) return;
         renderer.TerrainShadowStrength = look.TerrainShadows;
         renderer.SmallShadowShare = look.SmallShadows;
@@ -4045,6 +4049,9 @@ public partial class VintageHorizonsModSystem : ModSystem
         config.FarCloudsRainTone = look.RainTone;
         config.FarCloudsRainDensity = look.RainDensity;
         config.FarCloudsRainClouds = look.RainClouds;
+        config.FarCloudsStormCoverage = look.StormCoverage;
+        config.FarCloudsStormThickness = look.StormThickness;
+        config.FarCloudsStormDarkening = look.StormDarkening;
         config.TerrainShadows = look.TerrainShadows;
         config.SmallTerrainShadows = look.SmallShadows;
         config.HazeStrength = look.HazeStrength;
@@ -4054,9 +4061,11 @@ public partial class VintageHorizonsModSystem : ModSystem
 
     static string CloudLookText(CloudLook look) => string.Format(System.Globalization.CultureInfo.InvariantCulture,
         "cloud shadow depth {0:0.00}, shadow fade at the seam {1:0.00}, rain tone {2:0.00}, rain density {3:0.00}, "
-            + "rain clouds {4:0.00}, terrain shadows {5:0.00}, small terrain shadows {6:0.00}, haze {7:0.00} "
-            + "reaching two thirds at {8:0.0} km", look.ShadowDepth, look.ShadowSeamFade, look.RainTone, look.RainDensity,
-        look.RainClouds, look.TerrainShadows, look.SmallShadows, look.HazeStrength, look.HazeDistanceKm);
+            + "storm clouds {4:0.00}, coverage {5:0.00}, thickness {6:0.00}, darkening {7:0.00}, "
+            + "terrain shadows {8:0.00}, small terrain shadows {9:0.00}, haze {10:0.00} reaching two thirds at {11:0.0} km",
+        look.ShadowDepth, look.ShadowSeamFade, look.RainTone, look.RainDensity, look.RainClouds,
+        look.StormCoverage, look.StormThickness, look.StormDarkening, look.TerrainShadows, look.SmallShadows,
+        look.HazeStrength, look.HazeDistanceKm);
 
     LodWorldGenPreferences ConfiguredWorldGenPreferences()
     {
@@ -4942,7 +4951,11 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | shadows on|off | rain on|off | climate on|off | fill on|local|off "
                 + "(where the game has no weather: on follows the land's climate, local copies yours) | here (the rain where "
                 + "you stand, the game's against the far weather's; logged). Saved. The look, also on Developer > Clouds: "
-                + "shadowdepth 0-1 | seamfade 0-1 | raintone 0-1.5 | raindensity 0-4 | rainclouds 0-1 (how strongly rain builds a cloud above itself) | terrainshadows 0-1 (land and forests shading distant ground; 0 off) | smallshadows 0-1 (small hills and trees within level 0, as a share of that; 0 off) | haze 0-1 (distance haze at the horizon; 0 off) | hazedistance 0.5-16 (kilometres past vanilla to two thirds of it).")
+                + "shadowdepth 0-1 | seamfade 0-1 | raintone 0-1.5 | raindensity 0-4 | rainclouds 0-1 (storm cloud strength) "
+                + "| stormcoverage 0-1 | stormthickness 0-1 | stormdarkening 0-1 | terrainshadows 0-1 "
+                + "(land and forests shading distant ground; 0 off) | smallshadows 0-1 (small hills and trees within level 0, "
+                + "as a share of that; 0 off) | haze 0-1 (distance haze at the horizon; 0 off) "
+                + "| hazedistance 0.5-16 (kilometres past vanilla to two thirds of it).")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("value"),
                       capi.ChatCommands.Parsers.OptionalWord("fill"))
             .HandleWith(args =>
@@ -4953,7 +4966,9 @@ public partial class VintageHorizonsModSystem : ModSystem
                     && value != "haze" && value != "hazedistance"))
                     return TextCommandResult.Success("[Landscapes] " + CloudsStatus());
 
-                if (value is "shadowdepth" or "seamfade" or "raintone" or "raindensity" or "rainclouds" or "terrainshadows" or "smallshadows" or "haze" or "hazedistance")
+                if (value is "shadowdepth" or "seamfade" or "raintone" or "raindensity" or "rainclouds"
+                    or "stormcoverage" or "stormthickness" or "stormdarkening"
+                    or "terrainshadows" or "smallshadows" or "haze" or "hazedistance")
                 {
                     string number = args.Parsers[1].IsMissing ? "" : (string)args[1];
                     if (!TryParseSetting(number, out float dial))
@@ -4967,6 +4982,9 @@ public partial class VintageHorizonsModSystem : ModSystem
                         "raintone" => look with { RainTone = dial },
                         "raindensity" => look with { RainDensity = dial },
                         "rainclouds" => look with { RainClouds = dial },
+                        "stormcoverage" => look with { StormCoverage = dial },
+                        "stormthickness" => look with { StormThickness = dial },
+                        "stormdarkening" => look with { StormDarkening = dial },
                         "terrainshadows" => look with { TerrainShadows = dial },
                         "smallshadows" => look with { SmallShadows = dial },
                         "haze" => look with { HazeStrength = dial },

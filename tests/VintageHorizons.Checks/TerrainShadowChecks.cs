@@ -43,7 +43,7 @@ public static class TerrainShadowChecks
         string renderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render", "LodTerrainRenderer.cs"));
         foreach (string uniform in uniforms)
             c.True(renderer.Contains($"prog.Uniform(\"{uniform}\"", StringComparison.Ordinal), $"the frame uniforms hand over {uniform}");
-        CloudLook look = new CloudLook(0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.9f, 9f);
+        CloudLook look = new CloudLook(0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.9f, 9f, 0.2f, 0.3f, 0.4f);
         CloudLook cloudsReset = look.WithCloudDefaults(), hazeReset = look.WithHazeDefaults();
         c.True(cloudsReset.HazeStrength == 0.9f && cloudsReset.ShadowDepth == CloudLook.Default.ShadowDepth
                 && hazeReset.HazeStrength == CloudLook.Default.HazeStrength && hazeReset.ShadowDepth == 0.1f,

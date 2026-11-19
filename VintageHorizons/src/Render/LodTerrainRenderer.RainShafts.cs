@@ -33,6 +33,8 @@ public partial class LodTerrainRenderer
     int rainTableTexture, rainTableTextureWidth;
 
     readonly Vec2f rainOriginXZ = new(), rainCloudOriginXZ = new();
+    object? rainFieldMap;
+    bool rainFieldFailed;
     WeatherSystemClient? rainWeather;
     readonly BlockPos rainSamplePos = new(0);
     System.Func<int, int, FarRainTable.Input>? readRainInput;
@@ -149,6 +151,7 @@ public partial class LodTerrainRenderer
         rainShaderOk = rainShaftProg.Compile();
         // A reload is a fresh chance.
         rainShaftsFailed = false;
+        rainFieldFailed = false;
         if (!rainShaderOk)
             capi.Logger.Error(
                 "[Landscapes] the rain column shader failed to compile; rain columns stay off and "
@@ -173,6 +176,15 @@ public partial class LodTerrainRenderer
         if (rainVao != 0) GL.DeleteVertexArray(rainVao);
         rainVao = rainFramebuffer = rainTableTexture = rainTableTextureWidth = 0;
         rainAttachedColor = -1;
+        ResetRainField();
+    }
+
+    void ResetRainField()
+    {
+        RainClouds.ReleaseWeatherField(rainTable);
+        rainFieldMap = null;
+        rainWeather = null;
+        weatherRegionGate = null;
         uploadedRain = null;
         rainTable.Reset();
     }
@@ -186,28 +198,30 @@ public partial class LodTerrainRenderer
 
     void DrawRainColumns()
     {
-        if (rainShaftsFailed) return;
-        if (!rainShaderOk || rainShaftProg == null || rainShaftProg.LoadError)
-        {
-            rainOffReason = "its shader did not compile";
-            return;
-        }
-        FrameBufferRef? primary = PrimaryFrameBuffer();
         EntityPlayer? player = capi.World?.Player?.Entity;
-        if (primary == null || player == null)
+        if (player == null)
         {
+            if (rainFieldMap != null) ResetRainField();
             rainOffReason = "the game is not drawing a world";
             return;
         }
         IClientWorldAccessor world = capi.World!;
         Vec3d cam = player.CameraPos;
-        FarCloudShadows.Frame map = FarCloudShadows.ReadMap(capi, cam, out string? mapReason);
-        if (!map.On)
+        FarCloudShadows.Frame map = FarCloudShadows.ReadMap(capi, cam, out object? cloudMap, out string? mapReason);
+        if (!map.On || cloudMap == null)
         {
+            if (rainFieldMap != null) ResetRainField();
             rainOffReason = mapReason ?? "the game's cloud map is not available";
             return;
         }
 
+        if (rainFieldFailed) return;
+        if (!ReferenceEquals(rainFieldMap, cloudMap))
+        {
+            ResetRainField();
+            rainFieldMap = cloudMap;
+            RainClouds.UseWeatherField(cloudMap, rainTable);
+        }
         if (rainWeather == null)
         {
             rainWeather = capi.ModLoader.GetModSystem<WeatherSystemClient>();
@@ -216,16 +230,17 @@ public partial class LodTerrainRenderer
         }
         try
         {
+            // Include the edge cells the cloud tiles can drift into between wind rollovers.
             rainTable.Update(capi.ElapsedMilliseconds, currentWorldEpoch(),
-                FarRainTable.Grid.Around(cam.X, cam.Z, map.Width), rainWeather,
+                FarRainTable.Grid.Around(cam.X, cam.Z, map.Width + 4), rainWeather,
                 CloudClimateSnapshot.Current, world.Calendar.TotalDays, world.SeaLevel,
                 readRainInput ??= ReadRainInput);
         }
         catch (Exception e)
         {
-            rainTable.Reset();
-            uploadedRain = null;
-            rainShaftsFailed = true;
+            ResetRainField();
+            rainFieldFailed = true;
+            rainOffReason = "weather sampling stopped after an error";
             capi.Logger.Warning("[Landscapes] rain weather sampling stopped: {0}", e.Message);
             return;
         }
@@ -239,6 +254,18 @@ public partial class LodTerrainRenderer
         {
             uploadedRain = null;
             rainOffReason = "diagnostic is off";
+            return;
+        }
+        if (rainShaftsFailed) return;
+        if (!rainShaderOk || rainShaftProg == null || rainShaftProg.LoadError)
+        {
+            rainOffReason = "its shader did not compile";
+            return;
+        }
+        FrameBufferRef? primary = PrimaryFrameBuffer();
+        if (primary == null)
+        {
+            rainOffReason = "the game is not drawing a world";
             return;
         }
         if (current.RainyTiles == 0)

@@ -93,6 +93,12 @@ internal sealed class FarRainTable
             return index >= 0;
         }
 
+        internal float AmountAt(double x, double z)
+        {
+            int index = Grid.IndexAt(x, z);
+            return index < 0 ? 0f : cells[index].Amount;
+        }
+
         internal bool IsCurrent(Grid desired, long epoch, WeatherRevision weather, double days) =>
             Epoch == epoch && Grid.StillCovers(desired) && Weather == weather
             && Math.Abs(days - TotalDays) <= MaxCalendarDrift;

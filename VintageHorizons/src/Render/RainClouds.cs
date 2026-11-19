@@ -2,65 +2,56 @@ using System.Reflection;
 using FluffyClouds;
 using HarmonyLib;
 using Vintagestory.API.Common;
-using Vintagestory.API.MathTools;
-using Vintagestory.GameContent;
 using CloudTile = FluffyClouds.CloudTile;
 
 namespace VintageHorizons.Render;
 
 /// <summary>
-/// Rain has a cloud above it (0.5.3-dev.16; owner, 2026-11-17: "rain requires clouds; if the cloud
-/// map does not have clouds where it is actually raining, we need to put them there").
-///
-/// <para>The game gives each cloud tile a target thickness, opacity, brightness and flatness from
-/// the weather, then eases the tile toward it (<c>CloudRendererMap.UpdateCloudTilesOffThread</c>).
-/// Where it rains it only leans the tile toward its rain-cloud pattern by the tile's rain cloudiness
-/// (<c>lerpRainCloudOverlay</c>), so light rain could fall from a thin sheet. Rain at a tile is the
-/// game's own rule, rain cloudiness less one half (<c>WeatherSystemBase</c>'s climate event), held
-/// on every tile: the game's own near the player, the far-weather fill's beyond.</para>
-///
-/// <para>After the game's pass, every raining tile's targets get a floor: thick, nearly opaque,
-/// darker and not flat, scaled by <see cref="Strength"/> and by how hard it rains. The tile is
-/// then eased toward the raised target from where it stood before the pass, at the game's own
-/// speed, so a rain cloud builds and clears as smoothly as any other. Near tiles included (owner:
-/// "I'm okay changing some vanilla behavior to sensibly fit with our mod"). Only while Far Clouds
-/// is on; fails soft by name like the rest.</para>
+/// Adds source clouds above the shared precipitation field, with the game's own base cloud
+/// targets and easing. All precipitation types can build a cloud above their footprint.
 /// </summary>
 internal static class RainClouds
 {
     internal const string HarmonyId = FarClouds.HarmonyId + ".rainclouds";
     internal const string PassMethodName = "UpdateCloudTilesOffThread";
 
-    /// <summary>The floors at full strength and full rain, as shares of the game's 0-1 range.</summary>
     internal const float ThicknessFloor = 0.85f;
     internal const float OpaquenessFloor = 0.9f;
-    internal const float Darkening = 0.35f;
-
-    /// <summary>Rain this hard or harder gets the whole floor; lighter rain a share of it.</summary>
-    internal const float FullRain = 0.15f;
+    internal const float MaxDarkening = 0.18f;
 
     static readonly object gate = new();
     static Harmony? harmony;
     static MethodInfo? patched;
-    static AccessTools.FieldRef<CloudTile, float>? overlayRef;
+    static AccessTools.FieldRef<CloudRendererMap, double>? windXRef, windZRef;
+    static AccessTools.FieldRef<CloudRendererMap, object>? stateLockRef;
     static ILogger? logger;
 
-    static volatile float strength = CloudLook.Default.RainClouds;
+    static CloudLook look = CloudLook.Default;
+    static WeatherSource? source;
     static volatile bool failed;
     static int failLogged;
     static volatile int lastRaised = -1;
     static volatile float playerCover;
 
-    // The cloud thread's copy of each tile's values before the game's pass: thickness, opacity,
-    // brightness and flatness, four per tile. Only the thread running a pass touches it.
-    static short[] before = Array.Empty<short>();
+    // The engine runs the first pass on the main thread and later passes on its cloud thread.
+    [ThreadStatic] static short[]? before;
+
+    sealed record WeatherSource(object Map, FarRainTable Table);
+    internal readonly record struct Pass(FarRainTable.Result Field, CloudLook Look, double X, double Z, int Spacing);
 
     internal static bool Installed => Volatile.Read(ref patched) != null;
     internal static bool Failed => failed;
-    internal static float Strength { get => strength; set => strength = Math.Clamp(value, 0f, 1f); }
+    internal static void Apply(CloudLook value) => Volatile.Write(ref look, value);
 
-    /// <summary>Tiles the last pass gave a rain cloud; -1 before any pass ran it.</summary>
-    internal static int LastRaised => lastRaised;
+    internal static void UseWeatherField(object map, FarRainTable table) =>
+        Volatile.Write(ref source, new WeatherSource(map, table));
+
+    internal static void ReleaseWeatherField(FarRainTable table)
+    {
+        WeatherSource? current = Volatile.Read(ref source);
+        if (ReferenceEquals(current?.Table, table))
+            Interlocked.CompareExchange(ref source, null, current);
+    }
 
     /// <summary>
     /// How solid the cloud over the player's own tile is, 0-1, from the last pass: the game dims the
@@ -82,8 +73,10 @@ internal static class RainClouds
                 string? reason = null;
                 if (pass == null) reason = $"{PassMethodName}(int) is missing";
                 else if (AccessTools.Field(mapType, "Tiles")?.FieldType != typeof(CloudTile[])) reason = "CloudRendererMap.Tiles is missing";
-                else if (AccessTools.Field(typeof(CloudTile), "lerpRainCloudOverlay")?.FieldType != typeof(float))
-                    reason = "CloudTile.lerpRainCloudOverlay is missing";
+                else if (AccessTools.Field(mapType, "windOffsetX")?.FieldType != typeof(double)
+                    || AccessTools.Field(mapType, "windOffsetZ")?.FieldType != typeof(double)
+                    || AccessTools.Field(mapType, "cloudStateLock")?.FieldType != typeof(object))
+                    reason = "CloudRendererMap wind placement is missing";
                 if (reason != null)
                 {
                     NotAvailableReason = reason;
@@ -91,7 +84,9 @@ internal static class RainClouds
                         + "under the game's own clouds.", reason);
                     return;
                 }
-                overlayRef = AccessTools.FieldRefAccess<CloudTile, float>("lerpRainCloudOverlay");
+                windXRef = AccessTools.FieldRefAccess<CloudRendererMap, double>("windOffsetX");
+                windZRef = AccessTools.FieldRefAccess<CloudRendererMap, double>("windOffsetZ");
+                stateLockRef = AccessTools.FieldRefAccess<CloudRendererMap, object>("cloudStateLock");
                 harmony ??= new Harmony(HarmonyId);
                 harmony.Patch(pass!,
                     prefix: new HarmonyMethod(AccessTools.Method(typeof(RainClouds), nameof(BeforePass))),
@@ -121,19 +116,40 @@ internal static class RainClouds
             {
             }
             Volatile.Write(ref patched, null);
+            Volatile.Write(ref source, null);
             NotAvailableReason = "Far Clouds is not installed";
             lastRaised = -1;
+            playerCover = 0;
         }
     }
 
-    static bool Active => !failed && FarClouds.Enabled && strength > 0f;
-
-    internal static void BeforePass(CloudTile[] ___Tiles)
+    internal static void BeforePass(CloudRendererMap __instance, CloudTile[] ___Tiles, out Pass? __state)
     {
-        if (!Active || ___Tiles == null) return;
+        __state = null;
+        CloudLook settings = Volatile.Read(ref look);
+        WeatherSource? weather = Volatile.Read(ref source);
+        if (failed || !FarClouds.Enabled || settings.RainClouds <= 0f || ___Tiles == null
+            || weather == null || !ReferenceEquals(weather.Map, __instance) || weather.Table.Latest is not { } field)
+            return;
+
         try
         {
-            if (before.Length != ___Tiles.Length * 4) before = new short[___Tiles.Length * 4];
+            int spacing = __instance.CloudTileSize;
+            int width = __instance.CloudTileLength;
+            var next = __instance.offThreadState;
+            var committed = __instance.committedState;
+            double windX, windZ;
+            lock (stateLockRef!(__instance))
+            {
+                windX = windXRef!(__instance);
+                windZ = windZRef!(__instance);
+            }
+            __state = new(field, settings,
+                TileCentre(next.CenterTilePos.X, windX, next.WindTileOffsetX - committed.WindTileOffsetX, width, spacing),
+                TileCentre(next.CenterTilePos.Z, windZ, next.WindTileOffsetZ - committed.WindTileOffsetZ, width, spacing),
+                spacing);
+
+            if (before?.Length != ___Tiles.Length * 4) before = new short[___Tiles.Length * 4];
             for (int i = 0; i < ___Tiles.Length; i++)
             {
                 CloudTile t = ___Tiles[i];
@@ -146,36 +162,36 @@ internal static class RainClouds
         }
         catch (Exception e)
         {
+            __state = null;
             Fail(e);
         }
     }
 
-    internal static void AfterPass(CloudTile[] ___Tiles, int changeSpeed)
+    internal static void AfterPass(CloudTile[] ___Tiles, int changeSpeed, Pass? __state)
     {
-        if (!Active || ___Tiles == null || before.Length != ___Tiles.Length * 4) return;
+        if (!FarClouds.Enabled || ___Tiles == null) return;
         try
         {
-            float s = strength;
             int raised = 0;
             for (int i = 0; i < ___Tiles.Length; i++)
             {
                 CloudTile t = ___Tiles[i];
-                if (t.GridXOffset == 0 && t.GridZOffset == 0)
-                    playerCover = Cover(t.CloudOpaqueness, t.SelfThickness);
-                float share = s * Share(Precipitation(overlayRef!(t)));
-                if (share <= 0f) continue;
-                raised++;
-                int at = i * 4;
-                t.TargetThickness = Floor(t.TargetThickness, ThicknessFloor * share);
-                t.TargetCloudOpaquenes = Floor(t.TargetCloudOpaquenes, OpaquenessFloor * share);
-                t.TargetBrightnes = (short)(t.TargetBrightnes * (1f - Darkening * share));
-                t.TargetThinCloudMode = (short)(t.TargetThinCloudMode * (1f - share));
-                t.SelfThickness = Ease(t.TargetThickness, before[at], changeSpeed);
-                t.CloudOpaqueness = Ease(t.TargetCloudOpaquenes, before[at + 1], changeSpeed);
-                t.Brightness = Ease(t.TargetBrightnes, before[at + 2], changeSpeed);
-                t.ThinCloudMode = Ease(t.TargetThinCloudMode, before[at + 3], changeSpeed);
+                if (__state is { } pass)
+                {
+                    float amount = pass.Field.AmountAt(pass.X + t.GridXOffset * pass.Spacing,
+                        pass.Z + t.GridZOffset * pass.Spacing);
+                    if (amount > FarRainTable.DropletCutoff)
+                    {
+                        ApplyTargets(t, amount, pass.Look, before!.AsSpan(i * 4, 4), changeSpeed);
+                        raised++;
+                    }
+                }
+                // The shadow handoff reads the actual tile, even with storm enhancement disabled.
+                if (t.GridXOffset != 0 || t.GridZOffset != 0) continue;
+                playerCover = Cover(t.CloudOpaqueness, t.SelfThickness);
+                if (!__state.HasValue) break;
             }
-            lastRaised = raised;
+            lastRaised = __state.HasValue ? raised : -1;
         }
         catch (Exception e)
         {
@@ -183,12 +199,39 @@ internal static class RainClouds
         }
     }
 
-    /// <summary>The game's precipitation from a tile's rain cloudiness: what rises above half way.</summary>
-    internal static float Precipitation(float rainCloudOverlay) => Math.Clamp(rainCloudOverlay - 0.5f, 0f, 1f);
+    /// <summary>The world centre of the offset-zero tile in the cloud map this pass will publish.
+    /// On commit the game subtracts any whole wind tiles that the worker rolled into its state.</summary>
+    internal static double TileCentre(int centreTile, double wind, int windTilesOnCommit, int width, int spacing) =>
+        FarCloudShadows.GridOrigin(centreTile, wind - windTilesOnCommit * (double)spacing, width, spacing)
+        + (width / 2 + 0.5) * spacing;
 
-    /// <summary>How much of the rain-cloud floor a tile gets for its rain: none dry, all at <see cref="FullRain"/>.</summary>
-    internal static float Share(float precipitation) =>
-        precipitation <= 0f ? 0f : GameMath.SmoothStep(Math.Min(1f, precipitation / FullRain));
+    internal readonly record struct Response(float Thickness, float Coverage, float Darkening, float FlatteningReduction);
+
+    internal static Response ForAmount(float amount, CloudLook settings)
+    {
+        if (amount <= FarRainTable.DropletCutoff) return default;
+        float intensity = Math.Clamp((amount - FarRainTable.DropletCutoff) / (1f - FarRainTable.DropletCutoff), 0f, 1f);
+        float shape = MathF.Sqrt(intensity);
+        float thickness = settings.RainClouds * settings.StormThickness;
+        return new(
+            thickness * (0.20f + (ThicknessFloor - 0.20f) * shape),
+            settings.RainClouds * settings.StormCoverage * (0.50f + (OpaquenessFloor - 0.50f) * shape),
+            settings.RainClouds * settings.StormDarkening * MaxDarkening * intensity,
+            thickness * (0.55f + 0.45f * shape));
+    }
+
+    internal static void ApplyTargets(CloudTile tile, float amount, CloudLook settings, ReadOnlySpan<short> previous, int speed)
+    {
+        Response response = ForAmount(amount, settings);
+        tile.TargetThickness = Floor(tile.TargetThickness, response.Thickness);
+        tile.TargetCloudOpaquenes = Floor(tile.TargetCloudOpaquenes, response.Coverage);
+        tile.TargetBrightnes = (short)(tile.TargetBrightnes * (1f - response.Darkening));
+        tile.TargetThinCloudMode = (short)(tile.TargetThinCloudMode * (1f - response.FlatteningReduction));
+        tile.SelfThickness = Ease(tile.TargetThickness, previous[0], speed);
+        tile.CloudOpaqueness = Ease(tile.TargetCloudOpaquenes, previous[1], speed);
+        tile.Brightness = Ease(tile.TargetBrightnes, previous[2], speed);
+        tile.ThinCloudMode = Ease(tile.TargetThinCloudMode, previous[3], speed);
+    }
 
     /// <summary>A 0-32767 target raised to at least a 0-1 floor.</summary>
     internal static short Floor(short target, float floor) =>
@@ -226,8 +269,8 @@ internal static class RainClouds
     {
         if (!Installed) return $"rain clouds not available: {NotAvailableReason}";
         if (failed) return "rain clouds stopped after an error this session (the client log says what)";
-        if (strength <= 0f) return "rain clouds off";
+        if (!FarClouds.Enabled || Volatile.Read(ref look).RainClouds <= 0f) return "storm clouds off";
         int raised = lastRaised;
-        return raised < 0 ? "rain clouds on, no cloud pass yet" : $"rain clouds over {raised} raining tiles";
+        return raised < 0 ? "storm clouds waiting for the weather field" : $"storm clouds over {raised} precipitating tiles";
     }
 }

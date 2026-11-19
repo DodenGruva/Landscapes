@@ -165,8 +165,9 @@ internal static class FarCloudShadows
     /// The game's cloud map for rain shafts: placed exactly as for the shadows, but whether or not
     /// the shadows are switched on, and without touching their status. Off with the reason otherwise.
     /// </summary>
-    internal static Frame ReadMap(ICoreClientAPI capi, Vec3d camera, out string? reason)
+    internal static Frame ReadMap(ICoreClientAPI capi, Vec3d camera, out object? map, out string? reason)
     {
+        map = null;
         try
         {
             if (!FarClouds.Installed || !Available)
@@ -180,7 +181,7 @@ internal static class FarCloudShadows
                 return default;
             }
             cloudSystem ??= capi.ModLoader.GetModSystem(FarClouds.ModSystemTypeName);
-            object? map = FarClouds.MapOf(cloudSystem);
+            map = FarClouds.MapOf(cloudSystem);
             if (map == null)
             {
                 reason = "the game's cloud renderer has not started";
