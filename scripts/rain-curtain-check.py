@@ -149,7 +149,10 @@ class GL:
         for slot in range(outputs):
             # Engine OIT uses RGB8 binned revealage, R16F overall revealage and RGBA16F
             # accumulation layers. Re-uploading them after readback preserves that quantization.
-            storage = (0x8051, 0x822D, 0x881A, 0x881A, 0x881A, 0x881A)[slot] if outputs == 6 else 0x8814
+            if outputs == 6:
+                storage = (0x8051, 0x822D, 0x881A, 0x881A, 0x881A, 0x881A)[slot]
+            else:
+                storage = (0x881A, 0x881A, 0x881A, 0x822E)[slot] if outputs == 4 else 0x8814
             target = self.texture(width, height, internal_format=storage)
             textures.append(target)
             self.fn('FramebufferTexture2D', None, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_int)(
@@ -252,7 +255,8 @@ class VolumeScene:
         return {(x, z): (amount, kind) for z in range(first, last) for x in range(left, right)}
 
     def render(self, gl, program, *, camera=None, direction=1., pitch=0., clock=0., wind=(0.12, 0.07),
-               terrain=2200., water=6000., width=161, height=91, outputs=1, has_weather=True):
+               terrain=2200., water=6000., width=161, height=91, outputs=1, has_weather=True,
+               trace_mode=0, half=None):
         camera = camera or self.camera
         gl.fn('UseProgram', None, C.c_uint)(program)
         c, s = math.cos(pitch), math.sin(pitch)
@@ -275,6 +279,7 @@ class VolumeScene:
         }.items():
             gl.uniform(program, name, value)
         gl.uniform(program, 'hasWeather', int(has_weather), integer=True)
+        gl.uniform(program, 'traceMode', trace_mode, integer=True)
 
         weather, clouds, colours = [], [], []
         for z in range(self.size):
@@ -285,12 +290,24 @@ class VolumeScene:
                 clouds.extend((opacity, 0., (base - 250.) / 50., (top - 250.) / 50.))
                 colours.extend((*colour, 1.))
         water_width, water_height = (width + 3) // 4, (height + 3) // 4
-        return gl.render_target(program, width, height, [
-            ('sceneDepth', width, height, [depth(terrain), 0., 0., 1.] * (width * height)),
+        if callable(terrain):
+            depth_values = [component for y in range(height) for x in range(width)
+                            for component in (depth(terrain(x, y)), 0., 0., 1.)]
+        else:
+            depth_values = [depth(terrain), 0., 0., 1.] * (width * height)
+        inputs = [
+            ('sceneDepth', width, height, depth_values),
             ('liquidDepth', water_width, water_height, [depth(water), 0., 0., 1.] * (water_width * water_height)),
             ('rainTable', self.size, self.size, weather), ('cloudMap', self.size, self.size, clouds),
             ('cloudColour', self.size, self.size, colours),
-        ], outputs)
+        ]
+        half_width, half_height = (width + 1) // 2, (height + 1) // 2
+        if trace_mode == 2:
+            inputs.extend((name, half_width, half_height, data)
+                          for name, data in zip(('halfNear', 'halfMiddle', 'halfFar', 'halfDepth'), half))
+        if trace_mode == 1:
+            return gl.render_target(program, half_width, half_height, inputs, 4)
+        return gl.render_target(program, width, height, inputs, outputs)
 
 
 def native_compositor(gl, game_assets, vertex):
@@ -542,7 +559,44 @@ def ordered_oit_checks(gl, vertex, fragment, reference, compose):
         if name == 'empty':
             assert not any(rendered), 'empty weather contributes to transparency'
         results[name] = dict(pixels=width * height, centre_opacities=centre_opacities, max_channel_error=max_error)
+    results['half_resolution'] = half_volume_checks(gl, oit)
     return results
+
+
+def half_volume_checks(gl, oit):
+    # A one-pixel foreground ridge falls between the low-res taps, with both wet and
+    # cloud-on-cloud edges over the sky around it.
+    width, height = 163, 93
+    scene = VolumeScene(
+        VolumeScene.band(5, 15, 0.65, VolumeScene.rain, 9, 15)
+        | VolumeScene.band(7, 21, 0.76, VolumeScene.snow, 15, 20),
+        {(x, z): (0.88, bottom, bottom + 78, colour) for x, a, b, bottom, colour in
+         [(x, 5, 8, 220, (0.94, 0.87, 0.63)) for x in range(12, 16)]
+         + [(x, 12, 16, 240, (0.55, 0.63, 0.84)) for x in range(14, 21)]
+         for z in range(a, b)})
+    pose = dict(width=width, height=height, terrain=lambda x, y: 65. if x == 81 or y < 21 + x // 8 else 2100.)
+    full = scene.render(gl, oit, outputs=6, **pose)[2]
+    low = scene.render(gl, oit, trace_mode=1, **pose)[2]
+    resolved = scene.render(gl, oit, outputs=6, trace_mode=2, half=low, **pose)[2]
+    full_alpha = [1 - v for v in full[1][0::4]]
+    resolved_alpha = [1 - v for v in resolved[1][0::4]]
+    errors = [abs(a - b) for a, b in zip(full_alpha, resolved_alpha)]
+    ridge = [y * width + 81 for y in range(height)]
+    assert max(resolved_alpha[pixel] for pixel in ridge) == 0
+    assert max(full_alpha[pixel] for pixel in ridge) == 0
+    # On the even/even taps the result is from the same ray as the reference.
+    anchors = [y * width + x for y in range(0, height, 2) for x in range(0, width, 2)]
+    assert max(errors[pixel] for pixel in anchors) <= 0.001
+    assert max(errors) < 0.12 and sum(errors) / len(errors) < 0.008
+    # Compare the ordered premultiplied colours independently of overall revealage.
+    colour_errors = [abs(a - b) for ref, fast in zip(full[3:], resolved[3:])
+                     for i, (a, b) in enumerate(zip(ref, fast)) if i % 4 != 3]
+    assert max(colour_errors) < 0.12 and sum(colour_errors) / len(colour_errors) < 0.008
+    changed = sum(1 for a, b in zip(full_alpha, resolved_alpha) if a != b)
+    assert changed > 100, 'reconstruction did not exercise the half-resolution samples'
+    return dict(width=width, height=height, clear_ridge_pixels=len(ridge),
+                mean_alpha_error=sum(errors) / len(errors), max_alpha_error=max(errors),
+                max_ordered_colour_error=max(colour_errors), reused_pixels_changed=changed)
 
 
 def volume_checks(gl, shaders, destination, game_assets):

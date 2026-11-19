@@ -24,8 +24,15 @@ public partial class LodTerrainRenderer
     long nextOrderedWindSample;
     readonly Vec2f orderedWind = new();
     readonly Vec2f orderedNoise = new();
-    readonly int[] orderedWeatherTextures = new int[5];
+    readonly int[] orderedWeatherTextures = new int[9];
     readonly float[] orderedProjection = new float[16];
+    readonly int[] halfWeatherTextures = new int[4];
+    readonly bool[] orderedBlendEnabled = new bool[4];
+    int halfWeatherFramebuffer, halfWeatherWidth, halfWeatherHeight;
+    static readonly string[] HalfWeatherSamplers = ["halfNear", "halfMiddle", "halfFar", "halfDepth"];
+    static readonly DrawBuffersEnum[] HalfWeatherAttachments =
+        [DrawBuffersEnum.ColorAttachment0, DrawBuffersEnum.ColorAttachment1,
+         DrawBuffersEnum.ColorAttachment2, DrawBuffersEnum.ColorAttachment3];
 
     internal bool OrderedWeatherEnabled { get; set; } = true;
     internal float OrderedRainTone { get; set; } = CloudLook.Default.RainTone;
@@ -77,6 +84,12 @@ public partial class LodTerrainRenderer
         }
         if (orderedWeatherProgram is IDisposable disposable) disposable.Dispose();
         orderedWeatherProgram = null;
+        if (halfWeatherFramebuffer != 0) GL.DeleteFramebuffer(halfWeatherFramebuffer);
+        halfWeatherFramebuffer = 0;
+        foreach (int texture in halfWeatherTextures)
+            if (texture != 0) GL.DeleteTexture(texture);
+        Array.Clear(halfWeatherTextures);
+        halfWeatherWidth = halfWeatherHeight = 0;
     }
 
     // Harmony runs the stock cloud draw unless the ordered pass claimed this frame.
@@ -163,7 +176,7 @@ public partial class LodTerrainRenderer
             }
             DrawOrderedWeather(shader, primary, liquid, frame, field, camera,
                 attachedDepth == primary.DepthTextureId, ref submitted);
-            orderedWeatherStatus = field == null ? "drawing clouds" : "drawing clouds and precipitation";
+            orderedWeatherStatus = field == null ? "drawing clouds" : "drawing clouds and precipitation at half resolution";
         }
         catch (Exception e)
         {
@@ -187,12 +200,14 @@ public partial class LodTerrainRenderer
         FarCloudShadows.Frame frame, FarRainTable.Result? field, Vec3d camera, bool detachSceneDepth, ref bool submitted)
     {
         var saved = LodGlStateGuard.Capture(rainStateApi,
-            LodGlStateMask.Program | LodGlStateMask.VertexArray | LodGlStateMask.Texture2DUnit0);
+            LodGlStateMask.Program | LodGlStateMask.VertexArray | LodGlStateMask.Texture2DUnit0
+            | LodGlStateMask.Framebuffers);
         bool depthTest = GL.IsEnabled(EnableCap.DepthTest);
         bool depthWrite = GL.GetBoolean(GetPName.DepthWritemask);
         bool cull = GL.IsEnabled(EnableCap.CullFace);
         int unpack = GL.GetInteger(GetPName.UnpackAlignment);
-        for (int i = 0; i < orderedWeatherTextures.Length; i++)
+        int textureCount = field == null ? 5 : orderedWeatherTextures.Length;
+        for (int i = 0; i < textureCount; i++)
         {
             GL.ActiveTexture(TextureUnit.Texture0 + i);
             orderedWeatherTextures[i] = GL.GetInteger(GetPName.TextureBinding2D);
@@ -211,15 +226,6 @@ public partial class LodTerrainRenderer
             GL.Disable(EnableCap.DepthTest);
             GL.DepthMask(false);
             GL.Disable(EnableCap.CullFace);
-            // The engine also attaches primary depth to this framebuffer. Avoid sampling an
-            // attached image during our fullscreen draw, then restore it for later renderers.
-            if (detachSceneDepth)
-            {
-                GL.FramebufferTexture2D(FramebufferTarget.DrawFramebuffer, FramebufferAttachment.DepthAttachment,
-                    TextureTarget.Texture2D, 0, 0);
-                depthDetached = true;
-            }
-            // Keep the engine's per-attachment blending and viewport intact.
             shader.Use();
             shader.UniformMatrix("invProjection", rainInvProjection);
             shader.UniformMatrix("invView", rainInvView);
@@ -247,6 +253,23 @@ public partial class LodTerrainRenderer
             shader.BindTexture2D("cloudMap", frame.TextureId, 3);
             shader.BindTexture2D("cloudColour", frame.ColourTextureId, 4);
 
+            shader.Uniform("traceMode", 0);
+            if (field != null)
+            {
+                TraceOrderedWeatherHalf(shader, primary.Width, primary.Height, frame.TextureId, saved.DrawFramebuffer);
+                shader.Uniform("traceMode", 2);
+                for (int i = 0; i < halfWeatherTextures.Length; i++)
+                    shader.BindTexture2D(HalfWeatherSamplers[i], halfWeatherTextures[i], 5 + i);
+            }
+
+            // The engine also attaches primary depth to this framebuffer. Avoid sampling an
+            // attached image during our fullscreen draw, then restore it for later renderers.
+            if (detachSceneDepth)
+            {
+                GL.FramebufferTexture2D(FramebufferTarget.DrawFramebuffer, FramebufferAttachment.DepthAttachment,
+                    TextureTarget.Texture2D, 0, 0);
+                depthDetached = true;
+            }
             ErrorCode before = GL.GetError();
             if (before != ErrorCode.NoError) throw new InvalidOperationException("transparency setup: " + before);
             GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
@@ -264,7 +287,7 @@ public partial class LodTerrainRenderer
             GL.DepthMask(depthWrite);
             if (cull) GL.Enable(EnableCap.CullFace);
             GL.PixelStore(PixelStoreParameter.UnpackAlignment, unpack);
-            for (int i = 0; i < orderedWeatherTextures.Length; i++)
+            for (int i = 0; i < textureCount; i++)
             {
                 GL.ActiveTexture(TextureUnit.Texture0 + i);
                 GL.BindTexture(TextureTarget.Texture2D, orderedWeatherTextures[i]);
@@ -272,5 +295,64 @@ public partial class LodTerrainRenderer
             if (!LodGlStateGuard.TryRestore(rainStateApi, saved, out string failure))
                 throw new InvalidOperationException(failure);
         }
+    }
+
+    void TraceOrderedWeatherHalf(IShaderProgram shader, int width, int height, int safeTexture, int engineFramebuffer)
+    {
+        GL.GetInteger(GetPName.Viewport, rainViewport);
+        bool scissor = GL.IsEnabled(EnableCap.ScissorTest);
+        for (int i = 0; i < orderedBlendEnabled.Length; i++)
+            orderedBlendEnabled[i] = GL.IsEnabled(IndexedEnableCap.Blend, i);
+        try
+        {
+            int halfWidth = (width + 1) / 2, halfHeight = (height + 1) / 2;
+            BindHalfWeatherFramebuffer(halfWidth, halfHeight);
+            for (int i = 0; i < orderedBlendEnabled.Length; i++)
+                GL.Disable(IndexedEnableCap.Blend, i);
+            if (scissor) GL.Disable(EnableCap.ScissorTest);
+            GL.Viewport(0, 0, halfWidth, halfHeight);
+            shader.Uniform("traceMode", 1);
+            for (int i = 0; i < halfWeatherTextures.Length; i++)
+                shader.BindTexture2D(HalfWeatherSamplers[i], safeTexture, 5 + i);
+            GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
+            ErrorCode error = GL.GetError();
+            if (error != ErrorCode.NoError) throw new InvalidOperationException("half-resolution cloud draw: " + error);
+        }
+        finally
+        {
+            GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer, engineFramebuffer);
+            GL.Viewport(rainViewport[0], rainViewport[1], rainViewport[2], rainViewport[3]);
+            if (scissor) GL.Enable(EnableCap.ScissorTest);
+            for (int i = 0; i < orderedBlendEnabled.Length; i++)
+                if (orderedBlendEnabled[i]) GL.Enable(IndexedEnableCap.Blend, i);
+        }
+    }
+
+    void BindHalfWeatherFramebuffer(int width, int height)
+    {
+        if (halfWeatherFramebuffer == 0) halfWeatherFramebuffer = GL.GenFramebuffer();
+        if (halfWeatherFramebuffer == 0) throw new InvalidOperationException("could not create weather framebuffer");
+        GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer, halfWeatherFramebuffer);
+        if (width == halfWeatherWidth && height == halfWeatherHeight) return;
+        GL.ActiveTexture(TextureUnit.Texture8);
+        for (int i = 0; i < halfWeatherTextures.Length; i++)
+        {
+            if (halfWeatherTextures[i] == 0) halfWeatherTextures[i] = GL.GenTexture();
+            if (halfWeatherTextures[i] == 0) throw new InvalidOperationException("could not create weather texture");
+            GL.BindTexture(TextureTarget.Texture2D, halfWeatherTextures[i]);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+            bool depth = i == 3;
+            GL.TexImage2D(TextureTarget.Texture2D, 0, depth ? PixelInternalFormat.R32f : PixelInternalFormat.Rgba16f,
+                width, height, 0, depth ? PixelFormat.Red : PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+            GL.FramebufferTexture2D(FramebufferTarget.DrawFramebuffer,
+                (FramebufferAttachment)((int)FramebufferAttachment.ColorAttachment0 + i),
+                TextureTarget.Texture2D, halfWeatherTextures[i], 0);
+        }
+        GL.DrawBuffers(HalfWeatherAttachments.Length, HalfWeatherAttachments);
+        if (GL.CheckFramebufferStatus(FramebufferTarget.DrawFramebuffer) != FramebufferErrorCode.FramebufferComplete)
+            throw new InvalidOperationException("half-resolution weather framebuffer incomplete");
+        halfWeatherWidth = width;
+        halfWeatherHeight = height;
     }
 }

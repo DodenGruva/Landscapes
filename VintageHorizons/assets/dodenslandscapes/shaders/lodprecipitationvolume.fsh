@@ -31,6 +31,12 @@ layout(location = 4) out vec4 volumeMiddle;
 layout(location = 5) out vec4 volumeFar;
 vec4 volumeBins[3];
 vec4 outVolume;
+uniform int traceMode; // 0 full resolution, 1 trace to half resolution, 2 resolve
+uniform sampler2D halfNear;
+uniform sampler2D halfMiddle;
+uniform sampler2D halfFar;
+uniform sampler2D halfDepth;
+float viewStop;
 #else
 layout(location = 0) out vec4 outVolume;
 #endif
@@ -116,17 +122,6 @@ float worldNoise(vec3 p, ivec3 size)
     return mix(mix(a, b, f.z), mix(c, d, f.z), f.y);
 }
 
-float fallingGrains(vec3 p, ivec3 size, float radius)
-{
-    vec3 scaled = p / vec3(size);
-    ivec3 cell = ivec3(floor(scaled));
-    ivec3 period = 8192 / size;
-    vec3 centre = vec3(cellHash(cell, period), cellHash(cell + ivec3(37, 11, 3), period),
-                       cellHash(cell + ivec3(13, 17, 29), period));
-    float d = length(fract(scaled) - mix(vec3(0.22), vec3(0.78), centre));
-    return 1.0 - smoothstep(radius * 0.4, radius, d);
-}
-
 void composite(inout vec4 result, vec3 colour, float opticalDepth, float distance)
 {
     float alpha = 1.0 - exp(-opticalDepth);
@@ -179,21 +174,18 @@ void integrateFall(inout vec4 result, float from, float to, vec3 ray,
         else if (kind == Snow)
         {
             world.xz += windSlant * world.y * 2.5;
-            world.x += 6.0 * sin((world.y + fallSeconds * 10.0) * (6.2831853 / 64.0));
+            world.y += fallSeconds * 6.0;
             float billow = worldNoise(world, ivec3(64, 64, 64));
-            float flake = detail > 0.0 ? fallingGrains(world + vec3(0.0, fallSeconds * 6.0, 0.0),
-                ivec3(16, 16, 16), 0.21) * detail : 0.0;
-            extinction = 0.0038 * (0.43 + 0.49 * billow + 2.6 * flake);
-            colour = lit * mix(0.92, 1.40, flake);
+            extinction = 0.0038 * (0.43 + 0.49 * billow);
+            colour = lit * (0.85 + 0.15 * billow);
         }
         else
         {
             world.xz += windSlant * world.y * 0.6;
-            float pockets = worldNoise(world, ivec3(64, 128, 64));
-            float pellet = detail > 0.0 ? fallingGrains(world + vec3(0.0, fallSeconds * 30.0, 0.0),
-                ivec3(8, 16, 8), 0.15) * detail : 0.0;
-            extinction = 0.0021 * (0.36 + 0.60 * pockets + 6.0 * pellet);
-            colour = lit * mix(0.66, 1.55, pellet);
+            world.y += fallSeconds * 30.0;
+            float pockets = smoothstep(0.30, 0.75, worldNoise(world, ivec3(32, 64, 32)));
+            extinction = 0.0021 * (0.28 + 0.76 * pockets);
+            colour = lit * (0.58 + 0.18 * pockets);
         }
 
         composite(result, colour, extinction * strength * underside * handoff * stepSize, distance);
@@ -222,16 +214,22 @@ void integrateCell(inout vec4 result, float from, float to, vec3 ray,
     if (ray.y >= 0.0 && cloudDepth > 0.0) composite(result, litCloud, cloudDepth, cloudDistance);
 }
 
-void traceVolume()
+vec4 depthPoint(ivec2 pixel)
 {
-    ivec2 pixel = ivec2(gl_FragCoord.xy);
     ivec2 sceneSize = textureSize(sceneDepth, 0);
-    vec2 uv = gl_FragCoord.xy / vec2(sceneSize);
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(sceneSize);
     ivec2 waterSize = textureSize(liquidDepth, 0);
     ivec2 waterPixel = clamp(ivec2(uv * vec2(waterSize)), ivec2(0), waterSize - 1);
     float depth = min(texelFetch(sceneDepth, pixel, 0).r, texelFetch(liquidDepth, waterPixel, 0).r);
-    vec4 viewEnd = invProjection * vec4(uv * 2.0 - 1.0, min(depth, 0.999999) * 2.0 - 1.0, 1.0);
+    return invProjection * vec4(uv * 2.0 - 1.0, min(depth, 0.999999) * 2.0 - 1.0, 1.0);
+}
+
+void traceVolume(vec4 viewEnd)
+{
     outVolume = vec4(0.0);
+#if USEOIT > 0
+    viewStop = abs(viewEnd.z) / max(abs(viewEnd.w), 1e-7);
+#endif
     if (abs(viewEnd.w) < 1e-7) return;
     vec3 endpoint = (invView * (viewEnd / viewEnd.w)).xyz;
     float to = length(endpoint);
@@ -274,12 +272,66 @@ void traceVolume()
     }
 }
 
+#if USEOIT > 0
+vec4 gatherHalf(int layer, ivec2 pixel)
+{
+    if (layer == 0) return texelFetch(halfNear, pixel, 0);
+    if (layer == 1) return texelFetch(halfMiddle, pixel, 0);
+    return texelFetch(halfFar, pixel, 0);
+}
+
+bool resolveHalf(ivec2 fullPixel, vec4 viewEnd)
+{
+    ivec2 size = textureSize(halfDepth, 0);
+    ivec2 anchor = fullPixel / 2;
+    ivec2 odd = fullPixel & ivec2(1);
+    float fullStop = abs(viewEnd.z) / max(abs(viewEnd.w), 1e-7);
+    vec4 blended[3] = vec4[3](vec4(0.0), vec4(0.0), vec4(0.0));
+    vec4 first[3];
+    for (int corner = 0; corner < 4; corner++)
+    {
+        ivec2 offset = ivec2(corner & 1, corner >> 1);
+        if (any(greaterThan(offset, odd))) continue;
+        ivec2 tap = min(anchor + offset, size - 1);
+        float stop = texelFetch(halfDepth, tap, 0).r;
+        // Re-trace across terrain or water depth changes, including ridge silhouettes.
+        if (abs(fullStop - stop) > max(1.5, min(fullStop, stop) * 0.035)) return false;
+        for (int layer = 0; layer < 3; layer++)
+        {
+            vec4 value = gatherHalf(layer, tap);
+            if (corner == 0) first[layer] = value;
+            // Preserve sharp boundaries between cloud bodies even against uninterrupted sky.
+            if ((value.a <= 0.001) != (first[layer].a <= 0.001)
+                || any(greaterThan(abs(value - first[layer]), vec4(0.065)))) return false;
+            blended[layer] += value;
+        }
+    }
+    float weight = 1.0 / float((1 + odd.x) * (1 + odd.y));
+    for (int layer = 0; layer < 3; layer++) volumeBins[layer] = blended[layer] * weight;
+    outVolume.a = 1.0 - (1.0 - volumeBins[0].a) * (1.0 - volumeBins[1].a) * (1.0 - volumeBins[2].a);
+    return true;
+}
+#endif
+
 void main()
 {
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
 #if USEOIT > 0
     volumeBins[0] = volumeBins[1] = volumeBins[2] = vec4(0.0);
+    if (traceMode == 1) pixel = min(pixel * 2, textureSize(sceneDepth, 0) - 1);
+    vec4 viewEnd = depthPoint(pixel);
+    if (traceMode != 2 || !resolveHalf(pixel, viewEnd)) traceVolume(viewEnd);
+    if (traceMode == 1)
+    {
+        volumeRevealBins = volumeBins[0];
+        volumeReveal = volumeBins[1];
+        volumeGlow = volumeBins[2];
+        volumeNear = vec4(viewStop);
+        return;
+    }
+#else
+    traceVolume(depthPoint(pixel));
 #endif
-    traceVolume();
 #if USEOIT > 0
     if (outVolume.a <= 0.0) discard;
     volumeNear = volumeBins[0];
