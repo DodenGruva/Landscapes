@@ -686,14 +686,15 @@ def ordered_oit_checks(gl, vertex, fragment, direct_fragment, reference, compose
             assert centre_opacities[2] > 0.8 and centre_opacities[0] == centre_opacities[1] == 0
         if name.startswith('sparse'):
             assert centre_opacities[2] > 0.1, (name, centre_opacities)
-            unbounded = scene.render(gl, direct_oit, outputs=6, **pose)[2]
-            for skipped, raw in zip(attachments[3:], unbounded[3:]):
-                delta = max(abs(a - b) for a, b in zip(skipped, raw))
-                assert delta <= 0.001, (name, 'ordered layer changed after skipping', delta)
+        global_only = scene.render(gl, direct_oit, outputs=6, **pose)[2]
+        for grouped, direct_layer in zip(attachments[3:], global_only[3:]):
+            delta = max(abs(a - b) for a, b in zip(grouped, direct_layer))
+            assert delta <= 0.001, (name, 'ordered layer changed after skipping groups', delta)
         if name == 'empty':
             assert not any(rendered), 'empty weather contributes to transparency'
         results[name] = dict(pixels=width * height, centre_opacities=centre_opacities, max_channel_error=max_error)
     results['half_resolution'] = half_volume_checks(gl, oit)
+    results['half_resolution_global_bounds'] = half_volume_checks(gl, direct_oit)
     # The full-resolution centre lands between half-resolution taps. Flying directly above
     # a wet cell should show just its cloud in both ordered programs after reconstruction.
     local_cloud = {(14, 2): (1.0, *VolumeScene.default_cloud[1:])}

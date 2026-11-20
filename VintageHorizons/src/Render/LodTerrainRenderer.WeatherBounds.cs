@@ -20,8 +20,8 @@ public partial class LodTerrainRenderer
         && weatherBoundsCloudWidth == cloudShadow.Width
         && (weatherBoundsFrame == frameCounter - 1 || weatherBoundsFrame == frameCounter);
 
-    // Broad storms hit enough cells that the reduction can cost more than it saves.
-    static bool ShouldBuildWeatherBounds(FarRainTable.Result? field) =>
+    // In broad storms the global height bounds help, but checking each group can cost more than it saves.
+    static bool ShouldUseWeatherGroupSkipping(FarRainTable.Result? field) =>
         field == null || field.PrecipitatingTiles * 4 <= field.Grid.Width * field.Grid.Width;
 
     bool LoadWeatherBounds()

@@ -186,24 +186,27 @@ public static class FarRainChecks
             && !shared.Contains("BindTexture2D(\"farseerGround\"", StringComparison.Ordinal),
             "the integer ground sampler uses its linked OpenGL location even when the engine omits it");
         c.True(columns.Contains("BindPrecipitationGround(p, columnsGroundSampler,", StringComparison.Ordinal)
-            && volume.Contains("BindPrecipitationGround(shader, useBounds ? skippingGroundSampler : orderedGroundSampler,", StringComparison.Ordinal)
+            && volume.Contains("BindPrecipitationGround(shader, skipGroups ? skippingGroundSampler : orderedGroundSampler,", StringComparison.Ordinal)
             && columns.Contains("PrecipitationGroundSampler(rainShaftProg)", StringComparison.Ordinal)
             && volume.Contains("PrecipitationGroundSampler(orderedWeatherProgram)", StringComparison.Ordinal)
             && volume.Contains("PrecipitationGroundSampler(skippingWeatherProgram)", StringComparison.Ordinal),
             "each weather program resolves its own linked sampler location on shader reload");
 
         string shaders = Path.Combine(mod, "assets", "dodenslandscapes", "shaders");
-        foreach (string pass in new[] { "lodweatherbounds", "lodprecipitationvolume" })
+        foreach (string pass in new[] { "lodweatherbounds", "lodprecipitationvolume", "lodprecipitationdirect" })
         {
             string shader = File.ReadAllText(Path.Combine(shaders, pass + ".fsh"))
                 .Replace("#include lodprecipitationbody.fsh", File.ReadAllText(Path.Combine(mod,
                     "assets", "dodenslandscapes", "shaderincludes", "lodprecipitationbody.fsh")));
             names.Clear();
             collect?.Invoke(new ShaderProgram(), [shader, names]);
-            string[] uniforms = pass == "lodweatherbounds"
-                ? ["cloudMap", "rainTable", "groupBounds", "cloudOrigin", "rainOrigin",
-                    "cloudTileBlocks", "rainTileBlocks", "hasWeather", "reduceBounds"]
-                : ["weatherGroups", "weatherBounds"];
+            string[] uniforms = pass switch
+            {
+                "lodweatherbounds" => ["cloudMap", "rainTable", "groupBounds", "cloudOrigin", "rainOrigin",
+                    "cloudTileBlocks", "rainTileBlocks", "hasWeather", "reduceBounds"],
+                "lodprecipitationvolume" => ["weatherGroups", "weatherBounds"],
+                _ => ["weatherBounds"],
+            };
             c.True(uniforms.All(names.Contains), pass + " bounds bindings are visible to the game's uniform collector");
         }
     }

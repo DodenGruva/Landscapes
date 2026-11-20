@@ -182,8 +182,8 @@ public partial class LodTerrainRenderer
                 orderedWind.Y = (float)Math.Clamp(wind.Z * 0.2, -0.6, 0.6);
                 nextOrderedWindSample = capi.ElapsedMilliseconds + 250;
             }
-            bool useBounds = ShouldBuildWeatherBounds(field);
-            if ((useBounds ? skippingWeatherProgram : orderedWeatherProgram) is not { LoadError: false, Disposed: false } shader)
+            bool skipGroups = ShouldUseWeatherGroupSkipping(field);
+            if ((skipGroups ? skippingWeatherProgram : orderedWeatherProgram) is not { LoadError: false, Disposed: false } shader)
                 return false;
             if (target.FboId != verifiedWeatherFramebuffer || !ReferenceEquals(shader, verifiedWeatherProgram))
             {
@@ -193,10 +193,10 @@ public partial class LodTerrainRenderer
                 verifiedWeatherFramebuffer = target.FboId;
                 verifiedWeatherProgram = shader;
             }
-            DrawOrderedWeather(shader, primary, liquid, frame, field, camera, player, useBounds,
+            DrawOrderedWeather(shader, primary, liquid, frame, field, camera, player, skipGroups,
                 attachedDepth == primary.DepthTextureId, ref submitted);
             orderedWeatherStatus = field == null ? "drawing clouds" : "drawing clouds and precipitation at half resolution";
-            if (useBounds)
+            if (skipGroups)
                 orderedWeatherStatus = field == null ? "drawing clouds with empty-space skipping"
                     : "drawing clouds and precipitation at half resolution with empty-space skipping";
         }
@@ -220,7 +220,7 @@ public partial class LodTerrainRenderer
 
     void DrawOrderedWeather(IShaderProgram shader, FrameBufferRef primary, FrameBufferRef liquid,
         FarCloudShadows.Frame frame, FarRainTable.Result? field, Vec3d camera,
-        EntityPlayer player, bool useBounds,
+        EntityPlayer player, bool skipGroups,
         bool detachSceneDepth, ref bool submitted)
     {
         var saved = LodGlStateGuard.Capture(rainStateApi,
@@ -232,14 +232,14 @@ public partial class LodTerrainRenderer
         int unpack = GL.GetInteger(GetPName.UnpackAlignment);
         var incomingGround = CapturePrecipitationGroundBinding();
         var incomingRainFold = field != null ? CaptureRainFoldBinding() : default;
-        int incomingGroups = 0, incomingBounds = 0;
-        if (useBounds)
+        int incomingGroups = 0;
+        if (skipGroups)
         {
             GL.ActiveTexture(TextureUnit.Texture0 + WeatherGroupsUnit);
             incomingGroups = GL.GetInteger(GetPName.TextureBinding2D);
-            GL.ActiveTexture(TextureUnit.Texture0 + WeatherBoundsUnit);
-            incomingBounds = GL.GetInteger(GetPName.TextureBinding2D);
         }
+        GL.ActiveTexture(TextureUnit.Texture0 + WeatherBoundsUnit);
+        int incomingBounds = GL.GetInteger(GetPName.TextureBinding2D);
         int textureCount = field == null ? 5 : orderedWeatherTextures.Length;
         for (int i = 0; i < textureCount; i++)
         {
@@ -264,12 +264,9 @@ public partial class LodTerrainRenderer
             rainOriginXZ.Y = field == null ? frame.OriginZ : (float)(field.Grid.OriginTileZ * (double)FarRainTable.TileBlocks - camera.Z);
             rainCloudOriginXZ.X = frame.OriginX;
             rainCloudOriginXZ.Y = frame.OriginZ;
-            if (useBounds || (FarCloudShadows.On && capi.World.Calendar.SunPositionNormalized.Y > 0f))
-            {
-                var profile = OrderedWeatherCapturePart("dl:weather bounds");
-                try { DrawWeatherBounds(frame, useBounds && field != null, saved.DrawFramebuffer); }
-                finally { profile.Leave(); }
-            }
+            var boundsProfile = OrderedWeatherCapturePart("dl:weather bounds");
+            try { DrawWeatherBounds(frame, field != null, saved.DrawFramebuffer); }
+            finally { boundsProfile.Leave(); }
 
             shader.Use();
             shader.UniformMatrix("invProjection", rainInvProjection);
@@ -290,19 +287,17 @@ public partial class LodTerrainRenderer
             shader.Uniform("hasWeather", field == null ? 0 : 1);
             // The engine's collector omits sampler3D. Assign its own unit even when dry
             // because the active scene-depth sampler cannot share a different sampler type.
-            GL.Uniform1(useBounds ? skippingRainFoldSampler : orderedRainFoldSampler, RainFoldNoiseUnit);
+            GL.Uniform1(skipGroups ? skippingRainFoldSampler : orderedRainFoldSampler, RainFoldNoiseUnit);
             if (field != null) BindRainFoldNoise();
             shader.BindTexture2D("sceneDepth", primary.DepthTextureId, 0);
             shader.BindTexture2D("liquidDepth", liquid.DepthTextureId, 1);
             shader.BindTexture2D("rainTable", field == null ? frame.TextureId : rainTableTexture, 2);
             shader.BindTexture2D("cloudMap", frame.TextureId, 3);
             shader.BindTexture2D("cloudColour", frame.ColourTextureId, 4);
-            if (useBounds)
-            {
+            if (skipGroups)
                 shader.BindTexture2D("weatherGroups", weatherGroupsTexture, WeatherGroupsUnit);
-                shader.BindTexture2D("weatherBounds", weatherBoundsTexture, WeatherBoundsUnit);
-            }
-            BindPrecipitationGround(shader, useBounds ? skippingGroundSampler : orderedGroundSampler, camera, field != null);
+            shader.BindTexture2D("weatherBounds", weatherBoundsTexture, WeatherBoundsUnit);
+            BindPrecipitationGround(shader, skipGroups ? skippingGroundSampler : orderedGroundSampler, camera, field != null);
             BindPrecipitationHandoff(shader, camera, player);
 
             shader.Uniform("traceMode", 0);
@@ -345,13 +340,13 @@ public partial class LodTerrainRenderer
             GL.PixelStore(PixelStoreParameter.UnpackAlignment, unpack);
             RestorePrecipitationGroundBinding(incomingGround);
             if (field != null) RestoreRainFoldBinding(incomingRainFold);
-            if (useBounds)
+            if (skipGroups)
             {
                 GL.ActiveTexture(TextureUnit.Texture0 + WeatherGroupsUnit);
                 GL.BindTexture(TextureTarget.Texture2D, incomingGroups);
-                GL.ActiveTexture(TextureUnit.Texture0 + WeatherBoundsUnit);
-                GL.BindTexture(TextureTarget.Texture2D, incomingBounds);
             }
+            GL.ActiveTexture(TextureUnit.Texture0 + WeatherBoundsUnit);
+            GL.BindTexture(TextureTarget.Texture2D, incomingBounds);
             for (int i = 0; i < textureCount; i++)
             {
                 GL.ActiveTexture(TextureUnit.Texture0 + i);

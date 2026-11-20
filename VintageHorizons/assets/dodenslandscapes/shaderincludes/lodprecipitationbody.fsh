@@ -20,9 +20,11 @@ uniform vec2 windSlant; // Horizontal blocks per block of fall.
 uniform float rainTone;
 uniform float precipitationDensity;
 uniform int hasWeather;
-#if USEOIT > 0 && VH_WEATHER_BOUNDS > 0
-uniform sampler2D weatherGroups;
+#if USEOIT > 0
 uniform sampler2D weatherBounds;
+#if VH_WEATHER_GROUPS > 0
+uniform sampler2D weatherGroups;
+#endif
 #endif
 
 #include lodprecipitationground.fsh
@@ -274,7 +276,8 @@ void traceVolume(vec4 viewEnd)
     bool crossesWeather = hasWeather != 0 && weatherTo > weatherFrom
         && clipGrid(ray.xz, rainOrigin, vec2(weatherSize) * rainTileBlocks, weatherFrom, weatherTo);
     vec2 localInterval = crossesWeather ? localPrecipitationInterval(ray.xz) : vec2(1e30, -1e30);
-#if USEOIT > 0 && VH_WEATHER_BOUNDS > 0
+#if USEOIT > 0
+    // Even broad storms have empty space above and below the contributing layers.
     vec4 bounds = texelFetch(weatherBounds, ivec2(0), 0);
     float cloudFrom = from, cloudTo = to;
     bool crossesCloud = bounds.y > bounds.x
@@ -287,11 +290,10 @@ void traceVolume(vec4 viewEnd)
     if (!crossesCloud && !crossesFall) return;
     from = crossesCloud ? (crossesFall ? min(cloudFrom, fallFrom) : cloudFrom) : fallFrom;
     to = crossesCloud ? (crossesFall ? max(cloudTo, fallTo) : cloudTo) : fallTo;
-    ivec2 lastGroup = ivec2(-1);
 #endif
     GridWalk clouds = startGrid(ray.xz, cloudOrigin, cloudTileBlocks, cloudSize, from, to);
     GridWalk weather;
-#if USEOIT > 0 && VH_WEATHER_BOUNDS > 0
+#if USEOIT > 0
     // Keep the original intersections inside contributing intervals, even when they only
     // split a cloud, so the existing transparency-bin placement stays intact.
     if (crossesWeather && from < weatherTo)
@@ -300,10 +302,13 @@ void traceVolume(vec4 viewEnd)
     if (crossesWeather) weather = startGrid(ray.xz, rainOrigin, rainTileBlocks, weatherSize, weatherFrom, weatherTo);
 #endif
 
+#if USEOIT > 0 && VH_WEATHER_GROUPS > 0
+    ivec2 lastGroup = ivec2(-1);
+#endif
     int maxSegments = cloudSize.x + cloudSize.y + weatherSize.x + weatherSize.y + 4;
     for (int i = 0; i < maxSegments; i++)
     {
-#if USEOIT > 0 && VH_WEATHER_BOUNDS > 0
+#if USEOIT > 0 && VH_WEATHER_GROUPS > 0
         ivec2 group = clouds.cell / 8;
         if (any(notEqual(group, lastGroup)))
         {
