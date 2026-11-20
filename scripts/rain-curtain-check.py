@@ -822,6 +822,56 @@ void main()
     return report
 
 
+def overlapping_shadow_checks(gl, shaders, vertex):
+    includes = shaders.parent / 'shaderincludes'
+    ray = (includes / 'lodcloudshadow.fsh').read_text()
+    finish = (includes / 'lodsurfacefinish.fsh').read_text()
+    shade_body = finish[finish.index('    float vhCloudBright'):finish.index('    vec4 terraColor')]
+    used = set(re.findall(r'\bvh\w+\b', shade_body))
+    uniforms = [line for line in (includes / 'lodfragmentinputs.fsh').read_text().splitlines()
+                if line.startswith('uniform ') and line.split(';')[0].split()[-1] in used]
+    program = gl.program(vertex, '\n'.join(['#version 330 core', ray, *uniforms, '''
+uniform float facingShade;
+out vec4 color;
+void main()
+{
+    vec3 worldPos = vec3(0.0);
+    vec3 sunPosition = vec3(0.6, 0.8, 0.0);
+    float yLevel = 100.0, dayLight = 1.0, bandWeight = 0.0;
+    float shade = facingShade;
+''', shade_body, '    color = vec4(shade);\n}']))
+
+    gl.fn('UseProgram', None, C.c_uint)(program)
+    for name, value in {'vhCloudOrigin': (-500., -500.), 'vhCloudTileSize': 50., 'vhCloudLevel': 250.,
+                        'vhShadowWrap': (4096., 4096.), 'vhShadowSpan': 8192., 'vhShadowReach': 4096.,
+                        'vhFineShadowWrap': (1024., 1024.), 'vhFineShadowSpan': 2048., 'vhFineShadowReach': 1024.,
+                        'vhCloudShadowDepth': 0.55, 'vhTerrainShadowStrength': 0.60, 'vhSmallShadowShare': 0.75}.items():
+        gl.uniform(program, name, value)
+    for name, value in {'vhCloudShadowEnabled': 1, 'vhCloudShadowBoundsReady': 1, 'vhCloudWidth': 20}.items():
+        gl.uniform(program, name, value, integer=True)
+
+    report = {}
+    for name, density, coarse, fine, facing in (
+        ('cloud_wins', 1.6, 500., 500., 1.),
+        ('terrain_under_partial_cloud', 0.2, 500., 500., 1.),
+        ('fine_terrain_wins', 0., 0., 500., 1.),
+        ('facing_wins', 0., 500., 500., 0.2),
+    ):
+        gl.uniform(program, 'facingShade', facing)
+        shade = gl.render_target(program, 1, 1, [
+            ('vhCloudMap', 20, 20, [density, 0., 0., 1.] * 400),
+            ('vhCloudShadowBounds', 1, 1, [0., 1., 0., 0.]),
+            ('vhShadowHeights', 1, 1, [coarse / 4096., 0., 0., 0.], None, 0x822A),
+            ('vhFineShadowHeights', 1, 1, [fine / 4096., 0., 0., 0.], None, 0x822A),
+        ])[2][0]
+        blocked = 1. - math.exp(-density / 0.8)
+        terrain = 1. if coarse else 0.75 if fine else 0.
+        expected = min(facing, 1. - 0.55 * blocked, 1. - 0.60 * (1. - blocked) * terrain)
+        assert abs(shade - expected) < 1e-5, (name, shade, expected)
+        report[name] = shade
+    return report
+
+
 def volume_checks(gl, shaders, destination, game_assets):
     gl.weather_bounds_program = gl.program((shaders / 'lodweatherbounds.vsh').read_text(),
                                           (shaders / 'lodweatherbounds.fsh').read_text())
@@ -942,6 +992,7 @@ def volume_checks(gl, shaders, destination, game_assets):
     report['precipitation_ground'] = precipitation_ground_checks(gl, program)
     report['cloud_ordering'] = cloud_order_checks(gl, program, destination)
     report['cloud_shadow'] = cloud_shadow_checks(gl, shaders, vertex)
+    report['overlapping_shadows'] = overlapping_shadow_checks(gl, shaders, vertex)
     compose = native_compositor(gl, game_assets, vertex)
     report['stock_oit'] = probe_stock_oit(gl, game_assets, vertex, compose)
     direct_fragment = weather_fragment(shaders, 'lodprecipitationdirect.fsh')

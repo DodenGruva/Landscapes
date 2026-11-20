@@ -87,7 +87,12 @@
     {
         float vhSunFlat = length(vhSun.xz);
         float vhFromCamera = length(worldPos.xz);
-        if (vhSunFlat > 0.001 && vhFromCamera < vhShadowReach)
+        float vhShadowFade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, vhFromCamera);
+        float vhDirectShadow = vhTerrainShadowStrength * smoothstep(0.003, 0.05, vhSun.y)
+            * (1.0 - vhSunCloudBlocked);
+        // Both height maps can block at most all the remaining direct sun. If the
+        // ground is already that dark, tracing either height map cannot change shade.
+        if (vhSunFlat > 0.001 && vhFromCamera < vhShadowReach && 1.0 - vhDirectShadow * vhShadowFade < shade)
         {
             vec2 vhSunDir = vhSun.xz / vhSunFlat;
             float vhSunRise = vhSun.y / vhSunFlat;
@@ -109,7 +114,7 @@
             // every tree within level 0 shade the ground beyond them. A softer 2-block edge and a
             // 0.6-block offset suit its scale. Faded out over the last stretch of its reach, where
             // level 0 ends and the coarse map alone carries on.
-            if (vhSmallShadowShare > 0.0 && vhFromCamera < vhFineShadowReach)
+            if (vhSmallShadowShare > vhShadowed && vhFromCamera < vhFineShadowReach)
             {
                 float vhFineReachSq = vhFineShadowReach * vhFineShadowReach;
                 float vhSmall = 0.0;
@@ -127,9 +132,7 @@
                 vhShadowed = max(vhShadowed, vhSmall * vhSmallShadowShare
                     * (1.0 - smoothstep(0.85 * vhFineShadowReach, vhFineShadowReach, vhFromCamera)));
             }
-            float vhShadowFade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, vhFromCamera);
-            shade = min(shade, 1.0 - vhTerrainShadowStrength * smoothstep(0.003, 0.05, vhSun.y)
-                * (1.0 - vhSunCloudBlocked) * vhShadowed * vhShadowFade);
+            shade = min(shade, 1.0 - vhDirectShadow * vhShadowed * vhShadowFade);
         }
     }
 
