@@ -65,8 +65,29 @@
         // Fallback envelope covers the game's cloud slabs even before a reduction is available.
         vec2 vhCloudHeights = vhCloudShadowBoundsReady == 1
             ? texelFetch(vhCloudShadowBounds, ivec2(0), 0).xy : vec2(-1.25, 11.0);
-        float vhCloudBlocked = traceCloudShadow((worldPos.xz - vhCloudOrigin) / vhCloudTileSize,
-            (yLevel - vhCloudLevel) / vhCloudTileSize, sunPosition, vhCloudMap, vhCloudWidth, vhCloudHeights);
+        vec2 vhCloudPosition = (worldPos.xz - vhCloudOrigin) / vhCloudTileSize;
+        float vhCloudReceiver = (yLevel - vhCloudLevel) / vhCloudTileSize;
+        float vhCloudBlocked = 0.0;
+        if (vhCloudHeights.x < vhCloudHeights.y && vhCloudReceiver < vhCloudHeights.y)
+        {
+            bool vhCloudSampled = false;
+            if (vhCloudProjection.z > 0.0 && vhCloudReceiver <= vhCloudHeights.x)
+            {
+                vec2 vhCloudAtReference = vhCloudPosition
+                    + (cloudShadowReferenceHeight(vhCloudHeights) - vhCloudReceiver) * vhCloudProjection.xy;
+                vec2 vhCloudUv = (vhCloudAtReference + vhCloudProjection.w) * vhCloudProjection.z;
+                if (all(greaterThanEqual(vhCloudUv, vec2(0.0))) && all(lessThan(vhCloudUv, vec2(1.0))))
+                {
+                    vhCloudBlocked = textureLod(vhCloudShadowProjection, vhCloudUv, 0.0).r;
+                    vhCloudSampled = true;
+                }
+            }
+            if (!vhCloudSampled)
+            {
+                vhCloudBlocked = traceCloudShadow(vhCloudPosition, vhCloudReceiver, sunPosition,
+                    vhCloudMap, vhCloudWidth, vhCloudHeights);
+            }
+        }
         vhCloudBright = 1.0 - vhCloudStrength * vhCloudBlocked * vhCloudKeep;
         shade = min(shade, vhCloudBright);
         vhSunCloudBlocked = vhCloudBlocked;

@@ -273,6 +273,9 @@ uniform int vhCloudShadowEnabled;
 uniform sampler2D vhCloudMap;
 uniform sampler2D vhCloudShadowBounds;
 uniform int vhCloudShadowBoundsReady;
+uniform sampler2D vhCloudShadowProjection;
+// Sun's horizontal shift per tile of height, inverse projection span (0 when absent), and padding.
+uniform vec4 vhCloudProjection;
 uniform vec2 vhCloudOrigin;
 uniform float vhCloudLevel;
 uniform float vhCloudTileSize;

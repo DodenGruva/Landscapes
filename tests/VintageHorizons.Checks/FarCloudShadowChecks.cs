@@ -20,7 +20,7 @@ public static class FarCloudShadowChecks
     static readonly string[] Uniforms =
         ["vhCloudShadowEnabled", "vhCloudMap", "vhCloudOrigin", "vhCloudLevel", "vhCloudTileSize", "vhCloudWidth",
          "vhCloudShadowDepth", "vhCloudShadowSeamFade", "vhCloudPlayerCover",
-         "vhCloudShadowBounds", "vhCloudShadowBoundsReady"];
+         "vhCloudShadowBounds", "vhCloudShadowBoundsReady", "vhCloudShadowProjection", "vhCloudProjection"];
 
     public static void Run(Check c)
     {
@@ -221,7 +221,7 @@ public static class FarCloudShadowChecks
                 c.True(names.Contains(uniform), $"{variant} declares {uniform}");
 
         string renderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render", "LodTerrainRenderer.cs"));
-        foreach (string uniform in Uniforms.Where(u => u is not ("vhCloudMap" or "vhCloudShadowBounds")))
+        foreach (string uniform in Uniforms.Where(u => u is not ("vhCloudMap" or "vhCloudShadowBounds" or "vhCloudShadowProjection")))
             c.True(renderer.Contains($"prog.Uniform(\"{uniform}\"", StringComparison.Ordinal), $"the frame uniforms hand over {uniform}");
         c.True(renderer.Contains("prog.BindTexture2D(\"vhCloudMap\", cloudShadow.TextureId, CloudMapUnit)", StringComparison.Ordinal)
             && renderer.Contains("target.BindTexture2D(\"vhCloudMap\", cloudShadow.TextureId, CloudMapUnit)", StringComparison.Ordinal),
@@ -229,6 +229,12 @@ public static class FarCloudShadowChecks
         c.True(renderer.Contains("prog.BindTexture2D(\"vhCloudShadowBounds\"", StringComparison.Ordinal)
             && renderer.Contains("target.BindTexture2D(\"vhCloudShadowBounds\"", StringComparison.Ordinal),
             "the height envelope is bound and restored together with the cloud map");
+        c.True(renderer.Contains("prog.BindTexture2D(\"vhCloudShadowProjection\"", StringComparison.Ordinal)
+            && renderer.Contains("target.BindTexture2D(\"vhCloudShadowProjection\"", StringComparison.Ordinal),
+            "the projection is bound and restored together with the cloud map");
+        c.True(LodTerrainRenderer.CloudShadowProjectionOrder > 0.3
+            && LodTerrainRenderer.CloudShadowProjectionOrder < LodTerrainRenderer.WaterOitOrder,
+            "projection follows cloud map publication and precedes the water draw");
         c.True(LodTerrainSamplerLayout.Bindings.Count(b => b.Name == "vhCloudMap") == 1
             && LodTerrainSamplerLayout.Bindings.Count(b => b.Unit == LodTerrainSamplerLayout.CloudMap) == 1,
             "the cloud map has a unit of its own in the sampler layout");
@@ -262,7 +268,7 @@ public static class FarCloudShadowChecks
 
         // Every vhCloud name the finish uses is a uniform the inputs declare or a local the finish declares.
         var declared = new HashSet<string>(Regex.Matches(inputs, @"uniform\s+\w+\s+(vhCloud\w*)\s*;").Select(m => m.Groups[1].Value));
-        declared.UnionWith(Regex.Matches(finish, @"\b(?:float|vec2|vec3|vec4|ivec2|int)\s+(vhCloud\w*)\s*=").Select(m => m.Groups[1].Value));
+        declared.UnionWith(Regex.Matches(finish, @"\b(?:bool|float|vec2|vec3|vec4|ivec2|int)\s+(vhCloud\w*)\s*=").Select(m => m.Groups[1].Value));
         var used = Regex.Matches(finish, @"\bvhCloud\w*").Select(m => m.Value).Distinct().ToList();
         string[] missing = used.Where(u => !declared.Contains(u)).ToArray();
         c.True(missing.Length == 0, "every name the shadow uses is declared" + (missing.Length == 0 ? "" : ": " + string.Join(", ", missing)));

@@ -163,6 +163,7 @@ public partial class LodTerrainRenderer
         rainShaftsFailed = false;
         rainFieldFailed = false;
         LoadOrderedWeatherShader();
+        LoadCloudShadowProjection();
         if (!rainShaderOk)
             capi.Logger.Error(
                 "[Landscapes] the rain column shader or its ground sampler could not initialize; rain columns stay off.");
@@ -173,10 +174,12 @@ public partial class LodTerrainRenderer
         rainStageRenderer = new BeforeStageRenderer(DrawRainShafts, RainShaftsAfterOitOrder, "rainshafts");
         capi.Event.RegisterRenderer(rainStageRenderer, EnumRenderStage.AfterOIT, "dodenslandscapes-rainshafts");
         RegisterOrderedWeather();
+        RegisterCloudShadowProjection();
     }
 
     void UnregisterRainShaftStage()
     {
+        UnregisterCloudShadowProjection();
         UnregisterOrderedWeather();
         if (rainStageRenderer != null)
         {

@@ -15,10 +15,11 @@ public partial class LodTerrainRenderer
     int weatherBoundsCloudMap, weatherBoundsCloudWidth;
     long weatherBoundsFrame = -2;
 
-    bool CloudShadowBoundsReady => weatherBoundsTexture != 0
-        && weatherBoundsCloudMap == cloudShadow.TextureId
-        && weatherBoundsCloudWidth == cloudShadow.Width
-        && (weatherBoundsFrame == frameCounter - 1 || weatherBoundsFrame == frameCounter);
+    bool CloudShadowBoundsReady => HasCloudShadowBounds(cloudShadow, CloudShadowSourceFrame);
+
+    bool HasCloudShadowBounds(FarCloudShadows.Frame source, long sourceFrame) => weatherBoundsTexture != 0
+        && weatherBoundsCloudMap == source.TextureId && weatherBoundsCloudWidth == source.Width
+        && weatherBoundsFrame == sourceFrame;
 
     // In broad storms the global height bounds help, but checking each group can cost more than it saves.
     static bool ShouldUseWeatherGroupSkipping(FarRainTable.Result? field) =>

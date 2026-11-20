@@ -5944,6 +5944,7 @@ public partial class LodTerrainRenderer : IRenderer
         camPos = capi.World.Player.Entity.CameraPos;
         // Once a frame, before any cached terrain draws: where the game's last cloud map lies.
         cloudShadow = Render.FarCloudShadows.Read(capi, camPos);
+        cloudShadowReadsCurrentMap = false;
         // Distant terrain's light without the player's own weather (dev.19), once a frame.
         LodSteadyFogColour.SteadyAmbient(capi.Ambient.Base, capi.Ambient.CurrentModifiers, steadyAmbient);
         LodSteadyFogColour.Blend(capi.Ambient.Base, capi.Ambient.CurrentModifiers, LodSteadyFogColour.LocalShare, hazeColour);
@@ -6482,11 +6483,16 @@ public partial class LodTerrainRenderer : IRenderer
         // the map is bound only when the shader may read it.
         prog.Uniform("vhCloudShadowEnabled", cloudShadow.On ? 1 : 0);
         prog.Uniform("vhCloudShadowBoundsReady", cloudShadow.On && CloudShadowBoundsReady ? 1 : 0);
+        bool projectedShadows = cloudShadow.On && CloudShadowProjectionReady;
+        prog.Uniform("vhCloudProjection", projectedCloudSlopeX, projectedCloudSlopeZ,
+            projectedShadows ? 2f / cloudShadowProjectionSize : 0f, (float)CloudShadowProjectionPadding);
         if (cloudShadow.On)
         {
             prog.BindTexture2D("vhCloudMap", cloudShadow.TextureId, CloudMapUnit);
             if (CloudShadowBoundsReady)
                 prog.BindTexture2D("vhCloudShadowBounds", weatherBoundsTexture, LodTerrainSamplerLayout.CloudShadowBounds);
+            if (projectedShadows)
+                prog.BindTexture2D("vhCloudShadowProjection", cloudShadowProjectionTexture, LodTerrainSamplerLayout.CloudShadowProjection);
             prog.Uniform("vhCloudOrigin", cloudShadow.OriginX, cloudShadow.OriginZ);
             prog.Uniform("vhCloudLevel", cloudShadow.CloudLevel);
             prog.Uniform("vhCloudTileSize", cloudShadow.TileSize);
@@ -7470,6 +7476,8 @@ public partial class LodTerrainRenderer : IRenderer
             target.BindTexture2D("vhCloudMap", cloudShadow.TextureId, CloudMapUnit);
             if (CloudShadowBoundsReady)
                 target.BindTexture2D("vhCloudShadowBounds", weatherBoundsTexture, LodTerrainSamplerLayout.CloudShadowBounds);
+            if (CloudShadowProjectionReady)
+                target.BindTexture2D("vhCloudShadowProjection", cloudShadowProjectionTexture, LodTerrainSamplerLayout.CloudShadowProjection);
         }
         if (TerrainShadowsDrawable)
             target.BindTexture2D("vhShadowHeights", shadowHeights.TextureId, ShadowHeightsUnit);

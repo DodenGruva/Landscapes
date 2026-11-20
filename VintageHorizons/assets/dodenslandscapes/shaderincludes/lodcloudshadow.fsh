@@ -46,3 +46,10 @@ float traceCloudShadow(vec2 position, float height, vec3 sun, sampler2D clouds, 
     }
     return 1.0 - exp(-extinction);
 }
+
+// Use a fixed reference plane below the clouds and a half-tile lattice. Changes to
+// the sun angle, cloud bounds or grid centre do not rescale the shadow samples.
+float cloudShadowReferenceHeight(vec2 heights)
+{
+    return min(-1.25, heights.x);
+}

@@ -209,7 +209,7 @@ class GL:
             ground_input(self, program, scene.camera, ground=ground)
         ])
 
-    def render_target(self, program, width, height, inputs, outputs=1):
+    def render_target(self, program, width, height, inputs, outputs=1, output_format=0x8814):
         textures = []
         last_unit = 0
         for index, (name, w, h, data, *storage) in enumerate(inputs):
@@ -231,7 +231,7 @@ class GL:
             if outputs == 6:
                 storage = (0x8051, 0x822D, 0x881A, 0x881A, 0x881A, 0x881A)[slot]
             else:
-                storage = (0x881A, 0x881A, 0x881A, 0x822E)[slot] if outputs == 4 else 0x8814
+                storage = (0x881A, 0x881A, 0x881A, 0x822E)[slot] if outputs == 4 else output_format
             target = self.texture(width, height, internal_format=storage)
             textures.append(target)
             self.fn('FramebufferTexture2D', None, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_int)(
@@ -884,6 +884,77 @@ void main()
     return report
 
 
+def projected_cloud_shadow_checks(gl, shaders, vertex):
+    includes = shaders.parent / 'shaderincludes'
+    ray = (includes / 'lodcloudshadow.fsh').read_text()
+    finish = (includes / 'lodsurfacefinish.fsh').read_text()
+    receiver = finish[finish.index('        vec2 vhCloudHeights'):finish.index('        vhCloudBright =')]
+    used = set(re.findall(r'\bvh\w+\b', receiver))
+    uniforms = [line for line in (includes / 'lodfragmentinputs.fsh').read_text().splitlines()
+                if line.startswith('uniform ') and line.split(';')[0].split()[-1] in used]
+    bake = gl.program((shaders / 'lodcloudshadowprojection.vsh').read_text(),
+                      (shaders / 'lodcloudshadowprojection.fsh').read_text().replace('#include lodcloudshadow.fsh', ray))
+    sample = gl.program(vertex, '\n'.join(['#version 330 core', ray, *uniforms, '''
+uniform vec3 worldPos;
+uniform vec3 sunPosition;
+out vec4 color;
+void main()
+{
+    float yLevel = worldPos.y;
+''', receiver, '    color = vec4(vhCloudBlocked);\n}']))
+    width = 12
+    size = (width + 32) * 2
+    bounds = [1.4, 3.8, 0., 0.]
+    grid = [value for z in range(width) for x in range(width)
+            for value in (1. if (x, z) == (7, 6) else 0., 0., bounds[0], bounds[1])]
+    use = gl.fn('UseProgram', None, C.c_uint)
+    diagonal = (math.sqrt(0.5), math.sqrt(0.5), 0.)
+    low = (math.sqrt(1. - 0.12 ** 2), 0.12, 0.)
+    report = {}
+
+    for name, sun, envelope, cases in (
+        ('slanted', diagonal, bounds, [('under_cloud', (3.5, -2., 6.5), True),
+                                       ('detached_patch', (5.5, -2., 6.5), False)]),
+        ('overhead', (0., 1., 0.), bounds, [('under_cloud', (7.5, -2., 6.5), True),
+                                           ('inside_layer', (7.5, 2.6, 6.5), True),
+                                           ('above_cloud', (7.5, 4., 6.5), False),
+                                           ('clear_tile', (8.5, -2., 6.5), False)]),
+        ('low_sun', low, bounds, [('outside_cloud_grid', (-15.75, -1.25, 6.5), True),
+                                   ('beyond_projection', (-1.4, 1.4, 6.5), True)]),
+        ('unavailable_bounds', diagonal, None, [('under_cloud', (3.5, -2., 6.5), True)]),
+        ('empty', diagonal, [1e20, -1e20, 0., 0.], [('clear_sky', (3.5, -2., 6.5), False)]),
+    ):
+        has_bounds = envelope is not None
+        texture_bounds = envelope if has_bounds else [0.] * 4
+        use(bake)
+        gl.uniform(bake, 'projectionSun', sun)
+        gl.uniform(bake, 'projectionSize', size)
+        gl.uniform(bake, 'boundsReady', has_bounds, integer=True)
+        projected = gl.render_target(bake, size, size, [
+            ('cloudMap', width, width, grid), ('weatherBounds', 1, 1, texture_bounds)
+        ], output_format=0x822D)[2]
+
+        use(sample)
+        gl.uniform(sample, 'vhCloudOrigin', (0., 0.))
+        gl.uniform(sample, 'vhCloudTileSize', 50.)
+        gl.uniform(sample, 'vhCloudLevel', 250.)
+        gl.uniform(sample, 'vhCloudWidth', width, integer=True)
+        gl.uniform(sample, 'vhCloudShadowBoundsReady', has_bounds, integer=True)
+        gl.uniform(sample, 'sunPosition', sun)
+        textures = [('vhCloudMap', width, width, grid), ('vhCloudShadowBounds', 1, 1, texture_bounds),
+                    ('vhCloudShadowProjection', size, size, projected)]
+        for case, (x, y, z), darkened in cases:
+            gl.uniform(sample, 'worldPos', (x * 50., y * 50. + 250., z * 50.))
+            gl.uniform(sample, 'vhCloudProjection', (0., 0., 0., 0.))
+            direct = gl.render_target(sample, 1, 1, textures)[2][0]
+            gl.uniform(sample, 'vhCloudProjection', (sun[0] / max(sun[1], .05), sun[2] / max(sun[1], .05), 2. / size, 16.))
+            cached = gl.render_target(sample, 1, 1, textures)[2][0]
+            assert (direct > 0.5) == darkened, (name, case, direct)
+            assert abs(direct - cached) < 0.001, (name, case, direct, cached)
+            report[name + '/' + case] = dict(direct=direct, projected=cached)
+    return report
+
+
 def overlapping_shadow_checks(gl, shaders, vertex):
     includes = shaders.parent / 'shaderincludes'
     ray = (includes / 'lodcloudshadow.fsh').read_text()
@@ -1054,6 +1125,7 @@ def volume_checks(gl, shaders, destination, game_assets):
     report['precipitation_ground'] = precipitation_ground_checks(gl, program)
     report['cloud_ordering'] = cloud_order_checks(gl, program, destination)
     report['cloud_shadow'] = cloud_shadow_checks(gl, shaders, vertex)
+    report['projected_cloud_shadow'] = projected_cloud_shadow_checks(gl, shaders, vertex)
     report['overlapping_shadows'] = overlapping_shadow_checks(gl, shaders, vertex)
     compose = native_compositor(gl, game_assets, vertex)
     report['stock_oit'] = probe_stock_oit(gl, game_assets, vertex, compose)
