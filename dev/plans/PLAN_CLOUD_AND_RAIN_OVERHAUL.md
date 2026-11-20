@@ -1,7 +1,16 @@
 # Plan — Intensity-driven clouds and 3D rain
 
-**Status:** Proposed, 2026-11-18. Baseline is `0.5.3-dev.22` (`1de3b1e`), which draws opaque
-weather cells for diagnosis. The weather and cloud code was traced against Vintage Story 1.22.7.
+**Status at 0.5.3-dev.38 (`8c76220`, 2026-11-19):** The shared field, storm-cloud response and ordered volumes are built
+and offline-verified. In-game acceptance and paired performance measurements remain open. The original baseline was
+`0.5.3-dev.22` (`1de3b1e`), which drew opaque weather cells for diagnosis. [Session 128](../sessions/SESSION_128.md)
+records the implementation sequence and measurements.
+
+| Work | Landed | Remaining evidence |
+|---|---|---|
+| Shared weather field | Terrain-aware 50-block cells, local vanilla comparison, type and intensity, bounded publication | Compare clear, edge, valley and ridge points in game with client-only and assisted climate. Decide on 25-block edge refinement from measured mismatches. |
+| Storm cloud response | Shared field sampled at the drifted cloud position. Separate coverage, thickness and darkening controls. Sun-ray shadows. | Compare clear through heavy settings with falling precipitation off. Check the shadow source and cloud appearance at low sun and in wind. |
+| Ordered volume | Distinct rain, snow and hail. Depth-tested ordering, half-resolution wet tracing and edge retracing. Player-relative vanilla handoff and Farseer mask. | Fly one natural storm route from outside to inside and turn. Check distinct layers, streaks and storm edges, restart/rejoin and another GPU. |
+| Performance | `.dlframe`; two owner captures on dev.34. Offline GPU measurements isolate dev.34 and dev.36–dev.38 changes. | Pair rain off/on captures with the same viewpoints and settings on dev.38. Establish the in-game FPS and hitch impact before revisiting defaults. |
 
 ## Outcome
 
@@ -17,10 +26,10 @@ opaque columns as a named diagnostic. This plan covers weather sampling, storm-c
 and rain rendering. Changes to terrain ownership, world generation, distant haze, and weather
 simulation are outside its scope. Use the existing climate assistance protocol for the first pass.
 
-## Baseline and evidence
+## Original baseline and evidence
 
-- `FarRainTable` runs every three seconds, samples 50-block cell centres at sea level, and marks
-  any positive amount as wet. It estimates snow at sea level plus 30. The game samples at the
+- The original `FarRainTable` ran every three seconds, sampled 50-block cell centres at sea level, and marked
+  any positive amount as wet. It estimated snow at sea level plus 30. The game samples at the
   player's location and elevation, resolves rain/snow/hail from its weather state and
   temperature, and spawns droplets when the rain amount exceeds `0.02`. Its particles occupy
   an area around the player. The opaque diagnostic overlays those particles.
@@ -29,7 +38,7 @@ simulation are outside its scope. Use the existing climate assistance protocol f
   2.00%, and 25-block cells reduced it to 1.04%. The probe used three seeds, two dates, synthetic
   climate and ground heights, and pointwise eligibility as the reference. These figures establish
   which variables matter in that fixture. Live agreement on the owner's save is a separate gate.
-- `RainClouds` currently reads each cloud tile's rain overlay and reaches its full added
+- The original `RainClouds` read each cloud tile's rain overlay and reached its full added
   thickness, opacity, and darkening at a precipitation amount of `0.15`. In the same probe,
   88.1% of eligible samples reached that target. Cloud tiles also drift with the game's wind
   offset while the diagnostic draws a separate world grid.
@@ -47,7 +56,7 @@ simulation are outside its scope. Use the existing climate assistance protocol f
    sources, and age. Instrument rain and cloud costs independently. Use the comparison to record
    a clear point, a storm-edge crossing, and a valley and ridge in a natural storm.
 2. **Evaluate the game rule once per sample.** Keep the amount in the game's 0–1 range and
-   resolve eligibility before GPU quantization: amount above `0.02` and resolved type rain.
+   resolve eligibility before GPU quantization. Amount above `0.02` is eligible for the resolved rain, snow or hail type.
    Keep cloudiness and precipitation amount as separate values. Use held map-region climate and
    known weather state where available. Reuse validated server climate and the client's climate
    cache for distant samples. Resolve explicit rain, snow, or hail where the game provides it.
@@ -153,8 +162,9 @@ world-rejoin behavior before proposing defaults.
 - Current implementation anchors: [rain table](../../VintageHorizons/src/Render/FarRainTable.cs),
   [far cloud fill](../../VintageHorizons/src/Render/FarCloudFill.cs),
   [rain cloud response](../../VintageHorizons/src/Render/RainClouds.cs),
-  [rain draw](../../VintageHorizons/src/Render/LodTerrainRenderer.RainShafts.cs), and
+  [ordered volume](../../VintageHorizons/src/Render/LodTerrainRenderer.PrecipitationVolume.cs),
+  [diagnostic columns and sampling](../../VintageHorizons/src/Render/LodTerrainRenderer.RainShafts.cs), and
   [shader harness](../../scripts/rain-curtain-check.py).
 - Prior decisions and evidence: [architecture decisions 82–86](../ARCHITECTURE.md),
   [gotchas G346–G360](../GOTCHAS.md), [Session 126](../sessions/SESSION_126.md), and
-  [Session 127](../sessions/SESSION_127.md).
+  [Session 127](../sessions/SESSION_127.md), and [current decisions 90–92](../ARCHITECTURE.md).

@@ -8,6 +8,20 @@ first.
 
 ## [Unreleased]
 
+- Far Clouds now uses one ordered volume for moving rain, snow, hail and cloud layers. Precipitation amount affects
+  falling density and storm-cloud coverage, thickness and darkening. Nearby vanilla particles take over as you approach.
+- The Thresholds scale has separate cloud and water-drop reach handles. Clouds can extend over Farseer, where the
+  renderer suppresses falling precipitation. The terrain import notice has a saved **Don't Show Again** option.
+- Distant cloud shadows follow the sun through the cloud layers that can actually cast them.
+- The weather pass skips empty space and reuses ground coverage checks. GPU benchmarks show gains in the tested storms.
+- `.dlclouds here` compares the live vanilla precipitation sample with the published far-weather cell. `.dlclouds columns on`
+  shows opaque rain cells for diagnosis. `.dlframe` records per-frame CPU and GPU timings.
+
+## [0.5.3-dev.38] - 2026-11-19
+
+Private test checkpoint for the changes above. Build and offline shader checks passed. The in-game comparison remains open.
+[Session 128](dev/sessions/SESSION_128.md)
+
 ## [0.5.3-dev.20] - 2026-11-17
 
 Test build, not released (Session 127). Distance haze is not yet played.

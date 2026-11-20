@@ -105,6 +105,14 @@ who answered the earlier three-preset prompt are asked once more in 0.5.2, becau
   flint, ore and resin), Flower Sheets, Plant Textures, Berry Bush Sheets, **Dense Leaves** (on: fuller, more solid distant
   trees) and **Finds Stay Visible** (off: finds shrink with distance; on: they keep a minimum size at any distance).
 
+### Far weather in 0.5.3-dev.38
+
+**Far Clouds** is opt-in. The cloud and water-drop handles on the Thresholds scale set separate distances for clouds
+and falling weather, up to 5,000 blocks. Storms render rain, snow or hail according to local weather and intensity.
+Nearby precipitation uses the game's particles. Clouds can extend over Farseer, where falling precipitation is masked.
+The **Clouds** group on the Developer tab has the storm appearance and shadow controls. The terrain import popup
+has a saved **Don't Show Again** option.
+
 ## In-game commands
 
 | Command | Purpose |
@@ -112,6 +120,8 @@ who answered the earlier three-preset prompt are asked once more in 0.5.2, becau
 | `.dlinfo` | Status: cached/resident sections, meshes, current far edge, settings |
 | `.dldiag [on\|off]` | Show or hide the diagnostics side panel for this session. Off by default. |
 | `.dlconfig [general\|plants\|generate\|developer]` | Open the settings window, optionally on a tab (see Settings and presets). Changes preview live where applicable, Save keeps them and Cancel restores the previous values. In singleplayer the game's own Settings pauses the world, so its Generate tab offers **Open Live Controls + Unpause**, which leaves Settings, unpauses and opens this window. |
+| `.dlclouds here` | On dev.38, compare vanilla precipitation at the player with the published distant weather cell, including amount, type, sample height and age. `rain on` and `rain off` switch falling weather, and `columns on` shows opaque rain cells for the current session. |
+| `.dlframe [seconds] [cpu\|gpu]` | In 0.5.3 test builds, record frame timings for 1–30 seconds. First run `.dlhitch on`. The default is 10 seconds with CPU and GPU timings. Use `.dlframe stop` or `.dlframe status`. The game log gives the location of the JSON capture. |
 | `.dldetail [auto\|manual\|target <px>\|<blocks>]` | Without an argument, report the six transition distances and where they come from. `auto` (the default) chooses them from your field of view and render resolution so every level hands over at the same size on screen, and `target <px>` sets that size (1.5 by default); `manual` returns to your own distances; a number sets a doubling sequence beginning there and switches automatic off. The presets set the target (Quality 1.5, Balanced 2, Performance 3), as does the Developer tab's slider. Saved; `.dlconfig` edits them individually. |
 | `.dlfar <blocks>` | Cap the LOD render distance, from 256. `0` means unlimited. A new install starts at 8,192, the Quality preset. The settings bar moves in 64-block steps up to 1,024, then 512. |
 | `.dltaa [on\|off\|show\|reach\|nudge\|sharpen\|blend\|still\|clip\|reset]` | Distant anti-aliasing: stops distant terrain shimmering as you move by nudging it a fraction of a pixel each frame and blending frames together, on cached terrain only. On by default and saved; also a switch in `.dlconfig`. `reach <px>` sets where it begins as the on-screen width of one block; `nudge`, `sharpen`, `blend` (memory while turning), `still` (memory when still) and `clip` (how strictly old frames must match) tune it. All are saved and all are sliders on the `.dlconfig` Developer tab; `reset` restores the defaults, `show` tints what it touches for the session. With no argument it reports its settings and GPU cost to chat and the client log. |

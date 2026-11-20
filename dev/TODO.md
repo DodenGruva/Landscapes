@@ -4,13 +4,13 @@
 
 ## Start here
 
-Read [Session 127](sessions/SESSION_127.md) first: **0.5.3-dev.20** (`bfb979d`) is the last test build, with rain from
-its own clouds behind nearer clouds, terrain shadows from height maps, distant light without the player's weather and
-distance haze (decisions 85-89); its open work is the section "What Sessions 126 and 127 left open" below. Before it,
-read [Session 126](sessions/SESSION_126.md) (0.5.3-dev.12: Far Clouds, far weather, cloud shadows, far climate from the
-server, decisions 82-85), then [Session 125](sessions/SESSION_125.md), then
+Read [Session 128](sessions/SESSION_128.md) for **0.5.3-dev.38** (`8c76220`), the latest local test build.
+The [weather plan](plans/PLAN_CLOUD_AND_RAIN_OVERHAUL.md) tracks the remaining acceptance work. Earlier context
+is in [Session 127](sessions/SESSION_127.md) for terrain shadows, distant light and haze and
+[Session 126](sessions/SESSION_126.md) for Far Clouds and far climate. For the last release, read
+[Session 125](sessions/SESSION_125.md), then
 [Session 124](sessions/SESSION_124.md). **0.5.2-dev.52**
-(`6395851`) was the last test build, played and accepted on the owner's AMD card and on an NVIDIA RTX 3060 Ti:
+(`6395851`) was the test build for that release, played and accepted on the owner's AMD card and on an NVIDIA RTX 3060 Ti:
 the settings window pass, Dense Leaves with rounded tiles, the NVIDIA read-back stalls removed (decision 81), pictures
 packed with the game's atlas (decision 80) and Finds Stay Visible, on top of Session 124's presets and Farseer coverage;
 sections "What Session 125 left open" onward below. The owner promoted it to **0.5.2** on 2026-11-03 (version stamps and mod page link only; commit `f8043b9`, tagged `v0.5.2`, pushed). It declares game
@@ -34,24 +34,31 @@ fast tier passes (27,056 assertions at 0.5.2-dev.52). Session 118 built the ModD
 is solved for him by the all-cores garbage collector, an opt-in switch on General (0.4.134, settled
 decision 54), and the game's chunk thread rests when it has nothing to do (0.4.132, settled decision 53).
 
-### What Sessions 126 and 127 left open
+### Weather acceptance on dev.38
+
+- **Natural storm route.** Use the same view from outside, across the edge and inside the storm. Check cloud separation,
+  precipitation depth, cloud-base attachment and the transition to vanilla particles while moving. Include a look from
+  above and an oblique sun angle to confirm shadow placement. Verify rain, snow and hail read distinctly and the cloud
+  and rain handles set independent reaches. Check that the import notice stays dismissed after restart.
+- **Weather accuracy.** At a clear point, a storm edge, a valley and a ridge, compare `.dlclouds here` with the live
+  particles and the diagnostic cells. Compare client-only and assisted climate, and check restart and rejoin. Try finer
+  25-block edge sampling if these comparisons show a useful case. The shipped field still uses 50-block cells.
+- **Frame time.** Run paired `.dlframe 15 gpu` captures with `.dlclouds rain off` and `on` at the same view and settings.
+  Test a dry view, a heavy storm in view and an inside-storm view. Use `.dlhitch` for worst frames. Price terrain shadows
+  separately by comparing `terrainshadows 0` with `0.6` and `smallshadows 0` with `1`. The dev.34 captures and dev.36–38
+  offline timings are in [Session 128](sessions/SESSION_128.md). Whole-game improvement on dev.38 remains open.
+- **Portability.** Check the ordered volume with another GPU and in sustained play. The current visual and timing work
+  covers the synthetic shader scenes and the owner's earlier AMD playtests.
+
+### Earlier weather and lighting verification debt
 
 - **Distance haze (dev.20) is unplayed.** Ask for the look at midday, sunset and night, whether 60% at 3 km suits, any line
   at the vanilla edge or where cached terrain meets Farseer, and whether the seven-tab Developer strip fits. Not done: haze
   that thickens in rain or fog, as in the owner's stormy reference scene, without following the player's own weather (G355).
-- **Rain (dev.16) is unjudged.** The owner set rain aside after dev.15 ("let's take a break from rain"); dev.16's rain clouds
-  over every raining tile, occlusion by nearer clouds and curtains hanging from their base have not been looked at. If they
-  still read as fog, G359 and decision 86 say where the last attempts stood; a mock-up in the style of `scripts/fog-mockup`
-  would let the look be judged before a build. Snow is judged 30 blocks above sea level, not at the ground.
-- **A far storm the game holds was missing** from the far sky at one spot where vanilla rained (owner, dev.12). `.dlclouds
-  here`, run standing in the game's rain, compares the game's rain rule and rainfall with the far climate's; not yet run.
 - **The line at vanilla's edge under a cloud shadow** (owner's 18:21 shot, dev.15): dev.16 gives way by the player's own
   cover, resting on the game dimming the whole view under that cloud. Unconfirmed. The full answer would be cloud shadows
   on vanilla terrain itself (patching the game's terrain shaders, which the owner allows "to sensibly fit").
 - **Low-sun speckle:** terrain shadows at a grazing sun may stripe voxel slopes (dev.19 is their first real low-sun test).
-- **Measure the new costs:** a `.dlhitch` pair each for rain shafts (`.dlclouds rain off`/`on`, a storm in view: 40 + 24
-  half-resolution steps) and terrain shadows (`.dlclouds terrainshadows 0` against 0.6, and `smallshadows` 0 against 1).
-  The owner says performance "seems good" through dev.18.
 - **The fast tier's count on 1.22.7 varied** on single runs (27,300-27,504 against 27,607, 0 failures, full on rerun);
   find which group runs fewer assertions sometimes.
 - **The seam fog without its dither (dev.12) is unseen in game.** Ask whether the splotchy shimmer is gone and whether

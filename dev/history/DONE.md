@@ -2,6 +2,15 @@
 
 > Tier 3: append-only completion history moved out of `dev/TODO.md`. Released player-visible behavior also belongs in `CHANGELOG.md`.
 
+## 2026-11-18..19 — Volumetric weather and profiling (0.5.3-dev.21–dev.38)
+
+- Shared world-fixed intensity and type field, terrain-aware sampling and local vanilla comparison.
+- Depth-ordered rain, snow, hail and cloud volumes, with clouds over Farseer and a player-relative vanilla handoff.
+- Independent weather reach handles, saved import notice dismissal and opt-in CPU/GPU frame captures.
+- Sun-ray slab tracing for cloud shadows and GPU shortcuts verified in offline storm and shadow scenes.
+- [Session 128](../sessions/SESSION_128.md) records the implementation and measurements. Latest in-game acceptance remains
+  in [TODO](../TODO.md).
+
 ## 2026-11-17 - Rain from its clouds, terrain shadows, steady distant light, distance haze (0.5.3-dev.13-dev.20)
 
 - **Rain shafts** (Session 126's open item, owner: "unsatisfactory"): a grey curtain in the cloud's own colour (dev.13-dev.14),

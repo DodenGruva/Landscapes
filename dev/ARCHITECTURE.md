@@ -898,6 +898,7 @@ live until the exact replacement persistence revision is acknowledged.
     cloud shadows and fading them made ground brighten on approach (G360), and there give way by how solid the cloud over the
     player is. Rain shafts: an AfterOIT half-resolution march at 0.95, rebuilt with the seam fog's depth-aware upsample.
     Neither the shafts nor the seam fog offsets samples by a hash of the pixel's screen position (G348), and a check keeps it out.
+    Decision 91 records the current ordered volume and sun-ray shadow geometry.
 86. **Rain falls where the game says it rains, from a cloud, behind nearer clouds** (owner, 2026-11-17; 0.5.3-dev.13-dev.16).
     The shafts' extent is the game's own rain field (`FarRainTable`), its side a contour of that field; they hang from the
     cloud base, densest under it and thinning toward the ground, in a share of the game's own lit cloud colour
@@ -906,6 +907,7 @@ live until the exact replacement persistence revision is acknowledged.
     and eases it from its pre-pass value at the game's speed (G357; owner: "rain requires clouds", changing vanilla to fit is
     fine). The march dims the rain by the game's clouds between the camera and the rain (G356). Rejected: rain only under the
     cloud map's cores, columns from a separate noise (dev.10-dev.12), ramps on the rain field (G359).
+    Decisions 90–91 record the current sampling and composition paths.
 87. **Terrain shadows come from height maps of land and canopy** (owner, 2026-11-17; 0.5.3-dev.17-dev.19). `LodShadowHeightField`
     rings: coarse, 8-block cells to about 4 km, each the MEAN top of levels 0-3 (forests shade as a mass, lone trees not);
     fine, 2-block cells to about 1 km, level 0 only, each the HIGHEST top (small hills and every tree shade, trees as a
@@ -924,6 +926,26 @@ live until the exact replacement persistence revision is acknowledged.
     (400-block falloff), applied before the far edge fades into Farseer's colour. This reverses for distant terrain the
     Session 63-64 rule that the game's atmosphere stays exactly as the game makes it; vanilla terrain's own fog and haze are
     untouched. Developer > Haze (60%, 3 km).
+90. **One world-fixed precipitation snapshot drives storm clouds and falling precipitation** (0.5.3-dev.23–dev.24).
+    `FarRainTable` captures owning-thread inputs in bounded slices and publishes an immutable worker result keyed to
+    world, grid footprint, weather override and calendar. It samples 50-block cell centres using the vanilla rain
+    height map, cached terrain or sea level. Region inputs take priority when available. The field stores amount and
+    resolved rain, snow or hail separately, applies `0.02` before quantization, and records input provenance. Cloud tiles
+    sample it at their drifted world positions. Near vanilla particles retain the game's own per-player sample. Compare
+    both with `.dlclouds here` (G362).
+91. **Clouds and falling precipitation share the game's depth-binned transparency pass** (0.5.3-dev.25–dev.38).
+    The ordered pass walks the cloud and precipitation cells front to back against terrain and liquid depth.
+    It preserves separate near, middle and far accumulation, and retraces full-resolution rays at discontinuities.
+    Effects use world-space noise and have distinct rain, snow and hail responses. The player-relative handoff gives
+    the local particle footprint a fixed exclusion and an outer fade. The Farseer mask applies to falling precipitation
+    while cloud geometry continues across the seam (G363). Opaque columns are a session-only diagnostic. Cloud shadows
+    integrate the sun ray through the same cloud slabs (G364). Both dense and sparse ordered paths use GPU height bounds,
+    with per-group skipping in sparse conditions. Fully classified ground spans can be reused across precipitation cells.
+92. **Frame timing captures are opt-in and associate GPU spans with their submitting frame** (0.5.3-dev.33).
+    `.dlframe` uses the CPU profiler and bounded asynchronous GPU timestamp queries. It collects available results later,
+    reports missing spans and timing overhead, and writes the JSON on a worker. CPU and GPU clocks are distinct and spans
+    can nest. Compare paired captures and read the parent span separately from its children. See
+    [Session 128](sessions/SESSION_128.md).
 
 ## Concurrency invariants
 

@@ -6480,3 +6480,39 @@ small casts a shadow (owner, dev.17). The first step 12 blocks out also skips sh
 keep the mean for the coarse ring, where forests should shade as a mass and single trees should not.
 
 **Found:** 2026-11-17, Session 127.
+
+### G362 - A far rain cell and the vanilla particle sample can disagree
+
+**Trigger:** rain at the player does not align with a diagnostic column or the visible distant storm edge.
+
+**Trap:** the game evaluates local precipitation at the player. The distant field samples 50-block cells at representative
+ground heights. Sea-level sampling and rendering every positive amount exaggerated the discrepancy. The field also has
+a refresh interval, and far sample inputs can be estimated.
+
+**Safer action:** use `.dlclouds here` to compare type, amount, elevation, source and field age. Apply the game's `0.02`
+cutoff before GPU quantization. Validate a natural front and check for a saved weather override (G347).
+
+**Found:** 2026-11-18, Session 128.
+
+### G363 - The engine can omit unsigned samplers from its uniform collector
+
+**Trigger:** adding an integer texture sampler to ordered weather or diagnosing missing volumes after a shader change.
+
+**Trap:** an unassigned `usampler2D` can share the default unit with a float sampler. The shader then fails on draw and
+the game resumes drawing its clouds.
+
+**Safer action:** obtain the linked OpenGL location for each program, bind a dedicated unit, and restore the incoming
+texture and sampler. Remove any linear sampler object from the integer texture's unit during the draw.
+
+**Found:** 2026-11-18, dev.29, Session 128.
+
+### G364 - A shifted cloud tile cannot prove a ground shadow
+
+**Trigger:** a dark patch appears on distant ground without a matching cloud along the sun's direction.
+
+**Trap:** shifting the surface position to one nominal cloud height can sample a tile whose actual slab the sun ray misses.
+
+**Safer action:** follow the sun through the published cloud slabs, using their own bottom, top and opacity. Test both the
+expected slanted shadow and the old detached position, with an overhead-sun check.
+
+**Found:** 2026-11-19, dev.35, Session 128.

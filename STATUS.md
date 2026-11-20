@@ -3,17 +3,40 @@
 > Tier 2: current state and verification evidence. Historical measurements and development
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
-**Status date:** `2026-11-17`
-**Mod version:** `0.5.3-dev.20` - the last test build (`bfb979d`, Session 127, copy-installed, not pushed; fast tier 27,639 assertions, 0 failures on 1.22.0 and 1.22.7). 0.5.2 is the latest release of **Doden's Landscapes** (renamed from Vintage Horizons in 0.4.138; mod id `dodenslandscapes`, `.dl` commands, `[Landscapes]` in chat and log, `DodensLandscapes.dll`), licensed GPL-3.0 only with a Vintage Story exception; the owner-played 0.5.2-dev.52 (`6395851`) renumbered, with the mod page link fixed, promoted on 2026-11-03 (commit `f8043b9`), tagged `v0.5.2` and pushed; fast tier 27,056 assertions, 0 failures on game 1.22.0 and 1.22.7. **0.5.1** was the owner-played 0.5.1-dev.7 renumbered (commit `7959339`, not tagged). 0.5.0 (`2826b2e`, tag `v0.5.0`) was the owner-played 0.4.175. Development builds are numbered `<next release>-dev.N`; promotion to a release number is the owner's call
+**Status date:** `2026-11-19`
+**Mod version:** `0.5.3-dev.38` (`8c76220`, [Session 128](dev/sessions/SESSION_128.md)), the latest private test build, verified and copy-installed in both profiles. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
-**Active branch:** `main` (renamed from `codex/water-depth-light` on 2026-10-13); recent checkpoints 0.4.128 `6e1d718`, 0.4.129 `5e4d72c`, 0.4.130 `5fe56a8`, 0.4.131 `bceed3e`, 0.4.132 `92e47ac`, 0.4.133 `f2e47e9`, 0.4.134 `ad6b02b`, 0.4.135 `9951c05`, 0.4.136 `49df945`, 0.4.137 `ed1faa3`, 0.4.138 `346265a`, 0.4.139 `d9c99a9`, 0.4.140 `bbed35b`, 0.4.141 `8f66b6a`, 0.4.142 `f7cc8cd`, 0.4.143 `a0c4633`, 0.4.144 `c23e260`, 0.4.145 `33ce676`, 0.4.146 `934ab3f`, 0.4.147 `789790a`, 0.4.148 `2f1b3ca`, 0.4.149 `dde1c9d`, 0.4.150 `6ac97ef`, 0.4.151 `1b91990`, 0.4.152 `bc5016b`, 0.4.153 `857d24d`, 0.4.154 `39ea1a3`, 0.4.155 `49d7ce5`, 0.4.156 `295c22c`, 0.4.157 `a6e0024`, 0.4.158 `be83144`, 0.4.159 `d947570`, 0.4.160 `f3efb97`, 0.4.161 `a82a1f7`, 0.4.162 `bd12ffe`, 0.4.163 `774e9a4`, 0.4.164 `e057a00`, 0.4.165 `5d0e0b4`, 0.4.166 `e62f602`, 0.4.167 `1e7990e`, 0.4.168 `84bdbb7`, 0.4.169 `09a79e7`, 0.4.170 `0cf3032`, 0.4.171 `7d16b6e`, 0.4.172 `2788609`, 0.4.173 `f91c389`, 0.4.174 `b5c99b7`, 0.4.175 `ff9a083`, 0.5.0 `2826b2e`, 0.5.1-dev.2 `621ac7c`, 0.5.1-dev.3 `6b46739`, 0.5.1-dev.4 `102d1e1`, 0.5.1-dev.5 `939af75`, 0.5.1-dev.6 `4421cc3`, 0.5.1-dev.7 `9fa0026`, 0.5.1 `7959339`, 0.5.2-dev.1 `0fc55ef`, 0.5.2-dev.2 `ccd72be`, 0.5.2-dev.3 `07f1aed`, 0.5.2-dev.4 `8216b6f`, 0.5.2-dev.5 `21730b3`, 0.5.2-dev.6 `e2fb684`, 0.5.2-dev.7 `5b595dd`, 0.5.2-dev.18 `39d14bd`, 0.5.2-dev.19 `a331c86`, 0.5.2-dev.20 `6205660`, 0.5.2-dev.21 `c59e268`, 0.5.2-dev.22 `37cf29d`, 0.5.2-dev.23 `e482117`, 0.5.2-dev.24 `239b0f5`, 0.5.2-dev.25 `6551457`, 0.5.2-dev.26 `ece970d`, 0.5.2-dev.27 `61885d3`, 0.5.2-dev.28 `fa66720`, 0.5.2-dev.29 `7d845ac`, 0.5.2-dev.30 `c20b06f`, 0.5.2-dev.31 `38c0bd1`, 0.5.2-dev.32 `a99b88e`; everything through 0.5.1 pushed to `main` on `DodenGruva/Landscapes` (now public) on 2026-10-22; the history was rewritten to his GitHub no-reply address on 2026-10-13
+**Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
-**Source files:** `177` C# files under `VintageHorizons/src`
+**Source files:** `183` C# files under `VintageHorizons/src`
 **Assist protocol:** `1` (feature bit 3 and the append-only far-climate pair since 0.5.3-dev.6)
 **Blob format:** `4`
 **Database schema:** `6` (column fingerprints carry their own rule version, now `2`)
 
 ## Current result
+
+**0.5.3-dev.38 expands ordered volumetric weather and cuts GPU work in the tested storm views.** Far Clouds remains
+opt-in. With it enabled, rain, snow and hail render in the same distance-ordered pass as clouds. They use one 50-block
+weather field that drives both falling density and storm-cloud appearance. Terrain, water and nearer cloud layers
+obscure further precipitation. Vanilla particles take over near the player. Falling precipitation is masked over
+Farseer, where clouds can still draw. Cloud shadows on cached terrain and water trace sunlight through the cloud slabs.
+
+The Thresholds scale has separate cloud and water-drop reach handles. The import notice can be dismissed permanently.
+`.dlclouds here` compares the local vanilla sample with the published weather cell. `.dlframe` captures per-frame CPU
+and GPU timings. The owner used it twice on dev.34, before the latest shadow and weather changes.
+
+- **Offline verification:** the dev.38 Release build compiled on 1.22.7 with zero warnings or errors. Fast checks
+  passed with 27,635 assertions on 1.22.0 and 27,621 on 1.22.7, with zero failures. The shader harness passed on both.
+- **Offline performance:** at 1080p, dev.36 saved 0.08–0.26 ms in five broad-storm views. Dev.37 saved about 0.05 ms
+  in the heavy-overcast shadow fixture, with identical shading. Dev.38 saved 0.02–0.05 ms in three Farseer scenes
+  and took 0.007 ms longer in the mask-disabled storm interior. Its five output comparisons matched dev.37 exactly.
+- **In-game acceptance:** dev.38's appearance, FPS and hitch impact remain open. Use a paired route across a natural
+  storm and compare shadow placement, distinct layers and the vanilla handoff.
+
+[Session 128](dev/sessions/SESSION_128.md) records the full evidence. See the [weather plan](dev/plans/PLAN_CLOUD_AND_RAIN_OVERHAUL.md)
+for the remaining gates.
+
+## Previous checkpoints
 
 **0.5.3-dev.20, rain from its clouds, terrain shadows, steady distant light, distance haze (2026-11-17).** Session 127,
 dev.13 to dev.20. Copy-installed to both Mods folders, not pushed. 27,639 assertions, 0 failures on 1.22.0 and 1.22.7.
@@ -1330,9 +1353,9 @@ It covers:
 
 ## Next work
 
-Begin with [Session 127](dev/sessions/SESSION_127.md) and the top of [TODO](dev/TODO.md). 0.5.2 is released and pushed;
-0.5.3-dev.20 is the last test build. Its haze waits to be played, its rain to be judged, and the new costs to be measured
-(TODO, "What Sessions 126 and 127 left open"); everything else below is still open and the owner's call.
+Begin with [Session 128](dev/sessions/SESSION_128.md) and the weather acceptance section of [TODO](dev/TODO.md).
+The latest private build is 0.5.3-dev.38. Visual acceptance on a natural storm route and paired `.dlframe` measurements
+are the next weather checks. Distance haze and the earlier non-weather verification debt remain listed in TODO.
 
 1. **Publishing, on the owner's calls:** 0.5.2 is the latest release, tagged `v0.5.2` and pushed to the public
    `DodenGruva/Landscapes` on 2026-11-03; the owner uploads the zip and the changelog's [0.5.2] entry to ModDB
