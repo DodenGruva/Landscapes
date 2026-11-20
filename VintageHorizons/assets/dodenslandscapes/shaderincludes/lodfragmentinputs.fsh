@@ -271,6 +271,8 @@ uniform int blockLightEnabled;
 // fresh image of the clouds on screen, and the map is never read then.
 uniform int vhCloudShadowEnabled;
 uniform sampler2D vhCloudMap;
+uniform sampler2D vhCloudShadowBounds;
+uniform int vhCloudShadowBoundsReady;
 uniform vec2 vhCloudOrigin;
 uniform float vhCloudLevel;
 uniform float vhCloudTileSize;
@@ -281,6 +283,7 @@ uniform float vhCloudShadowDepth;
 uniform float vhCloudShadowSeamFade;
 // How solid the cloud over the player's own tile is, 0-1 (RainClouds.PlayerCover).
 uniform float vhCloudPlayerCover;
+#include lodcloudshadow.fsh
 
 // Terrain shadows (LodShadowHeightField): the mean top of the land and its canopy per 8-block
 // cell, height / 4096, 0 unknown, in a repeating ring. Strength 0 is off, and the map is read only

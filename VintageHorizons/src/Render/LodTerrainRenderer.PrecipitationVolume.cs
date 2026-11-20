@@ -264,10 +264,10 @@ public partial class LodTerrainRenderer
             rainOriginXZ.Y = field == null ? frame.OriginZ : (float)(field.Grid.OriginTileZ * (double)FarRainTable.TileBlocks - camera.Z);
             rainCloudOriginXZ.X = frame.OriginX;
             rainCloudOriginXZ.Y = frame.OriginZ;
-            if (useBounds)
+            if (useBounds || (FarCloudShadows.On && capi.World.Calendar.SunPositionNormalized.Y > 0f))
             {
                 var profile = OrderedWeatherCapturePart("dl:weather bounds");
-                try { DrawWeatherBounds(frame, field != null, saved.DrawFramebuffer); }
+                try { DrawWeatherBounds(frame, useBounds && field != null, saved.DrawFramebuffer); }
                 finally { profile.Leave(); }
             }
 

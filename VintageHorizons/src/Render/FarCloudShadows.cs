@@ -8,8 +8,8 @@ using Vintagestory.GameContent;
 namespace VintageHorizons.Render;
 
 /// <summary>
-/// Cloud shadows on distant cached terrain, from the game's own volumetric cloud map, so a shadow
-/// lies under exactly the cloud the player sees.
+/// Cloud shadows on distant cached terrain, traced toward the sun through the game's own
+/// volumetric cloud map.
 ///
 /// <para>The map (<c>CloudRendererMap.TextureMap</c>, RGBA32F, one texel per 50-block tile) holds
 /// per tile r = opacity, b and a = the bottom and top of the cloud slab in tiles above the cloud
@@ -252,28 +252,12 @@ internal static class FarCloudShadows
 }
 
 /// <summary>
-/// The shadow's arithmetic, line for line what lodsurfacefinish.fsh does, so the checks can hold
-/// it to the game's own cloud model.
+/// A reference for the single-slab optical depth and the shade blend.
 /// </summary>
 internal static class FarCloudShadowMath
 {
     /// <summary>The sun is never taken lower than this, so the projection to the cloud stays finite.</summary>
     internal const float MinLightY = 0.05f;
-
-    /// <summary>
-    /// The map coordinate a fragment's light ray reaches at the cloud level, in texels, already
-    /// shifted half a texel so that floor() gives the lower-left of the four texel centres around it.
-    /// <paramref name="relX"/>, <paramref name="relZ"/> are camera-relative; the origin likewise.
-    /// </summary>
-    internal static (double U, double V) MapCoordinate(double relX, double relZ, double y,
-        double lightX, double lightY, double lightZ, double originX, double originZ,
-        double cloudLevel, double tileSize)
-    {
-        // Ground inside or above the slab reads its own column.
-        double rise = Math.Max(cloudLevel - y, 0.0) / Math.Max(lightY, MinLightY);
-        return ((relX + lightX * rise - originX) / tileSize - 0.5,
-                (relZ + lightZ * rise - originZ) / tileSize - 0.5);
-    }
 
     /// <summary>
     /// How much of the light the cloud stops: <c>1 - exp(-r * path)</c>, the path through the slab

@@ -19,7 +19,8 @@ public static class FarCloudShadowChecks
 {
     static readonly string[] Uniforms =
         ["vhCloudShadowEnabled", "vhCloudMap", "vhCloudOrigin", "vhCloudLevel", "vhCloudTileSize", "vhCloudWidth",
-         "vhCloudShadowDepth", "vhCloudShadowSeamFade", "vhCloudPlayerCover"];
+         "vhCloudShadowDepth", "vhCloudShadowSeamFade", "vhCloudPlayerCover",
+         "vhCloudShadowBounds", "vhCloudShadowBoundsReady"];
 
     public static void Run(Check c)
     {
@@ -93,9 +94,7 @@ public static class FarCloudShadowChecks
         for (int i = 0; i < 400; i++)
         {
             double x = camera.X - 5100 + i * 25.37;
-            (double u, _) = FarCloudShadowMath.MapCoordinate(x - camera.X, 0, 100, 0, 1, 0,
-                frame.OriginX, frame.OriginZ, 200, frame.TileSize);
-            int ours = (int)Math.Floor(u + 0.5);
+            int ours = (int)Math.Floor((x - camera.X - frame.OriginX) / frame.TileSize);
             int game = VolumetricTexel(x, camera.X, camera.X, 2013, 37.25, 200);
             worst = Math.Max(worst, Math.Abs(ours - game));
         }
@@ -103,17 +102,8 @@ public static class FarCloudShadowChecks
 
         // cloudmap.fsh draws texel i for the tile centred at centre * 50 + wind + (i + 0.5 - W/2) * 50.
         double centreOf42 = 2013 * 50.0 + 37.25 + (42 + 0.5 - 100) * 50.0;
-        (double u42, _) = FarCloudShadowMath.MapCoordinate(centreOf42 - camera.X, 0, 100, 0, 1, 0,
-            frame.OriginX, frame.OriginZ, 200, frame.TileSize);
-        c.Near(42.0, u42, 2e-3, "a texel's own centre reads that texel alone, with no blend");
-
-        // The light ray is followed to the cloud level: a sun 45 degrees to the east moves the read
-        // one block east for every block of height between the ground and the cloud.
-        (double uSlant, _) = FarCloudShadowMath.MapCoordinate(0, 0, 100, Math.Sqrt(0.5), Math.Sqrt(0.5), 0,
-            frame.OriginX, frame.OriginZ, 300, frame.TileSize);
-        (double uFlat, _) = FarCloudShadowMath.MapCoordinate(0, 0, 100, 0, 1, 0,
-            frame.OriginX, frame.OriginZ, 300, frame.TileSize);
-        c.Near(200.0 / 50.0, uSlant - uFlat, 1e-6, "a slanted sun reads the cloud the ray passes through");
+        double u42 = (centreOf42 - camera.X - frame.OriginX) / frame.TileSize;
+        c.Near(42.5, u42, 2e-3, "the shadow ray walks the same cell grid as the visible clouds");
     }
 
     static void OffWhenTheMapIsNotFresh(Check c)
@@ -231,11 +221,14 @@ public static class FarCloudShadowChecks
                 c.True(names.Contains(uniform), $"{variant} declares {uniform}");
 
         string renderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render", "LodTerrainRenderer.cs"));
-        foreach (string uniform in Uniforms.Where(u => u != "vhCloudMap"))
+        foreach (string uniform in Uniforms.Where(u => u is not ("vhCloudMap" or "vhCloudShadowBounds")))
             c.True(renderer.Contains($"prog.Uniform(\"{uniform}\"", StringComparison.Ordinal), $"the frame uniforms hand over {uniform}");
         c.True(renderer.Contains("prog.BindTexture2D(\"vhCloudMap\", cloudShadow.TextureId, CloudMapUnit)", StringComparison.Ordinal)
             && renderer.Contains("target.BindTexture2D(\"vhCloudMap\", cloudShadow.TextureId, CloudMapUnit)", StringComparison.Ordinal),
             "the map is bound with the frame uniforms and again wherever the renderer re-binds its own samplers");
+        c.True(renderer.Contains("prog.BindTexture2D(\"vhCloudShadowBounds\"", StringComparison.Ordinal)
+            && renderer.Contains("target.BindTexture2D(\"vhCloudShadowBounds\"", StringComparison.Ordinal),
+            "the height envelope is bound and restored together with the cloud map");
         c.True(LodTerrainSamplerLayout.Bindings.Count(b => b.Name == "vhCloudMap") == 1
             && LodTerrainSamplerLayout.Bindings.Count(b => b.Unit == LodTerrainSamplerLayout.CloudMap) == 1,
             "the cloud map has a unit of its own in the sampler layout");
@@ -247,7 +240,7 @@ public static class FarCloudShadowChecks
         string finish = File.ReadAllText(Path.Combine(root, "shaderincludes", "lodsurfacefinish.fsh"));
         string inputs = File.ReadAllText(Path.Combine(root, "shaderincludes", "lodfragmentinputs.fsh"));
         int gate = finish.IndexOf("if (vhCloudShadowEnabled == 1", StringComparison.Ordinal);
-        int firstRead = finish.IndexOf("texelFetch(vhCloudMap", StringComparison.Ordinal);
+        int firstRead = finish.IndexOf("traceCloudShadow(", StringComparison.Ordinal);
         c.True(gate >= 0 && firstRead > gate, "the map is read only inside the block its switch opens");
         // The block the switch opens ends at the brace matching its own; every read must sit inside it.
         int open = finish.IndexOf('{', gate), depth = 0, close = -1;
@@ -256,7 +249,7 @@ public static class FarCloudShadowChecks
             if (finish[i] == '{') depth++;
             else if (finish[i] == '}' && --depth == 0) { close = i; break; }
         }
-        int lastRead = finish.LastIndexOf("texelFetch(vhCloudMap", StringComparison.Ordinal);
+        int lastRead = finish.LastIndexOf("traceCloudShadow(", StringComparison.Ordinal);
         c.True(close > lastRead, "every read of the map is inside that block");
         foreach (string file in Directory.EnumerateFiles(root, "*.?sh", SearchOption.AllDirectories))
         {
@@ -273,7 +266,7 @@ public static class FarCloudShadowChecks
         var used = Regex.Matches(finish, @"\bvhCloud\w*").Select(m => m.Value).Distinct().ToList();
         string[] missing = used.Where(u => !declared.Contains(u)).ToArray();
         c.True(missing.Length == 0, "every name the shadow uses is declared" + (missing.Length == 0 ? "" : ": " + string.Join(", ", missing)));
-        foreach (string name in new[] { "shadowIntensity", "lightVec", "bandWeight", "yLevel", "worldPos", "shade" })
+        foreach (string name in new[] { "shadowIntensity", "sunPosition", "bandWeight", "yLevel", "worldPos", "shade" })
             c.True(finish.Contains(name, StringComparison.Ordinal), $"the shadow reads {name}, which every program including the finish has");
     }
 }

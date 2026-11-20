@@ -12,6 +12,13 @@ public partial class LodTerrainRenderer
     IShaderProgram? weatherBoundsProgram;
     int weatherGroupsFramebuffer, weatherBoundsFramebuffer;
     int weatherGroupsTexture, weatherBoundsTexture, weatherGroupsSize;
+    int weatherBoundsCloudMap, weatherBoundsCloudWidth;
+    long weatherBoundsFrame = -2;
+
+    bool CloudShadowBoundsReady => weatherBoundsTexture != 0
+        && weatherBoundsCloudMap == cloudShadow.TextureId
+        && weatherBoundsCloudWidth == cloudShadow.Width
+        && (weatherBoundsFrame == frameCounter - 1 || weatherBoundsFrame == frameCounter);
 
     // Broad storms hit enough cells that the reduction can cost more than it saves.
     static bool ShouldBuildWeatherBounds(FarRainTable.Result? field) =>
@@ -34,6 +41,8 @@ public partial class LodTerrainRenderer
         if (weatherBoundsTexture != 0) GL.DeleteTexture(weatherBoundsTexture);
         weatherGroupsFramebuffer = weatherBoundsFramebuffer = 0;
         weatherGroupsTexture = weatherBoundsTexture = weatherGroupsSize = 0;
+        weatherBoundsCloudMap = weatherBoundsCloudWidth = 0;
+        weatherBoundsFrame = -2;
     }
 
     // Both reductions read this frame's published maps on the GPU. A camera move or weather
@@ -73,6 +82,9 @@ public partial class LodTerrainRenderer
             bounds.BindTexture2D("groupBounds", weatherGroupsTexture, 2);
             bounds.Uniform("reduceBounds", 1);
             DrawWeatherBoundsTarget(weatherBoundsFramebuffer, 1);
+            weatherBoundsCloudMap = frame.TextureId;
+            weatherBoundsCloudWidth = frame.Width;
+            weatherBoundsFrame = frameCounter;
         }
         finally
         {

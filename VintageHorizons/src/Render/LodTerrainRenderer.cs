@@ -6481,9 +6481,12 @@ public partial class LodTerrainRenderer : IRenderer
         // Far Clouds' shadow. Declared in the fragment inputs every one of these programs shares (G174);
         // the map is bound only when the shader may read it.
         prog.Uniform("vhCloudShadowEnabled", cloudShadow.On ? 1 : 0);
+        prog.Uniform("vhCloudShadowBoundsReady", cloudShadow.On && CloudShadowBoundsReady ? 1 : 0);
         if (cloudShadow.On)
         {
             prog.BindTexture2D("vhCloudMap", cloudShadow.TextureId, CloudMapUnit);
+            if (CloudShadowBoundsReady)
+                prog.BindTexture2D("vhCloudShadowBounds", weatherBoundsTexture, LodTerrainSamplerLayout.CloudShadowBounds);
             prog.Uniform("vhCloudOrigin", cloudShadow.OriginX, cloudShadow.OriginZ);
             prog.Uniform("vhCloudLevel", cloudShadow.CloudLevel);
             prog.Uniform("vhCloudTileSize", cloudShadow.TileSize);
@@ -7463,7 +7466,11 @@ public partial class LodTerrainRenderer : IRenderer
             target.BindTexture2D("seasonColumn", seasonColumnTexture.TextureId,
                 SeasonColumnUnit);
         if (cloudShadow.On)
+        {
             target.BindTexture2D("vhCloudMap", cloudShadow.TextureId, CloudMapUnit);
+            if (CloudShadowBoundsReady)
+                target.BindTexture2D("vhCloudShadowBounds", weatherBoundsTexture, LodTerrainSamplerLayout.CloudShadowBounds);
+        }
         if (TerrainShadowsDrawable)
             target.BindTexture2D("vhShadowHeights", shadowHeights.TextureId, ShadowHeightsUnit);
         if (SmallShadowsDrawable)

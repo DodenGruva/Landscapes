@@ -778,6 +778,49 @@ def precipitation_ground_checks(gl, program):
                 rain_visible_only_on_cached_side=True)
 
 
+def cloud_shadow_checks(gl, shaders, vertex):
+    ray = (shaders.parent / 'shaderincludes/lodcloudshadow.fsh').read_text()
+    program = gl.program(vertex, '#version 330 core\n' + ray + '''
+uniform vec3 receiver;
+uniform vec3 sun;
+uniform vec2 envelope;
+uniform sampler2D cloudGrid;
+out vec4 color;
+void main()
+{
+    vec2 cell = (receiver.xz + 300.0) / 50.0;
+    float depth = traceCloudShadow(cell, (receiver.y - 250.0) / 50.0, sun, cloudGrid, 12, envelope);
+    color = vec4(depth);
+}
+''')
+    grid = [value for z in range(12) for x in range(12)
+            for value in ((1., 0., 1.4, 3.8) if (x, z) == (7, 6) else (0., 0., 1.4, 3.8))]
+
+    def blocked(receiver, sun, envelope):
+        gl.fn('UseProgram', None, C.c_uint)(program)
+        gl.uniform(program, 'receiver', receiver)
+        gl.uniform(program, 'sun', sun)
+        gl.uniform(program, 'envelope', envelope)
+        return gl.render_target(program, 1, 1, [('cloudGrid', 12, 12, grid)])[2][0]
+
+    diagonal = (math.sqrt(0.5), math.sqrt(0.5), 0.)
+    cases = {
+        'old_detached_patch': ((-25., 150., 25.), diagonal, 0.),
+        'actual_slanted_shadow': ((-125., 150., 25.), diagonal, 1. - math.exp(-math.sqrt(2))),
+        'directly_under_overhead_sun': ((75., 150., 25.), (0., 1., 0.), 1. - math.exp(-2.4)),
+        'outside_cloud_at_zenith': ((110., 150., 25.), (0., 1., 0.), 0.),
+        'above_cloud': ((75., 450., 25.), (0., 1., 0.), 0.),
+    }
+    report = {}
+    for name, (receiver, sun, expected) in cases.items():
+        normal = blocked(receiver, sun, (1.4, 3.8))
+        fallback = blocked(receiver, sun, (-1.25, 11.))
+        assert abs(normal - expected) < 1e-5 and abs(fallback - expected) < 1e-5, (name, normal, fallback)
+        report[name] = normal
+    assert blocked((-125., 150., 25.), diagonal, (1e20, -1e20)) == 0.
+    return report
+
+
 def volume_checks(gl, shaders, destination, game_assets):
     gl.weather_bounds_program = gl.program((shaders / 'lodweatherbounds.vsh').read_text(),
                                           (shaders / 'lodweatherbounds.fsh').read_text())
@@ -897,6 +940,7 @@ def volume_checks(gl, shaders, destination, game_assets):
     run('mixed-storm', VolumeScene(shape, deck), image=True, width=321, height=181)
     report['precipitation_ground'] = precipitation_ground_checks(gl, program)
     report['cloud_ordering'] = cloud_order_checks(gl, program, destination)
+    report['cloud_shadow'] = cloud_shadow_checks(gl, shaders, vertex)
     compose = native_compositor(gl, game_assets, vertex)
     report['stock_oit'] = probe_stock_oit(gl, game_assets, vertex, compose)
     direct_fragment = weather_fragment(shaders, 'lodprecipitationdirect.fsh')

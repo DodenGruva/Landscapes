@@ -42,9 +42,8 @@
     }
 #endif
 
-    // Far Clouds' shadow. The light ray is followed up to the cloud level, the four map texels
-    // around it are blended by hand (the map is NEAREST), and the cloud stops 1 - exp(-opacity *
-    // path through its slab), the model cloudvolumetric.fsh draws the clouds with. At full cover
+    // Far Clouds' shadow. Follow the sun ray through the same cloud slabs the sky renderer draws.
+    // At full cover
     // it takes vhCloudShadowDepth of the light while the sun is up, taken as the darker of that and
     // the facing shade as vanilla takes it. Across the seam band vhCloudShadowSeamFade of it fades
     // out; 0, the default, keeps it to the seam, because fading it made shaded ground brighten as
@@ -55,37 +54,22 @@
     float vhCloudBright = 1.0;
     // How much of the sun the cloud above stops, for terrain shadows below: none under solid cloud.
     float vhSunCloudBlocked = 0.0;
-    float vhCloudStrength = vhCloudShadowDepth * smoothstep(0.0, 0.15, lightVec.y)
+    float vhCloudStrength = vhCloudShadowDepth * smoothstep(0.0, 0.15, sunPosition.y)
         * smoothstep(0.15, 0.5, dayLight);
     // Under its own cloud the game dims the whole view, vanilla terrain with it, so near the seam the
     // shadow also gives way by how solid the cloud over the player is: no hard line at vanilla's
     // edge then, and full shadows still reach the seam while the player stands in sun.
     float vhCloudKeep = 1.0 - max(vhCloudShadowSeamFade, vhCloudPlayerCover) * bandWeight;
-    if (vhCloudShadowEnabled == 1 && vhCloudStrength > 0.0 && lightVec.y > 0.0 && vhCloudKeep > 0.0)
+    if (vhCloudShadowEnabled == 1 && vhCloudStrength > 0.0 && vhCloudKeep > 0.0)
     {
-        float vhCloudLightY = max(lightVec.y, 0.05);
-        vec2 vhCloudAt = (worldPos.xz + lightVec.xz * (max(vhCloudLevel - yLevel, 0.0) / vhCloudLightY)
-            - vhCloudOrigin) / vhCloudTileSize - 0.5;
-        vec2 vhCloudCell = floor(vhCloudAt);
-        if (all(greaterThanEqual(vhCloudCell, vec2(0.0)))
-            && all(lessThan(vhCloudCell, vec2(float(vhCloudWidth - 1)))))
-        {
-            ivec2 vhCloudTexel = ivec2(vhCloudCell);
-            vec2 vhCloudMix = vhCloudAt - vhCloudCell;
-            vec4 vhCloud = mix(
-                mix(texelFetch(vhCloudMap, vhCloudTexel, 0),
-                    texelFetch(vhCloudMap, vhCloudTexel + ivec2(1, 0), 0), vhCloudMix.x),
-                mix(texelFetch(vhCloudMap, vhCloudTexel + ivec2(0, 1), 0),
-                    texelFetch(vhCloudMap, vhCloudTexel + ivec2(1, 1), 0), vhCloudMix.x),
-                vhCloudMix.y);
-            float vhCloudBelow = max(yLevel, vhCloudLevel + vhCloud.b * vhCloudTileSize);
-            float vhCloudPath = max(0.0, vhCloudLevel + vhCloud.a * vhCloudTileSize - vhCloudBelow)
-                / vhCloudLightY / vhCloudTileSize;
-            float vhCloudBlocked = 1.0 - exp(-max(vhCloud.r, 0.0) * vhCloudPath);
-            vhCloudBright = 1.0 - vhCloudStrength * vhCloudBlocked * vhCloudKeep;
-            shade = min(shade, vhCloudBright);
-            vhSunCloudBlocked = vhCloudBlocked;
-        }
+        // Fallback envelope covers the game's cloud slabs even before a reduction is available.
+        vec2 vhCloudHeights = vhCloudShadowBoundsReady == 1
+            ? texelFetch(vhCloudShadowBounds, ivec2(0), 0).xy : vec2(-1.25, 11.0);
+        float vhCloudBlocked = traceCloudShadow((worldPos.xz - vhCloudOrigin) / vhCloudTileSize,
+            (yLevel - vhCloudLevel) / vhCloudTileSize, sunPosition, vhCloudMap, vhCloudWidth, vhCloudHeights);
+        vhCloudBright = 1.0 - vhCloudStrength * vhCloudBlocked * vhCloudKeep;
+        shade = min(shade, vhCloudBright);
+        vhSunCloudBlocked = vhCloudBlocked;
     }
 
     // Terrain shadows (0.5.3-dev.17). From the fragment toward the sun, twelve steps that widen
