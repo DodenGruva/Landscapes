@@ -340,7 +340,7 @@ class VolumeScene:
     def band(first, last, amount, kind, left=10, right=20):
         return {(x, z): (amount, kind) for z in range(first, last) for x in range(left, right)}
 
-    def render(self, gl, program, *, camera=None, direction=1., pitch=0., clock=0., wind=(0.12, 0.07),
+    def render(self, gl, program, *, camera=None, direction=1., pitch=0., roll=0., clock=0., wind=(0.12, 0.07),
                terrain=2200., water=6000., width=161, height=91, outputs=1, has_weather=True,
                trace_mode=0, half=None, reach=6000., ground=None, bounds=None,
                player_offset=(0., 0.)):
@@ -349,6 +349,11 @@ class VolumeScene:
         c, s = math.cos(pitch), math.sin(pitch)
         inverse_view = [direction, 0., 0., 0., 0., c, -direction * s, 0.,
                         0., s, direction * c, 0., 0., 0., 0., 1.]
+        if roll:
+            cx, sx = math.cos(roll), math.sin(roll)
+            right, up = inverse_view[:4], inverse_view[4:8]
+            inverse_view[:4] = [a * cx + b * sx for a, b in zip(right, up)]
+            inverse_view[4:8] = [b * cx - a * sx for a, b in zip(right, up)]
         near, far = 2., 6000.
         inverse_projection = [0.42, 0., 0., 0., 0., 0.24, 0., 0.,
                               0., 0., 0., (1/far - 1/near) / 2, 0., 0., 1., (1/near + 1/far) / 2]
@@ -634,11 +639,11 @@ def cloud_order_checks(gl, program, destination):
     return summary
 
 
-def ordered_oit_checks(gl, vertex, fragment, direct_fragment, clouds_fragment, reference, compose):
+def ordered_oit_checks(gl, vertex, fragment, direct_fragment, clouds_vertex, clouds_fragment, reference, compose):
     """Run the actual engine compositor on all six outputs of the game shader variant."""
     oit = gl.program(vertex, fragment.replace('#version 330 core', '#version 330 core\n#define USEOIT 1', 1))
     direct_oit = gl.program(vertex, direct_fragment.replace('#version 330 core', '#version 330 core\n#define USEOIT 1', 1))
-    clouds_oit = gl.program(vertex, clouds_fragment.replace('#version 330 core', '#version 330 core\n#define USEOIT 1', 1))
+    clouds_oit = gl.program(clouds_vertex, clouds_fragment.replace('#version 330 core', '#version 330 core\n#define USEOIT 1', 1))
     location = gl.fn('GetUniformLocation', C.c_int, C.c_uint, C.c_char_p)
     assert all(location(clouds_oit, name) == -1 for name in
                (b'rainTable', b'farseerGround', b'rainFoldNoise', b'halfDepth', b'traceMode'))
@@ -715,6 +720,43 @@ def ordered_oit_checks(gl, vertex, fragment, direct_fragment, clouds_fragment, r
         assert dry[5][centre + 3] > 0.3
         assert max(abs(a - b) for a, b in zip(wet[5][centre:centre + 4], dry[5][centre:centre + 4])) <= 0.001, name
     results['overhead_handoff'] = 'cloud only in both ordered shaders'
+    results['dry_view_clip'] = dry_view_clip_checks(gl, clouds_vertex, clouds_oit, oit)
+    return results
+
+
+def dry_view_clip_checks(gl, vertex, clipped, reference):
+    # A constant output shows where the GPU rasterized the triangle before cloud sampling.
+    marker = gl.program(vertex, '#version 330 core\nout vec4 colour;\nvoid main() { colour = vec4(1.0); }')
+    overcast = VolumeScene(clouds={(x, z): (0.8, 224., 304., (0.55, 0.60, 0.64))
+                                   for x in range(7, 25) for z in range(6, 25)})
+    results = {}
+    for name, scene, camera, pitch, coverage in (
+        ('empty', VolumeScene(), (25, 175, 0), 0.0, 'none'),
+        ('below_looking_down', overcast, (25, 175, 0), -0.60, 'none'),
+        ('below_horizon', overcast, (25, 175, 0), -0.07, 'partial'),
+        ('inside', overcast, (25, 260, 0), 0.0, 'full'),
+        ('above_horizon', overcast, (25, 430, 0), -0.05, 'partial'),
+        ('above_looking_up', overcast, (25, 430, 0), 0.60, 'none'),
+    ):
+        width, height, image = scene.render(gl, marker, has_weather=False, camera=camera, pitch=pitch)
+        shaded = sum(x > 0.0 for x in image[0::4])
+        assert (shaded == 0 if coverage == 'none' else shaded == width * height if coverage == 'full'
+                else 0 < shaded < width * height), (name, shaded)
+        args = dict(has_weather=False, camera=camera, pitch=pitch, outputs=6)
+        before = scene.render(gl, reference, **args)[2]
+        after = scene.render(gl, clipped, **args)[2]
+        assert before == after, name
+        if coverage == 'partial':
+            assert any(after[5]), name
+        results[name] = dict(rasterized_pixels=shaded, pixels=width * height)
+    rolled = dict(has_weather=False, camera=(25, 175, 0), pitch=-0.07, roll=0.45)
+    width, height, image = overcast.render(gl, marker, **rolled)
+    shaded = sum(x > 0.0 for x in image[0::4])
+    assert 0 < shaded < width * height
+    before = overcast.render(gl, reference, outputs=6, **rolled)[2]
+    after = overcast.render(gl, clipped, outputs=6, **rolled)[2]
+    assert any(after[5]) and before == after
+    results['rolled_horizon'] = dict(rasterized_pixels=shaded, pixels=width * height)
     return results
 
 
@@ -1016,8 +1058,10 @@ def volume_checks(gl, shaders, destination, game_assets):
     compose = native_compositor(gl, game_assets, vertex)
     report['stock_oit'] = probe_stock_oit(gl, game_assets, vertex, compose)
     direct_fragment = weather_fragment(shaders, 'lodprecipitationdirect.fsh')
+    clouds_vertex = (shaders / 'lodprecipitationclouds.vsh').read_text()
     clouds_fragment = weather_fragment(shaders, 'lodprecipitationclouds.fsh')
-    report['ordered_oit'] = ordered_oit_checks(gl, vertex, fragment, direct_fragment, clouds_fragment, program, compose)
+    report['ordered_oit'] = ordered_oit_checks(gl, vertex, fragment, direct_fragment, clouds_vertex, clouds_fragment,
+                                               program, compose)
     (destination / 'volume-results.json').write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report, indent=2))
 
