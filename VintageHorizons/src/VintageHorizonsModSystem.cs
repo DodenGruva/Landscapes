@@ -472,6 +472,7 @@ public partial class VintageHorizonsModSystem : ModSystem
     string CloudsStatus() => FarClouds.Describe(capi) + " " + FarClimateStatus()
         + " " + (renderer?.RainShaftsStatus ?? "rain shafts: no terrain renderer")
         + "; " + (renderer?.TerrainShadowStatus ?? "terrain shadows: no terrain renderer")
+        + (renderer == null ? "" : ", " + renderer.VanillaShadowStatus)
         + "; " + (renderer?.WeatherGroundStatus() ?? "ground under weather: no terrain renderer") + ".";
 
     /// <summary>Compare the actual inputs to vanilla's local particles with the published rain cell.</summary>
@@ -5017,7 +5018,8 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "shadowdepth 0-1 | seamfade 0-1 | raintone 0-1.5 | raindensity 0-4 | rainclouds 0-1 (storm cloud strength) "
                 + "| stormcoverage 0-1 | stormthickness 0-1 | stormdarkening 0-1 | terrainshadows 0-1 "
                 + "(land and forests shading distant ground; 0 off) | smallshadows 0-1 (small hills and trees within level 0, "
-                + "as a share of that; 0 off) | haze 0-1 (distance haze at the horizon; 0 off) "
+                + "as a share of that; 0 off) | vanillashadows on|off (terrain shadows on the game's own terrain; "
+                + "session only) | haze 0-1 (distance haze at the horizon; 0 off) "
                 + "| hazedistance 0.5-16 (kilometres past vanilla to two thirds of it) | wetground 0-1 (rain darkens "
                 + "distant ground under it; 0 off) | snowground 0-1 (snow lightens it) | hailground 0-1 (hail lightens "
                 + "it, a little blue).")
@@ -5028,6 +5030,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 string value = args.Parsers[0].IsMissing ? "" : ((string)args[0]).ToLowerInvariant();
                 // Not installed, nothing is changed or saved: the reply says why.
                 if (value == "" || (!FarClouds.Installed && value != "climate" && value != "terrainshadows" && value != "smallshadows"
+                    && value != "vanillashadows"
                     && value != "haze" && value != "hazedistance"))
                     return TextCommandResult.Success("[Landscapes] " + CloudsStatus());
 
@@ -5063,6 +5066,17 @@ public partial class VintageHorizonsModSystem : ModSystem
                     string dials = "[Landscapes] " + CloudLookText(ConfiguredCloudLook()) + ". Saved.";
                     Mod.Logger.Notification(dials);
                     return TextCommandResult.Success(dials);
+                }
+
+                if (value == "vanillashadows")
+                {
+                    string mode = args.Parsers[1].IsMissing ? "" : ((string)args[1]).ToLowerInvariant();
+                    if (renderer == null || (mode != "on" && mode != "off"))
+                        return TextCommandResult.Success("[Landscapes] use .dlclouds vanillashadows on or off "
+                            + "(terrain shadows on the game's own terrain; this session only).");
+                    renderer.VanillaTerrainShadowsEnabled = mode == "on";
+                    return TextCommandResult.Success("[Landscapes] terrain shadows on the game's own terrain "
+                        + mode + " for this session.");
                 }
 
                 if (value == "here")

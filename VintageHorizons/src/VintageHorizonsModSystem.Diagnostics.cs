@@ -239,6 +239,7 @@ public partial class VintageHorizonsModSystem
         Entry(lines, "Rain reach", renderer.RainReachBlocks + " blocks");
         Entry(lines, ".dlclouds volume", renderer.OrderedWeatherEnabled);
         Entry(lines, ".dlclouds columns", renderer.RainColumnsEnabled);
+        Entry(lines, ".dlclouds vanillashadows", renderer.VanillaTerrainShadowsEnabled);
     }
 
     void AddGpuConfiguration(List<string> lines)

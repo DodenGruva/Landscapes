@@ -2243,6 +2243,7 @@ public partial class LodTerrainRenderer : IRenderer
         RegisterWaterDepthStages();
         RegisterSilhouetteFogStage();
         RegisterRainShaftStage();
+        RegisterVanillaShadowStage();
     }
 
     void RegisterRenderer()
@@ -2367,6 +2368,7 @@ public partial class LodTerrainRenderer : IRenderer
         LoadSkyWitnessShader();
         LoadTaaShaders();
         LoadRainShaftShaders();
+        LoadVanillaShadowShader();
         LoadSilhouetteShader();
         if (gpuFailureInjection.Take(LodGpuFailureStage.FastShaders))
         {
@@ -9283,6 +9285,7 @@ public partial class LodTerrainRenderer : IRenderer
         DisposeTaaResources();
         UnregisterSilhouetteFogStage();
         UnregisterRainShaftStage();
+        UnregisterVanillaShadowStage();
         ReleaseSilhouetteMeshes();
         world.SectionBecameResident -= OnSectionBecameResident;
         capi.Event.ChunkDirty -= OnReadinessChunkDirty;

@@ -23,6 +23,53 @@ public static class TerrainShadowChecks
         SteadyLight(c);
         LowSun(c);
         Haze(c);
+        OnVanillaTerrain(c);
+    }
+
+    /// <summary>
+    /// Terrain shadows on the game's own terrain (dev.45): the full-screen pass marches like cached
+    /// terrain, runs between the game's terrain and ours, and leaves to the game what its far shadow
+    /// map holds. scripts/vanilla-shadow-check.py runs the shader itself.
+    /// </summary>
+    static void OnVanillaTerrain(Check c)
+    {
+        string root = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons");
+        string finish = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaderincludes", "lodsurfacefinish.fsh"));
+        string pass = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaders", "lodvanillashadow.fsh"));
+        string[] march =
+        [
+            "for (int vhStep = 0; vhStep < 12; vhStep++)", "float vhAlong = 12.0;", "vhAlong *= 1.45;",
+            "float vhRay = yLevel + 1.5 + vhSunRise * vhAlong;", "(vhLand - vhRay) / 6.0",
+            "for (int vhFineStep = 0; vhFineStep < 8; vhFineStep++)", "float vhNear = 2.0;", "vhNear *= 1.55;",
+            "float vhRay = yLevel + 0.6 + vhSunRise * vhNear;", "(vhLand - vhRay) / 2.0",
+            "1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, vhFromCamera)",
+            "(1.0 - smoothstep(0.85 * vhFineShadowReach, vhFineShadowReach, vhFromCamera))",
+        ];
+        foreach (string step in march)
+            c.True(finish.Contains(step, StringComparison.Ordinal) && pass.Contains(step, StringComparison.Ordinal),
+                "the game's terrain and cached terrain march their shadows alike: " + step);
+        // shadowcoords.vsh: distanceFar = clamp(... + max(0.0, len / shadowRangeFar - 0.15)) * 2 - 0.5.
+        c.True(pass.Contains("clamp(distance / vanillaShadowRange - 0.15, 0.0, 1.0) * 2.0 - 0.5;", StringComparison.Ordinal)
+                && pass.Contains("float vhOurs = 1.0 - vhReceives * vanillaHolds(vhAt);", StringComparison.Ordinal),
+            "an occluder the game's far shadow map holds, over ground that map reaches, is left to the game");
+        c.True(pass.Contains("if (depth >= 1.0) discard;", StringComparison.Ordinal)
+                && pass.Contains("* vhOpenSky;", StringComparison.Ordinal),
+            "the sky and ground under cover are left alone");
+
+        string renderer = File.ReadAllText(Path.Combine(root, "src", "Render", "LodTerrainRenderer.VanillaShadows.cs"));
+        string main = File.ReadAllText(Path.Combine(root, "src", "Render", "LodTerrainRenderer.cs")).Replace("\r\n", "\n");
+        c.True(LodTerrainRenderer.VanillaShadowsOrder > 0.37 && LodTerrainRenderer.VanillaShadowsOrder < LodTerrainRenderer.PostVanillaRenderOrder
+                && renderer.Contains("EnumRenderStage.Opaque, \"dodenslandscapes-vanillashadows\"", StringComparison.Ordinal)
+                && renderer.Contains("!postVanillaDepthCulling ? \"cached terrain draws before vanilla in this mode\"", StringComparison.Ordinal),
+            "the pass sees only the game's terrain: after it, before ours, and only while ours draws after it");
+        c.True(renderer.Contains("GL.BlendFunc(BlendingFactor.Zero, BlendingFactor.SrcColor);", StringComparison.Ordinal)
+                && renderer.Contains("GL.ColorMask(true, true, true, false);", StringComparison.Ordinal)
+                && renderer.Contains("GL.BlendFuncSeparate((BlendingFactorSrc)blendSrcRgb", StringComparison.Ordinal),
+            "it multiplies the game's colour, leaves alpha alone and puts the blend back");
+        c.True(main.Contains("        RegisterRainShaftStage();\n        RegisterVanillaShadowStage();\n", StringComparison.Ordinal)
+                && main.Contains("        LoadRainShaftShaders();\n        LoadVanillaShadowShader();\n", StringComparison.Ordinal)
+                && main.Contains("        UnregisterRainShaftStage();\n        UnregisterVanillaShadowStage();\n", StringComparison.Ordinal),
+            "the pass is loaded with the shaders, registered with the stages and removed with them");
     }
 
     static void Haze(Check c)
