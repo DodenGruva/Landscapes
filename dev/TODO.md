@@ -4,9 +4,10 @@
 
 ## Start here
 
-Read [Session 128](sessions/SESSION_128.md) for **0.5.3-dev.38** (`8c76220`), the latest local test build.
+Read [Session 129](sessions/SESSION_129.md) for **0.5.3-dev.42** (`4560e04`), the latest local test build.
 The [weather plan](plans/PLAN_CLOUD_AND_RAIN_OVERHAUL.md) tracks the remaining acceptance work. Earlier context
-is in [Session 127](sessions/SESSION_127.md) for terrain shadows, distant light and haze and
+is in [Session 128](sessions/SESSION_128.md) for the ordered volume, [Session 127](sessions/SESSION_127.md) for
+terrain shadows, distant light and haze and
 [Session 126](sessions/SESSION_126.md) for Far Clouds and far climate. For the last release, read
 [Session 125](sessions/SESSION_125.md), then
 [Session 124](sessions/SESSION_124.md). **0.5.2-dev.52**
@@ -34,7 +35,7 @@ fast tier passes (27,056 assertions at 0.5.2-dev.52). Session 118 built the ModD
 is solved for him by the all-cores garbage collector, an opt-in switch on General (0.4.134, settled
 decision 54), and the game's chunk thread rests when it has nothing to do (0.4.132, settled decision 53).
 
-### Weather acceptance on dev.38
+### Weather acceptance on dev.42
 
 - **Natural storm route.** Use the same view from outside, across the edge and inside the storm. Check cloud separation,
   precipitation depth, cloud-base attachment and the transition to vanilla particles while moving. Include a look from
@@ -43,12 +44,13 @@ decision 54), and the game's chunk thread rests when it has nothing to do (0.4.1
 - **Weather accuracy.** At a clear point, a storm edge, a valley and a ridge, compare `.dlclouds here` with the live
   particles and the diagnostic cells. Compare client-only and assisted climate, and check restart and rejoin. Try finer
   25-block edge sampling if these comparisons show a useful case. The shipped field still uses 50-block cells.
-- **Frame time.** Run paired `.dlframe 15 gpu` captures with `.dlclouds rain off` and `on` at the same view and settings.
-  Test a dry view, a heavy storm in view and an inside-storm view. Use `.dlhitch` for worst frames. Price terrain shadows
-  separately by comparing `terrainshadows 0` with `0.6` and `smallshadows 0` with `1`. The dev.34 captures and dev.36–38
-  offline timings are in [Session 128](sessions/SESSION_128.md). Whole-game improvement on dev.38 remains open.
-- **Portability.** Check the ordered volume with another GPU and in sustained play. The current visual and timing work
-  covers the synthetic shader scenes and the owner's earlier AMD playtests.
+- **Frame time.** The isolated ridge benchmark met the 2.2 ms recovery target. For the remaining A/B work, let terrain
+  finish filling and keep the same view and settings. Use `.dlclouds shadows on|off` with Far Clouds enabled to measure
+  the full shadow cost. Pair `.dlframe 15 gpu` captures with `.dlclouds rain off` and `on` in a dry view, a heavy storm
+  in view and an inside-storm view. Use `.dlhitch` for worst frames. Price terrain shadows separately by comparing
+  `terrainshadows 0` with `0.6` and `smallshadows 0` with `1`.
+- **Portability.** Check the ordered volume and shadow projection with another GPU and in sustained play. Current evidence
+  includes offline shader fixtures and ridge timings on one AMD GPU.
 
 ### Earlier weather and lighting verification debt
 

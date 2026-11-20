@@ -2,6 +2,15 @@
 
 > Tier 3: append-only completion history moved out of `dev/TODO.md`. Released player-visible behavior also belongs in `CHANGELOG.md`.
 
+## 2026-11-20 — Dry-weather culling and shared cloud shadows (0.5.3-dev.39–dev.42)
+
+- Added a cloud-only pass and selected it whenever falling weather is outside its reach. The dry pass clips view rays
+  that cannot meet the cloud layer.
+- Distant terrain and water share a shadow map built from the real cloud slabs. The isolated ridge benchmark recovered
+  3.36 ms against the original dev.41 capture, meeting the 2.2 ms target there.
+- [Session 129](../sessions/SESSION_129.md) records timings and verification. Broader weather acceptance remains in
+  [TODO](../TODO.md).
+
 ## 2026-11-18..19 — Volumetric weather and profiling (0.5.3-dev.21–dev.38)
 
 - Shared world-fixed intensity and type field, terrain-aware sampling and local vanilla comparison.

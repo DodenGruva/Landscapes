@@ -6338,6 +6338,10 @@ last frame's player; passes at or after OIT 0.3 see this frame's. The texture is
 **Safer action:** opaque readers use the stored placement, AfterOIT readers re-read it; read it linearly through a GL sampler
 object bound to the unit, never by changing the texture's own parameters.
 
+**Projection (dev.42):** publish the shadow map after the game cloud map and before cached water. Match source frame,
+texture and height bounds when sampling it. Water uses the same frame and opaque terrain uses the previous publication
+before the next cloud update (decision 93).
+
 **Found:** 2026-11-16..17, Session 126.
 
 ### G351 - A world-generation replacement makes climate with its own generator and lock
@@ -6516,3 +6520,16 @@ texture and sampler. Remove any linear sampler object from the integer texture's
 expected slanted shadow and the old detached position, with an overhead-sun check.
 
 **Found:** 2026-11-19, dev.35, Session 128.
+
+### G365 - Cloud shadow work can dominate the cached terrain draw
+
+**Trigger:** enabling Far Clouds raises whole-frame time while the timed cloud draw stays comparatively cheap.
+
+**Trap:** tracing cloud shadows inside the terrain shader bills the work to `vh:lod opaque`. A Far Clouds on/off
+comparison also changes the cloud draw and its grid. Terrain still streaming in can overwhelm a shadows-only comparison.
+
+**Safer action:** inspect whole-frame and opaque-terrain timings alongside `dl:ordered-weather` in `.dlframe`. To price
+shadows alone, keep Far Clouds enabled and toggle `.dlclouds shadows on|off` after the terrain draw load stabilizes.
+Keep screenshots outside capture windows. Project cloud slab shadows once and share the result across receivers (decision 93).
+
+**Found:** 2026-11-20, dev.41–dev.42, Session 129.

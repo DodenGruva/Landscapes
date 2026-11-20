@@ -898,7 +898,7 @@ live until the exact replacement persistence revision is acknowledged.
     cloud shadows and fading them made ground brighten on approach (G360), and there give way by how solid the cloud over the
     player is. Rain shafts: an AfterOIT half-resolution march at 0.95, rebuilt with the seam fog's depth-aware upsample.
     Neither the shafts nor the seam fog offsets samples by a hash of the pixel's screen position (G348), and a check keeps it out.
-    Decision 91 records the current ordered volume and sun-ray shadow geometry.
+    Decision 91 records the current ordered volume. Decision 93 records the shared sun-ray shadow projection.
 86. **Rain falls where the game says it rains, from a cloud, behind nearer clouds** (owner, 2026-11-17; 0.5.3-dev.13-dev.16).
     The shafts' extent is the game's own rain field (`FarRainTable`), its side a contour of that field; they hang from the
     cloud base, densest under it and thinning toward the ground, in a share of the game's own lit cloud colour
@@ -933,19 +933,28 @@ live until the exact replacement persistence revision is acknowledged.
     resolved rain, snow or hail separately, applies `0.02` before quantization, and records input provenance. Cloud tiles
     sample it at their drifted world positions. Near vanilla particles retain the game's own per-player sample. Compare
     both with `.dlclouds here` (G362).
-91. **Clouds and falling precipitation share the game's depth-binned transparency pass** (0.5.3-dev.25–dev.38).
+91. **Clouds and falling precipitation share the game's depth-binned transparency pass** (0.5.3-dev.25–dev.41).
     The ordered pass walks the cloud and precipitation cells front to back against terrain and liquid depth.
     It preserves separate near, middle and far accumulation, and retraces full-resolution rays at discontinuities.
     Effects use world-space noise and have distinct rain, snow and hail responses. The player-relative handoff gives
     the local particle footprint a fixed exclusion and an outer fade. The Farseer mask applies to falling precipitation
-    while cloud geometry continues across the seam (G363). Opaque columns are a session-only diagnostic. Cloud shadows
-    integrate the sun ray through the same cloud slabs (G364). Both dense and sparse ordered paths use GPU height bounds,
-    with per-group skipping in sparse conditions. Fully classified ground spans can be reused across precipitation cells.
+    while cloud geometry continues across the seam (G363). Opaque columns are a session-only diagnostic. Both dense
+    and sparse ordered paths use GPU height bounds, with per-group skipping in sparse conditions. Fully classified ground
+    spans can be reused across precipitation cells. The dry shader runs if no published wet cell intersects the precipitation
+    reach, counting the cell's full footprint. The dry triangle is clipped wherever the cloud height envelope rules out an
+    intersection over the whole depth range.
 92. **Frame timing captures are opt-in and associate GPU spans with their submitting frame** (0.5.3-dev.33).
     `.dlframe` uses the CPU profiler and bounded asynchronous GPU timestamp queries. It collects available results later,
     reports missing spans and timing overhead, and writes the JSON on a worker. CPU and GPU clocks are distinct and spans
     can nest. Compare paired captures and read the parent span separately from its children. See
     [Session 128](sessions/SESSION_128.md).
+93. **Project cloud slab shadows once for cached terrain and water** (0.5.3-dev.42). Trace sunward through the published
+    slabs on a half-tile lattice on a plane at or below the lowest cloud base. Receivers below the envelope sample the
+    result at their sun ray's intersection with that plane. Receivers inside the envelope or outside the padded map
+    use the direct slab trace (G364). The OIT projection follows the game cloud map at 0.30 and the ordered sky at
+    0.31. It runs at 0.35 before cached water at 0.38. The next opaque draw sees the same map and shadow publication.
+    Guard reuse by source frame, texture ID, width and the availability of matching height bounds (G350). Register
+    the projection as its own GPU span and measure the full terrain draw (G365). See [Session 129](sessions/SESSION_129.md).
 
 ## Concurrency invariants
 

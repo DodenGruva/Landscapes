@@ -12,10 +12,18 @@ first.
   falling density and storm-cloud coverage, thickness and darkening. Nearby vanilla particles take over as you approach.
 - The Thresholds scale has separate cloud and water-drop reach handles. Clouds can extend over Farseer, where the
   renderer suppresses falling precipitation. The terrain import notice has a saved **Don't Show Again** option.
-- Distant cloud shadows follow the sun through the cloud layers that can actually cast them.
-- The weather pass skips empty space and reuses ground coverage checks. GPU benchmarks show gains in the tested storms.
+- Distant cloud shadows follow the sun through the cloud layers that can cast them. Terrain and water share a shadow
+  map built once per frame, lowering the cost of rendering shadows across large areas.
+- The weather pass skips empty space and reuses ground coverage checks. Dry views use a lighter cloud-only pass that
+  skips falling weather outside its reach and clips rays that cannot touch clouds.
 - `.dlclouds here` compares the live vanilla precipitation sample with the published far-weather cell. `.dlclouds columns on`
   shows opaque rain cells for diagnosis. `.dlframe` records per-frame CPU and GPU timings.
+
+## [0.5.3-dev.42] - 2026-11-20
+
+Private test checkpoint. At the tested ridge, median frame time with Far Clouds and shadows enabled fell from
+8.64 ms on dev.41 to 5.28 ms on dev.42 in an isolated run. The late dev.42 sample with Far Clouds off was 5.21 ms.
+[Session 129](dev/sessions/SESSION_129.md)
 
 ## [0.5.3-dev.38] - 2026-11-19
 

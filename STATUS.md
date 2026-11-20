@@ -3,40 +3,44 @@
 > Tier 2: current state and verification evidence. Historical measurements and development
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
-**Status date:** `2026-11-19`
-**Mod version:** `0.5.3-dev.38` (`8c76220`, [Session 128](dev/sessions/SESSION_128.md)), the latest private test build, verified and copy-installed in both profiles. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
+**Status date:** `2026-11-20`
+**Mod version:** `0.5.3-dev.42` (`4560e04`, [Session 129](dev/sessions/SESSION_129.md)), the latest private test build, verified and copy-installed in both profiles. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
-**Source files:** `183` C# files under `VintageHorizons/src`
+**Source files:** `184` C# files under `VintageHorizons/src`
 **Assist protocol:** `1` (feature bit 3 and the append-only far-climate pair since 0.5.3-dev.6)
 **Blob format:** `4`
 **Database schema:** `6` (column fingerprints carry their own rule version, now `2`)
 
 ## Current result
 
-**0.5.3-dev.38 expands ordered volumetric weather and cuts GPU work in the tested storm views.** Far Clouds remains
-opt-in. With it enabled, rain, snow and hail render in the same distance-ordered pass as clouds. They use one 50-block
-weather field that drives both falling density and storm-cloud appearance. Terrain, water and nearer cloud layers
-obscure further precipitation. Vanilla particles take over near the player. Falling precipitation is masked over
-Farseer, where clouds can still draw. Cloud shadows on cached terrain and water trace sunlight through the cloud slabs.
+**0.5.3-dev.42 meets the 2.2 ms recovery target in the isolated ridge benchmark.** With Far Clouds and shadows enabled,
+the original dev.41 capture was 8.64 ms per frame. The late dev.42 capture was 5.28 ms, a 3.36 ms improvement at the
+same viewpoint on the AMD Radeon RX 9070 XT at 1920×1080. The late dev.42 control with Far Clouds off was 5.21 ms.
+The shared shadow-map build took 0.026 ms on the GPU. Terrain was still filling during the shadows-only test, so
+total shadow cost in isolation remains open.
 
-The Thresholds scale has separate cloud and water-drop reach handles. The import notice can be dismissed permanently.
-`.dlclouds here` compares the local vanilla sample with the published weather cell. `.dlframe` captures per-frame CPU
-and GPU timings. The owner used it twice on dev.34, before the latest shadow and weather changes.
+Far Clouds remains opt-in. Terrain and water share a shadow map built from the actual cloud slabs each frame.
+Receivers inside the cloud envelope or outside the padded map can trace the slabs directly. The cloud-only shader
+skips falling-weather work when no wet cells intersect the configured reach and clips rays that cannot meet the
+cloud layer. Rain, snow and hail still share the distance-ordered weather pass, with a vanilla particle handoff
+near the player and falling precipitation masked over Farseer.
 
-- **Offline verification:** the dev.38 Release build compiled on 1.22.7 with zero warnings or errors. Fast checks
-  passed with 27,635 assertions on 1.22.0 and 27,621 on 1.22.7, with zero failures. The shader harness passed on both.
-- **Offline performance:** at 1080p, dev.36 saved 0.08–0.26 ms in five broad-storm views. Dev.37 saved about 0.05 ms
-  in the heavy-overcast shadow fixture, with identical shading. Dev.38 saved 0.02–0.05 ms in three Farseer scenes
-  and took 0.007 ms longer in the mask-disabled storm interior. Its five output comparisons matched dev.37 exactly.
-- **In-game acceptance:** dev.38's appearance, FPS and hitch impact remain open. Use a paired route across a natural
-  storm and compare shadow placement, distinct layers and the vanilla handoff.
+- **Offline verification.** The Release build compiled on 1.22.7 with zero warnings or errors. Fast checks passed
+  with 27,794 assertions on 1.22.0 and 27,788 on 1.22.7, with zero failures. The volumetric shader harness passed on both.
+- **Remaining in-game checks.** Natural-storm appearance and the vanilla handoff during movement, shadow edges at low
+  sun, controlled rain-only and shadow-only timings, and sustained play on another GPU remain open.
 
-[Session 128](dev/sessions/SESSION_128.md) records the full evidence. See the [weather plan](dev/plans/PLAN_CLOUD_AND_RAIN_OVERHAUL.md)
-for the remaining gates.
+[Session 129](dev/sessions/SESSION_129.md) records the benchmark and its limits. The
+[weather plan](dev/plans/PLAN_CLOUD_AND_RAIN_OVERHAUL.md) tracks the remaining work.
 
 ## Previous checkpoints
+
+**0.5.3-dev.38, ordered volumetric weather (2026-11-19).** Session 128 records the shared 50-block weather field,
+separate cloud and rain reach handles, repeatable `.dlframe` captures, `.dlclouds here` comparisons, and saved import
+notice dismissal. Dev.35 aligned cloud shadows with the sunward path through the slabs, and dev.36–dev.38 cut GPU
+work in offline storm and shadow fixtures. See [Session 128](dev/sessions/SESSION_128.md).
 
 **0.5.3-dev.20, rain from its clouds, terrain shadows, steady distant light, distance haze (2026-11-17).** Session 127,
 dev.13 to dev.20. Copy-installed to both Mods folders, not pushed. 27,639 assertions, 0 failures on 1.22.0 and 1.22.7.

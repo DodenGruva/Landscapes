@@ -1,16 +1,17 @@
 # Plan — Intensity-driven clouds and 3D rain
 
-**Status at 0.5.3-dev.38 (`8c76220`, 2026-11-19):** The shared field, storm-cloud response and ordered volumes are built
-and offline-verified. In-game acceptance and paired performance measurements remain open. The original baseline was
-`0.5.3-dev.22` (`1de3b1e`), which drew opaque weather cells for diagnosis. [Session 128](../sessions/SESSION_128.md)
-records the implementation sequence and measurements.
+**Status at 0.5.3-dev.42 (`4560e04`, 2026-11-20).** The shared field, storm-cloud response and ordered volumes are built
+and offline-verified. The isolated ridge benchmark met the 2.2 ms recovery target. Natural-storm visual acceptance and
+feature-specific timings remain open. The original baseline was `0.5.3-dev.22` (`1de3b1e`), which drew opaque weather
+cells for diagnosis. [Session 128](../sessions/SESSION_128.md) records the implementation, and
+[Session 129](../sessions/SESSION_129.md) records the dry-weather and shadow optimizations and ridge benchmark.
 
 | Work | Landed | Remaining evidence |
 |---|---|---|
 | Shared weather field | Terrain-aware 50-block cells, local vanilla comparison, type and intensity, bounded publication | Compare clear, edge, valley and ridge points in game with client-only and assisted climate. Decide on 25-block edge refinement from measured mismatches. |
-| Storm cloud response | Shared field sampled at the drifted cloud position. Separate coverage, thickness and darkening controls. Sun-ray shadows. | Compare clear through heavy settings with falling precipitation off. Check the shadow source and cloud appearance at low sun and in wind. |
-| Ordered volume | Distinct rain, snow and hail. Depth-tested ordering, half-resolution wet tracing and edge retracing. Player-relative vanilla handoff and Farseer mask. | Fly one natural storm route from outside to inside and turn. Check distinct layers, streaks and storm edges, restart/rejoin and another GPU. |
-| Performance | `.dlframe`; two owner captures on dev.34. Offline GPU measurements isolate dev.34 and dev.36–dev.38 changes. | Pair rain off/on captures with the same viewpoints and settings on dev.38. Establish the in-game FPS and hitch impact before revisiting defaults. |
+| Storm cloud response | Shared field sampled at the drifted cloud position. Separate coverage, thickness and darkening controls. Shared sun-ray shadow map for terrain and water. | Compare clear through heavy settings with falling precipitation off. Check the shadow source, edge softness and cloud appearance at low sun and in wind. |
+| Ordered volume | Distinct rain, snow and hail. Depth-tested ordering, half-resolution wet tracing and edge retracing. Culled cloud-only path when no falling weather is in range. Player-relative vanilla handoff and Farseer mask. | Fly one natural storm route from outside to inside and turn. Check distinct layers, streaks and storm edges, restart/rejoin and another GPU. |
+| Performance | `.dlframe` and the dev.42 isolated ridge benchmark. The late enabled capture was 5.28 ms versus the original dev.41 capture's 8.64 ms. | Capture shadows off/on with Far Clouds enabled after terrain settles. Pair rain off/on at the same dry, storm-edge and inside-storm views. Check sustained hitch impact before revisiting defaults. |
 
 ## Outcome
 
@@ -165,6 +166,5 @@ world-rejoin behavior before proposing defaults.
   [ordered volume](../../VintageHorizons/src/Render/LodTerrainRenderer.PrecipitationVolume.cs),
   [diagnostic columns and sampling](../../VintageHorizons/src/Render/LodTerrainRenderer.RainShafts.cs), and
   [shader harness](../../scripts/rain-curtain-check.py).
-- Prior decisions and evidence: [architecture decisions 82–86](../ARCHITECTURE.md),
-  [gotchas G346–G360](../GOTCHAS.md), [Session 126](../sessions/SESSION_126.md), and
-  [Session 127](../sessions/SESSION_127.md), and [current decisions 90–92](../ARCHITECTURE.md).
+- Prior decisions and evidence appear in [architecture decisions 82–86 and 90–93](../ARCHITECTURE.md),
+  [gotchas G346–G365](../GOTCHAS.md), and [sessions 126–129](../sessions/INDEX.md).
