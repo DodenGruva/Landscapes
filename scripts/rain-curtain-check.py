@@ -775,8 +775,15 @@ def precipitation_ground_checks(gl, program):
     alpha = VolumeScene(near).render(gl, program, ground=partial, width=161, height=91)[2][3::4]
     row = alpha[45 * 161:46 * 161]
     assert max(row[:60]) > 0.2 and max(row[100:]) == 0
+
+    # Several rain cells share a fully Farseer-owned pack. The same ray must resume
+    # rendering later snowfall over cached ground, with clouds visible over both.
+    pack = (1500., (-512, 0), 2, 2, lambda x, z: 256 <= z < 512)
+    inside_pack = VolumeScene.band(8, 12, 0.75, VolumeScene.rain)
+    packed = VolumeScene(inside_pack | far, clouds).render(gl, program, ground=pack)[2]
+    assert max(abs(a - b) for a, b in zip(packed, far_only)) < 0.0001
     return dict(mask_matches_far_storm=True, reach_matches_near_storm=True, clouds_over_farseer=True,
-                rain_visible_only_on_cached_side=True)
+                rain_visible_only_on_cached_side=True, rain_skips_whole_farseer_pack=True)
 
 
 def cloud_shadow_checks(gl, shaders, vertex):

@@ -89,6 +89,12 @@ bool nextPrecipitationSpan(inout GroundWalk walk, vec2 direction, float end, ino
     to = end;
     if (from >= end) return false;
     if (from >= walk.reach) return true;
+    // Several weather intervals can fit inside one already classified ground span.
+    if (end <= walk.nextEdge)
+    {
+        from = walk.blocked ? walk.nextEdge : from;
+        return !walk.blocked;
+    }
     float cursor = from;
     bool found = false;
     for (int i = 0; i < 8 && cursor < min(end, walk.reach); i++)
