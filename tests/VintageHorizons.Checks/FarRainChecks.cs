@@ -1,4 +1,6 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using HarmonyLib;
 using Vintagestory.API.Client;
@@ -24,6 +26,7 @@ public static class FarRainChecks
         Schedule(c);
         ShaderWiring(c);
         GroundSamplerWiring(c);
+        RainFoldLookup(c);
         OrderedOitHook(c);
         PrecipitationModes(c);
     }
@@ -93,6 +96,15 @@ public static class FarRainChecks
         c.True(FarRainTable.Due(long.MaxValue / 2, null), "and at any later time");
         c.False(FarRainTable.Due(5000, 4000), "the next waits out the refresh");
         c.True(FarRainTable.Due(4000 + FarRainTable.RefreshMs, 4000), "and is due when it has passed");
+    }
+
+    static void RainFoldLookup(Check c)
+    {
+        ushort[] folds = LodTerrainRenderer.MakeRainFoldNoise();
+        c.Eq(64 * 32 * 64, folds.Length, "rain uses one repeating 256 KiB lattice");
+        c.Eq("CA8A736BEB1B5A3B5F24AC40274B241DB0939B3B71DD4A6CA6B75D49EF482E27",
+            Convert.ToHexString(SHA256.HashData(MemoryMarshal.AsBytes(folds.AsSpan()))),
+            "the upload reproduces the old shader hash for every lattice point in GL texture order");
     }
 
     static void ShaderWiring(Check c)

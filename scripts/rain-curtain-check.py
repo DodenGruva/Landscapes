@@ -16,6 +16,7 @@ import zlib
 
 FARSEER_GROUND_UNIT = 9
 WEATHER_TEXTURE_UNITS = dict(farseerGround=FARSEER_GROUND_UNIT, weatherGroups=10, weatherBounds=11)
+RAIN_FOLD_UNIT = 12
 LOCAL_PRECIPITATION_RADIUS = 104.
 
 
@@ -74,6 +75,7 @@ class GL:
         assert self.window, 'Hidden OpenGL context failed'
         self.glfw.glfwMakeContextCurrent(self.window)
         self.cache = {}
+        self.rain_fold_texture = 0
 
     def fn(self, name, result, *args):
         if name not in self.cache:
@@ -144,6 +146,36 @@ class GL:
             self.fn('Uniform1i', None, C.c_int, C.c_int)(loc, value)
         else:
             self.fn('Uniform1f', None, C.c_int, C.c_float)(loc, value)
+
+    def bind_rain_fold_noise(self, program):
+        # This sampler is assigned directly, just as in the game. The broad rain
+        # texture repeats the procedural hash over the original 8192-block period.
+        location = self.fn('GetUniformLocation', C.c_int, C.c_uint, C.c_char_p)(program, b'rainFoldNoise')
+        if location < 0:
+            return
+        self.fn('Uniform1i', None, C.c_int, C.c_int)(location, RAIN_FOLD_UNIT)
+        self.fn('ActiveTexture', None, C.c_uint)(0x84C0 + RAIN_FOLD_UNIT)
+        target = 0x806F
+        bind = self.fn('BindTexture', None, C.c_uint, C.c_uint)
+        if self.rain_fold_texture:
+            bind(target, self.rain_fold_texture)
+            return
+        self.rain_fold_texture = self.make('Textures')
+        bind(target, self.rain_fold_texture)
+        for key, value in [(0x2801, 0x2601), (0x2800, 0x2601), (0x2802, 0x2901),
+                           (0x2803, 0x2901), (0x8072, 0x2901)]:
+            self.fn('TexParameteri', None, C.c_uint, C.c_uint, C.c_int)(target, key, value)
+
+        def cell(x, y, z):
+            h = (x * 2654435761 ^ y * 2246822519 ^ z * 3266489917) & 0xffffffff
+            h = ((h ^ (h >> 16)) * 668265263) & 0xffffffff
+            return (h ^ h >> 15) & 65535
+
+        data = (C.c_ushort * (64 * 32 * 64))(
+            *(cell(x, y, z) for z in range(64) for y in range(32) for x in range(64)))
+        self.fn('TexImage3D', None, C.c_uint, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int,
+                C.c_int, C.c_uint, C.c_uint, C.c_void_p)(
+                    target, 0, 0x822A, 64, 32, 64, 0, 0x1903, 0x1403, data)
 
     def render(self, program, scene, ground=None):
         width, height = scene.width, scene.height
@@ -336,6 +368,7 @@ class VolumeScene:
             gl.uniform(program, name, value)
         gl.uniform(program, 'hasWeather', int(has_weather), integer=True)
         gl.uniform(program, 'traceMode', trace_mode, integer=True)
+        gl.bind_rain_fold_noise(program)
 
         weather, clouds, colours = [], [], []
         for z in range(self.size):

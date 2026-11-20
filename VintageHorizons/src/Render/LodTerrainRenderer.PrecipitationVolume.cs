@@ -90,6 +90,8 @@ public partial class LodTerrainRenderer
         skippingWeatherProgram = verifiedWeatherProgram = null;
         orderedWeatherProgram = null;
         ReleaseWeatherBounds();
+        if (rainFoldNoiseTexture != 0) GL.DeleteTexture(rainFoldNoiseTexture);
+        rainFoldNoiseTexture = 0;
         if (halfWeatherFramebuffer != 0) GL.DeleteFramebuffer(halfWeatherFramebuffer);
         halfWeatherFramebuffer = 0;
         foreach (int texture in halfWeatherTextures)
@@ -113,7 +115,10 @@ public partial class LodTerrainRenderer
         verifiedWeatherProgram = null;
         orderedGroundSampler = orderedWeatherProgram.Compile() ? PrecipitationGroundSampler(orderedWeatherProgram) : -1;
         skippingGroundSampler = skippingWeatherProgram.Compile() ? PrecipitationGroundSampler(skippingWeatherProgram) : -1;
-        if (orderedGroundSampler >= 0 && skippingGroundSampler >= 0 && LoadWeatherBounds()) return;
+        orderedRainFoldSampler = RainFoldNoiseSampler(orderedWeatherProgram);
+        skippingRainFoldSampler = RainFoldNoiseSampler(skippingWeatherProgram);
+        if (orderedGroundSampler >= 0 && skippingGroundSampler >= 0
+            && orderedRainFoldSampler >= 0 && skippingRainFoldSampler >= 0 && LoadWeatherBounds()) return;
         orderedWeatherStatus = "shader setup failed, using the game's clouds";
         orderedWeatherFailed = true;
         capi.Logger.Warning("[Landscapes] the ordered weather shaders could not initialize.");
@@ -226,6 +231,7 @@ public partial class LodTerrainRenderer
         bool cull = GL.IsEnabled(EnableCap.CullFace);
         int unpack = GL.GetInteger(GetPName.UnpackAlignment);
         var incomingGround = CapturePrecipitationGroundBinding();
+        var incomingRainFold = field != null ? CaptureRainFoldBinding() : default;
         int incomingGroups = 0, incomingBounds = 0;
         if (useBounds)
         {
@@ -282,6 +288,10 @@ public partial class LodTerrainRenderer
             shader.Uniform("rainTone", OrderedRainTone);
             shader.Uniform("precipitationDensity", OrderedPrecipitationDensity);
             shader.Uniform("hasWeather", field == null ? 0 : 1);
+            // The engine's collector omits sampler3D. Assign its own unit even when dry
+            // because the active scene-depth sampler cannot share a different sampler type.
+            GL.Uniform1(useBounds ? skippingRainFoldSampler : orderedRainFoldSampler, RainFoldNoiseUnit);
+            if (field != null) BindRainFoldNoise();
             shader.BindTexture2D("sceneDepth", primary.DepthTextureId, 0);
             shader.BindTexture2D("liquidDepth", liquid.DepthTextureId, 1);
             shader.BindTexture2D("rainTable", field == null ? frame.TextureId : rainTableTexture, 2);
@@ -334,6 +344,7 @@ public partial class LodTerrainRenderer
             if (cull) GL.Enable(EnableCap.CullFace);
             GL.PixelStore(PixelStoreParameter.UnpackAlignment, unpack);
             RestorePrecipitationGroundBinding(incomingGround);
+            if (field != null) RestoreRainFoldBinding(incomingRainFold);
             if (useBounds)
             {
                 GL.ActiveTexture(TextureUnit.Texture0 + WeatherGroupsUnit);

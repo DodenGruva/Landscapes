@@ -5,6 +5,7 @@ uniform sampler2D liquidDepth;
 uniform sampler2D rainTable;
 uniform sampler2D cloudMap;
 uniform sampler2D cloudColour;
+uniform sampler3D rainFoldNoise;
 uniform mat4 invProjection;
 uniform mat4 invView;
 uniform float cameraY;
@@ -126,6 +127,16 @@ float worldNoise(vec3 p, ivec3 size)
     return mix(mix(a, b, f.z), mix(c, d, f.z), f.y);
 }
 
+// The texture stores the same 16-bit lattice values as cellHash. Keep the
+// world-space scale and smooth interpolation, and let the sampler blend the corners.
+float sampleRainFolds(vec3 p)
+{
+    vec3 q = p / vec3(128.0, 256.0, 128.0);
+    vec3 f = smoothstep(vec3(0.0), vec3(1.0), fract(q));
+    vec3 uvw = (floor(q) + f + 0.5) / vec3(64.0, 32.0, 64.0);
+    return textureLod(rainFoldNoise, uvw, 0.0).r;
+}
+
 void composite(inout vec4 result, vec3 colour, float opticalDepth, float distance)
 {
     float alpha = 1.0 - exp(-opticalDepth);
@@ -170,7 +181,7 @@ void integrateFall(inout vec4 result, float from, float to, vec3 ray,
         if (kind == Rain)
         {
             world.xz += windSlant * world.y;
-            float folds = smoothstep(0.19, 0.82, worldNoise(world, ivec3(128, 256, 128)));
+            float folds = smoothstep(0.19, 0.82, sampleRainFolds(world));
             float streak = detail > 0.0 ? smoothstep(0.44, 0.82,
                 worldNoise(world + vec3(0.0, fallSeconds * 48.0, 0.0), ivec3(8, 64, 8))) : 0.0;
             extinction = 0.0044 * mix(0.16, 1.0, folds) * mix(1.0, 0.7 + 0.8 * streak, detail);
