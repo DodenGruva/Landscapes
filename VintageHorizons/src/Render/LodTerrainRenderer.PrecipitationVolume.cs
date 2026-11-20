@@ -175,7 +175,8 @@ public partial class LodTerrainRenderer
                 && ReferenceEquals(rainFieldMap, cloudMap) && rainTable.Latest is { } current
                 && current.PrecipitatingTiles > 0 && rainWeather is { } weather
                 && current.IsCurrent(FarRainTable.Grid.Around(camera.X, camera.Z, frame.Width + 4),
-                    currentWorldEpoch(), FarRainTable.WeatherRevision.Read(weather), capi.World.Calendar.TotalDays))
+                    currentWorldEpoch(), FarRainTable.WeatherRevision.Read(weather), capi.World.Calendar.TotalDays)
+                && current.HasPrecipitationWithin(camera.X, camera.Z, RainReachBlocks))
                 field = current;
 
             if (!capi.IsGamePaused) orderedWeatherClock = (orderedWeatherClock + Math.Max(dt, 0f)) % 4096.0;

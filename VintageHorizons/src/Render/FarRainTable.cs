@@ -74,6 +74,7 @@ internal sealed class FarRainTable
     {
         readonly Cell[] cells;
         readonly byte[] texels;
+        readonly ulong[] precipitationCells;
         internal readonly Grid Grid;
         internal readonly long Epoch, SampledMs;
         internal readonly double TotalDays;
@@ -84,7 +85,7 @@ internal sealed class FarRainTable
         internal ReadOnlySpan<byte> Texels => texels;
 
         internal Result(Grid grid, long epoch, long sampledMs, double days, WeatherRevision weather,
-            Cell[] cells, byte[] texels, int rainyTiles, int precipitatingTiles, double buildMs)
+            Cell[] cells, byte[] texels, int rainyTiles, int precipitatingTiles, long started)
         {
             Grid = grid;
             Epoch = epoch;
@@ -95,7 +96,56 @@ internal sealed class FarRainTable
             this.texels = texels;
             RainyTiles = rainyTiles;
             PrecipitatingTiles = precipitatingTiles;
-            BuildMs = buildMs;
+            precipitationCells = precipitatingTiles == 0 ? [] : new ulong[(cells.Length + 63) / 64];
+            if (precipitatingTiles != 0)
+            {
+                for (int i = 0; i < cells.Length; i++)
+                    if (texels[2 * i + 1] != (byte)PrecipitationCode.Dry)
+                        precipitationCells[i >> 6] |= 1UL << (i & 63);
+            }
+            BuildMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        }
+
+        internal bool HasPrecipitationWithin(double cameraX, double cameraZ, int reachBlocks)
+        {
+            if (precipitationCells.Length == 0 || reachBlocks <= 0) return false;
+
+            // The shader measures reach in camera-relative floats. Include a small margin
+            // and each tile's full area, since an edge can be in range before its centre.
+            double radius = (reachBlocks + 0.0625) / TileBlocks;
+            double x = cameraX / TileBlocks - Grid.OriginTileX;
+            double z = cameraZ / TileBlocks - Grid.OriginTileZ;
+            int width = Grid.Width;
+            if (x + radius < 0 || z + radius < 0 || x - radius > width || z - radius > width)
+                return false;
+
+            int firstRow = Math.Max(0, (int)Math.Floor(z - radius));
+            int lastRow = Math.Min(width - 1, (int)Math.Floor(z + radius));
+            double radiusSquared = radius * radius;
+            for (int row = firstRow; row <= lastRow; row++)
+            {
+                double rowDistance = Math.Max(0, Math.Max(row - z, z - (row + 1)));
+                double halfWidth = Math.Sqrt(Math.Max(0, radiusSquared - rowDistance * rowDistance));
+                int first = Math.Max(0, (int)Math.Floor(x - halfWidth));
+                int last = Math.Min(width - 1, (int)Math.Floor(x + halfWidth));
+                int rowStart = row * width;
+                if (first <= last && AnyPrecipitationCells(rowStart + first, rowStart + last))
+                    return true;
+            }
+            return false;
+        }
+
+        bool AnyPrecipitationCells(int first, int last)
+        {
+            int firstWord = first >> 6, lastWord = last >> 6;
+            ulong from = ulong.MaxValue << (first & 63);
+            ulong through = ulong.MaxValue >> (63 - (last & 63));
+            if (firstWord == lastWord) return (precipitationCells[firstWord] & from & through) != 0;
+            if ((precipitationCells[firstWord] & from) != 0 || (precipitationCells[lastWord] & through) != 0)
+                return true;
+            for (int i = firstWord + 1; i < lastWord; i++)
+                if (precipitationCells[i] != 0) return true;
+            return false;
         }
 
         internal bool TryAt(double x, double z, out Cell cell, out (int X, int Z) centre)
@@ -216,8 +266,7 @@ internal sealed class FarRainTable
             if (code == PrecipitationCode.Rain) rainy++;
             if (code != PrecipitationCode.Dry) precipitating++;
         }
-        return new Result(grid, epoch, nowMs, days, revision, cells, texels, rainy, precipitating,
-            Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+        return new Result(grid, epoch, nowMs, days, revision, cells, texels, rainy, precipitating, started);
     }
 
     internal static Cell CreateCell(Input input, float cloudiness) =>

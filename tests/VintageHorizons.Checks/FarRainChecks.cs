@@ -23,6 +23,7 @@ public static class FarRainChecks
         Precipitation(c);
         ParticleRule(c);
         PublishedField(c);
+        PrecipitationReach(c);
         Schedule(c);
         ShaderWiring(c);
         GroundSamplerWiring(c);
@@ -68,6 +69,7 @@ public static class FarRainChecks
         var first = FarRainTable.Build(grid, 1, 1000, 2.0, revision, cells, null, 110, weather);
         c.Eq(2, first.RainyTiles, "only eligible liquid rain is counted for the diagnostic");
         c.Eq(4, first.PrecipitatingTiles, "the volume also counts snow and hail");
+        c.True(first.HasPrecipitationWithin(-25, 525, 1), "the reach check sees eligible snow after quantization");
         c.True(first.TryAt(-0.1, 525, out var snowy, out var centre) && centre == (-25, 525),
             "the negative world cell uses floor coordinates and the published centre");
         c.Eq(EnumPrecipitationType.Snow, snowy.Type, "the snapshot preserves explicit precipitation type");
@@ -79,6 +81,7 @@ public static class FarRainChecks
         var second = FarRainTable.Build(grid, 1, 1010, 2.0, revision with { Override = 0 },
             cells, null, 110, weather);
         c.Eq(0, second.RainyTiles, "zero override produces a dry field");
+        c.False(second.HasPrecipitationWithin(-25, 525, 5000), "a new dry snapshot has no precipitation in range");
         for (int i = 1; i < second.Texels.Length; i += 2)
             c.Eq((byte)0, second.Texels[i], "all types use the dry code below the eligibility threshold");
         c.Eq((byte)255, first.Texels[1], "building a new field does not overwrite the published data");
@@ -88,6 +91,59 @@ public static class FarRainChecks
         c.False(first.IsCurrent(grid, 1, revision with { Override = 0 }, 2), "an override change expires the old field");
         c.False(first.IsCurrent(grid with { OriginTileX = 80 }, 1, revision, 2), "a teleport expires the old footprint");
         c.False(first.IsCurrent(grid with { Width = 20 }, 1, revision, 2), "a grid rebuild expires the old footprint");
+    }
+
+    static void PrecipitationReach(Check c)
+    {
+        const int width = 132;
+        var grid = new FarRainTable.Grid(width, -66, -66);
+        (int X, int Z, FarRainTable.PrecipitationCode Code)[] wet =
+        [
+            (63, 0, FarRainTable.PrecipitationCode.Rain), (64, 0, FarRainTable.PrecipitationCode.Hail),
+            (64, 66, FarRainTable.PrecipitationCode.Rain), (66, 66, FarRainTable.PrecipitationCode.Snow),
+            (128, 3, FarRainTable.PrecipitationCode.Hail), (130, 131, FarRainTable.PrecipitationCode.Rain)
+        ];
+        var texels = new byte[width * width * 2];
+        foreach (var (x, z, code) in wet)
+        {
+            int index = 2 * (z * width + x);
+            texels[index] = 128;
+            texels[index + 1] = (byte)code;
+        }
+        var field = new FarRainTable.Result(grid, 1, 1000, 2, default, new FarRainTable.Cell[width * width],
+            texels, 3, wet.Length, System.Diagnostics.Stopwatch.GetTimestamp());
+
+        c.True(field.HasPrecipitationWithin(-125, 25, 25), "a cell edge in reach is enough even when the centre is outside");
+        c.False(field.HasPrecipitationWithin(-125, 25, 24), "a cell beyond the selected reach does not force the rain pass");
+        c.False(field.HasPrecipitationWithin(-25, -25, 35), "wet corners outside the horizontal circle do not force rain");
+        c.True(field.HasPrecipitationWithin(-25, -25, 36), "crossing the corner brings precipitation into reach");
+        c.False(field.HasPrecipitationWithin(-25, 25, 16), "a dry gap between two wet cells stays dry");
+        c.True(field.HasPrecipitationWithin(25, 25, 1), "snow on its own keeps the precipitation pass");
+        c.True(field.HasPrecipitationWithin(3125, -3125, 1), "hail on its own keeps the precipitation pass");
+        c.True(field.HasPrecipitationWithin(-125, -3275, 1), "the last bit in a packed word is visible");
+        c.True(field.HasPrecipitationWithin(-75, -3275, 1), "the first bit in the next word is visible");
+        c.True(field.HasPrecipitationWithin(-100, -3275, 25), "one row search can span two words");
+        c.False(field.HasPrecipitationWithin(25, 25, 0), "zero reach is off even on a wet tile");
+        c.False(field.HasPrecipitationWithin(-10000, 0, 5000), "a reach outside the weather grid is dry");
+
+        var random = new Random(439);
+        for (int sample = 0; sample < 128; sample++)
+        {
+            double x = random.Next(-4000, 4000) + 0.25, z = random.Next(-4000, 4000) + 0.75;
+            int reach = random.Next(1, 5001);
+            double nearest = double.PositiveInfinity;
+            foreach (var (cellX, cellZ, _) in wet)
+            {
+                double left = (grid.OriginTileX + cellX) * FarRainTable.TileBlocks;
+                double top = (grid.OriginTileZ + cellZ) * FarRainTable.TileBlocks;
+                double dx = x - Math.Clamp(x, left, left + FarRainTable.TileBlocks);
+                double dz = z - Math.Clamp(z, top, top + FarRainTable.TileBlocks);
+                nearest = Math.Min(nearest, dx * dx + dz * dz);
+            }
+            if (Math.Abs(Math.Sqrt(nearest) - reach) > 0.1)
+                c.Eq(nearest <= reach * (double)reach, field.HasPrecipitationWithin(x, z, reach),
+                    $"packed reach agrees with the nearest wet cell (sample {sample})");
+        }
     }
 
     static void Schedule(Check c)
