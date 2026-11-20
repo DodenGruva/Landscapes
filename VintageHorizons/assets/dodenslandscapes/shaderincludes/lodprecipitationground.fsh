@@ -15,6 +15,8 @@ struct GroundWalk
     ivec2 group;
     uvec4 words;
     float reach;
+    vec2 inverseDirection;
+    vec2 positiveStep;
     float nextEdge;
     bool blocked;
 };
@@ -43,6 +45,10 @@ GroundWalk startGroundWalk(vec2 direction)
 {
     GroundWalk walk;
     walk.reach = precipitationDistance(direction, farseerGroundReach);
+    // Every covered span on this ray uses the same direction and forward edge offset.
+    vec2 delta = sign(direction);
+    walk.inverseDirection = delta / max(abs(direction), vec2(1e-7));
+    walk.positiveStep = max(delta, vec2(0.0));
     walk.nextEdge = 0.0;
     walk.blocked = false;
     walk.group = ivec2(-1);
@@ -73,12 +79,9 @@ void advanceGroundSpan(inout GroundWalk walk, vec2 direction, float from, float 
     uint bits = walk.words[local.y >> 1];
     walk.blocked = filled || ((bits >> ((local.y & 1) * 16 + local.x)) & 1u) != 0u;
 
-    vec2 delta = sign(direction);
-    vec2 offset = max(delta, vec2(0.0));
     vec2 edge = farseerGroundOrigin + (uniformGroup
-        ? (vec2(group) + offset) * groupSize : (vec2(cell) + offset) * 32.0);
-    vec2 inverse = delta / max(abs(direction), vec2(1e-7));
-    vec2 hit = mix(edge * inverse, vec2(1e30), lessThan(abs(direction), vec2(1e-7)));
+        ? (vec2(group) + walk.positiveStep) * groupSize : (vec2(cell) + walk.positiveStep) * 32.0);
+    vec2 hit = mix(edge * walk.inverseDirection, vec2(1e30), lessThan(abs(direction), vec2(1e-7)));
     walk.nextEdge = min(walk.reach, max(from + epsilon, min(hit.x, hit.y)));
 }
 

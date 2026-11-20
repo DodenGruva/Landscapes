@@ -117,13 +117,13 @@ public partial class LodTerrainRenderer
         GL.BindSampler(PrecipitationGroundUnit, binding.Sampler);
     }
 
-    void BindPrecipitationGround(IShaderProgram shader, int samplerLocation, Vec3d camera, bool hasWeather)
+    void BindPrecipitationGround(IShaderProgram shader, int samplerLocation, Vec3d camera)
     {
-        float groundReach = hasWeather ? UploadPrecipitationGround(camera) : 0f;
+        float groundReach = UploadPrecipitationGround(camera);
         shader.Uniform("precipitationReach", (float)RainReachBlocks);
         shader.Uniform("farseerGroundReach", groundReach);
         shader.Uniform("farseerGroundOrigin", precipitationGroundOrigin);
-        // Assign a dedicated unit even on a dry frame. Active samplers of different types cannot
+        // Assign a dedicated unit even without a ground mask. Active samplers of different types cannot
         // share the default unit, and a leftover linear sampler makes an integer texture incomplete.
         GL.Uniform1(samplerLocation, PrecipitationGroundUnit);
         GL.ActiveTexture(TextureUnit.Texture0 + PrecipitationGroundUnit);

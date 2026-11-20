@@ -2,32 +2,33 @@
 // Grids can have different origins: weather is world-anchored and the cloud grid drifts.
 uniform sampler2D sceneDepth;
 uniform sampler2D liquidDepth;
-uniform sampler2D rainTable;
 uniform sampler2D cloudMap;
 uniform sampler2D cloudColour;
-uniform sampler3D rainFoldNoise;
 uniform mat4 invProjection;
 uniform mat4 invView;
 uniform float cameraY;
-uniform vec2 cameraNoiseXZ; // Camera world XZ wrapped at 8192 blocks.
-uniform vec2 rainOrigin;
 uniform vec2 cloudOrigin;
-uniform float rainTileBlocks;
 uniform float cloudTileBlocks;
 uniform float cloudLevel;
+#if VH_CLOUDS_ONLY == 0
+uniform sampler2D rainTable;
+uniform sampler3D rainFoldNoise;
+uniform vec2 cameraNoiseXZ; // Camera world XZ wrapped at 8192 blocks.
+uniform vec2 rainOrigin;
+uniform float rainTileBlocks;
 uniform float fallSeconds; // Wrapped at 4096 seconds.
 uniform vec2 windSlant; // Horizontal blocks per block of fall.
 uniform float rainTone;
 uniform float precipitationDensity;
 uniform int hasWeather;
+#include lodprecipitationground.fsh
+#endif
 #if USEOIT > 0
 uniform sampler2D weatherBounds;
 #if VH_WEATHER_GROUPS > 0
 uniform sampler2D weatherGroups;
 #endif
 #endif
-
-#include lodprecipitationground.fsh
 
 #if USEOIT > 0
 layout(location = 0) out vec4 volumeRevealBins;
@@ -38,19 +39,23 @@ layout(location = 4) out vec4 volumeMiddle;
 layout(location = 5) out vec4 volumeFar;
 vec4 volumeBins[3];
 vec4 outVolume;
+#if VH_CLOUDS_ONLY == 0
 uniform int traceMode; // 0 full resolution, 1 trace to half resolution, 2 resolve
 uniform sampler2D halfNear;
 uniform sampler2D halfMiddle;
 uniform sampler2D halfFar;
 uniform sampler2D halfDepth;
 float viewStop;
+#endif
 #else
 layout(location = 0) out vec4 outVolume;
 #endif
 
+#if VH_CLOUDS_ONLY == 0
 const int Hail = 64;
 const int Snow = 128;
 const int Rain = 255;
+#endif
 
 struct GridWalk
 {
@@ -107,6 +112,7 @@ bool insideGrid(GridWalk walk, ivec2 size)
     return all(greaterThanEqual(walk.cell, ivec2(0))) && all(lessThan(walk.cell, size));
 }
 
+#if VH_CLOUDS_ONLY == 0
 float cellHash(ivec3 cell, ivec3 period)
 {
     uvec3 key = uvec3(cell & (period - 1));
@@ -138,6 +144,7 @@ float sampleRainFolds(vec3 p)
     vec3 uvw = (floor(q) + f + 0.5) / vec3(64.0, 32.0, 64.0);
     return textureLod(rainFoldNoise, uvw, 0.0).r;
 }
+#endif
 
 void composite(inout vec4 result, vec3 colour, float opticalDepth, float distance)
 {
@@ -152,6 +159,14 @@ void composite(inout vec4 result, vec3 colour, float opticalDepth, float distanc
 #endif
 }
 
+vec2 measureCloud(float from, float to, float rayY, float opacity, float base, float top)
+{
+    if (opacity > 0.0 && clipAxis(rayY, base - cameraY, top - cameraY, from, to))
+        return vec2(opacity * (to - from) / cloudTileBlocks, (from + to) * 0.5);
+    return vec2(0.0);
+}
+
+#if VH_CLOUDS_ONLY == 0
 void integrateFall(inout vec4 result, float from, float to, vec3 ray,
     vec2 weather, vec3 litCloud, float base)
 {
@@ -216,18 +231,14 @@ void integrateCell(inout vec4 result, float from, float to, vec3 ray,
 {
     float base = cloudLevel + cloud.b * cloudTileBlocks;
     float top = cloudLevel + cloud.a * cloudTileBlocks;
-    float cloudFrom = from, cloudTo = to;
-    float cloudDepth = 0.0;
-    if (cloud.r > 0.0 && clipAxis(ray.y, base - cameraY, top - cameraY, cloudFrom, cloudTo))
-        cloudDepth = cloud.r * (cloudTo - cloudFrom) / cloudTileBlocks;
+    vec2 cloudLayer = measureCloud(from, to, ray.y, cloud.r, base, top);
 
     float fallFrom = from, fallTo = to;
     bool hasFall = weather.g > 0.0
         && clipAxis(ray.y, -cameraY, base - cameraY, fallFrom, fallTo);
 
     // A descending ray crosses the cloud before the falling phase in this cell.
-    float cloudDistance = (cloudFrom + cloudTo) * 0.5;
-    if (ray.y < 0.0 && cloudDepth > 0.0) composite(result, litCloud, cloudDepth, cloudDistance);
+    if (ray.y < 0.0 && cloudLayer.x > 0.0) composite(result, litCloud, cloudLayer.x, cloudLayer.y);
     if (hasFall)
     {
         float end;
@@ -238,8 +249,9 @@ void integrateCell(inout vec4 result, float from, float to, vec3 ray,
             fallFrom = end;
         }
     }
-    if (ray.y >= 0.0 && cloudDepth > 0.0) composite(result, litCloud, cloudDepth, cloudDistance);
+    if (ray.y >= 0.0 && cloudLayer.x > 0.0) composite(result, litCloud, cloudLayer.x, cloudLayer.y);
 }
+#endif
 
 vec4 depthPoint(ivec2 pixel)
 {
@@ -254,7 +266,7 @@ vec4 depthPoint(ivec2 pixel)
 void traceVolume(vec4 viewEnd)
 {
     outVolume = vec4(0.0);
-#if USEOIT > 0
+#if USEOIT > 0 && VH_CLOUDS_ONLY == 0
     viewStop = abs(viewEnd.z) / max(abs(viewEnd.w), 1e-7);
 #endif
     if (abs(viewEnd.w) < 1e-7) return;
@@ -263,11 +275,12 @@ void traceVolume(vec4 viewEnd)
     if (to < 0.001) return;
     vec3 ray = endpoint / to;
 
-    ivec2 weatherSize = textureSize(rainTable, 0);
     ivec2 cloudSize = textureSize(cloudMap, 0);
     float from = 0.0;
     if (!clipGrid(ray.xz, cloudOrigin, vec2(cloudSize) * cloudTileBlocks, from, to)
         || !clipAxis(ray.y, -cameraY, cloudLevel + 11.0 * cloudTileBlocks - cameraY, from, to)) return;
+#if VH_CLOUDS_ONLY == 0
+    ivec2 weatherSize = textureSize(rainTable, 0);
     // The cloud grid can extend beyond a stale or smaller weather footprint. The weather walker
     // starts at its entry and ends at its exit; cloud layers still contribute on either side.
     float weatherFrom = from;
@@ -276,6 +289,7 @@ void traceVolume(vec4 viewEnd)
     bool crossesWeather = hasWeather != 0 && weatherTo > weatherFrom
         && clipGrid(ray.xz, rainOrigin, vec2(weatherSize) * rainTileBlocks, weatherFrom, weatherTo);
     vec2 localInterval = crossesWeather ? localPrecipitationInterval(ray.xz) : vec2(1e30, -1e30);
+#endif
 #if USEOIT > 0
     // Even broad storms have empty space above and below the contributing layers.
     vec4 bounds = texelFetch(weatherBounds, ivec2(0), 0);
@@ -283,6 +297,11 @@ void traceVolume(vec4 viewEnd)
     bool crossesCloud = bounds.y > bounds.x
         && clipAxis(ray.y, cloudLevel + bounds.x * cloudTileBlocks - cameraY,
             cloudLevel + bounds.y * cloudTileBlocks - cameraY, cloudFrom, cloudTo);
+#if VH_CLOUDS_ONLY > 0
+    if (!crossesCloud) return;
+    from = cloudFrom;
+    to = cloudTo;
+#else
     float fallFrom = weatherFrom, fallTo = weatherTo;
     bool crossesFall = crossesWeather && bounds.w > 0.0
         && !(weatherFrom >= localInterval.x && weatherTo <= localInterval.y)
@@ -291,7 +310,9 @@ void traceVolume(vec4 viewEnd)
     from = crossesCloud ? (crossesFall ? min(cloudFrom, fallFrom) : cloudFrom) : fallFrom;
     to = crossesCloud ? (crossesFall ? max(cloudTo, fallTo) : cloudTo) : fallTo;
 #endif
+#endif
     GridWalk clouds = startGrid(ray.xz, cloudOrigin, cloudTileBlocks, cloudSize, from, to);
+#if VH_CLOUDS_ONLY == 0
     GridWalk weather;
 #if USEOIT > 0
     // Keep the original intersections inside contributing intervals, even when they only
@@ -301,11 +322,15 @@ void traceVolume(vec4 viewEnd)
 #else
     if (crossesWeather) weather = startGrid(ray.xz, rainOrigin, rainTileBlocks, weatherSize, weatherFrom, weatherTo);
 #endif
+#endif
 
 #if USEOIT > 0 && VH_WEATHER_GROUPS > 0
     ivec2 lastGroup = ivec2(-1);
 #endif
-    int maxSegments = cloudSize.x + cloudSize.y + weatherSize.x + weatherSize.y + 4;
+    int maxSegments = cloudSize.x + cloudSize.y + 4;
+#if VH_CLOUDS_ONLY == 0
+    maxSegments += weatherSize.x + weatherSize.y;
+#endif
     for (int i = 0; i < maxSegments; i++)
     {
 #if USEOIT > 0 && VH_WEATHER_GROUPS > 0
@@ -323,21 +348,37 @@ void traceVolume(vec4 viewEnd)
             bool cloudInGroup = localBounds.y > localBounds.x
                 && clipAxis(ray.y, cloudLevel + localBounds.x * cloudTileBlocks - cameraY,
                     cloudLevel + localBounds.y * cloudTileBlocks - cameraY, c0, c1);
+            bool emptyGroup = !cloudInGroup;
+#if VH_CLOUDS_ONLY == 0
             float p0 = max(from, weatherFrom), p1 = min(exitGroup, weatherTo);
             bool rainInGroup = crossesFall && localBounds.w > 0.0 && p1 > p0
                 && clipAxis(ray.y, -cameraY, cloudLevel + localBounds.z * cloudTileBlocks - cameraY, p0, p1);
-            if (!cloudInGroup && !rainInGroup && exitGroup > from)
+            emptyGroup = emptyGroup && !rainInGroup;
+#endif
+            if (emptyGroup && exitGroup > from)
             {
                 from = exitGroup;
                 if (from >= to) break;
                 clouds = startGrid(ray.xz, cloudOrigin, cloudTileBlocks, cloudSize, from, to);
+#if VH_CLOUDS_ONLY == 0
                 if (crossesWeather && from >= weatherFrom && from < weatherTo)
                     weather = startGrid(ray.xz, rainOrigin, rainTileBlocks, weatherSize, from, weatherTo);
+#endif
                 continue;
             }
         }
 #endif
         float end = min(to, min(clouds.nextEdge.x, clouds.nextEdge.y));
+#if VH_CLOUDS_ONLY > 0
+        if (end > from)
+        {
+            vec4 cloud = texelFetch(cloudMap, clouds.cell, 0);
+            vec2 layer = measureCloud(from, end, ray.y, cloud.r, cloudLevel + cloud.b * cloudTileBlocks,
+                cloudLevel + cloud.a * cloudTileBlocks);
+            if (layer.x > 0.0) composite(outVolume, texelFetch(cloudColour, clouds.cell, 0).rgb, layer.x, layer.y);
+        }
+        if (end >= to || outVolume.a >= 0.995) break;
+#else
         bool inWeather = crossesWeather && from >= weatherFrom && from < weatherTo && insideGrid(weather, weatherSize);
         if (crossesWeather && from < weatherFrom) end = min(end, weatherFrom);
         if (inWeather) end = min(end, min(weatherTo, min(weather.nextEdge.x, weather.nextEdge.y)));
@@ -351,13 +392,14 @@ void traceVolume(vec4 viewEnd)
         }
         if (end >= to || outVolume.a >= 0.995) break;
         if (inWeather) advanceGrid(weather, end);
+#endif
         advanceGrid(clouds, end);
         if (!insideGrid(clouds, cloudSize)) break;
         from = end;
     }
 }
 
-#if USEOIT > 0
+#if USEOIT > 0 && VH_CLOUDS_ONLY == 0
 vec4 gatherHalf(int layer, ivec2 pixel)
 {
     if (layer == 0) return texelFetch(halfNear, pixel, 0);
@@ -403,6 +445,8 @@ void main()
     ivec2 pixel = ivec2(gl_FragCoord.xy);
 #if USEOIT > 0
     volumeBins[0] = volumeBins[1] = volumeBins[2] = vec4(0.0);
+#endif
+#if USEOIT > 0 && VH_CLOUDS_ONLY == 0
     if (traceMode == 1) pixel = min(pixel * 2, textureSize(sceneDepth, 0) - 1);
     vec4 viewEnd = depthPoint(pixel);
     if (traceMode != 2 || !resolveHalf(pixel, viewEnd)) traceVolume(viewEnd);

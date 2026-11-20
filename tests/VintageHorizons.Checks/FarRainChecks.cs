@@ -193,7 +193,8 @@ public static class FarRainChecks
             "each weather program resolves its own linked sampler location on shader reload");
 
         string shaders = Path.Combine(mod, "assets", "dodenslandscapes", "shaders");
-        foreach (string pass in new[] { "lodweatherbounds", "lodprecipitationvolume", "lodprecipitationdirect" })
+        foreach (string pass in new[] { "lodweatherbounds", "lodprecipitationvolume", "lodprecipitationdirect",
+                     "lodprecipitationclouds" })
         {
             string shader = File.ReadAllText(Path.Combine(shaders, pass + ".fsh"))
                 .Replace("#include lodprecipitationbody.fsh", File.ReadAllText(Path.Combine(mod,
@@ -204,7 +205,7 @@ public static class FarRainChecks
             {
                 "lodweatherbounds" => ["cloudMap", "rainTable", "groupBounds", "cloudOrigin", "rainOrigin",
                     "cloudTileBlocks", "rainTileBlocks", "hasWeather", "reduceBounds"],
-                "lodprecipitationvolume" => ["weatherGroups", "weatherBounds"],
+                "lodprecipitationvolume" or "lodprecipitationclouds" => ["weatherGroups", "weatherBounds"],
                 _ => ["weatherBounds"],
             };
             c.True(uniforms.All(names.Contains), pass + " bounds bindings are visible to the game's uniform collector");

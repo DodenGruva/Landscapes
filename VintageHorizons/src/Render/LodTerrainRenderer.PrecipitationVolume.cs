@@ -17,7 +17,7 @@ public partial class LodTerrainRenderer
     static Harmony? orderedWeatherHarmony;
     static MethodInfo? orderedWeatherTarget;
 
-    IShaderProgram? orderedWeatherProgram;
+    IShaderProgram? orderedWeatherProgram, cloudsOnlyProgram;
     IShaderProgram? skippingWeatherProgram, verifiedWeatherProgram;
     int skippingGroundSampler = -1;
     string orderedWeatherStatus = "waiting for the first volumetric cloud pass";
@@ -86,9 +86,10 @@ public partial class LodTerrainRenderer
             }
         }
         if (orderedWeatherProgram is IDisposable disposable) disposable.Dispose();
+        (cloudsOnlyProgram as IDisposable)?.Dispose();
         (skippingWeatherProgram as IDisposable)?.Dispose();
         skippingWeatherProgram = verifiedWeatherProgram = null;
-        orderedWeatherProgram = null;
+        orderedWeatherProgram = cloudsOnlyProgram = null;
         ReleaseWeatherBounds();
         if (rainFoldNoiseTexture != 0) GL.DeleteTexture(rainFoldNoiseTexture);
         rainFoldNoiseTexture = 0;
@@ -107,9 +108,11 @@ public partial class LodTerrainRenderer
     void LoadOrderedWeatherShader()
     {
         if (orderedWeatherProgram is IDisposable disposable) disposable.Dispose();
+        (cloudsOnlyProgram as IDisposable)?.Dispose();
         (skippingWeatherProgram as IDisposable)?.Dispose();
         orderedWeatherProgram = NewTaaProgram("lodprecipitationdirect");
         skippingWeatherProgram = NewTaaProgram("lodprecipitationvolume");
+        cloudsOnlyProgram = NewTaaProgram("lodprecipitationclouds");
         orderedWeatherFailed = false;
         verifiedWeatherFramebuffer = 0;
         verifiedWeatherProgram = null;
@@ -118,7 +121,8 @@ public partial class LodTerrainRenderer
         orderedRainFoldSampler = RainFoldNoiseSampler(orderedWeatherProgram);
         skippingRainFoldSampler = RainFoldNoiseSampler(skippingWeatherProgram);
         if (orderedGroundSampler >= 0 && skippingGroundSampler >= 0
-            && orderedRainFoldSampler >= 0 && skippingRainFoldSampler >= 0 && LoadWeatherBounds()) return;
+            && orderedRainFoldSampler >= 0 && skippingRainFoldSampler >= 0
+            && cloudsOnlyProgram.Compile() && LoadWeatherBounds()) return;
         orderedWeatherStatus = "shader setup failed, using the game's clouds";
         orderedWeatherFailed = true;
         capi.Logger.Warning("[Landscapes] the ordered weather shaders could not initialize.");
@@ -183,7 +187,9 @@ public partial class LodTerrainRenderer
                 nextOrderedWindSample = capi.ElapsedMilliseconds + 250;
             }
             bool skipGroups = ShouldUseWeatherGroupSkipping(field);
-            if ((skipGroups ? skippingWeatherProgram : orderedWeatherProgram) is not { LoadError: false, Disposed: false } shader)
+            IShaderProgram? program = field == null ? cloudsOnlyProgram
+                : skipGroups ? skippingWeatherProgram : orderedWeatherProgram;
+            if (program is not { LoadError: false, Disposed: false } shader)
                 return false;
             if (target.FboId != verifiedWeatherFramebuffer || !ReferenceEquals(shader, verifiedWeatherProgram))
             {
@@ -230,7 +236,7 @@ public partial class LodTerrainRenderer
         bool depthWrite = GL.GetBoolean(GetPName.DepthWritemask);
         bool cull = GL.IsEnabled(EnableCap.CullFace);
         int unpack = GL.GetInteger(GetPName.UnpackAlignment);
-        var incomingGround = CapturePrecipitationGroundBinding();
+        var incomingGround = field != null ? CapturePrecipitationGroundBinding() : default;
         var incomingRainFold = field != null ? CaptureRainFoldBinding() : default;
         int incomingGroups = 0;
         if (skipGroups)
@@ -272,37 +278,36 @@ public partial class LodTerrainRenderer
             shader.UniformMatrix("invProjection", rainInvProjection);
             shader.UniformMatrix("invView", rainInvView);
             shader.Uniform("cameraY", (float)camera.Y);
-            orderedNoise.X = (float)RainWrap(camera.X, 8192.0);
-            orderedNoise.Y = (float)RainWrap(camera.Z, 8192.0);
-            shader.Uniform("cameraNoiseXZ", orderedNoise);
-            shader.Uniform("rainOrigin", rainOriginXZ);
-            shader.Uniform("rainTileBlocks", (float)FarRainTable.TileBlocks);
             shader.Uniform("cloudOrigin", rainCloudOriginXZ);
             shader.Uniform("cloudTileBlocks", frame.TileSize);
             shader.Uniform("cloudLevel", frame.CloudLevel);
-            shader.Uniform("fallSeconds", (float)orderedWeatherClock);
-            shader.Uniform("windSlant", orderedWind);
-            shader.Uniform("rainTone", OrderedRainTone);
-            shader.Uniform("precipitationDensity", OrderedPrecipitationDensity);
-            shader.Uniform("hasWeather", field == null ? 0 : 1);
-            // The engine's collector omits sampler3D. Assign its own unit even when dry
-            // because the active scene-depth sampler cannot share a different sampler type.
-            GL.Uniform1(skipGroups ? skippingRainFoldSampler : orderedRainFoldSampler, RainFoldNoiseUnit);
-            if (field != null) BindRainFoldNoise();
             shader.BindTexture2D("sceneDepth", primary.DepthTextureId, 0);
             shader.BindTexture2D("liquidDepth", liquid.DepthTextureId, 1);
-            shader.BindTexture2D("rainTable", field == null ? frame.TextureId : rainTableTexture, 2);
             shader.BindTexture2D("cloudMap", frame.TextureId, 3);
             shader.BindTexture2D("cloudColour", frame.ColourTextureId, 4);
             if (skipGroups)
                 shader.BindTexture2D("weatherGroups", weatherGroupsTexture, WeatherGroupsUnit);
             shader.BindTexture2D("weatherBounds", weatherBoundsTexture, WeatherBoundsUnit);
-            BindPrecipitationGround(shader, skipGroups ? skippingGroundSampler : orderedGroundSampler, camera, field != null);
-            BindPrecipitationHandoff(shader, camera, player);
 
-            shader.Uniform("traceMode", 0);
             if (field != null)
             {
+                orderedNoise.X = (float)RainWrap(camera.X, 8192.0);
+                orderedNoise.Y = (float)RainWrap(camera.Z, 8192.0);
+                shader.Uniform("cameraNoiseXZ", orderedNoise);
+                shader.Uniform("rainOrigin", rainOriginXZ);
+                shader.Uniform("rainTileBlocks", (float)FarRainTable.TileBlocks);
+                shader.Uniform("fallSeconds", (float)orderedWeatherClock);
+                shader.Uniform("windSlant", orderedWind);
+                shader.Uniform("rainTone", OrderedRainTone);
+                shader.Uniform("precipitationDensity", OrderedPrecipitationDensity);
+                shader.Uniform("hasWeather", 1);
+                // The engine's collector omits sampler3D. Give the active sampler its own unit.
+                GL.Uniform1(skipGroups ? skippingRainFoldSampler : orderedRainFoldSampler, RainFoldNoiseUnit);
+                BindRainFoldNoise();
+                shader.BindTexture2D("rainTable", rainTableTexture, 2);
+                BindPrecipitationGround(shader, skipGroups ? skippingGroundSampler : orderedGroundSampler, camera);
+                BindPrecipitationHandoff(shader, camera, player);
+
                 var profile = OrderedWeatherCapturePart("dl:weather half trace");
                 try { TraceOrderedWeatherHalf(shader, primary.Width, primary.Height, frame.TextureId, saved.DrawFramebuffer); }
                 finally { profile.Leave(); }
@@ -338,8 +343,11 @@ public partial class LodTerrainRenderer
             GL.DepthMask(depthWrite);
             if (cull) GL.Enable(EnableCap.CullFace);
             GL.PixelStore(PixelStoreParameter.UnpackAlignment, unpack);
-            RestorePrecipitationGroundBinding(incomingGround);
-            if (field != null) RestoreRainFoldBinding(incomingRainFold);
+            if (field != null)
+            {
+                RestorePrecipitationGroundBinding(incomingGround);
+                RestoreRainFoldBinding(incomingRainFold);
+            }
             if (skipGroups)
             {
                 GL.ActiveTexture(TextureUnit.Texture0 + WeatherGroupsUnit);

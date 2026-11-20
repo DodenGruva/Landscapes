@@ -634,10 +634,14 @@ def cloud_order_checks(gl, program, destination):
     return summary
 
 
-def ordered_oit_checks(gl, vertex, fragment, direct_fragment, reference, compose):
+def ordered_oit_checks(gl, vertex, fragment, direct_fragment, clouds_fragment, reference, compose):
     """Run the actual engine compositor on all six outputs of the game shader variant."""
     oit = gl.program(vertex, fragment.replace('#version 330 core', '#version 330 core\n#define USEOIT 1', 1))
     direct_oit = gl.program(vertex, direct_fragment.replace('#version 330 core', '#version 330 core\n#define USEOIT 1', 1))
+    clouds_oit = gl.program(vertex, clouds_fragment.replace('#version 330 core', '#version 330 core\n#define USEOIT 1', 1))
+    location = gl.fn('GetUniformLocation', C.c_int, C.c_uint, C.c_char_p)
+    assert all(location(clouds_oit, name) == -1 for name in
+               (b'rainTable', b'farseerGround', b'rainFoldNoise', b'halfDepth', b'traceMode'))
     dry_clouds = {(x, z): (0.8, 150., 277., colour)
                   for x in range(11, 18)
                   for z, colour in ((2, (0.91, 0.71, 0.46)), (3, (0.26, 0.51, 0.84)), (6, (0.50, 0.62, 0.81)))}
@@ -664,6 +668,9 @@ def ordered_oit_checks(gl, vertex, fragment, direct_fragment, reference, compose
     ):
         pose = dict(camera=camera, has_weather=has_weather, direction=direction)
         width, height, attachments = scene.render(gl, oit, outputs=6, **pose)
+        if not has_weather:
+            dry = scene.render(gl, clouds_oit, outputs=6, **pose)[2]
+            assert dry == attachments, (name, 'cloud-only pass changed an ordered layer')
         bins, reveal, glow, *accumulation = attachments
         gl.fn('UseProgram', None, C.c_uint)(compose)
         rendered = gl.render_target(compose, width, height, [
@@ -782,8 +789,14 @@ def precipitation_ground_checks(gl, program):
     inside_pack = VolumeScene.band(8, 12, 0.75, VolumeScene.rain)
     packed = VolumeScene(inside_pack | far, clouds).render(gl, program, ground=pack)[2]
     assert max(abs(a - b) for a, b in zip(packed, far_only)) < 0.0001
+    reverse = dict(camera=(25, 180, 920), direction=-1.)
+    packed_reverse = VolumeScene(inside_pack | far, clouds).render(gl, program, ground=pack, **reverse)[2]
+    far_reverse = VolumeScene(far, clouds).render(gl, program, **reverse)[2]
+    assert max(far_reverse[3::4]) > 0.2
+    assert max(abs(a - b) for a, b in zip(packed_reverse, far_reverse)) < 0.0001
     return dict(mask_matches_far_storm=True, reach_matches_near_storm=True, clouds_over_farseer=True,
-                rain_visible_only_on_cached_side=True, rain_skips_whole_farseer_pack=True)
+                rain_visible_only_on_cached_side=True, rain_skips_whole_farseer_pack=True,
+                reversed_ray_obeys_farseer=True)
 
 
 def cloud_shadow_checks(gl, shaders, vertex):
@@ -1003,7 +1016,8 @@ def volume_checks(gl, shaders, destination, game_assets):
     compose = native_compositor(gl, game_assets, vertex)
     report['stock_oit'] = probe_stock_oit(gl, game_assets, vertex, compose)
     direct_fragment = weather_fragment(shaders, 'lodprecipitationdirect.fsh')
-    report['ordered_oit'] = ordered_oit_checks(gl, vertex, fragment, direct_fragment, program, compose)
+    clouds_fragment = weather_fragment(shaders, 'lodprecipitationclouds.fsh')
+    report['ordered_oit'] = ordered_oit_checks(gl, vertex, fragment, direct_fragment, clouds_fragment, program, compose)
     (destination / 'volume-results.json').write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report, indent=2))
 
