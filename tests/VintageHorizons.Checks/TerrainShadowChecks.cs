@@ -48,29 +48,35 @@ public static class TerrainShadowChecks
         foreach (string step in march)
             c.True(finish.Contains(step, StringComparison.Ordinal) && pass.Contains(step, StringComparison.Ordinal),
                 "the game's terrain and cached terrain march their shadows alike: " + step);
-        // The pass repeats the game's own terrain lighting to know how dark the game drew each pixel.
+        // Where the game draws its own shadows, terrain shadows give way by the game's own receiver
+        // fade (dev.47, the owner's reference videos), on cached terrain and on the game's alike.
         string gameShaders = Path.Combine(GameAssemblies.GamePath, "assets", "game");
         string coords = File.ReadAllText(Path.Combine(gameShaders, "shaderincludes", "shadowcoords.vsh"));
-        string light = File.ReadAllText(Path.Combine(gameShaders, "shaderincludes", "fogandlight.fsh"));
         string opaque = File.ReadAllText(Path.Combine(gameShaders, "shaders", "chunkopaque.vsh"));
         string opaqueFragment = File.ReadAllText(Path.Combine(gameShaders, "shaders", "chunkopaque.fsh"));
         c.True(coords.Contains("max(0.0, len / shadowRangeFar - 0.15)", StringComparison.Ordinal)
                 && coords.Contains("distanceFar = distanceFar * 2 - 0.5;", StringComparison.Ordinal)
-                && coords.Contains("max(0.0, len / shadowRangeNear - 0.15)", StringComparison.Ordinal)
-                && light.Contains("shadowCoordsFar.z - 0.0009", StringComparison.Ordinal)
-                && light.Contains("shadowIntensity * totalFar * shadowCoordsFar.w * 0.5", StringComparison.Ordinal)
+                && coords.Contains("float len = length(worldPos);", StringComparison.Ordinal)
                 && opaque.Contains("float intensity = 0.34 + (1 - shadowIntensity)/8.0;", StringComparison.Ordinal)
                 && opaque.Contains("nb = max(max(intensity, 0.5 + 0.5 * dot(normal, lightPosition)), normal.y * 0.95);", StringComparison.Ordinal)
                 && opaqueFragment.Contains("min(b, nb)", StringComparison.Ordinal),
-            "the game's terrain still lights itself the way the pass repeats it (shadowcoords, fogandlight, chunkopaque)");
-        c.True(pass.Contains("max(0.0, len / shadowRangeFar - 0.15)", StringComparison.Ordinal)
-                && pass.Contains("distanceFar = distanceFar * 2.0 - 0.5;", StringComparison.Ordinal)
-                && pass.Contains("far.z - 0.0009", StringComparison.Ordinal)
-                && pass.Contains("b -= shadowIntensity * (1.0 - lit / 9.0) * weightFar * 0.5;", StringComparison.Ordinal)
-                && pass.Contains("0.34 + (1.0 - shadowIntensity) / 8.0", StringComparison.Ordinal)
+            "the game still fades its shadows and shades its faces the way terrain shadows repeat it (shadowcoords, chunkopaque)");
+        const string giveWay = "clamp(1.0\n                - (clamp(length(worldPos.xyz) / vhVanillaShadowRange - 0.15, 0.0, 1.0) * 2.0 - 0.5), 0.0, 1.0)";
+        const string giveWayPass = "clamp(1.0\n            - (clamp(length(worldPos.xyz) / vhVanillaShadowRange - 0.15, 0.0, 1.0) * 2.0 - 0.5), 0.0, 1.0)";
+        string finishLf = finish.Replace("\r\n", "\n"), passLf = pass.Replace("\r\n", "\n");
+        c.True(finishLf.Contains("vhDirectShadow *= 1.0 - vhVanillaShadowIntensity * " + giveWay, StringComparison.Ordinal)
+                && passLf.Contains("vhGiveWay = 1.0 - vhVanillaShadowIntensity * " + giveWayPass, StringComparison.Ordinal)
+                && pass.Contains("vhDirectShadow * vhGiveWay * vhShadowed", StringComparison.Ordinal),
+            "cached terrain and the game's give way to the game's own shadows by the same fade");
+        c.True(pass.Contains("0.34 + (1.0 - vhVanillaShadowIntensity) / 8.0", StringComparison.Ordinal)
                 && pass.Contains("max(max(vhIntensity, 0.5 + 0.5 * dot(vhNormal, lightPosition)), vhNormal.y * 0.95)", StringComparison.Ordinal)
-                && pass.Contains("float vhScale = min(1.0, vhOurs / max(vhVanilla, 0.001));", StringComparison.Ordinal),
-            "the game's pixel is brought down to our shadow only as far as its own shadow and face shade left it brighter");
+                && pass.Contains("float vhScale = min(1.0, vhOurs / max(vhFace, 0.001));", StringComparison.Ordinal)
+                && !pass.Contains("shadowMapFar", StringComparison.Ordinal),
+            "the game's pixel comes down to the shadow only as far as its face shade left it brighter, without its shadow map");
+        string terrain = File.ReadAllText(Path.Combine(root, "src", "Render", "LodTerrainRenderer.cs"));
+        c.True(terrain.Contains("prog.Uniform(\"vhTerrainShadowStrength\", terrainShadows ? TerrainShadowStrength : 0f);", StringComparison.Ordinal)
+                && terrain.Contains("        BindVanillaShadowFade(prog);", StringComparison.Ordinal),
+            "every cached terrain program gets the game's shadow range and intensity with its shadow strength");
         c.True(pass.Contains("if (depth >= 1.0) discard;", StringComparison.Ordinal)
                 && pass.Contains("* vhOpenSky;", StringComparison.Ordinal),
             "the sky and ground under cover are left alone");

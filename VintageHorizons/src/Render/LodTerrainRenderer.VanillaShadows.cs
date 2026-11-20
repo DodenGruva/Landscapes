@@ -11,7 +11,7 @@ namespace VintageHorizons;
 /// and vanished a chunk at a time as the game took the ground over, because the game's shadow map
 /// holds only what is near the player (owner, 2026-11-20). A full-screen pass between the game's
 /// terrain and ours brings the game's pixels down to the same height-map shadow cached terrain takes,
-/// only as far as the game's own shadow map and face shade left them brighter (dev.46).
+/// giving way where the game draws its own shadows, as cached terrain does (dev.47).
 /// </summary>
 public partial class LodTerrainRenderer
 {
@@ -112,10 +112,6 @@ public partial class LodTerrainRenderer
         int textureUnit1 = GL.GetInteger(GetPName.TextureBinding2D);
         GL.ActiveTexture(TextureUnit.Texture2);
         int textureUnit2 = GL.GetInteger(GetPName.TextureBinding2D);
-        GL.ActiveTexture(TextureUnit.Texture3);
-        int textureUnit3 = GL.GetInteger(GetPName.TextureBinding2D);
-        GL.ActiveTexture(TextureUnit.Texture4);
-        int textureUnit4 = GL.GetInteger(GetPName.TextureBinding2D);
         GL.ActiveTexture((TextureUnit)state.ActiveTexture);
         IShaderProgram? incoming = ShaderProgramBase.CurrentShaderProgram;
         bool depthTest = GL.IsEnabled(EnableCap.DepthTest);
@@ -153,7 +149,9 @@ public partial class LodTerrainRenderer
             p.Uniform("cameraY", (float)cam.Y);
             p.Uniform("sunPosition", vanillaShadowSun);
             p.Uniform("vhDirectShadow", direct);
-            BindVanillaShadowMaps(p);
+            BindVanillaShadowFade(p);
+            p.Uniform("vanillaShadowQuality", VanillaShadowQuality);
+            p.Uniform("lightPosition", capi.Render.ShaderUniforms.LightPosition3D);
             LodShadowHeightField.Shape coarse = LodShadowHeightField.Coarse;
             p.Uniform("vhShadowWrap", (float)RainWrap(cam.X, coarse.SpanBlocks), (float)RainWrap(cam.Z, coarse.SpanBlocks));
             p.Uniform("vhShadowSpan", (float)coarse.SpanBlocks);
@@ -196,10 +194,6 @@ public partial class LodTerrainRenderer
             GL.BindTexture(TextureTarget.Texture2D, textureUnit1);
             GL.ActiveTexture(TextureUnit.Texture2);
             GL.BindTexture(TextureTarget.Texture2D, textureUnit2);
-            GL.ActiveTexture(TextureUnit.Texture3);
-            GL.BindTexture(TextureTarget.Texture2D, textureUnit3);
-            GL.ActiveTexture(TextureUnit.Texture4);
-            GL.BindTexture(TextureTarget.Texture2D, textureUnit4);
             GL.ActiveTexture((TextureUnit)state.ActiveTexture);
             if (!LodGlStateGuard.TryRestore(rainStateApi, state, out string restoreFailure))
                 failure ??= new InvalidOperationException("state restore after vanilla terrain shadows failed: " + restoreFailure);
@@ -217,45 +211,16 @@ public partial class LodTerrainRenderer
     }
 
     /// <summary>
-    /// The game's own shadow maps and light, as its terrain shader reads them this frame, so the pass
-    /// knows how dark the game already drew each pixel. Quality 0, or a map that is missing, reads as
-    /// no shadow from the game: the pass then supplies all of it.
+    /// The game's shadow setting and range as its terrain shader uses them: 0 to 2 (none, far, far and
+    /// near) and shadowRangeFar, 0 when it draws no shadows. Terrain shadows give way inside it.
     /// </summary>
-    void BindVanillaShadowMaps(IShaderProgram p)
-    {
-        var uniforms = capi.Render.ShaderUniforms;
-        var buffers = capi.Render.FrameBuffers;
-        FrameBufferRef? far = buffers.Count > (int)EnumFrameBuffer.ShadowmapFar ? buffers[(int)EnumFrameBuffer.ShadowmapFar] : null;
-        FrameBufferRef? near = buffers.Count > (int)EnumFrameBuffer.ShadowmapNear ? buffers[(int)EnumFrameBuffer.ShadowmapNear] : null;
-        int quality = Math.Clamp(ClientSettings.ShadowMapQuality, 0, 2);
-        bool farReady = far is { Disposed: false, DepthTextureId: > 0, Width: > 0, Height: > 0 }
-            && uniforms.ToShadowMapSpaceMatrixFar is { Length: 16 };
-        bool nearReady = near is { Disposed: false, DepthTextureId: > 0, Width: > 0, Height: > 0 }
-            && uniforms.ToShadowMapSpaceMatrixNear is { Length: 16 };
-        if (!farReady) quality = 0;
-        else if (!nearReady) quality = Math.Min(quality, 1);
-        p.Uniform("vanillaShadowQuality", quality);
-        p.Uniform("shadowIntensity", uniforms.DropShadowIntensity);
-        p.Uniform("lightPosition", uniforms.LightPosition3D);
-        p.Uniform("shadowRangeFar", Math.Max(1f, uniforms.ShadowRangeFar));
-        p.Uniform("shadowRangeNear", Math.Max(1f, uniforms.ShadowRangeNear));
-        // Both samplers are comparison samplers and need a depth texture behind them even when unread.
-        int farTexture = farReady ? far!.DepthTextureId : primary(p);
-        int nearTexture = nearReady ? near!.DepthTextureId : farTexture;
-        p.BindTexture2D("shadowMapFar", farTexture, 3);
-        p.BindTexture2D("shadowMapNear", nearTexture, 4);
-        if (farReady)
-        {
-            p.UniformMatrix("toShadowMapSpaceMatrixFar", uniforms.ToShadowMapSpaceMatrixFar);
-            p.Uniform("shadowMapTexelFar", 1f / far!.Width, 1f / far.Height);
-        }
-        if (nearReady)
-        {
-            p.UniformMatrix("toShadowMapSpaceMatrixNear", uniforms.ToShadowMapSpaceMatrixNear);
-            p.Uniform("shadowMapTexelNear", 1f / near!.Width, 1f / near.Height);
-        }
+    int VanillaShadowQuality => Math.Clamp(ClientSettings.ShadowMapQuality, 0, 2);
+    float VanillaShadowRange => VanillaShadowQuality > 0 ? Math.Max(0f, capi.Render.ShaderUniforms.ShadowRangeFar) : 0f;
 
-        int primary(IShaderProgram _) => PrimaryFrameBuffer()?.DepthTextureId ?? 0;
+    void BindVanillaShadowFade(IShaderProgram p)
+    {
+        p.Uniform("vhVanillaShadowRange", VanillaShadowRange);
+        p.Uniform("vhVanillaShadowIntensity", Math.Clamp(capi.Render.ShaderUniforms.DropShadowIntensity, 0f, 1f));
     }
 
     void AttachVanillaShadowFramebuffer(FrameBufferRef primary)

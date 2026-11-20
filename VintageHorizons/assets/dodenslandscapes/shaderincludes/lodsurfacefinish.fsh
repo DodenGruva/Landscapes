@@ -111,6 +111,13 @@
         float vhShadowFade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, vhFromCamera);
         float vhDirectShadow = vhTerrainShadowStrength * smoothstep(0.003, 0.05, vhSun.y)
             * (1.0 - vhSunCloudBlocked);
+        // Where the game will draw its own shadows, these give way to them, by the game's own fade
+        // from full near the player to none at 90% of its shadow range (dev.47; owner's reference
+        // videos). Cached ground there turns into the game's as the player nears, and the shadow
+        // then stays the game's instead of dropping a chunk at a time. A low sun fades the game's.
+        if (vhVanillaShadowRange > 0.0)
+            vhDirectShadow *= 1.0 - vhVanillaShadowIntensity * clamp(1.0
+                - (clamp(length(worldPos.xyz) / vhVanillaShadowRange - 0.15, 0.0, 1.0) * 2.0 - 0.5), 0.0, 1.0);
         // Both height maps can block at most all the remaining direct sun. If the
         // ground is already that dark, tracing either height map cannot change shade.
         if (vhSunFlat > 0.001 && vhFromCamera < vhShadowReach && 1.0 - vhDirectShadow * vhShadowFade < shade)

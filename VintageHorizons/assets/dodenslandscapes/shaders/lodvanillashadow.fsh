@@ -4,10 +4,11 @@
 // by chunk as he walked into it). Drawn between the game's terrain (opaque 0.37) and ours (0.38), so
 // every pixel with depth is the game's. The same two height maps and the same march as
 // lodsurfacefinish.fsh (TerrainShadowChecks keeps the two alike) give how dark cached terrain would
-// be here. Cached terrain takes the darker of that and its face shade; the game's terrain took the
-// darker of its own shadow map and face shade (chunkopaque). So the pixel is brought down to our
-// shadow only as far as the game left it brighter, never twice (dev.46: dev.45 guessed what the
-// game's map held from distances, and left a lit disc where it held nothing, owner's video).
+// be here. Where the game draws its own shadows they give way to them by the game's own receiver
+// fade, as on cached terrain (dev.47, the owner's reference videos); past it they carry on over the
+// game's ground. Cached terrain takes the darker of its shadow and face shade, and so does the
+// game's (chunkopaque's nb), so the pixel comes down only as far as its face shade left it brighter.
+// dev.46 read the game's shadow map to the same end, and left a dark chunk-edged block in play.
 uniform sampler2D sceneDepth;
 uniform mat4 invProjection;
 uniform mat4 invView;
@@ -25,67 +26,13 @@ uniform vec2 vhFineShadowWrap;
 uniform float vhFineShadowSpan;
 uniform float vhFineShadowReach;
 
-// The game's own terrain lighting (fogandlight.fsh, shadowcoords.vsh, chunkopaque.vsh).
-// vanillaShadowQuality is the game's shadow setting: 0 none, 1 far map, 2 far and near.
+// The game's own shadows: its shadowRangeFar (0 when it draws none), shadowIntensity and light.
+uniform float vhVanillaShadowRange;
+uniform float vhVanillaShadowIntensity;
 uniform int vanillaShadowQuality;
-uniform sampler2DShadow shadowMapFar;
-uniform sampler2DShadow shadowMapNear;
-uniform mat4 toShadowMapSpaceMatrixFar;
-uniform mat4 toShadowMapSpaceMatrixNear;
-uniform float shadowRangeFar;
-uniform float shadowRangeNear;
-uniform vec2 shadowMapTexelFar;
-uniform vec2 shadowMapTexelNear;
-uniform float shadowIntensity;
 uniform vec3 lightPosition;
 
 layout(location = 0) out vec4 outColor;
-
-// getBrightnessFromShadowMap with calcShadowMapCoords' weights, without the block light the game
-// adds (unknown here): a torch-lit pixel reads darker than the game drew it, so it is darkened less.
-float vanillaShadowBrightness(vec4 worldPos)
-{
-    if (vanillaShadowQuality <= 0) return 1.0;
-    float len = length(worldPos);
-    float nearSub = 0.0;
-    float b = 1.0;
-    if (vanillaShadowQuality > 1)
-    {
-        vec4 near = toShadowMapSpaceMatrixNear * worldPos;
-        float distanceNear = clamp(
-            max(max(0.0, 0.03 - near.x) * 100.0, max(0.0, near.x - 0.97) * 100.0) +
-            max(max(0.0, 0.03 - near.y) * 100.0, max(0.0, near.y - 0.97) * 100.0) +
-            max(0.0, near.z - 0.98) * 100.0 + max(0.0, len / shadowRangeNear - 0.15), 0.0, 1.0);
-        float weightNear = clamp(1.0 - distanceNear, 0.0, 1.0);
-        if (near.z >= 0.999) weightNear = 0.0;
-        nearSub = weightNear;
-        if (weightNear > 0.0)
-        {
-            float lit = 0.0;
-            for (int x = -1; x <= 1; x++)
-                for (int y = -1; y <= 1; y++)
-                    lit += texture(shadowMapNear, vec3(near.xy + vec2(x, y) * shadowMapTexelNear, near.z - 0.0005));
-            b -= shadowIntensity * (1.0 - lit / 9.0) * weightNear * 0.5;
-        }
-    }
-    vec4 far = toShadowMapSpaceMatrixFar * worldPos;
-    float distanceFar = clamp(
-        max(max(0.0, 0.03 - far.x) * 10.0, max(0.0, far.x - 0.97) * 10.0) +
-        max(max(0.0, 0.03 - far.y) * 10.0, max(0.0, far.y - 0.97) * 10.0) +
-        max(0.0, far.z - 0.98) * 10.0 + max(0.0, len / shadowRangeFar - 0.15), 0.0, 1.0);
-    distanceFar = distanceFar * 2.0 - 0.5;
-    float weightFar = max(0.0, clamp(1.0 - distanceFar, 0.0, 1.0) - nearSub);
-    if (far.z >= 0.999) weightFar = 0.0;
-    if (weightFar > 0.0)
-    {
-        float lit = 0.0;
-        for (int x = -1; x <= 1; x++)
-            for (int y = -1; y <= 1; y++)
-                lit += texture(shadowMapFar, vec3(far.xy + vec2(x, y) * shadowMapTexelFar, far.z - 0.0009));
-        b -= shadowIntensity * (1.0 - lit / 9.0) * weightFar * 0.5;
-    }
-    return clamp(b, 0.0, 1.0);
-}
 
 void main()
 {
@@ -150,13 +97,17 @@ void main()
     float vhTop = texture(vhShadowHeights, (worldPos.xz + vhShadowWrap) / vhShadowSpan).r * 4096.0;
     float vhOpenSky = 1.0 - smoothstep(12.0, 24.0, vhTop - yLevel);
 
-    float vhOurs = 1.0 - vhDirectShadow * vhShadowed * vhShadowFade * vhOpenSky;
+    // Give way where the game draws its own, exactly as lodsurfacefinish.fsh does.
+    float vhGiveWay = 1.0;
+    if (vhVanillaShadowRange > 0.0)
+        vhGiveWay = 1.0 - vhVanillaShadowIntensity * clamp(1.0
+            - (clamp(length(worldPos.xyz) / vhVanillaShadowRange - 0.15, 0.0, 1.0) * 2.0 - 0.5), 0.0, 1.0);
+    float vhOurs = 1.0 - vhDirectShadow * vhGiveWay * vhShadowed * vhShadowFade * vhOpenSky;
     if (vhOurs >= 1.0) discard;
-    // The game's own: the darker of its shadow map and its face shade (chunkopaque.vsh's nb).
-    float vhIntensity = vanillaShadowQuality > 0 ? 0.34 + (1.0 - shadowIntensity) / 8.0 : 0.45;
+    // The game's face shade (chunkopaque.vsh's nb): cached terrain takes the darker of it and the shadow.
+    float vhIntensity = vanillaShadowQuality > 0 ? 0.34 + (1.0 - vhVanillaShadowIntensity) / 8.0 : 0.45;
     float vhFace = max(max(vhIntensity, 0.5 + 0.5 * dot(vhNormal, lightPosition)), vhNormal.y * 0.95);
-    float vhVanilla = min(vanillaShadowBrightness(vec4(worldPos, 1.0)), vhFace);
-    float vhScale = min(1.0, vhOurs / max(vhVanilla, 0.001));
+    float vhScale = min(1.0, vhOurs / max(vhFace, 0.001));
     if (vhScale >= 1.0) discard;
     // Blended as destination times this colour.
     outColor = vec4(vec3(vhScale), 1.0);

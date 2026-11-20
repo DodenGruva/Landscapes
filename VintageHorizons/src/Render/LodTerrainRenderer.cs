@@ -6460,6 +6460,7 @@ public partial class LodTerrainRenderer : IRenderer
         // span place the repeating texture in the world without large coordinates in the shader.
         bool terrainShadows = TerrainShadowsDrawable;
         prog.Uniform("vhTerrainShadowStrength", terrainShadows ? TerrainShadowStrength : 0f);
+        BindVanillaShadowFade(prog);
         if (terrainShadows)
         {
             LodShadowHeightField.Shape coarse = LodShadowHeightField.Coarse;
