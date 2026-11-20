@@ -27,6 +27,7 @@ public static class FarRainChecks
         Schedule(c);
         ShaderWiring(c);
         GroundSamplerWiring(c);
+        WeatherGroundWiring(c);
         RainFoldLookup(c);
         OrderedOitHook(c);
         PrecipitationModes(c);
@@ -208,6 +209,70 @@ public static class FarRainChecks
         }
         finally { patch.Unpatch(target, HarmonyPatchType.All, patch.Id); }
         c.False(Harmony.GetPatchInfo(target)?.Owners.Contains(patch.Id) == true, "the ordered renderer hook can be removed");
+    }
+
+    /// <summary>
+    /// The ground under far weather (dev.43): terrain reads the falling weather's own cells, decodes
+    /// their type codes the way the table writes them, and its dials reset with Developer > Haze.
+    /// </summary>
+    static void WeatherGroundWiring(Check c)
+    {
+        string mod = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons");
+        string includes = Path.Combine(mod, "assets", "dodenslandscapes", "shaderincludes");
+        string inputs = File.ReadAllText(Path.Combine(includes, "lodfragmentinputs.fsh"));
+        string body = File.ReadAllText(Path.Combine(includes, "lodterrainbody.fsh")).Replace("\r\n", "\n");
+        string renderer = Path.Combine(mod, "src", "Render");
+        string ground = File.ReadAllText(Path.Combine(renderer, "LodTerrainRenderer.WeatherGround.cs"));
+        string main = File.ReadAllText(Path.Combine(renderer, "LodTerrainRenderer.cs")).Replace("\r\n", "\n");
+        string columns = File.ReadAllText(Path.Combine(renderer, "LodTerrainRenderer.RainShafts.cs"));
+
+        var names = new HashSet<string>();
+        AccessTools.DeclaredMethod(typeof(ShaderProgram), "collectUniformNames")
+            ?.Invoke(new ShaderProgram(), ["\n" + inputs, names]);
+        string[] wired = Regex.Matches(ground, "prog\\.Uniform\\(\"(\\w+)\"")
+            .Select(match => match.Groups[1].Value).ToArray();
+        c.True(wired.Length == 4 && wired.All(names.Contains),
+            "the game recognizes every ground-under-weather uniform the renderer sets");
+        c.True(LodTerrainSamplerLayout.Bindings.Count(b => b.Name == "vhWeatherCells") == 1
+            && LodTerrainSamplerLayout.Bindings.Count(b => b.Unit == LodTerrainSamplerLayout.WeatherCells) == 1,
+            "the weather cells have a terrain sampler unit of their own");
+
+        // The shader tells the codes apart by thresholds on the normalized green channel.
+        float rain = (float)FarRainTable.PrecipitationCode.Rain / 255f;
+        float snow = (float)FarRainTable.PrecipitationCode.Snow / 255f;
+        float hail = (float)FarRainTable.PrecipitationCode.Hail / 255f;
+        c.True(body.Contains("vhCellData.g < 0.1", StringComparison.Ordinal)
+            && body.Contains("vhCellData.g > 0.75 ? vec3(1.0, 0.0, 0.0)", StringComparison.Ordinal)
+            && body.Contains("vhCellData.g > 0.375 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0)", StringComparison.Ordinal)
+            && rain > 0.75f && snow > 0.375f && snow < 0.75f && hail > 0.1f && hail < 0.375f,
+            "the ground decodes rain, snow and hail from the codes the weather table writes");
+        c.True(body.Contains("vhWetGroundEnabled == 1 && !translucent", StringComparison.Ordinal)
+            && body.Contains("* (1.0 - bandWeight)", StringComparison.Ordinal)
+            && body.IndexOf("vhWetGroundEnabled", StringComparison.Ordinal)
+                < body.IndexOf("#include lodsurfacefinish.fsh", StringComparison.Ordinal),
+            "only land changes, before lighting, fading out toward vanilla across the seam band");
+
+        c.True(main.Contains("cloudShadow = Render.FarCloudShadows.Read(capi, camPos);\n        cloudShadowReadsCurrentMap = false;\n        PrepareWeatherGround();", StringComparison.Ordinal)
+            && main.Contains("        ApplyWeatherGround(prog);\n", StringComparison.Ordinal)
+            && main.Contains("        RebindWeatherGround(target);\n", StringComparison.Ordinal),
+            "the ground's field is prepared once before terrain draws, set with the frame and rebound with our samplers");
+        c.True(ground.Contains("if (!ReferenceEquals(field, uploadedRain))", StringComparison.Ordinal)
+            && columns.Contains("GL.BindTexture(TextureTarget.Texture2D, incomingTexture);", StringComparison.Ordinal)
+            && columns.Contains("GL.PixelStore(PixelStoreParameter.UnpackAlignment, incomingUnpack);", StringComparison.Ordinal),
+            "the ground shares the weather pass's upload, which puts unit 0 and the unpack alignment back");
+
+        CloudLook look = CloudLook.Default with { WetGround = 0.1f, SnowGround = 0.2f, HailGround = 0.3f, ShadowDepth = 0.1f };
+        CloudLook clouds = look.WithCloudDefaults(), haze = look.WithHazeDefaults();
+        c.True(CloudLook.Default.WetGround > 0f && CloudLook.Default.SnowGround > 0f && CloudLook.Default.HailGround > 0f,
+            "the ground under weather is on by default");
+        c.True(clouds.WetGround == 0.1f && clouds.HailGround == 0.3f && clouds.ShadowDepth == CloudLook.Default.ShadowDepth
+                && haze.WetGround == CloudLook.Default.WetGround && haze.SnowGround == CloudLook.Default.SnowGround
+                && haze.ShadowDepth == 0.1f,
+            "the ground's dials reset with Developer > Haze, where they are, and not with Clouds");
+        c.Eq(1f, (look with { WetGround = 3f }).Normalize().WetGround, "the dials are clamped to 0-1");
+        var legacy = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>("{}")!;
+        c.True(legacy.WetGround == CloudLook.DefaultWetGround && legacy.SnowGround == CloudLook.DefaultSnowGround
+            && legacy.HailGround == CloudLook.DefaultHailGround, "existing configs get the ground defaults");
     }
 
     static void GroundSamplerWiring(Check c)

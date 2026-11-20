@@ -5945,6 +5945,7 @@ public partial class LodTerrainRenderer : IRenderer
         // Once a frame, before any cached terrain draws: where the game's last cloud map lies.
         cloudShadow = Render.FarCloudShadows.Read(capi, camPos);
         cloudShadowReadsCurrentMap = false;
+        PrepareWeatherGround();
         // Distant terrain's light without the player's own weather (dev.19), once a frame.
         LodSteadyFogColour.SteadyAmbient(capi.Ambient.Base, capi.Ambient.CurrentModifiers, steadyAmbient);
         LodSteadyFogColour.Blend(capi.Ambient.Base, capi.Ambient.CurrentModifiers, LodSteadyFogColour.LocalShare, hazeColour);
@@ -6502,6 +6503,7 @@ public partial class LodTerrainRenderer : IRenderer
             prog.Uniform("vhCloudPlayerCover", VintageHorizons.Render.RainClouds.Installed
                 ? VintageHorizons.Render.RainClouds.PlayerCover : 0f);
         }
+        ApplyWeatherGround(prog);
 
         bool blockLightOn = DistantLightsEnabled && blockLightTiles.TextureId != 0;
         prog.Uniform("blockLightEnabled", blockLightOn ? 1 : 0);
@@ -7483,6 +7485,7 @@ public partial class LodTerrainRenderer : IRenderer
             target.BindTexture2D("vhShadowHeights", shadowHeights.TextureId, ShadowHeightsUnit);
         if (SmallShadowsDrawable)
             target.BindTexture2D("vhFineShadowHeights", fineShadowHeights.TextureId, FineShadowHeightsUnit);
+        RebindWeatherGround(target);
         BindExactWaterDepth(target);
     }
 

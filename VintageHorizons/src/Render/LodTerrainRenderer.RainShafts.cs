@@ -412,9 +412,25 @@ public partial class LodTerrainRenderer
     }
 
     /// <summary>Red is precipitation amount and green is the type code, with ineligible cells coded dry.</summary>
+    /// The ground under far weather uploads it before terrain draws, so unit 0's texture, the active
+    /// unit and the unpack alignment are put back as they were.
     unsafe void UploadRainTable(FarRainTable.Result table)
     {
+        int activeUnit = GL.GetInteger(GetPName.ActiveTexture);
         GL.ActiveTexture(TextureUnit.Texture0);
+        int incomingTexture = GL.GetInteger(GetPName.TextureBinding2D);
+        int incomingUnpack = GL.GetInteger(GetPName.UnpackAlignment);
+        try { UploadRainTableTexels(table); }
+        finally
+        {
+            GL.BindTexture(TextureTarget.Texture2D, incomingTexture);
+            GL.PixelStore(PixelStoreParameter.UnpackAlignment, incomingUnpack);
+            GL.ActiveTexture((TextureUnit)activeUnit);
+        }
+    }
+
+    unsafe void UploadRainTableTexels(FarRainTable.Result table)
+    {
         if (rainTableTexture == 0)
         {
             rainTableTexture = GL.GenTexture();

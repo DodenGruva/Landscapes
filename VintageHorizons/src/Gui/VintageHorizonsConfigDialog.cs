@@ -1144,10 +1144,30 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             Label: value => string.Create(CultureInfo.InvariantCulture, $"{value / 100f:0.0} km")),
     };
 
+    /// <summary>
+    /// Developer > Haze, under the haze (dev.43): the ground under far weather. Here because the
+    /// Clouds page has no room left in the 640-unit window.
+    /// </summary>
+    static readonly CloudDial[] GroundDials =
+    {
+        new("wet-ground", "Wet ground under rain",
+            "How much darker distant ground gets where it is raining, so you can see where a far storm "
+            + "actually falls. 0% is off. Needs Far Clouds. (.dlclouds wetground)",
+            100, look => look.WetGround, (look, v) => look with { WetGround = v }),
+        new("snow-ground", "Ground under snow",
+            "How much lighter distant ground gets where snow is falling. 0% is off. Needs Far Clouds. "
+            + "(.dlclouds snowground)",
+            100, look => look.SnowGround, (look, v) => look with { SnowGround = v }),
+        new("hail-ground", "Ground under hail",
+            "How much lighter, with a slight blue tint, distant ground gets where hail is falling. 0% is off. "
+            + "Needs Far Clouds. (.dlclouds hailground)",
+            100, look => look.HailGround, (look, v) => look with { HailGround = v }),
+    };
+
     void ComposeHazeDials(GuiComposer composer)
     {
         double y = VintageHorizonsConfigLayout.DialRowsY;
-        foreach (CloudDial dial in HazeDials)
+        foreach (CloudDial dial in HazeDials.Concat(GroundDials))
         {
             composer.AddStaticText(dial.Title, CairoFont.WhiteSmallishText(),
                 ElementBounds.Fixed(Margin, Y(y + 3), DialSliderX - Margin - 12, 26));
@@ -1165,6 +1185,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     {
         if (!ShowingGroup(HazeGroup)) return;
         SetDialValues(HazeDials);
+        SetDialValues(GroundDials);
     }
 
     void SetDialValues(CloudDial[] dials)

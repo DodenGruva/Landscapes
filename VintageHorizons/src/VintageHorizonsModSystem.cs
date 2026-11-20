@@ -333,6 +333,15 @@ public class VintageHorizonsConfig
     public float HazeDistanceKm = Render.CloudLook.Default.HazeDistanceKm;
 
     /// <summary>
+    /// The ground under far weather (dev.43): how much rain darkens distant ground and how much snow and
+    /// hail lighten it, 0-1 each (<see cref="Render.CloudLook"/>), on Developer > Haze and
+    /// `.dlclouds wetground|snowground|hailground`. Needs Far Clouds.
+    /// </summary>
+    public float WetGround = Render.CloudLook.DefaultWetGround;
+    public float SnowGround = Render.CloudLook.DefaultSnowGround;
+    public float HailGround = Render.CloudLook.DefaultHailGround;
+
+    /// <summary>
     /// The settings window shows its Developer tab, with every tuning dial. Off by default
     /// (owner, 2026-10-19); the dials' values stay in force whether or not it is shown.
     /// </summary>
@@ -462,7 +471,8 @@ public partial class VintageHorizonsModSystem : ModSystem
     /// <summary>What `.dlclouds` reports: Far Clouds, its fill and shadows, then far climate.</summary>
     string CloudsStatus() => FarClouds.Describe(capi) + " " + FarClimateStatus()
         + " " + (renderer?.RainShaftsStatus ?? "rain shafts: no terrain renderer")
-        + "; " + (renderer?.TerrainShadowStatus ?? "terrain shadows: no terrain renderer") + ".";
+        + "; " + (renderer?.TerrainShadowStatus ?? "terrain shadows: no terrain renderer")
+        + "; " + (renderer?.WeatherGroundStatus() ?? "ground under weather: no terrain renderer") + ".";
 
     /// <summary>Compare the actual inputs to vanilla's local particles with the published rain cell.</summary>
     string RainHereStatus()
@@ -4043,7 +4053,8 @@ public partial class VintageHorizonsModSystem : ModSystem
     CloudLook ConfiguredCloudLook() => new CloudLook(config.FarCloudsShadowDepth, config.FarCloudsShadowSeamFade,
         config.FarCloudsRainTone, config.FarCloudsRainDensity, config.FarCloudsRainClouds, config.TerrainShadows,
         config.SmallTerrainShadows, config.HazeStrength, config.HazeDistanceKm,
-        config.FarCloudsStormCoverage, config.FarCloudsStormThickness, config.FarCloudsStormDarkening).Normalize();
+        config.FarCloudsStormCoverage, config.FarCloudsStormThickness, config.FarCloudsStormDarkening,
+        config.WetGround, config.SnowGround, config.HailGround).Normalize();
 
     /// <summary>Puts a cloud look in force at once, without saving it: the dials preview with this.</summary>
     void ApplyCloudLook(CloudLook look)
@@ -4059,6 +4070,9 @@ public partial class VintageHorizonsModSystem : ModSystem
         renderer.SmallShadowShare = look.SmallShadows;
         renderer.HazeStrength = look.HazeStrength;
         renderer.HazeDistanceBlocks = look.HazeDistanceKm * 1000f;
+        renderer.WetGroundDarkening = look.WetGround;
+        renderer.SnowGroundLightening = look.SnowGround;
+        renderer.HailGroundLightening = look.HailGround;
     }
 
     /// <summary>Applies a cloud look and saves it: the dials' Save and the `.dlclouds` numbers.</summary>
@@ -4078,16 +4092,20 @@ public partial class VintageHorizonsModSystem : ModSystem
         config.SmallTerrainShadows = look.SmallShadows;
         config.HazeStrength = look.HazeStrength;
         config.HazeDistanceKm = look.HazeDistanceKm;
+        config.WetGround = look.WetGround;
+        config.SnowGround = look.SnowGround;
+        config.HailGround = look.HailGround;
         SaveConfig();
     }
 
     static string CloudLookText(CloudLook look) => string.Format(System.Globalization.CultureInfo.InvariantCulture,
         "cloud shadow depth {0:0.00}, shadow fade at the seam {1:0.00}, rain tone {2:0.00}, rain density {3:0.00}, "
             + "storm clouds {4:0.00}, coverage {5:0.00}, thickness {6:0.00}, darkening {7:0.00}, "
-            + "terrain shadows {8:0.00}, small terrain shadows {9:0.00}, haze {10:0.00} reaching two thirds at {11:0.0} km",
+            + "terrain shadows {8:0.00}, small terrain shadows {9:0.00}, haze {10:0.00} reaching two thirds at {11:0.0} km, "
+            + "wet ground {12:0.00}, snow on ground {13:0.00}, hail on ground {14:0.00}",
         look.ShadowDepth, look.ShadowSeamFade, look.RainTone, look.RainDensity, look.RainClouds,
         look.StormCoverage, look.StormThickness, look.StormDarkening, look.TerrainShadows, look.SmallShadows,
-        look.HazeStrength, look.HazeDistanceKm);
+        look.HazeStrength, look.HazeDistanceKm, look.WetGround, look.SnowGround, look.HailGround);
 
     LodWorldGenPreferences ConfiguredWorldGenPreferences()
     {
@@ -5000,7 +5018,9 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "| stormcoverage 0-1 | stormthickness 0-1 | stormdarkening 0-1 | terrainshadows 0-1 "
                 + "(land and forests shading distant ground; 0 off) | smallshadows 0-1 (small hills and trees within level 0, "
                 + "as a share of that; 0 off) | haze 0-1 (distance haze at the horizon; 0 off) "
-                + "| hazedistance 0.5-16 (kilometres past vanilla to two thirds of it).")
+                + "| hazedistance 0.5-16 (kilometres past vanilla to two thirds of it) | wetground 0-1 (rain darkens "
+                + "distant ground under it; 0 off) | snowground 0-1 (snow lightens it) | hailground 0-1 (hail lightens "
+                + "it, a little blue).")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("value"),
                       capi.ChatCommands.Parsers.OptionalWord("fill"))
             .HandleWith(args =>
@@ -5013,7 +5033,8 @@ public partial class VintageHorizonsModSystem : ModSystem
 
                 if (value is "shadowdepth" or "seamfade" or "raintone" or "raindensity" or "rainclouds"
                     or "stormcoverage" or "stormthickness" or "stormdarkening"
-                    or "terrainshadows" or "smallshadows" or "haze" or "hazedistance")
+                    or "terrainshadows" or "smallshadows" or "haze" or "hazedistance"
+                    or "wetground" or "snowground" or "hailground")
                 {
                     string number = args.Parsers[1].IsMissing ? "" : (string)args[1];
                     if (!TryParseSetting(number, out float dial))
@@ -5033,6 +5054,9 @@ public partial class VintageHorizonsModSystem : ModSystem
                         "terrainshadows" => look with { TerrainShadows = dial },
                         "smallshadows" => look with { SmallShadows = dial },
                         "haze" => look with { HazeStrength = dial },
+                        "wetground" => look with { WetGround = dial },
+                        "snowground" => look with { SnowGround = dial },
+                        "hailground" => look with { HailGround = dial },
                         _ => look with { HazeDistanceKm = dial },
                     };
                     SaveCloudLook(look);

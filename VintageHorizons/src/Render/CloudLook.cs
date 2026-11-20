@@ -4,7 +4,7 @@ namespace VintageHorizons.Render;
 /// The look of far cloud shadows, rain clouds, rain shafts, terrain shadows and distance haze: the
 /// dials on Developer > Clouds and > Haze and the numbers `.dlclouds shadowdepth|seamfade|raintone|
 /// raindensity|rainclouds|stormcoverage|stormthickness|stormdarkening|terrainshadows|smallshadows|
-/// haze|hazedistance` set. Saved in the config.
+/// haze|hazedistance|wetground|snowground|hailground` set. Saved in the config.
 /// </summary>
 /// <param name="ShadowDepth">How much light a fully covering cloud takes while the sun is up, 0-1.</param>
 /// <param name="ShadowSeamFade">How much of the shadow fades out across the seam band toward vanilla
@@ -24,10 +24,17 @@ namespace VintageHorizons.Render;
 /// <param name="StormCoverage">Strength of the opacity floor for clouds above precipitation, 0-1.</param>
 /// <param name="StormThickness">Strength of the thickness and shape response above precipitation, 0-1.</param>
 /// <param name="StormDarkening">Strength of the brightness reduction above precipitation, 0-1.</param>
+/// <param name="WetGround">How much rain darkens the distant ground under it, as wet ground, 0 off, 0-1 (dev.43).</param>
+/// <param name="SnowGround">How far falling snow lightens the ground under it toward snow white, 0 off, 0-1.</param>
+/// <param name="HailGround">How far falling hail lightens the ground under it toward a pale blue-white, 0 off, 0-1.</param>
 internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float RainTone, float RainDensity,
     float RainClouds, float TerrainShadows, float SmallShadows, float HazeStrength, float HazeDistanceKm,
-    float StormCoverage, float StormThickness, float StormDarkening)
+    float StormCoverage, float StormThickness, float StormDarkening,
+    float WetGround = CloudLook.DefaultWetGround, float SnowGround = CloudLook.DefaultSnowGround,
+    float HailGround = CloudLook.DefaultHailGround)
 {
+    internal const float DefaultWetGround = 0.4f, DefaultSnowGround = 0.45f, DefaultHailGround = 0.4f;
+
     /// <summary>Shadow depth 0.55 and rain tone 0.35 are the owner's own, set by hand against his reference screenshots (2026-11-17).</summary>
     internal static readonly CloudLook Default = new(0.55f, 0f, 0.35f, 1f, 1f, 0.6f, 1f, 0.6f, 3f, 1f, 1f, 1f);
 
@@ -35,13 +42,24 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
         Math.Clamp(ShadowDepth, 0f, 1f), Math.Clamp(ShadowSeamFade, 0f, 1f), Math.Clamp(RainTone, 0f, 1.5f),
         Math.Clamp(RainDensity, 0f, 4f), Math.Clamp(RainClouds, 0f, 1f), Math.Clamp(TerrainShadows, 0f, 1f),
         Math.Clamp(SmallShadows, 0f, 1f), Math.Clamp(HazeStrength, 0f, 1f), Math.Clamp(HazeDistanceKm, 0.5f, 16f),
-        Math.Clamp(StormCoverage, 0f, 1f), Math.Clamp(StormThickness, 0f, 1f), Math.Clamp(StormDarkening, 0f, 1f));
+        Math.Clamp(StormCoverage, 0f, 1f), Math.Clamp(StormThickness, 0f, 1f), Math.Clamp(StormDarkening, 0f, 1f),
+        Math.Clamp(WetGround, 0f, 1f), Math.Clamp(SnowGround, 0f, 1f), Math.Clamp(HailGround, 0f, 1f));
 
-    /// <summary>The cloud and shadow dials back to their defaults, the haze left as it is.</summary>
+    /// <summary>The cloud and shadow dials back to their defaults; haze and the ground under weather,
+    /// which share Developer > Haze, left as they are.</summary>
     internal CloudLook WithCloudDefaults() =>
-        Default with { HazeStrength = HazeStrength, HazeDistanceKm = HazeDistanceKm };
+        Default with
+        {
+            HazeStrength = HazeStrength, HazeDistanceKm = HazeDistanceKm,
+            WetGround = WetGround, SnowGround = SnowGround, HailGround = HailGround
+        };
 
-    /// <summary>The haze dials back to their defaults, everything else left as it is.</summary>
+    /// <summary>Developer > Haze's dials (haze and the ground under weather) back to their defaults,
+    /// everything else left as it is.</summary>
     internal CloudLook WithHazeDefaults() =>
-        this with { HazeStrength = Default.HazeStrength, HazeDistanceKm = Default.HazeDistanceKm };
+        this with
+        {
+            HazeStrength = Default.HazeStrength, HazeDistanceKm = Default.HazeDistanceKm,
+            WetGround = Default.WetGround, SnowGround = Default.SnowGround, HailGround = Default.HailGround
+        };
 }

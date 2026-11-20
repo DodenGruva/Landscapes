@@ -288,6 +288,17 @@ uniform float vhCloudShadowSeamFade;
 uniform float vhCloudPlayerCover;
 #include lodcloudshadow.fsh
 
+// Ground under far weather (dev.43): the falling weather's own cells (FarRainTable), one texel per
+// 50-block cell, r the amount 0-1 and g the type code (64 hail, 128 snow, 255 rain, 0 dry). The
+// origin is texel 0's near corner, camera-relative. Enabled is 0 whenever there is no fresh field
+// with precipitation in it, and the cells are never read then. vhWetGround is how much rain
+// darkens the ground and how much snow and hail lighten it, 0-1 each (`.dlclouds wetground` etc.).
+uniform int vhWetGroundEnabled;
+uniform sampler2D vhWeatherCells;
+uniform vec2 vhWeatherOrigin;
+uniform float vhWeatherCellBlocks;
+uniform vec3 vhWetGround;
+
 // Terrain shadows (LodShadowHeightField): the mean top of the land and its canopy per 8-block
 // cell, height / 4096, 0 unknown, in a repeating ring. Strength 0 is off, and the map is read only
 // above it. Wrap is the camera's X and Z modulo the span; reach is how far from the camera the

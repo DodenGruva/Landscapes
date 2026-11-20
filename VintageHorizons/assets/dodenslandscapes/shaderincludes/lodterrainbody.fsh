@@ -263,6 +263,45 @@ void main()
         albedo = mix(albedo, saturated, bandAmount) * mix(1.0, bandDarken, bandAmount);
     }
 
+    // Ground under far weather (dev.43; owner: a clear footprint under the rain so the player can
+    // tell where it actually falls). Darker where it rains, as wet ground; lighter where it snows;
+    // lighter and a little blue where it hails. From the same cells the falling weather draws,
+    // blended between cell centres and edged by world-anchored noise so no 50-block square shows,
+    // and at full strength from an amount of 0.15. Land only, applied to the colour so lighting and
+    // fog still act on it. It fades out across the seam band: vanilla's own ground never changes.
+    if (vhWetGroundEnabled == 1 && !translucent && bandWeight < 1.0)
+    {
+        vec2 vhCellPos = (worldPos.xz - vhWeatherOrigin) / vhWeatherCellBlocks - 0.5;
+        ivec2 vhCell = ivec2(floor(vhCellPos));
+        vec2 vhWithin = vhCellPos - vec2(vhCell);
+        ivec2 vhCellCount = textureSize(vhWeatherCells, 0);
+        vec3 vhFalling = vec3(0.0); // rain, snow, hail
+        for (int vhCorner = 0; vhCorner < 4; vhCorner++)
+        {
+            ivec2 vhStep = ivec2(vhCorner & 1, vhCorner >> 1);
+            ivec2 vhAt = vhCell + vhStep;
+            if (any(lessThan(vhAt, ivec2(0))) || any(greaterThanEqual(vhAt, vhCellCount))) continue;
+            vec2 vhCellData = texelFetch(vhWeatherCells, vhAt, 0).rg;
+            if (vhCellData.g < 0.1) continue;
+            vec2 vhAxes = mix(1.0 - vhWithin, vhWithin, vec2(vhStep));
+            float vhShare = vhAxes.x * vhAxes.y * clamp((vhCellData.r - 0.02) / 0.13, 0.0, 1.0);
+            vhFalling += vhShare * (vhCellData.g > 0.75 ? vec3(1.0, 0.0, 0.0)
+                : vhCellData.g > 0.375 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0));
+        }
+        float vhFallingTotal = vhFalling.r + vhFalling.g + vhFalling.b;
+        if (vhFallingTotal > 0.0)
+        {
+            float vhEdgeNoise = valuenoise(terrainPos / 23.0) - 0.5;
+            float vhCover = smoothstep(0.2, 0.7, vhFallingTotal + 0.35 * vhEdgeNoise) * (1.0 - bandWeight);
+            vec3 vhKind = vhFalling / vhFallingTotal;
+            // Snow and hail settle on tops more than on walls; rain wets both.
+            float vhSettles = 0.35 + 0.65 * clamp(normal.y, 0.0, 1.0);
+            albedo *= 1.0 - vhWetGround.x * vhKind.r * vhCover;
+            albedo = mix(albedo, vec3(0.93, 0.94, 0.97), vhWetGround.y * vhKind.g * vhCover * vhSettles);
+            albedo = mix(albedo, vec3(0.78, 0.87, 1.0), vhWetGround.z * vhKind.b * vhCover * vhSettles);
+        }
+    }
+
 #include lodsurfacefinish.fsh
 
 #endif
