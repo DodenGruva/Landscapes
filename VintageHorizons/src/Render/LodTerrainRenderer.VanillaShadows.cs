@@ -150,8 +150,6 @@ public partial class LodTerrainRenderer
             p.Uniform("sunPosition", vanillaShadowSun);
             p.Uniform("vhDirectShadow", direct);
             BindVanillaShadowFade(p);
-            p.Uniform("vanillaShadowQuality", VanillaShadowQuality);
-            p.Uniform("lightPosition", capi.Render.ShaderUniforms.LightPosition3D);
             LodShadowHeightField.Shape coarse = LodShadowHeightField.Coarse;
             p.Uniform("vhShadowWrap", (float)RainWrap(cam.X, coarse.SpanBlocks), (float)RainWrap(cam.Z, coarse.SpanBlocks));
             p.Uniform("vhShadowSpan", (float)coarse.SpanBlocks);

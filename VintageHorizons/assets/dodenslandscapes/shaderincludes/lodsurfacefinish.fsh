@@ -115,9 +115,19 @@
         // from full near the player to none at 90% of its shadow range (dev.47; owner's reference
         // videos). Cached ground there turns into the game's as the player nears, and the shadow
         // then stays the game's instead of dropping a chunk at a time. A low sun fades the game's.
+        // Small shadows (trees, bumps) give way completely wherever the game draws any shadows, which
+        // it draws of the same trees crisply, and come in only past its range (dev.48, owner).
+        float vhGiveWay = 1.0;
+        float vhSmallGiveWay = 1.0;
         if (vhVanillaShadowRange > 0.0)
-            vhDirectShadow *= 1.0 - vhVanillaShadowIntensity * clamp(1.0
-                - (clamp(length(worldPos.xyz) / vhVanillaShadowRange - 0.15, 0.0, 1.0) * 2.0 - 0.5), 0.0, 1.0);
+        {
+            float vhToCamera = length(worldPos.xyz);
+            vhGiveWay = 1.0 - vhVanillaShadowIntensity * clamp(1.0
+                - (clamp(vhToCamera / vhVanillaShadowRange - 0.15, 0.0, 1.0) * 2.0 - 0.5), 0.0, 1.0);
+            vhSmallGiveWay = 1.0 - vhVanillaShadowIntensity
+                * (1.0 - smoothstep(0.9 * vhVanillaShadowRange, 1.15 * vhVanillaShadowRange, vhToCamera));
+        }
+        vhDirectShadow *= vhGiveWay;
         // Both height maps can block at most all the remaining direct sun. If the
         // ground is already that dark, tracing either height map cannot change shade.
         if (vhSunFlat > 0.001 && vhFromCamera < vhShadowReach && 1.0 - vhDirectShadow * vhShadowFade < shade)
@@ -142,7 +152,7 @@
             // every tree within level 0 shade the ground beyond them. A softer 2-block edge and a
             // 0.6-block offset suit its scale. Faded out over the last stretch of its reach, where
             // level 0 ends and the coarse map alone carries on.
-            if (vhSmallShadowShare > vhShadowed && vhFromCamera < vhFineShadowReach)
+            if (vhSmallShadowShare > vhShadowed && vhSmallGiveWay > 0.0 && vhFromCamera < vhFineShadowReach)
             {
                 float vhFineReachSq = vhFineShadowReach * vhFineShadowReach;
                 float vhSmall = 0.0;
@@ -157,7 +167,9 @@
                     if (vhSmall >= 1.0) break;
                     vhNear *= 1.55;
                 }
+                // The direct strength already holds vhGiveWay, which is never below vhSmallGiveWay.
                 vhShadowed = max(vhShadowed, vhSmall * vhSmallShadowShare
+                    * min(1.0, vhSmallGiveWay / max(vhGiveWay, 0.001))
                     * (1.0 - smoothstep(0.85 * vhFineShadowReach, vhFineShadowReach, vhFromCamera)));
             }
             shade = min(shade, 1.0 - vhDirectShadow * vhShadowed * vhShadowFade);
