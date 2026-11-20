@@ -60,8 +60,10 @@ public static class WaterOitChecks
             && !oit.Contains("prog.BindTexture2D(\"vanillaOitRevealage\", target.ColorTextureIds[1]"),
             "the shader samples an independent revealage copy rather than its live render target");
         c.True(oit.Contains("DisposeWaterOitCoverageResources()")
-            && oit.Contains("GL.DeleteFramebuffer(waterVanillaRevealageFramebuffer)")
-            && oit.Contains("GL.DeleteTexture(waterVanillaRevealageTexture)"),
+            && oit.Contains("if (framebuffer != 0) GL.DeleteFramebuffer(framebuffer);")
+            && oit.Contains("if (texture != 0) GL.DeleteTexture(texture);")
+            && oit.Contains("DisposeRevealageCopy(ref waterVanillaRevealageTexture, ref waterVanillaRevealageFramebuffer,")
+            && oit.Contains("DisposeRevealageCopy(ref revealageBeforeTexture, ref revealageBeforeFramebuffer,"),
             "the full-resolution coverage resources have an explicit disposal path");
 
         string shaders = Path.Combine(root, "VintageHorizons/assets/dodenslandscapes/shaders");

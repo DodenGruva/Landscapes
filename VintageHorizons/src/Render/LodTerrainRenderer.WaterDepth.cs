@@ -77,6 +77,9 @@ public partial class LodTerrainRenderer
         waterDepthStageRenderer = new BeforeStageRenderer(CaptureWaterDepthStage, WaterDepthBeforeOrder, "waterdepth");
         waterCaptureEndRenderer = new BeforeStageRenderer(FinishWaterFrame, 0.99, "watercapture");
         waterOitRenderer = new BeforeStageRenderer(DrawWaterOit, WaterOitOrder, "water");
+        revealageBeforeRenderer = new BeforeStageRenderer(SnapshotRevealageBeforeChunks,
+            RevealageBeforeChunksOrder, "revealagebefore");
+        capi.Event.RegisterRenderer(revealageBeforeRenderer, EnumRenderStage.OIT, "dodenslandscapes-revealagebefore");
         capi.Event.RegisterRenderer(prepareStageRenderer, EnumRenderStage.Before, "dodenslandscapes-prepare");
         capi.Event.RegisterRenderer(waterDepthStageRenderer, EnumRenderStage.Before, "dodenslandscapes-waterdepth");
         lateRangeRenderer = new BeforeStageRenderer(RunLateRangeCheck, LateRangeBeforeOrder, "laterange");
@@ -100,6 +103,9 @@ public partial class LodTerrainRenderer
         if (waterOitRenderer != null)
             capi.Event.UnregisterRenderer(waterOitRenderer, EnumRenderStage.OIT);
         waterOitRenderer = null;
+        if (revealageBeforeRenderer != null)
+            capi.Event.UnregisterRenderer(revealageBeforeRenderer, EnumRenderStage.OIT);
+        revealageBeforeRenderer = null;
         waterFrame.Invalidate();
         EndWaterFrameTiming();
         waterCaptureDirectory = null;

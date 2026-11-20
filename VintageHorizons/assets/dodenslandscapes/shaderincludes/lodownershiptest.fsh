@@ -133,6 +133,18 @@
         {
             vanillaRevealageAtPixel = texelFetch(
                 vanillaOitRevealage, ivec2(gl_FragCoord.xy), 0).r;
+            // Only what the game's chunks added counts. Clouds and falling weather draw before
+            // them and lower revealage too, so under rain this test read them as vanilla water and
+            // hid cached water a chunk at a time at the handoff, and through thin cloud it
+            // streaked (owner, 2026-11-20). Revealage multiplies: divide the earlier copy out.
+            // Behind near-opaque cloud nothing can be told apart, and nothing there shows either.
+            if (vanillaOitRevealageBeforeReady == 1)
+            {
+                float vanillaRevealageBefore = texelFetch(
+                    vanillaOitRevealageBefore, ivec2(gl_FragCoord.xy), 0).r;
+                vanillaRevealageAtPixel = vanillaRevealageBefore > 0.001
+                    ? min(1.0, vanillaRevealageAtPixel / vanillaRevealageBefore) : 1.0;
+            }
             if (vanillaWaterDepthAtPixel < 1.0 && vanillaRevealageAtPixel < 0.9999)
                 discard;
         }

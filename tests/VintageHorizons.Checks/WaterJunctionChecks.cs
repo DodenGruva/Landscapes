@@ -151,6 +151,31 @@ public static class WaterJunctionChecks
         c.True(transientVeto >= 0 && transientVeto < junctionException
             && ownership.Contains("float vanillaRevealageAtPixel = 1.0;", StringComparison.Ordinal),
             "same-frame vanilla liquid vetoes cached OIT before the durable ownership exception");
+
+        // Clouds and falling weather draw into revealage before the game's chunks (0.3 < 0.37). Under
+        // rain they read as vanilla water and hid cached water at the handoff (owner, 2026-11-20).
+        static float ChunksOnly(float after, float before) => before > 0.001f ? Math.Min(1f, after / before) : 1f;
+        const float rainAndCloud = 0.55f, vanillaWater = 0.6f;
+        c.True(ChunksOnly(rainAndCloud, rainAndCloud) >= 0.9999f
+                && ChunksOnly(rainAndCloud * (1f - vanillaWater), rainAndCloud) < 0.9999f
+                && ChunksOnly(1f - vanillaWater, 1f) < 0.9999f && ChunksOnly(0f, 0f) >= 0.9999f,
+            "rain and cloud alone never prove vanilla water; vanilla water behind them still does");
+        int divided = ownership.IndexOf("vanillaRevealageAtPixel / vanillaRevealageBefore", StringComparison.Ordinal);
+        c.True(divided > 0 && divided < transientVeto
+                && ownership.Contains("vanillaRevealageBefore > 0.001", StringComparison.Ordinal)
+                && ownership.Contains("if (vanillaOitRevealageBeforeReady == 1)", StringComparison.Ordinal),
+            "the veto and the junction exception both read only what the game's chunks added");
+        string oitSource = File.ReadAllText(Path.Combine(root, "VintageHorizons/src/Render/LodTerrainRenderer.WaterOit.cs"));
+        string stages = File.ReadAllText(Path.Combine(root, "VintageHorizons/src/Render/LodTerrainRenderer.WaterDepth.cs"));
+        c.True(LodTerrainRenderer.RevealageBeforeChunksOrder > 0.35 && LodTerrainRenderer.RevealageBeforeChunksOrder < 0.37
+                && LodTerrainRenderer.RevealageBeforeChunksOrder < LodTerrainRenderer.WaterOitOrder
+                && stages.Contains("capi.Event.RegisterRenderer(revealageBeforeRenderer, EnumRenderStage.OIT,", StringComparison.Ordinal)
+                && stages.Contains("capi.Event.UnregisterRenderer(revealageBeforeRenderer, EnumRenderStage.OIT);", StringComparison.Ordinal),
+            "the earlier copy runs after the clouds and the shadow projection, before the game's chunks");
+        c.True(oitSource.Contains("revealageBeforeFrame == frameCounter", StringComparison.Ordinal)
+                && oitSource.Contains("prog.Uniform(\"vanillaOitRevealageBeforeReady\", revealageBeforeReady ? 1 : 0);", StringComparison.Ordinal)
+                && LodTerrainSamplerLayout.Bindings.Count(b => b.Unit == LodTerrainSamplerLayout.VanillaOitRevealageBefore) == 1,
+            "only this frame's earlier copy is divided out, on a sampler unit of its own");
         c.True(!ownership.Contains("liquidDepth,") && !ownership.Contains("gl_FragDepth")
             && ownership.Contains("dz = -1; dz <= 1") && ownership.Contains("dx = -1; dx <= 1"),
             "the exception uses immutable coverage and adjacent cells without synthesizing depth");

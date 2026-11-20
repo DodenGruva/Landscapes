@@ -524,6 +524,11 @@ uniform vec2 vhWaterDepthTexelScale = vec2(1.0);
 // surface-coverage holes in an owned boundary cell; ordinary vanilla pixels still win.
 uniform sampler2D vanillaOitRevealage;
 uniform int waterJunctionSurface;
+// The same revealage copied after the game's clouds and before its chunks (OIT 0.365), when
+// Ready is 1. Clouds, rain, snow and hail lower revealage too; revealage multiplies, so the copy
+// above divided by this one is what the game's chunks alone added.
+uniform sampler2D vanillaOitRevealageBefore;
+uniform int vanillaOitRevealageBeforeReady;
 
 #ifdef VH_WATER_OIT
 // The opaque scene's depth, so the bed behind cached water. It stays attached to the

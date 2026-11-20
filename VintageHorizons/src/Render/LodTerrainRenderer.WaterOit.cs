@@ -20,6 +20,13 @@ public partial class LodTerrainRenderer
     int waterVanillaRevealageHeight;
     int waterVanillaRevealageFormat;
     bool waterJunctionSurfaceFailed;
+    // Revealage before the game's chunks draw (SnapshotRevealageBeforeChunks).
+    internal const double RevealageBeforeChunksOrder = 0.365;
+    BeforeStageRenderer? revealageBeforeRenderer;
+    int revealageBeforeTexture, revealageBeforeFramebuffer;
+    int revealageBeforeWidth, revealageBeforeHeight, revealageBeforeFormat;
+    long revealageBeforeFrame = -1;
+    bool revealageBeforeFailed;
 
     public bool WaterOitEnabled { get; set; } = true;
     public string WaterPipelineStatus { get; private set; } = "not prepared";
@@ -38,6 +45,7 @@ public partial class LodTerrainRenderer
         if (waterOitShaderOk) LodTerrainSamplerLayout.Configure(waterOitProg);
         waterOitFailed = false;
         waterJunctionSurfaceFailed = false;
+        revealageBeforeFailed = false;
         if (waterOitShaderOk)
             capi.Logger.Detail(
                 "[Landscapes] dedicated water OIT shader ready; fallback disabled.");
@@ -150,6 +158,13 @@ public partial class LodTerrainRenderer
                 if (surfaceJunctionReady)
                     prog.BindTexture2D("vanillaOitRevealage", waterVanillaRevealageTexture,
                         LodTerrainSamplerLayout.VanillaOitRevealage);
+                bool revealageBeforeReady = surfaceJunctionReady && revealageBeforeFrame == frameCounter
+                    && revealageBeforeWidth == waterVanillaRevealageWidth
+                    && revealageBeforeHeight == waterVanillaRevealageHeight;
+                prog.Uniform("vanillaOitRevealageBeforeReady", revealageBeforeReady ? 1 : 0);
+                if (revealageBeforeReady)
+                    prog.BindTexture2D("vanillaOitRevealageBefore", revealageBeforeTexture,
+                        LodTerrainSamplerLayout.VanillaOitRevealageBefore);
                 // The same depth texture and the same write-protected read as vanilla's liquid
                 // shader: this framebuffer shares it, and GL.DepthMask(false) above stands.
                 prog.BindTexture2D("vhShoreDepth", capi.Render.FrameBuffers[(int)EnumFrameBuffer.Primary].DepthTextureId,
@@ -229,7 +244,16 @@ public partial class LodTerrainRenderer
         }
     }
 
-    void SnapshotVanillaOitRevealage(FrameBufferRef target)
+    void SnapshotVanillaOitRevealage(FrameBufferRef target) =>
+        CopyOitRevealage(target, ref waterVanillaRevealageTexture, ref waterVanillaRevealageFramebuffer,
+            ref waterVanillaRevealageWidth, ref waterVanillaRevealageHeight, ref waterVanillaRevealageFormat);
+
+    /// <summary>
+    /// Copies the transparency target's revealage (attachment 1) into an owned texture of the same
+    /// size and format, allocating it on first use or after a resize.
+    /// </summary>
+    void CopyOitRevealage(FrameBufferRef target, ref int texture, ref int framebuffer,
+        ref int width, ref int height, ref int storedFormat)
     {
         if (target.ColorTextureIds == null || target.ColorTextureIds.Length < 2
             || target.ColorTextureIds[1] == 0)
@@ -253,24 +277,20 @@ public partial class LodTerrainRenderer
             GL.BindTexture(TextureTarget.Texture2D, target.ColorTextureIds[1]);
             GL.GetTexLevelParameter(TextureTarget.Texture2D, 0,
                 GetTextureParameter.TextureInternalFormat, out int format);
-            if (waterVanillaRevealageTexture == 0
-                || waterVanillaRevealageWidth != target.Width
-                || waterVanillaRevealageHeight != target.Height
-                || waterVanillaRevealageFormat != format)
+            if (texture == 0 || width != target.Width || height != target.Height || storedFormat != format)
             {
-                DisposeWaterOitCoverageResources();
-                waterVanillaRevealageTexture = GL.GenTexture();
-                waterVanillaRevealageFramebuffer = GL.GenFramebuffer();
-                AllocateWaterOitRevealageSnapshot(target, format);
-                waterVanillaRevealageWidth = target.Width;
-                waterVanillaRevealageHeight = target.Height;
-                waterVanillaRevealageFormat = format;
+                DisposeRevealageCopy(ref texture, ref framebuffer, ref width, ref height, ref storedFormat);
+                texture = GL.GenTexture();
+                framebuffer = GL.GenFramebuffer();
+                AllocateWaterOitRevealageSnapshot(target, format, texture, framebuffer);
+                width = target.Width;
+                height = target.Height;
+                storedFormat = format;
             }
 
             GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer, target.FboId);
             GL.ReadBuffer(ReadBufferMode.ColorAttachment1);
-            GL.BindFramebuffer(
-                FramebufferTarget.DrawFramebuffer, waterVanillaRevealageFramebuffer);
+            GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer, framebuffer);
             GL.BlitFramebuffer(0, 0, target.Width, target.Height,
                 0, 0, target.Width, target.Height,
                 ClearBufferMask.ColorBufferBit, BlitFramebufferFilter.Nearest);
@@ -289,9 +309,9 @@ public partial class LodTerrainRenderer
         }
     }
 
-    void AllocateWaterOitRevealageSnapshot(FrameBufferRef target, int format)
+    static void AllocateWaterOitRevealageSnapshot(FrameBufferRef target, int format, int texture, int framebuffer)
     {
-        GL.BindTexture(TextureTarget.Texture2D, waterVanillaRevealageTexture);
+        GL.BindTexture(TextureTarget.Texture2D, texture);
         GL.TexImage2D(TextureTarget.Texture2D, 0, (PixelInternalFormat)format,
             target.Width, target.Height, 0, PixelFormat.Red, PixelType.Float, IntPtr.Zero);
         GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter,
@@ -302,11 +322,9 @@ public partial class LodTerrainRenderer
             (int)TextureWrapMode.ClampToEdge);
         GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT,
             (int)TextureWrapMode.ClampToEdge);
-        GL.BindFramebuffer(
-            FramebufferTarget.Framebuffer, waterVanillaRevealageFramebuffer);
+        GL.BindFramebuffer(FramebufferTarget.Framebuffer, framebuffer);
         GL.FramebufferTexture2D(FramebufferTarget.Framebuffer,
-            FramebufferAttachment.ColorAttachment0, TextureTarget.Texture2D,
-            waterVanillaRevealageTexture, 0);
+            FramebufferAttachment.ColorAttachment0, TextureTarget.Texture2D, texture, 0);
         GL.DrawBuffer(DrawBufferMode.ColorAttachment0);
         GL.ReadBuffer(ReadBufferMode.ColorAttachment0);
         if (GL.CheckFramebufferStatus(FramebufferTarget.Framebuffer)
@@ -316,14 +334,51 @@ public partial class LodTerrainRenderer
         }
     }
 
+    static void DisposeRevealageCopy(ref int texture, ref int framebuffer, ref int width, ref int height, ref int format)
+    {
+        if (framebuffer != 0) GL.DeleteFramebuffer(framebuffer);
+        if (texture != 0) GL.DeleteTexture(texture);
+        framebuffer = texture = 0;
+        width = height = format = 0;
+    }
+
     void DisposeWaterOitCoverageResources()
     {
-        if (waterVanillaRevealageFramebuffer != 0)
-            GL.DeleteFramebuffer(waterVanillaRevealageFramebuffer);
-        if (waterVanillaRevealageTexture != 0)
-            GL.DeleteTexture(waterVanillaRevealageTexture);
-        waterVanillaRevealageFramebuffer = waterVanillaRevealageTexture = 0;
-        waterVanillaRevealageWidth = waterVanillaRevealageHeight = waterVanillaRevealageFormat = 0;
+        DisposeRevealageCopy(ref waterVanillaRevealageTexture, ref waterVanillaRevealageFramebuffer,
+            ref waterVanillaRevealageWidth, ref waterVanillaRevealageHeight, ref waterVanillaRevealageFormat);
+        DisposeRevealageCopy(ref revealageBeforeTexture, ref revealageBeforeFramebuffer,
+            ref revealageBeforeWidth, ref revealageBeforeHeight, ref revealageBeforeFormat);
+        revealageBeforeFrame = -1;
+    }
+
+    /// <summary>
+    /// OIT, after the game's clouds (0.3, where the ordered weather draws too) and before its chunks
+    /// (0.37). Clouds, rain, snow and hail all lower the transparency target's revealage, and the
+    /// junction test read that as proof of vanilla water: under rain cached water vanished a chunk at
+    /// a time at the handoff, and through thin cloud it streaked (owner, 2026-11-20). Dividing the
+    /// copy at 0.38 by this one leaves only what the game's chunks added. A failed copy leaves the
+    /// shader on the undivided value, as before.
+    /// </summary>
+    void SnapshotRevealageBeforeChunks(float dt)
+    {
+        if (!waterFrame.UseOit || !WaterJunctionDepth || waterJunctionSurfaceFailed || revealageBeforeFailed) return;
+        try
+        {
+            var buffers = capi.Render.FrameBuffers;
+            if (buffers == null || buffers.Count <= (int)EnumFrameBuffer.Transparent) return;
+            var target = buffers[(int)EnumFrameBuffer.Transparent];
+            if (target == null || target.Disposed || GL.GetInteger(GetPName.DrawFramebufferBinding) != target.FboId)
+                return;
+            CopyOitRevealage(target, ref revealageBeforeTexture, ref revealageBeforeFramebuffer,
+                ref revealageBeforeWidth, ref revealageBeforeHeight, ref revealageBeforeFormat);
+            revealageBeforeFrame = frameCounter;
+        }
+        catch (Exception e)
+        {
+            revealageBeforeFailed = true;
+            capi.Logger.Warning("[Landscapes] the revealage copy before vanilla chunks failed; "
+                + "clouds and weather can hide cached water at the handoff again: {0}", e.Message);
+        }
     }
 
     void EndWaterFrameTiming()
