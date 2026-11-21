@@ -78,13 +78,27 @@ public partial class LodTerrainRenderer
     /// same from the projected cloud map when <paramref name="perPixelCloud"/>, and otherwise the cloud
     /// over the player stands in for it.
     /// </summary>
+    /// <remarks>
+    /// dev.51: on the game's ground, as dark as the game's own shadows beside them: its far shadow map
+    /// takes at most half the light, times its shadow intensity (fogandlight.fsh), which also fades it
+    /// with a low sun and the weather. Terrain shadows took the full dial there, 60%, and next to the
+    /// game's own trees' shadows read clearly darker (owner's screenshots: 41% against 52% of the lit
+    /// grass). The dial still scales them, relative to its default. Without the game's shadows there
+    /// is nothing to match, and the dial and the sun's height apply as on cached terrain.
+    /// </remarks>
     float VanillaDirectShadow(Vec3f sun, bool perPixelCloud)
     {
-        float sunUp = SmoothStep(0.003f, 0.05f, sun.Y);
         float cloud = !perPixelCloud && cloudShadow.On && RainClouds.Installed
             ? Math.Clamp(RainClouds.PlayerCover, 0f, 1f) : 0f;
-        return TerrainShadowStrength * sunUp * (1f - cloud);
+        float strength = ClientSettings.ShadowMapQuality > 0
+            ? GameShadowDarkness * Math.Clamp(capi.Render.ShaderUniforms.DropShadowIntensity, 0f, 1f)
+                * TerrainShadowStrength / CloudLook.Default.TerrainShadows
+            : TerrainShadowStrength * SmoothStep(0.003f, 0.05f, sun.Y);
+        return Math.Clamp(strength, 0f, 1f) * (1f - cloud);
     }
+
+    /// <summary>How much light the game's own shadows take at full intensity (fogandlight.fsh's 0.5).</summary>
+    internal const float GameShadowDarkness = 0.5f;
 
     static float SmoothStep(float from, float to, float x)
     {

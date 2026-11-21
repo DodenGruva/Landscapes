@@ -91,6 +91,14 @@ public static class TerrainShadowChecks
                 && split.Contains("1f - Math.Max(FarCloudShadows.SeamFade, playerCover) > 0f", StringComparison.Ordinal)
                 && finish.Contains("float vhCloudKeep = 1.0 - max(vhCloudShadowSeamFade, vhCloudPlayerCover) * bandWeight;", StringComparison.Ordinal),
             "the pass repeats the reference height and the seam's give-way to a solid cloud over the player");
+        // dev.51: on the game's ground, as dark as the game's own shadows beside them (owner's screenshots:
+        // ours 41% against the game's 52% of the lit grass), scaled by the dial relative to its default.
+        string gameLight = File.ReadAllText(Path.Combine(GameAssemblies.GamePath, "assets", "game", "shaderincludes", "fogandlight.fsh"));
+        c.True(gameLight.Contains("shadowIntensity * totalFar * shadowCoordsFar.w * 0.5", StringComparison.Ordinal)
+                && LodTerrainRenderer.GameShadowDarkness == 0.5f
+                && split.Contains("? GameShadowDarkness * Math.Clamp(capi.Render.ShaderUniforms.DropShadowIntensity, 0f, 1f)", StringComparison.Ordinal)
+                && split.Contains("* TerrainShadowStrength / CloudLook.Default.TerrainShadows", StringComparison.Ordinal),
+            "terrain shadows on the game's ground take the game's own shadow darkness and intensity");
         // dev.47's face shade read screen-space normals, which thin step faces got wrong: bright outlines.
         c.True(pass.Contains("outColor = vec4(vec3(vhOurs), 1.0);", StringComparison.Ordinal)
                 && !pass.Contains("dFdx", StringComparison.Ordinal) && !pass.Contains("shadowMapFar", StringComparison.Ordinal),
