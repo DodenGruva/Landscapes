@@ -2,6 +2,30 @@
 
 > Tier 3: append-only completion history moved out of `dev/TODO.md`. Released player-visible behavior also belongs in `CHANGELOG.md`.
 
+## 2026-11-21 — Unified world-shader shadows and cached 3D LOD shadow map (0.5.3-dev.52–dev.55)
+
+- Retired the opaque-0.375 full-screen shadow overlay (`lodvanillashadow.*`) and injected distant hill, outer 3D, and
+  projected cloud shadows directly inside Vintage Story's seven world shaders' `getBrightnessFromShadowMap()` via `min()`,
+  unifying seam shadow strength, local weather ambient dimming, and `SeamFade` gating across vanilla and cached terrain
+  (dev.52, dev.54, decision 96, G371–G372).
+- Replaced 2-block fine height-map tree blobs in normal play with a cached, world-texel-snapped `2048x2048` 3D sun-space
+  shadow map rendered from the resident packed GPU arenas (`LodShadowMap`, dev.53, decision 97). Owner on dev.54: "It all
+  looks great!"
+- Optimized dense-forest GPU cost and `vh:prepare` rebuild spikes in dev.55 (early leaf alpha-discard on `chunkopaque`,
+  1-tap hardware PCF on LOD leaf sheets and far terrain, 9-step coarse marches with O(1) inner skip, `GL.GetError()` on
+  initial build only, 0.5 deg sun threshold, sun-backface culling, 512-block box with L0/L1 tiering; G373–G374).
+- [Session 131](../sessions/SESSION_131.md) records the design, live findings, and verification; dev.55 forest-cost
+  recheck and low-sun/NVIDIA checks remain in [TODO](../TODO.md).
+
+## 2026-11-20 — Ground under far weather and water handoff fix (0.5.3-dev.43–dev.51)
+
+- Added distant wet/snow/hail ground footprints from `FarRainTable` cells (dev.43, decision 94; owner: "Looks good.").
+- Fixed cached water vanishing and streaking at the vanilla handoff under rain/cloud by dividing out pre-chunk revealage
+  copied at OIT 0.365 (dev.44, decision 95, G366; owner: "Looks much better.").
+- Built and iterated the full-screen vanilla terrain shadow pass (dev.45–dev.51, G367–G369) and OpenGL shader harness
+  (`scripts/vanilla-shadow-check.py`), later superseded by world-shader injection in Session 131.
+- [Session 130](../sessions/SESSION_130.md).
+
 ## 2026-11-20 — Dry-weather culling and shared cloud shadows (0.5.3-dev.39–dev.42)
 
 - Added a cloud-only pass and selected it whenever falling weather is outside its reach. The dry pass clips view rays

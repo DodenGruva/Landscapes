@@ -6598,3 +6598,66 @@ earlier sessions fail it although they are never published.
 limitation, or move the check onto tracked files if the owner agrees.
 
 **Found:** 2026-11-20, Session 130.
+
+### G371 - Engine world shaders hardcode texture units in C# property setters
+
+**Trigger:** injecting extra `sampler2D` / `sampler2DShadow` uniforms into vanilla world shaders inside `fogandlight.fsh`
+and seeing dark chunk-aligned shadow blocks on gravel/sand (`chunkopaque` pass 0) while adjacent grass (`chunktopsoil`),
+bushes/flowers, and LOD terrain look normal.
+
+**Trap:** `ShaderProgram.Compile()` assigns `textureLocations` sequentially by declaration order. Declaring our samplers
+inside `fogandlight.fsh` placed them at units 4..8 and shifted `glow`, `sky`, and `liquidDepth` upward, while the generated
+`ShaderProgramChunkopaque` C# properties hardcode `Glow2D = 4`, `Sky2D = 5`, and `LiquidDepth2D = 6`. Right after
+`chunkopaque.Use()`, `ChunkRenderer.RenderOpaque` sets `chunkopaque.LiquidDepth2D`, overwriting unit 6 (`vhShadowHeights`)
+with the dry liquid depth buffer (`1.0` -> a 4,096-block phantom wall casting shadow over pass-0 opaque blocks only).
+
+**Safer action:** immediately after `ShaderProgram.Compile()` succeeds, restore all engine samplers in
+`program.textureLocations` to their exact unpatched sequential indices (`0..N-1`) and assign injected samplers to dedicated
+high units `10..14` (`VanillaShadowShaderPatcher.AssignNonCollidingSamplerUnits`). Keep a unit check pinning `chunkopaque`'s
+engine slots `0..6` and unique injected slots `10..14`.
+
+**Found:** 2026-11-21, dev.53-dev.54, Session 131.
+
+### G372 - Vanilla cloud shadow seam fade must follow whether the LOD seam band is active
+
+**Trigger:** a brightness step across the vanilla/LOD seam under cloud cover when `FarCloudsShadowSeamFade > 0` and
+`ChunkMask` (or the seam band) is switched off.
+
+**Trap:** on cached LOD terrain, `vhCloudKeep = 1.0 - vhCloudShadowSeamFade * bandWeight`; when the seam band is inactive,
+`bandWeight` is `0`, so LOD keeps 100% cloud shadow depth. Multiplying vanilla cloud shadows unconditionally by
+`1 - FarCloudsShadowSeamFade` halved vanilla cloud shadows while LOD kept full strength.
+
+**Safer action:** apply `1 - FarCloudsShadowSeamFade` in `VanillaCloudShadowStrength` only when `SeamBandOwnsPixels` is
+true (matching `bandWeight == 1` at the LOD seam), and `1.0` otherwise.
+
+**Found:** 2026-11-21, dev.53-dev.54, Session 131.
+
+### G373 - Calling `GL.GetError()` on every shadow-map build stalls `vh:prepare`
+
+**Trigger:** 1% frame-time lows blamed on `vh:prepare` (+4.5 to +15.8 ms on 40-114 frames/min, even while standing still)
+after adding an off-screen GPU render pass in `PrepareFrame()`.
+
+**Trap:** calling `GL.GetError()` right after drawing the 3D LOD shadow map forces a synchronous CPU/GPU pipeline flush on
+every rebuild, and a `0.18 deg` sun-angle threshold (`0.999995`) retriggers a full rebuild every ~1.4 seconds even when the
+player moves 0 blocks.
+
+**Safer action:** query `GL.GetError()` only on the initial shadow-map build (`LodShadowMapBuilds == 0`) to validate the
+shader and FBO, widen the sun threshold to `0.5 deg` (`0.999962`), cull sun-backfacing solid faces in the vertex stage,
+and tier outer casters (`> 320` blocks) to L1.
+
+**Found:** 2026-11-21, dev.54-dev.55, Session 131.
+
+### G374 - `chunkopaque.fsh` runs shadow lookups before alpha-test `discard`
+
+**Trigger:** heavy steady-state GPU frame-time increase in dense vanilla forests (e.g. 2.7 ms plains -> 7.2 ms dense forest)
+when adding fragment work inside `getBrightnessFromShadowMap()`.
+
+**Trap:** in Vintage Story's `chunkopaque.fsh`, `float b = getBrightnessFromShadowMap();` runs 30 lines before the
+alpha-test `discard`. In dense forests, leaf quads stack 5-10 layers deep with 50-70% transparent cutout pixels that all
+pay 18 vanilla PCF taps plus injected shadow raymarches before being thrown away.
+
+**Safer action:** because `outColor.a` equals `texColor.a` through `applyFogAndShadowFromBrightness`, inject an identical
+early alpha-test `discard` right before `getBrightnessFromShadowMap()` inside `chunkopaque.fsh`'s `main()` (under
+`#if NORMALVIEW == 0`, anchored after `void main()` so `fogandlight.fsh`'s own `applyFogAndShadow` helper is never touched).
+
+**Found:** 2026-11-21, dev.54-dev.55, Session 131.

@@ -22,9 +22,20 @@ first.
   under hail. Three dials on Developer > Haze and `.dlclouds wetground|snowground|hailground`. Needs Far Clouds.
 - Fixed: under rain, cached water no longer disappears a chunk at a time at the vanilla handoff, and no longer streaks
   when seen through thin cloud.
-- Terrain shadows now continue onto vanilla terrain instead of ending a chunk at a time where the game takes the ground
-  over. Casters the game's own shadow map holds stay the game's; others are drawn by the mod, as dark as the game's own.
-  Work in progress. `.dlclouds vanillashadows on|off` and `.dlclouds shadowsplit on|off` compare and diagnose it.
+- Distant hills, projected cloud shadows, and outer 3D shadows now run directly inside the game's own world shaders
+  (ground, topsoil, glass, water, entities, and block objects) using the same `min()` shadow rule as cached terrain before
+  face shading, torches, and fog, eliminating double-darkening and seam steps across the vanilla/LOD handoff.
+  `.dlclouds vanillashadows on|off` and `.dlclouds shadowsplit on|off` compare and diagnose it.
+- Cached terrain and outer vanilla terrain now use a cached, world-texel-snapped 2048x2048 3D sun-space shadow map
+  rendered directly from the packed GPU terrain geometry, replacing the inaccurate 2-block tree-blob height map in normal
+  play with real 3D tree, cliff, and building shadows.
+
+## [0.5.3-dev.55] - 2026-11-21
+
+Private test checkpoint unifying hill and cloud shadows inside the game's world shaders (dev.52), replacing 2-block fine
+tree-blob shadows with a cached 2048x2048 3D LOD shadow map (dev.53), isolating vanilla world-shader sampler units and
+seam fade parity (dev.54, owner-played: "It all looks great!"), and optimizing dense-forest shadow rendering and 3D
+shadow-map rebuilds (dev.55, unplayed). [Session 131](dev/sessions/SESSION_131.md)
 
 ## [0.5.3-dev.51] - 2026-11-20
 

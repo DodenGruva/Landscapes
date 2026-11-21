@@ -4,8 +4,11 @@
 
 ## Start here
 
-Read [Session 130](sessions/SESSION_130.md) for **0.5.3-dev.51** (`b24326b`), the latest local test build: ground
-under far weather, the water handoff fix and terrain shadows on vanilla terrain, which the owner says are not resolved.
+Read [Session 131](sessions/SESSION_131.md) for **0.5.3-dev.55** (`cabdb7a`), the latest local test build: unified
+distant hill, outer 3D, and projected cloud shadows inside Vintage Story's seven world shaders (decision 96), a cached
+`2048x2048` 3D LOD shadow map replacing 2-block tree blobs (decision 97), sampler-unit isolation (`dev.54`, owner: "It all
+looks great!"), and dense-forest GPU + `vh:prepare` optimizations (`dev.55`, unplayed).
+[Session 130](sessions/SESSION_130.md) covers ground under far weather (decision 94) and the water handoff fix (decision 95).
 [Session 129](sessions/SESSION_129.md) covers dev.42's cloud shadow projection and ridge benchmark.
 The [weather plan](plans/PLAN_CLOUD_AND_RAIN_OVERHAUL.md) tracks the remaining acceptance work. Earlier context
 is in [Session 128](sessions/SESSION_128.md) for the ordered volume, [Session 127](sessions/SESSION_127.md) for
@@ -37,22 +40,16 @@ fast tier passes (27,056 assertions at 0.5.2-dev.52). Session 118 built the ModD
 is solved for him by the all-cores garbage collector, an opt-in switch on General (0.4.134, settled
 decision 54), and the game's chunk thread rests when it has nothing to do (0.4.132, settled decision 53).
 
-### Terrain shadows on vanilla terrain (Session 130; owner: not resolved, progress made)
+### Unified world-shader shadows and cached 3D LOD shadow map (Session 131; dev.54 accepted visually, dev.55 unplayed)
 
-- **Dev.51 is unplayed.** Does a hill shadow on the game's ground now read as dark as the game's own tree shadows beside
-  it (50% times the game's shadow intensity, G369)? Measure shadow against lit grass from pixel clusters on one shot.
-- **The seam.** Cached terrain still takes the 60% dial. Compare one shadow crossing from cached onto vanilla ground on a
-  clear day; if the cached side now reads darker, the simple option is the game's darkness there too. Distance haze and
-  partial forest shadows lightened the cached measurements in Session 130.
-- **The split's alignment.** With `.dlclouds shadowsplit on`, blue must sit on the game's own shadows and red must not
-  overlap them. Unverified: that `ToShadowMapSpaceMatrixFar` takes camera-relative positions as the pass assumes; dev.46's
-  dark chunk-edged block, which may have been the same mismatch.
-- **Low sun.** On the game's ground terrain shadows now fade with the game's intensity; on cached ground they keep the
-  sun's own height (G354). Check sunrise and sunset across the seam.
-- **Options not taken yet.** Drawing cached terrain into the game's far shadow map, so near distant hills cast the game's
-  crisp shadows; cloud shadows on the game's lit ground (G360), offered and not decided.
-- **Cost.** The full-screen pass (up to 20 height samples a pixel, with box tests near the player) is unmeasured. Pair
-  `.dlclouds vanillashadows off|on` in a `.dlframe` capture once terrain settles.
+- **Dense-forest performance on dev.55 (unplayed):** Verify in dense forests that dev.55 recovers the steady-state GPU
+  drop seen on dev.54 (341 FPS / 2.7 ms in plains -> 151 FPS / 7.2 ms in forest) via early alpha-discard on `chunkopaque`,
+  1-tap hardware PCF on LOD leaf sheets, and 9-step coarse marches, and eliminates the `vh:prepare` +4.5 to +15.8 ms 1%
+  low spikes (G373–G374). Check that the L0->L1 shadow-caster transition at 320 blocks and the 512-block box (fade
+  400..480) stay visually clean.
+- **Low sun (sunrise/sunset) across the seam:** Check the handoff from the 3D shadow map to the fine/coarse height maps
+  below `MinSunY` (0.03) and the seam strength blend at sunrise and sunset.
+- **Portability:** Verify patched vanilla world shaders (units 10..14) and the `2048x2048` 3D shadow map on an NVIDIA GPU.
 
 ### Ground under far weather and the water handoff (Session 130)
 

@@ -3,43 +3,55 @@
 > Tier 2: current state and verification evidence. Historical measurements and development
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
-**Status date:** `2026-11-20`
-**Mod version:** `0.5.3-dev.51` (`b24326b`, [Session 130](dev/sessions/SESSION_130.md)), the latest private test build, verified and copy-installed in both profiles. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
+**Status date:** `2026-11-21`
+**Mod version:** `0.5.3-dev.55` (`cabdb7a`, [Session 131](dev/sessions/SESSION_131.md)), the latest private test build, verified and copy-installed in both profiles. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
-**Source files:** `186` C# files under `VintageHorizons/src`
+**Source files:** `189` C# files under `VintageHorizons/src`
 **Assist protocol:** `1` (feature bit 3 and the append-only far-climate pair since 0.5.3-dev.6)
 **Blob format:** `4`
 **Database schema:** `6` (column fingerprints carry their own rule version, now `2`)
 
 ## Current result
 
-**0.5.3-dev.51 shows far weather on the ground, fixes the water handoff under rain and carries terrain shadows onto vanilla
-terrain, which is still in progress.** Nine checkpoints in one day, dev.43 to dev.51, each built on 1.22.7 with zero
-warnings or errors, checked on 1.22.0 and 1.22.7 with zero failures (28,020 assertions at dev.51) and copy-installed to
-both profiles. Protocol, blob and schema stay 1/4/6; the client config gains `WetGround`, `SnowGround` and `HailGround`.
+**0.5.3-dev.55 unifies hill, cloud, and 3D shadows across vanilla and cached LOD terrain and optimizes dense-forest
+performance.** Four checkpoints in Session 131 (`dev.52`–`dev.55`), each built in Release on 1.22.7 with zero warnings or
+errors, verified on both 1.22.0 and 1.22.7 with zero failures (28,261 assertions at dev.55; all 16 real patched shaders and
+12 GPU fixtures passing in `scripts/vanilla-shadow-check.py` on both installs; `scripts/rain-curtain-check.py --volume`
+passing on 1.22.7), and copy-installed to both profiles. Protocol, blob, schema (`1/4/6`) and saved config keys are
+unchanged.
 
-- **Ground under far weather (decision 94):** distant ground darkens under rain and lightens under snow, and under hail
-  with a slight blue, from the falling weather's own cells; faded across the seam band. Owner on dev.43: "Looks good."
-  Dials on Developer > Haze (40/45/40%), `.dlclouds wetground|snowground|hailground`. Cost unmeasured.
-- **Water handoff (decision 95, G366):** under rain, cached water vanished a chunk at a time where vanilla drew ground but
-  no visible water, and streaked through thin cloud, because clouds and weather draw into the revealage the junction test
-  read as vanilla water. A copy before the game's chunks is divided out. Owner on dev.44: "Looks much better."
-- **Terrain shadows on vanilla terrain (not resolved, owner):** a full-screen pass between the game's terrain and ours
-  marches the same height maps over the game's ground. Dev.49 splits by caster: what the game's far shadow map holds,
-  inside its box and in a chunk it draws, stays the game's; every other caster is drawn by the mod (G367). Dev.50 weakens
-  it by the cloud at each spot as cached terrain does; dev.51 gives it the game's own darkness, 50% times the game's
-  shadow intensity, after measuring ours at 41% of the lit grass against the game's 52% (G369). The owner's last word:
-  "there's still a lot of work to do on shadows, we haven't resolved anything, but we've made progress". Dev.51 is
-  unplayed; the split's alignment, the seam's darkness and the pass's cost are open (TODO).
-- **Diagnostics:** `.dlclouds vanillashadows on|off` and `.dlclouds shadowsplit on|off`, both session-only.
-  `scripts/vanilla-shadow-check.py` runs the pass in a hidden OpenGL context: 14 fixtures pass on both game installs.
-- **Docs check:** passes except two git-ignored Session 128 notes that hold personal paths (G370).
+- **Unified shadows inside vanilla world shaders (decision 96, dev.52, dev.54):** Retired the dev.45–dev.51 opaque-0.375
+  full-screen overlay (`lodvanillashadow.*`) and injected distant hill shadows, outer 3D shadows, and projected cloud
+  shadows directly into `getBrightnessFromShadowMap()` across all seven vanilla world shaders (`VanillaShadowShaderPatcher`),
+  combining via `min()` before face shading, torches, and fog. Seam shadow strength, local weather ambient dimming, and
+  `SeamFade` gating (G372) match cached LOD terrain at the handoff. Engine samplers are restored to their exact original
+  slots `0..N-1` after `Compile()` and injected samplers use dedicated high units `10..14` (G371).
+- **Cached 3D LOD shadow map (decision 97, dev.53, dev.55):** Replaces the 2-block fine height-map tree blobs in normal
+  play with a cached, world-texel-snapped `2048x2048` orthographic sun-space shadow map (`LodShadowMap`) rendered from the
+  resident packed GPU terrain arenas (solid faces + flat leaf canopies, skipping markers/reeds) and sampled with hardware
+  PCF on both cached LOD terrain (`LodTerrainSamplerLayout.LodShadowMap = 25`) and outer vanilla terrain. Owner verdict on
+  dev.54: **"It all looks great!"**
+- **Dense-forest optimization (dev.55, unplayed):** Owner's live dev.54 logs showed forest GPU load rising from 2.7 ms
+  (341 FPS) in plains to 7.2 ms (151 FPS) in dense forest plus `vh:prepare` spikes (+4.5 to +15.8 ms). Dev.55 adds early
+  leaf-cutout alpha-discard before shadow lookups on `chunkopaque.fsh` (G374), 1-tap hardware bilinear PCF on LOD leaf
+  sheets and >280-block terrain, 9-step coarse marches with O(1) inner skip, first-build-only `GL.GetError()` (G373), 0.5
+  deg sun threshold, sun-backface culling in `lodshadowmap.vsh`, and a sharper 512-block box (0.50-block texels, fade
+  400..480) with L0/L1 distance tiering at 320 blocks.
+- **Diagnostics:** `.dlclouds vanillashadows on|off` and three-color `.dlclouds shadowsplit on|off` (blue = vanilla shadow
+  map, red = distant hills/outer shadows, green = clouds), both session-only.
 
-[Session 130](dev/sessions/SESSION_130.md) records the clips, measurements and each build's result.
+[Session 131](dev/sessions/SESSION_131.md) records the implementation, sandbox/owner evidence, and each build's result.
 
 ## Previous checkpoints
+
+**0.5.3-dev.51, ground under far weather, water handoff under rain, and initial vanilla terrain shadows (2026-11-20).**
+Session 130. Nine checkpoints (`dev.43`–`dev.51`, 28,020 assertions, 0 failures on both games), copy-installed in both
+profiles. Ground under far weather (decision 94; owner: "Looks good."), water handoff fix under rain/cloud dividing out
+OIT 0.365 revealage (decision 95, G366; owner: "Looks much better."), and the full-screen vanilla terrain shadow pass
+(`dev.45`–`dev.51`, G367–G369, later retired in dev.52 in favor of world-shader injection). See
+[Session 130](dev/sessions/SESSION_130.md).
 
 **0.5.3-dev.42, dry-weather culling and shared cloud shadows (2026-11-20).** Session 129. Copy-installed to both
 profiles, not pushed. It met the 2.2 ms recovery target in the isolated ridge benchmark. With Far Clouds and shadows enabled,

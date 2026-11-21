@@ -964,6 +964,28 @@ live until the exact replacement persistence revision is acknowledged.
 95. **The water junction test reads only the revealage the game's chunks added** (0.5.3-dev.44). Revealage is copied at
     OIT 0.365, after the clouds and ordered weather at 0.30 and before the game's chunks at 0.37, and divided out of the
     copy at 0.38 (G366). Without the earlier copy the shader falls back to the undivided value.
+96. **Distant terrain and cloud shadows run inside the game's own world shaders** (owner, 2026-11-21; 0.5.3-dev.52, dev.54).
+    `VanillaShadowShaderPatcher` hooks `ShaderRegistry.LoadShaderProgram`, `ShaderProgram.Compile` and
+    `ShaderProgramBase.Use` (fail-open: original source is restored and recompiled on any error) to inject distant hill
+    shadows, outer 3D shadows and projected cloud shadows inside `getBrightnessFromShadowMap()` of all seven world shaders
+    (`chunkopaque`, `chunktopsoil`, `chunktransparent`, `chunkliquid`, `entityanimated`, `instanced`, `standard`), combining
+    with vanilla's shadow maps via `min()` before face shading, block light, daylight boost and fog. Seam shadow strength
+    (`vhSeamTerrainShadow`), local weather ambient dimming (`LodSteadyFogColour.LocalWeatherDimming` / `RemainingCloudDepth`)
+    and `SeamFade` gating (`SeamBandOwnsPixels`, G372) are shared with cached LOD terrain at `vhSteady == 0`. After
+    `Compile()`, engine samplers are restored to their exact unpatched slots `0..N-1` and injected samplers take dedicated
+    high units `10..14` (G371). On `chunkopaque.fsh`, transparent leaf-cutout pixels discard before shadow lookups under
+    `#if NORMALVIEW == 0` (G374). Retires the dev.45-dev.51 opaque-0.375 full-screen overlay pass (`lodvanillashadow.*`).
+    See [Session 131](sessions/SESSION_131.md).
+97. **Cached 3D sun-space shadow map replaces 2-block tree blobs** (owner, 2026-11-21; 0.5.3-dev.53, dev.55). `LodShadowMap`
+    renders a world-texel-snapped `2048x2048` orthographic depth shadow map (`lodshadowmap.vsh/.fsh`, `DepthComponent24`,
+    hardware `CompareRefToTexture`, 512-block half-extent / 0.50-block texels, fade 400..480 blocks) directly from the
+    resident packed GPU terrain arenas (L0 within 320 blocks, 2-block L1 preferred 320..608 blocks, bottom faces and
+    sun-backfacing walls culled in the vertex stage, markers/reeds skipped). Rebuilt asynchronously only on >56-block travel,
+    >0.5 deg sun movement, or 500 ms throttled nearby section updates (`GL.GetError()` checked on initial build only, G373).
+    Sampled on both cached LOD terrain (`LodTerrainSamplerLayout.LodShadowMap = 25`; 4-tap rotated PCF on near solid ground,
+    1-tap hardware bilinear PCF on leaf sheets and >280-block terrain) and outer vanilla terrain. Coarse 8-block height-map
+    casters hand off smoothly outside the 3D fade ring; the 2-block fine height map (decision 87) remains only as fallback
+    below `MinSunY` (0.03). See [Session 131](sessions/SESSION_131.md).
 
 ## Concurrency invariants
 
