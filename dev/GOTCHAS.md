@@ -6533,3 +6533,68 @@ shadows alone, keep Far Clouds enabled and toggle `.dlclouds shadows on|off` aft
 Keep screenshots outside capture windows. Project cloud slab shadows once and share the result across receivers (decision 93).
 
 **Found:** 2026-11-20, dev.41–dev.42, Session 129.
+
+### G366 - Revealage before the game's chunks already holds clouds and weather
+
+**Trigger:** using the transparency target's revealage to tell whether the game drew water, glass or anything else at a
+pixel, or cached water vanishing or streaking only under rain or cloud.
+
+**Trap:** the game's clouds and the ordered rain, snow and hail draw into the same revealage at OIT 0.30, before the
+game's chunks at 0.37. Under rain the water junction test read that as vanilla water and discarded cached water a chunk
+at a time where vanilla drew ground but no visible water; through thin cloud it flipped per pixel and streaked.
+
+**Safer action:** copy revealage after the clouds and before the chunks (0.365) and divide it out of the later copy:
+revealage multiplies, so the ratio is what the chunks alone added. Behind near-opaque cloud nothing can be told apart,
+and nothing there shows either.
+
+**Found:** 2026-11-20, dev.44, Session 130.
+
+### G367 - The game's shadow map holds only what the game draws
+
+**Trigger:** handing terrain shadows over to the game's own shadows near the player.
+
+**Trap:** any hand-off by distance assumes the game shades what is near. Its far shadow map holds only geometry the game
+draws, inside a box around the player, so a distant hill, which is cached terrain, never casts there however close its
+shadow lands. A radius (dev.45) left a lit disc and a receiver crossfade (dev.47-dev.48) a lit ring.
+
+**Safer action:** divide the work by caster: a point the height-map march finds is the game's only inside the far map's
+sampled box and in a chunk the readiness mask says the game draws. Check the split with `.dlclouds shadowsplit on`.
+
+**Found:** 2026-11-20, dev.45-dev.49, Session 130.
+
+### G368 - Screen-space normals fail on thin block faces
+
+**Trigger:** estimating a surface's facing from depth derivatives in a full-screen pass.
+
+**Trap:** a step's side face is a pixel or two tall at a distance; its 2x2 derivative quads straddle the top and the side,
+so the snapped normal comes out wrong and a face-dependent term leaves bright outlines on every step edge (dev.47).
+
+**Safer action:** avoid facing terms in full-screen passes over the game's terrain, or reconstruct the normal from the
+neighbour with the smaller depth difference and accept errors on one-pixel faces.
+
+**Found:** 2026-11-20, dev.47-dev.48, Session 130.
+
+### G369 - The game's own shadows take at most half the light
+
+**Trigger:** shadows of the mod's drawn beside the game's own on the game's terrain.
+
+**Trap:** `fogandlight.fsh` takes `shadowIntensity * 0.5` at full shadow, and the near and far maps' weights complement
+each other, so the game's shadows never go below half the light. The terrain shadow dial at 60% read clearly darker beside
+them (measured 41% against 52% of the lit grass). A cloud explanation tested first (dev.50) was real but not the gap.
+
+**Safer action:** on the game's ground take the game's darkness and intensity, scaled by the dial relative to its default.
+Measure shadow against lit brightness from pixel clusters on one screenshot, not by eye or from single boxes.
+
+**Found:** 2026-11-20, dev.50-dev.51, Session 130.
+
+### G370 - DocCheck's personal-path check reads ignored files
+
+**Trigger:** `dev/DocCheck.ps1` reporting "Tracked text contains a personal Windows path" for files under `notes/`.
+
+**Trap:** the check enumerates every file under the working tree, not git's tracked files, so git-ignored notes from
+earlier sessions fail it although they are never published.
+
+**Safer action:** confirm with `git ls-files` and `git check-ignore`; leave the owner's notes in place and record the
+limitation, or move the check onto tracked files if the owner agrees.
+
+**Found:** 2026-11-20, Session 130.

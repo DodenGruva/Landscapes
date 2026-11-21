@@ -18,6 +18,18 @@ first.
   skips falling weather outside its reach and clips rays that cannot touch clouds.
 - `.dlclouds here` compares the live vanilla precipitation sample with the published far-weather cell. `.dlclouds columns on`
   shows opaque rain cells for diagnosis. `.dlframe` records per-frame CPU and GPU timings.
+- Distant ground under far weather shows where it falls: darker under rain, lighter under snow, lighter and a little blue
+  under hail. Three dials on Developer > Haze and `.dlclouds wetground|snowground|hailground`. Needs Far Clouds.
+- Fixed: under rain, cached water no longer disappears a chunk at a time at the vanilla handoff, and no longer streaks
+  when seen through thin cloud.
+- Terrain shadows now continue onto vanilla terrain instead of ending a chunk at a time where the game takes the ground
+  over. Casters the game's own shadow map holds stay the game's; others are drawn by the mod, as dark as the game's own.
+  Work in progress. `.dlclouds vanillashadows on|off` and `.dlclouds shadowsplit on|off` compare and diagnose it.
+
+## [0.5.3-dev.51] - 2026-11-20
+
+Private test checkpoint for ground under far weather (dev.43), the water handoff fix (dev.44) and terrain shadows on
+vanilla terrain (dev.45-dev.51, still in progress). [Session 130](dev/sessions/SESSION_130.md)
 
 ## [0.5.3-dev.42] - 2026-11-20
 

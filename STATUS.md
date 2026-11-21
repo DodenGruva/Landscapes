@@ -4,18 +4,45 @@
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
 **Status date:** `2026-11-20`
-**Mod version:** `0.5.3-dev.42` (`4560e04`, [Session 129](dev/sessions/SESSION_129.md)), the latest private test build, verified and copy-installed in both profiles. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
+**Mod version:** `0.5.3-dev.51` (`b24326b`, [Session 130](dev/sessions/SESSION_130.md)), the latest private test build, verified and copy-installed in both profiles. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
-**Source files:** `184` C# files under `VintageHorizons/src`
+**Source files:** `186` C# files under `VintageHorizons/src`
 **Assist protocol:** `1` (feature bit 3 and the append-only far-climate pair since 0.5.3-dev.6)
 **Blob format:** `4`
 **Database schema:** `6` (column fingerprints carry their own rule version, now `2`)
 
 ## Current result
 
-**0.5.3-dev.42 meets the 2.2 ms recovery target in the isolated ridge benchmark.** With Far Clouds and shadows enabled,
+**0.5.3-dev.51 shows far weather on the ground, fixes the water handoff under rain and carries terrain shadows onto vanilla
+terrain, which is still in progress.** Nine checkpoints in one day, dev.43 to dev.51, each built on 1.22.7 with zero
+warnings or errors, checked on 1.22.0 and 1.22.7 with zero failures (28,020 assertions at dev.51) and copy-installed to
+both profiles. Protocol, blob and schema stay 1/4/6; the client config gains `WetGround`, `SnowGround` and `HailGround`.
+
+- **Ground under far weather (decision 94):** distant ground darkens under rain and lightens under snow, and under hail
+  with a slight blue, from the falling weather's own cells; faded across the seam band. Owner on dev.43: "Looks good."
+  Dials on Developer > Haze (40/45/40%), `.dlclouds wetground|snowground|hailground`. Cost unmeasured.
+- **Water handoff (decision 95, G366):** under rain, cached water vanished a chunk at a time where vanilla drew ground but
+  no visible water, and streaked through thin cloud, because clouds and weather draw into the revealage the junction test
+  read as vanilla water. A copy before the game's chunks is divided out. Owner on dev.44: "Looks much better."
+- **Terrain shadows on vanilla terrain (not resolved, owner):** a full-screen pass between the game's terrain and ours
+  marches the same height maps over the game's ground. Dev.49 splits by caster: what the game's far shadow map holds,
+  inside its box and in a chunk it draws, stays the game's; every other caster is drawn by the mod (G367). Dev.50 weakens
+  it by the cloud at each spot as cached terrain does; dev.51 gives it the game's own darkness, 50% times the game's
+  shadow intensity, after measuring ours at 41% of the lit grass against the game's 52% (G369). The owner's last word:
+  "there's still a lot of work to do on shadows, we haven't resolved anything, but we've made progress". Dev.51 is
+  unplayed; the split's alignment, the seam's darkness and the pass's cost are open (TODO).
+- **Diagnostics:** `.dlclouds vanillashadows on|off` and `.dlclouds shadowsplit on|off`, both session-only.
+  `scripts/vanilla-shadow-check.py` runs the pass in a hidden OpenGL context: 14 fixtures pass on both game installs.
+- **Docs check:** passes except two git-ignored Session 128 notes that hold personal paths (G370).
+
+[Session 130](dev/sessions/SESSION_130.md) records the clips, measurements and each build's result.
+
+## Previous checkpoints
+
+**0.5.3-dev.42, dry-weather culling and shared cloud shadows (2026-11-20).** Session 129. Copy-installed to both
+profiles, not pushed. It met the 2.2 ms recovery target in the isolated ridge benchmark. With Far Clouds and shadows enabled,
 the original dev.41 capture was 8.64 ms per frame. The late dev.42 capture was 5.28 ms, a 3.36 ms improvement at the
 same viewpoint on the AMD Radeon RX 9070 XT at 1920×1080. The late dev.42 control with Far Clouds off was 5.21 ms.
 The shared shadow-map build took 0.026 ms on the GPU. Terrain was still filling during the shadows-only test, so
@@ -34,8 +61,6 @@ near the player and falling precipitation masked over Farseer.
 
 [Session 129](dev/sessions/SESSION_129.md) records the benchmark and its limits. The
 [weather plan](dev/plans/PLAN_CLOUD_AND_RAIN_OVERHAUL.md) tracks the remaining work.
-
-## Previous checkpoints
 
 **0.5.3-dev.38, ordered volumetric weather (2026-11-19).** Session 128 records the shared 50-block weather field,
 separate cloud and rain reach handles, repeatable `.dlframe` captures, `.dlclouds here` comparisons, and saved import

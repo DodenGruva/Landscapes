@@ -4,7 +4,9 @@
 
 ## Start here
 
-Read [Session 129](sessions/SESSION_129.md) for **0.5.3-dev.42** (`4560e04`), the latest local test build.
+Read [Session 130](sessions/SESSION_130.md) for **0.5.3-dev.51** (`b24326b`), the latest local test build: ground
+under far weather, the water handoff fix and terrain shadows on vanilla terrain, which the owner says are not resolved.
+[Session 129](sessions/SESSION_129.md) covers dev.42's cloud shadow projection and ridge benchmark.
 The [weather plan](plans/PLAN_CLOUD_AND_RAIN_OVERHAUL.md) tracks the remaining acceptance work. Earlier context
 is in [Session 128](sessions/SESSION_128.md) for the ordered volume, [Session 127](sessions/SESSION_127.md) for
 terrain shadows, distant light and haze and
@@ -34,6 +36,31 @@ login, and made Generate's Settings button unpause the game; it carries Session 
 fast tier passes (27,056 assertions at 0.5.2-dev.52). Session 118 built the ModDB page (private tooling in `notes/moddb/`, G297). The stutter while exploring
 is solved for him by the all-cores garbage collector, an opt-in switch on General (0.4.134, settled
 decision 54), and the game's chunk thread rests when it has nothing to do (0.4.132, settled decision 53).
+
+### Terrain shadows on vanilla terrain (Session 130; owner: not resolved, progress made)
+
+- **Dev.51 is unplayed.** Does a hill shadow on the game's ground now read as dark as the game's own tree shadows beside
+  it (50% times the game's shadow intensity, G369)? Measure shadow against lit grass from pixel clusters on one shot.
+- **The seam.** Cached terrain still takes the 60% dial. Compare one shadow crossing from cached onto vanilla ground on a
+  clear day; if the cached side now reads darker, the simple option is the game's darkness there too. Distance haze and
+  partial forest shadows lightened the cached measurements in Session 130.
+- **The split's alignment.** With `.dlclouds shadowsplit on`, blue must sit on the game's own shadows and red must not
+  overlap them. Unverified: that `ToShadowMapSpaceMatrixFar` takes camera-relative positions as the pass assumes; dev.46's
+  dark chunk-edged block, which may have been the same mismatch.
+- **Low sun.** On the game's ground terrain shadows now fade with the game's intensity; on cached ground they keep the
+  sun's own height (G354). Check sunrise and sunset across the seam.
+- **Options not taken yet.** Drawing cached terrain into the game's far shadow map, so near distant hills cast the game's
+  crisp shadows; cloud shadows on the game's lit ground (G360), offered and not decided.
+- **Cost.** The full-screen pass (up to 20 height samples a pixel, with box tests near the player) is unmeasured. Pair
+  `.dlclouds vanillashadows off|on` in a `.dlframe` capture once terrain settles.
+
+### Ground under far weather and the water handoff (Session 130)
+
+- **Wet ground (decision 94):** owner "Looks good" on dev.43. Not yet judged: strengths 40/45/40%, snow and hail ground,
+  the dials' place on Developer > Haze. Cost unmeasured. Not on Farseer silhouettes or water.
+- **Water handoff (decision 95, G366):** owner "Looks much better" on dev.44. Unverified: whether the game draws rain
+  particles between OIT 0.365 and 0.38, which would leave part of the veto; NVIDIA.
+- **DocCheck (G370):** two git-ignored notes from Session 128 hold personal paths and fail its publication check.
 
 ### Weather acceptance on dev.42
 

@@ -955,6 +955,15 @@ live until the exact replacement persistence revision is acknowledged.
     0.31. It runs at 0.35 before cached water at 0.38. The next opaque draw sees the same map and shadow publication.
     Guard reuse by source frame, texture ID, width and the availability of matching height bounds (G350). Register
     the projection as its own GPU span and measure the full terrain draw (G365). See [Session 129](sessions/SESSION_129.md).
+94. **Distant ground shows where far weather falls** (owner, 2026-11-20; 0.5.3-dev.43). Cached terrain reads the falling
+    weather's own 50-block cells: rain darkens the ground, snow lightens it toward snow white, hail toward a pale
+    blue-white, snow and hail favouring up-facing surfaces. Blended between cell centres with a world-anchored noise edge,
+    full from an amount of 0.15, land only and before lighting, faded out across the seam band because vanilla terrain
+    never changes under rain. Needs Far Clouds. Three dials on Developer > Haze (the Clouds page is full). Not on Farseer
+    silhouettes or water. See [Session 130](sessions/SESSION_130.md).
+95. **The water junction test reads only the revealage the game's chunks added** (0.5.3-dev.44). Revealage is copied at
+    OIT 0.365, after the clouds and ordered weather at 0.30 and before the game's chunks at 0.37, and divided out of the
+    copy at 0.38 (G366). Without the earlier copy the shader falls back to the undivided value.
 
 ## Concurrency invariants
 
