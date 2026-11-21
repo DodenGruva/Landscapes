@@ -122,23 +122,49 @@
             float vhSunRise = vhSun.y / vhSunFlat;
             float vhReachSq = vhShadowReach * vhShadowReach;
             float vhShadowed = 0.0;
+            bool vhUse3dMap = vhLodShadowMapReady == 1 && vhSmallShadowShare > 0.0;
             float vhAlong = 12.0;
             for (int vhStep = 0; vhStep < 12; vhStep++)
             {
                 vec2 vhAt = worldPos.xz + vhSunDir * vhAlong;
                 if (dot(vhAt, vhAt) > vhReachSq) break;
-                float vhLand = texture(vhShadowHeights, (vhAt + vhShadowWrap) / vhShadowSpan).r * 4096.0;
-                float vhRay = yLevel + 1.5 + vhSunRise * vhAlong;
-                vhShadowed = max(vhShadowed, clamp((vhLand - vhRay) / 6.0, 0.0, 1.0));
-                if (vhShadowed >= 1.0) break;
+                // When the 3D LOD shadow map is active, it owns all casters inside its radius so
+                // coarse 8-block cells do not smear soft halos over crisp 3D tree or cliff edges.
+                float vhCoarseWeight = vhUse3dMap
+                    ? smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, length(vhAt + vhLodShadowOffset.xz))
+                    : 1.0;
+                if (vhCoarseWeight > 0.0)
+                {
+                    float vhLand = texture(vhShadowHeights, (vhAt + vhShadowWrap) / vhShadowSpan).r * 4096.0;
+                    float vhRay = yLevel + 1.5 + vhSunRise * vhAlong;
+                    vhShadowed = max(vhShadowed, clamp((vhLand - vhRay) / 6.0, 0.0, 1.0) * vhCoarseWeight);
+                    if (vhShadowed >= 1.0) break;
+                }
                 vhAlong *= 1.45;
             }
-            // Small terrain shadows (dev.18): first eight short steps, 2 to about 43 blocks, over the
-            // fine map, where each cell is the highest top of its 2x2 columns, so small hills and
-            // every tree within level 0 shade the ground beyond them. A softer 2-block edge and a
-            // 0.6-block offset suit its scale. Faded out over the last stretch of its reach, where
-            // level 0 ends and the coarse map alone carries on.
-            if (vhSmallShadowShare > vhShadowed && vhFromCamera < vhFineShadowReach)
+            // Cached 3D LOD shadow map (dev.53): true 3D tree canopies, trunks, roofs, cliffs and
+            // small hills via 4-tap rotated hardware PCF; falls back to the 2-block fine height map
+            // only when the 3D shadow map is unavailable (e.g. grazing horizon below 1.7 deg).
+            if (vhUse3dMap && vhSmallShadowShare > vhShadowed)
+            {
+                vec3 vhLs = (vhLodShadowMatrix * vec4(worldPos.xyz + vhLodShadowOffset, 1.0)).xyz;
+                if (vhLs.x > 0.01 && vhLs.x < 0.99 && vhLs.y > 0.01 && vhLs.y < 0.99
+                    && vhLs.z > 0.0 && vhLs.z < 0.999)
+                {
+                    float vhTexel = 1.0 / 2048.0;
+                    float vhZ = vhLs.z - 0.0012;
+                    float vhLit = 0.25 * (
+                        texture(vhLodShadowMap, vec3(vhLs.xy + vec2(-0.75, -0.25) * vhTexel, vhZ)) +
+                        texture(vhLodShadowMap, vec3(vhLs.xy + vec2( 0.25, -0.75) * vhTexel, vhZ)) +
+                        texture(vhLodShadowMap, vec3(vhLs.xy + vec2( 0.75,  0.25) * vhTexel, vhZ)) +
+                        texture(vhLodShadowMap, vec3(vhLs.xy + vec2(-0.25,  0.75) * vhTexel, vhZ)));
+                    float vhBoxDist = length(worldPos.xz + vhLodShadowOffset.xz);
+                    float vhMapWeight = (1.0 - smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, vhBoxDist))
+                        * smoothstep(0.03, 0.08, vhSun.y);
+                    vhShadowed = max(vhShadowed, (1.0 - vhLit) * vhMapWeight * vhSmallShadowShare);
+                }
+            }
+            else if (vhSmallShadowShare > vhShadowed && vhFromCamera < vhFineShadowReach)
             {
                 float vhFineReachSq = vhFineShadowReach * vhFineShadowReach;
                 float vhSmall = 0.0;

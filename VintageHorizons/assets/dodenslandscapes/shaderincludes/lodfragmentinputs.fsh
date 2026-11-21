@@ -312,13 +312,19 @@ uniform float vhSeamTerrainShadow;
 uniform vec2 vhShadowWrap;
 uniform float vhShadowSpan;
 uniform float vhShadowReach;
-// Small terrain shadows (dev.18): the same, the highest top per 2-block cell, level 0 only, about a
-// kilometre each way. Share 0 is off, and that map is read only above it.
+// Small terrain shadows (dev.18 fallback): the highest top per 2-block cell, level 0 only.
+// Replaced in normal play by the cached 3D LOD shadow map below (dev.53).
 uniform sampler2D vhFineShadowHeights;
 uniform float vhSmallShadowShare;
 uniform vec2 vhFineShadowWrap;
 uniform float vhFineShadowSpan;
 uniform float vhFineShadowReach;
+// Cached 3D LOD shadow map (0.5.3-dev.53): 2048x2048 sun-view depth map of packed L0-L2 geometry.
+uniform sampler2DShadow vhLodShadowMap;
+uniform int vhLodShadowMapReady;
+uniform mat4 vhLodShadowMatrix;
+uniform vec3 vhLodShadowOffset;
+uniform vec2 vhLodShadowFade;
 uniform float blockTextureStrength;
 uniform float blockTextureMipLimit;
 

@@ -140,8 +140,12 @@ targets = ["chunkopaque", "chunktopsoil", "chunktransparent", "chunkliquid", "en
 
 gl = h.GL(game)
 try:
-    # 1. Compile and link every real patched vanilla world shader in SHADOWQUALITY 2, 0 and SSBO modes.
-    compiled = 0
+    # 1. Compile and link every real patched vanilla world shader in SHADOWQUALITY 2, 0 and SSBO modes,
+    # plus our packed 3D LOD shadow map shader (lodshadowmap.vsh/.fsh).
+    mod_shaders = repo / "VintageHorizons/assets/dodenslandscapes/shaders"
+    gl.program((mod_shaders / "lodshadowmap.vsh").read_text(encoding="utf-8"),
+               (mod_shaders / "lodshadowmap.fsh").read_text(encoding="utf-8"))
+    compiled = 1
     for name in targets:
         raw_v = expand_includes((game_assets / "shaders" / f"{name}.vsh").read_text(encoding="utf-8"), includes)
         raw_f = expand_includes((game_assets / "shaders" / f"{name}.fsh").read_text(encoding="utf-8"), includes)
@@ -235,6 +239,8 @@ void main() {
             "vhCloudFadeOn": 0 if cloud is None else 1,
             "vhCloudShadowBoundsReady": 0,
             "vhShadowSplitDebug": 0,
+            "vhLodShadowMapReady": 0,
+            "vhLodShadowMap": 5,
         }.items():
             gl.uniform(prog, k, v, integer=True)
         # 64 texels over 8192 blocks: a wall at x = 256..640.

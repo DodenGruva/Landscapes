@@ -676,7 +676,9 @@ public partial class LodTerrainRenderer : IRenderer
         ? "terrain shadows off"
         : $"terrain shadows {TerrainShadowStrength * 100f:0}% from {shadowHeights.StampCount} terrain pieces"
             + (SmallShadowShare > 0f
-                ? $", small ones {SmallShadowShare * 100f:0}% from {fineShadowHeights.StampCount} level-0 pieces"
+                ? (LodShadowMapReady
+                    ? $", 3D map {SmallShadowShare * 100f:0}% ({LodShadowMapLastSections} sections, {LodShadowMapBuilds} builds)"
+                    : $", small ones {SmallShadowShare * 100f:0}% from {fineShadowHeights.StampCount} level-0 pieces")
                 : ", small ones off")
             + (shadowHeights.DirtyRows + fineShadowHeights.DirtyRows > 0
                 ? $", {shadowHeights.DirtyRows + fineShadowHeights.DirtyRows} rows waiting to upload" : "");
@@ -3324,6 +3326,7 @@ public partial class LodTerrainRenderer : IRenderer
                 fineShadowHeights.Put(result.Key, LodWorld.KeyLevel(result.Key),
                     LodWorld.KeySx(result.Key) * footprint, LodWorld.KeySz(result.Key) * footprint,
                     result.FineShadowTops, result.FineShadowTopsSide);
+                NoteLodShadowMapSectionChanged(result.Key);
             }
             finally
             {
@@ -3342,6 +3345,7 @@ public partial class LodTerrainRenderer : IRenderer
         blockLightTiles.Release(key);
         shadowHeights.Remove(key);
         fineShadowHeights.Remove(key);
+        NoteLodShadowMapSectionChanged(key);
     }
 
     void RemoveMeshesLegacy(long worldEpoch, long key)
@@ -5967,6 +5971,7 @@ public partial class LodTerrainRenderer : IRenderer
             if (SmallShadowShare > 0f) fineShadowHeights.Upload();
             GL.ActiveTexture((TextureUnit)activeUnit);
         }
+        UpdateLodShadowMap();
         frameCounter++;
         ConfigureRenderPaths();
         // Before anything reads a threshold: radial demand, residency and traversal all do.
@@ -6473,9 +6478,21 @@ public partial class LodTerrainRenderer : IRenderer
             prog.Uniform("vhShadowSpan", (float)coarse.SpanBlocks);
             prog.Uniform("vhShadowReach", coarse.ReachBlocks);
         }
-        // Small terrain shadows (dev.18): the fine map, read only while its share is above zero.
+        // Small terrain shadows: cached 3D LOD shadow map (dev.53), falling back to the 2-block fine map.
         bool smallShadows = SmallShadowsDrawable;
-        prog.Uniform("vhSmallShadowShare", smallShadows ? SmallShadowShare : 0f);
+        bool map3dShadows = terrainShadows && LodShadowMapReady;
+        prog.Uniform("vhSmallShadowShare", (map3dShadows || smallShadows) ? SmallShadowShare : 0f);
+        prog.Uniform("vhLodShadowMapReady", map3dShadows ? 1 : 0);
+        if (map3dShadows)
+        {
+            prog.BindTexture2D("vhLodShadowMap", lodShadowTarget.DepthTextureId, LodTerrainSamplerLayout.LodShadowMap);
+            prog.UniformMatrix("vhLodShadowMatrix", lodShadowSampleMatrix);
+            prog.Uniform("vhLodShadowOffset",
+                (float)(camPos.X - lodShadowCenter.X),
+                (float)(camPos.Y - lodShadowCenter.Y),
+                (float)(camPos.Z - lodShadowCenter.Z));
+            prog.Uniform("vhLodShadowFade", Render.LodShadowMapMath.FadeStartBlocks, Render.LodShadowMapMath.FadeEndBlocks);
+        }
         if (smallShadows)
         {
             LodShadowHeightField.Shape fine = LodShadowHeightField.Fine;
@@ -7492,6 +7509,8 @@ public partial class LodTerrainRenderer : IRenderer
             target.BindTexture2D("vhShadowHeights", shadowHeights.TextureId, ShadowHeightsUnit);
         if (SmallShadowsDrawable)
             target.BindTexture2D("vhFineShadowHeights", fineShadowHeights.TextureId, FineShadowHeightsUnit);
+        if (LodShadowMapReady)
+            target.BindTexture2D("vhLodShadowMap", lodShadowTarget.DepthTextureId, LodTerrainSamplerLayout.LodShadowMap);
         RebindWeatherGround(target);
         BindExactWaterDepth(target);
     }

@@ -980,7 +980,8 @@ void main()
                         'vhFineShadowWrap': (1024., 1024.), 'vhFineShadowSpan': 2048., 'vhFineShadowReach': 1024.,
                         'vhCloudShadowDepth': 0.55, 'vhTerrainShadowStrength': 0.60, 'vhSmallShadowShare': 0.75}.items():
         gl.uniform(program, name, value)
-    for name, value in {'vhCloudShadowEnabled': 1, 'vhCloudShadowBoundsReady': 1, 'vhCloudWidth': 20}.items():
+    for name, value in {'vhCloudShadowEnabled': 1, 'vhCloudShadowBoundsReady': 1, 'vhCloudWidth': 20,
+                        'vhLodShadowMapReady': 0, 'vhLodShadowMap': 5}.items():
         gl.uniform(program, name, value, integer=True)
 
     report = {}

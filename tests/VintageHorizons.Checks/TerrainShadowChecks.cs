@@ -24,6 +24,57 @@ public static class TerrainShadowChecks
         LowSun(c);
         Haze(c);
         OnVanillaTerrain(c);
+        Lod3dShadowMap(c);
+    }
+
+    static void Lod3dShadowMap(Check c)
+    {
+        // Verify texel-snapped orthographic light matrices: closer-to-sun points map to smaller Z
+        // (for GL_LESS depth testing), sample matrix maps into [0,1]^3, and sub-texel camera moves
+        // keep world points pinned to the exact same shadow texel.
+        var render = new float[16];
+        var sample = new float[16];
+        var overhead = new Vintagestory.API.MathTools.Vec3f(0f, 1f, 0f);
+        var cam = new Vintagestory.API.MathTools.Vec3d(100.1, 120.0, 200.2);
+        c.True(LodShadowMapMath.BuildMatrices(overhead, cam, out var snap1, render, sample),
+            "overhead sun produces valid 3D LOD shadow matrices");
+        var canopy = LodShadowMapMath.Transform(sample, 0f, 10f, 0f);
+        var ground = LodShadowMapMath.Transform(sample, 0f, 0f, 0f);
+        c.True(canopy.Z < ground.Z && canopy.Z > 0f && ground.Z < 1f,
+            $"canopy closer to sun has smaller depth than ground beneath it ({canopy.Z:0.####} < {ground.Z:0.####})");
+        c.Near(0.5, canopy.X, 1e-5, "snapped center maps to shadow map U=0.5");
+        c.Near(0.5, canopy.Y, 1e-5, "snapped center maps to shadow map V=0.5");
+
+        // Tiny camera step within half a texel snaps to the exact same light-space texel grid.
+        var camSlightlyMoved = new Vintagestory.API.MathTools.Vec3d(100.2, 120.0, 200.25);
+        c.True(LodShadowMapMath.BuildMatrices(overhead, camSlightlyMoved, out var snap2, render, sample),
+            "sub-texel camera move builds valid shadow matrices");
+        c.Near(snap1.X, snap2.X, 1e-6, "sub-texel camera move keeps snapped shadow origin X invariant");
+        c.Near(snap1.Z, snap2.Z, 1e-6, "sub-texel camera move keeps snapped shadow origin Z invariant");
+
+        // Grazing sun below MinSunY cleanly disables the orthographic shadow map.
+        c.True(!LodShadowMapMath.BuildMatrices(new Vintagestory.API.MathTools.Vec3f(1f, 0.01f, 0f), cam, out _, render, sample),
+            "sun below MinSunY gracefully hands off to the coarse height map");
+
+        // Slanted afternoon sun: a ridge 100 blocks toward +X at +40 height projects onto the same UV
+        // as ground at (0, 0, 0) with smaller depth.
+        var slanted = new Vintagestory.API.MathTools.Vec3f(0.9284767f, 0.37139067f, 0f); // (100, 40, 0) normalized
+        c.True(LodShadowMapMath.BuildMatrices(slanted, cam, out _, render, sample),
+            "slanted afternoon sun builds valid shadow matrices");
+        var ridge = LodShadowMapMath.Transform(sample, 100f, 40f, 0f);
+        var valley = LodShadowMapMath.Transform(sample, 0f, 0f, 0f);
+        c.Near(ridge.X, valley.X, 1e-4, "sun-aligned ridge projects onto valley U coordinate");
+        c.Near(ridge.Y, valley.Y, 1e-4, "sun-aligned ridge projects onto valley V coordinate");
+        c.True(ridge.Z < valley.Z, "sunward ridge has smaller depth than shaded valley behind it");
+
+        // Shader files exist, are pure ASCII, and sampler unit 25 is reserved uniquely.
+        string root = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons");
+        string vsh = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaders", "lodshadowmap.vsh"));
+        string fsh = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaders", "lodshadowmap.fsh"));
+        c.True(vsh.All(ch => ch < 128) && fsh.All(ch => ch < 128), "lodshadowmap shaders are pure ASCII (G10)");
+        c.True(LodTerrainSamplerLayout.Bindings.Count(b => b.Name == "vhLodShadowMap") == 1
+                && LodTerrainSamplerLayout.Bindings.Count(b => b.Unit == LodTerrainSamplerLayout.LodShadowMap) == 1,
+            "vhLodShadowMap has its own unique sampler unit in LodTerrainSamplerLayout");
     }
 
     /// <summary>

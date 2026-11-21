@@ -40,6 +40,7 @@ public partial class LodTerrainRenderer
 
     void LoadVanillaShadowShader()
     {
+        LoadLodShadowMapShader();
         if (vanillaShadowPatcher == null || !vanillaShadowPatcher.Installed)
             vanillaShadowOffReason = "shader hook not installed";
         else if (vanillaShadowPatcher.PatchedProgramCount == 0)
@@ -61,6 +62,7 @@ public partial class LodTerrainRenderer
 
     void UnregisterVanillaShadowStage()
     {
+        DisposeLodShadowMap();
         vanillaShadowPatcher?.Dispose();
         vanillaShadowPatcher = null;
     }
@@ -117,6 +119,7 @@ public partial class LodTerrainRenderer
         AssignSamplerUnit(program, "vhFineShadowHeights");
         AssignSamplerUnit(program, "vhCloudShadowBounds");
         AssignSamplerUnit(program, "vhCloudShadowProjection");
+        AssignSamplerUnit(program, "vhLodShadowMap");
 
         if (!VanillaTerrainShadowsEnabled)
         {
@@ -182,12 +185,23 @@ public partial class LodTerrainRenderer
         SetUniform(program, "vhShadowReach", coarse.ReachBlocks);
 
         bool small = terrainOn && SmallShadowsDrawable;
-        SetUniform(program, "vhSmallShadowShare", small ? SmallShadowShare : 0f);
+        bool map3d = terrainOn && LodShadowMapReady;
+        SetUniform(program, "vhSmallShadowShare", (map3d || small) ? SmallShadowShare : 0f);
         LodShadowHeightField.Shape fine = LodShadowHeightField.Fine;
         SetUniform(program, "vhFineShadowWrap", (float)RainWrap(camPos.X, fine.SpanBlocks),
             (float)RainWrap(camPos.Z, fine.SpanBlocks));
         SetUniform(program, "vhFineShadowSpan", (float)fine.SpanBlocks);
         SetUniform(program, "vhFineShadowReach", fine.ReachBlocks);
+        SetUniform(program, "vhLodShadowMapReady", map3d ? 1 : 0);
+        if (map3d)
+        {
+            SetUniformMatrix(program, "vhLodShadowMatrix", lodShadowSampleMatrix);
+            SetUniform(program, "vhLodShadowOffset",
+                (float)(camPos.X - lodShadowCenter.X),
+                (float)(camPos.Y - lodShadowCenter.Y),
+                (float)(camPos.Z - lodShadowCenter.Z));
+            SetUniform(program, "vhLodShadowFade", LodShadowMapMath.FadeStartBlocks, LodShadowMapMath.FadeEndBlocks);
+        }
 
         // Near-caster edge preservation: casters well inside vanilla's drawn chunks and far shadow box
         // keep vanilla's crisp voxel shadow edge; distant hills cast all the way to the player.
@@ -204,6 +218,8 @@ public partial class LodTerrainRenderer
         BindSampler2D(program, "vhFineShadowHeights", small ? fineShadowHeights.TextureId : fallbackTex);
         BindSampler2D(program, "vhCloudShadowBounds", bounds ? weatherBoundsTexture : fallbackTex);
         BindSampler2D(program, "vhCloudShadowProjection", cloudFade ? cloudShadowProjectionTexture : fallbackTex);
+        int depthTex = SafeLodShadowDepthTextureId();
+        if (depthTex != 0) BindSampler2D(program, "vhLodShadowMap", depthTex);
         GL.ActiveTexture((TextureUnit)prevActive);
 
         vanillaShadowOffReason = null;
@@ -243,6 +259,12 @@ public partial class LodTerrainRenderer
     {
         if (program.uniformLocations.TryGetValue(name, out int loc) && loc >= 0)
             GL.Uniform2(loc, x, y);
+    }
+
+    static void SetUniform(ShaderProgramBase program, string name, float x, float y, float z)
+    {
+        if (program.uniformLocations.TryGetValue(name, out int loc) && loc >= 0)
+            GL.Uniform3(loc, x, y, z);
     }
 
     static void SetUniform(ShaderProgramBase program, string name, Vec3f value)
