@@ -75,6 +75,44 @@ public static class TerrainShadowChecks
         c.True(LodTerrainSamplerLayout.Bindings.Count(b => b.Name == "vhLodShadowMap") == 1
                 && LodTerrainSamplerLayout.Bindings.Count(b => b.Unit == LodTerrainSamplerLayout.LodShadowMap) == 1,
             "vhLodShadowMap has its own unique sampler unit in LodTerrainSamplerLayout");
+
+        // Vanilla world shaders bind engine samplers via hardcoded C# property units (chunkopaque:
+        // terrainTex=0, terrainTexLinear=1, shadowMapFar=2, shadowMapNear=3, glow=4, sky=5,
+        // liquidDepth=6). Injected shadow samplers declared inside fogandlight.fsh must never shift
+        // those engine units or collide with them.
+        var chunkOpaqueUnits = new Dictionary<string, int>
+        {
+            ["terrainTex"] = 0,
+            ["terrainTexLinear"] = 1,
+            ["shadowMapFar"] = 2,
+            ["shadowMapNear"] = 3,
+            ["vhCloudShadowBounds"] = 4,
+            ["vhCloudShadowProjection"] = 5,
+            ["vhShadowHeights"] = 6,
+            ["vhFineShadowHeights"] = 7,
+            ["vhLodShadowMap"] = 8,
+            ["glow"] = 9,
+            ["sky"] = 10,
+            ["liquidDepth"] = 11,
+        };
+        VanillaShadowShaderPatcher.AssignNonCollidingSamplerUnits(chunkOpaqueUnits);
+        c.Eq(0, chunkOpaqueUnits["terrainTex"], "chunkopaque terrainTex keeps engine unit 0");
+        c.Eq(1, chunkOpaqueUnits["terrainTexLinear"], "chunkopaque terrainTexLinear keeps engine unit 1");
+        c.Eq(2, chunkOpaqueUnits["shadowMapFar"], "chunkopaque shadowMapFar keeps engine unit 2");
+        c.Eq(3, chunkOpaqueUnits["shadowMapNear"], "chunkopaque shadowMapNear keeps engine unit 3");
+        c.Eq(4, chunkOpaqueUnits["glow"], "chunkopaque glow restores engine unit 4");
+        c.Eq(5, chunkOpaqueUnits["sky"], "chunkopaque sky restores engine unit 5");
+        c.Eq(6, chunkOpaqueUnits["liquidDepth"], "chunkopaque liquidDepth restores engine unit 6");
+        var usedUnits = new HashSet<int>();
+        foreach (string name in VanillaShadowShaderPatcher.InjectedSamplerNames)
+        {
+            int u = chunkOpaqueUnits[name];
+            c.True(u >= VanillaShadowShaderPatcher.InjectedSamplerUnitBase && u < 16,
+                $"injected sampler {name} lands on dedicated high unit {u} (10..15)");
+            c.True(usedUnits.Add(u), $"injected sampler {name} unit {u} is unique");
+        }
+        c.True(chunkOpaqueUnits.Values.Distinct().Count() == chunkOpaqueUnits.Count,
+            "every engine and injected sampler on chunkopaque has a distinct texture unit");
     }
 
     /// <summary>

@@ -83,10 +83,15 @@ public partial class LodTerrainRenderer
         return Math.Clamp(strength, 0f, 1f);
     }
 
+    bool SeamBandOwnsPixels => blendPipelineEnabled && readinessMaskActive && readinessMask != null
+        && seamFieldActive && seamField != null && seamFieldTexture != null;
+
     /// <summary>
     /// Extra per-pixel cloud shadow strength on vanilla world geometry after accounting for how
     /// much the game's local weather ambient is already dimming the scene (<see cref="localWeatherDim"/>).
-    /// Matches cached LOD terrain at <c>vhSteady == 0</c>.
+    /// Matches cached LOD terrain at <c>vhSteady == 0</c>: applies <see cref="FarCloudShadows.SeamFade"/>
+    /// only when the seam band actually owns pixels (so <c>bandWeight == 1</c> at the edge on LOD);
+    /// when the seam band is off (<c>bandWeight == 0</c> on LOD), keeps full cloud shadow depth on both sides.
     /// </summary>
     internal float VanillaCloudShadowStrength(Vec3f sun)
     {
@@ -95,7 +100,7 @@ public partial class LodTerrainRenderer
         if (remaining <= 0f) return 0f;
         float sunFade = SmoothStep(0f, 0.15f, sun.Y)
             * SmoothStep(0.15f, 0.5f, Math.Max(0f, capi.World.Calendar.DayLightStrength));
-        float seamKeep = 1f - Math.Clamp(FarCloudShadows.SeamFade, 0f, 1f);
+        float seamKeep = SeamBandOwnsPixels ? 1f - Math.Clamp(FarCloudShadows.SeamFade, 0f, 1f) : 1f;
         return Math.Clamp(remaining * sunFade * seamKeep, 0f, 1f);
     }
 

@@ -18,7 +18,7 @@ internal static class LodShadowMapMath
     internal const double RecentreBlocks = 56.0;
     internal const float SunDotThreshold = 0.999995f;
     internal const float MinSunY = 0.03f;
-    internal const long DirtyRefreshIntervalMs = 250;
+    internal const long DirtyRefreshIntervalMs = 500;
 
     /// <summary>
     /// Builds texel-snapped orthographic light matrices for sun direction <paramref name="sunDir"/>

@@ -54,6 +54,47 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         "standard",
     ];
 
+    internal const int InjectedSamplerUnitBase = 10;
+
+    internal static readonly string[] InjectedSamplerNames =
+    [
+        "vhCloudShadowBounds",
+        "vhCloudShadowProjection",
+        "vhShadowHeights",
+        "vhFineShadowHeights",
+        "vhLodShadowMap",
+    ];
+
+    internal static bool IsInjectedSampler(string name) =>
+        Array.IndexOf(InjectedSamplerNames, name) >= 0;
+
+    /// <summary>
+    /// Restores all engine samplers in <paramref name="textureLocations"/> to their exact unpatched
+    /// sequential texture units (0, 1, 2, ...) so C# property setters with hardcoded units (such as
+    /// <c>ShaderProgramChunkopaque.LiquidDepth2D</c> on unit 6, <c>Sky2D</c> on unit 5 and
+    /// <c>Glow2D</c> on unit 4) never collide with or overwrite our injected shadow samplers.
+    /// Places our injected samplers on dedicated high units starting at
+    /// <see cref="InjectedSamplerUnitBase"/> (10..14).
+    /// </summary>
+    internal static void AssignNonCollidingSamplerUnits(Dictionary<string, int> textureLocations)
+    {
+        List<KeyValuePair<string, int>> engineSamplers = new();
+        foreach (KeyValuePair<string, int> pair in textureLocations)
+        {
+            if (!IsInjectedSampler(pair.Key))
+                engineSamplers.Add(pair);
+        }
+        engineSamplers.Sort((a, b) => a.Value.CompareTo(b.Value));
+
+        textureLocations.Clear();
+        for (int i = 0; i < engineSamplers.Count; i++)
+            textureLocations[engineSamplers[i].Key] = i;
+
+        int nextUnit = Math.Max(InjectedSamplerUnitBase, engineSamplers.Count);
+        for (int i = 0; i < InjectedSamplerNames.Length; i++)
+            textureLocations[InjectedSamplerNames[i]] = nextUnit + i;
+    }
+
     internal static bool IsShadowTarget(string? passName) => passName switch
     {
         "chunkopaque" => true,
@@ -188,6 +229,7 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         if (result && !program.LoadError && program.ProgramId > 0
             && program.HasUniform("vhVanillaShadowsOn"))
         {
+            AssignNonCollidingSamplerUnits(program.textureLocations);
             activeByKey[key] = program.ProgramId;
             activeProgramIds.Add(program.ProgramId);
             return;
