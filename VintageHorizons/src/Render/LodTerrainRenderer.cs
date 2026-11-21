@@ -641,6 +641,7 @@ public partial class LodTerrainRenderer : IRenderer
     /// </summary>
     readonly Vec3f steadyAmbient = new();
     float steadyShadowIntensity;
+    float localWeatherDim;
 
     /// <summary>
     /// Distance haze (dev.20; owner: "a haze effect to LOD that increases with distance, so things in
@@ -5950,6 +5951,7 @@ public partial class LodTerrainRenderer : IRenderer
         PrepareWeatherGround();
         // Distant terrain's light without the player's own weather (dev.19), once a frame.
         LodSteadyFogColour.SteadyAmbient(capi.Ambient.Base, capi.Ambient.CurrentModifiers, steadyAmbient);
+        localWeatherDim = LodSteadyFogColour.LocalWeatherDimming(capi.Ambient.Base, capi.Ambient.CurrentModifiers);
         LodSteadyFogColour.Blend(capi.Ambient.Base, capi.Ambient.CurrentModifiers, LodSteadyFogColour.LocalShare, hazeColour);
         hazeRgb.Set(hazeColour.X, hazeColour.Y, hazeColour.Z);
         steadyShadowIntensity = LodSteadyFogColour.SteadyShadowIntensity(capi.World.Calendar.SunPosition.Y,
@@ -6460,6 +6462,8 @@ public partial class LodTerrainRenderer : IRenderer
         // span place the repeating texture in the world without large coordinates in the shader.
         bool terrainShadows = TerrainShadowsDrawable;
         prog.Uniform("vhTerrainShadowStrength", terrainShadows ? TerrainShadowStrength : 0f);
+        prog.Uniform("vhSeamTerrainShadow", terrainShadows
+            ? SeamTerrainShadow(capi.World.Calendar.SunPositionNormalized) : 0f);
         if (terrainShadows)
         {
             LodShadowHeightField.Shape coarse = LodShadowHeightField.Coarse;
@@ -6504,6 +6508,7 @@ public partial class LodTerrainRenderer : IRenderer
             prog.Uniform("vhCloudShadowSeamFade", VintageHorizons.Render.FarCloudShadows.SeamFade);
             prog.Uniform("vhCloudPlayerCover", VintageHorizons.Render.RainClouds.Installed
                 ? VintageHorizons.Render.RainClouds.PlayerCover : 0f);
+            prog.Uniform("vhLocalWeatherDim", localWeatherDim);
         }
         ApplyWeatherGround(prog);
 

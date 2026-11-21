@@ -1,0 +1,505 @@
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using HarmonyLib;
+using Vintagestory.API.Client;
+using Vintagestory.API.Common;
+using Vintagestory.Client.NoObf;
+
+namespace VintageHorizons.Render;
+
+/// <summary>
+/// Injects distant terrain shadows and projected cloud shadows directly into Vintage Story's
+/// world shaders (ground, topsoil, glass, water, entities and block objects) at shader load time.
+///
+/// Running inside <c>getBrightnessFromShadowMap()</c> combines vanilla's shadow maps, distant hill
+/// shadows and cloud shadows with <c>min()</c> before face shading, block-light override, daylight
+/// boost and atmospheric fog -- matching cached LOD terrain's exact lighting order and eliminating
+/// post-pass double-darkening, darkened fog and coarse height-map cave guesses.
+///
+/// Every shader rewrite is pure in-memory ASCII GLSL with fail-open compile recovery: if any
+/// patched program fails to compile or link, its original source is restored and compiled untouched.
+/// </summary>
+internal sealed class VanillaShadowShaderPatcher : IDisposable
+{
+    internal const string HarmonyId = "dodenslandscapes.vanillashadows";
+
+    static VanillaShadowShaderPatcher? active;
+
+    readonly Harmony harmony = new(HarmonyId);
+    readonly List<MethodBase> patchedMethods = new();
+    readonly HashSet<int> activeProgramIds = new();
+    readonly Dictionary<(string PassName, bool Oit), int> activeByKey = new();
+    readonly HashSet<string> failedPasses = new(StringComparer.Ordinal);
+    readonly ConditionalWeakTable<ShaderProgram, OriginalSources> pendingOriginals = new();
+
+    Action<ShaderProgramBase>? onShaderUse;
+    ILogger? logger;
+    bool installed;
+    bool recovering;
+
+    sealed class OriginalSources(string vertexCode, string fragmentCode)
+    {
+        public string VertexCode { get; } = vertexCode;
+        public string FragmentCode { get; } = fragmentCode;
+    }
+
+    internal static readonly string[] TargetPrograms =
+    [
+        "chunkopaque",
+        "chunktopsoil",
+        "chunktransparent",
+        "chunkliquid",
+        "entityanimated",
+        "instanced",
+        "standard",
+    ];
+
+    internal static bool IsShadowTarget(string? passName) => passName switch
+    {
+        "chunkopaque" => true,
+        "chunktopsoil" => true,
+        "chunktransparent" => true,
+        "chunkliquid" => true,
+        "entityanimated" => true,
+        "instanced" => true,
+        "standard" => true,
+        _ => false,
+    };
+
+    internal int PatchedProgramCount => activeProgramIds.Count;
+    internal int FailedPassCount => failedPasses.Count;
+    internal bool Installed => installed;
+
+    internal bool Install(ILogger log, Action<ShaderProgramBase> bindCallback)
+    {
+        if (installed) return true;
+        logger = log;
+        onShaderUse = bindCallback;
+
+        if (Interlocked.CompareExchange(ref active, this, null) != null)
+        {
+            logger.Warning("[Landscapes] a second vanilla shadow shader patcher was already active.");
+            return false;
+        }
+
+        MethodInfo? loadProgram = AccessTools.DeclaredMethod(
+            typeof(ShaderRegistry), "LoadShaderProgram", [typeof(ShaderProgram), typeof(bool)]);
+        MethodInfo? compileProgram = AccessTools.DeclaredMethod(
+            typeof(ShaderProgram), nameof(ShaderProgram.Compile));
+        MethodInfo? useProgram = AccessTools.DeclaredMethod(
+            typeof(ShaderProgramBase), nameof(ShaderProgramBase.Use));
+
+        MethodInfo? afterLoad = AccessTools.DeclaredMethod(
+            typeof(VanillaShadowShaderPatcher), nameof(AfterLoadShaderProgram));
+        MethodInfo? afterCompile = AccessTools.DeclaredMethod(
+            typeof(VanillaShadowShaderPatcher), nameof(AfterCompileProgram));
+        MethodInfo? afterUse = AccessTools.DeclaredMethod(
+            typeof(VanillaShadowShaderPatcher), nameof(AfterShaderUse));
+
+        if (loadProgram == null || compileProgram == null || useProgram == null
+            || afterLoad == null || afterCompile == null || afterUse == null)
+        {
+            Interlocked.CompareExchange(ref active, null, this);
+            logger.Warning("[Landscapes] could not locate engine shader hooks for unified vanilla shadows; vanilla shaders stay unchanged.");
+            return false;
+        }
+
+        try
+        {
+            harmony.Patch(loadProgram, postfix: new HarmonyMethod(afterLoad));
+            patchedMethods.Add(loadProgram);
+            harmony.Patch(compileProgram, postfix: new HarmonyMethod(afterCompile));
+            patchedMethods.Add(compileProgram);
+            harmony.Patch(useProgram, postfix: new HarmonyMethod(afterUse));
+            patchedMethods.Add(useProgram);
+            installed = true;
+            return true;
+        }
+        catch (Exception e)
+        {
+            UnpatchAll();
+            Interlocked.CompareExchange(ref active, null, this);
+            logger.Warning("[Landscapes] could not install unified vanilla shadow hooks: {0}", e.Message);
+            return false;
+        }
+    }
+
+    static void AfterLoadShaderProgram(ShaderProgram program)
+    {
+        Volatile.Read(ref active)?.OnLoadShaderProgram(program);
+    }
+
+    static void AfterCompileProgram(ShaderProgram __instance, ref bool __result)
+    {
+        Volatile.Read(ref active)?.OnAfterCompile(__instance, ref __result);
+    }
+
+    static void AfterShaderUse(ShaderProgramBase __instance)
+    {
+        Volatile.Read(ref active)?.OnAfterShaderUse(__instance);
+    }
+
+    void OnLoadShaderProgram(ShaderProgram program)
+    {
+        if (recovering || program == null) return;
+        string? passName = program.PassName;
+        if (!IsShadowTarget(passName) || failedPasses.Contains(passName!)) return;
+        if (!string.IsNullOrEmpty(program.AssetDomain)
+            && !string.Equals(program.AssetDomain, "game", StringComparison.OrdinalIgnoreCase))
+            return;
+        if (program.VertexShader == null || program.FragmentShader == null) return;
+        if (!program.includes.Contains("fogandlight.fsh")
+            || !program.includes.Contains("fogandlight.vsh")
+            || !program.includes.Contains("shadowcoords.vsh"))
+            return;
+
+        string originalVert = program.VertexShader.Code;
+        string originalFrag = program.FragmentShader.Code;
+        if (!TryPatchVertex(originalVert, out string patchedVert, out string vertReason))
+        {
+            FailPass(passName!, "vertex anchor missing: " + vertReason);
+            return;
+        }
+        if (!TryPatchFragment(originalFrag, out string patchedFrag, out string fragReason))
+        {
+            FailPass(passName!, "fragment anchor missing: " + fragReason);
+            return;
+        }
+
+        pendingOriginals.Remove(program);
+        pendingOriginals.Add(program, new OriginalSources(originalVert, originalFrag));
+        program.VertexShader.Code = patchedVert;
+        program.FragmentShader.Code = patchedFrag;
+    }
+
+    void OnAfterCompile(ShaderProgram program, ref bool result)
+    {
+        if (recovering || program == null) return;
+        if (!pendingOriginals.TryGetValue(program, out OriginalSources? originals)) return;
+        pendingOriginals.Remove(program);
+
+        string passName = program.PassName ?? "unknown";
+        var key = (passName, program.Oit);
+        if (activeByKey.TryGetValue(key, out int previousId))
+        {
+            activeProgramIds.Remove(previousId);
+            activeByKey.Remove(key);
+        }
+        if (result && !program.LoadError && program.ProgramId > 0
+            && program.HasUniform("vhVanillaShadowsOn"))
+        {
+            activeByKey[key] = program.ProgramId;
+            activeProgramIds.Add(program.ProgramId);
+            return;
+        }
+
+        // Fail open: restore untouched vanilla shader code and recompile cleanly.
+        FailPass(passName, "injected shader failed to compile; restored vanilla shader");
+        recovering = true;
+        try
+        {
+            program.LoadError = false;
+            program.VertexShader.Code = originals.VertexCode;
+            program.FragmentShader.Code = originals.FragmentCode;
+            program.uniformLocations.Clear();
+            program.textureLocations.Clear();
+            result = program.Compile();
+        }
+        finally
+        {
+            recovering = false;
+        }
+    }
+
+    void OnAfterShaderUse(ShaderProgramBase program)
+    {
+        if (program == null || !activeProgramIds.Contains(program.ProgramId)) return;
+        try
+        {
+            onShaderUse?.Invoke(program);
+        }
+        catch (Exception e)
+        {
+            activeProgramIds.Remove(program.ProgramId);
+            FailPass(program.PassName ?? "unknown", "uniform bind failed: " + e.Message);
+        }
+    }
+
+    void FailPass(string passName, string reason)
+    {
+        if (!failedPasses.Add(passName)) return;
+        try
+        {
+            logger?.Warning("[Landscapes] vanilla shadow injection skipped '{0}' ({1}).", passName, reason);
+        }
+        catch
+        {
+        }
+    }
+
+    public void Dispose()
+    {
+        Interlocked.CompareExchange(ref active, null, this);
+        activeProgramIds.Clear();
+        activeByKey.Clear();
+        if (!installed) return;
+        try
+        {
+            UnpatchAll();
+        }
+        catch (Exception e)
+        {
+            try { logger?.Warning("[Landscapes] vanilla shadow hook cleanup failed: {0}", e.Message); }
+            catch { }
+        }
+        installed = false;
+    }
+
+    void UnpatchAll()
+    {
+        foreach (MethodBase method in patchedMethods)
+            harmony.Unpatch(method, HarmonyPatchType.All, HarmonyId);
+        patchedMethods.Clear();
+    }
+
+    // ---- Pure GLSL rewriters (testable offline without OpenGL) ----
+
+    const string VertexCoordsAnchor = "void calcShadowMapCoords(mat4 modelviewMat, vec4 worldPos) {";
+    const string VertexApplyLightAnchor = "vec4 applyLight(vec3 ambientColor, vec4 lightColor, int renderFlags, vec4 worldPos) {";
+    const string VertexNoPointLightAnchor = "rgba.a = 1;";
+    const string VertexPointLightAnchor = "rgba *= bMax / ((rgba.r + rgba.g + rgba.b) / 3);";
+
+    const string VertexDecls =
+        "\nout vec3 vhWorldPos;\n"
+        + "out float vhSkyLight;\n"
+        + "#if SHADOWQUALITY == 0\n"
+        + "out float vhBlockBright;\n"
+        + "#endif\n";
+
+    const string FragmentShadowFnAnchor = "float getBrightnessFromShadowMap() {";
+    const string FragmentNormalFnAnchor = "float getBrightnessFromNormal(";
+    const string FragmentBlockBrightAnchor = "b = clamp(b + blockBrightness, 0, 1);";
+    const string FragmentNoShadowReturnAnchor = "return 1.0;";
+    const string FragmentApplyNormalAnchor = "vec4 applyFogAndShadowWithNormal(";
+    const string FragmentApplyBrightAnchor = "vec4 applyFogAndShadowFromBrightness(";
+    const string FragmentApplyFogLine = "vec4 outcolor = applyFog(rgbaPixel, fogAmount);";
+
+    const string FragmentHelpers =
+        "\nin vec3 vhWorldPos;\n"
+        + "in float vhSkyLight;\n"
+        + "#if SHADOWQUALITY == 0\n"
+        + "in float vhBlockBright;\n"
+        + "#endif\n"
+        + "uniform int vhVanillaShadowsOn;\n"
+        + "uniform float vhCameraY;\n"
+        + "uniform vec3 vhSunPos;\n"
+        + "uniform float vhDirectShadow;\n"
+        + "uniform int vhCloudFadeOn;\n"
+        + "uniform float vhCloudShadowStrength;\n"
+        + "uniform sampler2D vhCloudShadowBounds;\n"
+        + "uniform int vhCloudShadowBoundsReady;\n"
+        + "uniform sampler2D vhCloudShadowProjection;\n"
+        + "uniform vec4 vhCloudProjection;\n"
+        + "uniform vec2 vhCloudOrigin;\n"
+        + "uniform float vhCloudLevel;\n"
+        + "uniform float vhCloudTileSize;\n"
+        + "uniform sampler2D vhShadowHeights;\n"
+        + "uniform vec2 vhShadowWrap;\n"
+        + "uniform float vhShadowSpan;\n"
+        + "uniform float vhShadowReach;\n"
+        + "uniform sampler2D vhFineShadowHeights;\n"
+        + "uniform float vhSmallShadowShare;\n"
+        + "uniform vec2 vhFineShadowWrap;\n"
+        + "uniform float vhFineShadowSpan;\n"
+        + "uniform float vhFineShadowReach;\n"
+        + "uniform float vhVanillaCastReach;\n"
+        + "uniform mat4 vhVanillaShadowMatrix;\n"
+        + "uniform int vhShadowSplitDebug;\n"
+        + "float vhDbgVanilla = 0.0;\n"
+        + "float vhDbgHill = 0.0;\n"
+        + "float vhDbgCloud = 0.0;\n"
+        + "\n"
+        + "float vhApplyWorldShadows(float b, float vhVanillaCov) {\n"
+        + "    if (vhVanillaShadowsOn == 0) return b;\n"
+        + "    if (vhShadowSplitDebug == 1) vhDbgVanilla = clamp((1.0 - b) * 2.0, 0.0, 1.0);\n"
+        + "    float vhOpenSky = smoothstep(0.05, 0.25, vhSkyLight);\n"
+        + "    if (vhOpenSky <= 0.0) return b;\n"
+        + "    float vhYLevel = vhCameraY + vhWorldPos.y;\n"
+        + "    float vhSunCloudBlocked = 0.0;\n"
+        + "    if (vhCloudFadeOn == 1) {\n"
+        + "        vec2 vhCloudHeights = vhCloudShadowBoundsReady == 1\n"
+        + "            ? texelFetch(vhCloudShadowBounds, ivec2(0), 0).xy : vec2(-1.25, 11.0);\n"
+        + "        vec2 vhCloudPosition = (vhWorldPos.xz - vhCloudOrigin) / vhCloudTileSize;\n"
+        + "        float vhCloudReceiver = (vhYLevel - vhCloudLevel) / vhCloudTileSize;\n"
+        + "        if (vhCloudHeights.x < vhCloudHeights.y && vhCloudReceiver < vhCloudHeights.y\n"
+        + "            && vhCloudProjection.z > 0.0 && vhCloudReceiver <= vhCloudHeights.x) {\n"
+        + "            vec2 vhCloudAtReference = vhCloudPosition\n"
+        + "                + (min(-1.25, vhCloudHeights.x) - vhCloudReceiver) * vhCloudProjection.xy;\n"
+        + "            vec2 vhCloudUv = (vhCloudAtReference + vhCloudProjection.w) * vhCloudProjection.z;\n"
+        + "            if (all(greaterThanEqual(vhCloudUv, vec2(0.0))) && all(lessThan(vhCloudUv, vec2(1.0))))\n"
+        + "                vhSunCloudBlocked = textureLod(vhCloudShadowProjection, vhCloudUv, 0.0).r;\n"
+        + "        }\n"
+        + "        if (vhCloudShadowStrength > 0.0 && vhSunCloudBlocked > 0.0) {\n"
+        + "            float vhCloudDark = vhCloudShadowStrength * vhSunCloudBlocked * vhOpenSky;\n"
+        + "            b = min(b, 1.0 - vhCloudDark);\n"
+        + "            if (vhShadowSplitDebug == 1) vhDbgCloud = clamp(vhCloudDark * 2.0, 0.0, 1.0);\n"
+        + "        }\n"
+        + "    }\n"
+        + "    if (vhDirectShadow > 0.0 && vhSunPos.y > 0.003) {\n"
+        + "        float vhSunFlat = length(vhSunPos.xz);\n"
+        + "        float vhFromCamera = length(vhWorldPos.xz);\n"
+        + "        float vhShadowFade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, vhFromCamera);\n"
+        + "        float vhDirect = vhDirectShadow * (1.0 - vhSunCloudBlocked) * vhOpenSky;\n"
+        + "        if (vhSunFlat > 0.001 && vhFromCamera < vhShadowReach && vhDirect * vhShadowFade > 0.0\n"
+        + "            && (vhShadowSplitDebug == 1 || 1.0 - vhDirect * vhShadowFade < b)) {\n"
+        + "            vec2 vhSunDir = vhSunPos.xz / vhSunFlat;\n"
+        + "            float vhSunRise = vhSunPos.y / vhSunFlat;\n"
+        + "            float vhReachSq = vhShadowReach * vhShadowReach;\n"
+        + "            bool vhCheckGame = vhVanillaCov > 0.0 && vhVanillaCastReach > 0.0;\n"
+        + "            float vhCastReachSq = vhVanillaCastReach * vhVanillaCastReach;\n"
+        + "            float vhShadowed = 0.0;\n"
+        + "            float vhAlong = 12.0;\n"
+        + "            for (int vhStep = 0; vhStep < 12; vhStep++) {\n"
+        + "                vec2 vhAt = vhWorldPos.xz + vhSunDir * vhAlong;\n"
+        + "                if (dot(vhAt, vhAt) > vhReachSq) break;\n"
+        + "                float vhLand = texture(vhShadowHeights, (vhAt + vhShadowWrap) / vhShadowSpan).r * 4096.0;\n"
+        + "                float vhRay = vhYLevel + 1.5 + vhSunRise * vhAlong;\n"
+        + "                float vhBlock = clamp((vhLand - vhRay) / 6.0, 0.0, 1.0);\n"
+        + "                if (vhBlock > 0.0) {\n"
+        + "                    float vhGame = 0.0;\n"
+        + "                    if (vhCheckGame && dot(vhAt, vhAt) < vhCastReachSq) {\n"
+        + "                        vec4 vhMap = vhVanillaShadowMatrix * vec4(vhAt.x, vhLand - 1.0 - vhCameraY, vhAt.y, 1.0);\n"
+        + "                        if (all(greaterThanEqual(vhMap.xy, vec2(0.03))) && all(lessThanEqual(vhMap.xy, vec2(0.97))) && vhMap.z < 0.98)\n"
+        + "                            vhGame = vhVanillaCov;\n"
+        + "                    }\n"
+        + "                    vhShadowed = max(vhShadowed, vhBlock * (1.0 - vhGame));\n"
+        + "                    if (vhShadowed >= 1.0) break;\n"
+        + "                }\n"
+        + "                vhAlong *= 1.45;\n"
+        + "            }\n"
+        + "            float vhFineShare = vhSmallShadowShare * (1.0 - vhVanillaCov);\n"
+        + "            if (vhFineShare > vhShadowed && vhFromCamera < vhFineShadowReach) {\n"
+        + "                float vhFineReachSq = vhFineShadowReach * vhFineShadowReach;\n"
+        + "                float vhSmall = 0.0;\n"
+        + "                float vhNear = 2.0;\n"
+        + "                for (int vhFineStep = 0; vhFineStep < 8; vhFineStep++) {\n"
+        + "                    vec2 vhAt = vhWorldPos.xz + vhSunDir * vhNear;\n"
+        + "                    if (dot(vhAt, vhAt) > vhFineReachSq) break;\n"
+        + "                    float vhLand = texture(vhFineShadowHeights, (vhAt + vhFineShadowWrap) / vhFineShadowSpan).r * 4096.0;\n"
+        + "                    float vhRay = vhYLevel + 0.6 + vhSunRise * vhNear;\n"
+        + "                    vhSmall = max(vhSmall, clamp((vhLand - vhRay) / 2.0, 0.0, 1.0));\n"
+        + "                    if (vhSmall >= 1.0) break;\n"
+        + "                    vhNear *= 1.55;\n"
+        + "                }\n"
+        + "                vhShadowed = max(vhShadowed, vhSmall * vhFineShare\n"
+        + "                    * (1.0 - smoothstep(0.85 * vhFineShadowReach, vhFineShadowReach, vhFromCamera)));\n"
+        + "            }\n"
+        + "            float vhHillDark = vhDirect * vhShadowed * vhShadowFade;\n"
+        + "            b = min(b, 1.0 - vhHillDark);\n"
+        + "            if (vhShadowSplitDebug == 1) vhDbgHill = clamp(vhHillDark * 2.0, 0.0, 1.0);\n"
+        + "        }\n"
+        + "    }\n"
+        + "    return b;\n"
+        + "}\n"
+        + "\n"
+        + "vec3 vhApplyShadowDebug(vec3 col) {\n"
+        + "    float m = max(vhDbgVanilla, max(vhDbgHill, vhDbgCloud));\n"
+        + "    if (m <= 0.01) return col;\n"
+        + "    vec3 tint = vec3(vhDbgHill, vhDbgCloud, vhDbgVanilla) / max(vhDbgHill + vhDbgCloud + vhDbgVanilla, 0.001);\n"
+        + "    return mix(col, tint, clamp(m * 0.65, 0.0, 0.65));\n"
+        + "}\n\n";
+
+    internal static bool TryPatchVertex(string source, out string patched, out string reason)
+    {
+        patched = source;
+        reason = "";
+        int coordsAt = source.IndexOf(VertexCoordsAnchor, StringComparison.Ordinal);
+        if (coordsAt < 0) { reason = "calcShadowMapCoords"; return false; }
+
+        int applyAt = source.IndexOf(VertexApplyLightAnchor, StringComparison.Ordinal);
+        if (applyAt < 0) { reason = "applyLight"; return false; }
+
+        int noPtAt = source.IndexOf(VertexNoPointLightAnchor, StringComparison.Ordinal);
+        if (noPtAt < 0) { reason = "applyLightWithoutPointLight"; return false; }
+
+        int ptAt = source.IndexOf(VertexPointLightAnchor, applyAt, StringComparison.Ordinal);
+        if (ptAt < 0) { reason = "applyLight bMax"; return false; }
+
+        string s = source;
+        s = ReplaceOnce(s, VertexCoordsAnchor,
+            VertexDecls + VertexCoordsAnchor + "\n\tvhWorldPos = worldPos.xyz;\n");
+        s = ReplaceOnce(s, VertexApplyLightAnchor,
+            VertexApplyLightAnchor + "\n\tvhSkyLight = lightColor.a;\n");
+        s = ReplaceOnce(s, VertexNoPointLightAnchor,
+            "#if SHADOWQUALITY == 0\n\tvhBlockBright = clamp(max(bGlow, bBlock) - bSun * 0.5, 0.0, 1.0);\n#endif\n\t"
+            + VertexNoPointLightAnchor);
+        s = ReplaceOnce(s, VertexPointLightAnchor,
+            "#if SHADOWQUALITY == 0\n\tvhBlockBright = clamp(max(bGlow, max(bPoint, bBlock)) - bSun * 0.5, 0.0, 1.0);\n#endif\n\t"
+            + VertexPointLightAnchor);
+
+        patched = s;
+        return true;
+    }
+
+    internal static bool TryPatchFragment(string source, out string patched, out string reason)
+    {
+        patched = source;
+        reason = "";
+        int fnStart = source.IndexOf(FragmentShadowFnAnchor, StringComparison.Ordinal);
+        if (fnStart < 0) { reason = "getBrightnessFromShadowMap"; return false; }
+        int fnEnd = source.IndexOf(FragmentNormalFnAnchor, fnStart, StringComparison.Ordinal);
+        if (fnEnd < 0) { reason = "getBrightnessFromNormal"; return false; }
+
+        string fnBody = source[fnStart..fnEnd];
+        if (!fnBody.Contains(FragmentBlockBrightAnchor, StringComparison.Ordinal))
+        {
+            reason = "blockBrightness clamp";
+            return false;
+        }
+        if (!fnBody.Contains(FragmentNoShadowReturnAnchor, StringComparison.Ordinal))
+        {
+            reason = "SHADOWQUALITY == 0 return";
+            return false;
+        }
+
+        string patchedFnBody = ReplaceOnce(fnBody, FragmentBlockBrightAnchor,
+            "#if SHADOWQUALITY > 1\n"
+            + "\tfloat vhVanillaCov = clamp(shadowCoordsFar.w + shadowCoordsNear.w, 0.0, 1.0);\n"
+            + "\t#else\n"
+            + "\tfloat vhVanillaCov = clamp(shadowCoordsFar.w, 0.0, 1.0);\n"
+            + "\t#endif\n"
+            + "\tb = vhApplyWorldShadows(b, vhVanillaCov);\n"
+            + "\t" + FragmentBlockBrightAnchor);
+
+        int lastReturn = patchedFnBody.LastIndexOf(FragmentNoShadowReturnAnchor, StringComparison.Ordinal);
+        patchedFnBody = patchedFnBody[..lastReturn]
+            + "#if SHADOWQUALITY == 0\n\treturn clamp(vhApplyWorldShadows(1.0, 0.0) + vhBlockBright, 0.0, 1.0);\n\t#else\n\treturn 1.0;\n\t#endif"
+            + patchedFnBody[(lastReturn + FragmentNoShadowReturnAnchor.Length)..];
+
+        string s = source[..fnStart] + FragmentHelpers + patchedFnBody + source[fnEnd..];
+
+        // Optional shadowsplit debug tint in applyFogAndShadowWithNormal and applyFogAndShadowFromBrightness.
+        s = InjectDebugAfterAnchor(s, FragmentApplyNormalAnchor);
+        s = InjectDebugAfterAnchor(s, FragmentApplyBrightAnchor);
+
+        patched = s;
+        return true;
+    }
+
+    static string InjectDebugAfterAnchor(string source, string fnAnchor)
+    {
+        int start = source.IndexOf(fnAnchor, StringComparison.Ordinal);
+        if (start < 0) return source;
+        int fogAt = source.IndexOf(FragmentApplyFogLine, start, StringComparison.Ordinal);
+        if (fogAt < 0 || fogAt - start > 600) return source;
+        return source[..fogAt]
+            + "if (vhShadowSplitDebug == 1) rgbaPixel.rgb = vhApplyShadowDebug(rgbaPixel.rgb);\n\t"
+            + source[fogAt..];
+    }
+
+    static string ReplaceOnce(string source, string target, string replacement)
+    {
+        int at = source.IndexOf(target, StringComparison.Ordinal);
+        return at < 0 ? source : source[..at] + replacement + source[(at + target.Length)..];
+    }
+}

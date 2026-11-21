@@ -106,6 +106,68 @@ internal static class LodSteadyFogColour
     }
 
     /// <summary>
+    /// How much the weather modifiers where the player stands ("weather" and "desertstorm") dim the
+    /// game's ambient brightness relative to the steady ambient without them, 0-1. Excludes
+    /// "blackfogincaves" and "lightningambient" so caves or lightning do not alter outdoor cloud
+    /// shadows. Used to keep per-pixel cloud shadows on vanilla ground and at the seam from
+    /// double-darkening when the game has already dimmed the local sky for overcast or storm weather.
+    /// </summary>
+    internal static float LocalWeatherDimming(AmbientModifier baseModifier,
+        IEnumerable<KeyValuePair<string, AmbientModifier>> modifiers)
+    {
+        float[] baseColour = baseModifier.AmbientColor.Value;
+        float sr = baseColour[0], sg = baseColour[1], sb = baseColour[2];
+        float wr = sr, wg = sg, wb = sb;
+        float sScene = baseModifier.SceneBrightness.Value;
+        float wScene = sScene;
+        foreach (KeyValuePair<string, AmbientModifier> pair in modifiers)
+        {
+            AmbientModifier modifier = pair.Value;
+            if (modifier == null) continue;
+            bool local = IsLocal(pair.Key);
+            bool weather = pair.Key is "weather" or "desertstorm";
+            if (local && !weather) continue;
+            if (modifier.AmbientColor != null && modifier.AmbientColor.Value is { Length: >= 3 } colour)
+            {
+                float w = modifier.AmbientColor.Weight;
+                wr = w * colour[0] + (1f - w) * wr;
+                wg = w * colour[1] + (1f - w) * wg;
+                wb = w * colour[2] + (1f - w) * wb;
+                if (!local)
+                {
+                    sr = w * colour[0] + (1f - w) * sr;
+                    sg = w * colour[1] + (1f - w) * sg;
+                    sb = w * colour[2] + (1f - w) * sb;
+                }
+            }
+            if (modifier.SceneBrightness != null)
+            {
+                float w = modifier.SceneBrightness.Weight;
+                wScene = w * modifier.SceneBrightness.Value + (1f - w) * wScene;
+                if (!local)
+                    sScene = w * modifier.SceneBrightness.Value + (1f - w) * sScene;
+            }
+        }
+        float steadyLuma = (sr + sg + sb) * sScene / 3f;
+        float weatherLuma = (wr + wg + wb) * wScene / 3f;
+        if (steadyLuma <= 0.001f) return 0f;
+        return 1f - Math.Clamp(weatherLuma / steadyLuma, 0f, 1f);
+    }
+
+    /// <summary>
+    /// The extra cloud shadow depth needed on top of <paramref name="localWeatherDim"/> so that
+    /// <c>(1 - localWeatherDim) * (1 - remaining) == 1 - fullDepth</c>, or 0 when local ambient
+    /// dimming already reaches or exceeds <paramref name="fullDepth"/>.
+    /// </summary>
+    internal static float RemainingCloudDepth(float fullDepth, float localWeatherDim)
+    {
+        float depth = Math.Clamp(fullDepth, 0f, 1f);
+        float dim = Math.Clamp(localWeatherDim, 0f, 0.99f);
+        if (depth <= dim) return 0f;
+        return Math.Clamp((depth - dim) / (1f - dim), 0f, 1f);
+    }
+
+    /// <summary>
     /// The game's drop-shadow intensity from the sun and moon alone (SystemRenderShadowMap, decompiled
     /// 1.22.7), without its fog term, which is the weather where the player stands. Below 0.12 the
     /// game fades its own to nothing; this is 0 there.

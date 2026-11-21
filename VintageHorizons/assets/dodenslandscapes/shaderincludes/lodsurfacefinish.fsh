@@ -54,13 +54,16 @@
     float vhCloudBright = 1.0;
     // How much of the sun the cloud above stops, for terrain shadows below: none under solid cloud.
     float vhSunCloudBlocked = 0.0;
-    float vhCloudStrength = vhCloudShadowDepth * smoothstep(0.0, 0.15, sunPosition.y)
-        * smoothstep(0.15, 0.5, dayLight);
-    // Under its own cloud the game dims the whole view, vanilla terrain with it, so near the seam the
-    // shadow also gives way by how solid the cloud over the player is: no hard line at vanilla's
-    // edge then, and full shadows still reach the seam while the player stands in sun.
-    float vhCloudKeep = 1.0 - max(vhCloudShadowSeamFade, vhCloudPlayerCover) * bandWeight;
-    if (vhCloudShadowEnabled == 1 && vhCloudStrength > 0.0 && vhCloudKeep > 0.0)
+    // At the seam (vhSteady == 0), subtract local weather ambient dimming identically to vanilla
+    // world shaders so passing clouds glide across the handoff and storms never double-darken;
+    // beyond vhSteadySpan, full steady cloud depth applies regardless of weather over the player.
+    float vhLocalDim = vhLocalWeatherDim * (1.0 - vhSteady);
+    float vhCloudDepthHere = vhCloudShadowDepth > vhLocalDim
+        ? clamp((vhCloudShadowDepth - vhLocalDim) / max(1.0 - vhLocalDim, 0.01), 0.0, 1.0) : 0.0;
+    float vhCloudSun = smoothstep(0.0, 0.15, sunPosition.y) * smoothstep(0.15, 0.5, dayLight);
+    float vhCloudStrength = vhCloudDepthHere * vhCloudSun;
+    float vhCloudKeep = 1.0 - vhCloudShadowSeamFade * bandWeight;
+    if (vhCloudShadowEnabled == 1 && vhCloudShadowDepth > 0.0 && vhCloudSun > 0.0)
     {
         // Fallback envelope covers the game's cloud slabs even before a reduction is available.
         vec2 vhCloudHeights = vhCloudShadowBoundsReady == 1
@@ -98,18 +101,18 @@
     // softly over 6 blocks. The ray starts 12 blocks out and 1.5 up so a surface does not shade
     // itself through its own 8-block cell. Never past the ring's reach, and faded out before it.
     //
-    // Toward the SUN, whatever the light vector follows, and as dark as the strength until the sun
-    // is within about three degrees of the horizon, then gone by its last third of a degree. Not the
-    // game's shadowIntensity (dev.17-dev.18): the game takes its own shadows away as the sun gets
-    // low, and by the fog where the player stands, so the longest shadows of the day never showed
-    // (owner). Under cloud there is no direct sun, so the cloud above takes them away instead.
+    // At the vanilla edge (vhSteady == 0) terrain shadow strength matches vanilla's own shadow
+    // darkness and sun fade (vhSeamTerrainShadow), then ramps smoothly across vhSteadySpan to the
+    // full distant dial following the sun's own height so far ridges keep long sunrise/sunset
+    // shadows without creating a step at the vanilla handoff (dev.52).
     vec3 vhSun = normalize(sunPosition);
     if (vhTerrainShadowStrength > 0.0 && vhSun.y > 0.003)
     {
         float vhSunFlat = length(vhSun.xz);
         float vhFromCamera = length(worldPos.xz);
         float vhShadowFade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, vhFromCamera);
-        float vhDirectShadow = vhTerrainShadowStrength * smoothstep(0.003, 0.05, vhSun.y)
+        float vhFarDirectShadow = vhTerrainShadowStrength * smoothstep(0.003, 0.05, vhSun.y);
+        float vhDirectShadow = mix(vhSeamTerrainShadow, vhFarDirectShadow, vhSteady)
             * (1.0 - vhSunCloudBlocked);
         // Both height maps can block at most all the remaining direct sun. If the
         // ground is already that dark, tracing either height map cannot change shade.

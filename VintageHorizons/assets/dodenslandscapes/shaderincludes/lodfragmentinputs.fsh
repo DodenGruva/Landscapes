@@ -286,6 +286,8 @@ uniform float vhCloudShadowDepth;
 uniform float vhCloudShadowSeamFade;
 // How solid the cloud over the player's own tile is, 0-1 (RainClouds.PlayerCover).
 uniform float vhCloudPlayerCover;
+// How much local weather ambient modifiers already dim the view at the seam, 0-1 (dev.52).
+uniform float vhLocalWeatherDim;
 #include lodcloudshadow.fsh
 
 // Ground under far weather (dev.43): the falling weather's own cells (FarRainTable), one texel per
@@ -305,6 +307,8 @@ uniform vec3 vhWetGround;
 // ring always holds the cells it is asked for.
 uniform sampler2D vhShadowHeights;
 uniform float vhTerrainShadowStrength;
+// Terrain shadow strength at the vanilla seam (matches vanilla's shadow darkness and sun fade; dev.52).
+uniform float vhSeamTerrainShadow;
 uniform vec2 vhShadowWrap;
 uniform float vhShadowSpan;
 uniform float vhShadowReach;

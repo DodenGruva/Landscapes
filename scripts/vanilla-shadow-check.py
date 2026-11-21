@@ -1,10 +1,11 @@
-"""Compile lodvanillashadow and check its shading in a hidden OpenGL context; the game is not run.
+"""Compile and exercise VanillaShadowShaderPatcher against real Vintage Story shaders in OpenGL.
 
 Usage: python scripts/vanilla-shadow-check.py --game GAME
 """
 import argparse
 import ctypes as C
 import importlib.util
+import re
 from pathlib import Path
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -14,87 +15,254 @@ repo = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("harness", repo / "scripts" / "rain-curtain-check.py")
 h = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(h)
-shaders = repo / "VintageHorizons/assets/dodenslandscapes/shaders"
+
+patcher_cs = (repo / "VintageHorizons/src/Render/VanillaShadowShaderPatcher.cs").read_text(encoding="utf-8")
+
+
+def extract_cs_string(name):
+    m = re.search(rf'const string {name} =\s*((?:"(?:[^"\\]|\\.)*"(?:\s*\+\s*)?)+);', patcher_cs, re.S)
+    assert m, f"could not extract {name} from VanillaShadowShaderPatcher.cs"
+    parts = re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1))
+    return "".join(bytes(p, "utf-8").decode("unicode_escape") for p in parts)
+
+
+VERTEX_DECLS = extract_cs_string("VertexDecls")
+VERTEX_COORDS_ANCHOR = extract_cs_string("VertexCoordsAnchor")
+VERTEX_APPLY_ANCHOR = extract_cs_string("VertexApplyLightAnchor")
+VERTEX_NO_PT_ANCHOR = extract_cs_string("VertexNoPointLightAnchor")
+VERTEX_PT_ANCHOR = extract_cs_string("VertexPointLightAnchor")
+
+FRAG_HELPERS = extract_cs_string("FragmentHelpers")
+FRAG_SHADOW_ANCHOR = extract_cs_string("FragmentShadowFnAnchor")
+FRAG_NORMAL_ANCHOR = extract_cs_string("FragmentNormalFnAnchor")
+FRAG_BLOCK_ANCHOR = extract_cs_string("FragmentBlockBrightAnchor")
+FRAG_RET_ANCHOR = extract_cs_string("FragmentNoShadowReturnAnchor")
+FRAG_APPLY_NORMAL = extract_cs_string("FragmentApplyNormalAnchor")
+FRAG_APPLY_BRIGHT = extract_cs_string("FragmentApplyBrightAnchor")
+FRAG_FOG_LINE = extract_cs_string("FragmentApplyFogLine")
+
+
+def patch_vertex(source):
+    s = source.replace(VERTEX_COORDS_ANCHOR, VERTEX_DECLS + VERTEX_COORDS_ANCHOR + "\n\tvhWorldPos = worldPos.xyz;\n", 1)
+    s = s.replace(VERTEX_APPLY_ANCHOR, VERTEX_APPLY_ANCHOR + "\n\tvhSkyLight = lightColor.a;\n", 1)
+    s = s.replace(
+        VERTEX_NO_PT_ANCHOR,
+        "#if SHADOWQUALITY == 0\n\tvhBlockBright = clamp(max(bGlow, bBlock) - bSun * 0.5, 0.0, 1.0);\n#endif\n\t"
+        + VERTEX_NO_PT_ANCHOR,
+        1,
+    )
+    s = s.replace(
+        VERTEX_PT_ANCHOR,
+        "#if SHADOWQUALITY == 0\n\tvhBlockBright = clamp(max(bGlow, max(bPoint, bBlock)) - bSun * 0.5, 0.0, 1.0);\n#endif\n\t"
+        + VERTEX_PT_ANCHOR,
+        1,
+    )
+    return s
+
+
+def inject_debug(source, anchor):
+    start = source.find(anchor)
+    if start < 0:
+        return source
+    fog = source.find(FRAG_FOG_LINE, start)
+    if fog < 0 or fog - start > 600:
+        return source
+    return source[:fog] + "if (vhShadowSplitDebug == 1) rgbaPixel.rgb = vhApplyShadowDebug(rgbaPixel.rgb);\n\t" + source[fog:]
+
+
+def patch_fragment(source):
+    fn_start = source.index(FRAG_SHADOW_ANCHOR)
+    fn_end = source.index(FRAG_NORMAL_ANCHOR, fn_start)
+    body = source[fn_start:fn_end]
+    body = body.replace(
+        FRAG_BLOCK_ANCHOR,
+        "#if SHADOWQUALITY > 1\n\tfloat vhVanillaCov = clamp(shadowCoordsFar.w + shadowCoordsNear.w, 0.0, 1.0);\n"
+        "\t#else\n\tfloat vhVanillaCov = clamp(shadowCoordsFar.w, 0.0, 1.0);\n\t#endif\n"
+        "\tb = vhApplyWorldShadows(b, vhVanillaCov);\n\t" + FRAG_BLOCK_ANCHOR,
+        1,
+    )
+    last_ret = body.rindex(FRAG_RET_ANCHOR)
+    body = (
+        body[:last_ret]
+        + "#if SHADOWQUALITY == 0\n\treturn clamp(vhApplyWorldShadows(1.0, 0.0) + vhBlockBright, 0.0, 1.0);\n\t#else\n\treturn 1.0;\n\t#endif"
+        + body[last_ret + len(FRAG_RET_ANCHOR):]
+    )
+    s = source[:fn_start] + FRAG_HELPERS + body + source[fn_end:]
+    s = inject_debug(s, FRAG_APPLY_NORMAL)
+    s = inject_debug(s, FRAG_APPLY_BRIGHT)
+    return s
+
+
+def load_includes(assets):
+    table = {}
+    for folder in (assets / "shaderincludes", assets / "shaders"):
+        for f in folder.rglob("*"):
+            if f.is_file():
+                table[f.name.lower()] = f.read_text(encoding="utf-8")
+    return table
+
+
+def expand_includes(code, includes, seen=None):
+    if seen is None:
+        seen = set()
+
+    def repl(m):
+        name = m.group(1).strip().lower()
+        if name in seen:
+            return ""
+        seen.add(name)
+        return expand_includes(includes[name], includes, seen)
+
+    return re.sub(r"^#include\s+(.*)$", repl, code, flags=re.M)
+
+
+def with_prefix(code, prefix, version=None):
+    lines = code.splitlines(keepends=True)
+    if lines and lines[0].lstrip().startswith("#version"):
+        head = f"#version {version}\n" if version else lines[0]
+        return head + prefix + "".join(lines[1:])
+    return (f"#version {version}\n" if version else "") + prefix + code
+
+
+def engine_prefix(shadow_quality, use_ssbo=0, oit=0):
+    return (
+        f"#define FXAA 1\n#define SSAOLEVEL 1\n#define NORMALVIEW 0\n#define BLOOM 1\n"
+        f"#define GODRAYS 1\n#define FOAMEFFECT 1\n#define SHINYEFFECT 1\n"
+        f"#define SHADOWQUALITY {shadow_quality}\n#define DYNLIGHTS 8\n#define USEOIT {oit}\n"
+        f"#define USESSBO {use_ssbo}\n#define WAVINGSTUFF 1\n#define MINBRIGHT 0.0\n"
+        f"#define MAXANIMATEDELEMENTS 46\n"
+    )
+
+
+game_assets = game / "assets" / "game"
+includes = load_includes(game_assets)
+targets = ["chunkopaque", "chunktopsoil", "chunktransparent", "chunkliquid", "entityanimated", "instanced", "standard"]
 
 gl = h.GL(game)
 try:
-    program = gl.program((shaders / "lodvanillashadow.vsh").read_text(), (shaders / "lodvanillashadow.fsh").read_text())
-    print("compiled and linked")
+    # 1. Compile and link every real patched vanilla world shader in SHADOWQUALITY 2, 0 and SSBO modes.
+    compiled = 0
+    for name in targets:
+        raw_v = expand_includes((game_assets / "shaders" / f"{name}.vsh").read_text(encoding="utf-8"), includes)
+        raw_f = expand_includes((game_assets / "shaders" / f"{name}.fsh").read_text(encoding="utf-8"), includes)
+        pv = patch_vertex(raw_v)
+        pf = patch_fragment(raw_f)
+        for sq in (2, 0):
+            oit = 1 if name in ("chunktransparent", "chunkliquid") else 0
+            pref = engine_prefix(sq, use_ssbo=0, oit=oit)
+            gl.program(with_prefix(pv, pref), with_prefix(pf, pref))
+            compiled += 1
+        if name == "chunkopaque":
+            pref = engine_prefix(2, use_ssbo=1, oit=0)
+            gl.program(with_prefix(pv, pref, version="430 core"), with_prefix(pf, pref))
+            compiled += 1
+    print(f"compiled and linked all {compiled} patched vanilla world shaders on {game.name}")
 
-    identity = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.]
-    # World = (100 ndc.x, -10, 100 ndc.y): flat ground 10 blocks below a camera at Y 100.
-    inv_view = [100., 0., 0., 0., 0., 0., 100., 0., 0., 0., 0., 0., 0., -10., 0., 1.]
+    # 2. Functional pixel fixtures exercising vhApplyWorldShadows directly in OpenGL.
+    harness_vert = """#version 330 core
+out vec3 vhWorldPos;
+out float vhSkyLight;
+uniform vec3 testWorldPos;
+uniform float testSkyLight;
+void main() {
+    vec2 c = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    gl_Position = vec4(c * 2.0 - 1.0, 0.0, 1.0);
+    vhWorldPos = testWorldPos;
+    vhSkyLight = testSkyLight;
+}
+"""
+    harness_frag = (
+        "#version 330 core\n#define SHADOWQUALITY 2\n"
+        + FRAG_HELPERS
+        + """
+uniform float testVanillaB;
+uniform float testVanillaCov;
+layout(location = 0) out vec4 outColor;
+void main() {
+    float b = vhApplyWorldShadows(testVanillaB, testVanillaCov);
+    outColor = vec4(b, vhDbgHill, vhDbgCloud, 1.0);
+}
+"""
+    )
+    prog = gl.program(harness_vert, harness_frag)
 
     def shadow_box(half_width):
-        """The game's far shadow map as a box: x and z within half_width of the camera land inside."""
         scale = 0.5 / half_width
         return [scale, 0., 0., 0., 0., 0., 0., 0., 0., scale, 0., 0., 0.5, 0.5, 0.5, 1.]
 
-    def shade(direct=0.6, wall=400., ground=90., game_range=0., game_intensity=1., box=1000.,
-              small=0., fine=None, mask=None, cloud=None):
-        gl.fn("UseProgram", None, C.c_uint)(program)
-        for name, value in {"invProjection": identity, "invView": inv_view, "cameraY": 100.,
-                            "sunPosition": (0.9, 0.3, 0.0), "vhDirectShadow": direct,
-                            "vhShadowWrap": (4096., 4096.), "vhShadowSpan": 8192., "vhShadowReach": 4096.,
-                            "vhSmallShadowShare": small, "vhFineShadowWrap": (1024., 1024.),
-                            "vhFineShadowSpan": 2048., "vhFineShadowReach": 1024.,
-                            "vhVanillaShadowRange": game_range, "vhVanillaShadowIntensity": game_intensity,
-                            "vhVanillaShadowMatrix": shadow_box(box), "vhCameraInChunk": (16., 16.),
-                            # The cloud grid's texel 0 a thousand blocks away; a 64-tile projection.
-                            "vhCloudProjection": (0., 0., 1. / 64., 0.), "vhCloudOrigin": (-1000., -1000.),
-                            "vhCloudLevel": 200., "vhCloudTileSize": 50.}.items():
-            gl.uniform(program, name, value)
-        # A 1-wide mask, 16 chunks tall, over every chunk: drawn or not as asked.
-        for name, value in {"vhMaskReady": 0 if mask is None else 1, "maskMinX": -1000, "maskMinZ": -1000,
-                            "maskWidth": 2000, "maskDepth": 2000, "maskCapacity": 1, "maskVerticalChunks": 16,
-                            "vhCameraChunkX": 0, "vhCameraChunkZ": 0, "vhShadowSplitDebug": 0,
-                            "vhCloudFade": 0 if cloud is None else 1, "vhCloudShadowBoundsReady": 0}.items():
-            gl.uniform(program, name, value, integer=True)
-        # 64 texels over 8192 blocks, texel i from world x = -4096 + 128 i: a wall at x 256..640.
+    def eval_shadow(
+        direct=0.5,
+        wall=400.,
+        ground=90.,
+        vanilla_b=1.0,
+        vanilla_cov=0.0,
+        cast_reach=0.0,
+        box=1000.0,
+        small=0.0,
+        fine=None,
+        cloud=None,
+        cloud_strength=0.0,
+        sky=1.0,
+        on=1,
+    ):
+        gl.fn("UseProgram", None, C.c_uint)(prog)
+        for k, v in {
+            "testWorldPos": (0., -10., 0.),
+            "testSkyLight": sky,
+            "testVanillaB": vanilla_b,
+            "testVanillaCov": vanilla_cov,
+            "vhCameraY": 100.,
+            "vhSunPos": (0.9, 0.3, 0.0),
+            "vhDirectShadow": direct,
+            "vhCloudShadowStrength": cloud_strength,
+            "vhCloudProjection": (0., 0., 1. / 64., 0.),
+            "vhCloudOrigin": (-1000., -1000.),
+            "vhCloudLevel": 200.,
+            "vhCloudTileSize": 50.,
+            "vhShadowWrap": (4096., 4096.),
+            "vhShadowSpan": 8192.,
+            "vhShadowReach": 4096.,
+            "vhSmallShadowShare": small,
+            "vhFineShadowWrap": (1024., 1024.),
+            "vhFineShadowSpan": 2048.,
+            "vhFineShadowReach": 1024.,
+            "vhVanillaCastReach": cast_reach,
+            "vhVanillaShadowMatrix": shadow_box(box),
+        }.items():
+            gl.uniform(prog, k, v)
+        for k, v in {
+            "vhVanillaShadowsOn": on,
+            "vhCloudFadeOn": 0 if cloud is None else 1,
+            "vhCloudShadowBoundsReady": 0,
+            "vhShadowSplitDebug": 0,
+        }.items():
+            gl.uniform(prog, k, v, integer=True)
+        # 64 texels over 8192 blocks: a wall at x = 256..640.
         data = [((wall if 34 <= i < 37 else ground) / 4096.) for i in range(64) for _ in range(4)]
-        out = gl.render_target(program, 8, 8, [
-            ("sceneDepth", 8, 8, [0.5, 0., 0., 0.] * 64),
+        out = gl.render_target(prog, 4, 4, [
             ("vhShadowHeights", 64, 1, data),
             ("vhFineShadowHeights", 64, 1, [fine / 4096.] * 256 if fine else data),
-            ("readinessMask", 1, 16, [1. if mask else 0., 0., 0., 0.] * 16),
             ("vhCloudShadowBounds", 1, 1, [-1.25, 11., 0., 0.]),
             ("vhCloudShadowProjection", 2, 2, [cloud or 0., 0., 0., 0.] * 4),
         ])[2]
-        # A discarded pixel keeps the clear (alpha 0): the game's pixel is left as it was.
-        return [out[i * 4] if out[i * 4 + 3] == 1. else 1. for i in range(64)]
+        return out[0]
 
-    def report(name, values, expected, message):
-        print(f"{name:<38} min {min(values):.3f} max {max(values):.3f}  expected {expected:.3f}")
-        assert all(abs(v - expected) < 2e-3 for v in values), message
+    def check(label, got, expected):
+        print(f"{label:<44} got {got:.3f}  expected {expected:.3f}")
+        assert abs(got - expected) < 2e-3, f"{label}: got {got}, expected {expected}"
 
-    # The pixel is multiplied by the shadow alone: 1 - 0.6 under a wall that hides the sun.
-    report("no game shadows", shade(), 0.4, "a wall toward the sun brings open ground down by the strength")
-    report("wall in the game's map", shade(game_range=1000.), 1.0,
-           "a caster the game's shadow map holds is the game's to shade")
-    report("wall outside the game's map", shade(game_range=1000., box=200.), 0.4,
-           "a caster outside the game's shadow map is ours, right up to the player")
-    report("wall in a chunk the game does not draw", shade(game_range=1000., mask=False), 0.4,
-           "a caster in a chunk the game does not draw is ours, inside its map's box or not")
-    report("wall in a chunk the game draws", shade(game_range=1000., mask=True), 1.0,
-           "a caster in a chunk the game draws, inside its box, is the game's")
-    report("game's shadows faded by a low sun", shade(game_range=1000., game_intensity=0.), 0.4,
-           "when the game fades its own shadows out, every caster is ours")
-    report("ground past the game's shadow reach", shade(game_range=20.), 0.4,
-           "ground the game's shadow does not reach takes every caster from us")
-    report("deep under land", shade(ground=130.), 1.0, "ground far below the land above it (caves) is left alone")
-    report("no wall", shade(wall=90.), 1.0, "open ground with nothing toward the sun is left alone")
-    # Tall tree tops everywhere on the fine map (far above the ray), and no hill on the coarse one.
-    report("trees, no game shadows", shade(wall=90., small=1., fine=200.), 0.4,
-           "small shadows shade where the game draws none")
-    report("trees in the game's map", shade(wall=90., small=1., fine=200., game_range=1000.), 1.0,
-           "trees the game's shadow map holds are the game's to shade")
-    report("trees outside the game's map", shade(wall=90., small=1., fine=200., game_range=1000., box=20.), 0.4,
-           "trees outside the game's shadow map are ours")
-    # A cloud between the ground and the sun takes the terrain shadow away by how much of the sun it
-    # stops, as on cached terrain: half-blocked leaves 1 - 0.6 * 0.5.
-    report("wall under half-blocking cloud", shade(cloud=0.5), 0.7,
-           "the cloud at each spot weakens the terrain shadow exactly as cached terrain does")
-    report("wall under solid cloud", shade(cloud=1.0), 1.0, "under a cloud hiding the sun there is no terrain shadow")
-    print("all vanilla shadow fixtures passed")
+    check("sunlit under distant hill", eval_shadow(), 0.5)
+    check("vanilla shadow under distant hill (no 2x)", eval_shadow(vanilla_b=0.5), 0.5)
+    check("near hill held by vanilla shadow map", eval_shadow(vanilla_cov=1.0, cast_reach=1000.0, box=1000.0), 1.0)
+    check("distant hill past vanilla cast reach", eval_shadow(vanilla_cov=1.0, cast_reach=200.0, box=1000.0), 0.5)
+    check("distant hill outside shadow box", eval_shadow(vanilla_cov=1.0, cast_reach=1000.0, box=200.0), 0.5)
+    check("cloud shadow on sunlit vanilla ground", eval_shadow(wall=90., cloud=1.0, cloud_strength=0.55), 0.45)
+    check("cloud shadow over vanilla shadow (min)", eval_shadow(wall=90., vanilla_b=0.5, cloud=1.0, cloud_strength=0.55), 0.45)
+    check("half cloud weakens hill shadow", eval_shadow(cloud=0.5, cloud_strength=0.0), 0.75)
+    check("fine trees off inside vanilla coverage", eval_shadow(wall=90., small=1.0, fine=200., vanilla_cov=1.0), 1.0)
+    check("fine trees active outside vanilla coverage", eval_shadow(wall=90., small=1.0, fine=200., vanilla_cov=0.0), 0.5)
+    check("cave / indoor pixel untouched", eval_shadow(sky=0.0, cloud=1.0, cloud_strength=0.55), 1.0)
+    check("master switch off", eval_shadow(on=0, cloud=1.0, cloud_strength=0.55), 1.0)
+    print("all unified vanilla shadow checks passed")
 finally:
     gl.close()

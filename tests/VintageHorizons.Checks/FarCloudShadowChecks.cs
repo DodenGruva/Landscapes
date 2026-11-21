@@ -19,7 +19,7 @@ public static class FarCloudShadowChecks
 {
     static readonly string[] Uniforms =
         ["vhCloudShadowEnabled", "vhCloudMap", "vhCloudOrigin", "vhCloudLevel", "vhCloudTileSize", "vhCloudWidth",
-         "vhCloudShadowDepth", "vhCloudShadowSeamFade", "vhCloudPlayerCover",
+         "vhCloudShadowDepth", "vhCloudShadowSeamFade", "vhCloudPlayerCover", "vhLocalWeatherDim",
          "vhCloudShadowBounds", "vhCloudShadowBoundsReady", "vhCloudShadowProjection", "vhCloudProjection"];
 
     public static void Run(Check c)
@@ -165,10 +165,11 @@ public static class FarCloudShadowChecks
         c.Eq(0f, CloudLook.Default.ShadowSeamFade, "the default keeps the shadow to the seam (owner, dev.14)");
         string finish = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes",
             "shaderincludes", "lodsurfacefinish.fsh"));
-        c.True(finish.Contains("float vhCloudKeep = 1.0 - max(vhCloudShadowSeamFade, vhCloudPlayerCover) * bandWeight;", StringComparison.Ordinal)
+        c.True(finish.Contains("float vhLocalDim = vhLocalWeatherDim * (1.0 - vhSteady);", StringComparison.Ordinal)
+                && finish.Contains("float vhCloudKeep = 1.0 - vhCloudShadowSeamFade * bandWeight;", StringComparison.Ordinal)
                 && finish.Contains("vhCloudBright = 1.0 - vhCloudStrength * vhCloudBlocked * vhCloudKeep;", StringComparison.Ordinal)
                 && !finish.Contains("0.5 * shadowIntensity * vhCloudBlocked", StringComparison.Ordinal),
-            "the shader's darkness is this rule, and no longer follows the weather where the player stands");
+            "the shader's darkness matches vanilla's local weather dimming at the seam and uses full steady depth beyond it");
     }
 
     internal static Dictionary<string, HashSet<string>> UniformsByProgram()

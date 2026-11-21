@@ -5018,8 +5018,8 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "shadowdepth 0-1 | seamfade 0-1 | raintone 0-1.5 | raindensity 0-4 | rainclouds 0-1 (storm cloud strength) "
                 + "| stormcoverage 0-1 | stormthickness 0-1 | stormdarkening 0-1 | terrainshadows 0-1 "
                 + "(land and forests shading distant ground; 0 off) | smallshadows 0-1 (small hills and trees within level 0, "
-                + "as a share of that; 0 off) | vanillashadows on|off (terrain shadows on the game's own terrain; "
-                + "session only) | shadowsplit on|off (tints which shadows are ours and which the game's; session "
+                + "as a share of that; 0 off) | vanillashadows on|off (terrain and cloud shadows inside the game's world shaders; "
+                + "session only) | shadowsplit on|off (tints vanilla shadow map blue, distant hills red, clouds green; session "
                 + "only) | haze 0-1 (distance haze at the horizon; 0 off) "
                 + "| hazedistance 0.5-16 (kilometres past vanilla to two thirds of it) | wetground 0-1 (rain darkens "
                 + "distant ground under it; 0 off) | snowground 0-1 (snow lightens it) | hailground 0-1 (hail lightens "
@@ -5074,8 +5074,8 @@ public partial class VintageHorizonsModSystem : ModSystem
                     string mode = args.Parsers[1].IsMissing ? "" : ((string)args[1]).ToLowerInvariant();
                     if (renderer == null || (mode != "on" && mode != "off"))
                         return TextCommandResult.Success("[Landscapes] use .dlclouds shadowsplit on or off: tints the "
-                            + "game's ground red where terrain shadows land and blue where the game's shadow map "
-                            + "holds the caster instead (this session only).");
+                            + "game's ground blue for vanilla's shadow map, red for distant hill/outer shadows, and "
+                            + "green for cloud shadows (this session only).");
                     renderer.ShadowSplitDebug = mode == "on";
                     return TextCommandResult.Success("[Landscapes] shadow split view " + mode + " for this session.");
                 }
@@ -5085,9 +5085,9 @@ public partial class VintageHorizonsModSystem : ModSystem
                     string mode = args.Parsers[1].IsMissing ? "" : ((string)args[1]).ToLowerInvariant();
                     if (renderer == null || (mode != "on" && mode != "off"))
                         return TextCommandResult.Success("[Landscapes] use .dlclouds vanillashadows on or off "
-                            + "(terrain shadows on the game's own terrain; this session only).");
+                            + "(terrain and cloud shadows inside the game's world shaders; this session only).");
                     renderer.VanillaTerrainShadowsEnabled = mode == "on";
-                    return TextCommandResult.Success("[Landscapes] terrain shadows on the game's own terrain "
+                    return TextCommandResult.Success("[Landscapes] terrain and cloud shadows in vanilla world shaders "
                         + mode + " for this session.");
                 }
 

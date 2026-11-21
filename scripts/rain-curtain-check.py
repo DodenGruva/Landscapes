@@ -970,7 +970,7 @@ void main()
 {
     vec3 worldPos = vec3(0.0);
     vec3 sunPosition = vec3(0.6, 0.8, 0.0);
-    float yLevel = 100.0, dayLight = 1.0, bandWeight = 0.0;
+    float yLevel = 100.0, dayLight = 1.0, bandWeight = 0.0, vhSteady = 1.0;
     float shade = facingShade;
 ''', shade_body, '    color = vec4(shade);\n}']))
 

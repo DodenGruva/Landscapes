@@ -20,12 +20,21 @@ public partial class LodTerrainRenderer
     bool cloudShadowProjectionFailed, projectedCloudBounds;
     bool cloudShadowReadsCurrentMap;
     float projectedCloudSlopeX, projectedCloudSlopeZ;
+    float projectedCloudOriginX, projectedCloudOriginZ, projectedCloudLevel, projectedCloudTileSize;
 
     long CloudShadowSourceFrame => cloudShadowReadsCurrentMap ? frameCounter : frameCounter - 1;
 
     bool CloudShadowProjectionReady => cloudShadowProjectionFrame == CloudShadowSourceFrame
         && projectedCloudMap == cloudShadow.TextureId && projectedCloudWidth == cloudShadow.Width
         && projectedCloudBounds == CloudShadowBoundsReady;
+
+    /// <summary>
+    /// True during both Opaque 0.37 (previous frame's projection) and OIT 0.37 (current frame's
+    /// projection, built at OIT 0.35 before vanilla liquid and transparent chunks draw).
+    /// </summary>
+    bool VanillaCloudProjectionReady => cloudShadowProjectionTexture != 0
+        && (cloudShadowProjectionFrame == frameCounter || cloudShadowProjectionFrame == frameCounter - 1)
+        && projectedCloudMap == cloudShadow.TextureId && projectedCloudWidth == cloudShadow.Width;
 
     void RegisterCloudShadowProjection()
     {
@@ -79,6 +88,10 @@ public partial class LodTerrainRenderer
             float inverseHeight = 1f / Math.Max(sun.Y, 0.05f);
             projectedCloudSlopeX = sun.X * inverseHeight;
             projectedCloudSlopeZ = sun.Z * inverseHeight;
+            projectedCloudOriginX = source.OriginX;
+            projectedCloudOriginZ = source.OriginZ;
+            projectedCloudLevel = source.CloudLevel;
+            projectedCloudTileSize = source.TileSize;
             projectedCloudBounds = boundsReady;
             cloudShadowProjectionFrame = frameCounter;
         }

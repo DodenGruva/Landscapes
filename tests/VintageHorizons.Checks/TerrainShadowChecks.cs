@@ -27,105 +27,129 @@ public static class TerrainShadowChecks
     }
 
     /// <summary>
-    /// Terrain shadows on the game's own terrain (dev.45, split by caster in dev.49): the full-screen pass
-    /// marches like cached terrain, runs between the game's terrain and ours, and leaves to the game the
-    /// casters its far shadow map holds. scripts/vanilla-shadow-check.py runs the shader itself.
+    /// Unified terrain and cloud shadows inside Vintage Story's world shaders (0.5.3-dev.52):
+    /// VanillaShadowShaderPatcher injects into all 7 allowlisted world programs using real game
+    /// includes, combines shadows with min() before face shading, torches and fog, and matches
+    /// cached LOD terrain at the seam via vhSeamTerrainShadow and vhLocalWeatherDim.
+    /// scripts/vanilla-shadow-check.py compiles and exercises the patched real shaders in OpenGL.
     /// </summary>
     static void OnVanillaTerrain(Check c)
     {
         string root = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons");
         string finish = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaderincludes", "lodsurfacefinish.fsh"));
-        string pass = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaders", "lodvanillashadow.fsh"));
-        string[] march =
+        string patcherSrc = File.ReadAllText(Path.Combine(root, "src", "Render", "VanillaShadowShaderPatcher.cs"));
+        string vanillaShadowsSrc = File.ReadAllText(Path.Combine(root, "src", "Render", "LodTerrainRenderer.VanillaShadows.cs"));
+        string mainSrc = File.ReadAllText(Path.Combine(root, "src", "Render", "LodTerrainRenderer.cs")).Replace("\r\n", "\n");
+
+        // Local weather dimming math: exact remaining cloud depth so ambient + cloud shadow match far LOD.
+        var baseMod = Modifier(1f, 1f, 1f, 1f, 1f, 1f);
+        var clearMods = new List<KeyValuePair<string, Vintagestory.API.Common.AmbientModifier>>
+        {
+            new("sunglow", Modifier(1f, 0.9f, 0.8f, 0.5f, 1f, 0f)),
+            new("blackfogincaves", Modifier(0f, 0f, 0f, 1f, 0.1f, 1f)),
+        };
+        c.Near(0.0, LodSteadyFogColour.LocalWeatherDimming(baseMod, clearMods), 1e-5,
+            "caves and clear skies contribute zero weather dimming to outdoor cloud shadows");
+        var stormMods = new List<KeyValuePair<string, Vintagestory.API.Common.AmbientModifier>>(clearMods)
+        {
+            new("weather", Modifier(1f, 1f, 1f, 0f, 0.6f, 1f)),
+        };
+        float dim = LodSteadyFogColour.LocalWeatherDimming(baseMod, stormMods);
+        c.Near(0.4, dim, 1e-5, "a 60% weather scene brightness measures as 40% local weather dimming");
+        float rem = LodSteadyFogColour.RemainingCloudDepth(0.55f, dim);
+        c.Near(0.45, (1f - dim) * (1f - rem), 1e-5,
+            "local weather ambient times remaining cloud shadow equals full steady cloud darkness");
+        c.Eq(0f, LodSteadyFogColour.RemainingCloudDepth(0.55f, 0.65f),
+            "when local weather already dims past cloud shadow depth, extra cloud shadow is zero");
+
+        // Patch every real game shader on the installed game version (both 1.22.0 and 1.22.7).
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var includesField = typeof(Vintagestory.Client.NoObf.ShaderRegistry).GetField("includes", flags)!;
+        var handleIncludes = typeof(Vintagestory.Client.NoObf.ShaderRegistry).GetMethod("HandleIncludes", flags)!;
+        var collectUniforms = typeof(Vintagestory.Client.NoObf.ShaderProgram).GetMethod("collectUniformNames",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+
+        string gameAssets = Path.Combine(GameAssemblies.GamePath, "assets", "game");
+        var savedIncludes = includesField.GetValue(null);
+        var incMap = new Dictionary<string, string>();
+        foreach (string file in Directory.EnumerateFiles(Path.Combine(gameAssets, "shaderincludes"), "*", SearchOption.AllDirectories))
+            incMap[Path.GetFileName(file)] = File.ReadAllText(file);
+
+        try
+        {
+            includesField.SetValue(null, incMap);
+            string[] requiredSamplers = ["vhShadowHeights", "vhFineShadowHeights", "vhCloudShadowBounds", "vhCloudShadowProjection"];
+            string[] requiredUniforms = ["vhVanillaShadowsOn", "vhCameraY", "vhSunPos", "vhDirectShadow",
+                "vhCloudFadeOn", "vhCloudShadowStrength", "vhShadowWrap", "vhShadowSpan", "vhShadowReach",
+                "vhSmallShadowShare", "vhFineShadowWrap", "vhFineShadowSpan", "vhFineShadowReach",
+                "vhVanillaCastReach", "vhVanillaShadowMatrix", "vhShadowSplitDebug"];
+
+            foreach (string passName in VanillaShadowShaderPatcher.TargetPrograms)
+            {
+                var dummy = new Vintagestory.Client.NoObf.ShaderProgram { PassName = passName };
+                string rawVert = File.ReadAllText(Path.Combine(gameAssets, "shaders", passName + ".vsh"));
+                string rawFrag = File.ReadAllText(Path.Combine(gameAssets, "shaders", passName + ".fsh"));
+                string expandedVert = (string)handleIncludes.Invoke(null, [dummy, rawVert, null])!;
+                string expandedFrag = (string)handleIncludes.Invoke(null, [dummy, rawFrag, null])!;
+
+                c.True(VanillaShadowShaderPatcher.TryPatchVertex(expandedVert, out string patchedVert, out string vReason),
+                    $"vertex patch succeeds for {passName} ({vReason})");
+                c.True(VanillaShadowShaderPatcher.TryPatchFragment(expandedFrag, out string patchedFrag, out string fReason),
+                    $"fragment patch succeeds for {passName} ({fReason})");
+                c.True(patchedVert.All(ch => ch < 128) && patchedFrag.All(ch => ch < 128),
+                    $"patched {passName} shaders remain pure ASCII (G10)");
+
+                var names = new HashSet<string>();
+                collectUniforms.Invoke(dummy, [patchedVert, names]);
+                collectUniforms.Invoke(dummy, [patchedFrag, names]);
+                foreach (string u in requiredUniforms)
+                    c.True(names.Contains(u), $"patched {passName} exposes uniform {u}");
+                foreach (string s in requiredSamplers)
+                    c.True(names.Contains(s) && dummy.textureLocations.ContainsKey(s),
+                        $"patched {passName} registers sampler {s} with its own texture unit");
+                int shadowFarUnit = dummy.textureLocations.TryGetValue("shadowMapFar", out int sf) ? sf : -1;
+                foreach (string s in requiredSamplers)
+                    c.True(dummy.textureLocations[s] != shadowFarUnit,
+                        $"patched {passName} sampler {s} does not share a unit with shadowMapFar");
+            }
+        }
+        finally
+        {
+            includesField.SetValue(null, savedIncludes);
+        }
+
+        // Verify march parity and min() lighting composition between vanilla injection and LOD terrain.
+        string[] sharedMarch =
         [
             "for (int vhStep = 0; vhStep < 12; vhStep++)", "float vhAlong = 12.0;", "vhAlong *= 1.45;",
-            "float vhRay = yLevel + 1.5 + vhSunRise * vhAlong;", "(vhLand - vhRay) / 6.0",
+            "(vhLand - vhRay) / 6.0",
             "for (int vhFineStep = 0; vhFineStep < 8; vhFineStep++)", "float vhNear = 2.0;", "vhNear *= 1.55;",
-            "float vhRay = yLevel + 0.6 + vhSunRise * vhNear;", "(vhLand - vhRay) / 2.0",
+            "(vhLand - vhRay) / 2.0",
             "1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, vhFromCamera)",
             "(1.0 - smoothstep(0.85 * vhFineShadowReach, vhFineShadowReach, vhFromCamera))",
         ];
-        foreach (string step in march)
-            c.True(finish.Contains(step, StringComparison.Ordinal) && pass.Contains(step, StringComparison.Ordinal),
-                "the game's terrain and cached terrain march their shadows alike: " + step);
-        // Split by caster (dev.49, owner): a caster the game's far shadow map holds is the game's to
-        // shade on its own ground; every other caster is ours. Cached terrain, which the game never
-        // shades, takes every caster.
-        string gameShaders = Path.Combine(GameAssemblies.GamePath, "assets", "game");
-        string coords = File.ReadAllText(Path.Combine(gameShaders, "shaderincludes", "shadowcoords.vsh"));
-        c.True(coords.Contains("max(0.0, len / shadowRangeFar - 0.15)", StringComparison.Ordinal)
-                && coords.Contains("distanceFar = distanceFar * 2 - 0.5;", StringComparison.Ordinal)
-                && coords.Contains("float len = length(worldPos);", StringComparison.Ordinal)
-                && coords.Contains("max(max(0.0, 0.03 - shadowCoordsFar.x) * 10, max(0.0, shadowCoordsFar.x - 0.97) * 10)", StringComparison.Ordinal)
-                && coords.Contains("max(0.0, shadowCoordsFar.z - 0.98) * 10", StringComparison.Ordinal),
-            "the game still bounds and fades its far shadow map the way the split repeats it (shadowcoords.vsh)");
-        c.True(pass.Contains("float far = clamp(len / vhVanillaShadowRange - 0.15, 0.0, 1.0) * 2.0 - 0.5;", StringComparison.Ordinal)
-                && pass.Contains("any(lessThan(map.xy, vec2(0.03))) || any(greaterThan(map.xy, vec2(0.97))) || map.z >= 0.98", StringComparison.Ordinal)
-                && pass.Contains("return vanillaDrawsChunk(at) ? 1.0 : 0.0;", StringComparison.Ordinal)
-                && pass.Contains(").r > 0.5;", StringComparison.Ordinal),
-            "the game holds a caster only inside its map's sampled box and in a chunk it draws");
-        int casterSplits = pass.Split("vhBlock * (1.0 - vhGame)").Length - 1;
-        c.True(casterSplits == 2
-                && pass.Contains("vhVanillaShadowIntensity * vanillaReceives(length(worldPos))", StringComparison.Ordinal),
-            "both marches split every caster they find, by how much of the game's shadow this pixel takes");
-        c.True(!finish.Contains("vhVanillaShadow", StringComparison.Ordinal)
-                && finish.Contains("shade = min(shade, 1.0 - vhDirectShadow * vhShadowed * vhShadowFade);", StringComparison.Ordinal),
-            "cached terrain, which the game never shades, takes every caster");
-        // The cloud hiding the sun at each spot weakens the terrain shadow on the game's ground exactly as
-        // on cached terrain (dev.50): under thin cloud the game's side was far darker (owner's screenshots).
-        string split = File.ReadAllText(Path.Combine(root, "src", "Render", "LodTerrainRenderer.VanillaShadows.cs"));
-        string cloudRay = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaderincludes", "lodcloudshadow.fsh"));
-        foreach (string step in new[]
-        {
-            "? texelFetch(vhCloudShadowBounds, ivec2(0), 0).xy : vec2(-1.25, 11.0);",
-            "vec2 vhCloudPosition = (worldPos.xz - vhCloudOrigin) / vhCloudTileSize;",
-            "float vhCloudReceiver = (yLevel - vhCloudLevel) / vhCloudTileSize;",
-            "vec2 vhCloudUv = (vhCloudAtReference + vhCloudProjection.w) * vhCloudProjection.z;",
-            "if (all(greaterThanEqual(vhCloudUv, vec2(0.0))) && all(lessThan(vhCloudUv, vec2(1.0))))",
-            "(1.0 - vhSunCloudBlocked)",
-        })
-            c.True(finish.Contains(step, StringComparison.Ordinal) && pass.Contains(step, StringComparison.Ordinal),
-                "the game's ground and cached terrain weaken terrain shadows by the same cloud lookup: " + step);
-        c.True(cloudRay.Contains("return min(-1.25, heights.x);", StringComparison.Ordinal)
-                && pass.Contains("(min(-1.25, vhCloudHeights.x) - vhCloudReceiver) * vhCloudProjection.xy", StringComparison.Ordinal)
-                && split.Contains("1f - Math.Max(FarCloudShadows.SeamFade, playerCover) > 0f", StringComparison.Ordinal)
-                && finish.Contains("float vhCloudKeep = 1.0 - max(vhCloudShadowSeamFade, vhCloudPlayerCover) * bandWeight;", StringComparison.Ordinal),
-            "the pass repeats the reference height and the seam's give-way to a solid cloud over the player");
-        // dev.51: on the game's ground, as dark as the game's own shadows beside them (owner's screenshots:
-        // ours 41% against the game's 52% of the lit grass), scaled by the dial relative to its default.
-        string gameLight = File.ReadAllText(Path.Combine(GameAssemblies.GamePath, "assets", "game", "shaderincludes", "fogandlight.fsh"));
+        foreach (string step in sharedMarch)
+            c.True(finish.Contains(step, StringComparison.Ordinal) && patcherSrc.Contains(step, StringComparison.Ordinal),
+                "vanilla world shaders and cached LOD terrain march shadows alike: " + step);
+
+        c.True(finish.Contains("float vhDirectShadow = mix(vhSeamTerrainShadow, vhFarDirectShadow, vhSteady)", StringComparison.Ordinal)
+                && finish.Contains("shade = min(shade, 1.0 - vhDirectShadow * vhShadowed * vhShadowFade);", StringComparison.Ordinal)
+                && patcherSrc.Contains("b = min(b, 1.0 - vhHillDark);", StringComparison.Ordinal)
+                && patcherSrc.Contains("b = min(b, 1.0 - vhCloudDark);", StringComparison.Ordinal)
+                && patcherSrc.Contains("float vhFineShare = vhSmallShadowShare * (1.0 - vhVanillaCov);", StringComparison.Ordinal),
+            "both sides combine shadows with min(), suppress fine blobs inside vanilla's shadow range, and match at the seam");
+
+        string gameLight = File.ReadAllText(Path.Combine(gameAssets, "shaderincludes", "fogandlight.fsh"));
         c.True(gameLight.Contains("shadowIntensity * totalFar * shadowCoordsFar.w * 0.5", StringComparison.Ordinal)
                 && LodTerrainRenderer.GameShadowDarkness == 0.5f
-                && split.Contains("? GameShadowDarkness * Math.Clamp(capi.Render.ShaderUniforms.DropShadowIntensity, 0f, 1f)", StringComparison.Ordinal)
-                && split.Contains("* TerrainShadowStrength / CloudLook.Default.TerrainShadows", StringComparison.Ordinal),
-            "terrain shadows on the game's ground take the game's own shadow darkness and intensity");
-        // dev.47's face shade read screen-space normals, which thin step faces got wrong: bright outlines.
-        c.True(pass.Contains("outColor = vec4(vec3(vhOurs), 1.0);", StringComparison.Ordinal)
-                && !pass.Contains("dFdx", StringComparison.Ordinal) && !pass.Contains("shadowMapFar", StringComparison.Ordinal),
-            "the game's pixel is multiplied by the shadow alone, with no normals and no shadow map read");
-        c.True(split.Contains("p.UniformMatrix(\"vhVanillaShadowMatrix\", uniforms.ToShadowMapSpaceMatrixFar);", StringComparison.Ordinal)
-                && split.Contains("p.Uniform(\"vhCameraChunkX\", chunkX);", StringComparison.Ordinal)
-                && split.Contains("p.Uniform(\"vhCameraChunkZ\", chunkZ);", StringComparison.Ordinal)
-                && split.Contains("p.BindTexture2D(\"readinessMask\",", StringComparison.Ordinal),
-            "the pass gets the game's shadow matrix, the camera's chunk as two integers and the chunk mask");
-        c.True(pass.Contains("if (depth >= 1.0) discard;", StringComparison.Ordinal)
-                && pass.Contains("* vhOpenSky;", StringComparison.Ordinal),
-            "the sky and ground under cover are left alone");
+                && vanillaShadowsSrc.Contains("GameShadowDarkness * Math.Clamp(capi.Render.ShaderUniforms.DropShadowIntensity, 0f, 1f)", StringComparison.Ordinal)
+                && !File.Exists(Path.Combine(root, "assets", "dodenslandscapes", "shaders", "lodvanillashadow.fsh")),
+            "seam darkness matches fogandlight.fsh and the retired full-screen shadow overlay shader is removed");
 
-        string renderer = File.ReadAllText(Path.Combine(root, "src", "Render", "LodTerrainRenderer.VanillaShadows.cs"));
-        string main = File.ReadAllText(Path.Combine(root, "src", "Render", "LodTerrainRenderer.cs")).Replace("\r\n", "\n");
-        c.True(LodTerrainRenderer.VanillaShadowsOrder > 0.37 && LodTerrainRenderer.VanillaShadowsOrder < LodTerrainRenderer.PostVanillaRenderOrder
-                && renderer.Contains("EnumRenderStage.Opaque, \"dodenslandscapes-vanillashadows\"", StringComparison.Ordinal)
-                && renderer.Contains("!postVanillaDepthCulling ? \"cached terrain draws before vanilla in this mode\"", StringComparison.Ordinal),
-            "the pass sees only the game's terrain: after it, before ours, and only while ours draws after it");
-        c.True(renderer.Contains("GL.BlendFunc(BlendingFactor.Zero, BlendingFactor.SrcColor);", StringComparison.Ordinal)
-                && renderer.Contains("GL.ColorMask(true, true, true, false);", StringComparison.Ordinal)
-                && renderer.Contains("GL.BlendFuncSeparate((BlendingFactorSrc)blendSrcRgb", StringComparison.Ordinal),
-            "it multiplies the game's colour, leaves alpha alone and puts the blend back");
-        c.True(main.Contains("        RegisterRainShaftStage();\n        RegisterVanillaShadowStage();\n", StringComparison.Ordinal)
-                && main.Contains("        LoadRainShaftShaders();\n        LoadVanillaShadowShader();\n", StringComparison.Ordinal)
-                && main.Contains("        UnregisterRainShaftStage();\n        UnregisterVanillaShadowStage();\n", StringComparison.Ordinal),
-            "the pass is loaded with the shaders, registered with the stages and removed with them");
+        c.True(mainSrc.Contains("        RegisterRainShaftStage();\n        RegisterVanillaShadowStage();\n", StringComparison.Ordinal)
+                && mainSrc.Contains("        LoadRainShaftShaders();\n        LoadVanillaShadowShader();\n", StringComparison.Ordinal)
+                && mainSrc.Contains("        UnregisterRainShaftStage();\n        UnregisterVanillaShadowStage();\n", StringComparison.Ordinal),
+            "vanilla shadow shader patcher follows the renderer lifecycle");
     }
 
     static void Haze(Check c)
@@ -330,7 +354,7 @@ public static class TerrainShadowChecks
 
     static void Wiring(Check c)
     {
-        string[] uniforms = ["vhShadowHeights", "vhTerrainShadowStrength", "vhShadowWrap", "vhShadowSpan", "vhShadowReach",
+        string[] uniforms = ["vhShadowHeights", "vhTerrainShadowStrength", "vhSeamTerrainShadow", "vhShadowWrap", "vhShadowSpan", "vhShadowReach",
             "vhFineShadowHeights", "vhSmallShadowShare", "vhFineShadowWrap", "vhFineShadowSpan", "vhFineShadowReach"];
         foreach ((string variant, HashSet<string> names) in FarCloudShadowChecks.UniformsByProgram())
             foreach (string uniform in uniforms)
