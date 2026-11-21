@@ -72,15 +72,54 @@ public partial class LodTerrainRenderer
         vanillaShadowProg = null;
     }
 
-    /// <summary>How much light the shadow takes at full cover right now, 0 when there is nothing to draw.</summary>
-    float VanillaDirectShadow(Vec3f sun)
+    /// <summary>
+    /// How much light the shadow takes at full cover right now, 0 when there is nothing to draw. Cached
+    /// ground loses its terrain shadow under the cloud hiding the sun at each spot; the shader does the
+    /// same from the projected cloud map when <paramref name="perPixelCloud"/>, and otherwise the cloud
+    /// over the player stands in for it.
+    /// </summary>
+    float VanillaDirectShadow(Vec3f sun, bool perPixelCloud)
     {
-        float sunUp = Math.Clamp((sun.Y - 0.003f) / (0.05f - 0.003f), 0f, 1f);
-        sunUp = sunUp * sunUp * (3f - 2f * sunUp);
-        // Cached ground loses its terrain shadow under a cloud hiding the sun; over the game's ground,
-        // nearer than any far cloud tile, the cloud over the player stands in for it.
-        float cloud = cloudShadow.On && RainClouds.Installed ? Math.Clamp(RainClouds.PlayerCover, 0f, 1f) : 0f;
+        float sunUp = SmoothStep(0.003f, 0.05f, sun.Y);
+        float cloud = !perPixelCloud && cloudShadow.On && RainClouds.Installed
+            ? Math.Clamp(RainClouds.PlayerCover, 0f, 1f) : 0f;
         return TerrainShadowStrength * sunUp * (1f - cloud);
+    }
+
+    static float SmoothStep(float from, float to, float x)
+    {
+        float t = Math.Clamp((x - from) / (to - from), 0f, 1f);
+        return t * t * (3f - 2f * t);
+    }
+
+    /// <summary>
+    /// Whether cached terrain would weaken its terrain shadows by the cloud at each spot now, with the
+    /// projected cloud map available to repeat it: cloud shadows on with a strength above zero (the
+    /// cloud shadow depth, the sun up and daylight), and the cloud over the player not solid, which
+    /// gives the seam's cloud shadow way entirely (lodsurfacefinish.fsh's vhCloudKeep at the seam).
+    /// </summary>
+    bool VanillaCloudFade(Vec3f sun)
+    {
+        if (!cloudShadow.On || !CloudShadowProjectionReady) return false;
+        float strength = FarCloudShadows.Depth * SmoothStep(0f, 0.15f, sun.Y)
+            * SmoothStep(0.15f, 0.5f, Math.Max(0f, capi.World.Calendar.DayLightStrength));
+        float playerCover = RainClouds.Installed ? RainClouds.PlayerCover : 0f;
+        return strength > 0f && 1f - Math.Max(FarCloudShadows.SeamFade, playerCover) > 0f;
+    }
+
+    void BindCloudFade(IShaderProgram p, bool fade)
+    {
+        p.Uniform("vhCloudFade", fade ? 1 : 0);
+        bool bounds = fade && CloudShadowBoundsReady;
+        p.Uniform("vhCloudShadowBoundsReady", bounds ? 1 : 0);
+        p.Uniform("vhCloudProjection", projectedCloudSlopeX, projectedCloudSlopeZ,
+            fade ? 2f / cloudShadowProjectionSize : 0f, (float)CloudShadowProjectionPadding);
+        p.Uniform("vhCloudOrigin", cloudShadow.OriginX, cloudShadow.OriginZ);
+        p.Uniform("vhCloudLevel", cloudShadow.CloudLevel);
+        p.Uniform("vhCloudTileSize", Math.Max(1f, cloudShadow.TileSize));
+        // Both samplers are active in the program: give each a 2D texture even when unread.
+        p.BindTexture2D("vhCloudShadowBounds", bounds ? weatherBoundsTexture : shadowHeights.TextureId, 4);
+        p.BindTexture2D("vhCloudShadowProjection", fade ? cloudShadowProjectionTexture : shadowHeights.TextureId, 5);
     }
 
     void DrawVanillaTerrainShadows(float _)
@@ -102,7 +141,8 @@ public partial class LodTerrainRenderer
             return;
         }
         vanillaShadowSun.Set(capi.World.Calendar.SunPositionNormalized);
-        float direct = VanillaDirectShadow(vanillaShadowSun);
+        bool cloudFade = VanillaCloudFade(vanillaShadowSun);
+        float direct = VanillaDirectShadow(vanillaShadowSun, cloudFade);
         if (direct <= 0f)
         {
             vanillaShadowOffReason = "the sun is down or hidden";
@@ -122,6 +162,10 @@ public partial class LodTerrainRenderer
         int textureUnit2 = GL.GetInteger(GetPName.TextureBinding2D);
         GL.ActiveTexture(TextureUnit.Texture3);
         int textureUnit3 = GL.GetInteger(GetPName.TextureBinding2D);
+        GL.ActiveTexture(TextureUnit.Texture4);
+        int textureUnit4 = GL.GetInteger(GetPName.TextureBinding2D);
+        GL.ActiveTexture(TextureUnit.Texture5);
+        int textureUnit5 = GL.GetInteger(GetPName.TextureBinding2D);
         GL.ActiveTexture((TextureUnit)state.ActiveTexture);
         IShaderProgram? incoming = ShaderProgramBase.CurrentShaderProgram;
         bool depthTest = GL.IsEnabled(EnableCap.DepthTest);
@@ -160,6 +204,7 @@ public partial class LodTerrainRenderer
             p.Uniform("sunPosition", vanillaShadowSun);
             p.Uniform("vhDirectShadow", direct);
             BindShadowSplit(p, cam);
+            BindCloudFade(p, cloudFade);
             LodShadowHeightField.Shape coarse = LodShadowHeightField.Coarse;
             p.Uniform("vhShadowWrap", (float)RainWrap(cam.X, coarse.SpanBlocks), (float)RainWrap(cam.Z, coarse.SpanBlocks));
             p.Uniform("vhShadowSpan", (float)coarse.SpanBlocks);
@@ -204,6 +249,10 @@ public partial class LodTerrainRenderer
             GL.BindTexture(TextureTarget.Texture2D, textureUnit2);
             GL.ActiveTexture(TextureUnit.Texture3);
             GL.BindTexture(TextureTarget.Texture2D, textureUnit3);
+            GL.ActiveTexture(TextureUnit.Texture4);
+            GL.BindTexture(TextureTarget.Texture2D, textureUnit4);
+            GL.ActiveTexture(TextureUnit.Texture5);
+            GL.BindTexture(TextureTarget.Texture2D, textureUnit5);
             GL.ActiveTexture((TextureUnit)state.ActiveTexture);
             if (!LodGlStateGuard.TryRestore(rainStateApi, state, out string restoreFailure))
                 failure ??= new InvalidOperationException("state restore after vanilla terrain shadows failed: " + restoreFailure);

@@ -71,11 +71,30 @@ public static class TerrainShadowChecks
         c.True(!finish.Contains("vhVanillaShadow", StringComparison.Ordinal)
                 && finish.Contains("shade = min(shade, 1.0 - vhDirectShadow * vhShadowed * vhShadowFade);", StringComparison.Ordinal),
             "cached terrain, which the game never shades, takes every caster");
+        // The cloud hiding the sun at each spot weakens the terrain shadow on the game's ground exactly as
+        // on cached terrain (dev.50): under thin cloud the game's side was far darker (owner's screenshots).
+        string split = File.ReadAllText(Path.Combine(root, "src", "Render", "LodTerrainRenderer.VanillaShadows.cs"));
+        string cloudRay = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaderincludes", "lodcloudshadow.fsh"));
+        foreach (string step in new[]
+        {
+            "? texelFetch(vhCloudShadowBounds, ivec2(0), 0).xy : vec2(-1.25, 11.0);",
+            "vec2 vhCloudPosition = (worldPos.xz - vhCloudOrigin) / vhCloudTileSize;",
+            "float vhCloudReceiver = (yLevel - vhCloudLevel) / vhCloudTileSize;",
+            "vec2 vhCloudUv = (vhCloudAtReference + vhCloudProjection.w) * vhCloudProjection.z;",
+            "if (all(greaterThanEqual(vhCloudUv, vec2(0.0))) && all(lessThan(vhCloudUv, vec2(1.0))))",
+            "(1.0 - vhSunCloudBlocked)",
+        })
+            c.True(finish.Contains(step, StringComparison.Ordinal) && pass.Contains(step, StringComparison.Ordinal),
+                "the game's ground and cached terrain weaken terrain shadows by the same cloud lookup: " + step);
+        c.True(cloudRay.Contains("return min(-1.25, heights.x);", StringComparison.Ordinal)
+                && pass.Contains("(min(-1.25, vhCloudHeights.x) - vhCloudReceiver) * vhCloudProjection.xy", StringComparison.Ordinal)
+                && split.Contains("1f - Math.Max(FarCloudShadows.SeamFade, playerCover) > 0f", StringComparison.Ordinal)
+                && finish.Contains("float vhCloudKeep = 1.0 - max(vhCloudShadowSeamFade, vhCloudPlayerCover) * bandWeight;", StringComparison.Ordinal),
+            "the pass repeats the reference height and the seam's give-way to a solid cloud over the player");
         // dev.47's face shade read screen-space normals, which thin step faces got wrong: bright outlines.
         c.True(pass.Contains("outColor = vec4(vec3(vhOurs), 1.0);", StringComparison.Ordinal)
                 && !pass.Contains("dFdx", StringComparison.Ordinal) && !pass.Contains("shadowMapFar", StringComparison.Ordinal),
             "the game's pixel is multiplied by the shadow alone, with no normals and no shadow map read");
-        string split = File.ReadAllText(Path.Combine(root, "src", "Render", "LodTerrainRenderer.VanillaShadows.cs"));
         c.True(split.Contains("p.UniformMatrix(\"vhVanillaShadowMatrix\", uniforms.ToShadowMapSpaceMatrixFar);", StringComparison.Ordinal)
                 && split.Contains("p.Uniform(\"vhCameraChunkX\", chunkX);", StringComparison.Ordinal)
                 && split.Contains("p.Uniform(\"vhCameraChunkZ\", chunkZ);", StringComparison.Ordinal)

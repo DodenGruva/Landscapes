@@ -17,8 +17,22 @@ uniform mat4 invProjection;
 uniform mat4 invView;
 uniform float cameraY;
 uniform vec3 sunPosition;
-// Terrain shadow strength with the sun's height and the cloud over the player already in it.
+// Terrain shadow strength with the sun's height in it, and the cloud over the player too when the
+// cloud shadow projection is not available.
 uniform float vhDirectShadow;
+// The cloud between each pixel and the sun takes its terrain shadow away, exactly as on cached
+// terrain (lodsurfacefinish.fsh): the same projected cloud map, the same envelope and the same
+// conditions, so a shadow crossing from cached ground onto the game's keeps its brightness (dev.50,
+// owner's screenshots: under thin cloud the game's side was far darker). vhCloudFade is 0 when cached
+// terrain would not weaken it here (cloud shadows off, sun low, or the cloud over the player solid).
+uniform int vhCloudFade;
+uniform sampler2D vhCloudShadowBounds;
+uniform int vhCloudShadowBoundsReady;
+uniform sampler2D vhCloudShadowProjection;
+uniform vec4 vhCloudProjection;
+uniform vec2 vhCloudOrigin;
+uniform float vhCloudLevel;
+uniform float vhCloudTileSize;
 uniform sampler2D vhShadowHeights;
 uniform vec2 vhShadowWrap;
 uniform float vhShadowSpan;
@@ -97,6 +111,26 @@ void main()
     if (vhDirectShadow <= 0.0 || vhSun.y <= 0.003 || vhSunFlat <= 0.001 || vhFromCamera >= vhShadowReach) discard;
 
     float vhShadowFade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, vhFromCamera);
+    float vhSunCloudBlocked = 0.0;
+    if (vhCloudFade == 1)
+    {
+        vec2 vhCloudHeights = vhCloudShadowBoundsReady == 1
+            ? texelFetch(vhCloudShadowBounds, ivec2(0), 0).xy : vec2(-1.25, 11.0);
+        vec2 vhCloudPosition = (worldPos.xz - vhCloudOrigin) / vhCloudTileSize;
+        float vhCloudReceiver = (yLevel - vhCloudLevel) / vhCloudTileSize;
+        if (vhCloudHeights.x < vhCloudHeights.y && vhCloudReceiver < vhCloudHeights.y
+            && vhCloudProjection.z > 0.0 && vhCloudReceiver <= vhCloudHeights.x)
+        {
+            // lodcloudshadow.fsh's cloudShadowReferenceHeight.
+            vec2 vhCloudAtReference = vhCloudPosition
+                + (min(-1.25, vhCloudHeights.x) - vhCloudReceiver) * vhCloudProjection.xy;
+            vec2 vhCloudUv = (vhCloudAtReference + vhCloudProjection.w) * vhCloudProjection.z;
+            if (all(greaterThanEqual(vhCloudUv, vec2(0.0))) && all(lessThan(vhCloudUv, vec2(1.0))))
+                vhSunCloudBlocked = textureLod(vhCloudShadowProjection, vhCloudUv, 0.0).r;
+        }
+    }
+    float vhDirect = vhDirectShadow * (1.0 - vhSunCloudBlocked);
+    if (vhDirect <= 0.0) discard;
     // How much of the game's own shadow this pixel takes; 0 means every caster is ours.
     float vhReceives = vhVanillaShadowRange > 0.0
         ? vhVanillaShadowIntensity * vanillaReceives(length(worldPos)) : 0.0;
@@ -156,7 +190,7 @@ void main()
     float vhTop = texture(vhShadowHeights, (worldPos.xz + vhShadowWrap) / vhShadowSpan).r * 4096.0;
     float vhOpenSky = 1.0 - smoothstep(12.0, 24.0, vhTop - yLevel);
 
-    float vhStrength = vhDirectShadow * vhShadowFade * vhOpenSky;
+    float vhStrength = vhDirect * vhShadowFade * vhOpenSky;
     float vhOurs = 1.0 - vhStrength * vhShadowed;
     if (vhShadowSplitDebug == 1)
     {

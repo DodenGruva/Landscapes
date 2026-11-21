@@ -31,7 +31,7 @@ try:
         return [scale, 0., 0., 0., 0., 0., 0., 0., 0., scale, 0., 0., 0.5, 0.5, 0.5, 1.]
 
     def shade(direct=0.6, wall=400., ground=90., game_range=0., game_intensity=1., box=1000.,
-              small=0., fine=None, mask=None):
+              small=0., fine=None, mask=None, cloud=None):
         gl.fn("UseProgram", None, C.c_uint)(program)
         for name, value in {"invProjection": identity, "invView": inv_view, "cameraY": 100.,
                             "sunPosition": (0.9, 0.3, 0.0), "vhDirectShadow": direct,
@@ -39,12 +39,16 @@ try:
                             "vhSmallShadowShare": small, "vhFineShadowWrap": (1024., 1024.),
                             "vhFineShadowSpan": 2048., "vhFineShadowReach": 1024.,
                             "vhVanillaShadowRange": game_range, "vhVanillaShadowIntensity": game_intensity,
-                            "vhVanillaShadowMatrix": shadow_box(box), "vhCameraInChunk": (16., 16.)}.items():
+                            "vhVanillaShadowMatrix": shadow_box(box), "vhCameraInChunk": (16., 16.),
+                            # The cloud grid's texel 0 a thousand blocks away; a 64-tile projection.
+                            "vhCloudProjection": (0., 0., 1. / 64., 0.), "vhCloudOrigin": (-1000., -1000.),
+                            "vhCloudLevel": 200., "vhCloudTileSize": 50.}.items():
             gl.uniform(program, name, value)
         # A 1-wide mask, 16 chunks tall, over every chunk: drawn or not as asked.
         for name, value in {"vhMaskReady": 0 if mask is None else 1, "maskMinX": -1000, "maskMinZ": -1000,
                             "maskWidth": 2000, "maskDepth": 2000, "maskCapacity": 1, "maskVerticalChunks": 16,
-                            "vhCameraChunkX": 0, "vhCameraChunkZ": 0, "vhShadowSplitDebug": 0}.items():
+                            "vhCameraChunkX": 0, "vhCameraChunkZ": 0, "vhShadowSplitDebug": 0,
+                            "vhCloudFade": 0 if cloud is None else 1, "vhCloudShadowBoundsReady": 0}.items():
             gl.uniform(program, name, value, integer=True)
         # 64 texels over 8192 blocks, texel i from world x = -4096 + 128 i: a wall at x 256..640.
         data = [((wall if 34 <= i < 37 else ground) / 4096.) for i in range(64) for _ in range(4)]
@@ -53,6 +57,8 @@ try:
             ("vhShadowHeights", 64, 1, data),
             ("vhFineShadowHeights", 64, 1, [fine / 4096.] * 256 if fine else data),
             ("readinessMask", 1, 16, [1. if mask else 0., 0., 0., 0.] * 16),
+            ("vhCloudShadowBounds", 1, 1, [-1.25, 11., 0., 0.]),
+            ("vhCloudShadowProjection", 2, 2, [cloud or 0., 0., 0., 0.] * 4),
         ])[2]
         # A discarded pixel keeps the clear (alpha 0): the game's pixel is left as it was.
         return [out[i * 4] if out[i * 4 + 3] == 1. else 1. for i in range(64)]
@@ -84,6 +90,11 @@ try:
            "trees the game's shadow map holds are the game's to shade")
     report("trees outside the game's map", shade(wall=90., small=1., fine=200., game_range=1000., box=20.), 0.4,
            "trees outside the game's shadow map are ours")
+    # A cloud between the ground and the sun takes the terrain shadow away by how much of the sun it
+    # stops, as on cached terrain: half-blocked leaves 1 - 0.6 * 0.5.
+    report("wall under half-blocking cloud", shade(cloud=0.5), 0.7,
+           "the cloud at each spot weakens the terrain shadow exactly as cached terrain does")
+    report("wall under solid cloud", shade(cloud=1.0), 1.0, "under a cloud hiding the sun there is no terrain shadow")
     print("all vanilla shadow fixtures passed")
 finally:
     gl.close()
