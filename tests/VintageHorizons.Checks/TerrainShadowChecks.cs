@@ -45,8 +45,9 @@ public static class TerrainShadowChecks
         c.Near(0.5, canopy.X, 1e-5, "snapped center maps to shadow map U=0.5");
         c.Near(0.5, canopy.Y, 1e-5, "snapped center maps to shadow map V=0.5");
 
-        // Tiny camera step within half a texel snaps to the exact same light-space texel grid.
-        var camSlightlyMoved = new Vintagestory.API.MathTools.Vec3d(100.2, 120.0, 200.25);
+        // Tiny camera step within half a texel (0.5 blocks/texel at 512 half-extent) snaps to the
+        // exact same light-space texel grid.
+        var camSlightlyMoved = new Vintagestory.API.MathTools.Vec3d(100.18, 120.0, 200.22);
         c.True(LodShadowMapMath.BuildMatrices(overhead, camSlightlyMoved, out var snap2, render, sample),
             "sub-texel camera move builds valid shadow matrices");
         c.Near(snap1.X, snap2.X, 1e-6, "sub-texel camera move keeps snapped shadow origin X invariant");
@@ -72,6 +73,9 @@ public static class TerrainShadowChecks
         string vsh = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaders", "lodshadowmap.vsh"));
         string fsh = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaders", "lodshadowmap.fsh"));
         c.True(vsh.All(ch => ch < 128) && fsh.All(ch => ch < 128), "lodshadowmap shaders are pure ASCII (G10)");
+        c.True(vsh.Contains("uniform vec3 vhSunDir;", StringComparison.Ordinal)
+                && vsh.Contains("vhFace == 1u", StringComparison.Ordinal),
+            "lodshadowmap skips bottom faces and sun-backfacing walls in the vertex stage");
         c.True(LodTerrainSamplerLayout.Bindings.Count(b => b.Name == "vhLodShadowMap") == 1
                 && LodTerrainSamplerLayout.Bindings.Count(b => b.Unit == LodTerrainSamplerLayout.LodShadowMap) == 1,
             "vhLodShadowMap has its own unique sampler unit in LodTerrainSamplerLayout");
@@ -187,6 +191,12 @@ public static class TerrainShadowChecks
                     $"fragment patch succeeds for {passName} ({fReason})");
                 c.True(patchedVert.All(ch => ch < 128) && patchedFrag.All(ch => ch < 128),
                     $"patched {passName} shaders remain pure ASCII (G10)");
+                if (passName == "chunkopaque")
+                    c.True(patchedFrag.Contains("vhEarlyAlpha", StringComparison.Ordinal),
+                        "chunkopaque discards transparent leaf-cutout pixels before shadow work");
+                else
+                    c.True(!patchedFrag.Contains("vhEarlyAlpha", StringComparison.Ordinal),
+                        $"{passName} does not receive chunkopaque-only early alpha discard");
 
                 var names = new HashSet<string>();
                 collectUniforms.Invoke(dummy, [patchedVert, names]);
@@ -210,7 +220,7 @@ public static class TerrainShadowChecks
         // Verify march parity and min() lighting composition between vanilla injection and LOD terrain.
         string[] sharedMarch =
         [
-            "for (int vhStep = 0; vhStep < 12; vhStep++)", "float vhAlong = 12.0;", "vhAlong *= 1.45;",
+            "for (int vhStep = 0; vhStep < 9; vhStep++)", "vhAlong *= 1.67;",
             "(vhLand - vhRay) / 6.0",
             "for (int vhFineStep = 0; vhFineStep < 8; vhFineStep++)", "float vhNear = 2.0;", "vhNear *= 1.55;",
             "(vhLand - vhRay) / 2.0",

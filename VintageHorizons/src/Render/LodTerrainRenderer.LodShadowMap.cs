@@ -31,6 +31,7 @@ public partial class LodTerrainRenderer
     readonly bool[] lodShadowColorMask = new bool[4];
     readonly HashSet<long> lodShadowCoveredL1 = new();
     readonly HashSet<long> lodShadowCoveredL2 = new();
+    readonly List<long> lodShadowOuterL0 = new();
     readonly List<long> lodShadowCandidatesL1 = new();
     readonly List<long> lodShadowCandidatesL2 = new();
     long lodShadowLastBuildMs;
@@ -78,7 +79,7 @@ public partial class LodTerrainRenderer
         int footprint = LodWorld.KeyFootprintBlocks(key);
         double minX = LodWorld.KeySx(key) * (double)footprint;
         double minZ = LodWorld.KeySz(key) * (double)footprint;
-        double reach = LodShadowMapMath.HalfExtentBlocks + 128.0;
+        double reach = LodShadowMapMath.HalfExtentBlocks + 96.0;
         if (minX + footprint >= lodShadowCenter.X - reach && minX <= lodShadowCenter.X + reach
             && minZ + footprint >= lodShadowCenter.Z - reach && minZ <= lodShadowCenter.Z + reach)
         {
@@ -190,12 +191,14 @@ public partial class LodTerrainRenderer
         lodShadowBuilder!.Begin();
         lodShadowCoveredL1.Clear();
         lodShadowCoveredL2.Clear();
+        lodShadowOuterL0.Clear();
         lodShadowCandidatesL1.Clear();
         lodShadowCandidatesL2.Clear();
 
-        double reach = LodShadowMapMath.HalfExtentBlocks + 128.0;
+        double reach = LodShadowMapMath.HalfExtentBlocks + 96.0;
         double minBoxX = snappedCenter.X - reach, maxBoxX = snappedCenter.X + reach;
         double minBoxZ = snappedCenter.Z - reach, maxBoxZ = snappedCenter.Z + reach;
+        double l0RadSq = LodShadowMapMath.L0RadiusBlocks * LodShadowMapMath.L0RadiusBlocks;
         int added = 0;
 
         foreach (long key in sectionMeshes.Keys)
@@ -211,12 +214,23 @@ public partial class LodTerrainRenderer
 
             if (level == 0)
             {
-                if (AddShadowSection(mirror, key, footprint, originX, originZ, snappedCenter))
+                double cx = originX + footprint * 0.5 - snappedCenter.X;
+                double cz = originZ + footprint * 0.5 - snappedCenter.Z;
+                if (cx * cx + cz * cz <= l0RadSq)
                 {
-                    added++;
-                    long p1 = LodWorld.ParentKey(key);
-                    lodShadowCoveredL1.Add(p1);
-                    lodShadowCoveredL2.Add(LodWorld.ParentKey(p1));
+                    if (AddShadowSection(mirror, key, footprint, originX, originZ, snappedCenter))
+                    {
+                        added++;
+                        long p1 = LodWorld.ParentKey(key);
+                        lodShadowCoveredL1.Add(p1);
+                        lodShadowCoveredL2.Add(LodWorld.ParentKey(p1));
+                    }
+                }
+                else
+                {
+                    // Prefer 2-block L1 in the outer ring (320..608 blocks) to cut dense-forest
+                    // shadow pass triangles; keep outer L0 as fallback only if L1 is not resident.
+                    lodShadowOuterL0.Add(key);
                 }
             }
             else if (level == 1)
@@ -239,7 +253,23 @@ public partial class LodTerrainRenderer
             if (AddShadowSection(mirror, key, footprint, originX, originZ, snappedCenter))
             {
                 added++;
+                lodShadowCoveredL1.Add(key);
                 lodShadowCoveredL2.Add(LodWorld.ParentKey(key));
+            }
+        }
+
+        for (int i = 0; i < lodShadowOuterL0.Count; i++)
+        {
+            long key = lodShadowOuterL0[i];
+            long p1 = LodWorld.ParentKey(key);
+            if (lodShadowCoveredL1.Contains(p1)) continue;
+            int footprint = LodWorld.KeyFootprintBlocks(key);
+            double originX = LodWorld.KeySx(key) * (double)footprint;
+            double originZ = LodWorld.KeySz(key) * (double)footprint;
+            if (AddShadowSection(mirror, key, footprint, originX, originZ, snappedCenter))
+            {
+                added++;
+                lodShadowCoveredL2.Add(LodWorld.ParentKey(p1));
             }
         }
 
@@ -317,13 +347,19 @@ public partial class LodTerrainRenderer
             IShaderProgram p = lodShadowProg!;
             p.Use();
             p.UniformMatrix("vhLightMatrix", lodShadowRenderMatrix);
+            p.Uniform("vhSunDir", sun);
             if (!lodShadowDrawer!.Draw(lodShadowBuilder!))
                 throw new InvalidOperationException("3D LOD shadow map indirect draw returned false");
             p.Stop();
 
-            ErrorCode error = GL.GetError();
-            if (error != ErrorCode.NoError)
-                throw new InvalidOperationException("3D LOD shadow map GL error: " + error);
+            // Only query GL.GetError on the initial build to validate the shader/FBO; calling it on
+            // every rebuild forces a synchronous CPU/GPU pipeline flush inside PrepareFrame().
+            if (LodShadowMapBuilds == 0)
+            {
+                ErrorCode error = GL.GetError();
+                if (error != ErrorCode.NoError)
+                    throw new InvalidOperationException("3D LOD shadow map GL error: " + error);
+            }
 
             lodShadowCenter.Set(snappedCenter.X, snappedCenter.Y, snappedCenter.Z);
             lodShadowSun.Set(sun.X, sun.Y, sun.Z);

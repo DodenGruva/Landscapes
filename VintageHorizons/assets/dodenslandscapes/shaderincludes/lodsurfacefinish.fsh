@@ -123,13 +123,14 @@
             float vhReachSq = vhShadowReach * vhShadowReach;
             float vhShadowed = 0.0;
             bool vhUse3dMap = vhLodShadowMapReady == 1 && vhSmallShadowShare > 0.0;
-            float vhAlong = 12.0;
-            for (int vhStep = 0; vhStep < 12; vhStep++)
+            float vhBoxDist = vhUse3dMap ? length(worldPos.xz + vhLodShadowOffset.xz) : 0.0;
+            // When the 3D LOD shadow map is active, it owns all casters inside vhLodShadowFade.x,
+            // so jump straight past the inner core in O(1) instead of iterating zero-weight steps.
+            float vhAlong = vhUse3dMap ? max(12.0, vhLodShadowFade.x - vhBoxDist) : 12.0;
+            for (int vhStep = 0; vhStep < 9; vhStep++)
             {
                 vec2 vhAt = worldPos.xz + vhSunDir * vhAlong;
                 if (dot(vhAt, vhAt) > vhReachSq) break;
-                // When the 3D LOD shadow map is active, it owns all casters inside its radius so
-                // coarse 8-block cells do not smear soft halos over crisp 3D tree or cliff edges.
                 float vhCoarseWeight = vhUse3dMap
                     ? smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, length(vhAt + vhLodShadowOffset.xz))
                     : 1.0;
@@ -140,11 +141,12 @@
                     vhShadowed = max(vhShadowed, clamp((vhLand - vhRay) / 6.0, 0.0, 1.0) * vhCoarseWeight);
                     if (vhShadowed >= 1.0) break;
                 }
-                vhAlong *= 1.45;
+                vhAlong *= 1.67;
             }
-            // Cached 3D LOD shadow map (dev.53): true 3D tree canopies, trunks, roofs, cliffs and
-            // small hills via 4-tap rotated hardware PCF; falls back to the 2-block fine height map
-            // only when the 3D shadow map is unavailable (e.g. grazing horizon below 1.7 deg).
+            // Cached 3D LOD shadow map (dev.53, forest-tuned dev.55): true 3D tree canopies, trunks,
+            // roofs, cliffs and small hills. Near solid surfaces keep 4-tap rotated hardware PCF;
+            // overlapping leaf sheets (vhFaceAxis >= 4) and distant terrain use 1-tap hardware
+            // bilinear PCF to cut forest foliage texture bandwidth by 4x.
             if (vhUse3dMap && vhSmallShadowShare > vhShadowed)
             {
                 vec3 vhLs = (vhLodShadowMatrix * vec4(worldPos.xyz + vhLodShadowOffset, 1.0)).xyz;
@@ -153,12 +155,19 @@
                 {
                     float vhTexel = 1.0 / 2048.0;
                     float vhZ = vhLs.z - 0.0012;
-                    float vhLit = 0.25 * (
-                        texture(vhLodShadowMap, vec3(vhLs.xy + vec2(-0.75, -0.25) * vhTexel, vhZ)) +
-                        texture(vhLodShadowMap, vec3(vhLs.xy + vec2( 0.25, -0.75) * vhTexel, vhZ)) +
-                        texture(vhLodShadowMap, vec3(vhLs.xy + vec2( 0.75,  0.25) * vhTexel, vhZ)) +
-                        texture(vhLodShadowMap, vec3(vhLs.xy + vec2(-0.25,  0.75) * vhTexel, vhZ)));
-                    float vhBoxDist = length(worldPos.xz + vhLodShadowOffset.xz);
+                    float vhLit;
+                    if (vhFaceAxis >= 4 || vhFromCamera > 280.0)
+                    {
+                        vhLit = texture(vhLodShadowMap, vec3(vhLs.xy, vhZ));
+                    }
+                    else
+                    {
+                        vhLit = 0.25 * (
+                            texture(vhLodShadowMap, vec3(vhLs.xy + vec2(-0.75, -0.25) * vhTexel, vhZ)) +
+                            texture(vhLodShadowMap, vec3(vhLs.xy + vec2( 0.25, -0.75) * vhTexel, vhZ)) +
+                            texture(vhLodShadowMap, vec3(vhLs.xy + vec2( 0.75,  0.25) * vhTexel, vhZ)) +
+                            texture(vhLodShadowMap, vec3(vhLs.xy + vec2(-0.25,  0.75) * vhTexel, vhZ)));
+                    }
                     float vhMapWeight = (1.0 - smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, vhBoxDist))
                         * smoothstep(0.03, 0.08, vhSun.y);
                     vhShadowed = max(vhShadowed, (1.0 - vhLit) * vhMapWeight * vhSmallShadowShare);

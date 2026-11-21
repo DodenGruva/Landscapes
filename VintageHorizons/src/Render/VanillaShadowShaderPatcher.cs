@@ -406,7 +406,7 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "            float vhCastReachSq = vhVanillaCastReach * vhVanillaCastReach;\n"
         + "            float vhShadowed = 0.0;\n"
         + "            float vhAlong = 12.0;\n"
-        + "            for (int vhStep = 0; vhStep < 12; vhStep++) {\n"
+        + "            for (int vhStep = 0; vhStep < 9; vhStep++) {\n"
         + "                vec2 vhAt = vhWorldPos.xz + vhSunDir * vhAlong;\n"
         + "                if (dot(vhAt, vhAt) > vhReachSq) break;\n"
         + "                float vhLand = texture(vhShadowHeights, (vhAt + vhShadowWrap) / vhShadowSpan).r * 4096.0;\n"
@@ -422,7 +422,7 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "                    vhShadowed = max(vhShadowed, vhBlock * (1.0 - vhGame));\n"
         + "                    if (vhShadowed >= 1.0) break;\n"
         + "                }\n"
-        + "                vhAlong *= 1.45;\n"
+        + "                vhAlong *= 1.67;\n"
         + "            }\n"
         + "            float vhFineShare = vhSmallShadowShare * (1.0 - vhVanillaCov);\n"
         + "            if (vhLodShadowMapReady == 1 && vhFineShare > vhShadowed) {\n"
@@ -544,6 +544,29 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         // Optional shadowsplit debug tint in applyFogAndShadowWithNormal and applyFogAndShadowFromBrightness.
         s = InjectDebugAfterAnchor(s, FragmentApplyNormalAnchor);
         s = InjectDebugAfterAnchor(s, FragmentApplyBrightAnchor);
+
+        // In chunkopaque.fsh, getBrightnessFromShadowMap() runs before the alpha-test discard,
+        // forcing every transparent leaf-cutout pixel in dense forests through 18 vanilla shadow
+        // taps + our world shadow pass before throwing it away. OutColor.a == texColor.a through
+        // applyFogAndShadowFromBrightness, so discarding cutout pixels upfront is visually identical
+        // and skips 50-70% of leaf fragment work.
+        const string chunkOpaqueShadowAnchor = "float b = getBrightnessFromShadowMap();";
+        const string chunkOpaqueAlphaCheck = "float aTest = outColor.a + max(0.0, 1 - rgba.a) * min(1, outColor.a * 10) - lod0Fade;";
+        int mainAt = s.IndexOf("void main()", StringComparison.Ordinal);
+        if (mainAt >= 0 && s.Contains(chunkOpaqueAlphaCheck, StringComparison.Ordinal))
+        {
+            int callAt = s.IndexOf(chunkOpaqueShadowAnchor, mainAt, StringComparison.Ordinal);
+            if (callAt > mainAt)
+            {
+                s = s[..callAt]
+                    + "#if NORMALVIEW == 0\n"
+                    + "\tfloat vhEarlyAlpha = texColor.a + max(0.0, 1.0 - rgba.a) * min(1.0, texColor.a * 10.0) - lod0Fade;\n"
+                    + "\tif ((renderFlags & WindModeBitMask) == WindModeWeakLowAlphaTest) vhEarlyAlpha *= 4.0;\n"
+                    + "\tif (vhEarlyAlpha < alphaTest || rgba.a < 0.005) discard;\n"
+                    + "\t#endif\n"
+                    + "\t" + s[callAt..];
+            }
+        }
 
         patched = s;
         return true;

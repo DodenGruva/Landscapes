@@ -11,12 +11,13 @@ namespace VintageHorizons.Render;
 internal static class LodShadowMapMath
 {
     internal const int Resolution = 2048;
-    internal const float HalfExtentBlocks = 640f;
+    internal const float HalfExtentBlocks = 512f;
     internal const float DepthHalfBlocks = 768f;
-    internal const float FadeStartBlocks = 500f;
-    internal const float FadeEndBlocks = 568f;
+    internal const float FadeStartBlocks = 400f;
+    internal const float FadeEndBlocks = 480f;
+    internal const double L0RadiusBlocks = 320.0;
     internal const double RecentreBlocks = 56.0;
-    internal const float SunDotThreshold = 0.999995f;
+    internal const float SunDotThreshold = 0.999962f;
     internal const float MinSunY = 0.03f;
     internal const long DirtyRefreshIntervalMs = 500;
 

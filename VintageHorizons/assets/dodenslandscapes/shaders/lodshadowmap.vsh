@@ -9,6 +9,7 @@ layout(location = 3) in vec4 vhRecordNoise;
 layout(std430, binding = 0) readonly buffer VhPackedQuads { uint vhPackedWords[]; };
 
 uniform mat4 vhLightMatrix;
+uniform vec3 vhSunDir;
 
 void main()
 {
@@ -22,8 +23,15 @@ void main()
     float vhY0 = float(vhHeights & 65535u) * 0.25;
     float vhY1 = float(vhHeights >> 16u) * 0.25;
 
-    // Skip markers, flowers and crossed reed sheets; keep all solid faces (0..5) and flat canopies.
-    if (vhFace >= 6u && vhY0 != vhY1)
+    // Skip markers, flowers, crossed reed sheets, bottom faces (never face a sun above the horizon)
+    // and solid walls facing away from the sun; keep sun-facing solid faces and flat leaf canopies.
+    bool vhSkip = (vhFace == 1u)
+        || (vhFace == 2u && vhSunDir.x > 0.0)
+        || (vhFace == 3u && vhSunDir.x < 0.0)
+        || (vhFace == 4u && vhSunDir.z > 0.0)
+        || (vhFace == 5u && vhSunDir.z < 0.0)
+        || (vhFace >= 6u && vhY0 != vhY1);
+    if (vhSkip)
     {
         gl_Position = vec4(2.0, 0.0, 0.0, 1.0);
         return;

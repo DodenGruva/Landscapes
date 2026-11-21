@@ -90,6 +90,21 @@ def patch_fragment(source):
     s = source[:fn_start] + FRAG_HELPERS + body + source[fn_end:]
     s = inject_debug(s, FRAG_APPLY_NORMAL)
     s = inject_debug(s, FRAG_APPLY_BRIGHT)
+    chunk_shadow = "float b = getBrightnessFromShadowMap();"
+    chunk_alpha = "float aTest = outColor.a + max(0.0, 1 - rgba.a) * min(1, outColor.a * 10) - lod0Fade;"
+    main_at = s.find("void main()")
+    if main_at >= 0 and chunk_alpha in s:
+        call_at = s.find(chunk_shadow, main_at)
+        if call_at > main_at:
+            s = (
+                s[:call_at]
+                + "#if NORMALVIEW == 0\n"
+                + "\tfloat vhEarlyAlpha = texColor.a + max(0.0, 1.0 - rgba.a) * min(1.0, texColor.a * 10.0) - lod0Fade;\n"
+                + "\tif ((renderFlags & WindModeBitMask) == WindModeWeakLowAlphaTest) vhEarlyAlpha *= 4.0;\n"
+                + "\tif (vhEarlyAlpha < alphaTest || rgba.a < 0.005) discard;\n"
+                + "\t#endif\n"
+                + "\t" + s[call_at:]
+            )
     return s
 
 
