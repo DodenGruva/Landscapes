@@ -31,9 +31,101 @@
     if (flatTopLight == 1) shade = max(shade, clamp(normal.y, 0.0, 1.0) * 0.95);
 
     // Decode the tint slot, then snow line on up-facing terrain.
-    // Only the blend band is needed here; the tint itself arrives interpolated.
-    int band = int(vertexColor.a * 255.0 + 0.5) / TINT_SLOTS;  // 0 opaque, 1 water, 2 thin, 3 observed snow
+    int vhSlotRaw = int(vertexColor.a * 255.0 + 0.5);
+    int band = vhSlotRaw / TINT_SLOTS;  // 0 opaque, 1 water, 2 thin, 3 observed snow
     bool translucent = band == 1 || band == 2;
+
+#ifdef VH_PACKED
+    // Post-Early-Z climate, seasonal leaf variation and frost resolution (0.5.3-dev.57).
+    int vhSlot = clamp(vhSlotRaw - band * TINT_SLOTS, 0, TINT_SLOTS - 1);
+    vec3 tint = tintFallback[vhSlot].rgb;
+    float tintAlpha = tintFallback[vhSlot].a;
+    float snowLineAtVertex = snowLineY;
+    float frostAtVertex = 0.0;
+
+    vec4 vhClimateSample = vec4(0.0);
+    bool vhHaveClimate = false;
+    if (climateFieldEnabled == 1)
+    {
+        float fx = terrainPos.x / climateCellBlocks - 0.5;
+        float fz = terrainPos.z / climateCellBlocks - 0.5;
+        int lo = climateMinCellX;
+        int hi = climateMinCellX + climateCapacity - 2;
+        int cx = clamp(int(floor(fx)), lo, hi);
+        int loZ = climateMinCellZ;
+        int hiZ = climateMinCellZ + climateCapacity - 2;
+        int cz = clamp(int(floor(fz)), loZ, hiZ);
+
+        vec4 c00 = climateCell(cx, cz);
+        vec4 c10 = climateCell(cx + 1, cz);
+        vec4 c01 = climateCell(cx, cz + 1);
+        vec4 c11 = climateCell(cx + 1, cz + 1);
+        vhClimateSample = mix(mix(c00, c10, clamp(fx - float(cx), 0.0, 1.0)),
+                              mix(c01, c11, clamp(fx - float(cx), 0.0, 1.0)),
+                              clamp(fz - float(cz), 0.0, 1.0));
+        snowLineAtVertex = climateSnowMinY + vhClimateSample.a * 255.0 * climateSnowStepY;
+        vhHaveClimate = true;
+    }
+
+    vec4 vhPageRow = tintPages[vhSlot];
+    int vhMaterialFlags = int(vhPageRow.b * 255.0 + 0.5);
+    if ((vhMaterialFlags & 2) != 0 && vhHaveClimate)
+    {
+        float vhFrostAdjusted = clamp(
+            vhClimateSample.r * 255.0 - (yLevel - climateSeaLevel) / 1.5,
+            0.0, 255.0) / 255.0;
+        float vhHereTemp = vhFrostAdjusted + seasonTemperature;
+        if (vhHereTemp < 0.333)
+        {
+            float vhFrostNoise = (valuenoise(terrainPos / 2.0)
+                + valuenoise(terrainPos * 2.0)) * 1.25 - 0.5;
+            frostAtVertex = max(0.0, vhFrostNoise)
+                * clamp((0.333 - vhHereTemp) * 15.0, 0.0, 1.0);
+        }
+    }
+
+    int vhTintPage = 255;
+    if (climateTintEnabled == 1 && vhHaveClimate
+        && (climateFadeBlocks <= 0.0 || columnBlocks <= climateFadeBlocks))
+    {
+        vhTintPage = int(vhPageRow.r * 255.0 + 0.5);
+    }
+    if (vhTintPage < 255)
+    {
+        vec2 vhClimate = vhClimateSample.rg * 255.0;
+        float vhSeaDist = yLevel - climateSeaLevel;
+        float vhAdjusted = clamp(vhClimate.x - vhSeaDist / 1.5, 0.0, 255.0);
+        int vhRainY = int(floor(yLevel));
+        float vhRainfall = clamp(
+            vhClimate.y
+            + float((vhRainY - climateRainSeaLevel) / 2)
+            + 5.0 * float(clamp(8 + climateRainSeaLevel - vhRainY, 0, 8)), 0.0, 255.0);
+        float vhWeightTemp = vhAdjusted + max(0.0, vhSeaDist * 1.5);
+        float vhSeasonWeight = clamp(
+            0.5 - cos(vhWeightTemp / 42.0) / 2.3
+            + max(0.0, 128.0 - vhWeightTemp) / 512.0
+            - max(0.0, vhWeightTemp - 130.0) / 200.0, 0.0, 1.0);
+
+        vec4 vhSeasonRow = texelFetch(slotTable, ivec2(vhSlot, 0), 0);
+        vec3 vhSeason = vhSeasonRow.rgb;
+        int vhSeasonPage = int(vhPageRow.g * 255.0 + 0.5);
+        float vhCoarse = clamp((columnBlocks - 1.0)
+            / max(leafSeasonFadeBlocks - 1.0, 1.0), 0.0, 1.0);
+        float vhSeasonAmount = leafSeasonVariation * (1.0 - vhCoarse);
+        if (vhSeasonPage < 255 && vhSeasonAmount > 0.0)
+        {
+            bool vhIsLeaves = (vhMaterialFlags & 1) != 0;
+            // Snap to block coordinates so discrete seasonal rows never step mid-block.
+            vhSeason = mix(vhSeason, seasonAt(vhSeasonPage, floor(terrainPos), vhIsLeaves), vhSeasonAmount);
+        }
+
+        vec4 vhClimateTint = climateColor(vhTintPage, vhAdjusted, vhRainfall);
+        vec3 vhBlended = mix(vhClimateTint.rgb, vhSeason, vhSeasonWeight * vhSeasonRow.a);
+        vec3 vhShare = texelFetch(slotTable, ivec2(vhSlot, 1), 0).rgb;
+        tint = clamp(vhShare + (1.0 - vhShare) * vhBlended, 0.0, 1.0);
+        tintAlpha = vhClimateTint.a;
+    }
+#endif
 
     // WATER IS NOT SHADED BY ITS NORMAL, because vanilla's is not - chunkliquid.fsh has no
     // normal term at all, which the comment above already says. It made no difference while
@@ -45,7 +137,17 @@
     // water at the same depth.
     if (band == 1) shade = 1.0;
 
+#ifdef VH_PACKED
+    vec3 vhBaseRgb = vertexColor.rgb;
+    if (vhBlockSlot >= 0 && vhFaceAxis >= 1 && vhFaceAxis < 4)
+    {
+        int vhColorRow = vhFaceAxis == 1 ? 1 : (vhFaceAxis == 2 ? 8 : 9);
+        vhBaseRgb = texelFetch(blockTable, ivec2(vhBlockSlot, vhColorRow), 0).rgb;
+    }
+    vec3 albedo = vhBaseRgb * tint;
+#else
     vec3 albedo = vertexColor.rgb * tint;
+#endif
     float outAlpha = band == 2 ? THIN_ALPHA : (band == 1 ? WATER_ALPHA : 1.0);
 
     // A cached water surface faces up unless it is a wall; the derivative normal's SIGN is

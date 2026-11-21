@@ -39,6 +39,41 @@ void main()
         return;
     }
 
+    // Early foliage vertex rejections (dev.57), matched identically in lodterrainpackeddepth.vsh:
+    // 1. Flat-top leaf planes viewed below ~9.2 deg (well under the 14.5 deg fragment dither cutoff)
+    //    always discard every pixel, so skip triangle setup and rasterization completely.
+    // 2. Past 352..480 blocks (world-anchored stagger so no ring moves through forests), drop the
+    //    more edge-on diagonal of each crossed leaf cluster and keep the >=70.7% face-on plane.
+    if (vhFace >= 6u)
+    {
+        if (vhY0 == vhY1)
+        {
+            vec3 vhFlatRel = vhRecordOrigin.xyz + vec3((vhX0 + vhX1) * 0.5, vhY0 - vhSinkY, (vhZ0 + vhZ1) * 0.5);
+            float vhFlatDist = length(vhFlatRel);
+            if (vhFlatDist > 32.0 && abs(vhFlatRel.y) < 0.16 * vhFlatDist)
+            {
+                gl_Position = vec4(2.0, 0.0, 0.0, 1.0);
+                return;
+            }
+        }
+        else if (vhX0 != vhX1 && vhZ0 != vhZ1)
+        {
+            vec2 vhMidRel = vhRecordOrigin.xz + vec2((vhX0 + vhX1) * 0.5, (vhZ0 + vhZ1) * 0.5);
+            uint vhThinHash = uint(int(vhX0) * 7 + int(vhZ0) * 13
+                + vhRecordMask.x * 31 + vhRecordMask.y * 61) & 31u;
+            float vhThinDist = 352.0 + float(vhThinHash) * 4.0;
+            if (dot(vhMidRel, vhMidRel) > vhThinDist * vhThinDist)
+            {
+                bool vhPreferFace7 = abs(vhMidRel.x + vhMidRel.y) > abs(vhMidRel.y - vhMidRel.x);
+                if ((vhFace == 6u && vhPreferFace7) || (vhFace == 7u && !vhPreferFace7))
+                {
+                    gl_Position = vec4(2.0, 0.0, 0.0, 1.0);
+                    return;
+                }
+            }
+        }
+    }
+
     vec3 vertexPositionIn;
     if (vhFace == 0u)
     {
@@ -152,37 +187,38 @@ void main()
     if ((vhGeometry & 0x80000000u) != 0u)
     {
         vhBlockSlot = int(vhColor & 0x000FFFFFu);
-        // One colour row alone. This is the quad's albedo - the averaged colour it carries
-        // INSTEAD of its own, which every fragment needs whether or not the band asks for a
-        // texture - so it is the one row that belongs at this stage. The atlas rectangle, the
-        // mean and the overlay are read by the band, in the band.
-        //
-        // Row 1 for tops and bottoms, rows 8 and 9 for walls along X (West, East) and along Z
-        // (North, South). A block's colour is its top's, and a standing log's top is the cut
-        // end: its bark drew at the colour of its rings.
-        int vhColorRow = vhFace < 2u ? 1 : (vhFace < 4u ? 8 : 9);
-        vec4 vhAverage = texelFetch(blockTable, ivec2(vhBlockSlot, vhColorRow), 0);
-        vertexColorIn = vec4(vhAverage.rgb, float(vhColor >> 24u) / 255.0);
-        // Row 9's alpha above one marks leaves, whose sheet tiles up a plane of any height where
-        // a plant's is one picture. A flat plane has no height to tile up, and already holds
-        // its position. Leaves under other leaves sit in their shade (LodMesher.LeafBuried), and
-        // a stack's foot in its own, the more the taller it is.
-        if (vhFace >= 6u && vhAverage.a > 1.5)
+        float vhAlpha = float(vhColor >> 24u) / 255.0;
+        if (vhFace < 6u)
         {
-            vhFaceAxis = 5;
-            vertexColorIn.rgb *= 1.0 - 0.03 * float((vhColor >> 20u) & 15u);
-            if (vhY1 > vhY0)
-            {
-                vhPlaneUv.y *= (vhY1 - vhY0) / max(max(vhX1 - vhX0, vhZ1 - vhZ0), 1.0);
-                if (vhLogicalCorner < 2u)
-                    vertexColorIn.rgb *= 1.0 - mix(0.16, 0.36, clamp((vhY1 - vhY0) / 12.0, 0.0, 1.0));
-            }
-            else
-            {
-                vhFaceAxis = 6;
-            }
+            // Solid textured quads resolve their averaged albedo from blockTable in the
+            // post-Early-Z fragment pass (dev.57) instead of per hidden vertex.
+            vertexColorIn = vec4(1.0, 1.0, 1.0, vhAlpha);
         }
-        if (vhFace >= 6u && plantTextureEnabled == 0) vhBlockSlot = -1;
+        else
+        {
+            vec4 vhAverage = texelFetch(blockTable, ivec2(vhBlockSlot, 9), 0);
+            vertexColorIn = vec4(vhAverage.rgb, vhAlpha);
+            // Row 9's alpha above one marks leaves, whose sheet tiles up a plane of any height where
+            // a plant's is one picture. A flat plane has no height to tile up, and already holds
+            // its position. Leaves under other leaves sit in their shade (LodMesher.LeafBuried), and
+            // a stack's foot in its own, the more the taller it is.
+            if (vhAverage.a > 1.5)
+            {
+                vhFaceAxis = 5;
+                vertexColorIn.rgb *= 1.0 - 0.03 * float((vhColor >> 20u) & 15u);
+                if (vhY1 > vhY0)
+                {
+                    vhPlaneUv.y *= (vhY1 - vhY0) / max(max(vhX1 - vhX0, vhZ1 - vhZ0), 1.0);
+                    if (vhLogicalCorner < 2u)
+                        vertexColorIn.rgb *= 1.0 - mix(0.16, 0.36, clamp((vhY1 - vhY0) / 12.0, 0.0, 1.0));
+                }
+                else
+                {
+                    vhFaceAxis = 6;
+                }
+            }
+            if (plantTextureEnabled == 0) vhBlockSlot = -1;
+        }
     }
     else
     {

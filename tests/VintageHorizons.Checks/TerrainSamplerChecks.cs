@@ -88,6 +88,29 @@ public static class TerrainSamplerChecks
                     c.Eq(expectedUnit, depthProg.textureLocations[name],
                         "lodterrainpackeddepth assigns " + name + " to shared layout unit");
                 }
+
+                // Dev.57 forest optimizations: depth and colour vertex shaders must keep identical
+                // early foliage rejections (flat-top angle cull + outer-L0 diagonal thinning), and
+                // packed climate/season/solid-albedo resolution runs post-Early-Z in fragment stage.
+                string depthVsh = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+                    "assets", "dodenslandscapes", "shaders", "lodterrainpackeddepth.vsh"));
+                string depthFsh = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+                    "assets", "dodenslandscapes", "shaders", "lodterrainpackeddepth.fsh"));
+                string bodyVsh = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+                    "assets", "dodenslandscapes", "shaderincludes", "lodterrainbody.vsh"));
+                string surfFsh = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+                    "assets", "dodenslandscapes", "shaderincludes", "lodsurfacecolor.fsh"));
+                c.True(depthVsh.Contains("abs(vhFlatRel.y) < 0.16 * vhFlatDist", StringComparison.Ordinal)
+                    && bodyVsh.Contains("abs(vhFlatRel.y) < 0.16 * vhFlatDist", StringComparison.Ordinal),
+                    "depth pre-pass and packed colour pass agree on edge-on flat-top leaf culling");
+                c.True(depthVsh.Contains("vhPreferFace7", StringComparison.Ordinal)
+                    && bodyVsh.Contains("vhPreferFace7", StringComparison.Ordinal),
+                    "depth pre-pass and packed colour pass agree on outer-L0 diagonal leaf thinning");
+                c.True(depthFsh.Contains("if (vhFaceAxis == 4)", StringComparison.Ordinal),
+                    "depth pre-pass skips reed/crop cob lookups on leaf sheets");
+                c.True(surfFsh.Contains("#ifdef VH_PACKED", StringComparison.Ordinal)
+                    && surfFsh.Contains("seasonAt(vhSeasonPage, floor(terrainPos)", StringComparison.Ordinal),
+                    "packed terrain resolves climate/season/solid albedo in the post-Early-Z fragment pass");
             }
         }
         finally

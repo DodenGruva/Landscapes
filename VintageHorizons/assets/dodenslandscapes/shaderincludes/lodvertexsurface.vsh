@@ -12,6 +12,7 @@
         noiseOrigin.y + vertexPositionIn.z);
 
     int slotRaw = int(vhSurfaceColor.a * 255.0 + 0.5);
+#ifndef VH_PACKED
     int slot = clamp(slotRaw - (slotRaw / TINT_SLOTS) * TINT_SLOTS, 0, TINT_SLOTS - 1);
     // The flat fallback: the engine's own blended answer for this slot, already diluted by its
     // untinted share. This is what draws where the shader cannot finish the tint itself - no
@@ -160,6 +161,7 @@
         // but ordinary water's climate map uses alpha to control its material opacity.
         tintAlpha = climateTint.a;
     }
+#endif
 
     sectionLocal = vertexPositionIn;
 

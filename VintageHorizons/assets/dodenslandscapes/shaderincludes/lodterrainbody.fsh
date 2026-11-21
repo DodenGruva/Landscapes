@@ -51,8 +51,13 @@ void main()
         {
             const float vhCornerRadius = 0.6;
             vec2 vhCorner = max(abs(vhSheetUv * 2.0 - 1.0) - (1.0 - vhCornerRadius), 0.0) / vhCornerRadius;
-            float vhRagged = fract(sin(dot(floor(vhSheetUv * 16.0), vec2(12.9898, 78.233))) * 43758.5453);
-            if (dot(vhCorner, vhCorner) > 1.0 - 0.6 * vhRagged * min(vhCorner.x, vhCorner.y)) discard;
+            float vhCornerSq = dot(vhCorner, vhCorner);
+            if (vhCornerSq > 1.0) discard;
+            if (vhCornerSq > 0.4 && vhCorner.x > 0.0 && vhCorner.y > 0.0)
+            {
+                float vhRagged = fract(sin(dot(floor(vhSheetUv * 16.0), vec2(12.9898, 78.233))) * 43758.5453);
+                if (vhCornerSq > 1.0 - 0.6 * vhRagged * min(vhCorner.x, vhCorner.y)) discard;
+            }
         }
         vec4 vhSheet = vhBlockSlot >= 0
             ? texelFetch(blockTable, ivec2(vhBlockSlot, 0), 0)
@@ -66,19 +71,25 @@ void main()
             // Past three levels a tile starts to borrow its neighbours in the shared atlas.
             float vhSheetLod = min(max(vhSheetMip - blockTextureDetail, 0.0), 3.0);
             vec4 vhFoliage = textureLod(blockAtlas, vhSheet.xy + vhSheetUv * vhSheetSize, vhSheetLod);
-            vec4 vhMeanRow = texelFetch(blockTable, ivec2(vhBlockSlot, 2), 0);
+            vec4 vhMeanRow = vec4(0.0);
             vec4 vhCob = vec4(0.0);
-            if (vhMeanRow.a > 0.5)
+            if (vhFaceAxis == 4)
             {
-                vec4 vhCobs = texelFetch(blockTable, ivec2(vhBlockSlot, 3), 0);
-                vhCob = textureLod(blockAtlas,
-                    vhCobs.xy + vhSheetUv * (vhCobs.zw - vhCobs.xy), vhSheetLod);
+                vhMeanRow = texelFetch(blockTable, ivec2(vhBlockSlot, 2), 0);
+                if (vhMeanRow.a > 0.5)
+                {
+                    vec4 vhCobs = texelFetch(blockTable, ivec2(vhBlockSlot, 3), 0);
+                    vhCob = textureLod(blockAtlas,
+                        vhCobs.xy + vhSheetUv * (vhCobs.zw - vhCobs.xy), vhSheetLod);
+                }
             }
 
             // Mips average thin stems with the clear pixels around them, so a fixed test would
             // lose the plant with distance. The test falls with them to keep it standing.
             float vhCoverage = max(vhFoliage.a, vhCob.a);
             if (vhCoverage < mix(0.5, 0.12, vhSheetLod / 3.0)) discard;
+
+            if (vhFaceAxis >= 5) vhMeanRow = texelFetch(blockTable, ivec2(vhBlockSlot, 2), 0);
 
             // Clear texels store a colour the game never shows, and mips stir it into their
             // neighbours, so the pattern bows out where the mean is the better answer (G302).

@@ -11,10 +11,12 @@ in float dist;
 in float radialDistance;
 in float fogAmount;
 in float edgeFade;
+#ifndef VH_PACKED
 in vec3 tint;
 in float tintAlpha;
 in float snowLineAtVertex;
 in float frostAtVertex;
+#endif
 in vec3 terrainPos;
 in vec3 sectionLocal;
 
@@ -515,6 +517,73 @@ layout(location = 3) out vec4 outGPosition;
 #endif
 
 #include noise3d.ash
+#ifdef VH_PACKED
+// Post-Early-Z climate, seasonal and frost tinting for packed terrain (0.5.3-dev.57).
+// Runs only on the 1x winning visible pixels after the GL_EQUAL Z-prepass instead of on
+// millions of hidden forest vertices.
+uniform sampler2D slotTable;
+uniform sampler2D climateField;
+uniform sampler2D climateMaps;
+uniform sampler2D seasonColumn;
+uniform vec4 tintFallback[TINT_SLOTS];
+uniform vec4 tintPages[TINT_SLOTS];
+uniform float leafSeasonVariation;
+uniform float leafSeasonFadeBlocks;
+uniform int leafSeasonCheapRow;
+uniform float climateFadeBlocks;
+uniform int climateFieldEnabled;
+uniform int climateTintEnabled;
+uniform int climateMinCellX;
+uniform int climateMinCellZ;
+uniform int climateCapacity;
+uniform float climateCellBlocks;
+uniform float climateSeaLevel;
+uniform int climateRainSeaLevel;
+uniform float climateSnowMinY;
+uniform float climateSnowStepY;
+uniform float snowLineY;
+uniform float seasonTemperature;
+
+vec4 climateCell(int cellX, int cellZ)
+{
+    int wrap = climateCapacity - 1;
+    return texelFetch(climateField, ivec2(cellX & wrap, cellZ & wrap), 0);
+}
+
+vec3 seasonAt(int page, vec3 p, bool leaves)
+{
+    float rowNoise;
+    if (leafSeasonCheapRow != 0)
+    {
+        vec3 cell = floor(p * 0.25);
+        rowNoise = fract(dot(cell, vec3(0.1031, 0.0973, 0.1249)) * 13.0);
+    }
+    else
+    {
+        rowNoise = leaves
+            ? (valuenoise(p / 6.0) + valuenoise(p / 2.0) - 0.55) * 1.25
+            : (valuenoise(p / 24.0) + valuenoise(p / 12.0) - 0.55) * 1.25;
+    }
+    int row = clamp(int(rowNoise * 16.0), 0, 15);
+    return texelFetch(seasonColumn, ivec2(row, page), 0).rgb;
+}
+
+vec4 climateColor(int page, float temperature, float rainfall)
+{
+    float u = clamp(temperature, 0.0, 255.0);
+    float v = clamp(rainfall, 0.0, 255.0);
+    int x0 = clamp(int(u), 0, 254);
+    int y0 = clamp(int(v), 0, 254);
+    int row = page * 256;
+    vec4 c00 = texelFetch(climateMaps, ivec2(x0, row + y0), 0);
+    vec4 c10 = texelFetch(climateMaps, ivec2(x0 + 1, row + y0), 0);
+    vec4 c01 = texelFetch(climateMaps, ivec2(x0, row + y0 + 1), 0);
+    vec4 c11 = texelFetch(climateMaps, ivec2(x0 + 1, row + y0 + 1), 0);
+    float fx = u - float(x0);
+    float fy = v - float(y0);
+    return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
+}
+#endif
 #include dither.fsh
 #include fogandlight.fsh
 #include skycolor.fsh

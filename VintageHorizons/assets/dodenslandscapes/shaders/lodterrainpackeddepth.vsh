@@ -85,6 +85,37 @@ void main()
         return;
     }
 
+    // Exact same early foliage vertex rejections as lodterrainbody.vsh (dev.57).
+    if (vhFace >= 6u)
+    {
+        if (vhY0 == vhY1)
+        {
+            vec3 vhFlatRel = vhRecordOrigin.xyz + vec3((vhX0 + vhX1) * 0.5, vhY0 - vhSinkY, (vhZ0 + vhZ1) * 0.5);
+            float vhFlatDist = length(vhFlatRel);
+            if (vhFlatDist > 32.0 && abs(vhFlatRel.y) < 0.16 * vhFlatDist)
+            {
+                gl_Position = vec4(2.0, 0.0, 0.0, 1.0);
+                return;
+            }
+        }
+        else if (vhX0 != vhX1 && vhZ0 != vhZ1)
+        {
+            vec2 vhMidRel = vhRecordOrigin.xz + vec2((vhX0 + vhX1) * 0.5, (vhZ0 + vhZ1) * 0.5);
+            uint vhThinHash = uint(int(vhX0) * 7 + int(vhZ0) * 13
+                + vhRecordMask.x * 31 + vhRecordMask.y * 61) & 31u;
+            float vhThinDist = 352.0 + float(vhThinHash) * 4.0;
+            if (dot(vhMidRel, vhMidRel) > vhThinDist * vhThinDist)
+            {
+                bool vhPreferFace7 = abs(vhMidRel.x + vhMidRel.y) > abs(vhMidRel.y - vhMidRel.x);
+                if ((vhFace == 6u && vhPreferFace7) || (vhFace == 7u && !vhPreferFace7))
+                {
+                    gl_Position = vec4(2.0, 0.0, 0.0, 1.0);
+                    return;
+                }
+            }
+        }
+    }
+
     vec3 vertexPositionIn;
     if (vhFace == 0u)
     {

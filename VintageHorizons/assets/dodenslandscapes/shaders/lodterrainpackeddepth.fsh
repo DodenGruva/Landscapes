@@ -65,8 +65,13 @@ void main()
         {
             const float vhCornerRadius = 0.6;
             vec2 vhCorner = max(abs(vhSheetUv * 2.0 - 1.0) - (1.0 - vhCornerRadius), 0.0) / vhCornerRadius;
-            float vhRagged = fract(sin(dot(floor(vhSheetUv * 16.0), vec2(12.9898, 78.233))) * 43758.5453);
-            if (dot(vhCorner, vhCorner) > 1.0 - 0.6 * vhRagged * min(vhCorner.x, vhCorner.y)) discard;
+            float vhCornerSq = dot(vhCorner, vhCorner);
+            if (vhCornerSq > 1.0) discard;
+            if (vhCornerSq > 0.4 && vhCorner.x > 0.0 && vhCorner.y > 0.0)
+            {
+                float vhRagged = fract(sin(dot(floor(vhSheetUv * 16.0), vec2(12.9898, 78.233))) * 43758.5453);
+                if (vhCornerSq > 1.0 - 0.6 * vhRagged * min(vhCorner.x, vhCorner.y)) discard;
+            }
         }
         vec4 vhSheet = vhBlockSlot >= 0
             ? texelFetch(blockTable, ivec2(vhBlockSlot, 0), 0)
@@ -79,13 +84,18 @@ void main()
             float vhSheetMip = log2(max(max(vhSheetFootprint.x, vhSheetFootprint.y), 1.0));
             float vhSheetLod = min(max(vhSheetMip - blockTextureDetail, 0.0), 3.0);
             float vhFoliageAlpha = textureLod(blockAtlas, vhSheet.xy + vhSheetUv * vhSheetSize, vhSheetLod).a;
-            vec4 vhMeanRow = texelFetch(blockTable, ivec2(vhBlockSlot, 2), 0);
             float vhCobAlpha = 0.0;
-            if (vhMeanRow.a > 0.5)
+            // Only crossed plants/reeds (vhFaceAxis == 4) carry cob overlays; skip the extra
+            // blockTable fetch on every overdrawn leaf sheet (vhFaceAxis >= 5).
+            if (vhFaceAxis == 4)
             {
-                vec4 vhCobs = texelFetch(blockTable, ivec2(vhBlockSlot, 3), 0);
-                vhCobAlpha = textureLod(blockAtlas,
-                    vhCobs.xy + vhSheetUv * (vhCobs.zw - vhCobs.xy), vhSheetLod).a;
+                vec4 vhMeanRow = texelFetch(blockTable, ivec2(vhBlockSlot, 2), 0);
+                if (vhMeanRow.a > 0.5)
+                {
+                    vec4 vhCobs = texelFetch(blockTable, ivec2(vhBlockSlot, 3), 0);
+                    vhCobAlpha = textureLod(blockAtlas,
+                        vhCobs.xy + vhSheetUv * (vhCobs.zw - vhCobs.xy), vhSheetLod).a;
+                }
             }
             float vhCoverage = max(vhFoliageAlpha, vhCobAlpha);
             if (vhCoverage < mix(0.5, 0.12, vhSheetLod / 3.0)) discard;

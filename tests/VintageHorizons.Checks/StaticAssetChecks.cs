@@ -1194,12 +1194,12 @@ public static class StaticAssetChecks
             "the vertex body branches on the variant exactly twice");
         c.Eq(1, Occurrences(fragment, "#ifdef VH_INDIRECT"),
             "the fragment body branches on the variant exactly once");
-        c.Eq(2, Occurrences(vertex, "#ifndef VH_PACKED"),
-            "vertex inputs and expanded texture payloads are the only established-path branches");
+        c.Eq(4, Occurrences(vertex, "#ifndef VH_PACKED"),
+            "vertex inputs, expanded texture payloads, and non-packed climate/tint work are the only non-packed vertex branches");
         c.Eq(1, Occurrences(vertex, "#ifdef VH_PACKED"),
             "the vertex body branches once to decode pulled packed quads");
-        c.Eq(0, Occurrences(fragment, "#ifdef VH_PACKED"),
-            "block texture sampling is shared by the visible legacy and optional packed paths");
+        c.Eq(3, Occurrences(fragment, "#ifdef VH_PACKED"),
+            "packed fragment branches move climate/season tint and solid block-table albedo post-Early-Z");
         c.True(vertex.Contains("uint vhQuad = uint(gl_VertexID) / 4u;", StringComparison.Ordinal)
             && vertex.Contains("uint vhLogicalCorner = uint(gl_VertexID) % 4u;", StringComparison.Ordinal)
             && vertex.Contains("uint vhBase = vhQuad * 3u;", StringComparison.Ordinal)
@@ -1236,10 +1236,10 @@ public static class StaticAssetChecks
         // One #else per stage: the declaration block. The second vertex branch only fills
         // the varyings and has no established-path half, and the SSAO branches the engine
         // includes bring in are #if, not #ifdef, so they are not counted here.
-        c.Eq(2, Occurrences(vertex, "#else"),
-            "only the input and per-section declaration blocks have two halves");
-        c.Eq(4, Occurrences(fragment, "#else"),
-            "fragment alternatives also map the shared water-coverage sample in depth and OIT coordinates");
+        c.Eq(3, Occurrences(vertex, "#else"),
+            "only the input, climate-uniform, and per-section declaration blocks have two halves");
+        c.Eq(5, Occurrences(fragment, "#else"),
+            "fragment alternatives map the water-coverage sample and post-Early-Z packed albedo");
     }
 
     /// <summary>Non-blank, non-comment lines: what a wrapper actually compiles.</summary>
@@ -1635,11 +1635,11 @@ public static class StaticAssetChecks
         c.True(vertex.Contains("texelFetch(blockTable, ivec2(vhBlockSlot, 1), 0)",
                 StringComparison.Ordinal),
             "while the averaged colour is still read per vertex, where the albedo is needed");
-        // And a packed wall reads its own axis's colour row. A block's colour is its top's, so
-        // without this a standing log's bark drew at the colour of its cut end's rings.
-        c.True(vertex.Contains("int vhColorRow = vhFace < 2u ? 1 : (vhFace < 4u ? 8 : 9);",
+        // And a packed wall reads its own axis's colour row post-Early-Z in the fragment pass.
+        // A block's colour is its top's, so without this a standing log's bark drew as its cut end.
+        c.True(fragment.Contains("int vhColorRow = vhFaceAxis == 1 ? 1 : (vhFaceAxis == 2 ? 8 : 9);",
                 StringComparison.Ordinal)
-            && vertex.Contains("texelFetch(blockTable, ivec2(vhBlockSlot, vhColorRow), 0)",
+            && fragment.Contains("texelFetch(blockTable, ivec2(vhBlockSlot, vhColorRow), 0)",
                 StringComparison.Ordinal),
             "a packed wall takes its colour from its own axis's row");
 

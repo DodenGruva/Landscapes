@@ -175,12 +175,17 @@ uniform float sectionSize;
 #endif
 // -----------------------------------------------------------------------------
 
-// Tint is resolved per VERTEX, not per fragment: the slot is constant across a quad and
-// everything the tint depends on varies smoothly with position, so interpolating the result is
-// equivalent and saves the lookups per fragment.
+// Tint is resolved per VERTEX on non-packed paths. For VH_PACKED, the Z-prepass (dev.56) runs
+// the shading fragment shader at 1x overdraw via GL_EQUAL, so climate/season/frost tinting moves
+// to the post-Early-Z fragment stage (dev.57) instead of running on millions of hidden vertices.
 // Must equal LodTintRegistry.MaxSlots; LoadShader logs an error if it does not.
 const int TINT_SLOTS = 64;
 
+// Included unconditionally because vertexwarp.vsh below also relies on noise3d.ash
+// and Vintage Story's include expander deduplicates includes before GLSL preprocessing.
+#include noise3d.ash
+
+#ifndef VH_PACKED
 // The climate field, and what it takes to finish a tint from it.
 //
 // Until 0.3.179 there was one finished colour per slot, sampled where the PLAYER stood, so the
@@ -312,10 +317,8 @@ uniform float climateSnowStepY;
 uniform float snowLineY;
 uniform float seasonTemperature;
 
-// The ENGINE'S own value noise, included rather than transcribed. colormap.vsh builds both the
-// row and the column jitter out of it, and a transcription that drifted would put distant leaves
-// in a different season from the ones beside them with nothing to say so. See G144.
-#include noise3d.ash
+// The ENGINE'S own value noise is included above unconditionally so vertexwarp.vsh
+// always sees gnoise() after textual include deduplication.
 
 // One cell's temperature and rainfall, in 0..255. The wrap is the field's own: a window of
 // cells stored in a ring, so a cell address folds into the buffer the same way in both
@@ -405,6 +408,11 @@ out vec3 tint;
 out float tintAlpha;
 out float snowLineAtVertex;
 out float frostAtVertex;
+#else
+// Keep wave uniforms declared for shared ApplyFrameUniforms uploads on packed terrain.
+uniform float vhOceanity;
+uniform float vhWaveReach;
+#endif
 out vec4 worldPos;
 out vec4 vertexColor;
 out float yLevel;
