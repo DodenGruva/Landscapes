@@ -3,13 +3,15 @@
 // Terrain shadows on the game's own terrain (0.5.3-dev.45; owner: a hillside's shadow vanished chunk
 // by chunk as he walked into it). Drawn between the game's terrain (opaque 0.37) and ours (0.38), so
 // every pixel with depth is the game's. The same two height maps and the same march as
-// lodsurfacefinish.fsh (TerrainShadowChecks keeps the two alike) give how dark cached terrain would
-// be here. Where the game draws its own shadows they give way to them by the game's own receiver
-// fade, as on cached terrain (dev.47, the owner's reference videos), small ones (trees, bumps)
-// completely (dev.48); past it they carry on over the game's ground. The pixel is multiplied by
-// the shadow alone. dev.46 read the game's shadow map and dev.47 guessed each face's shade from
-// screen-space normals; the first left a dark chunk-edged block, the second bright block outlines,
-// where thin step faces got the wrong normal (owner's screenshots).
+// lodsurfacefinish.fsh (TerrainShadowChecks keeps the two alike) find what stands between this
+// pixel and the sun. The pixel is multiplied by the shadow alone.
+//
+// Split by caster (dev.49, owner): every point the march finds is the game's to shade when the
+// game's far shadow map holds it - inside that map's box, in a chunk the game draws - and the
+// game's shadow reaches this pixel; otherwise it is ours. One caster, one system: trees, houses and
+// near hills keep the game's crisp shadows, and a distant hill's shadow reaches the player's feet.
+// dev.47-dev.48 split by the pixel's distance instead, which left a lit ring wherever a hill the
+// game does not draw shaded the ground near the player (owner's videos).
 uniform sampler2D sceneDepth;
 uniform mat4 invProjection;
 uniform mat4 invView;
@@ -27,20 +29,66 @@ uniform vec2 vhFineShadowWrap;
 uniform float vhFineShadowSpan;
 uniform float vhFineShadowReach;
 
-// The game's own shadows: its shadowRangeFar (0 when it draws none) and shadowIntensity.
+// The game's far shadow map: its shadowRangeFar (0 when it draws no shadows), shadowIntensity and
+// the matrix its terrain shader takes a camera-relative position into that map with.
 uniform float vhVanillaShadowRange;
 uniform float vhVanillaShadowIntensity;
+uniform mat4 vhVanillaShadowMatrix;
+// Which chunks the game draws (lodownership.fsh's mask, red channel), when vhMaskReady is 1.
+// The camera's chunk and its position inside that chunk place a camera-relative point in it.
+uniform sampler2D readinessMask;
+uniform int vhMaskReady;
+uniform int maskMinX;
+uniform int maskMinZ;
+uniform int maskWidth;
+uniform int maskDepth;
+uniform int maskCapacity;
+uniform int maskVerticalChunks;
+uniform int vhCameraChunkX;
+uniform int vhCameraChunkZ;
+uniform vec2 vhCameraInChunk;
+// 1 tints instead of shading: red where these shadows land, blue where the game's map holds the
+// caster and they leave the shadow to it (`.dlclouds shadowsplit on`).
+uniform int vhShadowSplitDebug;
 
 layout(location = 0) out vec4 outColor;
+
+// How much of the game's far shadow a receiver this far from the camera gets (shadowcoords.vsh).
+float vanillaReceives(float len)
+{
+    float far = clamp(len / vhVanillaShadowRange - 0.15, 0.0, 1.0) * 2.0 - 0.5;
+    return clamp(1.0 - far, 0.0, 1.0);
+}
+
+bool vanillaDrawsChunk(vec3 at)
+{
+    if (vhMaskReady == 0) return true;
+    ivec2 chunk = ivec2(vhCameraChunkX, vhCameraChunkZ) + ivec2(floor((vhCameraInChunk + at.xz) / 32.0));
+    int cellY = int(floor((cameraY + at.y) / 32.0));
+    if (cellY < 0 || cellY >= maskVerticalChunks) return false;
+    if (chunk.x < maskMinX || chunk.x >= maskMinX + maskWidth) return false;
+    if (chunk.y < maskMinZ || chunk.y >= maskMinZ + maskDepth) return false;
+    int wrap = maskCapacity - 1;
+    return texelFetch(readinessMask, ivec2(chunk.x & wrap, (chunk.y & wrap) + cellY * maskCapacity), 0).r > 0.5;
+}
+
+// 1 when the game's far shadow map holds a caster at this camera-relative point: inside the part
+// of the map the game samples (shadowcoords.vsh's 3% border and depth limit), in a drawn chunk.
+float vanillaHolds(vec3 at)
+{
+    vec4 map = vhVanillaShadowMatrix * vec4(at, 1.0);
+    if (any(lessThan(map.xy, vec2(0.03))) || any(greaterThan(map.xy, vec2(0.97))) || map.z >= 0.98) return 0.0;
+    return vanillaDrawsChunk(at) ? 1.0 : 0.0;
+}
 
 void main()
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     float depth = texelFetch(sceneDepth, pixel, 0).r;
+    if (depth >= 1.0) discard;
     vec2 ndc = gl_FragCoord.xy / vec2(textureSize(sceneDepth, 0)) * 2.0 - 1.0;
     vec4 view = invProjection * vec4(ndc, depth * 2.0 - 1.0, 1.0);
     vec3 worldPos = (invView * vec4(view.xyz / view.w, 1.0)).xyz;
-    if (depth >= 1.0) discard;
     float yLevel = cameraY + worldPos.y;
 
     vec3 vhSun = normalize(sunPosition);
@@ -49,22 +97,14 @@ void main()
     if (vhDirectShadow <= 0.0 || vhSun.y <= 0.003 || vhSunFlat <= 0.001 || vhFromCamera >= vhShadowReach) discard;
 
     float vhShadowFade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, vhFromCamera);
-    // Give way where the game draws its own, exactly as lodsurfacefinish.fsh does.
-    float vhGiveWay = 1.0;
-    float vhSmallGiveWay = 1.0;
-    if (vhVanillaShadowRange > 0.0)
-    {
-        float vhToCamera = length(worldPos.xyz);
-        vhGiveWay = 1.0 - vhVanillaShadowIntensity * clamp(1.0
-            - (clamp(vhToCamera / vhVanillaShadowRange - 0.15, 0.0, 1.0) * 2.0 - 0.5), 0.0, 1.0);
-        vhSmallGiveWay = 1.0 - vhVanillaShadowIntensity
-            * (1.0 - smoothstep(0.9 * vhVanillaShadowRange, 1.15 * vhVanillaShadowRange, vhToCamera));
-    }
-    if (vhGiveWay <= 0.0) discard;
+    // How much of the game's own shadow this pixel takes; 0 means every caster is ours.
+    float vhReceives = vhVanillaShadowRange > 0.0
+        ? vhVanillaShadowIntensity * vanillaReceives(length(worldPos)) : 0.0;
     vec2 vhSunDir = vhSun.xz / vhSunFlat;
     float vhSunRise = vhSun.y / vhSunFlat;
     float vhReachSq = vhShadowReach * vhShadowReach;
     float vhShadowed = 0.0;
+    float vhHeld = 0.0;
     float vhAlong = 12.0;
     for (int vhStep = 0; vhStep < 12; vhStep++)
     {
@@ -72,14 +112,21 @@ void main()
         if (dot(vhAt, vhAt) > vhReachSq) break;
         float vhLand = texture(vhShadowHeights, (vhAt + vhShadowWrap) / vhShadowSpan).r * 4096.0;
         float vhRay = yLevel + 1.5 + vhSunRise * vhAlong;
-        vhShadowed = max(vhShadowed, clamp((vhLand - vhRay) / 6.0, 0.0, 1.0));
+        float vhBlock = clamp((vhLand - vhRay) / 6.0, 0.0, 1.0);
+        if (vhBlock > 0.0)
+        {
+            float vhGame = vhReceives > 0.0 ? vhReceives * vanillaHolds(vec3(vhAt.x, vhLand - 1.0 - cameraY, vhAt.y)) : 0.0;
+            vhShadowed = max(vhShadowed, vhBlock * (1.0 - vhGame));
+            vhHeld = max(vhHeld, vhBlock * vhGame);
+        }
         if (vhShadowed >= 1.0) break;
         vhAlong *= 1.45;
     }
-    if (vhSmallShadowShare > vhShadowed && vhSmallGiveWay > 0.0 && vhFromCamera < vhFineShadowReach)
+    if (vhSmallShadowShare > vhShadowed && vhFromCamera < vhFineShadowReach)
     {
         float vhFineReachSq = vhFineShadowReach * vhFineShadowReach;
         float vhSmall = 0.0;
+        float vhSmallHeld = 0.0;
         float vhNear = 2.0;
         for (int vhFineStep = 0; vhFineStep < 8; vhFineStep++)
         {
@@ -87,13 +134,20 @@ void main()
             if (dot(vhAt, vhAt) > vhFineReachSq) break;
             float vhLand = texture(vhFineShadowHeights, (vhAt + vhFineShadowWrap) / vhFineShadowSpan).r * 4096.0;
             float vhRay = yLevel + 0.6 + vhSunRise * vhNear;
-            vhSmall = max(vhSmall, clamp((vhLand - vhRay) / 2.0, 0.0, 1.0));
+            float vhBlock = clamp((vhLand - vhRay) / 2.0, 0.0, 1.0);
+            if (vhBlock > 0.0)
+            {
+                float vhGame = vhReceives > 0.0 ? vhReceives * vanillaHolds(vec3(vhAt.x, vhLand - 1.0 - cameraY, vhAt.y)) : 0.0;
+                vhSmall = max(vhSmall, vhBlock * (1.0 - vhGame));
+                vhSmallHeld = max(vhSmallHeld, vhBlock * vhGame);
+            }
             if (vhSmall >= 1.0) break;
             vhNear *= 1.55;
         }
-        vhShadowed = max(vhShadowed, vhSmall * vhSmallShadowShare
-            * min(1.0, vhSmallGiveWay / max(vhGiveWay, 0.001))
-            * (1.0 - smoothstep(0.85 * vhFineShadowReach, vhFineShadowReach, vhFromCamera)));
+        float vhFineFade = vhSmallShadowShare
+            * (1.0 - smoothstep(0.85 * vhFineShadowReach, vhFineShadowReach, vhFromCamera));
+        vhShadowed = max(vhShadowed, vhSmall * vhFineFade);
+        vhHeld = max(vhHeld, vhSmallHeld * vhFineFade);
     }
 
     // Deep under the land (caves, cellars) the sun never reached; leave the game's light there.
@@ -102,7 +156,16 @@ void main()
     float vhTop = texture(vhShadowHeights, (worldPos.xz + vhShadowWrap) / vhShadowSpan).r * 4096.0;
     float vhOpenSky = 1.0 - smoothstep(12.0, 24.0, vhTop - yLevel);
 
-    float vhOurs = 1.0 - vhDirectShadow * vhGiveWay * vhShadowed * vhShadowFade * vhOpenSky;
+    float vhStrength = vhDirectShadow * vhShadowFade * vhOpenSky;
+    float vhOurs = 1.0 - vhStrength * vhShadowed;
+    if (vhShadowSplitDebug == 1)
+    {
+        float vhGame = vhStrength * vhHeld;
+        if (vhOurs >= 1.0 && vhGame <= 0.0) discard;
+        // Destination times this: red where ours land, blue where the game's map holds the caster.
+        outColor = vec4(1.0 - 0.5 * vhGame, vhOurs * (1.0 - 0.5 * vhGame), vhOurs, 1.0);
+        return;
+    }
     if (vhOurs >= 1.0) discard;
     // Blended as destination times this colour.
     outColor = vec4(vec3(vhOurs), 1.0);

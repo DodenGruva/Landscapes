@@ -10,8 +10,9 @@ namespace VintageHorizons;
 /// Terrain shadows on the game's own terrain (0.5.3-dev.45). A hillside's shadow lay on cached ground
 /// and vanished a chunk at a time as the game took the ground over, because the game's shadow map
 /// holds only what is near the player (owner, 2026-11-20). A full-screen pass between the game's
-/// terrain and ours brings the game's pixels down to the same height-map shadow cached terrain takes,
-/// giving way where the game draws its own shadows, as cached terrain does (dev.47).
+/// terrain and ours brings the game's pixels down to the same height-map shadow cached terrain takes.
+/// Split by caster (dev.49, owner): a caster the game's far shadow map holds is the game's to shade,
+/// every other caster is ours; cached terrain, which the game never shades, takes them all.
 /// </summary>
 public partial class LodTerrainRenderer
 {
@@ -29,6 +30,13 @@ public partial class LodTerrainRenderer
 
     /// <summary>Session switch for comparing (`.dlclouds vanillashadows on|off`); not saved.</summary>
     internal bool VanillaTerrainShadowsEnabled { get; set; } = true;
+
+    /// <summary>
+    /// Session diagnostic (`.dlclouds shadowsplit on|off`): tints the game's ground instead of shading
+    /// it, red where these shadows land and blue where the game's map holds the caster.
+    /// </summary>
+    internal bool ShadowSplitDebug { get; set; }
+    readonly Vec2f vanillaShadowCameraInChunk = new();
     string? vanillaShadowOffReason = "not drawn yet";
 
     internal string VanillaShadowStatus => vanillaShadowOffReason == null
@@ -112,6 +120,8 @@ public partial class LodTerrainRenderer
         int textureUnit1 = GL.GetInteger(GetPName.TextureBinding2D);
         GL.ActiveTexture(TextureUnit.Texture2);
         int textureUnit2 = GL.GetInteger(GetPName.TextureBinding2D);
+        GL.ActiveTexture(TextureUnit.Texture3);
+        int textureUnit3 = GL.GetInteger(GetPName.TextureBinding2D);
         GL.ActiveTexture((TextureUnit)state.ActiveTexture);
         IShaderProgram? incoming = ShaderProgramBase.CurrentShaderProgram;
         bool depthTest = GL.IsEnabled(EnableCap.DepthTest);
@@ -149,7 +159,7 @@ public partial class LodTerrainRenderer
             p.Uniform("cameraY", (float)cam.Y);
             p.Uniform("sunPosition", vanillaShadowSun);
             p.Uniform("vhDirectShadow", direct);
-            BindVanillaShadowFade(p);
+            BindShadowSplit(p, cam);
             LodShadowHeightField.Shape coarse = LodShadowHeightField.Coarse;
             p.Uniform("vhShadowWrap", (float)RainWrap(cam.X, coarse.SpanBlocks), (float)RainWrap(cam.Z, coarse.SpanBlocks));
             p.Uniform("vhShadowSpan", (float)coarse.SpanBlocks);
@@ -192,6 +202,8 @@ public partial class LodTerrainRenderer
             GL.BindTexture(TextureTarget.Texture2D, textureUnit1);
             GL.ActiveTexture(TextureUnit.Texture2);
             GL.BindTexture(TextureTarget.Texture2D, textureUnit2);
+            GL.ActiveTexture(TextureUnit.Texture3);
+            GL.BindTexture(TextureTarget.Texture2D, textureUnit3);
             GL.ActiveTexture((TextureUnit)state.ActiveTexture);
             if (!LodGlStateGuard.TryRestore(rainStateApi, state, out string restoreFailure))
                 failure ??= new InvalidOperationException("state restore after vanilla terrain shadows failed: " + restoreFailure);
@@ -209,16 +221,40 @@ public partial class LodTerrainRenderer
     }
 
     /// <summary>
-    /// The game's shadow setting and range as its terrain shader uses them: 0 to 2 (none, far, far and
-    /// near) and shadowRangeFar, 0 when it draws no shadows. Terrain shadows give way inside it.
+    /// What the pass needs to tell the game's casters from ours: the game's far shadow range (0 when it
+    /// draws no shadows, or its matrix is missing), intensity and matrix, as its terrain shader takes
+    /// them this frame, and the chunks it draws. Without the chunk mask every caster inside the map's
+    /// box counts as the game's.
     /// </summary>
-    int VanillaShadowQuality => Math.Clamp(ClientSettings.ShadowMapQuality, 0, 2);
-    float VanillaShadowRange => VanillaShadowQuality > 0 ? Math.Max(0f, capi.Render.ShaderUniforms.ShadowRangeFar) : 0f;
-
-    void BindVanillaShadowFade(IShaderProgram p)
+    void BindShadowSplit(IShaderProgram p, Vec3d cam)
     {
-        p.Uniform("vhVanillaShadowRange", VanillaShadowRange);
-        p.Uniform("vhVanillaShadowIntensity", Math.Clamp(capi.Render.ShaderUniforms.DropShadowIntensity, 0f, 1f));
+        var uniforms = capi.Render.ShaderUniforms;
+        bool vanillaShadows = ClientSettings.ShadowMapQuality > 0 && uniforms.ToShadowMapSpaceMatrixFar is { Length: 16 };
+        p.Uniform("vhVanillaShadowRange", vanillaShadows ? Math.Max(0f, uniforms.ShadowRangeFar) : 0f);
+        p.Uniform("vhVanillaShadowIntensity", Math.Clamp(uniforms.DropShadowIntensity, 0f, 1f));
+        if (vanillaShadows) p.UniformMatrix("vhVanillaShadowMatrix", uniforms.ToShadowMapSpaceMatrixFar);
+        p.Uniform("vhShadowSplitDebug", ShadowSplitDebug ? 1 : 0);
+
+        int chunkX = (int)Math.Floor(cam.X / 32.0), chunkZ = (int)Math.Floor(cam.Z / 32.0);
+        // Two integer scalars: a two-number call reaches glUniform2f, which an integer uniform rejects (G42).
+        p.Uniform("vhCameraChunkX", chunkX);
+        p.Uniform("vhCameraChunkZ", chunkZ);
+        vanillaShadowCameraInChunk.X = (float)(cam.X - chunkX * 32.0);
+        vanillaShadowCameraInChunk.Y = (float)(cam.Z - chunkZ * 32.0);
+        p.Uniform("vhCameraInChunk", vanillaShadowCameraInChunk);
+        bool mask = readinessMaskActive && readinessMask != null && readiness != null && readinessMaskTexture != null;
+        p.Uniform("vhMaskReady", mask ? 1 : 0);
+        if (mask)
+        {
+            p.Uniform("maskMinX", readiness!.ActiveMinChunkX);
+            p.Uniform("maskMinZ", readiness.ActiveMinChunkZ);
+            p.Uniform("maskWidth", readiness.ActiveWidth);
+            p.Uniform("maskDepth", readiness.ActiveDepth);
+            p.Uniform("maskCapacity", readinessMask!.Width);
+            p.Uniform("maskVerticalChunks", readinessMask.VerticalChunks);
+        }
+        // The sampler is active in the program whether or not the mask is read: give it a 2D texture.
+        p.BindTexture2D("readinessMask", mask ? readinessMaskTexture!.TextureId : shadowHeights.TextureId, 3);
     }
 
     void AttachVanillaShadowFramebuffer(FrameBufferRef primary)

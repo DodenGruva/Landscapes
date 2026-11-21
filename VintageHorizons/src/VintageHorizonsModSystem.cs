@@ -5019,7 +5019,8 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "| stormcoverage 0-1 | stormthickness 0-1 | stormdarkening 0-1 | terrainshadows 0-1 "
                 + "(land and forests shading distant ground; 0 off) | smallshadows 0-1 (small hills and trees within level 0, "
                 + "as a share of that; 0 off) | vanillashadows on|off (terrain shadows on the game's own terrain; "
-                + "session only) | haze 0-1 (distance haze at the horizon; 0 off) "
+                + "session only) | shadowsplit on|off (tints which shadows are ours and which the game's; session "
+                + "only) | haze 0-1 (distance haze at the horizon; 0 off) "
                 + "| hazedistance 0.5-16 (kilometres past vanilla to two thirds of it) | wetground 0-1 (rain darkens "
                 + "distant ground under it; 0 off) | snowground 0-1 (snow lightens it) | hailground 0-1 (hail lightens "
                 + "it, a little blue).")
@@ -5030,7 +5031,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 string value = args.Parsers[0].IsMissing ? "" : ((string)args[0]).ToLowerInvariant();
                 // Not installed, nothing is changed or saved: the reply says why.
                 if (value == "" || (!FarClouds.Installed && value != "climate" && value != "terrainshadows" && value != "smallshadows"
-                    && value != "vanillashadows"
+                    && value != "vanillashadows" && value != "shadowsplit"
                     && value != "haze" && value != "hazedistance"))
                     return TextCommandResult.Success("[Landscapes] " + CloudsStatus());
 
@@ -5066,6 +5067,17 @@ public partial class VintageHorizonsModSystem : ModSystem
                     string dials = "[Landscapes] " + CloudLookText(ConfiguredCloudLook()) + ". Saved.";
                     Mod.Logger.Notification(dials);
                     return TextCommandResult.Success(dials);
+                }
+
+                if (value == "shadowsplit")
+                {
+                    string mode = args.Parsers[1].IsMissing ? "" : ((string)args[1]).ToLowerInvariant();
+                    if (renderer == null || (mode != "on" && mode != "off"))
+                        return TextCommandResult.Success("[Landscapes] use .dlclouds shadowsplit on or off: tints the "
+                            + "game's ground red where terrain shadows land and blue where the game's shadow map "
+                            + "holds the caster instead (this session only).");
+                    renderer.ShadowSplitDebug = mode == "on";
+                    return TextCommandResult.Success("[Landscapes] shadow split view " + mode + " for this session.");
                 }
 
                 if (value == "vanillashadows")

@@ -27,9 +27,9 @@ public static class TerrainShadowChecks
     }
 
     /// <summary>
-    /// Terrain shadows on the game's own terrain (dev.45): the full-screen pass marches like cached
-    /// terrain, runs between the game's terrain and ours, and leaves to the game what its far shadow
-    /// map holds. scripts/vanilla-shadow-check.py runs the shader itself.
+    /// Terrain shadows on the game's own terrain (dev.45, split by caster in dev.49): the full-screen pass
+    /// marches like cached terrain, runs between the game's terrain and ours, and leaves to the game the
+    /// casters its far shadow map holds. scripts/vanilla-shadow-check.py runs the shader itself.
     /// </summary>
     static void OnVanillaTerrain(Check c)
     {
@@ -48,37 +48,39 @@ public static class TerrainShadowChecks
         foreach (string step in march)
             c.True(finish.Contains(step, StringComparison.Ordinal) && pass.Contains(step, StringComparison.Ordinal),
                 "the game's terrain and cached terrain march their shadows alike: " + step);
-        // Where the game draws its own shadows, terrain shadows give way by the game's own receiver
-        // fade (dev.47, the owner's reference videos), and small ones (trees, bumps) completely until
-        // just past its range (dev.48), on cached terrain and on the game's alike.
+        // Split by caster (dev.49, owner): a caster the game's far shadow map holds is the game's to
+        // shade on its own ground; every other caster is ours. Cached terrain, which the game never
+        // shades, takes every caster.
         string gameShaders = Path.Combine(GameAssemblies.GamePath, "assets", "game");
         string coords = File.ReadAllText(Path.Combine(gameShaders, "shaderincludes", "shadowcoords.vsh"));
         c.True(coords.Contains("max(0.0, len / shadowRangeFar - 0.15)", StringComparison.Ordinal)
                 && coords.Contains("distanceFar = distanceFar * 2 - 0.5;", StringComparison.Ordinal)
-                && coords.Contains("float len = length(worldPos);", StringComparison.Ordinal),
-            "the game still fades its shadows the way terrain shadows repeat it (shadowcoords.vsh)");
-        string[] giveWay =
-        [
-            "float vhToCamera = length(worldPos.xyz);",
-            "- (clamp(vhToCamera / vhVanillaShadowRange - 0.15, 0.0, 1.0) * 2.0 - 0.5), 0.0, 1.0);",
-            "* (1.0 - smoothstep(0.9 * vhVanillaShadowRange, 1.15 * vhVanillaShadowRange, vhToCamera));",
-            "vhSmallShadowShare > vhShadowed && vhSmallGiveWay > 0.0 && vhFromCamera < vhFineShadowReach",
-            "* min(1.0, vhSmallGiveWay / max(vhGiveWay, 0.001))",
-        ];
-        foreach (string step in giveWay)
-            c.True(finish.Contains(step, StringComparison.Ordinal) && pass.Contains(step, StringComparison.Ordinal),
-                "cached terrain and the game's give way to the game's own shadows alike: " + step);
-        c.True(finish.Contains("vhDirectShadow *= vhGiveWay;", StringComparison.Ordinal)
-                && pass.Contains("vhDirectShadow * vhGiveWay * vhShadowed", StringComparison.Ordinal),
-            "the large shadows take the crossfade on both");
+                && coords.Contains("float len = length(worldPos);", StringComparison.Ordinal)
+                && coords.Contains("max(max(0.0, 0.03 - shadowCoordsFar.x) * 10, max(0.0, shadowCoordsFar.x - 0.97) * 10)", StringComparison.Ordinal)
+                && coords.Contains("max(0.0, shadowCoordsFar.z - 0.98) * 10", StringComparison.Ordinal),
+            "the game still bounds and fades its far shadow map the way the split repeats it (shadowcoords.vsh)");
+        c.True(pass.Contains("float far = clamp(len / vhVanillaShadowRange - 0.15, 0.0, 1.0) * 2.0 - 0.5;", StringComparison.Ordinal)
+                && pass.Contains("any(lessThan(map.xy, vec2(0.03))) || any(greaterThan(map.xy, vec2(0.97))) || map.z >= 0.98", StringComparison.Ordinal)
+                && pass.Contains("return vanillaDrawsChunk(at) ? 1.0 : 0.0;", StringComparison.Ordinal)
+                && pass.Contains(").r > 0.5;", StringComparison.Ordinal),
+            "the game holds a caster only inside its map's sampled box and in a chunk it draws");
+        int casterSplits = pass.Split("vhBlock * (1.0 - vhGame)").Length - 1;
+        c.True(casterSplits == 2
+                && pass.Contains("vhVanillaShadowIntensity * vanillaReceives(length(worldPos))", StringComparison.Ordinal),
+            "both marches split every caster they find, by how much of the game's shadow this pixel takes");
+        c.True(!finish.Contains("vhVanillaShadow", StringComparison.Ordinal)
+                && finish.Contains("shade = min(shade, 1.0 - vhDirectShadow * vhShadowed * vhShadowFade);", StringComparison.Ordinal),
+            "cached terrain, which the game never shades, takes every caster");
         // dev.47's face shade read screen-space normals, which thin step faces got wrong: bright outlines.
         c.True(pass.Contains("outColor = vec4(vec3(vhOurs), 1.0);", StringComparison.Ordinal)
                 && !pass.Contains("dFdx", StringComparison.Ordinal) && !pass.Contains("shadowMapFar", StringComparison.Ordinal),
             "the game's pixel is multiplied by the shadow alone, with no normals and no shadow map read");
-        string terrain = File.ReadAllText(Path.Combine(root, "src", "Render", "LodTerrainRenderer.cs"));
-        c.True(terrain.Contains("prog.Uniform(\"vhTerrainShadowStrength\", terrainShadows ? TerrainShadowStrength : 0f);", StringComparison.Ordinal)
-                && terrain.Contains("        BindVanillaShadowFade(prog);", StringComparison.Ordinal),
-            "every cached terrain program gets the game's shadow range and intensity with its shadow strength");
+        string split = File.ReadAllText(Path.Combine(root, "src", "Render", "LodTerrainRenderer.VanillaShadows.cs"));
+        c.True(split.Contains("p.UniformMatrix(\"vhVanillaShadowMatrix\", uniforms.ToShadowMapSpaceMatrixFar);", StringComparison.Ordinal)
+                && split.Contains("p.Uniform(\"vhCameraChunkX\", chunkX);", StringComparison.Ordinal)
+                && split.Contains("p.Uniform(\"vhCameraChunkZ\", chunkZ);", StringComparison.Ordinal)
+                && split.Contains("p.BindTexture2D(\"readinessMask\",", StringComparison.Ordinal),
+            "the pass gets the game's shadow matrix, the camera's chunk as two integers and the chunk mask");
         c.True(pass.Contains("if (depth >= 1.0) discard;", StringComparison.Ordinal)
                 && pass.Contains("* vhOpenSky;", StringComparison.Ordinal),
             "the sky and ground under cover are left alone");

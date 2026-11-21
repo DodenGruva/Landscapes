@@ -315,10 +315,6 @@ uniform float vhSmallShadowShare;
 uniform vec2 vhFineShadowWrap;
 uniform float vhFineShadowSpan;
 uniform float vhFineShadowReach;
-// Where the game draws its own shadows (dev.47): its shadowRangeFar, 0 when it draws none, and its
-// shadowIntensity. Terrain shadows give way there by the game's own receiver fade (shadowcoords.vsh).
-uniform float vhVanillaShadowRange;
-uniform float vhVanillaShadowIntensity;
 uniform float blockTextureStrength;
 uniform float blockTextureMipLimit;
 

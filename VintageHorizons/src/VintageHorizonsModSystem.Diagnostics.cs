@@ -240,6 +240,7 @@ public partial class VintageHorizonsModSystem
         Entry(lines, ".dlclouds volume", renderer.OrderedWeatherEnabled);
         Entry(lines, ".dlclouds columns", renderer.RainColumnsEnabled);
         Entry(lines, ".dlclouds vanillashadows", renderer.VanillaTerrainShadowsEnabled);
+        Entry(lines, ".dlclouds shadowsplit", renderer.ShadowSplitDebug);
     }
 
     void AddGpuConfiguration(List<string> lines)
