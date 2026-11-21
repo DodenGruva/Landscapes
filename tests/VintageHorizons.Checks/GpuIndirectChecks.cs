@@ -18,6 +18,7 @@ public static class GpuIndirectChecks
         BatchOrdering(c);
         PagePairing(c);
         DrawerIssuesEveryBatch(c);
+        DrawerDepthPrepass(c);
         DrawerStopsAfterAFailure(c);
         InjectedDrawerFailureIsPermanent(c);
         CullBoxesFollowCommandOrder(c);
@@ -26,6 +27,67 @@ public static class GpuIndirectChecks
         LiveCullTelemetry(c);
         DepthSplitBoundary(c);
         TwoSameFrameBucketsStayIndependent(c);
+    }
+
+    static void DrawerDepthPrepass(Check c)
+    {
+        var arenaBackend = new FakeIndirectBackend();
+        using var mirror = new LodGpuGeometryMirror(arenaBackend, 64L * 1024 * 1024);
+        var builder = new LodGpuIndirectBuilder(packed: true);
+        long k1 = LodWorld.SectionKey(0, 0, 0);
+        long k2 = LodWorld.SectionKey(0, 64, 0);
+        mirror.Mirror(Publication(k1));
+        mirror.Mirror(Publication(k2));
+
+        builder.Begin();
+        mirror.TryGet(k1, out LodGpuGeometryMirror.MirroredSection s1);
+        mirror.TryGet(k2, out LodGpuGeometryMirror.MirroredSection s2);
+        builder.Add(s1, Facts(k1));
+        builder.Add(s2, Facts(k2));
+        builder.End(mirror);
+        c.Eq(2, builder.Batches.Count, "pre-pass test fixture spans two batches");
+
+        var drawBackend = new FakeDrawBackend();
+        var warnings = new List<string>();
+        using var drawer = new LodGpuIndirectDrawer(drawBackend, warnings.Add);
+
+        bool drew = drawer.Draw(
+            builder,
+            default,
+            beginDepthPrepass: () => drawBackend.Calls.Add("prepass-begin"),
+            endDepthPrepass: () => drawBackend.Calls.Add("prepass-end"));
+
+        c.True(drew, "two-pass Z-prepass draw succeeds");
+        c.Eq(0, warnings.Count, "clean two-pass Z-prepass emits no warnings");
+        c.Eq(2, drawer.LastBatches, "two-pass draw reports bucket batch count once");
+        c.Eq(2, drawer.LastCommands, "two-pass draw reports bucket command count once");
+        c.SeqEq(
+            new[]
+            {
+                "create", "upload", "begin",
+                "prepass-begin", "draw", "draw",
+                "prepass-end", "draw", "draw",
+                "end"
+            },
+            drawBackend.Calls,
+            "Z-prepass uploads and binds once, runs depth batches then colour batches, and restores state once");
+
+        // Failure during the depth pre-pass aborts before the colour pass and still restores GL state.
+        var failingBackend = new FakeDrawBackend { FailOnBatch = 1 };
+        var failWarnings = new List<string>();
+        using var failingDrawer = new LodGpuIndirectDrawer(failingBackend, failWarnings.Add);
+        bool failedDraw = failingDrawer.Draw(
+            builder,
+            default,
+            beginDepthPrepass: () => failingBackend.Calls.Add("prepass-begin"),
+            endDepthPrepass: () => failingBackend.Calls.Add("prepass-end"));
+
+        c.False(failedDraw, "failure in depth pre-pass fails the draw cleanly");
+        c.True(failingDrawer.Failed, "depth pre-pass failure disables the drawer");
+        c.SeqEq(
+            new[] { "create", "upload", "begin", "prepass-begin", "draw", "draw", "end" },
+            failingBackend.Calls,
+            "colour pass is skipped when depth pre-pass fails, and EndDraw still runs");
     }
 
     static void InjectedDrawerFailureIsPermanent(Check c)

@@ -19,12 +19,17 @@ void main()
     float vhY0 = float(vhHeights & 65535u) * 0.25;
     float vhY1 = float(vhHeights >> 16u) * 0.25;
 
-    // vhRecordOrigin is camera-relative. West/North normals point toward negative X/Z;
-    // East/South normals point positive. A camera on the opposite side of that plane is
-    // exactly the face the fixed-function culler rejects later. Put every corner outside
-    // the same clip plane and return before the block-table fetches and shared shader body.
+    // vhRecordOrigin is camera-relative. Bottom/Top normals point toward -Y/+Y; West/North
+    // normals point toward negative X/Z; East/South normals point positive. A camera on the
+    // opposite side of that plane is exactly the face the fixed-function culler rejects later.
+    // Put every corner outside the same clip plane and return before the block-table fetches
+    // and shared shader body.
+    float vhSinkY = int(vhColor >> 24u) / TINT_SLOTS != 1 ? bandSinkBlocks : 0.0;
+    float vhPlaneY = vhRecordOrigin.y + vhY0 - vhSinkY;
+    bool vhNoWarpY = glitchWaviness <= 0.1 && (perceptionEffectId != 2 || perceptionEffectIntensity <= 0.0);
     bool vhBackface = packedBackfaceCull != 0
-        && ((vhFace == 2u && vhRecordOrigin.x + vhX0 <= 0.0)
+        && ((vhNoWarpY && ((vhFace == 0u && vhPlaneY <= 0.0) || (vhFace == 1u && vhPlaneY >= 0.0)))
+            || (vhFace == 2u && vhRecordOrigin.x + vhX0 <= 0.0)
             || (vhFace == 3u && vhRecordOrigin.x + vhX1 >= 0.0)
             || (vhFace == 4u && vhRecordOrigin.z + vhZ0 <= 0.0)
             || (vhFace == 5u && vhRecordOrigin.z + vhZ1 >= 0.0));

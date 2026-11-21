@@ -198,6 +198,7 @@ public partial class VintageHorizonsModSystem
         Entry(lines, ".dlpaint", renderer.MaskDebugPaint);
         Entry(lines, ".dlskip", renderer.WholeMeshSkip);
         Entry(lines, ".dlbackface", renderer.OpaqueBackfaceCulling);
+        Entry(lines, ".dlprepass", renderer.OpaqueDepthPrepass);
         Entry(lines, "section height cull", renderer.SectionHeightCulling);
         Entry(lines, ".dlsubtree", renderer.SubtreeHeightCulling);
         Entry(lines, ".dlcavecull", renderer.CaveCulling);

@@ -128,9 +128,21 @@ internal sealed class LodGpuIndirectDrawer : IDisposable
     /// Issues the built command list. Returns false when nothing was drawn, in which case
     /// the caller has already submitted, or will submit, that terrain some other way.
     /// </summary>
-    public bool Draw(LodGpuIndirectBuilder builder) => Draw(builder, default);
+    public bool Draw(LodGpuIndirectBuilder builder) => Draw(builder, default, null, null);
 
-    public bool Draw(LodGpuIndirectBuilder builder, in LodGpuCullRequest cull)
+    public bool Draw(LodGpuIndirectBuilder builder, in LodGpuCullRequest cull) =>
+        Draw(builder, cull, null, null);
+
+    /// <summary>
+    /// Issues the built command list, optionally running a depth-only pre-pass over the
+    /// exact same uploaded and GPU-culled command buffer before the colour pass so dense
+    /// alpha-tested foliage runs the full shading shader at 1x overdraw.
+    /// </summary>
+    public bool Draw(
+        LodGpuIndirectBuilder builder,
+        in LodGpuCullRequest cull,
+        Action? beginDepthPrepass,
+        Action? endDepthPrepass)
     {
         // Per-call state, never the last successful call's state. The renderer can issue two
         // buckets in one frame now, and an empty/refused second bucket must not report that
@@ -160,10 +172,27 @@ internal sealed class LodGpuIndirectDrawer : IDisposable
 
         if (!Try(backend.BeginDraw, "the indirect pass could not bind its state")) return false;
 
+        bool twoPass = beginDepthPrepass != null && endDepthPrepass != null;
         int batches = 0;
         int commands = 0;
         try
         {
+            if (twoPass)
+            {
+                beginDepthPrepass!();
+                int prepassBatches = 0;
+                foreach (LodGpuDrawBatch batch in builder.Batches)
+                {
+                    if (!Try(() => backend.DrawBatch(
+                            batch.VertexPage, batch.IndexPage, batch.FirstCommand, batch.CommandCount),
+                        "a depth pre-pass multi-draw was refused"))
+                        break;
+                    prepassBatches++;
+                }
+                if (prepassBatches != builder.Batches.Count) return false;
+                endDepthPrepass!();
+            }
+
             foreach (LodGpuDrawBatch batch in builder.Batches)
             {
                 if (!Try(() => backend.DrawBatch(

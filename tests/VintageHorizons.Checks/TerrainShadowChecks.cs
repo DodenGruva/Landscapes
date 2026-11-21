@@ -74,8 +74,8 @@ public static class TerrainShadowChecks
         string fsh = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaders", "lodshadowmap.fsh"));
         c.True(vsh.All(ch => ch < 128) && fsh.All(ch => ch < 128), "lodshadowmap shaders are pure ASCII (G10)");
         c.True(vsh.Contains("uniform vec3 vhSunDir;", StringComparison.Ordinal)
-                && vsh.Contains("vhFace == 1u", StringComparison.Ordinal),
-            "lodshadowmap skips bottom faces and sun-backfacing walls in the vertex stage");
+                && vsh.Contains("vhFace == 0u", StringComparison.Ordinal),
+            "lodshadowmap skips bottom faces (LodPackedFace.Bottom == 0) and sun-backfacing walls in the vertex stage");
         c.True(LodTerrainSamplerLayout.Bindings.Count(b => b.Name == "vhLodShadowMap") == 1
                 && LodTerrainSamplerLayout.Bindings.Count(b => b.Unit == LodTerrainSamplerLayout.LodShadowMap) == 1,
             "vhLodShadowMap has its own unique sampler unit in LodTerrainSamplerLayout");

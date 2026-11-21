@@ -927,6 +927,12 @@ public partial class LodTerrainRenderer : IRenderer
     public bool OpaqueBackfaceCulling { get; set; } = true;
 
     /// <summary>
+    /// Run a lean depth-only pre-pass before packed opaque terrain shading so dense alpha-tested
+    /// foliage and terrain behind it run the full shading/shadow pass at 1x overdraw via GL_EQUAL.
+    /// </summary>
+    public bool OpaqueDepthPrepass { get; set; } = true;
+
+    /// <summary>
     /// Cull each section with the vertical extent of its own mesh rather than a
     /// bedrock-to-sky box. Sections never recorded how tall the terrain inside them was,
     /// so looking up or down kept every section the side planes did not reject. The gate
@@ -1714,9 +1720,19 @@ public partial class LodTerrainRenderer : IRenderer
     /// </summary>
     IShaderProgram? indirectProg;
     IShaderProgram? packedProg;
+    IShaderProgram? packedDepthProg;
     bool shaderOk;
     bool indirectShaderOk;
     bool packedShaderOk;
+    bool packedDepthShaderOk;
+    // Per-bucket state for the zero-allocation Z-prepass callbacks.
+    IShaderProgram? prepassColorProg;
+    float prepassViewDist;
+    bool prepassApplyUniforms;
+    bool prepassDepthActive;
+    bool prepassColorActive;
+    Action? prepassBeginAction;
+    Action? prepassEndAction;
     /// <summary>Whether the one-line "shaders ready" report has been made since the last failure.</summary>
     bool reportedShadersOk;
     bool reportedPackedShaderOk;
@@ -2341,6 +2357,15 @@ public partial class LodTerrainRenderer : IRenderer
         packedProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
         capi.Shader.RegisterFileShaderProgram("lodterrainpacked", packedProg);
         WarnIfIncludeMissing(packedProg, "lodterrainpacked");
+
+        // Lean depth-only pre-pass for packed opaque terrain (0.5.3-dev.56). Uses invariant
+        // gl_Position matching lodterrainpacked so dense forest foliage shades at 1x overdraw.
+        packedDepthProg = capi.Shader.NewShaderProgram();
+        packedDepthProg.AssetDomain = "dodenslandscapes";
+        packedDepthProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
+        packedDepthProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
+        capi.Shader.RegisterFileShaderProgram("lodterrainpackeddepth", packedDepthProg);
+        WarnIfIncludeMissing(packedDepthProg, "lodterrainpackeddepth");
         // The depth-pyramid reduction. It shares nothing with the terrain shaders - no
         // include, no tint constant, no vertex format - because it draws one attributeless
         // triangle and writes depth. A driver that refuses it costs the pyramid and
@@ -2365,6 +2390,12 @@ public partial class LodTerrainRenderer : IRenderer
 
         packedShaderOk = packedProg.Compile();
         if (packedShaderOk) LodTerrainSamplerLayout.Configure(packedProg);
+        packedDepthShaderOk = packedDepthProg.Compile();
+        if (packedDepthShaderOk) LodTerrainSamplerLayout.Configure(packedDepthProg);
+        if (!packedDepthShaderOk)
+            capi.Logger.Warning(
+                "[Landscapes] the packed depth pre-pass shader failed to compile; "
+                + "opaque LOD terrain will draw in a single pass");
         LoadWaterDepthShader();
         LoadWaterSurfaceShader();
         LoadWaterOitShader();
@@ -7242,6 +7273,104 @@ public partial class LodTerrainRenderer : IRenderer
         LastIndirectLeftovers = indirectLeftovers.Count + indirectFarLeftovers.Count;
     }
 
+    readonly bool[] prepassColorMask = new bool[4];
+    readonly Vec3f prepassPlayerPos = new();
+
+    void ApplyPackedDepthUniforms(IShaderProgram target, float viewDistance)
+    {
+        var rapi = capi.Render;
+        target.UniformMatrix("viewMatrix", rapi.CameraMatrixOriginf);
+        target.UniformMatrix("projectionMatrix", rapi.CurrentProjectionMatrix);
+        target.Uniform("viewDistance", viewDistance);
+        target.Uniform("farViewDistance", TerrainFadeDistance);
+        target.Uniform("packedBackfaceCull", OpaqueBackfaceCulling ? 1 : 0);
+
+        target.Uniform("vhTaaBlockScale", taaActiveThisFrame ? taaBlockScale : 0f);
+        target.Uniform("vhTaaJitterX", taaJitterX);
+        target.Uniform("vhTaaJitterY", taaJitterY);
+        target.Uniform("vhTaaStartPixels", LodTaaMath.NudgeStartPixels(taaReachNow));
+        target.Uniform("vhTaaFullPixels", LodTaaMath.FullPixels(taaReachNow));
+
+        bool maskOwnsPixels = readinessMaskActive && readinessMask != null;
+        target.Uniform("cacheHandoffDistance", maskOwnsPixels
+            ? MaskNearFloor()
+            : readinessOwnsHandoff
+                ? readinessHandoffDistance
+                : LodNearHandoff.InnerDiscardRadius(viewDistance));
+        target.Uniform("maskEnabled", maskOwnsPixels ? 1 : 0);
+        target.Uniform("waterNearChunks", waterNearChunks);
+        target.Uniform("camChunkX", (int)VanillaRenderReadiness.ChunkCoordinate((double)camPos.X));
+        target.Uniform("camChunkZ", (int)VanillaRenderReadiness.ChunkCoordinate((double)camPos.Z));
+        target.Uniform("waterSurfaceVisible", WaterSurfaceVisible ? 1 : 0);
+
+        DefaultShaderUniforms engineUniforms = capi.Render.ShaderUniforms;
+        prepassPlayerPos.Set(
+            (float)engineUniforms.playerReferencePos.X,
+            (float)engineUniforms.playerReferencePos.Y,
+            (float)engineUniforms.playerReferencePos.Z);
+        target.Uniform("playerpos", prepassPlayerPos);
+        target.Uniform("waterWaveCounter", engineUniforms.WaterWaveCounter);
+        target.Uniform("windWaveCounter", engineUniforms.WindWaveCounter);
+        target.Uniform("waterWaveIntensity", engineUniforms.WaterWaveIntensity);
+        target.Uniform("windWaveIntensity", engineUniforms.WindWaveIntensity);
+        target.Uniform("windSpeed", engineUniforms.WindSpeed);
+        target.Uniform("vhWaveReach", WaterSeamStripBlocks > 0 ? WaterWaveReachBlocks : 0f);
+        target.Uniform("bandSinkBlocks", Math.Max(0, BandSinkVoxels) / 16f);
+
+        if (maskOwnsPixels && readiness != null && readinessMaskTexture != null)
+        {
+            target.Uniform("maskMinX", readiness.ActiveMinChunkX);
+            target.Uniform("maskMinZ", readiness.ActiveMinChunkZ);
+            target.Uniform("maskWidth", readiness.ActiveWidth);
+            target.Uniform("maskDepth", readiness.ActiveDepth);
+            target.Uniform("maskCapacity", readinessMask!.Width);
+            target.Uniform("maskVerticalChunks", readinessMask.VerticalChunks);
+            target.BindTexture2D("readinessMask", readinessMaskTexture.TextureId,
+                ReadinessMaskUnit);
+        }
+
+        if (blockTexturesLive && blockTableTexture != 0)
+            target.BindTexture2D("blockTable", blockTableTexture, BlockTableUnit);
+
+        bool plantTexturesOn = PlantTexturesEnabled && blockTexturesLive && blockTextures != null
+            && blockTextures.AtlasTextureId > 0;
+        target.Uniform("plantTextureEnabled", plantTexturesOn ? 1 : 0);
+        target.Uniform("markerMinimum", MarkerMinimumEnabled ? 1 : 0);
+        if (plantTexturesOn)
+        {
+            target.Uniform("blockAtlasSize",
+                (float)capi.BlockTextureAtlas.Size.Width, (float)capi.BlockTextureAtlas.Size.Height);
+            target.BindTexture2D("blockAtlas", blockTextures!.AtlasTextureId, BlockAtlasUnit);
+            target.Uniform("blockTextureDetail", Math.Max(0f, BlockTextureDetail));
+        }
+    }
+
+    void BeginPackedDepthPrepass()
+    {
+        packedDepthProg!.Use();
+        prepassDepthActive = true;
+        ApplyPackedDepthUniforms(packedDepthProg, prepassViewDist);
+        GL.ColorMask(false, false, false, false);
+        GL.DepthMask(true);
+        GL.DepthFunc(DepthFunction.Less);
+    }
+
+    void EndPackedDepthPrepass()
+    {
+        if (prepassDepthActive)
+        {
+            packedDepthProg!.Stop();
+            prepassDepthActive = false;
+        }
+        GL.ColorMask(prepassColorMask[0], prepassColorMask[1], prepassColorMask[2], prepassColorMask[3]);
+        GL.DepthMask(false);
+        GL.DepthFunc(DepthFunction.Equal);
+        prepassColorProg!.Use();
+        prepassColorActive = true;
+        if (prepassApplyUniforms)
+            ApplyFrameUniforms(prepassColorProg, prepassViewDist);
+    }
+
     /// <summary>Issues one complete command bucket and reports any uncovered geometry.</summary>
     void DrawIndirectBucket(
         LodGpuIndirectBuilder builder,
@@ -7253,20 +7382,49 @@ public partial class LodTerrainRenderer : IRenderer
         bool drew = false;
         LodGpuIndirectDrawer drawer = builder.Packed ? packedDrawer! : indirectDrawer!;
         IShaderProgram drawProgram = builder.Packed ? packedProg! : indirectProg!;
+        bool useDepthPrepass = OpaqueDepthPrepass
+            && builder.Packed
+            && packedDepthShaderOk
+            && packedDepthProg != null
+            && !MaskDebugPaint;
+        int prevDepthFunc = 0;
+        bool prevDepthWrite = true;
+        prepassDepthActive = false;
+        prepassColorActive = false;
+        if (useDepthPrepass)
+        {
+            prevDepthFunc = GL.GetInteger(GetPName.DepthFunc);
+            prevDepthWrite = GL.GetBoolean(GetPName.DepthWritemask);
+            GL.GetBoolean(GetPName.ColorWritemask, prepassColorMask);
+            prepassColorProg = drawProgram;
+            prepassViewDist = ApprovedViewDistance();
+            prepassApplyUniforms = applyFrameUniforms;
+            prepassBeginAction ??= BeginPackedDepthPrepass;
+            prepassEndAction ??= EndPackedDepthPrepass;
+        }
         prog!.Stop();
         try
         {
-            drawProgram.Use();
-            if (applyFrameUniforms)
-            {
-                ApplyFrameUniforms(drawProgram, ApprovedViewDistance());
-            }
             LodGpuCullBucket cullBucket = !depthSplitThisFrame
                 ? LodGpuCullBucket.General
                 : ReferenceEquals(builder, ActiveFarBuilder)
                     ? LodGpuCullBucket.SplitFar
                     : LodGpuCullBucket.SplitNear;
-            drew = drawer.Draw(builder, BuildCullRequest(cullBucket));
+            if (useDepthPrepass)
+            {
+                drew = drawer.Draw(builder, BuildCullRequest(cullBucket),
+                    prepassBeginAction, prepassEndAction);
+            }
+            else
+            {
+                drawProgram.Use();
+                prepassColorActive = true;
+                if (applyFrameUniforms)
+                {
+                    ApplyFrameUniforms(drawProgram, ApprovedViewDistance());
+                }
+                drew = drawer.Draw(builder, BuildCullRequest(cullBucket));
+            }
         }
         catch (Exception e)
         {
@@ -7276,7 +7434,22 @@ public partial class LodTerrainRenderer : IRenderer
         }
         finally
         {
-            drawProgram.Stop();
+            if (useDepthPrepass)
+            {
+                GL.ColorMask(prepassColorMask[0], prepassColorMask[1], prepassColorMask[2], prepassColorMask[3]);
+                GL.DepthMask(prevDepthWrite);
+                GL.DepthFunc((DepthFunction)prevDepthFunc);
+                if (prepassDepthActive)
+                {
+                    packedDepthProg!.Stop();
+                    prepassDepthActive = false;
+                }
+            }
+            if (prepassColorActive)
+            {
+                drawProgram.Stop();
+                prepassColorActive = false;
+            }
             prog.Use();
 
             // Use() is not free of side effects, and this is the bug that cost four builds.

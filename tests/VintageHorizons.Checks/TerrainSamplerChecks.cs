@@ -64,6 +64,31 @@ public static class TerrainSamplerChecks
                 c.True(before.All(pair => program.textureLocations[pair.Key] == pair.Value),
                     variant + " layout is stable across repeated configuration");
             }
+
+            // Packed depth pre-pass shader (0.5.3-dev.56): declares only its lean subset of samplers
+            // (readinessMask, blockTable, blockAtlas) and configures them to the shared layout units.
+            {
+                var depthProg = new ShaderProgram();
+                var depthNames = new HashSet<string>();
+                foreach (string stage in new[] { "vsh", "fsh" })
+                {
+                    string path = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets",
+                        "dodenslandscapes", "shaders", "lodterrainpackeddepth." + stage);
+                    string raw = File.ReadAllText(path);
+                    c.True(raw.All(ch => ch < 128), "lodterrainpackeddepth." + stage + " is pure ASCII (G10)");
+                    string code = (string)expand.Invoke(null, [depthProg, raw, null])!;
+                    collect.Invoke(depthProg, [code, depthNames]);
+                }
+                LodTerrainSamplerLayout.Configure(depthProg);
+                c.Eq(depthProg.textureLocations.Count, depthProg.textureLocations.Values.Distinct().Count(),
+                    "lodterrainpackeddepth has no sampler aliases after layout configuration");
+                foreach (var name in new[] { "readinessMask", "blockTable", "blockAtlas" })
+                {
+                    int expectedUnit = LodTerrainSamplerLayout.Bindings.First(b => b.Name == name).Unit;
+                    c.Eq(expectedUnit, depthProg.textureLocations[name],
+                        "lodterrainpackeddepth assigns " + name + " to shared layout unit");
+                }
+            }
         }
         finally
         {
@@ -74,7 +99,8 @@ public static class TerrainSamplerChecks
             "VintageHorizons", "src", "Render", "LodTerrainRenderer.cs"));
         foreach (var (variable, success) in new[]
         {
-            ("prog", "shaderOk"), ("indirectProg", "indirectShaderOk"), ("packedProg", "packedShaderOk")
+            ("prog", "shaderOk"), ("indirectProg", "indirectShaderOk"),
+            ("packedProg", "packedShaderOk"), ("packedDepthProg", "packedDepthShaderOk")
         })
         {
             string code = renderer.Replace("\r\n", "\n");

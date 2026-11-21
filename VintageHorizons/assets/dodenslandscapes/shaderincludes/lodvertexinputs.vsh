@@ -6,6 +6,8 @@
 layout(location = 0) in vec3 vertexPositionIn;
 layout(location = 1) in vec4 vertexColorIn;
 #else
+// Bit-exact depth agreement with lodterrainpackeddepth.vsh for the GL_EQUAL shading pass.
+invariant gl_Position;
 // Three tightly packed scalar words per greedy quad. Scalar uint[] is deliberate:
 // an array of uvec3 has a sixteen-byte std430 stride and would silently throw away the
 // format's 12-byte target. A reusable 0,1,2,0,2,3 index pattern plus each command's

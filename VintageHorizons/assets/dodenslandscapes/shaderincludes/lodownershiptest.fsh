@@ -180,6 +180,7 @@
 
         if (owned)
         {
+#ifndef VH_DEPTH_ONLY
             // Debug mode paints instead of discarding, which turns an ambiguous gap
             // into a yes/no question: red means the mask hid this pixel, and a gap
             // that stays empty in this mode was never the mask's doing.
@@ -198,6 +199,7 @@
 #endif
                 return;
             }
+#endif
             discard;
         }
     }

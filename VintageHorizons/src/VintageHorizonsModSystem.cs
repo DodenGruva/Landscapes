@@ -5465,6 +5465,22 @@ public partial class VintageHorizonsModSystem : ModSystem
                     "Applies on the next frame; water and thin cover remain two-sided.");
             });
 
+        capi.ChatCommands.Create("dlprepass")
+            .WithDescription("Run the depth-only pre-pass before packed opaque LOD terrain shading so dense foliage shades at 1x overdraw. On by default and not saved.")
+            .WithArgs(capi.ChatCommands.Parsers.OptionalBool("on"))
+            .HandleWith(args =>
+            {
+                if (renderer == null)
+                    return TextCommandResult.Success("[Landscapes] the distant-terrain renderer did not start; the client log says why.");
+                if (args.Parsers[0].IsMissing)
+                    return TextCommandResult.Success(
+                        $"[Landscapes] opaque depth pre-pass {(renderer.OpaqueDepthPrepass ? "on" : "off")} (on by default, not saved).");
+
+                renderer.OpaqueDepthPrepass = (bool)args[0];
+                return TextCommandResult.Success(
+                    $"[Landscapes] opaque depth pre-pass {(renderer.OpaqueDepthPrepass ? "on" : "off")} (on by default, not saved). Applies on the next frame.");
+            });
+
         // The one switch that makes this phase's gate answerable by looking: with it off,
         // sections are bounded bedrock-to-sky exactly as before, so anything that vanishes
         // while looking up or down comes straight back.
