@@ -4,7 +4,12 @@
 
 ## Start here
 
-Read [Session 132](sessions/SESSION_132.md) for **0.5.3-dev.61** (`374cbde`), the latest local test build: packed opaque
+Read [Session 133](sessions/SESSION_133.md) for **0.5.3-dev.65** (`ca43f39`), the latest local test build: seam band ground
+textures sampled as the game samples them (dev.62, decision 101; owner: "I literally cannot tell where vanilla ends"),
+speckle off by default and textured lakebeds (dev.63, decision 102), and the game's own underwater light with clarity 0 by
+default (dev.64-dev.65, decision 103; owner: "Outstanding!"). Its open items are under "Seam band textures and lakebeds"
+below.
+[Session 132](sessions/SESSION_132.md) covers **0.5.3-dev.61** (`374cbde`): packed opaque
 LOD Z-prepass and dense-forest foliage optimizations (`dev.56`–`dev.57`, decision 98), fixed coarse step rungs (`dev.58`),
 pre-baked 1-tap `1024x1024` bare-earth peak Horizon Mountain Shadow Map + near-vanilla 3D depth-skip (`dev.59`–`dev.60`,
 decision 99; owner: "Excellent! Much better."), and weather-free vanilla/LOD seam lighting with steady shadow intensity under
@@ -726,7 +731,7 @@ terrain/seabed holes and was completely removed in 0.4.39.
   quarter-resolution liquid depth for junction SURFACE coverage. Before durable ownership catches
   up, cached OIT water is suppressed only when revealage and liquid depth both prove vanilla
   liquid at that pixel. Liquid depth remains authoritative for underwater murk. Preserve alpha
-  1.3 / foam 1.6 / clarity 40.
+  1.3 / foam 1.6 / clarity 0 (40 until 0.5.3-dev.65, decision 103).
 - **The movement-only blips are explained and mostly fixed** (Session 123, G332): cached water in the
   quarter-size liquid depth, now resolved at full resolution by majority (0.5.2-dev.25-dev.26). What is
   left is an NVIDIA check.
@@ -999,6 +1004,21 @@ The remaining cause is intrinsic:
 
 If it is ever revisited: step the ramp on 32-block chunk edges rather than 8-block cells. The
 "seed from vanilla's loaded footprint" half of this note is done.
+
+## Seam band textures and lakebeds: what Session 133 left open
+
+- **dev.65 unplayed as a build.** Its only change from the played dev.64 is the clarity default; check that a fresh
+  config starts at 0 and the lake still matches.
+- **Existing players keep clarity 40** (the old saved default). Owner's call whether to reset old defaults; the mod has no
+  precedent for migrating them.
+- **Water layer and grain.** At the capture our water let through 0.69 of the bed against the game's 0.74, and the surface
+  grain still scales by the water colour, not the light (G330 fixed shore foam only; grain 1.6 accepted). Not raised by the
+  owner after dev.64; measure before changing.
+- **The ~3% residual under water** is attributed to our water surface standing higher than the game's. Not measured.
+- **Water surfaces count as ground tops** in the terrain-shadow height loop (`LodMesher`, no liquid skip). Disproved as this
+  symptom's cause; not shown to be visible anywhere.
+- **NVIDIA** is untested for dev.62-dev.65. Sand and gravel turns and grass mirrors follow the engine's code and are covered
+  by the owner's overall verdict, not checked case by case.
 
 ## Seam blending, block textures and the master toggle: what is open
 

@@ -1011,6 +1011,20 @@ live until the exact replacement persistence revision is acknowledged.
     down to `0` so full per-pixel `FarCloudShadows.Depth` darkens only ground actually beneath clouds rather than
     neighboring sunlit valleys (G378). Falls back cleanly to vanilla's local weather dimming when Far Clouds or unified
     vanilla shadows are off. See [Session 132](sessions/SESSION_132.md).
+101. **Band ground is sampled as the game samples it** (owner, 2026-11-21; 0.5.3-dev.62). Ground in the seam band samples
+    at the game's own mip level (`GroundTextureDetail`, default 0; `.dltexture ground`), picks alternates, quarter turns and
+    grass mirrors with the engine's per-position hashes, lays each face as its tesselator does, and places tiles from
+    section-local coordinates (G381). Plant and leaf sheets keep `BlockTextureDetail`; leaves take no alternates. The block
+    table carries two variation rows per slot and a two-row alternates pool. See [Session 133](sessions/SESSION_133.md).
+102. **Submerged faces keep their texture; speckle is off by default** (owner, 2026-11-22; 0.5.3-dev.63). A textured solid
+    face carries the water's darkening in colour-word bits 12-19 beside its 12-bit slot, applied after the table lookup
+    (G379). Band speckle defaults to 0: the texture is the variation it stood in for. See
+    [Session 133](sessions/SESSION_133.md).
+103. **Lakebeds take the game's underwater light; clarity defaults to 0** (owner, 2026-11-22; 0.5.3-dev.64-dev.65). The
+    depth table copies the engine: liquid occlusion 0.67 on faces looking into water while smooth lighting is on, and the
+    level of the water block resting on the bed, sky - (d - 1), both in the engine's bytes (G380). Clarity stays a dial,
+    default 0; saved values are kept. A terrain-shadow explanation was disproved by the owner's `.dlclouds shadowsplit`
+    shot. See [Session 133](sessions/SESSION_133.md).
 
 ## Concurrency invariants
 

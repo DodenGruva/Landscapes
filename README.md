@@ -163,7 +163,7 @@ separate transient horizon-only command.
 | --- | --- |
 | `.dlblend [on\|off]` | The master switch for seam blending and level-0 block textures. Saved; also in `.dlconfig`. |
 | `.dlband ...` | Blend the seam between game terrain and distant terrain. No argument reports the settings. `on \| off \| shape \| map \| speckle \| width \| step \| inner \| strength \| darken \| saturate \| sink \| overlap`. |
-| `.dltexture ...` | Draw distant ground with the game's own block textures inside the blending band instead of one flat colour per block. `on \| off \| strength \| detail \| mips`. |
+| `.dltexture ...` | Draw distant ground with the game's own block textures inside the blending band instead of one flat colour per block. `on \| off \| strength \| ground \| detail \| mips`: `ground` sharpens ground textures past the game's own (default `0`, the game's), `detail` is for plant and leaf pictures. |
 | `.dllight <part> [on\|off]` | Match cached terrain lighting to the game's. `sun \| moondir \| ramp \| ambient \| boost \| sky \| all`. All on by default. |
 | `.dltoplight [on\|off]` | Light flat cached ground the way the game lights flat ground, rather than by sun angle. On by default. |
 | `.dltint [block] ...` | Take one block's distant colour apart against the game's own answer for it, written to the log. Also carries the switches for per-area climate (`field`), per-tree seasonal variation (`leaves`, `leafwide`), and `leafcheap`, a measurement instrument that draws deliberately wrong colours. |
@@ -181,15 +181,15 @@ separate transient horizon-only command.
 | `fresnel [on\|off]` | Give distant water the game's own opacity, which changes with the angle you look at it. On by default. |
 | `alpha <0.05-2>` | Ceiling applied before the water texture and climate tint reduce opacity. `1.3` is the accepted default; values above 1 are useful because the mapped texture alpha still lowers the final result. |
 | `depth [on\|off]` | Darken ground under water by how deep it is, as the game's own light does — a bed under eight blocks draws at 70% of the shore beside it, one under twenty at 26%. On by default. **Rebuilds every loaded section.** |
-| `clarity <blocks>` | How far light gets back UP through the water to your eye. Smaller is murkier and darkens sooner. **This has no counterpart in the game** and cannot follow your viewing angle; see the caveat below. `40` is the accepted default; `0` turns it off. |
+| `clarity <blocks>` | How far light gets back UP through the water to your eye. Smaller is murkier and darkens sooner. **This has no counterpart in the game** and cannot follow your viewing angle; see the caveat below. `0`, the default since 0.5.3-dev.65, leaves the game's own light alone; an older saved value is kept. |
 | `wave <blocks>` | How wide a strip of water keeps one quad per block so it can carry the game's own wave where the two surfaces meet. `1` is the default; `0` turns the wave off. **Rebuilds every loaded section.** |
 | `walls [on\|off]` | Diagnostic. `off` drops the side faces drawn where the cache has no record of what is beside a body of water. |
 | `glint <0-1>` / `foam <0-2>` | How much of the game's sun reflection and surface noise distant water carries. Foam defaults to the accepted `1.6`. |
 
 **A caveat on `clarity`.** The game's own light only models sunlight travelling DOWN through
-water, one level per block, and this mod reproduces that exactly. `clarity` is an extra term
-with no equivalent in the game, added to compensate for holding cached water less opaque than
-the game's formula would. Because it is baked in per block it cannot know the angle you are
+water, one level per block, and dims any face that looks into water; this mod reproduces both
+(0.5.3-dev.64). `clarity` is an extra term with no equivalent in the game; before that build it
+stood in for the light the mod got wrong. Because it is baked in per block it cannot know the angle you are
 looking through the water at, so a value that matches at one render distance will not
 necessarily match at another. Treat it as a taste setting, not a correction.
 

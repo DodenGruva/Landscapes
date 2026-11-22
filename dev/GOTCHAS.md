@@ -6723,3 +6723,59 @@ shadows per pixel by `(1 - vhSunCloudBlocked)` and letting full per-pixel `FarCl
 actually under clouds.
 
 **Found:** 2026-11-21, dev.60-dev.61, Session 132.
+
+### G379 - A textured quad's colour word is its texture slot, so colour baked into it is lost
+
+**Trigger:** baking anything into a level-0 quad's colour (depth darkening, a tint) while textures are on.
+
+**Trap:** a packed quad with the textured flag spends word 2 on the block-table slot instead of a colour, and the shader
+takes the colour from the table. Depth darkening written there was discarded (2026-09-04), so from then until 0.5.3-dev.63
+submerged faces gave up their slot instead, and every lakebed in the seam band drew one flat colour.
+
+**Safer action:** a slot is 12 bits of the 24. Carry the extra value in the spare bits (`LodPackedQuadFormat`: slot 0-11,
+water darkening 12-19, leaf shade 20-23) and apply it after the table lookup; keep zero meaning "unchanged".
+
+**Found:** 2026-11-22, dev.63, Session 133.
+
+### G380 - The game dims faces that look into water by 0.67 and lights a bed one level less than its depth
+
+**Trigger:** matching cached ground under water to the game's, or any light model for submerged faces.
+
+**Trap:** with smooth lighting on, `TCTCache.CalcBlockFaceLight` treats a face whose front neighbour is a liquid with light
+absorption as occluded, so every corner takes `occ` = 0.67 of its light at any depth. And `ChunkIlluminator` stores a
+block's sunlight before its own absorption, so the water block on a bed under d blocks holds sky - (d - 1). A table of
+sky - d alone drew lakebeds about a third too bright; a clarity dial had been tuned to cover part of it.
+
+**Safer action:** build the depth factor from both, in the engine's bytes (`LodTerrainRenderer.SubmergedLight`), follow the
+client's `smoothShadows`, and leave clarity at 0 unless murkier water is wanted on purpose.
+
+**Found:** 2026-11-22, dev.64, Session 133.
+
+### G381 - Band textures must be sampled as the game samples them, or every block reads as a seam
+
+**Trigger:** changing how the seam band picks, orients, places or filters a ground texture.
+
+**Trap:** four separate differences each showed: a mip level two steps sharper than the atlas's own choice (grainy and
+high-contrast), one picture per block where the game picks alternates, turns and grass mirrors by position, plain cube
+tops laid upside down, and a tile position from the summed world coordinate, which rounds at large coordinates and skips
+texel rows.
+
+**Safer action:** sample ground at `GroundTextureDetail` 0 (the GL mip rule over the same atlas), use the engine's hashes
+as transcribed in `lodterrainbody.fsh` and checked against `GameMath` in `BandTextureVariationChecks`, lay each face as
+its tesselator does, and place it from the section origin plus the section-local position.
+
+**Found:** 2026-11-21, dev.62, Session 133.
+
+### G382 - At the vanilla edge the game's water overhangs our ground
+
+**Trigger:** comparing cached and vanilla pixels in a `.dlwater capture` near a lake.
+
+**Trap:** the game's water reached about 35 pixels past the game's own lakebed, over ours. A comparison keyed on where
+vanilla water starts compared our bed with our bed and found them equal; an earlier one, from screenshots taken at a view
+distance other than the one assumed, had the two sides swapped.
+
+**Safer action:** classify each pixel by whether the cached ground pass changed it (`02c` against `04`) and by which
+revealage each water layer took (`05a`, `05b`), compare like with like at matched depth, and confirm the view distance from
+the capture's `frame.json`.
+
+**Found:** 2026-11-22, dev.64, Session 133.

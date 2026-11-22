@@ -3,8 +3,8 @@
 > Tier 2: current state and verification evidence. Historical measurements and development
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
-**Status date:** `2026-11-21`
-**Mod version:** `0.5.3-dev.61` (`374cbde`, [Session 132](dev/sessions/SESSION_132.md)), the latest private test build, verified and copy-installed in both profiles. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
+**Status date:** `2026-11-22`
+**Mod version:** `0.5.3-dev.65` (`ca43f39`, [Session 133](dev/sessions/SESSION_133.md)), the latest private test build, verified and copy-installed in both profiles. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
@@ -15,34 +15,32 @@
 
 ## Current result
 
-**0.5.3-dev.61 completes the forest Z-prepass, bare-earth `1024x1024` Horizon Mountain Shadow Map, and weather-free
-vanilla/LOD seam lighting under per-pixel cloud shadows.** Six checkpoints in Session 132 (`dev.56`–`dev.61`), each built in
-Release on 1.22.7 with zero warnings or errors, verified on both 1.22.0 and 1.22.7 with zero failures (`28,340` assertions at
-dev.61; all `16` real patched vanilla world shaders and `18` GPU pixel fixtures passing in `scripts/vanilla-shadow-check.py`
-on both installs; all `9` LOD shaders compiled and linked cleanly; live GPU `lodhorizonshadow` pass verified at `0.205 ms/build`),
-and copy-installed to both profiles. Protocol, blob, schema (`1/4/6`) and saved config keys are unchanged.
+**0.5.3-dev.65 makes the seam band's ground, dry and under water, match the game's own.** Four checkpoints in Session 133
+(`dev.62`-`dev.65`), each verified on 1.22.0 and 1.22.7 with zero failures (`28,396` assertions at dev.65) and copy-installed
+to both profiles. Protocol, blob and schema (`1/4/6`) are unchanged; two defaults changed (band speckle 0, water clarity 0),
+saved values are kept.
 
-- **Packed opaque Z-prepass and forest foliage optimization (decision 98, dev.56–dev.57):** Added a depth-only prepass
-  (`lodterrainpackeddepth.vsh/.fsh`), moved climate/tint shading behind Early-Z, and thinned outer-L0 foliage passes. Owner
-  forest FPS climbed from ~140 to ~175 FPS on dev.56 and reached **"Performance seems really good. Like really really good."**
-  on dev.57 (220–330 FPS in dev.59–dev.60 clips).
-- **Pre-baked `1024x1024` bare-earth peak Horizon Mountain Shadow Map and near-vanilla 3D depth-skip (decision 99,
-  dev.58–dev.60):** Fixed concentric coarse step ribbons and camera-rotating shadow cutoffs (G375), replaced per-pixel coarse
-  raymarching with a world-space-invariant `1024x1024` `R16` horizon ceiling texture (`lodhorizonshadow`, unit `26` / vanilla
-  unit `15`, `0 ms` on steady frames, `0.205 ms` on rare sun/256m/upload rebuilds) built from bare-earth `8x8` maximum solid
-  terrain peaks (trees, bushes, plants, and naturally grown trunks excluded via `treeFellingGroupCode`, G377) and exact
-  `texelFetch` reads, and replaced `1 - vhVanillaCov` with light-space depth-skip `vhSkipZ` on near vanilla terrain so
-  `80..480`m mountains cast cleanly down to the player's feet (G376). Owner verdict on dev.60: **"Excellent! Much better."**
-- **Weather-free vanilla/LOD seam lighting under per-pixel cloud shadows (decision 100, dev.61, unplayed):** Whenever Far
-  Clouds per-pixel cloud shadows are active inside patched vanilla world shaders, strips only Vintage Story's global
-  `"weather"` ambient modifier (`LodSteadyFogColour.WeatherFreeAmbient`) and rain-collapsed `DropShadowIntensity`
-  (`SteadyShadowIntensity`) across both vanilla and the LOD seam (G378), keeping caves, lightning, desert storms, night, and
-  sunset intact, fading vanilla shadows per pixel by `(1 - vhSunCloudBlocked)`, and letting full per-pixel cloud depth
-  darken only ground actually beneath clouds.
+- **Band ground textures (decision 101, dev.62):** sampled at the game's own mip level (`GroundTextureDetail` 0,
+  `.dltexture ground`), with the game's per-position alternates, sand and gravel quarter turns and mirrored grass tops from
+  the engine's hashes (held to `GameMath` at 20,000 positions), corrected cube-top orientation, and section-local placement
+  (G381). Owner with speckle off: **"I literally cannot tell where vanilla ends and LOD begins."**
+- **Speckle off and textured lakebeds (decision 102, dev.63):** a submerged face keeps its texture slot and carries the
+  water's darkening in colour-word bits 12-19 (G379). Owner: **"Looks much better."**
+- **The game's underwater light (decision 103, dev.64-dev.65):** a `.dlwater capture` showed the game's lakebed a constant
+  ~0.73 of ours at matched depth. The engine dims faces looking into water by 0.67 under smooth lighting and lights a bed
+  from the water block above it (sky - (d - 1)); `SubmergedLight` copies both in the engine's bytes (G380, G382). Clarity
+  defaults to 0. Owner on dev.64 at clarity 0: **"Outstanding!"** dev.65 (the default change) is unplayed.
 
-[Session 132](dev/sessions/SESSION_132.md) records the implementation, owner clips, GPU timings, and each build's result.
+[Session 133](dev/sessions/SESSION_133.md) records the investigation, the disproved shadow theory, and each build's result.
 
 ## Previous checkpoints
+
+**0.5.3-dev.61, forest Z-prepass, bare-earth Horizon Mountain Shadow Map, and weather-free seam lighting (2026-11-21).**
+Session 132. Six checkpoints (`dev.56`-`dev.61`, `28,340` assertions, 0 failures on both games), copy-installed in both
+profiles. Packed opaque Z-prepass and outer-L0 foliage thinning (decision 98; forest ~140 -> ~175 FPS, owner: "Performance
+seems really good."), fixed coarse shadow ribbons (G375), the pre-baked `1024x1024` bare-earth peak Horizon Mountain Shadow
+Map with near-vanilla 3D depth-skip (decision 99, G376-G377; owner: "Excellent! Much better."), and weather-free seam
+lighting under per-pixel cloud shadows (decision 100, G378, unplayed). See [Session 132](dev/sessions/SESSION_132.md).
 
 **0.5.3-dev.55, unified world-shader shadows, cached 3D LOD shadow map, and dense-forest shadow optimization (2026-11-21).**
 Session 131. Four checkpoints (`dev.52`–`dev.55`, `28,261` assertions, 0 failures on both games), copy-installed in both
@@ -1401,7 +1399,7 @@ It covers:
 ## Next work
 
 Begin with [Session 128](dev/sessions/SESSION_128.md) and the weather acceptance section of [TODO](dev/TODO.md).
-The latest private build is 0.5.3-dev.38. Visual acceptance on a natural storm route and paired `.dlframe` measurements
+The latest private build is 0.5.3-dev.65 ([Session 133](dev/sessions/SESSION_133.md); its open items are in TODO). Visual acceptance on a natural storm route and paired `.dlframe` measurements
 are the next weather checks. Distance haze and the earlier non-weather verification debt remain listed in TODO.
 
 1. **Publishing, on the owner's calls:** 0.5.2 is the latest release, tagged `v0.5.2` and pushed to the public
