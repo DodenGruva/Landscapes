@@ -314,11 +314,14 @@ public static class LodMesher
         Span<ulong> opaqueTopColumns = stackalloc ulong[
             LodSection.GridSize * LodSection.GridSize / 64];
         opaqueTopColumns.Clear();
-        // Terrain shadows (LodShadowHeightField): each column's top in half blocks, leaves
-        // included and plants and snow left out, or -1. Only levels whose columns fit an 8-block
-        // cell take part.
+        // Terrain shadows (LodShadowHeightField): bare-earth solid terrain tops for Coarse
+        // (mountain/ridge peaks with trees, bushes and trunks excluded) and leaves-included tops
+        // for Fine (level-0 fallback when the 3D shadow map is off).
         bool shadowTops = step <= LodShadowHeightField.Coarse.CellBlocks;
-        Span<short> columnTops = shadowTops ? stackalloc short[gs * gs] : Span<short>.Empty;
+        bool fineShadowTops = shadowTops && level <= LodShadowHeightField.Fine.MaxLevel;
+        Span<short> terrainTops = shadowTops ? stackalloc short[gs * gs] : Span<short>.Empty;
+        Span<short> columnTops = fineShadowTops ? stackalloc short[gs * gs] : Span<short>.Empty;
+        terrainTops.Fill(-1);
         columnTops.Fill(-1);
         opaque.Clear();
         water.Clear();
@@ -372,9 +375,18 @@ public static class LodMesher
                 {
                     for (int r = 0; r < runs.Length; r++)
                     {
-                        if (IsSnowLayerRun(self, runs[r])) continue;
-                        if (IsThinRun(self, runs[r]) && !IsLeafPlaneRun(self, runs[r])) continue;
-                        columnTops[col] = (short)TopHalf(self, runs, r, half, surfaceHalfOnly);
+                        ulong run = runs[r];
+                        if (IsSnowLayerRun(self, run)) continue;
+                        if (IsThinRun(self, run) && !IsLeafPlaneRun(self, run)) continue;
+                        short top = (short)TopHalf(self, runs, r, half, surfaceHalfOnly);
+                        if (fineShadowTops && columnTops[col] < 0)
+                            columnTops[col] = top;
+                        int rpid = LodSection.RunPaletteId(run);
+                        if (self.IsNonTerrainShadow(rpid) || IsLeafPlaneRun(self, run)
+                            || self.IsBushSheet(rpid) || self.IsCanopyWood(rpid)
+                            || (self.PaletteFlags[rpid] & LodPaletteEntry.FlagCutout) != 0)
+                            continue;
+                        terrainTops[col] = top;
                         break;
                     }
                 }
@@ -558,11 +570,11 @@ public static class LodMesher
 
         int sectionTopsSide = 0;
         ushort[]? sectionTops = shadowTops
-            ? LodShadowHeightField.FromColumnTops(columnTops, gs, step, LodShadowHeightField.Coarse, out sectionTopsSide)
+            ? LodShadowHeightField.FromColumnTops(terrainTops, gs, step, LodShadowHeightField.Coarse, out sectionTopsSide)
             : null;
         // The fine map: the highest top per 2-block cell, level 0 only (dev.18).
         int fineTopsSide = 0;
-        ushort[]? fineTops = shadowTops && level <= LodShadowHeightField.Fine.MaxLevel
+        ushort[]? fineTops = fineShadowTops
             ? LodShadowHeightField.FromColumnTops(columnTops, gs, step, LodShadowHeightField.Fine, out fineTopsSide)
             : null;
 

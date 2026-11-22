@@ -38,6 +38,8 @@ public class SectionSnapshot
         ? PaletteCrossedShapes[pid]
         : LodBlockPolicy.CrossedShapeByFlags;
 
+    const byte CanopyKindMask = 0x7F;
+    const byte CanopySkipTerrainShadow = 0x80;
     const byte CanopyLeaf = 1;
     const byte CanopyWood = 2;
     const byte CanopyResin = 3;
@@ -47,17 +49,20 @@ public class SectionSnapshot
     /// Which palette entries are leaf planes or the wood of a fruit tree, only where leaves are
     /// drawn as planes; otherwise empty. A neighbour's leaves are asked about too, which
     /// <see cref="PaletteCrossedShapes"/> cannot answer, since neighbours carry none. Logs holding
-    /// resin are marked here too, where they are drawn.
+    /// resin are marked here too, where they are drawn. The high bit (<see cref="CanopySkipTerrainShadow"/>)
+    /// marks vegetation and natural tree trunks skipped when measuring bare-earth mountain heights.
     /// </summary>
     public byte[] PaletteCanopy = Array.Empty<byte>();
 
-    public bool IsLeafPlane(int pid) => (uint)pid < (uint)PaletteCanopy.Length && PaletteCanopy[pid] == CanopyLeaf;
+    public bool IsLeafPlane(int pid) => (uint)pid < (uint)PaletteCanopy.Length && (PaletteCanopy[pid] & CanopyKindMask) == CanopyLeaf;
 
-    public bool IsCanopyWood(int pid) => (uint)pid < (uint)PaletteCanopy.Length && PaletteCanopy[pid] == CanopyWood;
+    public bool IsCanopyWood(int pid) => (uint)pid < (uint)PaletteCanopy.Length && (PaletteCanopy[pid] & CanopyKindMask) == CanopyWood;
 
-    public bool IsResinLog(int pid) => (uint)pid < (uint)PaletteCanopy.Length && PaletteCanopy[pid] == CanopyResin;
+    public bool IsResinLog(int pid) => (uint)pid < (uint)PaletteCanopy.Length && (PaletteCanopy[pid] & CanopyKindMask) == CanopyResin;
 
-    public bool IsBushSheet(int pid) => (uint)pid < (uint)PaletteCanopy.Length && PaletteCanopy[pid] == CanopyBush;
+    public bool IsBushSheet(int pid) => (uint)pid < (uint)PaletteCanopy.Length && (PaletteCanopy[pid] & CanopyKindMask) == CanopyBush;
+
+    public bool IsNonTerrainShadow(int pid) => (uint)pid < (uint)PaletteCanopy.Length && (PaletteCanopy[pid] & CanopySkipTerrainShadow) != 0;
 
     /// <summary>The colour a wall of this palette entry draws at, along X or along Z.</summary>
     public int WallColor(int pid, bool xWall)
@@ -112,7 +117,8 @@ public class SectionSnapshot
     public static SectionSnapshot Of(LodSection s, bool includeTextureSlots = true,
         System.Func<int, (int X, int Z)>? wallColors = null,
         System.Func<int, byte>? crossedShapes = null, bool[]? leafPlanes = null,
-        bool[]? canopyWood = null, bool[]? resinLogs = null, bool[]? bushSheets = null)
+        bool[]? canopyWood = null, bool[]? resinLogs = null, bool[]? bushSheets = null,
+        bool[]? nonTerrainShadow = null)
     {
         var colors = new int[s.Palette.Count];
         var flags = new byte[s.Palette.Count];
@@ -123,7 +129,7 @@ public class SectionSnapshot
         int[] wallX = wallColors != null ? new int[s.Palette.Count] : Array.Empty<int>();
         int[] wallZ = wallColors != null ? new int[s.Palette.Count] : Array.Empty<int>();
         byte[] shapes = crossedShapes != null ? new byte[s.Palette.Count] : Array.Empty<byte>();
-        byte[] canopy = leafPlanes != null || resinLogs != null || bushSheets != null
+        byte[] canopy = leafPlanes != null || resinLogs != null || bushSheets != null || nonTerrainShadow != null
             ? new byte[s.Palette.Count]
             : Array.Empty<byte>();
         for (int i = 0; i < s.Palette.Count; i++)
@@ -163,6 +169,12 @@ public class SectionSnapshot
                 && (uint)s.Palette[i].BlockId < (uint)resinLogs.Length && resinLogs[s.Palette[i].BlockId])
             {
                 canopy[i] = CanopyResin;
+            }
+            if (nonTerrainShadow != null
+                && (uint)s.Palette[i].BlockId < (uint)nonTerrainShadow.Length
+                && nonTerrainShadow[s.Palette[i].BlockId])
+            {
+                canopy[i] |= CanopySkipTerrainShadow;
             }
         }
         return new SectionSnapshot

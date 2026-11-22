@@ -412,7 +412,7 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "            float vhShadowed = 0.0;\n"
         + "            if (vhHorizonShadowReady == 1 && !vhCheckGame) {\n"
         + "                float vhHorizonCeil = texture(vhHorizonShadowMap, (vhWorldPos.xz + vhShadowWrap) / vhShadowSpan).r * 4096.0;\n"
-        + "                vhShadowed = clamp((vhHorizonCeil - (vhYLevel + 1.5)) / 6.0, 0.0, 1.0);\n"
+        + "                vhShadowed = clamp((vhHorizonCeil - (vhYLevel + 1.0)) / 4.0, 0.0, 1.0);\n"
         + "            } else {\n"
         + "                const float vhCoarseSteps[12] = float[12](\n"
         + "                    12.0, 17.4, 25.23, 36.58, 53.05, 76.92, 111.53, 161.72, 234.49, 340.01, 493.02, 714.88);\n"

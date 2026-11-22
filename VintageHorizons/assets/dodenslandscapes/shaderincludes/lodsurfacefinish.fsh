@@ -130,7 +130,7 @@
             if (vhHorizonShadowReady == 1)
             {
                 float vhHorizonCeil = texture(vhHorizonShadowMap, (worldPos.xz + vhShadowWrap) / vhShadowSpan).r * 4096.0;
-                vhShadowed = clamp((vhHorizonCeil - (yLevel + 1.5)) / 6.0, 0.0, 1.0);
+                vhShadowed = clamp((vhHorizonCeil - (yLevel + 1.0)) / 4.0, 0.0, 1.0);
             }
             else
             {

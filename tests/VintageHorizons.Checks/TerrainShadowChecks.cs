@@ -244,8 +244,10 @@ public static class TerrainShadowChecks
         string horizonFsh = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaders", "lodhorizonshadow.fsh"));
         c.True(horizonVsh.All(ch => ch < 128) && horizonFsh.All(ch => ch < 128)
                 && horizonFsh.Contains("vhHeightField", StringComparison.Ordinal)
-                && horizonFsh.Contains("vhLodCenterRel", StringComparison.Ordinal),
-            "lodhorizonshadow shaders are pure ASCII and sweep the coarse height field around the 3D shadow core");
+                && horizonFsh.Contains("texelFetch", StringComparison.Ordinal)
+                && !horizonFsh.Contains("vhLodCenterRel", StringComparison.Ordinal)
+                && LodTerrainRenderer.HorizonShadowMapResolution == 1024,
+            "lodhorizonshadow shaders are pure ASCII and sweep the bare-earth peak height field at 1024x1024 via texelFetch");
 
         c.True(finish.Contains("float vhDirectShadow = mix(vhSeamTerrainShadow, vhFarDirectShadow, vhSteady)", StringComparison.Ordinal)
                 && finish.Contains("shade = min(shade, 1.0 - vhDirectShadow * vhShadowed * vhShadowFade);", StringComparison.Ordinal)
@@ -368,7 +370,7 @@ public static class TerrainShadowChecks
                 tops[z * gs + x] = (short)(x < 4 ? 200 : 220);
         ushort[]? cells = LodShadowHeightField.FromColumnTops(tops, gs, 1, Coarse, out int side);
         c.True(cells != null && side == 8, "a level-0 section is 8 coarse cells of 8 blocks a side");
-        c.Eq(LodShadowHeightField.Encode(105f), cells![0], "a coarse cell is the mean top of its columns");
+        c.Eq(LodShadowHeightField.Encode(110f), cells![0], "a coarse cell preserves the highest bare-earth peak in its 8x8 footprint");
         c.Eq((ushort)0, cells[1], "a cell with no columns is unknown");
         c.True(LodShadowHeightField.FromColumnTops(tops, gs, 16, Coarse, out _) == null,
             "levels whose columns are wider than a cell give nothing");
@@ -385,19 +387,87 @@ public static class TerrainShadowChecks
         for (int z = 0; z < gs; z++)
             for (int x = 0; x < gs; x++)
                 tops[z * gs + x] = 200;              // flat ground at y 100
-        tops[10 * gs + 10] = 2 * 108;                // one tree: a 1-block column to its canopy at y 108
+        tops[10 * gs + 10] = 2 * 108;                // one spire/tree column at y 108
         ushort[]? fine = LodShadowHeightField.FromColumnTops(tops, gs, 1, Fine, out int side);
         c.True(fine != null && side == 32, "a level-0 section is 32 fine cells of 2 blocks a side");
         c.Eq(LodShadowHeightField.Encode(108f), fine![5 * side + 5],
-            "a 1-block trunk raises its whole 2-block cell to its tree's top (the highest, not the mean)");
+            "a 1-block column raises its whole 2-block cell to its peak (the highest, not the mean)");
         c.Eq(LodShadowHeightField.Encode(100f), fine[5 * side + 6], "and the cell beside it stays at the ground");
         ushort[]? coarse = LodShadowHeightField.FromColumnTops(tops, gs, 1, Coarse, out _);
-        c.True(coarse![1 * 8 + 1] < LodShadowHeightField.Encode(101f),
-            "while the coarse map averages one tree away");
+        c.Eq(LodShadowHeightField.Encode(108f), coarse![1 * 8 + 1],
+            "the coarse bare-earth map also preserves a sharp 1-block peak at 100% height");
         c.True(LodShadowHeightField.FromColumnTops(tops, gs, 2, Fine, out _) != null
                 && Fine.MaxLevel == 0,
             "the fine map takes level 0 only (the mesher asks it for nothing coarser)");
         c.True(Fine.ReachBlocks >= 900f, "the fine map reaches past where level 0 usually ends (about 930 blocks)");
+
+        // Verify LodMesher excludes trees/foliage from Coarse ShadowTops while retaining them in
+        // FineShadowTops and keeping sharp bare-earth rock peaks at 100% elevation.
+        var cols = new List<(int Col, ulong[] Runs)>(gs * gs);
+        for (int z = 0; z < gs; z++)
+            for (int x = 0; x < gs; x++)
+            {
+                int col = LodSection.ColumnIndex(x, z);
+                if (x == 10 && z == 10)
+                {
+                    // Cell (1, 1) [x=8..15, z=8..15]: tree reaching Y=122 above Y=100 soil.
+                    cols.Add((col, [
+                        LodSection.PackRun(2, 122, 115),
+                        LodSection.PackRun(3, 115, 100),
+                        LodSection.PackRun(0, 100, 95),
+                    ]));
+                }
+                else if (x == 18 && z == 10)
+                {
+                    // Cell (2, 1) [x=16..23, z=8..15]: razor-sharp 1-block bare rock peak reaching Y=145.
+                    cols.Add((col, [LodSection.PackRun(1, 145, 95)]));
+                }
+                else
+                {
+                    cols.Add((col, [LodSection.PackRun(0, 100, 95)]));
+                }
+            }
+        LodSection sec = Fixtures.Section(cols.ToArray());
+        sec.Palette.Clear();
+        sec.Palette.Add(new LodPaletteEntry { BlockId = 1, Color = 0x557733 });
+        sec.Palette.Add(new LodPaletteEntry { BlockId = 2, Color = 0x888888 });
+        sec.Palette.Add(new LodPaletteEntry { BlockId = 3, Color = 0x226622 });
+        sec.Palette.Add(new LodPaletteEntry { BlockId = 4, Color = 0x664422 });
+
+        bool[] nonTerrain = [false, false, false, true, true];
+        var mesh = LodMesher.BuildMesh(new MeshJob
+        {
+            Key = LodWorld.SectionKey(0, 0, 0),
+            Self = SectionSnapshot.Of(sec, nonTerrainShadow: nonTerrain),
+            Neighbors = new SectionSnapshot?[8],
+        });
+        c.Eq(LodShadowHeightField.Encode(100f), mesh.ShadowTops![1 * 8 + 1],
+            "Coarse bare-earth ShadowTops ignores tree leaves and grown trunks completely");
+        c.Eq(LodShadowHeightField.Encode(145f), mesh.ShadowTops[1 * 8 + 2],
+            "Coarse bare-earth ShadowTops keeps 100% of a sharp 1-block rock peak");
+        c.Eq(LodShadowHeightField.Encode(122f), mesh.FineShadowTops![5 * 32 + 5],
+            "FineShadowTops still records the tree canopy for the non-3D-map fallback");
+
+        // Block policy: leaves, plants, snow and grown/resin logs are excluded; stone and placed logs stay.
+        var leafBlock = new Vintagestory.API.Common.Block { BlockMaterial = Vintagestory.API.Common.EnumBlockMaterial.Leaves };
+        var bushBlock = new Vintagestory.API.Common.Block { BlockMaterial = Vintagestory.API.Common.EnumBlockMaterial.Plant };
+        var grownLog = new Vintagestory.API.Common.Block
+        {
+            BlockMaterial = Vintagestory.API.Common.EnumBlockMaterial.Wood,
+            Code = new Vintagestory.API.Common.AssetLocation("game:log-grown-pine-ud"),
+        };
+        var placedLog = new Vintagestory.API.Common.Block
+        {
+            BlockMaterial = Vintagestory.API.Common.EnumBlockMaterial.Wood,
+            Code = new Vintagestory.API.Common.AssetLocation("game:log-placed-pine-ud"),
+        };
+        var stoneBlock = new Vintagestory.API.Common.Block { BlockMaterial = Vintagestory.API.Common.EnumBlockMaterial.Stone };
+        c.True(LodBlockPolicy.IsNonTerrainShadow(leafBlock)
+                && LodBlockPolicy.IsNonTerrainShadow(bushBlock)
+                && LodBlockPolicy.IsNonTerrainShadow(grownLog)
+                && !LodBlockPolicy.IsNonTerrainShadow(placedLog)
+                && !LodBlockPolicy.IsNonTerrainShadow(stoneBlock),
+            "LodBlockPolicy.IsNonTerrainShadow excludes leaves, plants and natural tree trunks while keeping stone and placed wood");
     }
 
     static LodShadowHeightField Field(LodShadowHeightField.Shape shape, double x = 0, double z = 0)

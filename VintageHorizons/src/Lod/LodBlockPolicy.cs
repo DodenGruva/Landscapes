@@ -280,6 +280,39 @@ public static class LodBlockPolicy
     }
 
     /// <summary>
+    /// Blocks excluded from the coarse bare-earth terrain shadow height field: foliage, plants,
+    /// snow layers, fire/meta, fruit tree branches, and naturally grown tree trunks (via the
+    /// engine's <c>treeFellingGroupCode</c> attribute, with code-prefix fallbacks). Trees and
+    /// bushes stay in the near vanilla and 3D LOD shadow maps so distant mountain shadows keep
+    /// 100% of sharp peak elevation with zero canopy inflation.
+    /// </summary>
+    public static bool IsNonTerrainShadow(Block block) =>
+        block.BlockMaterial is EnumBlockMaterial.Leaves
+            or EnumBlockMaterial.Plant
+            or EnumBlockMaterial.Snow
+            or EnumBlockMaterial.Fire
+            or EnumBlockMaterial.Meta
+        || block is BlockFruitTreeBranch
+        || block.Attributes?["treeFellingGroupCode"].Exists == true
+        || (block.Code?.Path is { } path && (
+            path.StartsWith("log-grown-", StringComparison.Ordinal)
+            || path.StartsWith("log-resin-", StringComparison.Ordinal)
+            || path.StartsWith("log-resinharvested-", StringComparison.Ordinal)
+            || path.StartsWith("lognarrow-grown-", StringComparison.Ordinal)
+            || path.StartsWith("logsection-grown-", StringComparison.Ordinal)
+            || path.StartsWith("bamboo-grown-", StringComparison.Ordinal)
+            || path.StartsWith("ferntree-", StringComparison.Ordinal)));
+
+    /// <summary>Which block ids are vegetation or natural tree trunks for coarse shadow meshing.</summary>
+    public static bool[] NonTerrainShadowTable(IList<Block> blocks)
+    {
+        var table = new bool[blocks.Count];
+        for (int id = 0; id < table.Length; id++)
+            table[id] = blocks[id] is { } block && IsNonTerrainShadow(block);
+        return table;
+    }
+
+    /// <summary>
     /// The sheets the game draws a crop's own planes with, in order of preference. Each is one
     /// picture of the plant. Crops built from parts - cabbage, cassava - hold none.
     /// </summary>

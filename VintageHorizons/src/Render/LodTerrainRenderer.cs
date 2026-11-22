@@ -697,6 +697,7 @@ public partial class LodTerrainRenderer : IRenderer
     bool[]? fruitWoodTable;
     bool[]? resinTable;
     bool[]? bushTable;
+    bool[]? nonTerrainShadowTable;
 
     /// <summary>Slots serve seam blending and plant textures, so either keeps them alive.</summary>
     bool TextureSlotsWanted => blendPipelineEnabled || PlantTexturesEnabled;
@@ -3068,6 +3069,7 @@ public partial class LodTerrainRenderer : IRenderer
         bool[]? bushSheets = BushSheetsEnabled
             ? bushTable ??= LodBlockPolicy.BushTable(capi.World.Blocks)
             : null;
+        nonTerrainShadowTable ??= LodBlockPolicy.NonTerrainShadowTable(capi.World.Blocks);
 
         // Two budgets. Starting a background reload costs this thread almost nothing
         // (enqueue a key), whereas building a mesh snapshot is real work, so charging a
@@ -3182,7 +3184,8 @@ public partial class LodTerrainRenderer : IRenderer
 
             SectionSnapshot self = SectionSnapshot.Of(
                 section, includeTextureSlots, wallColors, crossedShapeOf, leafPlanesHere, fruitWoodTable,
-                LodWorld.KeyLevel(best) == 0 ? resinLogs : null, bushSheetsHere);
+                LodWorld.KeyLevel(best) == 0 ? resinLogs : null, bushSheetsHere,
+                LodWorld.KeyLevel(best) <= LodShadowHeightField.Coarse.MaxLevel ? nonTerrainShadowTable : null);
             if (DistantLightsEnabled)
                 blockLightTiles.Set(best, section.BlockLight, capi.World.BlockLightLevels);
 

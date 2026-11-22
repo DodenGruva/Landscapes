@@ -8,19 +8,18 @@ using VintageHorizons.Render;
 namespace VintageHorizons;
 
 /// <summary>
-/// Pre-baked 1-tap Horizon Mountain Shadow Map (0.5.3-dev.59).
-/// Sweeps the coarse 8-block terrain height field (8192x8192 wrapping ring) into a 512x512 R16
-/// shadow-ceiling texture (16-block cells, 2560-block reach) whenever the sun shifts, the 3D shadow
-/// map recenters, or terrain uploads finish -- 0 ms on steady frames, replacing the per-pixel
-/// multi-step coarse raymarch loop in both cached LOD terrain and patched vanilla world shaders
-/// with a single bilinear lookup.
+/// Pre-baked 1-tap Horizon Mountain Shadow Map (0.5.3-dev.59, refined dev.60).
+/// Sweeps the bare-earth coarse 8-block terrain peak field (1024x1024 wrapping ring, 8192x8192
+/// blocks) into a matching 1024x1024 R16 shadow-ceiling texture (8-block cells, 2560-block reach)
+/// whenever the sun shifts, the camera travels 256 blocks, or terrain uploads finish -- 0 ms on
+/// steady frames, replacing the per-pixel multi-step coarse raymarch loop in both cached LOD
+/// terrain and patched vanilla world shaders with a single bilinear lookup.
 /// </summary>
 public partial class LodTerrainRenderer
 {
-    internal const int HorizonShadowMapResolution = 512;
+    internal const int HorizonShadowMapResolution = 1024;
     const double HorizonShadowRecentreBlocks = 256.0;
     const long HorizonShadowDirtyIntervalMs = 500;
-    const float HorizonShadowCasterSkipBlocks = 420f;
 
     IShaderProgram? horizonShadowProg;
     int horizonShadowFramebuffer, horizonShadowTexture;
@@ -29,7 +28,6 @@ public partial class LodTerrainRenderer
     readonly Vec3f horizonShadowSun = new();
     readonly Vec3f horizonShadowTempSun = new();
     double horizonShadowCamX, horizonShadowCamZ;
-    double horizonShadowLodCenterX, horizonShadowLodCenterZ;
     long horizonShadowHeightGen = -1;
     long horizonShadowLastBuildMs;
 
@@ -61,9 +59,9 @@ public partial class LodTerrainRenderer
     }
 
     /// <summary>
-    /// Runs once per frame in PrepareFrame right after UpdateLodShadowMap(). Rebuilds the 512x512
-    /// R16 horizon ceiling map only on sun movement, 3D shadow recenter, camera travel past 256
-    /// blocks, or throttled coarse height uploads; 0 ms on steady frames.
+    /// Runs once per frame in PrepareFrame right after UpdateLodShadowMap(). Rebuilds the 1024x1024
+    /// R16 horizon ceiling map only on sun movement, camera travel past 256 blocks, 3D-map mode
+    /// changes, or throttled coarse height uploads; 0 ms on steady frames.
     /// </summary>
     void UpdateHorizonShadowMap()
     {
@@ -95,11 +93,9 @@ public partial class LodTerrainRenderer
             bool camMoved = Math.Abs(camPos.X - horizonShadowCamX) > HorizonShadowRecentreBlocks
                 || Math.Abs(camPos.Z - horizonShadowCamZ) > HorizonShadowRecentreBlocks;
             bool modeChanged = use3d != horizonShadowUse3d;
-            bool lodMoved = use3d
-                && (lodShadowCenter.X != horizonShadowLodCenterX || lodShadowCenter.Z != horizonShadowLodCenterZ);
             bool heightsDirty = shadowHeights.UploadGeneration != horizonShadowHeightGen
                 && (nowMs - horizonShadowLastBuildMs) >= HorizonShadowDirtyIntervalMs;
-            if (!sunMoved && !camMoved && !modeChanged && !lodMoved && !heightsDirty)
+            if (!sunMoved && !camMoved && !modeChanged && !heightsDirty)
                 return;
         }
 
@@ -149,11 +145,6 @@ public partial class LodTerrainRenderer
             shader.Uniform("vhSpanBlocks", (float)coarse.SpanBlocks);
             shader.Uniform("vhReachBlocks", coarse.ReachBlocks);
             shader.Uniform("vhUse3dMap", use3d ? 1 : 0);
-            shader.Uniform("vhLodCenterRel",
-                use3d ? (float)(lodShadowCenter.X - camPos.X) : 0f,
-                use3d ? (float)(lodShadowCenter.Z - camPos.Z) : 0f);
-            shader.Uniform("vhInnerSkip", LodShadowMapMath.FadeStartBlocks);
-            shader.Uniform("vhCasterSkip", HorizonShadowCasterSkipBlocks);
 
             GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
             shader.Stop();
@@ -169,8 +160,6 @@ public partial class LodTerrainRenderer
             horizonShadowCamX = camPos.X;
             horizonShadowCamZ = camPos.Z;
             horizonShadowUse3d = use3d;
-            horizonShadowLodCenterX = use3d ? lodShadowCenter.X : 0.0;
-            horizonShadowLodCenterZ = use3d ? lodShadowCenter.Z : 0.0;
             horizonShadowHeightGen = shadowHeights.UploadGeneration;
             horizonShadowLastBuildMs = nowMs;
             horizonShadowValid = true;

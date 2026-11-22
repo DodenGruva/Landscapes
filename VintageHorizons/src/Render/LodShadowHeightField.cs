@@ -9,9 +9,10 @@ namespace VintageHorizons;
 ///
 /// <para>Two of these run (<see cref="Coarse"/> and <see cref="Fine"/>):</para>
 /// <list type="bullet">
-/// <item><b>Coarse</b>, 8-block cells about 4 km each way, levels 0-3: each cell is the MEAN top of
-/// its columns, leaves included, so a forest stands up as a mass and shades the ground beside it
-/// while one tree in a cell of grass barely raises it. Long shadows: mountains over valleys.</item>
+/// <item><b>Coarse</b>, 8-block cells about 4 km each way, levels 0-3: each cell is the HIGHEST
+/// bare-earth solid terrain column (trees, bushes and trunks excluded by <see cref="LodMesher"/>),
+/// so razor-sharp alpine peaks keep 100% of their true elevation for long-distance mountain shadows
+/// without tree/bush canopy inflation.</item>
 /// <item><b>Fine</b> (dev.18), 2-block cells about 1 km each way, level 0 only: each cell is the
 /// HIGHEST top of its columns, so small hills keep their shape and a 1-block trunk raises its cell
 /// to its tree's canopy: every tree casts a canopy-sized shadow (owner: "smaller stuff, like tiny
@@ -45,7 +46,7 @@ internal sealed class LodShadowHeightField
         internal float ReachBlocks => (Size / 2 - RecentreCells - 2) * CellBlocks;
     }
 
-    internal static readonly Shape Coarse = new(8, 1024, 3, 64, Highest: false);
+    internal static readonly Shape Coarse = new(8, 1024, 3, 64, Highest: true);
     internal static readonly Shape Fine = new(2, 1024, 0, 32, Highest: true);
 
     /// <summary>One section's tops: <see cref="Side"/> x <see cref="Side"/> cells from its origin cell.</summary>
