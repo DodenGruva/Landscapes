@@ -223,6 +223,8 @@ void main() {
         cloud_strength=0.0,
         sky=1.0,
         on=1,
+        map3d=0,
+        wall_range=(34, 37),
     ):
         gl.fn("UseProgram", None, C.c_uint)(prog)
         for k, v in {
@@ -245,6 +247,9 @@ void main() {
             "vhFineShadowWrap": (1024., 1024.),
             "vhFineShadowSpan": 2048.,
             "vhFineShadowReach": 1024.,
+            "vhLodShadowMatrix": [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 2.0, 2.0, 0.5, 1.],
+            "vhLodShadowOffset": (0., 0., 0.),
+            "vhLodShadowFade": (400., 480.),
             "vhVanillaCastReach": cast_reach,
             "vhVanillaShadowMatrix": shadow_box(box),
         }.items():
@@ -254,12 +259,13 @@ void main() {
             "vhCloudFadeOn": 0 if cloud is None else 1,
             "vhCloudShadowBoundsReady": 0,
             "vhShadowSplitDebug": 0,
-            "vhLodShadowMapReady": 0,
+            "vhLodShadowMapReady": map3d,
             "vhLodShadowMap": 5,
         }.items():
             gl.uniform(prog, k, v, integer=True)
-        # 64 texels over 8192 blocks: a wall at x = 256..640.
-        data = [((wall if 34 <= i < 37 else ground) / 4096.) for i in range(64) for _ in range(4)]
+        # 64 texels over 8192 blocks: default wall_range (34, 37) puts a wall at x = 256..640.
+        lo, hi = wall_range
+        data = [((wall if lo <= i < hi else ground) / 4096.) for i in range(64) for _ in range(4)]
         out = gl.render_target(prog, 4, 4, [
             ("vhShadowHeights", 64, 1, data),
             ("vhFineShadowHeights", 64, 1, [fine / 4096.] * 256 if fine else data),
@@ -282,6 +288,8 @@ void main() {
     check("half cloud weakens hill shadow", eval_shadow(cloud=0.5, cloud_strength=0.0), 0.75)
     check("fine trees off inside vanilla coverage", eval_shadow(wall=90., small=1.0, fine=200., vanilla_cov=1.0), 1.0)
     check("fine trees active outside vanilla coverage", eval_shadow(wall=90., small=1.0, fine=200., vanilla_cov=0.0), 0.5)
+    check("3d map suppresses inner coarse (<400m)", eval_shadow(small=1.0, map3d=1, vanilla_cov=0.0, wall_range=(33, 35)), 1.0)
+    check("3d map keeps far mountain coarse (>480m)", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, cast_reach=1000.0, box=1000.0, wall_range=(36, 38)), 0.5)
     check("cave / indoor pixel untouched", eval_shadow(sky=0.0, cloud=1.0, cloud_strength=0.55), 1.0)
     check("master switch off", eval_shadow(on=0, cloud=1.0, cloud_strength=0.55), 1.0)
     print("all unified vanilla shadow checks passed")

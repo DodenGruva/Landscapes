@@ -220,7 +220,10 @@ public static class TerrainShadowChecks
         // Verify march parity and min() lighting composition between vanilla injection and LOD terrain.
         string[] sharedMarch =
         [
-            "for (int vhStep = 0; vhStep < 9; vhStep++)", "vhAlong *= 1.67;",
+            "const float vhCoarseSteps[12] = float[12](",
+            "12.0, 17.4, 25.23, 36.58, 53.05, 76.92, 111.53, 161.72, 234.49, 340.01, 493.02, 714.88);",
+            "for (int vhStep = vhStartStep; vhStep < 12; vhStep++)",
+            "smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, length(vhAt + vhLodShadowOffset.xz))",
             "(vhLand - vhRay) / 6.0",
             "for (int vhFineStep = 0; vhFineStep < 8; vhFineStep++)", "float vhNear = 2.0;", "vhNear *= 1.55;",
             "(vhLand - vhRay) / 2.0",
@@ -230,6 +233,8 @@ public static class TerrainShadowChecks
         foreach (string step in sharedMarch)
             c.True(finish.Contains(step, StringComparison.Ordinal) && patcherSrc.Contains(step, StringComparison.Ordinal),
                 "vanilla world shaders and cached LOD terrain march shadows alike: " + step);
+        c.True(!finish.Contains("max(12.0, vhLodShadowFade.x - vhBoxDist)", StringComparison.Ordinal),
+            "LOD coarse march uses fixed step rungs rather than shifting phase continuously with vhBoxDist");
 
         c.True(finish.Contains("float vhDirectShadow = mix(vhSeamTerrainShadow, vhFarDirectShadow, vhSteady)", StringComparison.Ordinal)
                 && finish.Contains("shade = min(shade, 1.0 - vhDirectShadow * vhShadowed * vhShadowFade);", StringComparison.Ordinal)

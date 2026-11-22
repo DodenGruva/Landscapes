@@ -124,11 +124,18 @@
             float vhShadowed = 0.0;
             bool vhUse3dMap = vhLodShadowMapReady == 1 && vhSmallShadowShare > 0.0;
             float vhBoxDist = vhUse3dMap ? length(worldPos.xz + vhLodShadowOffset.xz) : 0.0;
-            // When the 3D LOD shadow map is active, it owns all casters inside vhLodShadowFade.x,
-            // so jump straight past the inner core in O(1) instead of iterating zero-weight steps.
-            float vhAlong = vhUse3dMap ? max(12.0, vhLodShadowFade.x - vhBoxDist) : 12.0;
-            for (int vhStep = 0; vhStep < 9; vhStep++)
+            // Fixed 12-step geometric ladder (12..715 blocks, 1.45^k). When the 3D LOD shadow map
+            // is active, jump straight to the first fixed rung past vhLodShadowFade.x - vhBoxDist
+            // instead of shifting the start distance continuously with vhBoxDist (which bent far
+            // mountain shadows into concentric curved rings around lodShadowCenter in dev.55-57).
+            const float vhCoarseSteps[12] = float[12](
+                12.0, 17.4, 25.23, 36.58, 53.05, 76.92, 111.53, 161.72, 234.49, 340.01, 493.02, 714.88);
+            int vhStartStep = vhUse3dMap && vhBoxDist < vhLodShadowFade.x - 12.0
+                ? min(12, int(ceil(log2((vhLodShadowFade.x - vhBoxDist) / 12.0) * 1.8654875 - 0.001)))
+                : 0;
+            for (int vhStep = vhStartStep; vhStep < 12; vhStep++)
             {
+                float vhAlong = vhCoarseSteps[vhStep];
                 vec2 vhAt = worldPos.xz + vhSunDir * vhAlong;
                 if (dot(vhAt, vhAt) > vhReachSq) break;
                 float vhCoarseWeight = vhUse3dMap
@@ -141,7 +148,6 @@
                     vhShadowed = max(vhShadowed, clamp((vhLand - vhRay) / 6.0, 0.0, 1.0) * vhCoarseWeight);
                     if (vhShadowed >= 1.0) break;
                 }
-                vhAlong *= 1.67;
             }
             // Cached 3D LOD shadow map (dev.53, forest-tuned dev.55): true 3D tree canopies, trunks,
             // roofs, cliffs and small hills. Near solid surfaces keep 4-tap rotated hardware PCF;
