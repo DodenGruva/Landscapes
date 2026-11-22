@@ -385,6 +385,7 @@ uniform vec3 rgbaAmbientIn;
 // game's own values at the vanilla edge (vhSteadyFrom, the view distance) and these from
 // vhSteadySpan blocks beyond it, so a storm over the player no longer dims the horizon.
 uniform vec3 vhSteadyAmbient;
+uniform float vhSeamShadowIntensity;
 uniform float vhSteadyShadowIntensity;
 uniform float vhSteadyFrom;
 uniform float vhSteadySpan;

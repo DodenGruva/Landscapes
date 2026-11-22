@@ -40,11 +40,20 @@ FRAG_RET_ANCHOR = extract_cs_string("FragmentNoShadowReturnAnchor")
 FRAG_APPLY_NORMAL = extract_cs_string("FragmentApplyNormalAnchor")
 FRAG_APPLY_BRIGHT = extract_cs_string("FragmentApplyBrightAnchor")
 FRAG_FOG_LINE = extract_cs_string("FragmentApplyFogLine")
+SHADOW_FAR_TERM = extract_cs_string("ShadowFarTerm")
+SHADOW_NEAR_TERM = extract_cs_string("ShadowNearTerm")
+DAY_BOOST_LINE = extract_cs_string("DayBoostLine")
+NORMAL_FLOOR_EXPR = extract_cs_string("NormalFloorExpr")
+WATER_SPECULAR_EXPR = extract_cs_string("WaterSpecularExpr")
 
 
 def patch_vertex(source):
     s = source.replace(VERTEX_COORDS_ANCHOR, VERTEX_DECLS + VERTEX_COORDS_ANCHOR + "\n\tvhWorldPos = worldPos.xyz;\n", 1)
-    s = s.replace(VERTEX_APPLY_ANCHOR, VERTEX_APPLY_ANCHOR + "\n\tvhSkyLight = lightColor.a;\n", 1)
+    s = s.replace(
+        VERTEX_APPLY_ANCHOR,
+        VERTEX_APPLY_ANCHOR + "\n\tif (vhSteadyWeatherOn == 1) ambientColor = vhSeamAmbient;\n\tvhSkyLight = lightColor.a;\n",
+        1,
+    )
     s = s.replace(
         VERTEX_NO_PT_ANCHOR,
         "#if SHADOWQUALITY == 0\n\tvhBlockBright = clamp(max(bGlow, bBlock) - bSun * 0.5, 0.0, 1.0);\n#endif\n\t"
@@ -57,6 +66,11 @@ def patch_vertex(source):
         + VERTEX_PT_ANCHOR,
         1,
     )
+    if NORMAL_FLOOR_EXPR in s:
+        s = s.replace(
+            NORMAL_FLOOR_EXPR,
+            "0.34 + (1 - (vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity))/8.0",
+        )
     return s
 
 
@@ -73,7 +87,12 @@ def inject_debug(source, anchor):
 def patch_fragment(source):
     fn_start = source.index(FRAG_SHADOW_ANCHOR)
     fn_end = source.index(FRAG_NORMAL_ANCHOR, fn_start)
-    body = source[fn_start:fn_end]
+    eff_shadow = "(vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity)"
+    body = (
+        source[fn_start:fn_end]
+        .replace(SHADOW_FAR_TERM, eff_shadow + " * totalFar")
+        .replace(SHADOW_NEAR_TERM, eff_shadow + " * totalNear")
+    )
     body = body.replace(
         FRAG_BLOCK_ANCHOR,
         "#if SHADOWQUALITY > 1\n\tfloat vhVanillaCov = clamp(shadowCoordsFar.w + shadowCoordsNear.w, 0.0, 1.0);\n"
@@ -87,7 +106,13 @@ def patch_fragment(source):
         + "#if SHADOWQUALITY == 0\n\treturn clamp(vhApplyWorldShadows(1.0, 0.0) + vhBlockBright, 0.0, 1.0);\n\t#else\n\treturn 1.0;\n\t#endif"
         + body[last_ret + len(FRAG_RET_ANCHOR):]
     )
-    s = source[:fn_start] + FRAG_HELPERS + body + source[fn_end:]
+    tail = (
+        source[fn_end:]
+        .replace(DAY_BOOST_LINE, f"b *= 1+max(0.0, {eff_shadow} * 2.0 - 1.66) / 1.5;")
+        .replace(NORMAL_FLOOR_EXPR, f"0.34 + (1 - {eff_shadow})/8.0")
+        .replace(WATER_SPECULAR_EXPR, f"clamp(1.5 * {eff_shadow}, 0, 1)")
+    )
+    s = source[:fn_start] + FRAG_HELPERS + body + tail
     s = inject_debug(s, FRAG_APPLY_NORMAL)
     s = inject_debug(s, FRAG_APPLY_BRIGHT)
     chunk_shadow = "float b = getBrightnessFromShadowMap();"
@@ -227,6 +252,7 @@ void main() {
         wall_range=(34, 37),
         horizon_ready=0,
         horizon_ceil=0.,
+        steady_weather=0,
     ):
         gl.fn("UseProgram", None, C.c_uint)(prog)
         for k, v in {
@@ -258,6 +284,7 @@ void main() {
             gl.uniform(prog, k, v)
         for k, v in {
             "vhVanillaShadowsOn": on,
+            "vhSteadyWeatherOn": steady_weather,
             "vhCloudFadeOn": 0 if cloud is None else 1,
             "vhCloudShadowBoundsReady": 0,
             "vhShadowSplitDebug": 0,
@@ -296,6 +323,8 @@ void main() {
     check("3d map keeps far mountain coarse (>480m)", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, cast_reach=1000.0, box=1000.0, wall_range=(36, 38)), 0.5)
     check("1-tap horizon map shadows near vanilla", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=140.), 0.5)
     check("1-tap horizon map lit when ceiling below y", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=80.), 1.0)
+    check("steady weather fades vanilla shadow under cloud", eval_shadow(wall=90., vanilla_b=0.5, cloud=1.0, cloud_strength=0.35, steady_weather=1), 0.65)
+    check("steady weather keeps sunlit vanilla shadow", eval_shadow(wall=90., vanilla_b=0.5, cloud=0.0, cloud_strength=0.35, steady_weather=1), 0.50)
     check("cave / indoor pixel untouched", eval_shadow(sky=0.0, cloud=1.0, cloud_strength=0.55), 1.0)
     check("master switch off", eval_shadow(on=0, cloud=1.0, cloud_strength=0.55), 1.0)
     print("all unified vanilla shadow checks passed")

@@ -259,9 +259,11 @@ public static class TerrainShadowChecks
         string gameLight = File.ReadAllText(Path.Combine(gameAssets, "shaderincludes", "fogandlight.fsh"));
         c.True(gameLight.Contains("shadowIntensity * totalFar * shadowCoordsFar.w * 0.5", StringComparison.Ordinal)
                 && LodTerrainRenderer.GameShadowDarkness == 0.5f
-                && vanillaShadowsSrc.Contains("GameShadowDarkness * Math.Clamp(capi.Render.ShaderUniforms.DropShadowIntensity, 0f, 1f)", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("GameShadowDarkness * EffectiveSeamShadowIntensity()", StringComparison.Ordinal)
+                && patcherSrc.Contains("if (vhSteadyWeatherOn == 1) ambientColor = vhSeamAmbient;", StringComparison.Ordinal)
+                && patcherSrc.Contains("b = 1.0 - (1.0 - b) * (1.0 - vhSunCloudBlocked);", StringComparison.Ordinal)
                 && !File.Exists(Path.Combine(root, "assets", "dodenslandscapes", "shaders", "lodvanillashadow.fsh")),
-            "seam darkness matches fogandlight.fsh and the retired full-screen shadow overlay shader is removed");
+            "seam darkness matches fogandlight.fsh, strips local weather darkening under cloud shadows, and removes the retired overlay shader");
 
         c.True(mainSrc.Contains("        RegisterRainShaftStage();\n        RegisterVanillaShadowStage();\n", StringComparison.Ordinal)
                 && mainSrc.Contains("        LoadRainShaftShaders();\n        LoadVanillaShadowShader();\n", StringComparison.Ordinal)
@@ -324,6 +326,16 @@ public static class TerrainShadowChecks
         var noWeather = LodSteadyFogColour.SteadyAmbient(baseModifier, modifiers, new Vintagestory.API.MathTools.Vec3f());
         c.True(noWeather.X == steady.X && noWeather.Y == steady.Y && noWeather.Z == steady.Z,
             "and with no weather modifier at all it is the same light");
+        // WeatherFreeAmbient omits only "weather" while keeping caves ("blackfogincaves") intact for vanilla.
+        var withCaveAndWeather = new List<KeyValuePair<string, Vintagestory.API.Common.AmbientModifier>>
+        {
+            new("sunglow", Modifier(1f, 0.8f, 0.6f, 0.5f, 1f, 0f)),
+            new("weather", Modifier(0.5f, 0.5f, 0.5f, 1f, 0.4f, 1f)),
+            new("blackfogincaves", Modifier(0f, 0f, 0f, 0f, 0.5f, 1f)),
+        };
+        var weatherFree = LodSteadyFogColour.WeatherFreeAmbient(baseModifier, withCaveAndWeather, new Vintagestory.API.MathTools.Vec3f());
+        c.True(Math.Abs(weatherFree.X - 0.5f) < 1e-5 && Math.Abs(weatherFree.Y - 0.45f) < 1e-5 && Math.Abs(weatherFree.Z - 0.4f) < 1e-5,
+            $"WeatherFreeAmbient strips global rain dimming while keeping cave darkening ({weatherFree.X:0.###}, {weatherFree.Y:0.###}, {weatherFree.Z:0.###})");
         c.Eq(1f, LodSteadyFogColour.SteadyShadowIntensity(40f, -10f, 1f), "a high sun gives the whole intensity");
         c.Eq(0f, LodSteadyFogColour.SteadyShadowIntensity(1f, -10f, 1f), "below the game's 0.12 it is none, as the game's own fades");
         string finish = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes",
@@ -331,7 +343,7 @@ public static class TerrainShadowChecks
         c.True(finish.Contains("vec3 vhAmbient = mix(rgbaAmbientIn, vhSteadyAmbient, vhSteady);", StringComparison.Ordinal)
                 && finish.Contains("1.05 * sunLightLevel * vhAmbient * brightnessFloorScale", StringComparison.Ordinal),
             "the shader lights far ground with the steady light and the seam with the game's own");
-        string[] uniforms = ["vhSteadyAmbient", "vhSteadyShadowIntensity", "vhSteadyFrom", "vhSteadySpan"];
+        string[] uniforms = ["vhSteadyAmbient", "vhSeamShadowIntensity", "vhSteadyShadowIntensity", "vhSteadyFrom", "vhSteadySpan"];
         foreach ((string variant, HashSet<string> names) in FarCloudShadowChecks.UniformsByProgram())
             foreach (string uniform in uniforms)
                 c.True(names.Contains(uniform), $"{variant} declares {uniform}");

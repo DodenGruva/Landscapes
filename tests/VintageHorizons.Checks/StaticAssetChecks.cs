@@ -1773,9 +1773,9 @@ public static class StaticAssetChecks
         // not already push into any program including fogandlight.fsh.
         c.True(fragment.Contains("uniform vec3 rgbaAmbientIn;", StringComparison.Ordinal),
             "the fragment shader declares vanilla's ambient colour");
-        c.True(renderer.Contains("prog.Uniform(\"rgbaAmbientIn\", capi.Ambient.BlendedAmbientColor)",
+        c.True(renderer.Contains("prog.Uniform(\"rgbaAmbientIn\", seamAmbient)",
                 StringComparison.Ordinal),
-            "the renderer uploads the engine's blended ambient colour unaltered");
+            "the renderer uploads the shared seam ambient colour matching patched vanilla shaders");
 
         // chunkopaque.vsh: nb = max(max(intensity, 0.5 + 0.5 * dot(normal, lightPosition)),
         // normal.y * 0.95), with intensity 0.45 when shadows are off - which is the case a
@@ -1798,8 +1798,8 @@ public static class StaticAssetChecks
                 && fragment.Contains("vec3 vhAmbient = mix(rgbaAmbientIn, vhSteadyAmbient, vhSteady);", StringComparison.Ordinal),
             "the light colour is vanilla's ambient times its contrast constant and the sun light level");
 
-        // fogandlight.fsh applyFogAndShadowFromBrightness, verbatim, with vanilla's intensity at the seam.
-        c.True(fragment.Contains("1.0 + max(0.0, mix(shadowIntensity, vhSteadyShadowIntensity, vhSteady) * 2.0 - 1.66) / 1.5",
+        // fogandlight.fsh applyFogAndShadowFromBrightness, verbatim, with the shared seam shadow intensity.
+        c.True(fragment.Contains("1.0 + max(0.0, mix(vhSeamShadowIntensity, vhSteadyShadowIntensity, vhSteady) * 2.0 - 1.66) / 1.5",
                 StringComparison.Ordinal),
             "the daylight brightening matches vanilla's");
         c.True(fragment.Contains("if (lightDayBoost == 1 && band != 1)",

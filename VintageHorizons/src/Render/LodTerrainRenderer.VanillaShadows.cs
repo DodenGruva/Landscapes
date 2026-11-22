@@ -69,9 +69,45 @@ public partial class LodTerrainRenderer
         vanillaShadowPatcher = null;
     }
 
+    float steadyWeatherBlend;
+
+    /// <summary>
+    /// Computes the shared vanilla/LOD seam lighting once per frame: when per-pixel cloud shadows
+    /// are active inside patched vanilla world shaders, smoothly strips the camera-position
+    /// "weather" ambient dimming and rain-collapsed DropShadowIntensity so sunlit valleys beside
+    /// a rainstorm stay bright with full mountain/tree shadows while clouds darken per pixel.
+    /// </summary>
+    void UpdateSeamWeatherLighting()
+    {
+        Vec3f blended = capi.Ambient.BlendedAmbientColor;
+        vanillaShadowSun.Set(capi.World.Calendar.SunPositionNormalized);
+        float blend = 0f;
+        if (VanillaTerrainShadowsEnabled
+            && vanillaShadowPatcher is { Installed: true, PatchedProgramCount: > 0 }
+            && cloudShadow.On && VanillaCloudProjectionReady && FarCloudShadows.Depth > 0f)
+        {
+            blend = SmoothStep(0f, 0.05f, vanillaShadowSun.Y)
+                * SmoothStep(0.15f, 0.25f, Math.Max(0f, capi.World.Calendar.DayLightStrength));
+        }
+        steadyWeatherBlend = blend;
+        steadyWeatherActive = blend > 0f;
+        seamAmbient.Set(
+            blended.X + (weatherFreeAmbient.X - blended.X) * blend,
+            blended.Y + (weatherFreeAmbient.Y - blended.Y) * blend,
+            blended.Z + (weatherFreeAmbient.Z - blended.Z) * blend);
+        effectiveLocalWeatherDim = localWeatherDim * (1f - blend);
+        seamShadowIntensity = EffectiveSeamShadowIntensity();
+    }
+
+    float EffectiveSeamShadowIntensity()
+    {
+        float dropShadow = Math.Clamp(capi.Render.ShaderUniforms.DropShadowIntensity, 0f, 1f);
+        return dropShadow + (steadyShadowIntensity - dropShadow) * steadyWeatherBlend;
+    }
+
     /// <summary>
     /// Terrain shadow strength at the vanilla/LOD seam: matches the game's own shadow darkness
-    /// (<see cref="GameShadowDarkness"/> times <c>DropShadowIntensity</c>, scaled by the dial
+    /// (<see cref="GameShadowDarkness"/> times effective seam shadow intensity, scaled by the dial
     /// relative to default) when vanilla shadows are on, or the dial times low-sun fade when off.
     /// Shared by both vanilla world shaders and cached LOD terrain at <c>vhSteady == 0</c>.
     /// </summary>
@@ -79,7 +115,7 @@ public partial class LodTerrainRenderer
     {
         if (!TerrainShadowsDrawable) return 0f;
         float strength = ClientSettings.ShadowMapQuality > 0
-            ? GameShadowDarkness * Math.Clamp(capi.Render.ShaderUniforms.DropShadowIntensity, 0f, 1f)
+            ? GameShadowDarkness * EffectiveSeamShadowIntensity()
                 * TerrainShadowStrength / CloudLook.Default.TerrainShadows
             : TerrainShadowStrength * SmoothStep(0.003f, 0.05f, sun.Y);
         return Math.Clamp(strength, 0f, 1f);
@@ -90,7 +126,7 @@ public partial class LodTerrainRenderer
 
     /// <summary>
     /// Extra per-pixel cloud shadow strength on vanilla world geometry after accounting for how
-    /// much the game's local weather ambient is already dimming the scene (<see cref="localWeatherDim"/>).
+    /// much the game's local weather ambient is still dimming the scene (<see cref="effectiveLocalWeatherDim"/>).
     /// Matches cached LOD terrain at <c>vhSteady == 0</c>: applies <see cref="FarCloudShadows.SeamFade"/>
     /// only when the seam band actually owns pixels (so <c>bandWeight == 1</c> at the edge on LOD);
     /// when the seam band is off (<c>bandWeight == 0</c> on LOD), keeps full cloud shadow depth on both sides.
@@ -98,7 +134,7 @@ public partial class LodTerrainRenderer
     internal float VanillaCloudShadowStrength(Vec3f sun)
     {
         if (!cloudShadow.On || !VanillaCloudProjectionReady || FarCloudShadows.Depth <= 0f) return 0f;
-        float remaining = LodSteadyFogColour.RemainingCloudDepth(FarCloudShadows.Depth, localWeatherDim);
+        float remaining = LodSteadyFogColour.RemainingCloudDepth(FarCloudShadows.Depth, effectiveLocalWeatherDim);
         if (remaining <= 0f) return 0f;
         float sunFade = SmoothStep(0f, 0.15f, sun.Y)
             * SmoothStep(0.15f, 0.5f, Math.Max(0f, capi.World.Calendar.DayLightStrength));
@@ -132,12 +168,14 @@ public partial class LodTerrainRenderer
         if (!VanillaTerrainShadowsEnabled)
         {
             SetUniform(program, "vhVanillaShadowsOn", 0);
+            SetUniform(program, "vhSteadyWeatherOn", 0);
             vanillaShadowOffReason = "switched off";
             return;
         }
         if (!preparedFrameReady || capi.World?.Player?.Entity == null)
         {
             SetUniform(program, "vhVanillaShadowsOn", 0);
+            SetUniform(program, "vhSteadyWeatherOn", 0);
             return;
         }
 
@@ -151,6 +189,7 @@ public partial class LodTerrainRenderer
         if (!active && !ShadowSplitDebug)
         {
             SetUniform(program, "vhVanillaShadowsOn", 0);
+            SetUniform(program, "vhSteadyWeatherOn", 0);
             vanillaShadowOffReason = !TerrainShadowsDrawable && !cloudShadow.On
                 ? "terrain and cloud shadows are off"
                 : "the sun is down or hidden";
@@ -162,10 +201,17 @@ public partial class LodTerrainRenderer
         if (fallbackTex == 0)
         {
             SetUniform(program, "vhVanillaShadowsOn", 0);
+            SetUniform(program, "vhSteadyWeatherOn", 0);
             return;
         }
 
         SetUniform(program, "vhVanillaShadowsOn", 1);
+        SetUniform(program, "vhSteadyWeatherOn", steadyWeatherActive ? 1 : 0);
+        if (steadyWeatherActive)
+        {
+            SetUniform(program, "vhSeamAmbient", seamAmbient);
+            SetUniform(program, "vhSeamShadowIntensity", EffectiveSeamShadowIntensity());
+        }
         SetUniform(program, "vhCameraY", (float)camPos.Y);
         SetUniform(program, "vhSunPos", vanillaShadowSun);
         SetUniform(program, "vhDirectShadow", terrainOn ? direct : 0f);

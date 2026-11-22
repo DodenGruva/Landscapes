@@ -640,8 +640,13 @@ public partial class LodTerrainRenderer : IRenderer
     /// own values at the vanilla edge to these over <see cref="SteadyLightBlendBlocks"/>.
     /// </summary>
     readonly Vec3f steadyAmbient = new();
+    readonly Vec3f weatherFreeAmbient = new();
+    readonly Vec3f seamAmbient = new();
     float steadyShadowIntensity;
+    float seamShadowIntensity;
     float localWeatherDim;
+    float effectiveLocalWeatherDim;
+    bool steadyWeatherActive;
 
     /// <summary>
     /// Distance haze (dev.20; owner: "a haze effect to LOD that increases with distance, so things in
@@ -5989,12 +5994,18 @@ public partial class LodTerrainRenderer : IRenderer
         cloudShadowReadsCurrentMap = false;
         PrepareWeatherGround();
         // Distant terrain's light without the player's own weather (dev.19), once a frame.
+        // When per-pixel cloud shadows are active inside patched vanilla world shaders (dev.61),
+        // both vanilla and the LOD seam also drop the global "weather" darkening modifier and
+        // rain-collapsed DropShadowIntensity so sunlit valleys beside rainstorms stay bright with
+        // full mountain/tree shadows while clouds darken only the ground actually beneath them.
         LodSteadyFogColour.SteadyAmbient(capi.Ambient.Base, capi.Ambient.CurrentModifiers, steadyAmbient);
+        LodSteadyFogColour.WeatherFreeAmbient(capi.Ambient.Base, capi.Ambient.CurrentModifiers, weatherFreeAmbient);
         localWeatherDim = LodSteadyFogColour.LocalWeatherDimming(capi.Ambient.Base, capi.Ambient.CurrentModifiers);
         LodSteadyFogColour.Blend(capi.Ambient.Base, capi.Ambient.CurrentModifiers, LodSteadyFogColour.LocalShare, hazeColour);
         hazeRgb.Set(hazeColour.X, hazeColour.Y, hazeColour.Z);
         steadyShadowIntensity = LodSteadyFogColour.SteadyShadowIntensity(capi.World.Calendar.SunPosition.Y,
             capi.World.Calendar.MoonPosition.Y, capi.World.Calendar.MoonPhaseBrightness);
+        UpdateSeamWeatherLighting();
         // Terrain shadows' height map: follow the camera, then send a few changed rows. Its
         // upload uses its own texture unit, and the unit current before is put back.
         shadowHeights.Follow(camPos.X, camPos.Z);
@@ -6425,10 +6436,12 @@ public partial class LodTerrainRenderer : IRenderer
         // `lightPosition` and `shadowIntensity` need no upload here: the shader includes
         // fogandlight.fsh, and the engine's own Use() uploads both to any program that
         // does. Only the ambient colour has no such carrier.
-        prog.Uniform("rgbaAmbientIn", capi.Ambient.BlendedAmbientColor);
-        // Distant terrain's own light (dev.19): the same blend without the weather where the player
-        // stands, taken in from the vanilla edge outward so the seam still matches (LodSteadyFogColour).
+        prog.Uniform("rgbaAmbientIn", seamAmbient);
+        // Distant terrain's own light (dev.19, unified with vanilla in dev.61): weather-free seam
+        // ambient/shadow intensity when per-pixel cloud shadows are active, blending out caves and
+        // lightning to steadyAmbient over vhSteadySpan blocks.
         prog.Uniform("vhSteadyAmbient", steadyAmbient);
+        prog.Uniform("vhSeamShadowIntensity", EffectiveSeamShadowIntensity());
         prog.Uniform("vhSteadyShadowIntensity", steadyShadowIntensity);
         prog.Uniform("vhSteadyFrom", viewDistance);
         prog.Uniform("vhSteadySpan", SteadyLightBlendBlocks);
@@ -6441,7 +6454,7 @@ public partial class LodTerrainRenderer : IRenderer
         // no branch of its own on the GPU side.
         float sunLevel = LightSunLevel ? SunLightLevel() : 1f;
         prog.Uniform("sunLightLevel", sunLevel);
-        prog.Uniform("brightnessFloorScale", BrightnessFloorScale(capi.Ambient.BlendedAmbientColor,
+        prog.Uniform("brightnessFloorScale", BrightnessFloorScale(seamAmbient,
             sunLevel, capi.Settings.Float["minbrightness"], capi.Settings.Int["maxDynamicLights"]));
         prog.Uniform("lightSkyDayLight", LightSkyDayLight ? 1 : 0);
         prog.Uniform("skyDayLight", SkyDayLight());
@@ -6565,7 +6578,7 @@ public partial class LodTerrainRenderer : IRenderer
             prog.Uniform("vhCloudShadowSeamFade", VintageHorizons.Render.FarCloudShadows.SeamFade);
             prog.Uniform("vhCloudPlayerCover", VintageHorizons.Render.RainClouds.Installed
                 ? VintageHorizons.Render.RainClouds.PlayerCover : 0f);
-            prog.Uniform("vhLocalWeatherDim", localWeatherDim);
+            prog.Uniform("vhLocalWeatherDim", effectiveLocalWeatherDim);
         }
         ApplyWeatherGround(prog);
 

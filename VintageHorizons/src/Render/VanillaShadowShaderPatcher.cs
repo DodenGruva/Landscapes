@@ -315,6 +315,9 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
     const string VertexDecls =
         "\nout vec3 vhWorldPos;\n"
         + "out float vhSkyLight;\n"
+        + "uniform int vhSteadyWeatherOn;\n"
+        + "uniform vec3 vhSeamAmbient;\n"
+        + "uniform float vhSeamShadowIntensity;\n"
         + "#if SHADOWQUALITY == 0\n"
         + "out float vhBlockBright;\n"
         + "#endif\n";
@@ -326,6 +329,11 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
     const string FragmentApplyNormalAnchor = "vec4 applyFogAndShadowWithNormal(";
     const string FragmentApplyBrightAnchor = "vec4 applyFogAndShadowFromBrightness(";
     const string FragmentApplyFogLine = "vec4 outcolor = applyFog(rgbaPixel, fogAmount);";
+    const string ShadowFarTerm = "shadowIntensity * totalFar";
+    const string ShadowNearTerm = "shadowIntensity * totalNear";
+    const string DayBoostLine = "b *= 1+max(0.0, shadowIntensity * 2.0 - 1.66) / 1.5;";
+    const string NormalFloorExpr = "0.34 + (1 - shadowIntensity)/8.0";
+    const string WaterSpecularExpr = "clamp(1.5 * shadowIntensity, 0, 1)";
 
     const string FragmentHelpers =
         "\nin vec3 vhWorldPos;\n"
@@ -334,6 +342,8 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "in float vhBlockBright;\n"
         + "#endif\n"
         + "uniform int vhVanillaShadowsOn;\n"
+        + "uniform int vhSteadyWeatherOn;\n"
+        + "uniform float vhSeamShadowIntensity;\n"
         + "uniform float vhCameraY;\n"
         + "uniform vec3 vhSunPos;\n"
         + "uniform float vhDirectShadow;\n"
@@ -388,6 +398,10 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "            vec2 vhCloudUv = (vhCloudAtReference + vhCloudProjection.w) * vhCloudProjection.z;\n"
         + "            if (all(greaterThanEqual(vhCloudUv, vec2(0.0))) && all(lessThan(vhCloudUv, vec2(1.0))))\n"
         + "                vhSunCloudBlocked = textureLod(vhCloudShadowProjection, vhCloudUv, 0.0).r;\n"
+        + "        }\n"
+        + "        if (vhSteadyWeatherOn == 1 && vhSunCloudBlocked > 0.0) {\n"
+        + "            b = 1.0 - (1.0 - b) * (1.0 - vhSunCloudBlocked);\n"
+        + "            if (vhShadowSplitDebug == 1) vhDbgVanilla = clamp((1.0 - b) * 2.0, 0.0, 1.0);\n"
         + "        }\n"
         + "        if (vhCloudShadowStrength > 0.0 && vhSunCloudBlocked > 0.0) {\n"
         + "            float vhCloudDark = vhCloudShadowStrength * vhSunCloudBlocked * vhOpenSky;\n"
@@ -511,13 +525,19 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         s = ReplaceOnce(s, VertexCoordsAnchor,
             VertexDecls + VertexCoordsAnchor + "\n\tvhWorldPos = worldPos.xyz;\n");
         s = ReplaceOnce(s, VertexApplyLightAnchor,
-            VertexApplyLightAnchor + "\n\tvhSkyLight = lightColor.a;\n");
+            VertexApplyLightAnchor + "\n\tif (vhSteadyWeatherOn == 1) ambientColor = vhSeamAmbient;\n\tvhSkyLight = lightColor.a;\n");
         s = ReplaceOnce(s, VertexNoPointLightAnchor,
             "#if SHADOWQUALITY == 0\n\tvhBlockBright = clamp(max(bGlow, bBlock) - bSun * 0.5, 0.0, 1.0);\n#endif\n\t"
             + VertexNoPointLightAnchor);
         s = ReplaceOnce(s, VertexPointLightAnchor,
             "#if SHADOWQUALITY == 0\n\tvhBlockBright = clamp(max(bGlow, max(bPoint, bBlock)) - bSun * 0.5, 0.0, 1.0);\n#endif\n\t"
             + VertexPointLightAnchor);
+        if (s.Contains(NormalFloorExpr, StringComparison.Ordinal))
+        {
+            s = s.Replace(NormalFloorExpr,
+                "0.34 + (1 - (vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity))/8.0",
+                StringComparison.Ordinal);
+        }
 
         patched = s;
         return true;
@@ -544,7 +564,11 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
             return false;
         }
 
-        string patchedFnBody = ReplaceOnce(fnBody, FragmentBlockBrightAnchor,
+        const string effShadow = "(vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity)";
+        string patchedFnBody = fnBody
+            .Replace(ShadowFarTerm, effShadow + " * totalFar", StringComparison.Ordinal)
+            .Replace(ShadowNearTerm, effShadow + " * totalNear", StringComparison.Ordinal);
+        patchedFnBody = ReplaceOnce(patchedFnBody, FragmentBlockBrightAnchor,
             "#if SHADOWQUALITY > 1\n"
             + "\tfloat vhVanillaCov = clamp(shadowCoordsFar.w + shadowCoordsNear.w, 0.0, 1.0);\n"
             + "\t#else\n"
@@ -558,7 +582,12 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
             + "#if SHADOWQUALITY == 0\n\treturn clamp(vhApplyWorldShadows(1.0, 0.0) + vhBlockBright, 0.0, 1.0);\n\t#else\n\treturn 1.0;\n\t#endif"
             + patchedFnBody[(lastReturn + FragmentNoShadowReturnAnchor.Length)..];
 
-        string s = source[..fnStart] + FragmentHelpers + patchedFnBody + source[fnEnd..];
+        string tail = source[fnEnd..]
+            .Replace(DayBoostLine, $"b *= 1+max(0.0, {effShadow} * 2.0 - 1.66) / 1.5;", StringComparison.Ordinal)
+            .Replace(NormalFloorExpr, $"0.34 + (1 - {effShadow})/8.0", StringComparison.Ordinal)
+            .Replace(WaterSpecularExpr, $"clamp(1.5 * {effShadow}, 0, 1)", StringComparison.Ordinal);
+
+        string s = source[..fnStart] + FragmentHelpers + patchedFnBody + tail;
 
         // Optional shadowsplit debug tint in applyFogAndShadowWithNormal and applyFogAndShadowFromBrightness.
         s = InjectDebugAfterAnchor(s, FragmentApplyNormalAnchor);

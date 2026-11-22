@@ -19,7 +19,7 @@
     // getBrightnessFromShadowMap directly and never applies the daylight multiplier, so
     // sharing ground's boost made cached water up to 22.7% brighter at the handoff.
     if (lightDayBoost == 1 && band != 1)
-        light *= 1.0 + max(0.0, mix(shadowIntensity, vhSteadyShadowIntensity, vhSteady) * 2.0 - 1.66) / 1.5;
+        light *= 1.0 + max(0.0, mix(vhSeamShadowIntensity, vhSteadyShadowIntensity, vhSteady) * 2.0 - 1.66) / 1.5;
 
 #ifdef VH_BLOCK_LIGHT
     // Lamps, torches and lava, mixed in as applyLight in fogandlight.vsh mixes them: colour by
@@ -296,7 +296,7 @@
                     * clamp(1.5 - vhSunPosRel.y, 0.0, 1.0) * vhSunSpecular;
                 float specular = pow(p, 50.0) * sunb;
                 float weight = upness
-                    * clamp(specular * clamp(1.5 * shadowIntensity, 0.0, 1.0)
+                    * clamp(specular * clamp(1.5 * mix(vhSeamShadowIntensity, vhSteadyShadowIntensity, vhSteady), 0.0, 1.0)
                         * pow(vhCloudBright, 4.0), 0.0, 1.0)
                     * waterAmount * waterGlint;
                 // chunkliquid.fsh fogs the reflected sky here, then fogs the finished liquid

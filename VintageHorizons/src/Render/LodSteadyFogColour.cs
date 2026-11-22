@@ -106,6 +106,40 @@ internal static class LodSteadyFogColour
     }
 
     /// <summary>
+    /// The game's ambient colour blend with only the local sky-weather modifier ("weather")
+    /// omitted, preserving caves ("blackfogincaves"), lightning ("lightningambient"), desert
+    /// storms, time of day, sunglow, and underwater tint. Used on patched vanilla world shaders
+    /// and at the LOD seam whenever per-pixel cloud shadows are active, so stepping under a local
+    /// rain cloud no longer darkens neighboring sunlit valleys.
+    /// </summary>
+    internal static Vec3f WeatherFreeAmbient(AmbientModifier baseModifier,
+        IEnumerable<KeyValuePair<string, AmbientModifier>> modifiers, Vec3f into)
+    {
+        float[] baseColour = baseModifier.AmbientColor.Value;
+        float r = baseColour[0], g = baseColour[1], b = baseColour[2];
+        float scene = baseModifier.SceneBrightness.Value;
+        foreach (KeyValuePair<string, AmbientModifier> pair in modifiers)
+        {
+            AmbientModifier modifier = pair.Value;
+            if (modifier == null || pair.Key == "weather") continue;
+            if (modifier.AmbientColor != null && modifier.AmbientColor.Value is { Length: >= 3 } colour)
+            {
+                float w = modifier.AmbientColor.Weight;
+                r = w * colour[0] + (1f - w) * r;
+                g = w * colour[1] + (1f - w) * g;
+                b = w * colour[2] + (1f - w) * b;
+            }
+            if (modifier.SceneBrightness != null)
+            {
+                float w = modifier.SceneBrightness.Weight;
+                scene = w * modifier.SceneBrightness.Value + (1f - w) * scene;
+            }
+        }
+        into.Set(r * scene, g * scene, b * scene);
+        return into;
+    }
+
+    /// <summary>
     /// How much the weather modifiers where the player stands ("weather" and "desertstorm") dim the
     /// game's ambient brightness relative to the steady ambient without them, 0-1. Excludes
     /// "blackfogincaves" and "lightningambient" so caves or lightning do not alter outdoor cloud
