@@ -120,7 +120,7 @@ public class VintageHorizonsConfig
     public float WaterMaxAlpha = 1.3f;
 
     /// <summary>Blocks of water the view ray survives. See LodTerrainRenderer.WaterClarity.</summary>
-    public float WaterClarity = 40f;
+    public float WaterClarity = 0f;
 
     /// <summary>
     /// Blocks either side of a vanilla chunk plane where water keeps one quad per block, so it

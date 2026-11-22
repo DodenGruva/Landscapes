@@ -2946,15 +2946,16 @@ public static class StaticAssetChecks
         // mid-depth water sat at luma 40 to our 63 while the shallows already matched at 76.
         // Vanilla has no separate return-path term: its bed carries the sunlight that reached
         // it and the surface supplies the view-dependent appearance. The setting can still be
-        // disabled with zero; 25 is now the owner-selected default under the dedicated OIT
-        // surface. It remains independently tunable because a baked factor is a function of
-        // depth while the visible result also changes with view angle.
+        // disabled with zero, and zero is the default since dev.65: with the game's liquid
+        // occlusion and its one-level offset in the table the owner saw the lake match at 0
+        // (2026-11-22). It remains a dial for anyone who wants murkier water.
         c.True(rend.Contains("float viewPath = clarity > 0f ? MathF.Exp(-depth / clarity) : 1f;",
                 StringComparison.Ordinal),
             "the invented return-path term can be switched off entirely");
         // The owner's eye is the acceptance evidence for these appearance defaults. Keep both
         // values pinned so a new configuration cannot silently return to an older comparison.
-        c.True(mod.Contains("public float WaterClarity = 40f;", StringComparison.Ordinal)
+        c.True(mod.Contains("public float WaterClarity = 0f;", StringComparison.Ordinal)
+            && rend.Contains("float waterClarity = 0f;", StringComparison.Ordinal)
             && mod.Contains("public float WaterMaxAlpha = 1.3f;", StringComparison.Ordinal)
             && mod.Contains("renderer.WaterFoam = v.WaterEffects ? 1.6f : 0f;",
                 StringComparison.Ordinal),

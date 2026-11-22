@@ -1164,10 +1164,12 @@ public partial class LodTerrainRenderer : IRenderer
         }
     }
 
-    // The owner selected 25 after comparing the rebuilt depth-shaded seabed through the
-    // required dedicated OIT surface. Earlier values were judged while surface alpha,
-    // atmospheric opacity and, in one build, the active shader path were different.
-    float waterClarity = 40f;
+    // The owner selected 25, later 40, after comparing the depth-shaded seabed through the
+    // dedicated OIT surface - while the bed lacked the game's liquid occlusion and read one
+    // level too dark, so the extra term stood in for light the table got wrong. With the
+    // game's own underwater light in place (dev.64) the owner set 0 and saw the lake match
+    // across the seam: 0 by default (owner, 2026-11-22).
+    float waterClarity = 0f;
 
     /// <summary>
     /// How many blocks either side of a 32-block vanilla chunk plane keep one water quad per
