@@ -2935,7 +2935,8 @@ public static class StaticAssetChecks
 
         // The ramp is the world's, not a constant: a server may replace either.
         c.True(rend.Contains("capi.World.SunLightLevels", StringComparison.Ordinal)
-            && rend.Contains("levels[level] / open", StringComparison.Ordinal),
+            && rend.Contains("SubmergedLight(levels, sky,", StringComparison.Ordinal)
+            && rend.Contains("MathF.Round(levels[level] * 255f)", StringComparison.Ordinal),
             "the absorption table is read from the world's own light ramp");
 
         // Light makes TWO trips through the water and the engine only models one. Its

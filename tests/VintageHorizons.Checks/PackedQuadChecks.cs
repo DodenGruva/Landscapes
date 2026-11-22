@@ -11,6 +11,7 @@ public static class PackedQuadChecks
         TextureSlotSharesTheColourWord(c);
         TextureSlotEmissionFollowsTheJob(c);
         SubmergedFacesKeepTheirTexture(c);
+        SubmergedLightIsTheGames(c);
         TableColourMatchesTheVertexByteOrder(c);
         TopSoilOverlayUsesTheRightHalf(c);
         WallsUseTheirOwnTextureRows(c);
@@ -260,6 +261,45 @@ public static class PackedQuadChecks
         c.Eq(4 * dryTextured, legacyTextured,
             "the expanded stream draws only the faces in open air by slot");
         c.True(dryTextured < mesh.PackedOpaqueQuadCount, "and the bed's top by its colour");
+    }
+
+    /// <summary>
+    /// A lakebed is lit as the game lights it (0.5.3-dev.64): by the water block resting on it,
+    /// which holds one level less than the bed's depth because the illuminator stores a block's
+    /// light before its own absorption, and dimmed by the game's liquid occlusion (0.67) while
+    /// smooth lighting is on. Measured from the owner's capture: the game's bed was 0.72-0.74 of
+    /// ours at 3, 4 and 5 blocks, where the old table had neither.
+    /// </summary>
+    static void SubmergedLightIsTheGames(Check c)
+    {
+        var levels = new float[32];
+        for (int i = 0; i < levels.Length; i++) levels[i] = Math.Min(1f, MathF.Pow(0.95f, 24 - i));
+        const int sky = 22;
+        float skyByte = MathF.Round(levels[sky] * 255f);
+
+        float[] smooth = LodTerrainRenderer.SubmergedLight(levels, sky, 0f,
+            LodTerrainRenderer.GameLiquidOcclusion, out float deepest);
+        c.Eq(1f, smooth[0], "open air is untouched");
+        c.Eq(MathF.Floor(skyByte * 0.67f) / skyByte, smooth[1],
+            "one block down the bed reads the full sky level, occluded in the game's bytes");
+        c.Eq(MathF.Floor(MathF.Round(levels[sky - 3] * 255f) * 0.67f) / skyByte, smooth[4],
+            "four blocks down it reads the water block on it, three levels down");
+        c.True(deepest < 0.999f, "a real ramp resolves");
+
+        float[] flat = LodTerrainRenderer.SubmergedLight(levels, sky, 0f, 1f, out _);
+        c.Eq(1f, flat[1], "with smooth lighting off one block of water takes nothing");
+        c.Eq(MathF.Round(levels[sky - 1] * 255f) / skyByte, flat[2], "and each further block one level");
+
+        float[] clear = LodTerrainRenderer.SubmergedLight(levels, sky, 40f,
+            LodTerrainRenderer.GameLiquidOcclusion, out _);
+        c.True(Math.Abs(clear[4] - smooth[4] * MathF.Exp(-4f / 40f)) < 1e-6f,
+            "clarity stays a separate, optional term");
+
+        var unready = new float[32];
+        Array.Fill(unready, 1f);
+        LodTerrainRenderer.SubmergedLight(unready, sky, 0f, LodTerrainRenderer.GameLiquidOcclusion,
+            out float unreadyDeepest);
+        c.True(unreadyDeepest >= 0.999f, "an unready ramp is still recognised under the occlusion");
     }
 
     /// <summary>

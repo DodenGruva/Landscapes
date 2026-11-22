@@ -1063,6 +1063,16 @@ public partial class LodTerrainRenderer : IRenderer
     bool waterDepthShading = true;
     float[]? waterAbsorption;
     bool waterAbsorptionDeferred;
+    float waterAbsorptionOcclusion = 1f;
+
+    /// <summary>
+    /// The game's occlusion of a face that looks into light-absorbing liquid (TCTCache's `occ`),
+    /// applied only while its smooth lighting is on, as the game applies it.
+    /// </summary>
+    internal const float GameLiquidOcclusion = 0.67f;
+
+    float SubmergedOcclusion() =>
+        capi.Settings.Bool["smoothShadows"] ? GameLiquidOcclusion : 1f;
 
     /// <summary>
     /// Apply the engine's screen-space murk and fog removal to cached ground beneath
@@ -1212,6 +1222,13 @@ public partial class LodTerrainRenderer : IRenderer
     float[]? WaterAbsorptionTable()
     {
         if (!waterDepthShading) return null;
+        if (waterAbsorption != null && waterAbsorptionOcclusion != SubmergedOcclusion())
+        {
+            // The player switched the game's smooth lighting: the game re-lights its chunks, so
+            // the beds built under the old answer are built again.
+            waterAbsorption = null;
+            RemeshAll();
+        }
         if (waterAbsorption != null) return waterAbsorption;
 
         float[]? levels = capi.World.SunLightLevels;
@@ -1242,23 +1259,34 @@ public partial class LodTerrainRenderer : IRenderer
         // never be tuned to hold: it is a function of depth, and the real thing is a function
         // of depth AND the angle you look through the water at, which is why a clarity that
         // matched at one render distance stopped matching at another.
-        float clarity = Math.Max(0f, WaterClarity);
-        var table = new float[LodMesher.MaxSubmergedDepth + 1];
-        for (int depth = 0; depth < table.Length; depth++)
-        {
-            int level = GameMath.Clamp(sky - depth, 0, levels.Length - 1);
-            float sunlight = Math.Clamp(levels[level] / open, 0f, 1f);
-            float viewPath = clarity > 0f ? MathF.Exp(-depth / clarity) : 1f;
-            table[depth] = Math.Clamp(sunlight * viewPath, 0f, 1f);
-        }
+        //
+        // What the game's own bed carries (0.5.3-dev.64, measured from the owner's water capture
+        // of 2026-11-22 and read from the engine): two things this table had wrong.
+        //
+        //  - ChunkIlluminator stores a block's sunlight BEFORE taking off its own absorption, so
+        //    the water block resting on a bed under d blocks holds sky - (d - 1), and that is the
+        //    light the bed's top face reads. This took one level too many at every depth.
+        //  - TCTCache.CalcBlockFaceLight, with the game's smooth lighting on, treats a face whose
+        //    neighbour in front is a liquid that absorbs light as occluded: every corner takes
+        //    `occ` (0.67) of its light, whatever the depth. That is most of the difference: the
+        //    game's lakebed measured 0.72-0.74 of ours at 3, 4 and 5 blocks with clarity taken
+        //    out. Off with smooth lighting off, as the game's is.
+        //
+        // Both in the engine's own bytes: the level is rounded into the vertex's alpha byte and
+        // the occlusion truncates it.
+        float occlusion = SubmergedOcclusion();
+        float[] table = SubmergedLight(levels, sky, Math.Max(0f, WaterClarity), occlusion,
+            out float deepestSunlight);
+        waterAbsorptionOcclusion = occlusion;
 
         // A table of ones darkens nothing while still splitting the merge, so the feature
         // would cost its whole geometry bill and draw exactly what it drew before - which is
         // indistinguishable in play from the switch not working at all. It happens when the
         // world is not ready to answer yet: a SunBrightness of 0 makes every lookup clamp to
         // the same floor and every ratio come out 1. Not cached, so the next mesh asks again
-        // rather than freezing the world's start-up state for the session.
-        if (table[table.Length - 1] >= 0.999f)
+        // rather than freezing the world's start-up state for the session. Judged on the
+        // sunlight alone: the occlusion darkens even an unready ramp.
+        if (deepestSunlight >= 0.999f)
         {
             if (!waterAbsorptionDeferred)
             {
@@ -1292,6 +1320,33 @@ public partial class LodTerrainRenderer : IRenderer
     }
 
     /// <summary>
+    /// Brightness of a solid face under 0..<see cref="LodMesher.MaxSubmergedDepth"/> blocks of
+    /// water as a share of the same face in open air, in the game's own bytes: the light of the
+    /// water block resting on it (sky - (depth - 1) levels), rounded into the vertex byte, times
+    /// the game's liquid occlusion truncated as its corner code truncates it, times the optional
+    /// clarity term. <paramref name="deepestSunlight"/> is the deepest entry's sunlight alone, which
+    /// says whether the world has answered with a ramp yet.
+    /// </summary>
+    internal static float[] SubmergedLight(float[] levels, int sky, float clarity, float occlusion,
+        out float deepestSunlight)
+    {
+        float openByte = Math.Max(1f, MathF.Round(levels[sky] * 255f));
+        var table = new float[LodMesher.MaxSubmergedDepth + 1];
+        table[0] = 1f;
+        deepestSunlight = 1f;
+        for (int depth = 1; depth < table.Length; depth++)
+        {
+            int level = GameMath.Clamp(sky - (depth - 1), 0, levels.Length - 1);
+            float sunByte = MathF.Round(levels[level] * 255f);
+            deepestSunlight = Math.Clamp(sunByte / openByte, 0f, 1f);
+            float lit = Math.Clamp(MathF.Floor(sunByte * occlusion) / openByte, 0f, 1f);
+            float viewPath = clarity > 0f ? MathF.Exp(-depth / clarity) : 1f;
+            table[depth] = Math.Clamp(lit * viewPath, 0f, 1f);
+        }
+        return table;
+    }
+
+    /// <summary>
     /// What the depth table actually resolved to, for the log and for `.dlwater`. A person
     /// cannot copy chat out of the game, and "it had no effect" and "it is applying 1.00 at
     /// every depth" look identical on screen; this is the line that tells them apart.
@@ -1307,7 +1362,8 @@ public partial class LodTerrainRenderer : IRenderer
         // apart from a working one. It said nothing at all for a whole testing session.
         float[]? table = WaterAbsorptionTable();
         if (table == null) return "on, but the world has not answered with a light ramp yet";
-        return $"clarity {waterClarity:0} blocks, sky level {capi.World.SunBrightness}, "
+        return $"clarity {waterClarity:0} blocks, liquid occlusion {waterAbsorptionOcclusion:0.00}, "
+            + $"sky level {capi.World.SunBrightness}, "
             + $"1 block {table[Math.Min(1, table.Length - 1)]:0.00}, "
             + $"4 {table[Math.Min(4, table.Length - 1)]:0.00}, "
             + $"8 {table[Math.Min(8, table.Length - 1)]:0.00}, "
