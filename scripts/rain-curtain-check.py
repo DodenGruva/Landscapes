@@ -121,8 +121,12 @@ class GL:
         self.fn('BindTexture', None, C.c_uint, C.c_uint)(target, texture)
         integer = internal_format == 0x8D70
         filter_mode = 0x2600 if integer else 0x2601
-        for key, value in [(0x2801, filter_mode), (0x2800, filter_mode), (0x2802, 0x812F), (0x2803, 0x812F)]:
+        wrap_mode = 0x812D if internal_format == 0x8058 else 0x812F
+        for key, value in [(0x2801, filter_mode), (0x2800, filter_mode), (0x2802, wrap_mode), (0x2803, wrap_mode)]:
             self.fn('TexParameteri', None, C.c_uint, C.c_uint, C.c_int)(target, key, value)
+        if wrap_mode == 0x812D:
+            border = (C.c_float * 4)(0., 0., 0., 0.)
+            self.fn('TexParameterfv', None, C.c_uint, C.c_uint, C.POINTER(C.c_float))(target, 0x1004, border)
         element = C.c_uint if integer else C.c_float
         data = (element * len(values))(*values) if values is not None else None
         format_code, element_code = (0x8D99, 0x1405) if integer else (0x1908, 0x1406)
@@ -375,11 +379,21 @@ class VolumeScene:
         gl.uniform(program, 'traceMode', trace_mode, integer=True)
         gl.bind_rain_fold_noise(program)
 
-        weather, clouds, colours = [], [], []
+        weather, linear_weather, clouds, colours = [], [], [], []
         for z in range(self.size):
             for x in range(self.size):
                 amount, kind = self.weather.get((x, z), (0., 0))
-                weather.extend((round(amount * 255) / 255, kind / 255, 0, 0))
+                quant = round(amount * 255) / 255
+                weather.extend((quant, kind / 255, 0, 0))
+                if kind == 0:
+                    linear_weather.extend((0., 0., 0., 0.))
+                else:
+                    linear_weather.extend((
+                        1. if kind == self.rain else 0.,
+                        1. if kind == self.snow else 0.,
+                        1. if kind == self.hail else 0.,
+                        max(1 / 255, quant),
+                    ))
                 opacity, base, top, colour = self.clouds.get((x, z), self.default_cloud)
                 clouds.extend((opacity, 0., (base - 250.) / 50., (top - 250.) / 50.))
                 colours.extend((*colour, 1.))
@@ -397,7 +411,8 @@ class VolumeScene:
         inputs = [
             ('sceneDepth', width, height, depth_values),
             ('liquidDepth', water_width, water_height, [depth(water), 0., 0., 1.] * (water_width * water_height)),
-            ('rainTable', self.size, self.size, weather), ('cloudMap', self.size, self.size, clouds),
+            ('rainTable', self.size, self.size, linear_weather, None, 0x8058),
+            ('cloudMap', self.size, self.size, clouds),
             ('cloudColour', self.size, self.size, colours),
         ]
         half_width, half_height = (width + 1) // 2, (height + 1) // 2
@@ -670,7 +685,7 @@ def ordered_oit_checks(gl, vertex, fragment, direct_fragment, clouds_vertex, clo
         ('far-overlap-and-rain', VolumeScene(VolumeScene.band(12, 26, 0.75, VolumeScene.rain), far_clouds),
          (25, 180, 0), True, 1., (0.12, 0.07)),
         ('sparse-forward', sparse, (25, 195, 0), True, 1., (0.12, 0.07)),
-        ('sparse-strong-wind', sparse, (25, 165, 0), True, 1., (0.45, -0.30)),
+        ('sparse-strong-wind', sparse, (45, 195, 0), True, 1., (0.45, -0.30)),
         ('sparse-reverse', sparse, (25, 195, 1220), True, -1., (0.12, 0.07)),
         ('empty', VolumeScene(), (25, 180, 20), False, 1., (0.12, 0.07)),
     ):

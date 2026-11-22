@@ -32,6 +32,8 @@ public partial class LodTerrainRenderer
     int rainVao;
     int rainFramebuffer, rainAttachedColor = -1;
     int rainTableTexture, rainTableTextureWidth;
+    int rainLinearTexture, rainLinearTextureWidth;
+    byte[]? rainLinearScratch;
 
     readonly Vec2f rainOriginXZ = new(), rainCloudOriginXZ = new();
     object? rainFieldMap;
@@ -187,10 +189,13 @@ public partial class LodTerrainRenderer
             rainStageRenderer = null;
         }
         if (rainTableTexture != 0) GL.DeleteTexture(rainTableTexture);
+        if (rainLinearTexture != 0) GL.DeleteTexture(rainLinearTexture);
         if (rainFramebuffer != 0) GL.DeleteFramebuffer(rainFramebuffer);
         if (rainVao != 0) GL.DeleteVertexArray(rainVao);
         ReleasePrecipitationGround();
         rainVao = rainFramebuffer = rainTableTexture = rainTableTextureWidth = 0;
+        rainLinearTexture = rainLinearTextureWidth = 0;
+        rainLinearScratch = null;
         rainAttachedColor = -1;
         ResetRainField();
     }
@@ -455,6 +460,67 @@ public partial class LodTerrainRenderer
             {
                 GL.TexSubImage2D(TextureTarget.Texture2D, 0, 0, 0, width, width,
                     PixelFormat.Rg, PixelType.UnsignedByte, (IntPtr)texels);
+            }
+        }
+        UploadRainLinearTexels(table);
+    }
+
+    static readonly float[] RainLinearBorder = [0f, 0f, 0f, 0f];
+
+    /// <summary>Hardware-linear RGBA8 companion for the volumetric precipitation pass:
+    /// R = rain, G = snow, B = hail (0 or 255), A = wet amount (0 on dry cells).</summary>
+    unsafe void UploadRainLinearTexels(FarRainTable.Result table)
+    {
+        if (rainLinearTexture == 0)
+        {
+            rainLinearTexture = GL.GenTexture();
+            if (rainLinearTexture == 0) throw new InvalidOperationException("the linear rain texture was not created");
+        }
+        ReadOnlySpan<byte> source = table.Texels;
+        int cells = source.Length / 2;
+        if (rainLinearScratch == null || rainLinearScratch.Length != cells * 4)
+            rainLinearScratch = new byte[cells * 4];
+        byte[] linear = rainLinearScratch;
+        for (int i = 0; i < cells; i++)
+        {
+            byte amt = source[2 * i];
+            byte code = source[2 * i + 1];
+            int dst = 4 * i;
+            if (code == 0)
+            {
+                linear[dst] = 0;
+                linear[dst + 1] = 0;
+                linear[dst + 2] = 0;
+                linear[dst + 3] = 0;
+            }
+            else
+            {
+                linear[dst] = code == (byte)FarRainTable.PrecipitationCode.Rain ? (byte)255 : (byte)0;
+                linear[dst + 1] = code == (byte)FarRainTable.PrecipitationCode.Snow ? (byte)255 : (byte)0;
+                linear[dst + 2] = code == (byte)FarRainTable.PrecipitationCode.Hail ? (byte)255 : (byte)0;
+                linear[dst + 3] = amt > 0 ? amt : (byte)1;
+            }
+        }
+        GL.BindTexture(TextureTarget.Texture2D, rainLinearTexture);
+        GL.PixelStore(PixelStoreParameter.UnpackAlignment, 1);
+        int width = table.Grid.Width;
+        fixed (byte* texels = linear)
+        {
+            if (rainLinearTextureWidth != width)
+            {
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Linear);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToBorder);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToBorder);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureBorderColor, RainLinearBorder);
+                GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba8, width, width, 0,
+                    PixelFormat.Rgba, PixelType.UnsignedByte, (IntPtr)texels);
+                rainLinearTextureWidth = width;
+            }
+            else
+            {
+                GL.TexSubImage2D(TextureTarget.Texture2D, 0, 0, 0, width, width,
+                    PixelFormat.Rgba, PixelType.UnsignedByte, (IntPtr)texels);
             }
         }
     }

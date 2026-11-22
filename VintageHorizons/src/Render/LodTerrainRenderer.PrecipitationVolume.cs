@@ -328,7 +328,7 @@ public partial class LodTerrainRenderer
                 // The engine's collector omits sampler3D. Give the active sampler its own unit.
                 GL.Uniform1(skipGroups ? skippingRainFoldSampler : orderedRainFoldSampler, RainFoldNoiseUnit);
                 BindRainFoldNoise();
-                shader.BindTexture2D("rainTable", rainTableTexture, 2);
+                shader.BindTexture2D("rainTable", rainLinearTexture, 2);
                 BindPrecipitationGround(shader, skipGroups ? skippingGroundSampler : orderedGroundSampler, camera);
                 BindPrecipitationHandoff(shader, camera, player);
 

@@ -100,7 +100,7 @@ bool nextPrecipitationSpan(inout GroundWalk walk, vec2 direction, float end, ino
     }
     float cursor = from;
     bool found = false;
-    for (int i = 0; i < 8 && cursor < min(end, walk.reach); i++)
+    for (int i = 0; i < 32 && cursor < min(end, walk.reach); i++)
     {
         if (cursor >= walk.nextEdge) advanceGroundSpan(walk, direction, cursor, end);
         if (!walk.blocked && !found)
