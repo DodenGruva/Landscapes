@@ -327,6 +327,9 @@ uniform int vhLodShadowMapReady;
 uniform mat4 vhLodShadowMatrix;
 uniform vec3 vhLodShadowOffset;
 uniform vec2 vhLodShadowFade;
+// Pre-baked 1-tap Horizon Mountain Shadow Map (0.5.3-dev.59): 512x512 R16 ceiling map (16-block cells).
+uniform sampler2D vhHorizonShadowMap;
+uniform int vhHorizonShadowReady;
 uniform float blockTextureStrength;
 uniform float blockTextureMipLimit;
 

@@ -83,6 +83,7 @@ internal sealed class LodShadowHeightField
     internal int StampCount => stamps.Count;
     internal int DirtyRows => dirtyCount;
     internal bool HasWindow => windowSet;
+    internal long UploadGeneration { get; private set; }
 
     /// <summary>The cell a world block coordinate lies in.</summary>
     internal int CellOf(double block) => (int)Math.Floor(block / cellBlocks);
@@ -244,6 +245,7 @@ internal sealed class LodShadowHeightField
                 PixelFormat.Red, PixelType.UnsignedShort, values);
             Array.Clear(dirtyRows);
             dirtyCount = 0;
+            UploadGeneration++;
             return;
         }
         if (dirtyCount == 0) return;
@@ -251,6 +253,7 @@ internal sealed class LodShadowHeightField
         GL.ActiveTexture(TextureUnit.Texture0 + unit);
         GL.BindTexture(TextureTarget.Texture2D, TextureId);
         int budget = UploadRowsPerFrame;
+        int uploaded = 0;
         for (int scanned = 0; scanned < size && budget > 0 && dirtyCount > 0; )
         {
             int row = uploadCursor;
@@ -273,8 +276,10 @@ internal sealed class LodShadowHeightField
             dirtyCount -= count;
             budget -= count;
             scanned += count;
+            uploaded += count;
             uploadCursor = (row + count) & mask;
         }
+        if (uploaded > 0) UploadGeneration++;
     }
 
     internal void Dispose()

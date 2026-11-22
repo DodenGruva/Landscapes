@@ -680,6 +680,7 @@ public partial class LodTerrainRenderer : IRenderer
                     ? $", 3D map {SmallShadowShare * 100f:0}% ({LodShadowMapLastSections} sections, {LodShadowMapBuilds} builds)"
                     : $", small ones {SmallShadowShare * 100f:0}% from {fineShadowHeights.StampCount} level-0 pieces")
                 : ", small ones off")
+            + (HorizonShadowMapReady ? $", horizon map ({HorizonShadowMapBuilds} builds)" : "")
             + (shadowHeights.DirtyRows + fineShadowHeights.DirtyRows > 0
                 ? $", {shadowHeights.DirtyRows + fineShadowHeights.DirtyRows} rows waiting to upload" : "");
 
@@ -6003,6 +6004,7 @@ public partial class LodTerrainRenderer : IRenderer
             GL.ActiveTexture((TextureUnit)activeUnit);
         }
         UpdateLodShadowMap();
+        UpdateHorizonShadowMap();
         frameCounter++;
         ConfigureRenderPaths();
         // Before anything reads a threshold: radial demand, residency and traversal all do.
@@ -6512,8 +6514,12 @@ public partial class LodTerrainRenderer : IRenderer
         // Small terrain shadows: cached 3D LOD shadow map (dev.53), falling back to the 2-block fine map.
         bool smallShadows = SmallShadowsDrawable;
         bool map3dShadows = terrainShadows && LodShadowMapReady;
+        bool horizonShadows = terrainShadows && HorizonShadowMapReady;
         prog.Uniform("vhSmallShadowShare", (map3dShadows || smallShadows) ? SmallShadowShare : 0f);
         prog.Uniform("vhLodShadowMapReady", map3dShadows ? 1 : 0);
+        prog.Uniform("vhHorizonShadowReady", horizonShadows ? 1 : 0);
+        if (horizonShadows)
+            prog.BindTexture2D("vhHorizonShadowMap", horizonShadowTexture, LodTerrainSamplerLayout.HorizonShadowMap);
         if (map3dShadows)
         {
             prog.BindTexture2D("vhLodShadowMap", lodShadowTarget.DepthTextureId, LodTerrainSamplerLayout.LodShadowMap);
@@ -7684,6 +7690,8 @@ public partial class LodTerrainRenderer : IRenderer
             target.BindTexture2D("vhFineShadowHeights", fineShadowHeights.TextureId, FineShadowHeightsUnit);
         if (LodShadowMapReady)
             target.BindTexture2D("vhLodShadowMap", lodShadowTarget.DepthTextureId, LodTerrainSamplerLayout.LodShadowMap);
+        if (HorizonShadowMapReady)
+            target.BindTexture2D("vhHorizonShadowMap", horizonShadowTexture, LodTerrainSamplerLayout.HorizonShadowMap);
         RebindWeatherGround(target);
         BindExactWaterDepth(target);
     }

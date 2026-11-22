@@ -95,9 +95,10 @@ public static class TerrainShadowChecks
             ["vhShadowHeights"] = 6,
             ["vhFineShadowHeights"] = 7,
             ["vhLodShadowMap"] = 8,
-            ["glow"] = 9,
-            ["sky"] = 10,
-            ["liquidDepth"] = 11,
+            ["vhHorizonShadowMap"] = 9,
+            ["glow"] = 10,
+            ["sky"] = 11,
+            ["liquidDepth"] = 12,
         };
         VanillaShadowShaderPatcher.AssignNonCollidingSamplerUnits(chunkOpaqueUnits);
         c.Eq(0, chunkOpaqueUnits["terrainTex"], "chunkopaque terrainTex keeps engine unit 0");
@@ -171,11 +172,11 @@ public static class TerrainShadowChecks
         try
         {
             includesField.SetValue(null, incMap);
-            string[] requiredSamplers = ["vhShadowHeights", "vhFineShadowHeights", "vhCloudShadowBounds", "vhCloudShadowProjection"];
+            string[] requiredSamplers = ["vhShadowHeights", "vhFineShadowHeights", "vhCloudShadowBounds", "vhCloudShadowProjection", "vhHorizonShadowMap"];
             string[] requiredUniforms = ["vhVanillaShadowsOn", "vhCameraY", "vhSunPos", "vhDirectShadow",
                 "vhCloudFadeOn", "vhCloudShadowStrength", "vhShadowWrap", "vhShadowSpan", "vhShadowReach",
                 "vhSmallShadowShare", "vhFineShadowWrap", "vhFineShadowSpan", "vhFineShadowReach",
-                "vhVanillaCastReach", "vhVanillaShadowMatrix", "vhShadowSplitDebug"];
+                "vhHorizonShadowReady", "vhVanillaCastReach", "vhVanillaShadowMatrix", "vhShadowSplitDebug"];
 
             foreach (string passName in VanillaShadowShaderPatcher.TargetPrograms)
             {
@@ -235,6 +236,16 @@ public static class TerrainShadowChecks
                 "vanilla world shaders and cached LOD terrain march shadows alike: " + step);
         c.True(!finish.Contains("max(12.0, vhLodShadowFade.x - vhBoxDist)", StringComparison.Ordinal),
             "LOD coarse march uses fixed step rungs rather than shifting phase continuously with vhBoxDist");
+        c.True(finish.Contains("vhHorizonShadowReady == 1", StringComparison.Ordinal)
+                && patcherSrc.Contains("vhHorizonShadowReady == 1 && !vhCheckGame", StringComparison.Ordinal)
+                && patcherSrc.Contains("vhVanillaCastReach / 1536.0", StringComparison.Ordinal),
+            "both LOD and vanilla support 1-tap horizon mountain shadows and depth-skip 3D shadows on near vanilla");
+        string horizonVsh = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaders", "lodhorizonshadow.vsh"));
+        string horizonFsh = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaders", "lodhorizonshadow.fsh"));
+        c.True(horizonVsh.All(ch => ch < 128) && horizonFsh.All(ch => ch < 128)
+                && horizonFsh.Contains("vhHeightField", StringComparison.Ordinal)
+                && horizonFsh.Contains("vhLodCenterRel", StringComparison.Ordinal),
+            "lodhorizonshadow shaders are pure ASCII and sweep the coarse height field around the 3D shadow core");
 
         c.True(finish.Contains("float vhDirectShadow = mix(vhSeamTerrainShadow, vhFarDirectShadow, vhSteady)", StringComparison.Ordinal)
                 && finish.Contains("shade = min(shade, 1.0 - vhDirectShadow * vhShadowed * vhShadowFade);", StringComparison.Ordinal)

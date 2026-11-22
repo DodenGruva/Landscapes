@@ -32,6 +32,7 @@ internal static class LodTerrainSamplerLayout
     internal const int WeatherCells = 23;
     internal const int VanillaOitRevealageBefore = 24;
     internal const int LodShadowMap = 25;
+    internal const int HorizonShadowMap = 26;
 
     internal static readonly (string Name, int Unit)[] Bindings =
     [
@@ -47,7 +48,7 @@ internal static class LodTerrainSamplerLayout
         ("vhShadowHeights", ShadowHeights), ("vhFineShadowHeights", FineShadowHeights),
         ("vhCloudShadowBounds", CloudShadowBounds), ("vhCloudShadowProjection", CloudShadowProjection),
         ("vhWeatherCells", WeatherCells), ("vanillaOitRevealageBefore", VanillaOitRevealageBefore),
-        ("vhLodShadowMap", LodShadowMap)
+        ("vhLodShadowMap", LodShadowMap), ("vhHorizonShadowMap", HorizonShadowMap)
     ];
 
     internal static void Configure(IShaderProgram program)

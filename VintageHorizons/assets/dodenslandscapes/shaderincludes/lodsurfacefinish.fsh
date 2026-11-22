@@ -124,29 +124,36 @@
             float vhShadowed = 0.0;
             bool vhUse3dMap = vhLodShadowMapReady == 1 && vhSmallShadowShare > 0.0;
             float vhBoxDist = vhUse3dMap ? length(worldPos.xz + vhLodShadowOffset.xz) : 0.0;
-            // Fixed 12-step geometric ladder (12..715 blocks, 1.45^k). When the 3D LOD shadow map
-            // is active, jump straight to the first fixed rung past vhLodShadowFade.x - vhBoxDist
-            // instead of shifting the start distance continuously with vhBoxDist (which bent far
-            // mountain shadows into concentric curved rings around lodShadowCenter in dev.55-57).
-            const float vhCoarseSteps[12] = float[12](
-                12.0, 17.4, 25.23, 36.58, 53.05, 76.92, 111.53, 161.72, 234.49, 340.01, 493.02, 714.88);
-            int vhStartStep = vhUse3dMap && vhBoxDist < vhLodShadowFade.x - 12.0
-                ? min(12, int(ceil(log2((vhLodShadowFade.x - vhBoxDist) / 12.0) * 1.8654875 - 0.001)))
-                : 0;
-            for (int vhStep = vhStartStep; vhStep < 12; vhStep++)
+            // Pre-baked 1-tap Horizon Mountain Shadow Map (dev.59): unbroken large ridge/mountain
+            // shadows out to 2560 blocks with a single bilinear lookup; falls back to the fixed
+            // 12-step geometric ladder if the horizon pass is unavailable.
+            if (vhHorizonShadowReady == 1)
             {
-                float vhAlong = vhCoarseSteps[vhStep];
-                vec2 vhAt = worldPos.xz + vhSunDir * vhAlong;
-                if (dot(vhAt, vhAt) > vhReachSq) break;
-                float vhCoarseWeight = vhUse3dMap
-                    ? smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, length(vhAt + vhLodShadowOffset.xz))
-                    : 1.0;
-                if (vhCoarseWeight > 0.0)
+                float vhHorizonCeil = texture(vhHorizonShadowMap, (worldPos.xz + vhShadowWrap) / vhShadowSpan).r * 4096.0;
+                vhShadowed = clamp((vhHorizonCeil - (yLevel + 1.5)) / 6.0, 0.0, 1.0);
+            }
+            else
+            {
+                const float vhCoarseSteps[12] = float[12](
+                    12.0, 17.4, 25.23, 36.58, 53.05, 76.92, 111.53, 161.72, 234.49, 340.01, 493.02, 714.88);
+                int vhStartStep = vhUse3dMap && vhBoxDist < vhLodShadowFade.x - 12.0
+                    ? min(12, int(ceil(log2((vhLodShadowFade.x - vhBoxDist) / 12.0) * 1.8654875 - 0.001)))
+                    : 0;
+                for (int vhStep = vhStartStep; vhStep < 12; vhStep++)
                 {
-                    float vhLand = texture(vhShadowHeights, (vhAt + vhShadowWrap) / vhShadowSpan).r * 4096.0;
-                    float vhRay = yLevel + 1.5 + vhSunRise * vhAlong;
-                    vhShadowed = max(vhShadowed, clamp((vhLand - vhRay) / 6.0, 0.0, 1.0) * vhCoarseWeight);
-                    if (vhShadowed >= 1.0) break;
+                    float vhAlong = vhCoarseSteps[vhStep];
+                    vec2 vhAt = worldPos.xz + vhSunDir * vhAlong;
+                    if (dot(vhAt, vhAt) > vhReachSq) break;
+                    float vhCoarseWeight = vhUse3dMap
+                        ? smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, length(vhAt + vhLodShadowOffset.xz))
+                        : 1.0;
+                    if (vhCoarseWeight > 0.0)
+                    {
+                        float vhLand = texture(vhShadowHeights, (vhAt + vhShadowWrap) / vhShadowSpan).r * 4096.0;
+                        float vhRay = yLevel + 1.5 + vhSunRise * vhAlong;
+                        vhShadowed = max(vhShadowed, clamp((vhLand - vhRay) / 6.0, 0.0, 1.0) * vhCoarseWeight);
+                        if (vhShadowed >= 1.0) break;
+                    }
                 }
             }
             // Cached 3D LOD shadow map (dev.53, forest-tuned dev.55): true 3D tree canopies, trunks,

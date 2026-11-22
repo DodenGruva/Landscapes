@@ -41,6 +41,7 @@ public partial class LodTerrainRenderer
     void LoadVanillaShadowShader()
     {
         LoadLodShadowMapShader();
+        LoadHorizonShadowMapShader();
         if (vanillaShadowPatcher == null || !vanillaShadowPatcher.Installed)
             vanillaShadowOffReason = "shader hook not installed";
         else if (vanillaShadowPatcher.PatchedProgramCount == 0)
@@ -63,6 +64,7 @@ public partial class LodTerrainRenderer
     void UnregisterVanillaShadowStage()
     {
         DisposeLodShadowMap();
+        DisposeHorizonShadowMap();
         vanillaShadowPatcher?.Dispose();
         vanillaShadowPatcher = null;
     }
@@ -125,6 +127,7 @@ public partial class LodTerrainRenderer
         AssignSamplerUnit(program, "vhCloudShadowBounds");
         AssignSamplerUnit(program, "vhCloudShadowProjection");
         AssignSamplerUnit(program, "vhLodShadowMap");
+        AssignSamplerUnit(program, "vhHorizonShadowMap");
 
         if (!VanillaTerrainShadowsEnabled)
         {
@@ -191,6 +194,7 @@ public partial class LodTerrainRenderer
 
         bool small = terrainOn && SmallShadowsDrawable;
         bool map3d = terrainOn && LodShadowMapReady;
+        bool horizon = terrainOn && HorizonShadowMapReady;
         SetUniform(program, "vhSmallShadowShare", (map3d || small) ? SmallShadowShare : 0f);
         LodShadowHeightField.Shape fine = LodShadowHeightField.Fine;
         SetUniform(program, "vhFineShadowWrap", (float)RainWrap(camPos.X, fine.SpanBlocks),
@@ -198,6 +202,7 @@ public partial class LodTerrainRenderer
         SetUniform(program, "vhFineShadowSpan", (float)fine.SpanBlocks);
         SetUniform(program, "vhFineShadowReach", fine.ReachBlocks);
         SetUniform(program, "vhLodShadowMapReady", map3d ? 1 : 0);
+        SetUniform(program, "vhHorizonShadowReady", horizon ? 1 : 0);
         if (map3d)
         {
             SetUniformMatrix(program, "vhLodShadowMatrix", lodShadowSampleMatrix);
@@ -213,7 +218,10 @@ public partial class LodTerrainRenderer
         var uniforms = capi.Render.ShaderUniforms;
         bool hasVanillaShadowMap = ClientSettings.ShadowMapQuality > 0
             && uniforms.ToShadowMapSpaceMatrixFar is { Length: 16 };
-        float castReach = hasVanillaShadowMap ? Math.Max(0f, ApprovedViewDistance() - 48f) : 0f;
+        float farRange = uniforms.ShadowRangeFar > 0f ? uniforms.ShadowRangeFar * 0.85f : float.MaxValue;
+        float castReach = hasVanillaShadowMap
+            ? Math.Max(0f, Math.Min(ApprovedViewDistance() - 48f, farRange))
+            : 0f;
         SetUniform(program, "vhVanillaCastReach", castReach);
         if (hasVanillaShadowMap)
             SetUniformMatrix(program, "vhVanillaShadowMatrix", uniforms.ToShadowMapSpaceMatrixFar);
@@ -225,6 +233,7 @@ public partial class LodTerrainRenderer
         BindSampler2D(program, "vhCloudShadowProjection", cloudFade ? cloudShadowProjectionTexture : fallbackTex);
         int depthTex = SafeLodShadowDepthTextureId();
         if (depthTex != 0) BindSampler2D(program, "vhLodShadowMap", depthTex);
+        BindSampler2D(program, "vhHorizonShadowMap", horizon ? horizonShadowTexture : fallbackTex);
         GL.ActiveTexture((TextureUnit)prevActive);
 
         vanillaShadowOffReason = null;

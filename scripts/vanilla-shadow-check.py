@@ -225,6 +225,8 @@ void main() {
         on=1,
         map3d=0,
         wall_range=(34, 37),
+        horizon_ready=0,
+        horizon_ceil=0.,
     ):
         gl.fn("UseProgram", None, C.c_uint)(prog)
         for k, v in {
@@ -260,7 +262,8 @@ void main() {
             "vhCloudShadowBoundsReady": 0,
             "vhShadowSplitDebug": 0,
             "vhLodShadowMapReady": map3d,
-            "vhLodShadowMap": 5,
+            "vhHorizonShadowReady": horizon_ready,
+            "vhLodShadowMap": 6,
         }.items():
             gl.uniform(prog, k, v, integer=True)
         # 64 texels over 8192 blocks: default wall_range (34, 37) puts a wall at x = 256..640.
@@ -271,6 +274,7 @@ void main() {
             ("vhFineShadowHeights", 64, 1, [fine / 4096.] * 256 if fine else data),
             ("vhCloudShadowBounds", 1, 1, [-1.25, 11., 0., 0.]),
             ("vhCloudShadowProjection", 2, 2, [cloud or 0., 0., 0., 0.] * 4),
+            ("vhHorizonShadowMap", 2, 2, [horizon_ceil / 4096., 0., 0., 0.] * 4),
         ])[2]
         return out[0]
 
@@ -290,6 +294,8 @@ void main() {
     check("fine trees active outside vanilla coverage", eval_shadow(wall=90., small=1.0, fine=200., vanilla_cov=0.0), 0.5)
     check("3d map suppresses inner coarse (<400m)", eval_shadow(small=1.0, map3d=1, vanilla_cov=0.0, wall_range=(33, 35)), 1.0)
     check("3d map keeps far mountain coarse (>480m)", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, cast_reach=1000.0, box=1000.0, wall_range=(36, 38)), 0.5)
+    check("1-tap horizon map shadows near vanilla", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=140.), 0.5)
+    check("1-tap horizon map lit when ceiling below y", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=80.), 1.0)
     check("cave / indoor pixel untouched", eval_shadow(sky=0.0, cloud=1.0, cloud_strength=0.55), 1.0)
     check("master switch off", eval_shadow(on=0, cloud=1.0, cloud_strength=0.55), 1.0)
     print("all unified vanilla shadow checks passed")
