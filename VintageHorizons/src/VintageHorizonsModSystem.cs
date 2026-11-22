@@ -123,6 +123,13 @@ public class VintageHorizonsConfig
     public float WaterClarity = 0f;
 
     /// <summary>
+    /// Which underwater light model <see cref="WaterClarity"/> was saved under. 0 is every file
+    /// written before 0.5.3-dev.66, when clarity stood in for light the depth table got wrong;
+    /// <see cref="VintageHorizonsModSystem.WaterLightModel"/> is the game's own light (dev.64).
+    /// </summary>
+    public int WaterLightModel;
+
+    /// <summary>
     /// Blocks either side of a vanilla chunk plane where water keeps one quad per block, so it
     /// can carry the game's own wave and meet its surface without an opening. See
     /// LodTerrainRenderer.WaterSeamStripBlocks.
@@ -554,6 +561,7 @@ public partial class VintageHorizonsModSystem : ModSystem
             config = new VintageHorizonsConfig();
         }
         ResetOutdatedFogDials(configLoaded);
+        ResetOutdatedWaterClarity(configLoaded);
         SyncGameCollector();
 
         // Before anything that can return early, and before the connection handshake:
@@ -6840,6 +6848,32 @@ public partial class VintageHorizonsModSystem : ModSystem
         Mod.Logger.Notification(
             "[Landscapes] the seam fog was redesigned, so its dials were reset once to the "
             + "new defaults. The values you had were tuned for the previous fog.");
+    }
+
+    /// <summary>The underwater light model current builds use (0.5.3-dev.64: the game's own).</summary>
+    internal const int WaterLightModel = 1;
+
+    /// <summary>
+    /// Put water clarity back to 0 once, when the file was written before the depth table took the
+    /// game's own underwater light (0.5.3-dev.64). Any saved value was tuned against a bed lit a third
+    /// too bright, so its meaning moved, as the fog densities' did above (owner, 2026-11-22: reset it).
+    /// A fresh install only records the model; a file that could not be read is never written here.
+    /// </summary>
+    void ResetOutdatedWaterClarity(bool fromFile)
+    {
+        if (config.WaterLightModel >= WaterLightModel) return;
+        float previous = config.WaterClarity;
+        config.WaterClarity = 0f;
+        config.WaterLightModel = WaterLightModel;
+        if (!fromFile) return;
+        capi.StoreModConfig(config, "dodenslandscapes.json");
+        if (previous != 0f)
+        {
+            Mod.Logger.Notification(
+                "[Landscapes] distant lakebeds now take the game's own underwater light, so water "
+                + "clarity was reset once from {0:0} to 0, which matches the game. .dlwater clarity "
+                + "sets it again.", previous);
+        }
     }
 
     /// <summary>Writes every setting: a partial write would silently reset the others.</summary>

@@ -2960,6 +2960,20 @@ public static class StaticAssetChecks
             && mod.Contains("renderer.WaterFoam = v.WaterEffects ? 1.6f : 0f;",
                 StringComparison.Ordinal),
             "a fresh install draws the settings the owner accepted, not the derived ones");
+        // Clarity's meaning moved with dev.64's underwater light, so a value saved before it is put
+        // back to 0 once (owner, 2026-11-22), as the fog's moved densities were; an unreadable
+        // file is never overwritten, and the marker keeps it from happening twice.
+        int clarityReset = mod.IndexOf("void ResetOutdatedWaterClarity(bool fromFile)", StringComparison.Ordinal);
+        int clarityGuard = clarityReset < 0 ? -1
+            : mod.IndexOf("if (!fromFile) return;", clarityReset, StringComparison.Ordinal);
+        int clarityStore = clarityGuard < 0 ? -1
+            : mod.IndexOf("capi.StoreModConfig(config, \"dodenslandscapes.json\");", clarityGuard, StringComparison.Ordinal);
+        c.True(clarityReset > 0 && clarityGuard > clarityReset && clarityStore > clarityGuard
+                && mod.Contains("ResetOutdatedWaterClarity(configLoaded);", StringComparison.Ordinal)
+                && mod.Contains("if (config.WaterLightModel >= WaterLightModel) return;", StringComparison.Ordinal)
+                && mod.Contains("config.WaterClarity = 0f;", StringComparison.Ordinal)
+                && mod.Contains("public int WaterLightModel;", StringComparison.Ordinal),
+            "a clarity saved under the old underwater light is reset to 0 once");
 
         // A diagnostic that answers from a cache its own setter just cleared says the same
         // thing whether the feature works or not. It has to resolve.
