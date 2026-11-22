@@ -1556,7 +1556,7 @@ public static class StaticAssetChecks
             "packed quads hand the band their exact face; other meshes say unknown");
         c.True(fragment.Contains("bool vhWall = vhFaceAxis != 0 ? vhFaceAxis != 1 : abs(normal.y) <= 0.5;", StringComparison.Ordinal)
                 && fragment.Contains("int vhWallRow = vhAlongX ? 4 : 6;", StringComparison.Ordinal)
-                && fragment.Contains("vec2 tile = !vhWall", StringComparison.Ordinal),
+                && fragment.Contains("vhAcross = sectionLocal.zy;", StringComparison.Ordinal),
             "the band's wall rows and tiling plane follow the exact face");
 
         // A clear texel stores a colour the game never shows; cattails' is pure white over a
@@ -1653,7 +1653,7 @@ public static class StaticAssetChecks
                 StringComparison.Ordinal),
             "walls read their own rectangle and mean from the block table");
         c.True(renderer.Contains(
-                "LodBlockTextureRegistry.MaxSlots, LodBlockTextureRegistry.RowsPerSlot, 0,",
+                "LodBlockTextureRegistry.MaxSlots, LodBlockTextureRegistry.TableRows, 0,",
                 StringComparison.Ordinal),
             "the uploaded table is as tall as the registry's rows");
 
@@ -1665,7 +1665,7 @@ public static class StaticAssetChecks
         // doing nothing at all.
         c.True(fragment.Contains("textureLod(blockAtlas", StringComparison.Ordinal),
             "the fragment stage samples the atlas at a level it chooses");
-        c.True(fragment.Contains("max(mipWanted - blockTextureDetail, 0.0)", StringComparison.Ordinal),
+        c.True(fragment.Contains("max(mipWanted - groundTextureDetail, 0.0)", StringComparison.Ordinal),
             "that level can reach sharper than the distance warrants");
         c.False(fragment.Contains("texture(blockAtlas", StringComparison.Ordinal),
             "the atlas is never sampled with inferred derivatives");
@@ -1673,7 +1673,7 @@ public static class StaticAssetChecks
         foreach (string name in new[]
         {
             "blockTextureEnabled", "blockTextureStrength", "blockTextureMipLimit",
-            "blockTextureDetail", "blockAtlasSize",
+            "blockTextureDetail", "groundTextureDetail", "blockAtlasSize",
         })
         {
             c.True(fragment.Contains(name, StringComparison.Ordinal),

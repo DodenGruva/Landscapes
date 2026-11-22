@@ -59,6 +59,8 @@ public static class Program
         ("pure", "GPU regional arenas", GpuArenaChecks.Run),
         ("pure", "GPU indirect layout", GpuIndirectChecks.Run),
         ("pure", "packed opaque quads", PackedQuadChecks.Run),
+        ("pure", "band texture variation", BandTextureVariationChecks.Run),
+        ("static", "band texture variation wiring", BandTextureVariationChecks.RunWiring),
         ("pure", "packed opaque clusters", PackedClusterChecks.Run),
         ("pure", "stand-in quarters", StandInChecks.Run),
         ("static", "stand-in wiring", StandInChecks.RunWiring),

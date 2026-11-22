@@ -2308,7 +2308,111 @@ public partial class VintageHorizonsModSystem : ModSystem
 
         return new LodBlockTextureRegistry.BlockTexture(
             position, overlayPosition, PackMean(mean), PackMean(composite), wallX, wallZ,
-            DenseLeaves: denseLeaves, DenseLeavesMean: denseLeavesMean);
+            DenseLeaves: denseLeaves, DenseLeavesMean: denseLeavesMean,
+            Variation: VariationOf(block, face));
+    }
+
+    /// <summary>
+    /// How the engine varies this block from one position to the next, read from the same data
+    /// its tesselators read (decompiled 1.22.7): CubeTesselator picks each face's picture from
+    /// <c>FastTextureVariants</c>, which are the face textures' <c>BakedVariants</c>;
+    /// TopsoilTesselator does the same with another hash and mirrors the grass overlay on top;
+    /// a JSON block picks among <c>max(texture alternates, shape alternates)</c>, its shapes being
+    /// <c>Shape.BakedAlternates</c> - the base first, then each alternate.
+    ///
+    /// Only turns a JSON block makes as a whole cube are carried, which is what sand and gravel
+    /// are: a quarter turn about Y of a plain cube moves nothing but the top's pattern. Any other
+    /// shape keeps the top as it lies.
+    /// </summary>
+    LodBlockTextureRegistry.TextureVariation VariationOf(Block block, CompositeTexture? top)
+    {
+        bool json = block.DrawType == EnumDrawType.JSON;
+        bool topSoil = block.DrawType == EnumDrawType.TopSoil;
+        int flags = 0;
+        if (json) flags |= LodBlockTextureRegistry.FlagJsonTop;
+        if (topSoil) flags |= LodBlockTextureRegistry.FlagOverlayMirrors | LodBlockTextureRegistry.FlagTopSoilHash;
+        if (json && block.RandomizeAxes == EnumRandomizeAxes.XYZ) flags |= LodBlockTextureRegistry.FlagHashHeight;
+
+        // Leaves wear their dense picture in the top's rows when Dense Leaves is on, and an
+        // alternate would replace it, so a leaf block keeps its one sheet.
+        bool leaves = block.BlockMaterial == EnumBlockMaterial.Leaves;
+        TextureAtlasPosition[]? topPictures = leaves ? null : Alternates(top);
+        TextureAtlasPosition[]? wallXPictures = null;
+        TextureAtlasPosition[]? wallZPictures = null;
+        // A top-soil block's walls draw the top's texture and overlay (see the walls above), so
+        // its side alternates are not the ones on screen.
+        if (!topSoil && !leaves && block.Textures != null)
+        {
+            wallXPictures = Alternates(FaceTextureNamed(block.Textures, XWallTextureNames)) ?? topPictures;
+            wallZPictures = Alternates(FaceTextureNamed(block.Textures, ZWallTextureNames)) ?? topPictures;
+        }
+
+        int choices = 0;
+        int[]? quarters = null;
+        if (json)
+        {
+            int textureChoices = 0;
+            if (block.Textures != null)
+                foreach (CompositeTexture texture in block.Textures.Values)
+                    textureChoices = Math.Max(textureChoices, texture?.Baked?.BakedVariants?.Length ?? 0);
+            quarters = CubeQuarterTurns(block.Shape);
+            int shapeChoices = block.Shape?.BakedAlternates?.Length
+                ?? (block.Shape?.Alternates is { Length: > 0 } alternates ? alternates.Length + 1 : 0);
+            choices = Math.Max(textureChoices, shapeChoices);
+            // Turns the hash cannot reach are no turns at all.
+            if (quarters != null && quarters.Length != shapeChoices) quarters = null;
+        }
+        return new LodBlockTextureRegistry.TextureVariation(
+            flags, topPictures, wallXPictures, wallZPictures, choices, quarters);
+    }
+
+    /// <summary>A face texture's alternate pictures in the engine's order, or null if it has none.</summary>
+    TextureAtlasPosition[]? Alternates(CompositeTexture? texture)
+    {
+        BakedCompositeTexture[]? variants = texture?.Baked?.BakedVariants;
+        if (variants == null || variants.Length < 2) return null;
+        var pictures = new TextureAtlasPosition[variants.Length];
+        for (int i = 0; i < variants.Length; i++)
+        {
+            int id = variants[i]?.TextureSubId ?? -1;
+            if (!IsUsableFaceTexture(id)) return null;
+            pictures[i] = capi.BlockTextureAtlas.Positions[id];
+        }
+        return pictures;
+    }
+
+    static CompositeTexture? FaceTextureNamed(IDictionary<string, CompositeTexture> textures, string[] names)
+    {
+        foreach (string name in names)
+            if (textures.TryGetValue(name, out CompositeTexture? found) && found?.Baked != null) return found;
+        return null;
+    }
+
+    /// <summary>
+    /// Quarter turns about Y of each of a block's shapes - base first, then each alternate, the
+    /// order <c>CompositeShape.LoadAlternates</c> bakes them in - when every one is the plain
+    /// cube turned only about Y by a multiple of 90 degrees; otherwise null.
+    /// </summary>
+    internal static int[]? CubeQuarterTurns(CompositeShape? shape)
+    {
+        if (shape?.Base == null) return null;
+        CompositeShape[] shapes = shape.BakedAlternates is { Length: > 0 } baked
+            ? baked
+            : shape.Alternates is { Length: > 0 } listed
+                ? new[] { shape }.Concat(listed).ToArray()
+                : new[] { shape };
+        var quarters = new int[shapes.Length];
+        for (int i = 0; i < shapes.Length; i++)
+        {
+            CompositeShape each = shapes[i];
+            AssetLocation? shapeBase = each?.Base ?? shape.Base;
+            if (each == null || shapeBase == null || !shapeBase.Path.EndsWith("block/basic/cube", StringComparison.Ordinal)
+                || each.rotateX != 0f || each.rotateZ != 0f) return null;
+            float turns = each.rotateY / 90f;
+            if (Math.Abs(turns - MathF.Round(turns)) > 0.001f) return null;
+            quarters[i] = (((int)MathF.Round(turns)) % 4 + 4) % 4;
+        }
+        return quarters;
     }
 
     /// <summary>
@@ -5208,7 +5312,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         capi.ChatCommands.Create("dltexture")
             .WithDescription("Draw distant ground with the game's own block textures inside the "
                 + "blending band, instead of one flat colour per block. "
-                + "on | off | strength | detail | mips.")
+                + "on | off | strength | detail | ground | mips.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("part"),
                       capi.ChatCommands.Parsers.OptionalWord("value"))
             .HandleWith(args =>
@@ -5239,7 +5343,20 @@ public partial class VintageHorizonsModSystem : ModSystem
                                 + "distant ground will sparkle as you move.");
                         renderer.BlockTextureDetail = GameMath.Clamp(detail, 0f, 8f);
                         return TextCommandResult.Success(
-                            $"[Landscapes] texture detail {renderer.BlockTextureDetail:0.0}.");
+                            $"[Landscapes] texture detail {renderer.BlockTextureDetail:0.0} "
+                            + "(plant and leaf pictures; ground is .dltexture ground).");
+
+                    case "ground":
+                        if (!TryParseSetting(
+                                args.Parsers[1].IsMissing ? "" : (string)args[1], out float ground))
+                            return TextCommandResult.Success(
+                                $"[Landscapes] ground texture detail {renderer.GroundTextureDetail:0.0}. "
+                                + "How much sharper than vanilla to draw ground textures in the band. "
+                                + "0 matches the game's own ground beside it; higher is crisper "
+                                + "but grainier and sparkles as you move.");
+                        renderer.GroundTextureDetail = GameMath.Clamp(ground, 0f, 8f);
+                        return TextCommandResult.Success(
+                            $"[Landscapes] ground texture detail {renderer.GroundTextureDetail:0.0}.");
 
                     case "mips":
                         if (!TryParseSetting(

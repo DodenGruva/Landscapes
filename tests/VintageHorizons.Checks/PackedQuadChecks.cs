@@ -287,8 +287,8 @@ public static class PackedQuadChecks
         });
 
         const int f = LodBlockTextureRegistry.FloatsPerSlot;
-        c.Eq(10, LodBlockTextureRegistry.RowsPerSlot,
-            "a slot is the top, colour, mean and overlay rows plus a rectangle, mean and colour per wall axis");
+        c.Eq(12, LodBlockTextureRegistry.RowsPerSlot,
+            "a slot is the top, colour, mean and overlay rows, a rectangle, mean and colour per wall axis, and two variation rows");
         int log = registry.SlotFor(new Vintagestory.API.Common.Block { BlockId = 1 }, 0x00AABBCC);
         int plain = registry.SlotFor(new Vintagestory.API.Common.Block { BlockId = 2 }, 0x00AABBCC);
         int otherPage = registry.SlotFor(new Vintagestory.API.Common.Block { BlockId = 3 }, 0x00AABBCC);

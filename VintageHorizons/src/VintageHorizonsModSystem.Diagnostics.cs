@@ -171,6 +171,7 @@ public partial class VintageHorizonsModSystem
         Entry(lines, ".dltexture", renderer.BlockTexturesEnabled);
         Entry(lines, ".dltexture strength", Number(renderer.BlockTextureStrength, "0.00"));
         Entry(lines, ".dltexture detail", Number(renderer.BlockTextureDetail, "0.0"));
+        Entry(lines, ".dltexture ground", Number(renderer.GroundTextureDetail, "0.0"));
         Entry(lines, ".dltexture mips", Number(renderer.BlockTextureMipLimit, "0.0"));
         Entry(lines, ".dltint field", renderer.ClimateFieldTint);
         Entry(lines, ".dltint climatewide", renderer.ClimateFadeBlocks <= 0f);

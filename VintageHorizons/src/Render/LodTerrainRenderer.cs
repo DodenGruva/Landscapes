@@ -737,8 +737,21 @@ public partial class LodTerrainRenderer : IRenderer
     /// nothing; this reaches back up the mip chain for detail the eye can resolve, at the cost
     /// of aliasing. Two is a starting guess and this is the knob most likely to decide whether
     /// real textures are worth having here at all.
+    ///
+    /// Since 0.5.3-dev.62 this reaches only plant and leaf sheets; ground in the band has
+    /// <see cref="GroundTextureDetail"/>.
     /// </summary>
     public float BlockTextureDetail { get; set; } = 2f;
+
+    /// <summary>
+    /// The same reach for ground and walls in the seam band. Zero picks exactly the level vanilla
+    /// picks for the block beside it: the shader samples the game's own atlas object, so its
+    /// filter and its mip cap (the player's mipmap setting) are vanilla's too, and vanilla keeps
+    /// a little grain at any distance because that cap stops the averaging. Two, the old shared
+    /// value, drew the full-size picture where vanilla draws a quarter-size one - crunchy, too
+    /// contrasty and shimmering against the vanilla ground at the seam (owner, 2026-11-21).
+    /// </summary>
+    public float GroundTextureDetail { get; set; } = 0f;
 
     public float BandDarken { get; set; } = 1f;
 
@@ -4647,14 +4660,15 @@ public partial class LodTerrainRenderer : IRenderer
         int replacementTexture = 0;
         try
         {
-            // Ten rows per slot: the top's atlas rectangle, the averaged colour the quad no
+            // Twelve rows per slot: the top's atlas rectangle, the averaged colour the quad no
             // longer carries, the mean to normalise by, the grass-style overlay's rectangle,
-            // a rectangle and a mean for each wall axis, then each wall axis's colour (see
-            // RowsPerSlot).
+            // a rectangle and a mean for each wall axis, each wall axis's colour, then how the
+            // game varies the block by position (see RowsPerSlot). Under them, the pool of
+            // alternate pictures those rows point into (PoolRows).
             // Float, because an atlas rectangle in eight bits would land a fragment on the
             // wrong block's texture.
             var pixels = new float[LodBlockTextureRegistry.MaxSlots
-                * LodBlockTextureRegistry.FloatsPerSlot];
+                * LodBlockTextureRegistry.TableRows * 4];
             IReadOnlyList<float> table = blockTextures.Table;
             for (int slot = 0; slot < LodBlockTextureRegistry.MaxSlots; slot++)
             {
@@ -4668,6 +4682,9 @@ public partial class LodTerrainRenderer : IRenderer
                     pixels[at + 3] = table[from + row * 4 + 3];
                 }
             }
+            IReadOnlyList<float> pool = blockTextures.Pool;
+            int poolAt = LodBlockTextureRegistry.RowsPerSlot * LodBlockTextureRegistry.MaxSlots * 4;
+            for (int i = 0; i < pool.Count; i++) pixels[poolAt + i] = pool[i];
 
             replacementTexture = GL.GenTexture();
             if (replacementTexture == 0)
@@ -4685,7 +4702,7 @@ public partial class LodTerrainRenderer : IRenderer
             GL.TexParameter(TextureTarget.Texture2D,
                 TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
             GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f,
-                LodBlockTextureRegistry.MaxSlots, LodBlockTextureRegistry.RowsPerSlot, 0,
+                LodBlockTextureRegistry.MaxSlots, LodBlockTextureRegistry.TableRows, 0,
                 PixelFormat.Rgba, PixelType.Float, pixels);
             GL.BindTexture(TextureTarget.Texture2D, 0);
 
@@ -5780,7 +5797,7 @@ public partial class LodTerrainRenderer : IRenderer
         if (blockTableFailed) return "failed";
         if (!blockTexturesLive) return "pending";
         return $"strength {BlockTextureStrength:0.00}/mips {BlockTextureMipLimit:0.0}/"
-            + $"detail {BlockTextureDetail:0.0}/" + blockTextures.Describe();
+            + $"detail {BlockTextureDetail:0.0}/ground {GroundTextureDetail:0.0}/" + blockTextures.Describe();
     }
 
     /// <summary>
@@ -6606,6 +6623,7 @@ public partial class LodTerrainRenderer : IRenderer
             prog.Uniform("blockTextureStrength", Math.Clamp(BlockTextureStrength, 0f, 1f));
             prog.Uniform("blockTextureMipLimit", Math.Max(0f, BlockTextureMipLimit));
             prog.Uniform("blockTextureDetail", Math.Max(0f, BlockTextureDetail));
+            prog.Uniform("groundTextureDetail", Math.Max(0f, GroundTextureDetail));
         }
 
         UploadClimateTables();

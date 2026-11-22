@@ -4,6 +4,54 @@
 #define VH_BLOCK_LIGHT 1
 in vec2 vhLightTexel;
 flat in vec2 vhLightTile;
+
+// The engine's own per-position choices, bit for bit (GameMath, decompiled 1.22.7), so a block
+// in the band wears the same picture, turned the same way, as vanilla gives the block beside it
+// - and the one it becomes when vanilla takes it over. Unsigned throughout: GLSL wraps uint
+// arithmetic exactly as the engine's unchecked int arithmetic does.
+uint vhRotl(uint x, uint r) { return (x << r) | (x >> (32u - r)); }
+
+uint vhMurmurStep(uint h, int v)
+{
+    h ^= vhRotl(uint(v) * 0xcc9e2d51u, 15u) * 0x1b873593u;
+    return vhRotl(h, 13u) * 5u + 0xe6546b64u;
+}
+
+// GameMath.MurmurHash3(x, y, z), as its uint bits.
+uint vhMurmur3(ivec3 p)
+{
+    uint h = vhMurmurStep(vhMurmurStep(vhMurmurStep(0x90u, p.x), p.y), p.z) ^ 3u;
+    h = (h ^ (h >> 16u)) * 0x85ebca6bu;
+    h = (h ^ (h >> 13u)) * 0xc2b2ae35u;
+    return h ^ (h >> 16u);
+}
+
+// GameMath.Mod(int k, n): the remainder that is never negative.
+uint vhModSigned(uint k, uint n)
+{
+    if (int(k) >= 0) return k % n;
+    uint r = (~k + 1u) % n;
+    return r == 0u ? 0u : n - r;
+}
+
+// GameMath.oaatHashUMany, three rounds.
+uint vhOaat(uint x)
+{
+    for (int i = 0; i < 3; i++)
+    {
+        x += x << 10u; x ^= x >> 6u; x += x << 3u; x ^= x >> 11u; x += x << 15u;
+    }
+    return x;
+}
+
+// Picture `index` of one face's run of alternates (start * 16 + count) in the pool under the
+// twelve slot rows (LodBlockTextureRegistry.PoolRows).
+vec4 vhPoolPicture(int run, uint index)
+{
+    int at = (run >> 4) + int(index);
+    int width = textureSize(blockTable, 0).x;
+    return texelFetch(blockTable, ivec2(at % width, 12 + at / width), 0);
+}
 #endif
 void main()
 {
@@ -110,6 +158,9 @@ void main()
     // switched on - and the band is a ring of the screen, against millions of vertices. Read
     // per vertex they were three dependent fetches and eleven floats of flat varying paid by
     // every vertex in the view, textures on or off. See lodterrainbody.vsh's vhBlockSlot.
+    //
+    // How much of the texture this fragment shows, for the stand-in noise further down.
+    float vhTextureShown = 0.0;
     if (!translucent && blockTextureEnabled == 1 && bandWeight > 0.0 && vhBlockSlot >= 0
         && vhFaceAxis < 4)
     {
@@ -149,34 +200,120 @@ void main()
                 ? texelFetch(blockTable, ivec2(vhBlockSlot, 3), 0)
                 : vec4(0.0);
 
-            // Tile the block's own texture once per world block, on whichever plane this face
-            // lies in. terrainPos is the stable world position, so the pattern is anchored to
-            // the ground rather than to the camera.
-            vec2 tile = !vhWall
-                ? terrainPos.xz
-                : (vhAlongX ? vec2(terrainPos.z, -terrainPos.y)
-                            : vec2(terrainPos.x, -terrainPos.y));
-            vec2 rectSize = vhBlockRect.zw - vhBlockRect.xy;
-            vec2 blockUv = vhBlockRect.xy + fract(tile) * rectSize;
-            vec2 duvdx = dFdx(tile) * rectSize;
-            vec2 duvdy = dFdy(tile) * rectSize;
+            // Which block this is and where on its face, from the integer section origin plus
+            // the section-local position, as ownership and the speckle address it. The world
+            // position this used to take is a float of hundreds of thousands of blocks, which
+            // carries a block to 1/32 near the default spawn - one texel of a 32-pixel tile -
+            // and to 1/16 past 524,288, where every second texel was skipped. Section origins
+            // are whole blocks, so the fraction is the same and exact.
+            //
+            // The face's own plane is snapped (see snapToPlane) and stepped inward: a top at
+            // y = 110 belongs to block 109, an east wall at x = 8 to block 7. Back faces are
+            // culled, so the derivative normal faces the camera and its sign is the face's.
+            bool vhOutward = !vhWall ? normal.y > 0.0 : (vhAlongX ? normal.x > 0.0 : normal.z > 0.0);
+            ivec3 vhCell = ivec3(floor(sectionLocal));
+            vec2 vhAcross;
+            if (!vhWall)
+            {
+                float vhPlane = snapToPlane(sectionLocal.y, 1.0);
+                vhCell.y = vhOutward ? int(ceil(vhPlane)) - 1 : int(floor(vhPlane));
+                vhAcross = sectionLocal.xz;
+            }
+            else if (vhAlongX)
+            {
+                float vhPlane = snapToPlane(sectionLocal.x, 1.0);
+                vhCell.x = vhOutward ? int(ceil(vhPlane)) - 1 : int(floor(vhPlane));
+                vhAcross = sectionLocal.zy;
+            }
+            else
+            {
+                float vhPlane = snapToPlane(sectionLocal.z, 1.0);
+                vhCell.z = vhOutward ? int(ceil(vhPlane)) - 1 : int(floor(vhPlane));
+                vhAcross = sectionLocal.xy;
+            }
+            // Before any branch on the block's variants, so every pixel of a quad takes them.
+            vec2 vhAcrossDx = dFdx(vhAcross);
+            vec2 vhAcrossDy = dFdy(vhAcross);
+            ivec3 vhBlock = ivec3(maskSectionOriginX * 32 + vhCell.x, vhCell.y,
+                maskSectionOriginZ * 32 + vhCell.z);
+            vec2 vhWithin = fract(vhAcross);
 
-            // How far into the mip chain this fragment is asking to go. Deep mips blend a
-            // block's tile into its neighbours' in the shared atlas, which would put another
-            // block's colour on this ground, so past a limit the texture bows out and the
-            // averaged colour - what a fully minified texture converges to anyway - takes
-            // over. That is also free performance: the far field never pays for a fetch.
+            // Where on the texture each corner of the face lands, as the engine lays it
+            // (CubeFaceVertices with DrawBlockFace; CubeMeshUtil for JSON shapes). Walls stand
+            // upright and read left to right seen from outside. A plain cube's top lies turned
+            // half round from a JSON cube's.
+            vec4 vhVary = texelFetch(blockTable, ivec2(vhBlockSlot, 10), 0);
+            int vhFlags = int(vhVary.x + 0.5);
+            bool vhJson = (vhFlags & 1) != 0;
+            vec2 vhSt;
+            if (!vhWall) vhSt = vhJson ? vhWithin : 1.0 - vhWithin;
+            else vhSt = vec2(vhOutward != vhAlongX ? vhWithin.x : 1.0 - vhWithin.x, 1.0 - vhWithin.y);
+
+            // The picture the engine picks here, and how a JSON cube is turned.
+            int vhRun = int((!vhWall ? vhVary.y : (vhAlongX ? vhVary.z : vhVary.w)) + 0.5);
+            uint vhPictures = uint(vhRun & 15);
+            if (vhJson)
+            {
+                // JsonTesselator: MurmurHash3Mod over every variant, the height left out
+                // unless the block randomizes on all three axes. A variant is a texture
+                // alternate and a shape alternate at once, each taken modulo its own count.
+                vec4 vhTurns = texelFetch(blockTable, ivec2(vhBlockSlot, 11), 0);
+                uint vhChoices = uint(vhTurns.x + 0.5);
+                if (vhChoices > 1u)
+                {
+                    ivec3 vhAt = vhBlock;
+                    if ((vhFlags & 8) == 0) vhAt.y = 0;
+                    uint vhPick = vhModSigned(vhMurmur3(vhAt), vhChoices);
+                    uint vhShapes = uint(vhTurns.y + 0.5);
+                    if (!vhWall && vhShapes > 0u)
+                    {
+                        // A quarter turn about Y carries the top's pattern round with it
+                        // (Mat4f.RotateXYZ: x' = x cos + z sin, z' = z cos - x sin). The walls'
+                        // reading does not change: each turns onto a face read the same way.
+                        uint vhQuarter = (uint(vhTurns.z + 0.5) >> (2u * (vhPick % vhShapes))) & 3u;
+                        vec2 vhC = vhSt - 0.5;
+                        if (vhQuarter == 1u) vhSt = vec2(-vhC.y, vhC.x) + 0.5;
+                        else if (vhQuarter == 2u) vhSt = 0.5 - vhC;
+                        else if (vhQuarter == 3u) vhSt = vec2(vhC.y, -vhC.x) + 0.5;
+                    }
+                    if (vhPictures > 1u)
+                        vhBlockRect = vhPoolPicture(vhRun, vhPick % vhPictures);
+                }
+            }
+            else if (vhPictures > 1u)
+            {
+                // CubeTesselator: GameMath.Mod(MurmurHash3(x, y, z), count), one hash for
+                // every face. TopsoilTesselator: oaatHashU(x, y, z) % count.
+                uint vhIndex = (vhFlags & 4) != 0
+                    ? (vhOaat(uint(vhBlock.x)) ^ vhOaat(uint(vhBlock.y)) ^ vhOaat(uint(vhBlock.z))) % vhPictures
+                    : vhModSigned(vhMurmur3(vhBlock), vhPictures);
+                vhBlockRect = vhPoolPicture(vhRun, vhIndex);
+            }
+
+            vec2 rectSize = vhBlockRect.zw - vhBlockRect.xy;
+            // Never exactly on the far edge, where a nearest lookup would land in the next tile.
+            vec2 blockUv = vhBlockRect.xy + clamp(vhSt, 0.0, 0.99999) * rectSize;
+
+            // How far into the mip chain this fragment is asking to go, by the GL rule the
+            // hardware uses for vanilla's own ground: the longer of the two screen steps,
+            // measured in texels. Deep mips blend a block's tile into its neighbours' in the
+            // shared atlas, which would put another block's colour on this ground, so past a
+            // limit the texture bows out and the averaged colour - what a fully minified
+            // texture converges to anyway - takes over. That is also free performance: the
+            // far field never pays for a fetch.
             //
             // The limit cannot be cautious. The seam sits hundreds of blocks out, where one
             // block covers a few pixels and a 32-pixel tile is already asking for mip three
             // or four, so a low limit would remove the texture at exactly the distance it
-            // exists for.
-            // Each axis in its own pixels: U by the atlas width, V by its height.
-            vec2 footprint = max(abs(duvdx), abs(duvdy)) * blockAtlasSize;
-            float mipWanted = log2(max(max(footprint.x, footprint.y), 1.0));
+            // exists for. Each axis in its own pixels: U by the atlas width, V by its height.
+            vec2 vhTexels = rectSize * blockAtlasSize;
+            vec2 vhStepX = vhAcrossDx * vhTexels;
+            vec2 vhStepY = vhAcrossDy * vhTexels;
+            float mipWanted = 0.5 * log2(max(max(dot(vhStepX, vhStepX), dot(vhStepY, vhStepY)), 1.0));
             float mipFade = clamp(blockTextureMipLimit - mipWanted, 0.0, 1.0);
 
             float textureAmount = bandWeight * clamp(blockTextureStrength, 0.0, 1.0) * mipFade;
+            vhTextureShown = textureAmount;
             if (textureAmount > 0.0)
             {
                 // Variation around the block's colour, never the colour itself. Dividing the
@@ -184,13 +321,16 @@ void main()
                 // is average and swings either side of it where it has detail, so the ground
                 // keeps exactly the colour it had and gains the pattern. Taking the texel
                 // directly instead drew grass as bare soil: the green is an overlay
-                // composited over a brown base, and the base is what the atlas holds.
+                // composited over a brown base, and the base is what the atlas holds. An
+                // alternate picture divides by the first one's mean, so it stays as much
+                // brighter or darker than its siblings as it is in the game.
                 //
-                // Explicit level, not the inferred one. fract() tears once per block, so a
+                // Explicit level, not the inferred one: fract() tears once per block, so a
                 // GPU left to derive the level itself picks the coarsest mip on every block
-                // boundary and draws a grid of grey lines; and the whole point here is to
-                // choose a level sharper than the footprint asks for anyway.
-                float sampleLod = max(mipWanted - blockTextureDetail, 0.0);
+                // boundary and draws a grid of grey lines. At groundTextureDetail 0 it is the
+                // level vanilla's own hardware lookup picks; the atlas object, its filter and
+                // its mip cap are the game's.
+                float sampleLod = max(mipWanted - groundTextureDetail, 0.0);
                 // A see-through texel shows nothing in the game, but it still stores a colour,
                 // and dividing that by the mean is not variation - it is whatever the file kept.
                 // Cattails' block-colour texture is 97% clear pixels stored as pure white over a
@@ -202,13 +342,21 @@ void main()
                 vec3 texel = mix(vhBlockMean, baseTexel.rgb, baseTexel.a);
 
                 // Grass over soil, composited exactly the way the engine's own top-soil
-                // shader does it: soil * (1 - grass.a) + grass * grass.a, per pixel. The
-                // overlay tiles on the same block grid, so it reuses the same coordinate.
+                // shader does it: soil * (1 - grass.a) + grass * grass.a, per pixel. On a top
+                // the engine mirrors the grass by MurmurHash3Mod(x, y, z, 4) - not, or across,
+                // along, or both (TopsoilTesselator's rotIndex) - over unmirrored soil.
                 if (vhBlockOverlay.z > vhBlockOverlay.x)
                 {
+                    vec2 vhOverlaySt = vhSt;
+                    if (!vhWall && (vhFlags & 2) != 0)
+                    {
+                        uint vhMirror = vhModSigned(vhMurmur3(vhBlock), 4u);
+                        vhOverlaySt = vec2((vhMirror & 1u) != 0u ? vhWithin.x : 1.0 - vhWithin.x,
+                                           (vhMirror & 2u) != 0u ? vhWithin.y : 1.0 - vhWithin.y);
+                    }
                     vec2 overlaySize = vhBlockOverlay.zw - vhBlockOverlay.xy;
-                    vec4 overlayTexel = textureLod(
-                        blockAtlas, vhBlockOverlay.xy + fract(tile) * overlaySize, sampleLod);
+                    vec4 overlayTexel = textureLod(blockAtlas,
+                        vhBlockOverlay.xy + clamp(vhOverlaySt, 0.0, 0.99999) * overlaySize, sampleLod);
                     texel = mix(texel, overlayTexel.rgb, overlayTexel.a);
                 }
                 vec3 detail = texel / max(vhBlockMean, vec3(0.02));
@@ -234,11 +382,13 @@ void main()
         albedo = mix(albedo, vec3(0.93, 0.94, 0.97), snowMix);
     }
 
-    // Water is a smooth surface; only break up land.
+    // Water is a smooth surface; only break up land. The noise stands in for texture where there
+    // is none, so it gives way where the real texture shows: at the seam vanilla's ground has no
+    // such noise, and the band's copy of it should not either.
     if (!translucent) {
         float period = max(4.0, columnBlocks * 6.0);
         float n = valuenoise(terrainPos / period);
-        albedo *= 1.0 + 0.10 * (n - 0.5);
+        albedo *= 1.0 + 0.10 * (n - 0.5) * (1.0 - vhTextureShown);
     }
 
     // Wear vanilla's colouring at the seam and relax outward. Land only: the owner reports

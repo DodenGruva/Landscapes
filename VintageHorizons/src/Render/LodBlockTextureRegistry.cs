@@ -51,7 +51,7 @@ public sealed class LodBlockTextureRegistry
     /// read as dirt. Vanilla draws it as soil under a grass texture composited by the grass's
     /// per-pixel alpha, and sampling both is the only way to get the real thing.
     /// </summary>
-    public const int FloatsPerSlot = 40;
+    public const int FloatsPerSlot = 48;
 
     /// <summary>
     /// Rows of four floats per slot: the top's rectangle, the averaged colour, the top's mean,
@@ -69,8 +69,42 @@ public sealed class LodBlockTextureRegistry
     /// is the engine's block colour, which is the TOP's texture, so a log's sides wore bark's
     /// pattern at the cut end's colour - a redwood's rings average about twice as bright as its
     /// bark, and owner screenshots measured cached trunks 2.5 times as bright as vanilla's.
+    ///
+    /// Rows 10 and 11 say how the game varies this block from one position to the next (see
+    /// <see cref="TextureVariation"/>): row 10 the flags and where each face's alternate pictures
+    /// sit in the pool, row 11 a turned cube's choice count, shape count and quarter turns.
     /// </summary>
     public const int RowsPerSlot = FloatsPerSlot / 4;
+
+    /// <summary>
+    /// Rows under the slots holding the pool of alternate pictures, one atlas rectangle per texel,
+    /// <see cref="MaxSlots"/> to a row. A world names a few hundred: rock four each, snow six,
+    /// forest floor a handful.
+    /// </summary>
+    public const int PoolRows = 2;
+
+    public const int PoolCapacity = PoolRows * MaxSlots;
+
+    /// <summary>The uploaded table's height: every slot row, then the pool.</summary>
+    public const int TableRows = RowsPerSlot + PoolRows;
+
+    /// <summary>At most this many alternates per face: the count shares a float with the start.</summary>
+    public const int MaxAlternates = 15;
+
+    /// <summary>At most this many turned shapes: two bits each in one exact float.</summary>
+    public const int MaxTurnedShapes = 11;
+
+    /// <summary>Row 10 flag: the top is laid the way a JSON cube's is, not a plain cube's.</summary>
+    public const int FlagJsonTop = 1;
+
+    /// <summary>Row 10 flag: the grass overlay is mirrored per block, as TopsoilTesselator does.</summary>
+    public const int FlagOverlayMirrors = 2;
+
+    /// <summary>Row 10 flag: alternates are picked by the top-soil hash rather than the cube's.</summary>
+    public const int FlagTopSoilHash = 4;
+
+    /// <summary>Row 10 flag: a JSON block's choice hashes the height too (RandomizeAxes XYZ).</summary>
+    public const int FlagHashHeight = 8;
 
     /// <summary>
     /// Where a block's colour texture is, and what that texture averages to. Supplied by the
@@ -99,11 +133,34 @@ public sealed class LodBlockTextureRegistry
     /// A sheet whose see-through texels already store its mean. Mips cannot stir a foreign colour
     /// into it, so a crossed plane keeps its picture as far as the planes reach (G313).
     /// </param>
+    /// <param name="Variation">How the game varies this block by position, when it does.</param>
     public readonly record struct BlockTexture(
         TextureAtlasPosition? Position, TextureAtlasPosition? Overlay,
         int MeanColor, int OverlayMeanColor,
         FaceTexture? WallX = null, FaceTexture? WallZ = null, bool ClearPixelsHoldMean = false,
-        TextureAtlasPosition? DenseLeaves = null, int DenseLeavesMean = 0);
+        TextureAtlasPosition? DenseLeaves = null, int DenseLeavesMean = 0,
+        TextureVariation? Variation = null);
+
+    /// <summary>
+    /// How vanilla makes one block look different from its neighbours, so the band can copy it
+    /// block for block. The engine decides from the block's position with a fixed hash, so the
+    /// shader works out the same answer and a block looks the same whichever side draws it.
+    ///
+    /// Plain cubes (rock, snow) pick an alternate picture by <c>GameMath.MurmurHash3</c>; top
+    /// soil (forest floor) picks by <c>oaatHashU</c> and mirrors its grass overlay by
+    /// <c>MurmurHash3Mod(x, y, z, 4)</c>; JSON cubes (sand, gravel) turn the whole cube a
+    /// quarter at a time by <c>MurmurHash3Mod</c> over their shape alternates.
+    /// </summary>
+    /// <param name="Flags">The Flag* constants.</param>
+    /// <param name="Top">The top's alternate pictures in the engine's order, or null.</param>
+    /// <param name="WallX">Faces along X.</param>
+    /// <param name="WallZ">Faces along Z.</param>
+    /// <param name="Choices">A JSON block's count of variants the hash chooses among.</param>
+    /// <param name="Quarters">Quarter turns of each of a JSON cube's shapes, in order, or null.</param>
+    public readonly record struct TextureVariation(
+        int Flags,
+        TextureAtlasPosition[]? Top = null, TextureAtlasPosition[]? WallX = null,
+        TextureAtlasPosition[]? WallZ = null, int Choices = 0, int[]? Quarters = null);
 
     /// <summary>
     /// Row 9's alpha: above one, a crossed plane tiles this sheet once per block. Nothing reads
@@ -126,6 +183,8 @@ public sealed class LodBlockTextureRegistry
     readonly Dictionary<int, (float[] Game, float[] Dense)> denseLeafRows = new();
     bool denseLeavesShown = true;
     readonly float[] table = new float[MaxSlots * FloatsPerSlot];
+    readonly float[] pool = new float[PoolCapacity * 4];
+    int nextPool;
 
     int nextSlot = 1;
     int atlasTextureId;
@@ -146,6 +205,13 @@ public sealed class LodBlockTextureRegistry
     public int AtlasTextureId => atlasTextureId;
 
     public IReadOnlyList<float> Table => table;
+
+    /// <summary>The alternate pictures, four floats each, uploaded under the slot rows.</summary>
+    public IReadOnlyList<float> Pool => pool;
+
+    /// <summary>Alternate pictures taken, and faces whose alternates were left out.</summary>
+    public int AlternatesAccepted => nextPool;
+    public int AlternatesRefused { get; private set; }
 
     /// <summary>Blocks refused a slot, by reason, for the status line.</summary>
     public int RefusedNoTexture { get; private set; }
@@ -381,9 +447,59 @@ public sealed class LodBlockTextureRegistry
         {
             table[at + 39] = TilesOnPlanes;
         }
+        if (resolved.Variation is { } variation) WriteVariation(at + 40, variation);
 
         Version++;
         return slot;
+    }
+
+    /// <summary>
+    /// Rows 10 and 11. Row 10: the flags, then for the top, X walls and Z walls each a pool start
+    /// times 16 plus a count, zero for a face that never varies. Row 11: how many variants a JSON
+    /// block's hash chooses among, how many shapes it has, and two bits of quarter turns per shape.
+    /// Every value is a whole number well under 2^24, so a float carries it exactly.
+    /// </summary>
+    void WriteVariation(int rowAt, TextureVariation variation)
+    {
+        int[] quarters = variation.Quarters ?? Array.Empty<int>();
+        if (quarters.Length > MaxTurnedShapes) quarters = Array.Empty<int>();
+        int packedQuarters = 0;
+        for (int i = 0; i < quarters.Length; i++) packedQuarters |= (quarters[i] & 3) << (2 * i);
+
+        table[rowAt + 0] = variation.Flags;
+        table[rowAt + 1] = PoolRun(variation.Top);
+        table[rowAt + 2] = PoolRun(variation.WallX);
+        table[rowAt + 3] = PoolRun(variation.WallZ);
+        table[rowAt + 4] = Math.Max(variation.Choices, 0);
+        table[rowAt + 5] = quarters.Length;
+        table[rowAt + 6] = packedQuarters;
+        table[rowAt + 7] = 0f;
+    }
+
+    /// <summary>
+    /// One face's alternates into the pool, as start * 16 + count; zero when there are none to
+    /// take. All or nothing: a face with a picture on another atlas page, too many pictures or no
+    /// room left keeps its one texture, which is how it drew before.
+    /// </summary>
+    float PoolRun(TextureAtlasPosition[]? alternates)
+    {
+        if (alternates == null || alternates.Length < 2) return 0f;
+        if (alternates.Length > MaxAlternates || nextPool + alternates.Length > PoolCapacity
+            || alternates.Any(a => a == null || a.atlasNumber != atlasNumber))
+        {
+            AlternatesRefused++;
+            return 0f;
+        }
+        int start = nextPool;
+        foreach (TextureAtlasPosition picture in alternates)
+        {
+            int at = nextPool++ * 4;
+            pool[at + 0] = picture.x1;
+            pool[at + 1] = picture.y1;
+            pool[at + 2] = picture.x2;
+            pool[at + 3] = picture.y2;
+        }
+        return start * 16 + alternates.Length;
     }
 
     /// <summary>
@@ -505,6 +621,7 @@ public sealed class LodBlockTextureRegistry
         + $"{RefusedNoTexture} no-texture/{RefusedOtherAtlasPage} other-page/"
         + $"{RefusedPerPositionColour} per-position/{RefusedTableFull} table-full, "
         + $"{WallsAccepted} wall textures ({WallsOtherPage} on another page), "
+        + $"{AlternatesAccepted} alternate pictures ({AlternatesRefused} faces left plain), "
         + $"{denseLeafRows.Count} leaf sheets with a dense picture "
         + $"({(denseLeavesShown ? "shown" : "hidden")}), "
         + $"{RefusedMissingImageBlocks} blocks with a missing-texture face passed over";
@@ -522,6 +639,9 @@ public sealed class LodBlockTextureRegistry
         bushSlotRectangles.Clear();
         denseLeafRows.Clear();
         Array.Clear(table);
+        Array.Clear(pool);
+        nextPool = 0;
+        AlternatesRefused = 0;
         nextSlot = 1;
         atlasTextureId = 0;
         atlasNumber = -1;

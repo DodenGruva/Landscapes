@@ -343,6 +343,12 @@ uniform float blockTextureMipLimit;
 // wrong, trading aliasing for detail the eye can actually resolve.
 uniform float blockTextureDetail;
 
+// The same for ground and walls in the band, which since dev.62 is its own value: zero, the
+// level vanilla itself picks. This samples the game's own atlas object, so its filter and its
+// mip cap are vanilla's, and that cap is what keeps vanilla's distant ground grainy rather
+// than flat. Plant and leaf sheets keep blockTextureDetail.
+uniform float groundTextureDetail;
+
 // The block table, read here rather than in the vertex stage. Its rows are needed only inside
 // the blend band, and the band is a ring of the screen against millions of vertices, so the
 // fetches belong on the side that actually asks. -1 in the slot means the quad carries a
