@@ -4,7 +4,7 @@
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
 **Status date:** `2026-11-22`
-**Mod version:** `0.5.3-dev.65` (`ca43f39`, [Session 133](dev/sessions/SESSION_133.md)), the latest private test build, verified and copy-installed in both profiles. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
+**Mod version:** `0.5.3-dev.66` (`93eaacf`, [Session 133](dev/sessions/SESSION_133.md)), the latest private test build, verified and copy-installed in both profiles. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
@@ -15,10 +15,10 @@
 
 ## Current result
 
-**0.5.3-dev.65 makes the seam band's ground, dry and under water, match the game's own.** Four checkpoints in Session 133
-(`dev.62`-`dev.65`), each verified on 1.22.0 and 1.22.7 with zero failures (`28,396` assertions at dev.65) and copy-installed
+**0.5.3-dev.66 makes the seam band's ground, dry and under water, match the game's own.** Five checkpoints in Session 133
+(`dev.62`-`dev.66`), each verified on 1.22.0 and 1.22.7 with zero failures (`28,397` assertions at dev.66) and copy-installed
 to both profiles. Protocol, blob and schema (`1/4/6`) are unchanged; two defaults changed (band speckle 0, water clarity 0),
-saved values are kept.
+and a saved clarity is reset to 0 once (new config key `WaterLightModel`).
 
 - **Band ground textures (decision 101, dev.62):** sampled at the game's own mip level (`GroundTextureDetail` 0,
   `.dltexture ground`), with the game's per-position alternates, sand and gravel quarter turns and mirrored grass tops from
@@ -29,7 +29,8 @@ saved values are kept.
 - **The game's underwater light (decision 103, dev.64-dev.65):** a `.dlwater capture` showed the game's lakebed a constant
   ~0.73 of ours at matched depth. The engine dims faces looking into water by 0.67 under smooth lighting and lights a bed
   from the water block above it (sky - (d - 1)); `SubmergedLight` copies both in the engine's bytes (G380, G382). Clarity
-  defaults to 0. Owner on dev.64 at clarity 0: **"Outstanding!"** dev.65 (the default change) is unplayed.
+  defaults to 0. Owner on dev.64 at clarity 0: **"Outstanding!"** dev.65 (the default) and dev.66 (the one-time reset of a saved
+  clarity) are unplayed.
 
 [Session 133](dev/sessions/SESSION_133.md) records the investigation, the disproved shadow theory, and each build's result.
 
@@ -1399,7 +1400,7 @@ It covers:
 ## Next work
 
 Begin with [Session 128](dev/sessions/SESSION_128.md) and the weather acceptance section of [TODO](dev/TODO.md).
-The latest private build is 0.5.3-dev.65 ([Session 133](dev/sessions/SESSION_133.md); its open items are in TODO). Visual acceptance on a natural storm route and paired `.dlframe` measurements
+The latest private build is 0.5.3-dev.66 ([Session 133](dev/sessions/SESSION_133.md); its open items are in TODO). Visual acceptance on a natural storm route and paired `.dlframe` measurements
 are the next weather checks. Distance haze and the earlier non-weather verification debt remain listed in TODO.
 
 1. **Publishing, on the owner's calls:** 0.5.2 is the latest release, tagged `v0.5.2` and pushed to the public

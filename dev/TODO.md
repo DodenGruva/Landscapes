@@ -4,10 +4,10 @@
 
 ## Start here
 
-Read [Session 133](sessions/SESSION_133.md) for **0.5.3-dev.65** (`ca43f39`), the latest local test build: seam band ground
+Read [Session 133](sessions/SESSION_133.md) for **0.5.3-dev.66** (`93eaacf`), the latest local test build: seam band ground
 textures sampled as the game samples them (dev.62, decision 101; owner: "I literally cannot tell where vanilla ends"),
 speckle off by default and textured lakebeds (dev.63, decision 102), and the game's own underwater light with clarity 0 by
-default (dev.64-dev.65, decision 103; owner: "Outstanding!"). Its open items are under "Seam band textures and lakebeds"
+default, a saved clarity reset once (dev.64-dev.66, decision 103; owner: "Outstanding!"). Its open items are under "Seam band textures and lakebeds"
 below.
 [Session 132](sessions/SESSION_132.md) covers **0.5.3-dev.61** (`374cbde`): packed opaque
 LOD Z-prepass and dense-forest foliage optimizations (`dev.56`–`dev.57`, decision 98), fixed coarse step rungs (`dev.58`),
@@ -1007,17 +1007,15 @@ If it is ever revisited: step the ramp on 32-block chunk edges rather than 8-blo
 
 ## Seam band textures and lakebeds: what Session 133 left open
 
-- **dev.65 unplayed as a build.** Its only change from the played dev.64 is the clarity default; check that a fresh
-  config starts at 0 and the lake still matches.
-- **Existing players keep clarity 40** (the old saved default). Owner's call whether to reset old defaults; the mod has no
-  precedent for migrating them.
+- **dev.65-dev.66 unplayed.** They change only the clarity default and reset a saved clarity once; check that the log
+  shows the reset for a file saved at 40, that it does not repeat on the next start, and that the lake still matches.
 - **Water layer and grain.** At the capture our water let through 0.69 of the bed against the game's 0.74, and the surface
   grain still scales by the water colour, not the light (G330 fixed shore foam only; grain 1.6 accepted). Not raised by the
   owner after dev.64; measure before changing.
 - **The ~3% residual under water** is attributed to our water surface standing higher than the game's. Not measured.
 - **Water surfaces count as ground tops** in the terrain-shadow height loop (`LodMesher`, no liquid skip). Disproved as this
   symptom's cause; not shown to be visible anywhere.
-- **NVIDIA** is untested for dev.62-dev.65. Sand and gravel turns and grass mirrors follow the engine's code and are covered
+- **NVIDIA** is untested for dev.62-dev.66. Sand and gravel turns and grass mirrors follow the engine's code and are covered
   by the owner's overall verdict, not checked case by case.
 
 ## Seam blending, block textures and the master toggle: what is open

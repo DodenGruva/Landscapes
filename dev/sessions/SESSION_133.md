@@ -1,8 +1,8 @@
 # Session 133 — Seam band ground textures match vanilla, and lakebeds take the game's underwater light
 
 **Date:** `2026-11-21` to `2026-11-22`
-**Branch/commit:** `main`, dev.62 `f00a621`, dev.63 `a3b0058`, dev.64 `5bb3344`, dev.65 `ca43f39`
-**Mod version:** `0.5.3-dev.65`
+**Branch/commit:** `main`, dev.62 `f00a621`, dev.63 `a3b0058`, dev.64 `5bb3344`, dev.65 `ca43f39`, dev.66 `93eaacf`
+**Mod version:** `0.5.3-dev.66`
 **Assist protocol / blob / schema:** `1 / 4 / 6`
 
 ## Context and investigation
@@ -85,13 +85,22 @@ remainder being our water surface standing a little higher than the game's (more
 
 With clarity at 0 the owner's lake shot (2026-11-22 01:33:33) shows the seam only as a very faint chunk outline. Owner:
 **"Outstanding! … 0 should be the default now. Fantastic job."** Clarity had stood in for light the table got wrong;
-new installs start at 0. Saved settings are not migrated.
+new installs start at 0.
+
+### 5. Saved clarity reset once (dev.66)
+
+The owner chose to reset existing players' saved clarity ("Yes, reset it"). The mod already had the pattern:
+`ResetOutdatedFogDials` puts fog densities back once when their meaning moved. `ResetOutdatedWaterClarity` does the same:
+a settings file without the new `WaterLightModel` marker (every file before dev.66) gets clarity 0 once, any value, because
+every saved value was tuned against a bed lit a third too bright. It logs the old value when it was not already 0. Fresh
+installs only record the marker; an unreadable file is never overwritten. Band speckle needs no reset: it is never saved,
+so the new default reaches everyone.
 
 ---
 
 ## Delivered
 
-- Four local checkpoints, each verified with 0 failures on 1.22.0 and 1.22.7, packaged, and copy-installed to both Mods
+- Five local checkpoints, each verified with 0 failures on 1.22.0 and 1.22.7, packaged, and copy-installed to both Mods
   folders:
   - `0.5.3-dev.62` (`f00a621`): SHA-256 `0C68375CE601FB467C9BF9B8E252CAAB0B862CE2BCB267FFBD44381E4ADF30C0`; 28,376
     assertions on 1.22.7. Owner-played: band ground matches vanilla on land.
@@ -101,9 +110,12 @@ new installs start at 0. Saved settings are not migrated.
     Owner-played with `.dlwater clarity 0`: the lake matches.
   - `0.5.3-dev.65` (`ca43f39`): SHA-256 `5E2C22694CEBC45C202ED4AF39F95B0545A85AE328CE94453DC538A7B902BBAB`; 28,396 assertions.
     Default change only; unplayed as a build.
+  - `0.5.3-dev.66` (`93eaacf`): SHA-256 `13FF62E1F10EDDE04035DD048940A2B25841320F2B57324E467FDDE09CE4F7E9`; 28,397 assertions.
+    One-time clarity reset; unplayed.
 - New check file `BandTextureVariationChecks`; new checks `SubmergedFacesKeepTheirTexture` and `SubmergedLightIsTheGames`
   in `PackedQuadChecks`.
-- New commands: `.dltexture ground <0-8>`. Changed defaults: band speckle 0.1 -> 0, water clarity 40 -> 0.
+- New commands: `.dltexture ground <0-8>`. Changed defaults: band speckle 0.1 -> 0, water clarity 40 -> 0; a saved clarity is reset to 0 once (new config key
+  `WaterLightModel`).
 - Block table texture grew from 10 to 14 rows (12 per slot plus the 2-row pool). Packed quad word 2 for a textured solid
   face: slot in bits 0-11, water darkening in 12-19, leaf shade in 20-23. GPU-only; protocol, blob and schema unchanged.
 
@@ -114,7 +126,7 @@ new installs start at 0. Saved settings are not migrated.
 - **Decision 102:** A submerged textured face keeps its slot and carries the water's darkening beside it; speckle is off
   by default because the texture is now the variation it stood in for.
 - **Decision 103:** The depth table copies the game's underwater light (liquid occlusion 0.67 under smooth lighting, the
-  water block's level sky - (d - 1)); clarity defaults to 0. Rejected: tuning clarity to fit, and shadow-height changes
+  water block's level sky - (d - 1)); clarity defaults to 0 and a saved value is reset once (owner). Rejected: tuning clarity to fit, and shadow-height changes
   (the owner's shadow split shot disproved them for this symptom).
 
 ## Traps
@@ -131,13 +143,11 @@ new installs start at 0. Saved settings are not migrated.
 ## Flagged and unverified
 
 - **Judgement calls awaiting human review:**
-  - Existing players keep a saved clarity of 40 (the old default). Migrating old defaults has no precedent in this mod;
-    whether to reset it is the owner's call.
   - Our water layer lets through slightly less of the bed than the game's (revealage 0.69 against 0.74 at the capture),
     and the faint surface grain still scales by the water colour rather than the light (G330 fixed shore foam only;
     the owner accepted grain 1.6). Neither was raised by the owner after dev.64.
 - **Claims lacking full evidence:**
-  - dev.65 itself was not played; its only change from the played dev.64 is the default.
+  - dev.65 and dev.66 were not played; they change only the default and the one-time reset from the played dev.64.
   - The ~3% residual under water is attributed to our water surface standing higher than the game's; not measured.
   - Water surfaces count as ground tops in the terrain-shadow height loop (`LodMesher`, no liquid skip). Not the cause
     here and not shown to be visible anywhere; left unchanged.

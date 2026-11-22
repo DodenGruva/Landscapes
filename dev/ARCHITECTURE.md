@@ -1020,10 +1020,10 @@ live until the exact replacement persistence revision is acknowledged.
     face carries the water's darkening in colour-word bits 12-19 beside its 12-bit slot, applied after the table lookup
     (G379). Band speckle defaults to 0: the texture is the variation it stood in for. See
     [Session 133](sessions/SESSION_133.md).
-103. **Lakebeds take the game's underwater light; clarity defaults to 0** (owner, 2026-11-22; 0.5.3-dev.64-dev.65). The
+103. **Lakebeds take the game's underwater light; clarity defaults to 0** (owner, 2026-11-22; 0.5.3-dev.64-dev.66). The
     depth table copies the engine: liquid occlusion 0.67 on faces looking into water while smooth lighting is on, and the
     level of the water block resting on the bed, sky - (d - 1), both in the engine's bytes (G380). Clarity stays a dial,
-    default 0; saved values are kept. A terrain-shadow explanation was disproved by the owner's `.dlclouds shadowsplit`
+    default 0, and a value saved before dev.66 is reset to 0 once (`WaterLightModel`, as `ResetOutdatedFogDials` does). A terrain-shadow explanation was disproved by the owner's `.dlclouds shadowsplit`
     shot. See [Session 133](sessions/SESSION_133.md).
 
 ## Concurrency invariants

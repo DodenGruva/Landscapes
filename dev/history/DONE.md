@@ -2,7 +2,7 @@
 
 > Tier 3: append-only completion history moved out of `dev/TODO.md`. Released player-visible behavior also belongs in `CHANGELOG.md`.
 
-## 2026-11-22 — Seam band ground textures and the game's underwater light (0.5.3-dev.62–dev.65)
+## 2026-11-22 — Seam band ground textures and the game's underwater light (0.5.3-dev.62–dev.66)
 
 - Band ground samples at the game's mip level (`GroundTextureDetail`, `.dltexture ground`) and wears the game's
   per-position alternates, sand and gravel turns and mirrored grass tops, laid and placed as the game lays them (dev.62,
@@ -10,7 +10,7 @@
 - Speckle off by default; submerged textured faces keep their slot with the water darkening in colour-word bits 12-19
   (dev.63, decision 102, G379; owner: "Looks much better.").
 - The depth table copies the engine's liquid occlusion (0.67 under smooth lighting) and the water block's light level
-  sky - (d - 1) (dev.64, decision 103, G380, G382); clarity 0 by default (dev.65; owner: "Outstanding!"). See
+  sky - (d - 1) (dev.64, decision 103, G380, G382); clarity 0 by default (dev.65; owner: "Outstanding!"), and a saved clarity reset to 0 once (dev.66). See
   [Session 133](../sessions/SESSION_133.md).
 
 ## 2026-11-21 — Forest Z-prepass, bare-earth peak Horizon Mountain Shadow Map, and weather-free seam lighting (0.5.3-dev.56–dev.61)

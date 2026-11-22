@@ -14,7 +14,8 @@ first.
   there is now off by default.
 - Lakebeds and sea floors at the handoff keep their textures under water, and are lit as the game lights them: dimmed
   the way the game dims any face that looks into water, and darkening with depth one level at a time. Water clarity now
-  defaults to 0; an existing saved value is kept (`.dlwater clarity 0` to match).
+  is 0, which matches the game; a value saved by an earlier version is reset to 0 once, since it was tuned against the
+  old, too-bright lakebeds (`.dlwater clarity` sets it again).
 - Far Clouds now uses one ordered volume for moving rain, snow, hail and cloud layers. Precipitation amount affects
   falling density and storm-cloud coverage, thickness and darkening. Nearby vanilla particles take over as you approach.
 - The Thresholds scale has separate cloud and water-drop reach handles. Clouds can extend over Farseer, where the
@@ -44,6 +45,14 @@ first.
 - When Far Clouds per-pixel cloud shadows are active, stepping into a localized vanilla rain shower no longer darkens
   neighboring sunlit valleys or washes out mountain and tree shadows across the vanilla/LOD handoff: cloud shadows darken
   only the ground actually under clouds and fade direct sun shadows per pixel beneath them.
+
+## [0.5.3-dev.66] - 2026-11-22
+
+Private test checkpoint making the seam band's ground match the game's: the game's own texture sharpness, alternate
+pictures, sand and gravel turns and grass mirrors (dev.62, owner: "I literally cannot tell where vanilla ends"), speckle off
+by default and textured lakebeds (dev.63), the game's own underwater light, its dimming of faces that look into water and
+one level less depth loss (dev.64, owner: "Outstanding!"), water clarity 0 by default (dev.65) and a saved clarity reset to
+0 once (dev.66). dev.65-dev.66 unplayed. [Session 133](dev/sessions/SESSION_133.md)
 
 ## [0.5.3-dev.65] - 2026-11-22
 
