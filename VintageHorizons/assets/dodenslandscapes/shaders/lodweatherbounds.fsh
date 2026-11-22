@@ -7,6 +7,8 @@ uniform vec2 cloudOrigin;
 uniform vec2 rainOrigin;
 uniform float cloudTileBlocks;
 uniform float rainTileBlocks;
+uniform float cloudLevel;
+uniform vec2 windSlant;
 uniform int hasWeather;
 uniform int reduceBounds;
 
@@ -46,12 +48,17 @@ void main()
     }
 
     if (hasWeather == 0) return;
-    // Weather cells are world fixed, while cloud cells drift. Include every weather
-    // cell that can overlap this group, including one at an exact shared edge.
+    // Weather cells are world fixed, while cloud cells drift. Falling weather also slants
+    // downwind below cloudLevel and feathers half a weather cell into adjacent cells, so
+    // include every weather cell whose slanted, feathered footprint can enter this group.
     vec2 offset = cloudOrigin - rainOrigin;
-    ivec2 wetFirst = max(ivec2(0), ivec2(floor((offset + vec2(first) * cloudTileBlocks - 0.01) / rainTileBlocks)));
+    vec2 topShift = windSlant * max(highestBase, 0.0) * cloudTileBlocks;
+    vec2 groundShift = -windSlant * cloudLevel;
+    vec2 padLow = min(groundShift, topShift) - vec2(0.5 * rainTileBlocks + 0.01);
+    vec2 padHigh = max(groundShift, topShift) + vec2(0.5 * rainTileBlocks + 0.01);
+    ivec2 wetFirst = max(ivec2(0), ivec2(floor((offset + vec2(first) * cloudTileBlocks + padLow) / rainTileBlocks)));
     ivec2 wetEnd = min(textureSize(rainTable, 0) - 1,
-        ivec2(floor((offset + vec2(limit) * cloudTileBlocks + 0.01) / rainTileBlocks)));
+        ivec2(floor((offset + vec2(limit) * cloudTileBlocks + padHigh) / rainTileBlocks)));
     for (int y = wetFirst.y; y <= wetEnd.y; y++)
     for (int x = wetFirst.x; x <= wetEnd.x; x++)
     {

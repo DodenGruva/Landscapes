@@ -135,14 +135,39 @@ float worldNoise(vec3 p, ivec3 size)
     return mix(mix(a, b, f.z), mix(c, d, f.z), f.y);
 }
 
-// The texture stores the same 16-bit lattice values as cellHash. Keep the
-// world-space scale and smooth interpolation, and let the sampler blend the corners.
-float sampleRainFolds(vec3 p)
+// The texture stores the same 16-bit lattice values as cellHash (64x32x64 repeating).
+// Keep XZ scales as powers of two dividing 8192 so world-space wrapping stays seamless.
+float sampleFoldNoise(vec3 p, vec3 scale)
 {
-    vec3 q = p / vec3(128.0, 256.0, 128.0);
+    vec3 q = p / scale;
     vec3 f = smoothstep(vec3(0.0), vec3(1.0), fract(q));
     vec3 uvw = (floor(q) + f + 0.5) / vec3(64.0, 32.0, 64.0);
     return textureLod(rainFoldNoise, uvw, 0.0).r;
+}
+
+struct WeatherCell
+{
+    vec2 c00, c10, c01, c11;
+    vec2 originXZ; // Corner c00's centre in camera-relative sheared XZ.
+    bool hasWet;
+};
+
+vec2 fetchWeather(ivec2 cell, ivec2 size)
+{
+    if (any(lessThan(cell, ivec2(0))) || any(greaterThanEqual(cell, size))) return vec2(0.0);
+    return texelFetch(rainTable, cell, 0).rg;
+}
+
+WeatherCell loadWeatherCell(ivec2 dualCell, ivec2 weatherSize, vec2 unslantedDualOrigin)
+{
+    WeatherCell cell;
+    cell.c00 = fetchWeather(dualCell - ivec2(1, 1), weatherSize);
+    cell.c10 = fetchWeather(dualCell - ivec2(0, 1), weatherSize);
+    cell.c01 = fetchWeather(dualCell - ivec2(1, 0), weatherSize);
+    cell.c11 = fetchWeather(dualCell, weatherSize);
+    cell.originXZ = unslantedDualOrigin + vec2(dualCell) * rainTileBlocks;
+    cell.hasWet = (cell.c00.g + cell.c10.g + cell.c01.g + cell.c11.g) > 0.0;
+    return cell;
 }
 #endif
 
@@ -168,73 +193,126 @@ vec2 measureCloud(float from, float to, float rayY, float opacity, float base, f
 
 #if VH_CLOUDS_ONLY == 0
 void integrateFall(inout vec4 result, float from, float to, vec3 ray,
-    vec2 weather, vec3 litCloud, float base)
+    WeatherCell cell, vec3 litCloud, float base)
 {
-    int kind = int(round(weather.g * 255.0));
-    if ((kind != Rain && kind != Snow && kind != Hail) || precipitationDensity <= 0.0) return;
+    if (!cell.hasWet || precipitationDensity <= 0.0) return;
     vec3 neutral = vec3(dot(litCloud, vec3(0.299, 0.587, 0.114)));
     vec3 lit = mix(litCloud, neutral, 0.55);
-    float strength = pow(weather.r, 0.72) * precipitationDensity;
 
     // Each interval is bounded by weather and cloud cells. Sample more finely nearby, where
     // falling detail resolves, and cap the work even for a near-vertical ray inside one cell.
-    int samples = int(clamp(ceil((to - from) / mix(12.0, 33.0, smoothstep(260.0, 900.0, from))), 1.0, 12.0));
+    int samples = int(clamp(ceil((to - from) / mix(12.0, 30.0, smoothstep(260.0, 900.0, from))), 1.0, 12.0));
     float stepSize = (to - from) / float(samples);
+    vec4 codes = vec4(cell.c00.g, cell.c10.g, cell.c01.g, cell.c11.g);
+    vec4 isRain = vec4(greaterThan(codes, vec4(0.75)));
+    vec4 isSnow = vec4(greaterThan(codes, vec4(0.375))) * vec4(lessThanEqual(codes, vec4(0.75)));
+    vec4 isHail = vec4(greaterThan(codes, vec4(0.1))) * vec4(lessThanEqual(codes, vec4(0.375)));
+    vec4 isWet = vec4(greaterThan(codes, vec4(0.0)));
+
     for (int i = 0; i < samples; i++)
     {
         float distance = from + (float(i) + 0.5) * stepSize;
         vec3 point = ray * distance;
-        vec3 world = vec3(point.x + cameraNoiseXZ.x, point.y + cameraY, point.z + cameraNoiseXZ.y);
-        float below = max(0.0, base - world.y);
-        float underside = mix(0.6, 1.0, smoothstep(0.0, 10.0, below))
-            * mix(1.0, 0.68, smoothstep(35.0, 200.0, below));
+        float worldY = point.y + cameraY;
+        float below = max(0.0, base - worldY);
         vec2 fromPlayer = point.xz - precipitationPlayerOffset;
         float handoff = smoothstep(localPrecipitationRadius * localPrecipitationRadius,
             fullPrecipitationRadius * fullPrecipitationRadius, dot(fromPlayer, fromPlayer));
+        if (handoff <= 0.0) continue;
+
+        // Sheared horizontal coordinates anchored at cloudLevel so the entire precipitation
+        // curtain hangs from its cloud and leans downwind (+windSlant) as it falls.
+        vec2 slantedXZ = point.xz - windSlant * (cloudLevel - worldY);
+        vec2 f = clamp((slantedXZ - cell.originXZ) / rainTileBlocks, 0.0, 1.0);
+        vec4 bw = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+        vec4 wet = bw * isWet;
+        float wetCover = wet.x + wet.y + wet.z + wet.w;
+        if (wetCover <= 1e-4) continue;
+
+        vec3 slantedWorld = vec3(slantedXZ.x + cameraNoiseXZ.x, worldY, slantedXZ.y + cameraNoiseXZ.y);
+        // Three world-anchored, wind-slanted octaves from the 3D LUT: broad storm lobes (~128 m),
+        // undulating mid-scale curtains (~32 m), and slender rain ribbons/wisps (~16 m).
+        // Shorter vertical periods on the medium/fine octaves keep edges organically wavy rather
+        // than ruler-straight lines from cloud to ground.
+        float broad = sampleFoldNoise(slantedWorld, vec3(128.0, 160.0, 128.0));
+        float wisps = sampleFoldNoise(slantedWorld + vec3(317.0, 113.0, 521.0), vec3(32.0, 96.0, 32.0));
+        float ribbons = sampleFoldNoise(slantedWorld + vec3(733.0, 41.0, 197.0), vec3(16.0, 128.0, 16.0));
+        float edgeNoise = broad * 0.50 + wisps * 0.34 + ribbons * 0.16;
+
+        // Deep inside a storm (wetCover == 1), edgeMask stays 1. At dry boundaries (wetCover == 0),
+        // edgeMask stays 0. Across the 50-block edge belt, multi-scale wisps carve irregular bays
+        // and protruding feathery curtains, fraying more as the fall descends toward the ground.
+        float fray = mix(0.52, 0.72, smoothstep(10.0, 175.0, below));
+        float edgeStart = (1.0 - edgeNoise) * fray;
+        float edgeRamp = smoothstep(edgeStart, min(1.0, edgeStart + 0.44), wetCover);
+        float edgeMask = edgeRamp * mix(edgeRamp, 1.0, 0.60);
+        if (edgeMask <= 0.0) continue;
+
+        // Soft cloud-base emergence avoids flat horizontal ceiling cuts; rain still thins gently below.
+        float topFade = smoothstep(0.0, 12.0 + 12.0 * (1.0 - edgeNoise), below);
+        float underside = mix(0.20, 1.0, topFade) * smoothstep(0.0, 4.0, below)
+            * mix(1.0, 0.66, smoothstep(40.0, 200.0, below));
+        if (underside <= 0.0) continue;
+
+        float amount = (wet.x * cell.c00.r + wet.y * cell.c10.r
+                      + wet.z * cell.c01.r + wet.w * cell.c11.r) / wetCover;
+        float strength = pow(amount, 0.72) * precipitationDensity;
+        vec3 typeW = vec3(dot(wet, isRain), dot(wet, isSnow), dot(wet, isHail)) / wetCover;
         float detail = 1.0 - smoothstep(230.0, 750.0, distance);
-        float extinction;
-        vec3 colour;
 
-        if (kind == Rain)
+        float extinction = 0.0;
+        vec3 colourSum = vec3(0.0);
+
+        if (typeW.x > 0.0)
         {
-            world.xz += windSlant * world.y;
-            float folds = smoothstep(0.19, 0.82, sampleRainFolds(world));
-            float streak = detail > 0.0 ? smoothstep(0.44, 0.82,
-                worldNoise(world + vec3(0.0, fallSeconds * 48.0, 0.0), ivec3(8, 64, 8))) : 0.0;
-            extinction = 0.0044 * mix(0.16, 1.0, folds) * mix(1.0, 0.7 + 0.8 * streak, detail);
-            colour = lit * rainTone * mix(1.0, 1.35, detail * streak);
+            float curtain = smoothstep(0.14, 0.86,
+                broad * 0.45 + smoothstep(0.20, 0.82, wisps) * 0.35 + smoothstep(0.28, 0.80, ribbons) * 0.20);
+            float streak = detail > 0.0 ? smoothstep(0.42, 0.82,
+                worldNoise(slantedWorld + vec3(0.0, fallSeconds * 48.0, 0.0), ivec3(8, 64, 8))) : 0.0;
+            float e = 0.0048 * mix(0.12, 1.0, curtain) * mix(1.0, 0.7 + 0.8 * streak, detail) * typeW.x;
+            vec3 c = lit * rainTone * mix(0.92, 1.08, ribbons) * mix(1.0, 1.35, detail * streak);
+            extinction += e;
+            colourSum += c * e;
         }
-        else if (kind == Snow)
+        if (typeW.y > 0.0)
         {
-            world.xz += windSlant * world.y * 2.5;
-            world.y += fallSeconds * 6.0;
-            float billow = worldNoise(world, ivec3(64, 64, 64));
-            extinction = 0.0038 * (0.43 + 0.49 * billow);
-            colour = lit * (0.85 + 0.15 * billow);
+            vec3 snowWorld = vec3(point.x + cameraNoiseXZ.x - windSlant.x * (cloudLevel - worldY) * 2.0,
+                                  worldY + fallSeconds * 6.0,
+                                  point.z + cameraNoiseXZ.y - windSlant.y * (cloudLevel - worldY) * 2.0);
+            float billow = worldNoise(snowWorld, ivec3(64, 64, 64));
+            float e = 0.0038 * (0.43 + 0.49 * billow) * typeW.y;
+            vec3 c = lit * (0.85 + 0.15 * billow);
+            extinction += e;
+            colourSum += c * e;
         }
-        else
+        if (typeW.z > 0.0)
         {
-            world.xz += windSlant * world.y * 0.6;
-            world.y += fallSeconds * 30.0;
-            float pockets = smoothstep(0.30, 0.75, worldNoise(world, ivec3(32, 64, 32)));
-            extinction = 0.0021 * (0.28 + 0.76 * pockets);
-            colour = lit * (0.58 + 0.18 * pockets);
+            vec3 hailWorld = slantedWorld + vec3(0.0, fallSeconds * 30.0, 0.0);
+            float pockets = smoothstep(0.30, 0.75, worldNoise(hailWorld, ivec3(32, 64, 32)));
+            float e = 0.0021 * (0.28 + 0.76 * pockets) * typeW.z;
+            vec3 c = lit * (0.58 + 0.18 * pockets);
+            extinction += e;
+            colourSum += c * e;
         }
 
-        composite(result, colour, extinction * strength * underside * handoff * stepSize, distance);
-        if (result.a >= 0.995) return;
+        if (extinction > 0.0)
+        {
+            composite(result, colourSum / extinction,
+                extinction * strength * underside * edgeMask * handoff * stepSize, distance);
+            if (result.a >= 0.995) return;
+        }
     }
 }
 
 void integrateCell(inout vec4 result, float from, float to, vec3 ray,
-    vec2 weather, vec4 cloud, vec3 litCloud, inout GroundWalk ground, vec2 localInterval)
+    WeatherCell weather, vec4 cloud, vec3 litCloud, inout GroundWalk ground, vec2 localInterval)
 {
     float base = cloudLevel + cloud.b * cloudTileBlocks;
     float top = cloudLevel + cloud.a * cloudTileBlocks;
     vec2 cloudLayer = measureCloud(from, to, ray.y, cloud.r, base, top);
 
     float fallFrom = from, fallTo = to;
-    bool hasFall = weather.g > 0.0
+    bool hasFall = weather.hasWet
         && clipAxis(ray.y, -cameraY, base - cameraY, fallFrom, fallTo);
 
     // A descending ray crosses the cloud before the falling phase in this cell.
@@ -281,13 +359,17 @@ void traceVolume(vec4 viewEnd)
         || !clipAxis(ray.y, -cameraY, cloudLevel + 11.0 * cloudTileBlocks - cameraY, from, to)) return;
 #if VH_CLOUDS_ONLY == 0
     ivec2 weatherSize = textureSize(rainTable, 0);
+    ivec2 dualSize = weatherSize + ivec2(1);
+    vec2 weatherRayXZ = ray.xz + windSlant * ray.y;
+    vec2 unslantedDualOrigin = rainOrigin - vec2(0.5 * rainTileBlocks);
+    vec2 dualOrigin = unslantedDualOrigin + windSlant * (cloudLevel - cameraY);
     // The cloud grid can extend beyond a stale or smaller weather footprint. The weather walker
     // starts at its entry and ends at its exit; cloud layers still contribute on either side.
     float weatherFrom = from;
     float weatherTo = min(to, precipitationDistance(ray.xz, precipitationReach));
     GroundWalk ground = startGroundWalk(ray.xz);
     bool crossesWeather = hasWeather != 0 && weatherTo > weatherFrom
-        && clipGrid(ray.xz, rainOrigin, vec2(weatherSize) * rainTileBlocks, weatherFrom, weatherTo);
+        && clipGrid(weatherRayXZ, dualOrigin, vec2(dualSize) * rainTileBlocks, weatherFrom, weatherTo);
     vec2 localInterval = crossesWeather ? localPrecipitationInterval(ray.xz) : vec2(1e30, -1e30);
 #endif
 #if USEOIT > 0
@@ -318,9 +400,9 @@ void traceVolume(vec4 viewEnd)
     // Keep the original intersections inside contributing intervals, even when they only
     // split a cloud, so the existing transparency-bin placement stays intact.
     if (crossesWeather && from < weatherTo)
-        weather = startGrid(ray.xz, rainOrigin, rainTileBlocks, weatherSize, max(from, weatherFrom), weatherTo);
+        weather = startGrid(weatherRayXZ, dualOrigin, rainTileBlocks, dualSize, max(from, weatherFrom), weatherTo);
 #else
-    if (crossesWeather) weather = startGrid(ray.xz, rainOrigin, rainTileBlocks, weatherSize, weatherFrom, weatherTo);
+    if (crossesWeather) weather = startGrid(weatherRayXZ, dualOrigin, rainTileBlocks, dualSize, weatherFrom, weatherTo);
 #endif
 #endif
 
@@ -329,7 +411,7 @@ void traceVolume(vec4 viewEnd)
 #endif
     int maxSegments = cloudSize.x + cloudSize.y + 4;
 #if VH_CLOUDS_ONLY == 0
-    maxSegments += weatherSize.x + weatherSize.y;
+    maxSegments += dualSize.x + dualSize.y;
 #endif
     for (int i = 0; i < maxSegments; i++)
     {
@@ -362,7 +444,7 @@ void traceVolume(vec4 viewEnd)
                 clouds = startGrid(ray.xz, cloudOrigin, cloudTileBlocks, cloudSize, from, to);
 #if VH_CLOUDS_ONLY == 0
                 if (crossesWeather && from >= weatherFrom && from < weatherTo)
-                    weather = startGrid(ray.xz, rainOrigin, rainTileBlocks, weatherSize, from, weatherTo);
+                    weather = startGrid(weatherRayXZ, dualOrigin, rainTileBlocks, dualSize, from, weatherTo);
 #endif
                 continue;
             }
@@ -379,16 +461,23 @@ void traceVolume(vec4 viewEnd)
         }
         if (end >= to || outVolume.a >= 0.995) break;
 #else
-        bool inWeather = crossesWeather && from >= weatherFrom && from < weatherTo && insideGrid(weather, weatherSize);
+        bool inWeather = crossesWeather && from >= weatherFrom && from < weatherTo && insideGrid(weather, dualSize);
         if (crossesWeather && from < weatherFrom) end = min(end, weatherFrom);
         if (inWeather) end = min(end, min(weatherTo, min(weather.nextEdge.x, weather.nextEdge.y)));
         if (end > from)
         {
-            vec2 amount = inWeather ? texelFetch(rainTable, weather.cell, 0).rg : vec2(0.0);
             vec4 cloud = texelFetch(cloudMap, clouds.cell, 0);
-            if (amount.g > 0.0 || cloud.r > 0.0)
-                integrateCell(outVolume, from, end, ray, amount, cloud,
+            WeatherCell cell = WeatherCell(vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0), false);
+            if (inWeather) cell = loadWeatherCell(weather.cell, weatherSize, unslantedDualOrigin);
+            if (cell.hasWet)
+                integrateCell(outVolume, from, end, ray, cell, cloud,
                     texelFetch(cloudColour, clouds.cell, 0).rgb, ground, localInterval);
+            else if (cloud.r > 0.0)
+            {
+                vec2 layer = measureCloud(from, end, ray.y, cloud.r, cloudLevel + cloud.b * cloudTileBlocks,
+                    cloudLevel + cloud.a * cloudTileBlocks);
+                if (layer.x > 0.0) composite(outVolume, texelFetch(cloudColour, clouds.cell, 0).rgb, layer.x, layer.y);
+            }
         }
         if (end >= to || outVolume.a >= 0.995) break;
         if (inWeather) advanceGrid(weather, end);

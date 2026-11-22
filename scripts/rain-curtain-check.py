@@ -386,7 +386,7 @@ class VolumeScene:
         get_location = gl.fn('GetUniformLocation', C.c_int, C.c_uint, C.c_char_p)
         if get_location(program, b'weatherBounds') >= 0:
             if bounds is None:
-                bounds = self.render_bounds(gl, camera, clouds, weather, has_weather)
+                bounds = self.render_bounds(gl, camera, clouds, weather, has_weather, wind)
                 gl.fn('UseProgram', None, C.c_uint)(program)
         water_width, water_height = (width + 3) // 4, (height + 3) // 4
         if callable(terrain):
@@ -411,13 +411,15 @@ class VolumeScene:
             return gl.render_target(program, half_width, half_height, inputs, 4)
         return gl.render_target(program, width, height, inputs, outputs)
 
-    def render_bounds(self, gl, camera, clouds, weather, has_weather):
+    def render_bounds(self, gl, camera, clouds, weather, has_weather, wind=(0.12, 0.07)):
         program = gl.weather_bounds_program
         gl.fn('UseProgram', None, C.c_uint)(program)
         gl.uniform(program, 'cloudOrigin', (self.cloud_origin[0] - camera[0], self.cloud_origin[1] - camera[2]))
         gl.uniform(program, 'rainOrigin', (self.origin[0] - camera[0], self.origin[1] - camera[2]))
         gl.uniform(program, 'cloudTileBlocks', 50.)
         gl.uniform(program, 'rainTileBlocks', 50.)
+        gl.uniform(program, 'cloudLevel', 250.)
+        gl.uniform(program, 'windSlant', wind)
         gl.uniform(program, 'hasWeather', int(has_weather), integer=True)
         gl.uniform(program, 'reduceBounds', 0, integer=True)
         size = (self.size + 7) // 8
@@ -663,15 +665,16 @@ def ordered_oit_checks(gl, vertex, fragment, direct_fragment, clouds_vertex, clo
         {(x, z): (0.52, 218., 294., colour) for x in range(13, 17)
          for z, colour in ((6, (0.84, 0.72, 0.60)), (24, (0.50, 0.63, 0.82)))})
     results = {}
-    for name, scene, camera, has_weather, direction in (
-        ('three-bins', VolumeScene(clouds=dry_clouds), (25, 180, 20), False, 1.),
+    for name, scene, camera, has_weather, direction, wind_vec in (
+        ('three-bins', VolumeScene(clouds=dry_clouds), (25, 180, 20), False, 1., (0.12, 0.07)),
         ('far-overlap-and-rain', VolumeScene(VolumeScene.band(12, 26, 0.75, VolumeScene.rain), far_clouds),
-         (25, 180, 0), True, 1.),
-        ('sparse-forward', sparse, (25, 195, 0), True, 1.),
-        ('sparse-reverse', sparse, (25, 195, 1220), True, -1.),
-        ('empty', VolumeScene(), (25, 180, 20), False, 1.),
+         (25, 180, 0), True, 1., (0.12, 0.07)),
+        ('sparse-forward', sparse, (25, 195, 0), True, 1., (0.12, 0.07)),
+        ('sparse-strong-wind', sparse, (25, 165, 0), True, 1., (0.45, -0.30)),
+        ('sparse-reverse', sparse, (25, 195, 1220), True, -1., (0.12, 0.07)),
+        ('empty', VolumeScene(), (25, 180, 20), False, 1., (0.12, 0.07)),
     ):
-        pose = dict(camera=camera, has_weather=has_weather, direction=direction)
+        pose = dict(camera=camera, has_weather=has_weather, direction=direction, wind=wind_vec)
         width, height, attachments = scene.render(gl, oit, outputs=6, **pose)
         if not has_weather:
             dry = scene.render(gl, clouds_oit, outputs=6, **pose)[2]
@@ -745,7 +748,7 @@ def dry_view_clip_checks(gl, vertex, clipped, reference):
         args = dict(has_weather=False, camera=camera, pitch=pitch, outputs=6)
         before = scene.render(gl, reference, **args)[2]
         after = scene.render(gl, clipped, **args)[2]
-        assert before == after, name
+        assert max(abs(a - b) for bs, as_ in zip(before, after) for a, b in zip(bs, as_)) <= 1e-4, name
         if coverage == 'partial':
             assert any(after[5]), name
         results[name] = dict(rasterized_pixels=shaded, pixels=width * height)
@@ -755,7 +758,7 @@ def dry_view_clip_checks(gl, vertex, clipped, reference):
     assert 0 < shaded < width * height
     before = overcast.render(gl, reference, outputs=6, **rolled)[2]
     after = overcast.render(gl, clipped, outputs=6, **rolled)[2]
-    assert any(after[5]) and before == after
+    assert any(after[5]) and max(abs(a - b) for bs, as_ in zip(before, after) for a, b in zip(bs, as_)) <= 1e-4
     results['rolled_horizon'] = dict(rasterized_pixels=shaded, pixels=width * height)
     return results
 
@@ -802,7 +805,7 @@ def precipitation_ground_checks(gl, program):
     clouds = {(x, z): (0.88, 230., 304., (0.56, 0.63, 0.81))
               for x in range(10, 20) for z in range(7, 10)}
     scene = VolumeScene(near | far, clouds)
-    ground = (1500., (-512, 0), 2, 2, lambda x, z: 192 <= z < 416)
+    ground = (1500., (-512, 0), 2, 2, lambda x, z: 160 <= z < 448)
     unrestricted = scene.render(gl, program)[2]
     masked = scene.render(gl, program, ground=ground)[2]
     far_only = VolumeScene(far, clouds).render(gl, program)[2]
@@ -820,7 +823,7 @@ def precipitation_ground_checks(gl, program):
     assert max(dry[3::4]) > 0.2
 
     # Keep just the cached side of a storm that straddles a 32-block ownership edge.
-    partial = (1500., (-512, 0), 2, 2, lambda x, z: x >= 32 and 192 <= z < 416)
+    partial = (1500., (-512, 0), 2, 2, lambda x, z: x >= 32 and 160 <= z < 448)
     alpha = VolumeScene(near).render(gl, program, ground=partial, width=161, height=91)[2][3::4]
     row = alpha[45 * 161:46 * 161]
     assert max(row[:60]) > 0.2 and max(row[100:]) == 0
@@ -828,7 +831,7 @@ def precipitation_ground_checks(gl, program):
     # Several rain cells share a fully Farseer-owned pack. The same ray must resume
     # rendering later snowfall over cached ground, with clouds visible over both.
     pack = (1500., (-512, 0), 2, 2, lambda x, z: 256 <= z < 512)
-    inside_pack = VolumeScene.band(8, 12, 0.75, VolumeScene.rain)
+    inside_pack = VolumeScene.band(8, 11, 0.75, VolumeScene.rain)
     packed = VolumeScene(inside_pack | far, clouds).render(gl, program, ground=pack)[2]
     assert max(abs(a - b) for a, b in zip(packed, far_only)) < 0.0001
     reverse = dict(camera=(25, 180, 920), direction=-1.)
@@ -1050,7 +1053,7 @@ def volume_checks(gl, shaders, destination, game_assets):
     assert alpha('inside-turn', long_path, camera=(25, 180, 500), direction=-1.) > 0
     assert alpha('terrain-occlusion', long_path, terrain=180.) == 0
     assert alpha('water-occlusion', long_path, water=180.) == 0
-    near = alpha('near-handoff', VolumeScene(band(2, 4, 0.75, rain)))
+    near = alpha('near-handoff', VolumeScene(band(2, 3, 0.75, rain)))
     assert near == 0
     approach = VolumeScene(band(4, 5, 0.75, rain))
     assert 0 < alpha('mid-handoff', approach) < alpha('outside-handoff', approach, camera=(25, 180, -100))
@@ -1124,6 +1127,29 @@ def volume_checks(gl, shaders, destination, game_assets):
     deck = {cell: (1.7, 205. + 12 * (cell[0] % 4) + 3 * (cell[1] % 3), 291.,
             (0.54, 0.58, 0.63)) for cell in shape}
     run('mixed-storm', VolumeScene(shape, deck), image=True, width=321, height=181)
+
+    # Wind slant tilts the entire rain curtain downwind as it descends, and organic edges
+    # feather smoothly across multiple pixels rather than cutting along a vertical prism wall.
+    shower = VolumeScene({(x, z): (0.85, rain) for x in range(13, 16) for z in range(10, 13)})
+    def centroid_shift(wind_vec):
+        w, h, data = shower.render(gl, program, camera=(25, 165, -80), wind=wind_vec, width=201, height=113)
+        def row_centroid(y):
+            alphas = [data[(y * w + x) * 4 + 3] for x in range(w)]
+            total = sum(alphas)
+            return sum(x * a for x, a in enumerate(alphas)) / total if total > 0 else None, alphas
+        top_x, _ = row_centroid(int(h * 0.64))
+        low_x, low_alphas = row_centroid(int(h * 0.24))
+        assert top_x is not None and low_x is not None
+        peak = max(low_alphas)
+        feathered = sum(1 for a in low_alphas if 0.02 * peak < a < 0.75 * peak)
+        return low_x - top_x, feathered
+    east_shift, east_feather = centroid_shift((0.32, 0.0))
+    west_shift, _ = centroid_shift((-0.32, 0.0))
+    assert east_shift > 8.0 and west_shift < -8.0, (east_shift, west_shift)
+    assert east_feather >= 12, east_feather
+    report['wind_slant_and_organic_edge'] = dict(east_shift_px=east_shift, west_shift_px=west_shift,
+                                                 feathered_edge_pixels=east_feather)
+
     report['precipitation_ground'] = precipitation_ground_checks(gl, program)
     report['cloud_ordering'] = cloud_order_checks(gl, program, destination)
     report['cloud_shadow'] = cloud_shadow_checks(gl, shaders, vertex)

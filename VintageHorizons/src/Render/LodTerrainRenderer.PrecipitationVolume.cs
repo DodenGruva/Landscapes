@@ -4,6 +4,7 @@ using HarmonyLib;
 using OpenTK.Graphics.OpenGL4;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
+using Vintagestory.API.Config;
 using Vintagestory.API.MathTools;
 using Vintagestory.Client.NoObf;
 using VintageHorizons.Render;
@@ -40,6 +41,21 @@ public partial class LodTerrainRenderer
     internal bool OrderedWeatherEnabled { get; set; } = true;
     internal float OrderedRainTone { get; set; } = CloudLook.Default.RainTone;
     internal float OrderedPrecipitationDensity { get; set; } = CloudLook.Default.RainDensity;
+
+    // Horizontal drift in blocks per vertical block of fall. Keeps a subtle ~8 deg base lean
+    // in prevailing cloud-drift (+X) when calm so distant rain never looks ruler-vertical,
+    // and leans further with unsheltered sky wind up to ~24 deg in gales.
+    internal static (float X, float Z) ComputeRainSlant(double windX, double windZ)
+    {
+        const double BaseSlant = 0.14;
+        const double WindGain = 0.28;
+        const double MaxSlant = 0.45;
+        double speed = Math.Sqrt(windX * windX + windZ * windZ);
+        double dirX = speed > 1e-4 ? windX / speed : 1.0;
+        double dirZ = speed > 1e-4 ? windZ / speed : 0.0;
+        double magnitude = Math.Clamp(BaseSlant + speed * WindGain, BaseSlant, MaxSlant);
+        return ((float)(dirX * magnitude), (float)(dirZ * magnitude));
+    }
 
     internal static MethodInfo? ResolveOrderedWeatherTarget()
     {
@@ -182,9 +198,16 @@ public partial class LodTerrainRenderer
             if (!capi.IsGamePaused) orderedWeatherClock = (orderedWeatherClock + Math.Max(dt, 0f)) % 4096.0;
             if (field != null && capi.ElapsedMilliseconds >= nextOrderedWindSample)
             {
-                Vec3d wind = capi.World.BlockAccessor.GetWindSpeedAt(player.Pos.XYZ);
-                orderedWind.X = (float)Math.Clamp(wind.X * 0.2, -0.6, 0.6);
-                orderedWind.Y = (float)Math.Clamp(wind.Z * 0.2, -0.6, 0.6);
+                Vec3f skyWind = GlobalConstants.CurrentWindSpeedClient;
+                double windX = skyWind.X, windZ = skyWind.Z;
+                if (windX == 0.0 && windZ == 0.0)
+                {
+                    Vec3d localWind = capi.World.BlockAccessor.GetWindSpeedAt(
+                        new Vec3d(player.Pos.X, Math.Max(player.Pos.Y, frame.CloudLevel), player.Pos.Z));
+                    windX = localWind.X;
+                    windZ = localWind.Z;
+                }
+                (orderedWind.X, orderedWind.Y) = ComputeRainSlant(windX, windZ);
                 nextOrderedWindSample = capi.ElapsedMilliseconds + 250;
             }
             bool skipGroups = ShouldUseWeatherGroupSkipping(field);

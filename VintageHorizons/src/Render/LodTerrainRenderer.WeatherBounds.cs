@@ -73,6 +73,8 @@ public partial class LodTerrainRenderer
             bounds.Uniform("rainOrigin", rainOriginXZ);
             bounds.Uniform("cloudTileBlocks", frame.TileSize);
             bounds.Uniform("rainTileBlocks", (float)FarRainTable.TileBlocks);
+            bounds.Uniform("cloudLevel", frame.CloudLevel);
+            bounds.Uniform("windSlant", orderedWind);
             bounds.Uniform("hasWeather", hasWeather ? 1 : 0);
             bounds.BindTexture2D("cloudMap", frame.TextureId, 0);
             bounds.BindTexture2D("rainTable", hasWeather ? rainTableTexture : frame.TextureId, 1);

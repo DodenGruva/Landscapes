@@ -29,6 +29,7 @@ public static class FarRainChecks
         GroundSamplerWiring(c);
         WeatherGroundWiring(c);
         RainFoldLookup(c);
+        WindSlant(c);
         OrderedOitHook(c);
         PrecipitationModes(c);
     }
@@ -162,6 +163,23 @@ public static class FarRainChecks
         c.Eq("CA8A736BEB1B5A3B5F24AC40274B241DB0939B3B71DD4A6CA6B75D49EF482E27",
             Convert.ToHexString(SHA256.HashData(MemoryMarshal.AsBytes(folds.AsSpan()))),
             "the upload reproduces the old shader hash for every lattice point in GL texture order");
+    }
+
+    static void WindSlant(Check c)
+    {
+        var calm = LodTerrainRenderer.ComputeRainSlant(0, 0);
+        c.True(calm.X > 0.1f && calm.Z == 0f, "calm air keeps a subtle prevailing lean rather than vertical columns");
+
+        var breeze = LodTerrainRenderer.ComputeRainSlant(0.3, 0);
+        var storm = LodTerrainRenderer.ComputeRainSlant(0.8, 0);
+        var gale = LodTerrainRenderer.ComputeRainSlant(5.0, 0);
+        c.True(breeze.X > calm.X && storm.X > breeze.X && gale.X >= storm.X,
+            "stronger wind leans the rain further downwind");
+        c.True(gale.X <= 0.451f, "gale wind slant is capped so curtains stay grounded");
+
+        var diagonal = LodTerrainRenderer.ComputeRainSlant(-0.3, 0.4);
+        c.True(diagonal.X < 0f && diagonal.Z > 0f, "slant follows arbitrary horizontal wind direction");
+        c.Near(diagonal.X / diagonal.Z, -0.75, 1e-5, "slant preserves the wind vector's heading");
     }
 
     static void ShaderWiring(Check c)
@@ -325,7 +343,7 @@ public static class FarRainChecks
             string[] uniforms = pass switch
             {
                 "lodweatherbounds" => ["cloudMap", "rainTable", "groupBounds", "cloudOrigin", "rainOrigin",
-                    "cloudTileBlocks", "rainTileBlocks", "hasWeather", "reduceBounds"],
+                    "cloudTileBlocks", "rainTileBlocks", "cloudLevel", "windSlant", "hasWeather", "reduceBounds"],
                 "lodprecipitationvolume" or "lodprecipitationclouds" => ["weatherGroups", "weatherBounds"],
                 _ => ["weatherBounds"],
             };

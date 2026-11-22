@@ -2,7 +2,7 @@
   "type": "code",
   "modid": "dodenslandscapes",
   "name": "Doden's Landscapes",
-  "version": "0.5.3-dev.66",
+  "version": "0.5.3-dev.67",
   "side": "Universal",
   "requiredOnClient": false,
   "requiredOnServer": false,
