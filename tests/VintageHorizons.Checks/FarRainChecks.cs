@@ -158,11 +158,22 @@ public static class FarRainChecks
 
     static void RainFoldLookup(Check c)
     {
-        ushort[] folds = LodTerrainRenderer.MakeRainFoldNoise();
-        c.Eq(64 * 32 * 64, folds.Length, "rain uses one repeating 256 KiB lattice");
-        c.Eq("CA8A736BEB1B5A3B5F24AC40274B241DB0939B3B71DD4A6CA6B75D49EF482E27",
-            Convert.ToHexString(SHA256.HashData(MemoryMarshal.AsBytes(folds.AsSpan()))),
-            "the upload reproduces the old shader hash for every lattice point in GL texture order");
+        byte[] noise = LodTerrainRenderer.MakeRainCurtainNoise();
+        int expected = LodTerrainRenderer.RainCurtainWidth * LodTerrainRenderer.RainCurtainHeight
+            * LodTerrainRenderer.RainCurtainDepth * 4;
+        c.Eq(expected, noise.Length, "rain curtain noise uses one pre-baked 128x32x128 RGBA8 volume");
+        byte[] again = LodTerrainRenderer.MakeRainCurtainNoise();
+        c.True(noise.AsSpan().SequenceEqual(again), "rain curtain noise generation is deterministic");
+        int minR = 255, maxR = 0, minG = 255, maxG = 0, minB = 255, maxB = 0, minA = 255, maxA = 0;
+        for (int i = 0; i < noise.Length; i += 4)
+        {
+            if (noise[i] < minR) minR = noise[i]; if (noise[i] > maxR) maxR = noise[i];
+            if (noise[i + 1] < minG) minG = noise[i + 1]; if (noise[i + 1] > maxG) maxG = noise[i + 1];
+            if (noise[i + 2] < minB) minB = noise[i + 2]; if (noise[i + 2] > maxB) maxB = noise[i + 2];
+            if (noise[i + 3] < minA) minA = noise[i + 3]; if (noise[i + 3] > maxA) maxA = noise[i + 3];
+        }
+        c.True(maxR - minR > 100 && maxG - minG > 160 && maxB - minB > 180 && maxA - minA > 160,
+            "all four baked curtain channels span wide organic contrast ranges");
     }
 
     static void WindSlant(Check c)
@@ -332,8 +343,8 @@ public static class FarRainChecks
             "each weather program resolves its own linked sampler location on shader reload");
 
         string shaders = Path.Combine(mod, "assets", "dodenslandscapes", "shaders");
-        foreach (string pass in new[] { "lodweatherbounds", "lodprecipitationvolume", "lodprecipitationdirect",
-                     "lodprecipitationclouds" })
+        foreach (string pass in new[] { "lodweatherbounds", "lodweatherresolve", "lodprecipitationvolume",
+                     "lodprecipitationdirect", "lodprecipitationclouds" })
         {
             string shader = File.ReadAllText(Path.Combine(shaders, pass + ".fsh"))
                 .Replace("#include lodprecipitationbody.fsh", File.ReadAllText(Path.Combine(mod,
@@ -344,6 +355,9 @@ public static class FarRainChecks
             {
                 "lodweatherbounds" => ["cloudMap", "rainTable", "groupBounds", "cloudOrigin", "rainOrigin",
                     "cloudTileBlocks", "rainTileBlocks", "cloudLevel", "windSlant", "hasWeather", "reduceBounds"],
+                "lodweatherresolve" => ["sceneDepth", "liquidDepth", "weatherBounds", "halfNear", "halfMiddle",
+                    "halfFar", "halfDepth", "invProjection", "invView", "cameraY", "cloudTileBlocks", "cloudLevel",
+                    "precipitationPlayerOffset"],
                 "lodprecipitationvolume" or "lodprecipitationclouds" => ["weatherGroups", "weatherBounds"],
                 _ => ["weatherBounds"],
             };

@@ -19,7 +19,7 @@ public partial class LodTerrainRenderer
     static MethodInfo? orderedWeatherTarget;
 
     IShaderProgram? orderedWeatherProgram, cloudsOnlyProgram;
-    IShaderProgram? skippingWeatherProgram, verifiedWeatherProgram;
+    IShaderProgram? skippingWeatherProgram, weatherResolveProgram, verifiedWeatherProgram;
     int skippingGroundSampler = -1;
     string orderedWeatherStatus = "waiting for the first volumetric cloud pass";
     bool orderedWeatherFailed;
@@ -104,7 +104,8 @@ public partial class LodTerrainRenderer
         if (orderedWeatherProgram is IDisposable disposable) disposable.Dispose();
         (cloudsOnlyProgram as IDisposable)?.Dispose();
         (skippingWeatherProgram as IDisposable)?.Dispose();
-        skippingWeatherProgram = verifiedWeatherProgram = null;
+        (weatherResolveProgram as IDisposable)?.Dispose();
+        skippingWeatherProgram = weatherResolveProgram = verifiedWeatherProgram = null;
         orderedWeatherProgram = cloudsOnlyProgram = null;
         ReleaseWeatherBounds();
         if (rainFoldNoiseTexture != 0) GL.DeleteTexture(rainFoldNoiseTexture);
@@ -126,8 +127,10 @@ public partial class LodTerrainRenderer
         if (orderedWeatherProgram is IDisposable disposable) disposable.Dispose();
         (cloudsOnlyProgram as IDisposable)?.Dispose();
         (skippingWeatherProgram as IDisposable)?.Dispose();
+        (weatherResolveProgram as IDisposable)?.Dispose();
         orderedWeatherProgram = NewTaaProgram("lodprecipitationdirect");
         skippingWeatherProgram = NewTaaProgram("lodprecipitationvolume");
+        weatherResolveProgram = NewTaaProgram("lodweatherresolve");
         cloudsOnlyProgram = NewTaaProgram("lodprecipitationclouds");
         orderedWeatherFailed = false;
         verifiedWeatherFramebuffer = 0;
@@ -138,7 +141,7 @@ public partial class LodTerrainRenderer
         skippingRainFoldSampler = RainFoldNoiseSampler(skippingWeatherProgram);
         if (orderedGroundSampler >= 0 && skippingGroundSampler >= 0
             && orderedRainFoldSampler >= 0 && skippingRainFoldSampler >= 0
-            && cloudsOnlyProgram.Compile() && LoadWeatherBounds()) return;
+            && weatherResolveProgram.Compile() && cloudsOnlyProgram.Compile() && LoadWeatherBounds()) return;
         orderedWeatherStatus = "shader setup failed, using the game's clouds";
         orderedWeatherFailed = true;
         capi.Logger.Warning("[Landscapes] the ordered weather shaders could not initialize.");
@@ -215,15 +218,19 @@ public partial class LodTerrainRenderer
                 : skipGroups ? skippingWeatherProgram : orderedWeatherProgram;
             if (program is not { LoadError: false, Disposed: false } shader)
                 return false;
-            if (target.FboId != verifiedWeatherFramebuffer || !ReferenceEquals(shader, verifiedWeatherProgram))
+            IShaderProgram? resolveShader = field != null ? weatherResolveProgram : null;
+            if (field != null && resolveShader is not { LoadError: false, Disposed: false })
+                return false;
+            IShaderProgram drawShader = resolveShader ?? shader;
+            if (target.FboId != verifiedWeatherFramebuffer || !ReferenceEquals(drawShader, verifiedWeatherProgram))
             {
-                if (shader is not ShaderProgramBase native || GL.GetFragDataLocation(native.ProgramId, "volumeFar") != 5
+                if (drawShader is not ShaderProgramBase native || GL.GetFragDataLocation(native.ProgramId, "volumeFar") != 5
                     || !HasOrderedWeatherAttachments())
                     throw new InvalidOperationException("the game's six-output transparency layout is unavailable");
                 verifiedWeatherFramebuffer = target.FboId;
-                verifiedWeatherProgram = shader;
+                verifiedWeatherProgram = drawShader;
             }
-            DrawOrderedWeather(shader, primary, liquid, frame, field, camera, player, skipGroups,
+            DrawOrderedWeather(shader, resolveShader, primary, liquid, frame, field, camera, player, skipGroups,
                 attachedDepth == primary.DepthTextureId, ref submitted);
             orderedWeatherStatus = field == null ? "drawing clouds" : "drawing clouds and precipitation at half resolution";
             if (skipGroups)
@@ -248,7 +255,8 @@ public partial class LodTerrainRenderer
         return true;
     }
 
-    void DrawOrderedWeather(IShaderProgram shader, FrameBufferRef primary, FrameBufferRef liquid,
+    void DrawOrderedWeather(IShaderProgram shader, IShaderProgram? resolveShader,
+        FrameBufferRef primary, FrameBufferRef liquid,
         FarCloudShadows.Frame frame, FarRainTable.Result? field, Vec3d camera,
         EntityPlayer player, bool skipGroups,
         bool detachSceneDepth, ref bool submitted)
@@ -333,11 +341,22 @@ public partial class LodTerrainRenderer
                 BindPrecipitationHandoff(shader, camera, player);
 
                 var profile = OrderedWeatherCapturePart("dl:weather half trace");
-                try { TraceOrderedWeatherHalf(shader, primary.Width, primary.Height, frame.TextureId, saved.DrawFramebuffer); }
+                try { TraceOrderedWeatherHalf(shader, primary.Width, primary.Height, saved.DrawFramebuffer); }
                 finally { profile.Leave(); }
-                shader.Uniform("traceMode", 2);
+                shader.Stop();
+
+                resolveShader!.Use();
+                resolveShader.UniformMatrix("invProjection", rainInvProjection);
+                resolveShader.UniformMatrix("invView", rainInvView);
+                resolveShader.Uniform("cameraY", (float)camera.Y);
+                resolveShader.Uniform("cloudTileBlocks", frame.TileSize);
+                resolveShader.Uniform("cloudLevel", frame.CloudLevel);
+                BindPrecipitationHandoff(resolveShader, camera, player);
+                resolveShader.BindTexture2D("sceneDepth", primary.DepthTextureId, 0);
+                resolveShader.BindTexture2D("liquidDepth", liquid.DepthTextureId, 1);
+                resolveShader.BindTexture2D("weatherBounds", weatherBoundsTexture, WeatherBoundsUnit);
                 for (int i = 0; i < halfWeatherTextures.Length; i++)
-                    shader.BindTexture2D(HalfWeatherSamplers[i], halfWeatherTextures[i], 5 + i);
+                    resolveShader.BindTexture2D(HalfWeatherSamplers[i], halfWeatherTextures[i], 5 + i);
             }
 
             // The engine also attaches primary depth to this framebuffer. Avoid sampling an
@@ -360,6 +379,7 @@ public partial class LodTerrainRenderer
         finally
         {
             if (ShaderProgramBase.CurrentShaderProgram == shader) shader.Stop();
+            else if (resolveShader != null && ShaderProgramBase.CurrentShaderProgram == resolveShader) resolveShader.Stop();
             if (depthDetached)
                 GL.FramebufferTexture2D(FramebufferTarget.DrawFramebuffer, FramebufferAttachment.DepthAttachment,
                     TextureTarget.Texture2D, primary.DepthTextureId, 0);
@@ -392,7 +412,7 @@ public partial class LodTerrainRenderer
     static LodHitchMarks.Scope OrderedWeatherCapturePart(string part) =>
         LodFrameCapture.IsRecording ? LodHitchMarks.EnterPart("dl:weather setup", part) : default;
 
-    void TraceOrderedWeatherHalf(IShaderProgram shader, int width, int height, int safeTexture, int engineFramebuffer)
+    void TraceOrderedWeatherHalf(IShaderProgram shader, int width, int height, int engineFramebuffer)
     {
         GL.GetInteger(GetPName.Viewport, rainViewport);
         bool scissor = GL.IsEnabled(EnableCap.ScissorTest);
@@ -407,8 +427,6 @@ public partial class LodTerrainRenderer
             if (scissor) GL.Disable(EnableCap.ScissorTest);
             GL.Viewport(0, 0, halfWidth, halfHeight);
             shader.Uniform("traceMode", 1);
-            for (int i = 0; i < halfWeatherTextures.Length; i++)
-                shader.BindTexture2D(HalfWeatherSamplers[i], safeTexture, 5 + i);
             GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
             ErrorCode error = GL.GetError();
             if (error != ErrorCode.NoError) throw new InvalidOperationException("half-resolution cloud draw: " + error);

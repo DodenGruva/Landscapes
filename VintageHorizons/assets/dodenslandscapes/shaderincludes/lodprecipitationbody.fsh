@@ -42,11 +42,7 @@ layout(location = 5) out vec4 volumeFar;
 vec4 volumeBins[3];
 vec4 outVolume;
 #if VH_CLOUDS_ONLY == 0
-uniform int traceMode; // 0 full resolution, 1 trace to half resolution, 2 resolve
-uniform sampler2D halfNear;
-uniform sampler2D halfMiddle;
-uniform sampler2D halfFar;
-uniform sampler2D halfDepth;
+uniform int traceMode; // 0 full resolution, 1 trace to half resolution
 float viewStop;
 #endif
 #else
@@ -108,18 +104,6 @@ bool insideGrid(GridWalk walk, ivec2 size)
     return all(greaterThanEqual(walk.cell, ivec2(0))) && all(lessThan(walk.cell, size));
 }
 
-#if VH_CLOUDS_ONLY == 0
-// The 3D texture stores the 16-bit lattice hash values (64x32x64 repeating).
-// Keep XZ scales as powers of two dividing 8192 so world-space wrapping stays seamless.
-float sampleFoldNoise(vec3 p, vec3 scale)
-{
-    vec3 q = p / scale;
-    vec3 f = smoothstep(vec3(0.0), vec3(1.0), fract(q));
-    vec3 uvw = (floor(q) + f + 0.5) / vec3(64.0, 32.0, 64.0);
-    return textureLod(rainFoldNoise, uvw, 0.0).r;
-}
-#endif
-
 void composite(inout vec4 result, vec3 colour, float opticalDepth, float distance)
 {
     float alpha = 1.0 - exp(-opticalDepth);
@@ -144,18 +128,23 @@ vec2 measureCloud(float from, float to, float rayY, float opacity, float base, f
 // Integrate falling precipitation across [from, to] on a deterministic quadratic distance lattice
 // T(k) = 18*k + 0.65*k^2 (18.7 m near -> ~95 m at 3 km, covering 5 km in <= 76 steps).
 // Snapping to a fixed ray-distance lattice keeps samples identical across cloud or group splits.
+// The mipmapped 3D rainFoldNoise volume tiles every 512 blocks: R = multi-octave edge noise,
+// G = multi-octave rain curtain, B = fine vertical ribbons, A = 64-block billow noise.
 void marchFallSpan(inout vec4 result, float from, float to, vec3 ray,
     vec2 invRainSpan, ivec2 cloudSize, inout GroundWalk ground, vec2 localInterval)
 {
-    if (precipitationDensity <= 0.0 || to <= from || result.a >= 0.985) return;
+    if (precipitationDensity <= 0.0 || to <= from || result.a >= 0.965) return;
+    ivec2 lastCloudCell = ivec2(-1);
+    float cachedBase = cloudLevel;
+    vec3 cachedLit = vec3(0.0);
     float spanFrom = from;
-    for (int spanIdx = 0; spanIdx < 32 && spanFrom < to && result.a < 0.985; spanIdx++)
+    for (int spanIdx = 0; spanIdx < 32 && spanFrom < to && result.a < 0.965; spanIdx++)
     {
         float spanEnd;
         if (!nextDistantPrecipitationSpan(ground, ray.xz, localInterval, to, spanFrom, spanEnd)) break;
         float k = max(0.0, floor((-18.0 + sqrt(324.0 + 2.6 * spanFrom)) / 1.3));
         float t0 = 18.0 * k + 0.65 * k * k;
-        for (int s = 0; s < 84 && t0 < spanEnd && result.a < 0.985; s++)
+        for (int s = 0; s < 84 && t0 < spanEnd && result.a < 0.965; s++)
         {
             float k1 = k + 1.0;
             float t1 = 18.0 * k1 + 0.65 * k1 * k1;
@@ -179,8 +168,15 @@ void marchFallSpan(inout vec4 result, float from, float to, vec3 ray,
             if (wetCover <= 1e-4) continue;
 
             ivec2 cloudCell = clamp(ivec2(floor((point.xz - cloudOrigin) / cloudTileBlocks)), ivec2(0), cloudSize - 1);
-            float base = cloudLevel + texelFetch(cloudMap, cloudCell, 0).b * cloudTileBlocks;
-            float below = base - worldY;
+            if (any(notEqual(cloudCell, lastCloudCell)))
+            {
+                lastCloudCell = cloudCell;
+                cachedBase = cloudLevel + texelFetch(cloudMap, cloudCell, 0).b * cloudTileBlocks;
+                vec3 litCloud = texelFetch(cloudColour, cloudCell, 0).rgb;
+                vec3 neutral = vec3(dot(litCloud, vec3(0.299, 0.587, 0.114)));
+                cachedLit = mix(litCloud, neutral, 0.55);
+            }
+            float below = cachedBase - worldY;
             if (below <= 0.0) continue;
 
             vec2 fromPlayer = point.xz - precipitationPlayerOffset;
@@ -192,30 +188,19 @@ void marchFallSpan(inout vec4 result, float from, float to, vec3 ray,
             vec3 slantedWorld = vec3(slantedXZ.x + cameraNoiseXZ.x, worldY, slantedXZ.y + cameraNoiseXZ.y);
             bool onEdge = wetCover < 0.999;
 
-            // Sample only the noise octaves resolved at this distance and needed by edge or rain.
-            float broad = 0.5;
-            float wisps = 0.5;
-            float ribbons = 0.5;
-            float edgeNoise = 0.5;
+            float lod = clamp(log2(max(1.0, distance * 0.0020)), 0.0, 3.5);
+            vec4 n = vec4(0.5);
             float edgeMask = 1.0;
 
             if (onEdge || typeW.x > 0.0)
             {
-                broad = sampleFoldNoise(slantedWorld, vec3(128.0, 160.0, 128.0));
-                float wispDetail = 1.0 - smoothstep(1400.0, 2200.0, distance);
-                if (wispDetail > 0.0)
-                    wisps = mix(0.5, sampleFoldNoise(slantedWorld + vec3(317.0, 113.0, 521.0), vec3(32.0, 96.0, 32.0)), wispDetail);
-                float ribbonDetail = 1.0 - smoothstep(650.0, 1250.0, distance);
-                if (ribbonDetail > 0.0)
-                    ribbons = mix(0.5, sampleFoldNoise(slantedWorld + vec3(733.0, 41.0, 197.0), vec3(16.0, 128.0, 16.0)), ribbonDetail);
-                edgeNoise = broad * 0.50 + wisps * 0.34 + ribbons * 0.16;
-
+                n = textureLod(rainFoldNoise, slantedWorld * (1.0 / 512.0), lod);
                 if (onEdge)
                 {
                     // Deep inside a storm (wetCover == 1), edgeMask stays 1. Across the 50-block edge
                     // belt, multi-scale wisps carve irregular bays and protruding feathery curtains.
                     float fray = mix(0.52, 0.72, smoothstep(10.0, 175.0, below));
-                    float edgeStart = (1.0 - edgeNoise) * fray;
+                    float edgeStart = (1.0 - n.r) * fray;
                     float edgeRamp = smoothstep(edgeStart, min(1.0, edgeStart + 0.44), wetCover);
                     edgeMask = edgeRamp * mix(edgeRamp, 1.0, 0.60);
                     if (edgeMask <= 0.0) continue;
@@ -223,30 +208,21 @@ void marchFallSpan(inout vec4 result, float from, float to, vec3 ray,
             }
 
             // Soft cloud-base emergence avoids flat horizontal ceiling cuts; rain still thins gently below.
-            float topFade = smoothstep(0.0, 12.0 + 12.0 * (1.0 - edgeNoise), below);
+            float topFade = smoothstep(0.0, 12.0 + 12.0 * (1.0 - n.r), below);
             float underside = mix(0.20, 1.0, topFade) * smoothstep(0.0, 4.0, below)
                 * mix(1.0, 0.66, smoothstep(40.0, 200.0, below));
             if (underside <= 0.0) continue;
 
-            vec3 litCloud = texelFetch(cloudColour, cloudCell, 0).rgb;
-            vec3 neutral = vec3(dot(litCloud, vec3(0.299, 0.587, 0.114)));
-            vec3 lit = mix(litCloud, neutral, 0.55);
-
             float amount = w.a / wetCover;
             float strength = pow(amount, 0.72) * precipitationDensity;
-            float detail = 1.0 - smoothstep(230.0, 750.0, distance);
 
             float extinction = 0.0;
             vec3 colourSum = vec3(0.0);
 
             if (typeW.x > 0.0)
             {
-                float curtain = smoothstep(0.14, 0.86,
-                    broad * 0.45 + smoothstep(0.20, 0.82, wisps) * 0.35 + smoothstep(0.28, 0.80, ribbons) * 0.20);
-                float streak = detail > 0.0 ? smoothstep(0.42, 0.82,
-                    sampleFoldNoise(slantedWorld + vec3(0.0, fallSeconds * 48.0, 0.0), vec3(8.0, 64.0, 8.0))) : 0.0;
-                float e = 0.0048 * mix(0.12, 1.0, curtain) * mix(1.0, 0.7 + 0.8 * streak, detail) * typeW.x;
-                vec3 c = lit * rainTone * mix(0.92, 1.08, ribbons) * mix(1.0, 1.35, detail * streak);
+                float e = 0.0048 * mix(0.12, 1.0, n.g) * typeW.x;
+                vec3 c = cachedLit * rainTone * mix(0.92, 1.08, n.b);
                 extinction += e;
                 colourSum += c * e;
             }
@@ -255,18 +231,19 @@ void marchFallSpan(inout vec4 result, float from, float to, vec3 ray,
                 vec3 snowWorld = vec3(point.x + cameraNoiseXZ.x - windSlant.x * (cloudLevel - worldY) * 2.0,
                                       worldY + fallSeconds * 6.0,
                                       point.z + cameraNoiseXZ.y - windSlant.y * (cloudLevel - worldY) * 2.0);
-                float billow = sampleFoldNoise(snowWorld, vec3(64.0, 64.0, 64.0));
+                float billow = textureLod(rainFoldNoise, snowWorld * (1.0 / 512.0), lod).a;
                 float e = 0.0038 * (0.43 + 0.49 * billow) * typeW.y;
-                vec3 c = lit * (0.85 + 0.15 * billow);
+                vec3 c = cachedLit * (0.85 + 0.15 * billow);
                 extinction += e;
                 colourSum += c * e;
             }
             if (typeW.z > 0.0)
             {
                 vec3 hailWorld = slantedWorld + vec3(0.0, fallSeconds * 30.0, 0.0);
-                float pockets = smoothstep(0.30, 0.75, sampleFoldNoise(hailWorld, vec3(32.0, 64.0, 32.0)));
+                float pockets = smoothstep(0.30, 0.75,
+                    textureLod(rainFoldNoise, hailWorld * vec3(1.0 / 256.0, 1.0 / 512.0, 1.0 / 256.0), lod).a);
                 float e = 0.0021 * (0.28 + 0.76 * pockets) * typeW.z;
-                vec3 c = lit * (0.58 + 0.18 * pockets);
+                vec3 c = cachedLit * (0.58 + 0.18 * pockets);
                 extinction += e;
                 colourSum += c * e;
             }
@@ -435,7 +412,7 @@ void traceVolume(vec4 viewEnd)
                 }
                 vec3 litCloud = texelFetch(cloudColour, clouds.cell, 0).rgb;
                 if (ray.y < 0.0) composite(outVolume, litCloud, layer.x, layer.y);
-                if (cellFall && outVolume.a < 0.985)
+                if (cellFall && outVolume.a < 0.965)
                     marchFallSpan(outVolume, f0, f1, ray, invRainSpan, cloudSize, ground, localInterval);
                 if (ray.y >= 0.0 && outVolume.a < 0.995) composite(outVolume, litCloud, layer.x, layer.y);
             }
@@ -457,76 +434,10 @@ void traceVolume(vec4 viewEnd)
         from = end;
     }
 #if VH_CLOUDS_ONLY == 0
-    if (pendingFrom >= 0.0 && outVolume.a < 0.985)
+    if (pendingFrom >= 0.0 && outVolume.a < 0.965)
         marchFallSpan(outVolume, pendingFrom, pendingTo, ray, invRainSpan, cloudSize, ground, localInterval);
 #endif
 }
-
-#if USEOIT > 0 && VH_CLOUDS_ONLY == 0
-bool resolveHalf(ivec2 fullPixel, vec4 viewEnd)
-{
-    ivec2 size = textureSize(halfDepth, 0);
-    ivec2 anchor = fullPixel / 2;
-    ivec2 odd = fullPixel & ivec2(1);
-    float fullStop = abs(viewEnd.z) / max(abs(viewEnd.w), 1e-7);
-    vec4 blended[3] = vec4[3](vec4(0.0), vec4(0.0), vec4(0.0));
-    vec4 first[3];
-    int matched = 0;
-    bool allEmpty = true;
-    float maxTapStop = 0.0;
-
-    for (int corner = 0; corner < 4; corner++)
-    {
-        ivec2 offset = ivec2(corner & 1, corner >> 1);
-        if (any(greaterThan(offset, odd))) continue;
-        ivec2 tap = min(anchor + offset, size - 1);
-        float stop = texelFetch(halfDepth, tap, 0).r;
-        maxTapStop = max(maxTapStop, stop);
-        vec4 v0 = texelFetch(halfNear, tap, 0);
-        vec4 v1 = texelFetch(halfMiddle, tap, 0);
-        vec4 v2 = texelFetch(halfFar, tap, 0);
-        if (v0.a > 0.0005 || v1.a > 0.0005 || v2.a > 0.0005) allEmpty = false;
-
-        // Only blend half-resolution taps on the same side of any depth silhouette;
-        // 1-pixel ridges or gaps with no depth-matching tap fall through to a full trace.
-        if (abs(fullStop - stop) <= max(1.5, min(fullStop, stop) * 0.035))
-        {
-            if (matched == 0)
-            {
-                first[0] = v0;
-                first[1] = v1;
-                first[2] = v2;
-            }
-            else
-            {
-                // Preserve sharp boundaries between cloud bodies even against uninterrupted sky.
-                if ((v0.a <= 0.001) != (first[0].a <= 0.001) || any(greaterThan(abs(v0 - first[0]), vec4(0.065)))
-                    || (v1.a <= 0.001) != (first[1].a <= 0.001) || any(greaterThan(abs(v1 - first[1]), vec4(0.065)))
-                    || (v2.a <= 0.001) != (first[2].a <= 0.001) || any(greaterThan(abs(v2 - first[2]), vec4(0.065))))
-                    return false;
-            }
-            blended[0] += v0;
-            blended[1] += v1;
-            blended[2] += v2;
-            matched++;
-        }
-    }
-
-    // If every surrounding half-res tap saw clear air at least as far as this pixel,
-    // a depth discontinuity (e.g. foliage or terrain edge) cannot hold clouds or rain.
-    if (allEmpty && fullStop <= maxTapStop + max(1.5, maxTapStop * 0.035))
-    {
-        outVolume.a = 0.0;
-        return true;
-    }
-    if (matched == 0) return false;
-
-    float weight = 1.0 / float(matched);
-    for (int layer = 0; layer < 3; layer++) volumeBins[layer] = blended[layer] * weight;
-    outVolume.a = 1.0 - (1.0 - volumeBins[0].a) * (1.0 - volumeBins[1].a) * (1.0 - volumeBins[2].a);
-    return true;
-}
-#endif
 
 void main()
 {
@@ -535,30 +446,18 @@ void main()
     volumeBins[0] = volumeBins[1] = volumeBins[2] = vec4(0.0);
 #endif
 #if USEOIT > 0 && VH_CLOUDS_ONLY == 0
-    if (traceMode == 2 && ((pixel.x | pixel.y) & 1) == 0)
-    {
-        ivec2 tap = min(pixel / 2, textureSize(halfDepth, 0) - 1);
-        volumeBins[0] = texelFetch(halfNear, tap, 0);
-        volumeBins[1] = texelFetch(halfMiddle, tap, 0);
-        volumeBins[2] = texelFetch(halfFar, tap, 0);
-        outVolume.a = 1.0 - (1.0 - volumeBins[0].a) * (1.0 - volumeBins[1].a) * (1.0 - volumeBins[2].a);
-    }
-    else
-    {
-        if (traceMode == 1) pixel = min(pixel * 2, textureSize(sceneDepth, 0) - 1);
-        vec4 viewEnd = depthPoint(pixel);
-        if (traceMode != 2 || !resolveHalf(pixel, viewEnd)) traceVolume(viewEnd);
-        if (traceMode == 1)
-        {
-            volumeRevealBins = volumeBins[0];
-            volumeReveal = volumeBins[1];
-            volumeGlow = volumeBins[2];
-            volumeNear = vec4(viewStop);
-            return;
-        }
-    }
-#else
+    if (traceMode == 1) pixel = min(pixel * 2, textureSize(sceneDepth, 0) - 1);
+#endif
     traceVolume(depthPoint(pixel));
+#if USEOIT > 0 && VH_CLOUDS_ONLY == 0
+    if (traceMode == 1)
+    {
+        volumeRevealBins = volumeBins[0];
+        volumeReveal = volumeBins[1];
+        volumeGlow = volumeBins[2];
+        volumeNear = vec4(viewStop);
+        return;
+    }
 #endif
 #if USEOIT > 0
     if (outVolume.a <= 0.0) discard;
