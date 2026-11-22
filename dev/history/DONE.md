@@ -2,6 +2,23 @@
 
 > Tier 3: append-only completion history moved out of `dev/TODO.md`. Released player-visible behavior also belongs in `CHANGELOG.md`.
 
+## 2026-11-21 — Forest Z-prepass, bare-earth peak Horizon Mountain Shadow Map, and weather-free seam lighting (0.5.3-dev.56–dev.61)
+
+- Added a packed opaque LOD Z-prepass (`lodterrainpackeddepth`, dev.56; forest ~140 -> ~175 FPS), post-Early-Z climate/tint
+  shading, and outer-L0 foliage thinning (dev.57, decision 98; owner: "Performance seems really good.").
+- Replaced drifting camera-relative coarse step phases with a fixed 12-step geometric ladder and removed the camera-rotating
+  `vhVanillaShadowMatrix` gate on the 3D-map path (dev.58, G375; owner: "Shadows no longer turn and rotate with the camera.").
+- Added the pre-baked 1-tap `1024x1024` bare-earth peak Horizon Mountain Shadow Map (`lodhorizonshadow`, unit `26` / vanilla
+  unit `15`, `0.205 ms/build`, `0 ms` steady frames), bare-earth `8x8` maximum solid terrain heights excluding leaves,
+  plants, bushes, and grown tree trunks (`treeFellingGroupCode`), and near-vanilla 3D depth-skip `vhSkipZ` (dev.59–dev.60,
+  decision 99, G376–G377; owner: "Excellent! Much better.").
+- Unified weather lighting across patched vanilla world shaders and cached LOD terrain under per-pixel cloud shadows by
+  stripping global `"weather"` ambient darkening (`WeatherFreeAmbient`) and rain-collapsed `DropShadowIntensity`
+  (`SteadyShadowIntensity`) at the seam while fading vanilla shadows per pixel by `(1 - vhSunCloudBlocked)` (dev.61,
+  decision 100, G378; unplayed).
+- [Session 132](../sessions/SESSION_132.md) records the design, live findings, and verification; dev.61 rain-edge check and
+  low-sun / NVIDIA / hitch-log checks remain in [TODO](../TODO.md).
+
 ## 2026-11-21 — Unified world-shader shadows and cached 3D LOD shadow map (0.5.3-dev.52–dev.55)
 
 - Retired the opaque-0.375 full-screen shadow overlay (`lodvanillashadow.*`) and injected distant hill, outer 3D, and

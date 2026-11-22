@@ -29,6 +29,22 @@ first.
 - Cached terrain and outer vanilla terrain now use a cached, world-texel-snapped 2048x2048 3D sun-space shadow map
   rendered directly from the packed GPU terrain geometry, replacing the inaccurate 2-block tree-blob height map in normal
   play with real 3D tree, cliff, and building shadows.
+- Dense-forest LOD performance improved substantially with a packed opaque Z-prepass, post-Early-Z climate/tint shading,
+  and outer-L0 foliage thinning.
+- Distant mountain shadows now use a pre-baked 1-tap 1024x1024 bare-earth peak Horizon Mountain Shadow Map (out to 2.56 km)
+  plus near-vanilla 3D depth-skip, keeping sharp alpine peaks and long mountain shadows seamless from the player's feet to
+  the horizon while keeping trees and bushes strictly in the near shadow passes.
+- When Far Clouds per-pixel cloud shadows are active, stepping into a localized vanilla rain shower no longer darkens
+  neighboring sunlit valleys or washes out mountain and tree shadows across the vanilla/LOD handoff: cloud shadows darken
+  only the ground actually under clouds and fade direct sun shadows per pixel beneath them.
+
+## [0.5.3-dev.61] - 2026-11-21
+
+Private test checkpoint adding a packed opaque LOD Z-prepass and forest foliage optimizations (dev.56–dev.57), fixing
+coarse-shadow phase ribbons and camera-rotating cutoffs (dev.58), introducing the pre-baked 1-tap 1024x1024 bare-earth peak
+Horizon Mountain Shadow Map and near-vanilla 3D depth-skip (dev.59–dev.60, owner: "Excellent! Much better."), and unifying
+weather-free seam ambient and steady sun/moon shadow intensity across patched vanilla world shaders and cached LOD terrain
+under per-pixel cloud shadows (dev.61, unplayed). [Session 132](dev/sessions/SESSION_132.md)
 
 ## [0.5.3-dev.55] - 2026-11-21
 

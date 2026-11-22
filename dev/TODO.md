@@ -4,10 +4,13 @@
 
 ## Start here
 
-Read [Session 131](sessions/SESSION_131.md) for **0.5.3-dev.55** (`cabdb7a`), the latest local test build: unified
-distant hill, outer 3D, and projected cloud shadows inside Vintage Story's seven world shaders (decision 96), a cached
-`2048x2048` 3D LOD shadow map replacing 2-block tree blobs (decision 97), sampler-unit isolation (`dev.54`, owner: "It all
-looks great!"), and dense-forest GPU + `vh:prepare` optimizations (`dev.55`, unplayed).
+Read [Session 132](sessions/SESSION_132.md) for **0.5.3-dev.61** (`374cbde`), the latest local test build: packed opaque
+LOD Z-prepass and dense-forest foliage optimizations (`dev.56`–`dev.57`, decision 98), fixed coarse step rungs (`dev.58`),
+pre-baked 1-tap `1024x1024` bare-earth peak Horizon Mountain Shadow Map + near-vanilla 3D depth-skip (`dev.59`–`dev.60`,
+decision 99; owner: "Excellent! Much better."), and weather-free vanilla/LOD seam lighting with steady shadow intensity under
+per-pixel cloud shadows (`dev.61`, decision 100, unplayed).
+[Session 131](sessions/SESSION_131.md) covers unified vanilla world-shader shadows (decision 96), the cached `2048x2048` 3D
+LOD shadow map (decision 97), and sampler-unit isolation (`dev.52`–`dev.55`).
 [Session 130](sessions/SESSION_130.md) covers ground under far weather (decision 94) and the water handoff fix (decision 95).
 [Session 129](sessions/SESSION_129.md) covers dev.42's cloud shadow projection and ridge benchmark.
 The [weather plan](plans/PLAN_CLOUD_AND_RAIN_OVERHAUL.md) tracks the remaining acceptance work. Earlier context
@@ -40,16 +43,18 @@ fast tier passes (27,056 assertions at 0.5.2-dev.52). Session 118 built the ModD
 is solved for him by the all-cores garbage collector, an opt-in switch on General (0.4.134, settled
 decision 54), and the game's chunk thread rests when it has nothing to do (0.4.132, settled decision 53).
 
-### Unified world-shader shadows and cached 3D LOD shadow map (Session 131; dev.54 accepted visually, dev.55 unplayed)
+### Unified shadows, Horizon Mountain Shadow Map, and weather-free seam lighting (Session 132; dev.60 accepted visually, dev.61 unplayed)
 
-- **Dense-forest performance on dev.55 (unplayed):** Verify in dense forests that dev.55 recovers the steady-state GPU
-  drop seen on dev.54 (341 FPS / 2.7 ms in plains -> 151 FPS / 7.2 ms in forest) via early alpha-discard on `chunkopaque`,
-  1-tap hardware PCF on LOD leaf sheets, and 9-step coarse marches, and eliminates the `vh:prepare` +4.5 to +15.8 ms 1%
-  low spikes (G373–G374). Check that the L0->L1 shadow-caster transition at 320 blocks and the 512-block box (fade
-  400..480) stay visually clean.
-- **Low sun (sunrise/sunset) across the seam:** Check the handoff from the 3D shadow map to the fine/coarse height maps
-  below `MinSunY` (0.03) and the seam strength blend at sunrise and sunset.
-- **Portability:** Verify patched vanilla world shaders (units 10..14) and the `2048x2048` 3D shadow map on an NVIDIA GPU.
+- **Rain-edge lighting on dev.61 (unplayed):** Fly into and out of a localized vanilla rain shower and confirm neighboring
+  sunlit valleys stay bright, mountain and tree shadows stay crisp outside the rain cloud, ground beneath thick rain clouds
+  darkens cleanly without double-darkening or fake sun shadows, and caves (`blackfogincaves`) plus sunrise/sunset transitions
+  stay natural.
+- **Occasional forest-flight hitches:** Owner noted a few major hitches during dense-forest flight on dev.57; if they still
+  appear on dev.61, capture `.dlhitch` logs to isolate the phase.
+- **Low sun (sunrise/sunset) across the seam:** Check the handoff from the 3D shadow map to the Horizon Mountain Shadow Map
+  below `MinSunY` (0.03) and the sunrise/sunset `steadyWeatherBlend` ramp.
+- **Portability:** Verify patched vanilla world shaders (units 10..15), the packed Z-prepass, the `2048x2048` 3D shadow
+  map, and the `1024x1024` Horizon Mountain Shadow Map on an NVIDIA GPU.
 
 ### Ground under far weather and the water handoff (Session 130)
 

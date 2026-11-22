@@ -6661,3 +6661,65 @@ early alpha-test `discard` right before `getBrightnessFromShadowMap()` inside `c
 `#if NORMALVIEW == 0`, anchored after `void main()` so `fogandlight.fsh`'s own `applyFogAndShadow` helper is never touched).
 
 **Found:** 2026-11-21, dev.54-dev.55, Session 131.
+
+### G375 - Shifting coarse raymarch phase with camera distance creates concentric shadow ribbons; gating 3D shadows by `vhVanillaShadowMatrix` rotates them
+
+**Trigger:** concentric curved shadow bands across sloped terrain and outer mountain shadow cutoffs that rotate when the
+camera turns.
+
+**Trap:** starting the coarse height-map march at `max(12.0, 400.0 - vhBoxDist)` slides every geometric step rung smoothly
+with camera distance so a single slope moves in and out of coarse height samples, and gating the 3D-map coarse branch by
+`vhVanillaShadowMatrix` ties the cutoff to the camera-aligned vanilla shadow frustum.
+
+**Safer action:** use fixed world-anchored step rungs (or a pre-baked world-space horizon map) skipping inner rungs by
+integer step index, and never gate the 3D-map shadow path with `vhVanillaShadowMatrix`.
+
+**Found:** 2026-11-21, dev.57-dev.58, Session 132.
+
+### G376 - Gating 3D LOD shadows by `1 - vhVanillaCov` erases distant mountain shadows at ground level
+
+**Trigger:** a large mountain shadow cast from `80..480` blocks away disappears off the ground when the player descends
+into it.
+
+**Trap:** vanilla's shadow map covers the receiver (`vhVanillaCov == 1`) at ground level even when the mountain peak
+casting the shadow sits far outside vanilla's `ShadowRangeFar`. Multiplying the 3D LOD shadow map by `1 - vhVanillaCov`
+erases those mountain shadows on near vanilla terrain.
+
+**Safer action:** keep the 3D LOD shadow map active on near vanilla terrain and offset its light-space depth comparison by
+`vhSkipZ = mix(0.0012, max(0.0012, vhVanillaCastReach / 1536.0), vhVanillaCov)` so nearby `<80`m casters stay vanilla's
+while `80..480`m mountains cast cleanly down to the player's feet.
+
+**Found:** 2026-11-21, dev.58-dev.59, Session 132.
+
+### G377 - Averaging sharp alpine peaks in `vhShadowHeights` or `lodhorizonshadow` snaps mountain shadows ~100 blocks shorter at the 608m handoff
+
+**Trigger:** crisp twin-peak mountain shadows snap ~100-120 blocks shorter and round into blunt lumps when the peaks move
+past the 3D shadow map's 608-block capture radius.
+
+**Trap:** storing `8x8` cell means (`Highest: false`, leaves included) and sampling them with `textureLod` at `512x512`
+(`16x16` bilinear averaging) plus a `+7.5`-block ramp shaves ~35-45 vertical blocks off narrow spires — ~90-105 blocks of
+missing shadow length at a ~25 deg sun.
+
+**Safer action:** exclude foliage, plants, bushes, snow layers, and naturally grown tree trunks (`treeFellingGroupCode`)
+when building coarse `vhShadowHeights`, store the `8x8` maximum solid bare-earth height (`Highest: true`), and sweep the
+baked Horizon Mountain Shadow Map at matching `1024x1024` resolution with exact `texelFetch` reads and a `+4`-block
+half-cell sun bias.
+
+**Found:** 2026-11-21, dev.59-dev.60, Session 132.
+
+### G378 - Leaving vanilla's `"weather"` ambient and `DropShadowIntensity` active under per-pixel cloud shadows darkens sunlit valleys and washes out mountain shadows in rain
+
+**Trigger:** stepping into a localized vanilla rain shower darkens neighboring sunlit valleys under clear sky and washes
+out mountain shadows across `0..viewDistance + 512` blocks.
+
+**Trap:** Vintage Story approximates rain darkening globally by dimming `rgbaAmbientIn` via its `"weather"` modifier and
+collapsing `DropShadowIntensity` (which removes the `+22.7%` daylight boost and weakens vanilla shadows plus
+`SeamTerrainShadow`) across the entire vanilla draw range and the 512-block LOD steady-light blend.
+
+**Safer action:** whenever per-pixel cloud shadows are active inside patched vanilla world shaders, strip only `"weather"`
+from `ambientColor` (`LodSteadyFogColour.WeatherFreeAmbient`, keeping caves, lightning, desert storms, night, and sunset)
+and replace rain-collapsed `shadowIntensity` with `SteadyShadowIntensity` on both vanilla and the LOD seam, fading vanilla
+shadows per pixel by `(1 - vhSunCloudBlocked)` and letting full per-pixel `FarCloudShadows.Depth` darken only ground
+actually under clouds.
+
+**Found:** 2026-11-21, dev.60-dev.61, Session 132.

@@ -986,6 +986,31 @@ live until the exact replacement persistence revision is acknowledged.
     1-tap hardware bilinear PCF on leaf sheets and >280-block terrain) and outer vanilla terrain. Coarse 8-block height-map
     casters hand off smoothly outside the 3D fade ring; the 2-block fine height map (decision 87) remains only as fallback
     below `MinSunY` (0.03). See [Session 131](sessions/SESSION_131.md).
+98. **Packed opaque LOD Z-prepass and dense-forest foliage thinning** (owner, 2026-11-21; 0.5.3-dev.56-dev.57). Packed
+    opaque LOD terrain runs a depth-only prepass (`lodterrainpackeddepth.vsh/.fsh`) before the color pass, moves climate
+    and tint shading behind Early-Z, and thins outer-L0 foliage passes to eliminate stacked-leaf overdraw in dense forests.
+    See [Session 132](sessions/SESSION_132.md).
+99. **Pre-baked `1024x1024` bare-earth peak Horizon Mountain Shadow Map and near-vanilla 3D depth-skip** (owner,
+    2026-11-21; 0.5.3-dev.58-dev.60). Distant mountain shadows (`48..2,560` blocks when 3D shadows are active, `16..2,560`
+    blocks without) are pre-baked into a `1024x1024` `R16` shadow-ceiling ring (`lodhorizonshadow.vsh/.fsh`,
+    `LodTerrainSamplerLayout.HorizonShadowMap = 26`, vanilla unit `15`) swept via exact `texelFetch` reads (`8`-block
+    1-texel steps to `1,024`m, `16`-block steps to `2,560`m, `+4`-block half-cell sun bias) from `LodShadowHeightField.Coarse`,
+    which stores `8x8` maximum solid bare-earth terrain elevations (`Highest: true`) with foliage, plants, snow layers, and
+    naturally grown tree trunks (`treeFellingGroupCode`) excluded across levels `0-3` (G377). Both cached LOD terrain and
+    patched vanilla world shaders read this map with 1 bilinear fetch (`0 ms` on steady frames; `~0.2 ms` on rare sun/256m/
+    upload rebuilds; fixed 12-step geometric ladder retained as fail-open fallback, G375). On near vanilla terrain, the 3D
+    LOD shadow map stays active with light-space depth-skip `vhSkipZ` so `80..480`m mountains cast cleanly to the player's
+    feet without softening `<80`m vanilla shadows (G376). See [Session 132](sessions/SESSION_132.md).
+100. **Weather-free vanilla/LOD seam lighting under per-pixel cloud shadows** (owner, 2026-11-21; 0.5.3-dev.61). Whenever
+    Far Clouds per-pixel cloud shadows are active inside patched vanilla world shaders, both vanilla world shaders
+    (`VanillaShadowShaderPatcher`) and cached LOD terrain share `LodSteadyFogColour.WeatherFreeAmbient` (omitting only the
+    global `"weather"` modifier while keeping caves, lightning, desert storms, night, sunset, and underwater tint) and
+    `SteadyShadowIntensity` (blended smoothly across sunrise/sunset `sun.Y` `0..0.05` and `DayLightStrength` `0.15..0.25`)
+    for ambient lighting, vanilla shadow maps, `lightDayBoost`, normal floors, water specular, and `SeamTerrainShadow`.
+    Vanilla's own shadows fade per pixel by `(1 - vhSunCloudBlocked)` under clouds, and `effectiveLocalWeatherDim` scales
+    down to `0` so full per-pixel `FarCloudShadows.Depth` darkens only ground actually beneath clouds rather than
+    neighboring sunlit valleys (G378). Falls back cleanly to vanilla's local weather dimming when Far Clouds or unified
+    vanilla shadows are off. See [Session 132](sessions/SESSION_132.md).
 
 ## Concurrency invariants
 
