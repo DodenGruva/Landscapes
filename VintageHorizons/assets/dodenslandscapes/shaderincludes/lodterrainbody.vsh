@@ -186,13 +186,15 @@ void main()
     vec4 vertexColorIn;
     if ((vhGeometry & 0x80000000u) != 0u)
     {
-        vhBlockSlot = int(vhColor & 0x000FFFFFu);
+        vhBlockSlot = int(vhColor & 0x00000FFFu);
         float vhAlpha = float(vhColor >> 24u) / 255.0;
         if (vhFace < 6u)
         {
             // Solid textured quads resolve their averaged albedo from blockTable in the
-            // post-Early-Z fragment pass (dev.57) instead of per hidden vertex.
-            vertexColorIn = vec4(1.0, 1.0, 1.0, vhAlpha);
+            // post-Early-Z fragment pass (dev.57) instead of per hidden vertex. The colour
+            // carries only the water's darkening above the face (LodPackedQuadFormat
+            // .DepthShadeShift, dev.63), which the fragment multiplies into that albedo.
+            vertexColorIn = vec4(vec3(1.0 - float((vhColor >> 12u) & 255u) / 255.0), vhAlpha);
         }
         else
         {

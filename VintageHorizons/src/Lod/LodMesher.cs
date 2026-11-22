@@ -692,7 +692,7 @@ public static class LodMesher
             byte alpha = AlphaFor(self.PaletteFlags[first.Pid],
                 self.PaletteTintSlots[first.Pid], first.SnowCovered);
             int textureSlot = TextureSlotFor(self, first.Pid, step, emitTextureSlots,
-                first.Submerged);
+                first.Submerged, absorption);
 
             for (int i = start; i < end; i++)
             {
@@ -815,7 +815,7 @@ public static class LodMesher
             int color = SubmergedColor(self.WallColor(seg.Pid, xWall), seg.Submerged, absorption);
             byte alpha = AlphaFor(self.PaletteFlags[seg.Pid], self.PaletteTintSlots[seg.Pid]);
             int textureSlot = TextureSlotFor(self, seg.Pid, step, emitTextureSlots,
-                seg.Submerged);
+                seg.Submerged, absorption);
             float fixedCoord = seg.Dir switch
             {
                 W => seg.Fixed * step,
@@ -1667,31 +1667,43 @@ public static class LodMesher
     /// Solid land only. Water and thin cover draw translucent and were never the complaint.
     /// </summary>
     /// <summary>
-    /// The block texture this quad draws inside the blend band, or 0 for none.
+    /// The block texture this quad draws inside the blend band, with the water above it, or 0
+    /// for none.
     ///
-    /// SUBMERGED QUADS TAKE NONE, and that is what makes depth shading work at level 0 at all.
     /// A textured quad spends word 2 of its packed record on the texture slot INSTEAD of a
     /// colour, and the vertex shader recovers the colour from the block table by that slot -
-    /// so a darkened colour written there is read as an index and discarded. The symptom is
-    /// exact and was reported in play: the bed shades correctly at level 1 and beyond, where
-    /// quads carry real colours, and not at level 0, where they carry slots. It follows the
-    /// L0/L1 threshold wherever that threshold is moved to.
+    /// so a darkened colour written there would be read as an index and discarded. That was
+    /// reported in play (2026-09-04) as depth shading that worked beyond the L0/L1 threshold
+    /// and nowhere inside it, and from then until 0.5.3-dev.62 a submerged quad gave its slot
+    /// up. The cost showed once the band matched vanilla: every lakebed and sea floor inside
+    /// the band drew one flat colour where the game draws it textured (owner, 2026-11-22).
     ///
-    /// Giving the slot up is the cheap side of the trade. The texture is only ever sampled
-    /// inside the seam band, and what is lost is vanilla texture detail on ground that is
-    /// under water and behind a surface drawn at 0.7 opacity; what is gained is the depth
-    /// gradient at the level nearest the player, which is where it reads most. Carrying both
-    /// would mean packing the depth into the spare high bits of the slot field and shading
-    /// after the table lookup - possible, since real slot values are twelve bits of the
-    /// twenty-four, but it is a shader change on every path and this is not.
+    /// So the depth now rides in the spare bits above the slot (a slot is twelve bits of the
+    /// twenty-four), as the darkening the colour form would have baked in, and the vertex stage
+    /// applies it after the table lookup. Quads in open air carry zero there and are unchanged.
     /// </summary>
     static int TextureSlotFor(SectionSnapshot self, int pid, int step, bool emitTextureSlots,
-        int submerged) =>
-        emitTextureSlots && step == 1 && submerged == 0
-            && !IsTranslucent(self.PaletteFlags[pid])
-            && (uint)pid < (uint)self.PaletteTextureSlots.Length
-            ? self.PaletteTextureSlots[pid]
-            : 0;
+        int submerged, float[]? absorption)
+    {
+        if (!emitTextureSlots || step != 1 || IsTranslucent(self.PaletteFlags[pid])
+            || (uint)pid >= (uint)self.PaletteTextureSlots.Length)
+            return 0;
+        int slot = self.PaletteTextureSlots[pid];
+        return slot <= 0 ? 0
+            : slot | SubmergedShade(submerged, absorption) << LodPackedQuadFormat.DepthShadeShift;
+    }
+
+    /// <summary>
+    /// <see cref="SubmergedColor"/>'s factor as the byte a textured quad carries: 0 is no
+    /// darkening, 255 is black. Rounded the way the colour form rounds each channel.
+    /// </summary>
+    internal static int SubmergedShade(int depth, float[]? absorption)
+    {
+        if (depth <= 0 || absorption == null || absorption.Length == 0) return 0;
+        float factor = absorption[Math.Min(depth, absorption.Length - 1)];
+        if (factor >= 0.999f) return 0;
+        return Math.Clamp((int)((1f - factor) * 255f + 0.5f), 0, LodPackedQuadFormat.MaximumDepthShade);
+    }
 
     static void AddVert(Buffers buf, int color, byte alpha, int textureSlot,
         float x, float y, float z)
@@ -1712,6 +1724,10 @@ public static class LodMesher
             alpha -= SnowBase;
             textureSlot = 0;
         }
+        // The retired expanded stream has no room for the water's darkening beside a slot, so a
+        // submerged face keeps the darkened colour it was handed there, as every build before
+        // 0.5.3-dev.63 drew it.
+        if ((textureSlot >> LodPackedQuadFormat.DepthShadeShift) != 0) textureSlot = 0;
         if (textureSlot > 0 && alpha < SnowBase)
         {
             // TextureSlotFor admits only opaque L0 faces, whose alpha is 0..63.

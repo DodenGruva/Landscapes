@@ -10,6 +10,7 @@ public static class PackedQuadChecks
         LevelsAndCoordinateLimits(c);
         TextureSlotSharesTheColourWord(c);
         TextureSlotEmissionFollowsTheJob(c);
+        SubmergedFacesKeepTheirTexture(c);
         TableColourMatchesTheVertexByteOrder(c);
         TopSoilOverlayUsesTheRightHalf(c);
         WallsUseTheirOwnTextureRows(c);
@@ -197,6 +198,68 @@ public static class PackedQuadChecks
             c.Eq(517, LodPackedQuadFormat.TextureSlot(textured.PackedOpaqueQuads[word + 2]),
                 "the job-selected slot survives emission");
         }
+    }
+
+    /// <summary>
+    /// A lakebed inside the band wears its texture AND the water's darkening (0.5.3-dev.63).
+    /// Until then a submerged face gave its slot up to keep the darkened colour, so every
+    /// lakebed at the seam drew one flat colour where the game draws it textured.
+    /// </summary>
+    static void SubmergedFacesKeepTheirTexture(Check c)
+    {
+        var section = new LodSection();
+        int water = section.FindOrAddPaletteEntry(1, 0x00806040, LodPaletteEntry.FlagWater);
+        int stone = section.FindOrAddPaletteEntry(2, 0x00332211, 0, 63, 517);
+        section.SetColumn(LodSection.ColumnIndex(5, 7), new[]
+        {
+            LodSection.PackRun(water, 14, 10),
+            LodSection.PackRun(stone, 10, 4),
+        });
+        var absorption = new float[LodMesher.MaxSubmergedDepth + 1];
+        for (int d = 0; d < absorption.Length; d++) absorption[d] = Math.Max(0.2f, 1f - 0.05f * d);
+
+        MeshJob job = Fixtures.Job(section, emitTextureSlots: true);
+        job.WaterAbsorption = absorption;
+        MeshResult mesh = LodMesher.BuildMesh(job);
+
+        int tops = 0;
+        for (int quad = 0; quad < mesh.PackedOpaqueQuadCount; quad++)
+        {
+            int word = quad * LodPackedQuadFormat.WordsPerQuad;
+            uint geometry = mesh.PackedOpaqueQuads[word];
+            if ((LodPackedFace)((geometry >> 28) & 7u) != LodPackedFace.Top) continue;
+            tops++;
+            c.True(LodPackedQuadFormat.IsTextured(geometry), "the stone under the water keeps its texture");
+            c.Eq(517, LodPackedQuadFormat.TextureSlot(mesh.PackedOpaqueQuads[word + 2]),
+                "and its own slot");
+            c.Eq(LodMesher.SubmergedShade(4, absorption),
+                LodPackedQuadFormat.DepthShade(mesh.PackedOpaqueQuads[word + 2]),
+                "and the darkening of the four blocks of water above it");
+        }
+        c.Eq(1, tops, "the bed has one top");
+        c.Eq(51, LodMesher.SubmergedShade(4, absorption), "0.8 bright is 51 of 255 darker");
+        c.Eq(0, LodMesher.SubmergedShade(0, absorption), "open air carries no darkening");
+        c.Eq(0, LodMesher.SubmergedShade(4, null), "nor does a world with depth shading off");
+        c.True(LodBlockTextureRegistry.MaxSlots <= 1 << LodPackedQuadFormat.TextureSlotBits,
+            "every slot fits below the darkening");
+        c.True(LodPackedQuadFormat.DepthShadeShift + 8 <= LodPackedQuadFormat.LeafShadeShift,
+            "and the darkening below the leaf shade");
+
+        // The retired expanded stream has nowhere to put the darkening, so there a submerged
+        // face keeps the darkened colour it always drew; faces in open air keep their slot.
+        int dryTextured = 0, legacyTextured = 0;
+        for (int quad = 0; quad < mesh.PackedOpaqueQuadCount; quad++)
+        {
+            int word = quad * LodPackedQuadFormat.WordsPerQuad;
+            if (LodPackedQuadFormat.IsTextured(mesh.PackedOpaqueQuads[word])
+                && LodPackedQuadFormat.DepthShade(mesh.PackedOpaqueQuads[word + 2]) == 0)
+                dryTextured++;
+        }
+        for (int vertex = 0; vertex < mesh.VertexCount; vertex++)
+            if (mesh.Rgba[vertex * 4 + 3] >= LodMesher.LegacyTextureBase) legacyTextured++;
+        c.Eq(4 * dryTextured, legacyTextured,
+            "the expanded stream draws only the faces in open air by slot");
+        c.True(dryTextured < mesh.PackedOpaqueQuadCount, "and the bed's top by its colour");
     }
 
     /// <summary>

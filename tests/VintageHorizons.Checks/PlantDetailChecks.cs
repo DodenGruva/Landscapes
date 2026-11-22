@@ -482,8 +482,8 @@ public static class PlantDetailChecks
             "level 0 is measured before the band stretches it, so the two cannot feed each other");
         string renderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot,
             "VintageHorizons/src/Render/LodTerrainRenderer.cs"));
-        c.True(renderer.Contains("public float BandSpeckle { get; set; } = 0.1f;"),
-            "speckle is 0.1 by default (owner, 2026-11-02)");
+        c.True(renderer.Contains("public float BandSpeckle { get; set; } = 0f;"),
+            "speckle is off by default (owner, 2026-11-22)");
     }
 
     static void GrassUnderTrees(Check c)

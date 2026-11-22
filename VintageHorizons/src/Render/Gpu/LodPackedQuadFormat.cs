@@ -64,6 +64,23 @@ internal static class LodPackedQuadFormat
     public const int MaximumTextureSlot = 0x00FF_FFFF;
 
     /// <summary>
+    /// A slot itself takes the low twelve bits of that field: the block table holds
+    /// <see cref="LodBlockTextureRegistry.MaxSlots"/> = 4096 of them.
+    /// </summary>
+    public const int TextureSlotBits = 12;
+    public const uint TextureSlotMask = (1u << TextureSlotBits) - 1u;
+
+    /// <summary>
+    /// How much the water above darkens a solid face, as 255 - 255 x the depth table's
+    /// brightness, in the eight bits above the slot (0.5.3-dev.63). Before this a submerged face
+    /// had to give its slot up to keep its darkened colour, so a lakebed inside the seam band
+    /// drew flat where the game draws it textured. Zero is open air, so every quad written
+    /// before this reads exactly as it did. Solid faces only; a leaf plane is never submerged.
+    /// </summary>
+    public const int DepthShadeShift = 12;
+    public const int MaximumDepthShade = 255;
+
+    /// <summary>
     /// How buried a leaf plane is (<see cref="LodMesher"/>'s LeafBuried), in the top of that
     /// field. A slot is twelve bits, so a slot and this share it, and the vertex stage takes
     /// them apart. Comes with a texture only, which every leaf plane has.
@@ -75,7 +92,10 @@ internal static class LodPackedQuadFormat
     public static bool IsTextured(uint geometry) => (geometry & TexturedFlag) != 0;
 
     /// <summary>The block texture slot in a textured quad's colour word.</summary>
-    public static int TextureSlot(uint colorWord) => (int)(colorWord & 0x000F_FFFFu);
+    public static int TextureSlot(uint colorWord) => (int)(colorWord & TextureSlotMask);
+
+    /// <summary>The water-depth darkening in a textured solid face's colour word, 0..255.</summary>
+    public static int DepthShade(uint colorWord) => (int)((colorWord >> DepthShadeShift) & 255u);
 
     /// <summary>The leaf shade in a textured quad's colour word.</summary>
     public static int LeafShade(uint colorWord) => (int)((colorWord >> LeafShadeShift) & 15u);

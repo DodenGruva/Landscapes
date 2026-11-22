@@ -214,7 +214,7 @@ void main()
     vhColorAlpha = float(vhColor >> 24u) / 255.0;
     if ((vhGeometry & 0x80000000u) != 0u)
     {
-        vhBlockSlot = int(vhColor & 0x000FFFFFu);
+        vhBlockSlot = int(vhColor & 0x00000FFFu);
         if (vhFace >= 6u)
         {
             vec4 vhAverage = texelFetch(blockTable, ivec2(vhBlockSlot, 9), 0);

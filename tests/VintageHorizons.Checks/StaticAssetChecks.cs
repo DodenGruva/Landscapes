@@ -2906,19 +2906,24 @@ public static class StaticAssetChecks
         c.False(mesher.Contains("SubmergedBlocks(yTop - yBottom)", StringComparison.Ordinal),
             "a water surface takes no depth of its own");
 
-        // A textured quad spends its colour word on a texture slot, and the vertex shader
-        // recovers the colour from the block table by that slot - so a darkened colour written
-        // there is read as an index and thrown away. Reported in play as depth shading that
-        // worked beyond the L0/L1 threshold and nowhere inside it, and it tracked the threshold
-        // when it moved. A submerged quad must therefore give the slot up.
-        c.True(mesher.Contains("emitTextureSlots && step == 1 && submerged == 0",
+        // A textured quad spends its colour word on a texture slot, and the shader recovers the
+        // colour from the block table by that slot - so a darkened colour written there is read
+        // as an index and thrown away. Reported in play (2026-09-04) as depth shading that
+        // worked beyond the L0/L1 threshold and nowhere inside it. Until 0.5.3-dev.63 a
+        // submerged quad gave its slot up, which drew lakebeds in the band flat; now the
+        // darkening rides above the slot and is multiplied back in after the lookup.
+        c.True(mesher.Contains("slot | SubmergedShade(submerged, absorption) << LodPackedQuadFormat.DepthShadeShift",
                 StringComparison.Ordinal),
-            "a submerged quad carries a colour rather than a texture slot");
-        c.True(ShaderBody("vsh").Contains("vhBlockSlot = int(vhColor & 0x000FFFFFu);",
+            "a submerged quad carries its slot and the water's darkening");
+        c.True(ShaderBody("vsh").Contains("vhBlockSlot = int(vhColor & 0x00000FFFu);",
                 StringComparison.Ordinal)
-            && ShaderBody("vsh").Contains("texelFetch(blockTable, ivec2(vhBlockSlot, 1), 0)",
+            && ShaderBody("vsh").Contains("vec3(1.0 - float((vhColor >> 12u) & 255u) / 255.0)",
                 StringComparison.Ordinal),
-            "which is the lookup that would otherwise discard it");
+            "the vertex stage takes the slot and the darkening apart");
+        c.True(File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets",
+                    "dodenslandscapes", "shaderincludes", "lodsurfacecolor.fsh"))
+                .Contains("ivec2(vhBlockSlot, vhColorRow), 0).rgb * vertexColor.rgb", StringComparison.Ordinal),
+            "and the fragment darkens the table's colour by it");
 
         // Both merge keys must carry it, or quads at different depths merge and take one
         // colour - which is the same class of defect as the plane splits the sort exists for.

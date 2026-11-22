@@ -573,8 +573,12 @@ public partial class LodTerrainRenderer : IRenderer
     /// reads as texture again. The number is unchanged; what it sits on is not.
     ///
     /// 0.1 on the owner's call, 2026-11-02, after playing with it there.
+    ///
+    /// 0 on the owner's call, 2026-11-22: since 0.5.3-dev.62 the band wears the game's own
+    /// textures at the game's own sharpness, alternates and turns, and with speckle off he
+    /// could not tell where vanilla ends. The texture is now the variation this stood in for.
     /// </summary>
-    public float BandSpeckle { get; set; } = 0.1f;
+    public float BandSpeckle { get; set; } = 0f;
 
     /// <summary>
     /// How close to the camera cached terrain stops being drawn, in blocks, while the mask is

@@ -142,7 +142,8 @@
     if (vhBlockSlot >= 0 && vhFaceAxis >= 1 && vhFaceAxis < 4)
     {
         int vhColorRow = vhFaceAxis == 1 ? 1 : (vhFaceAxis == 2 ? 8 : 9);
-        vhBaseRgb = texelFetch(blockTable, ivec2(vhBlockSlot, vhColorRow), 0).rgb;
+        // vertexColor is white here but for the water's darkening over a submerged face.
+        vhBaseRgb = texelFetch(blockTable, ivec2(vhBlockSlot, vhColorRow), 0).rgb * vertexColor.rgb;
     }
     vec3 albedo = vhBaseRgb * tint;
 #else
