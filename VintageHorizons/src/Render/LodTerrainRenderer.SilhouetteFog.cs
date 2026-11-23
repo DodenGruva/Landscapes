@@ -43,6 +43,7 @@ public partial class LodTerrainRenderer
     IShaderProgram? silhouetteFogVolumeProg;
     IShaderProgram? silhouetteFogUpsampleProg;
     IShaderProgram? silhouetteFogCompositeProg;
+    IShaderProgram? silhouetteFogMaskProg;
     int silhouetteFogFieldTexture;
     int silhouetteFogVao;
     bool silhouetteFogVolumeFailed;
@@ -104,13 +105,27 @@ public partial class LodTerrainRenderer
     /// </summary>
     float silhouetteFogBuildSeconds = 0.05f;
 
-    // The half-resolution march target: premultiplied fog, and the length of the ray each
-    // pixel marched, which the full-resolution upsample compares against the scene's depth.
-    int silhouetteFogLowFramebuffer;
-    int silhouetteFogLowFog;
-    int silhouetteFogLowDistance;
+    // The half-resolution march targets: premultiplied fog, and the length of the ray each
+    // block marched with which texel it was, which the full-resolution upsample compares against
+    // the scene's depth. Since 0.5.3-dev.75 one pair per checkerboard half, each half as wide as
+    // the march, so a sparse frame shades only the half it marches.
+    readonly int[] silhouetteFogLowFramebuffers = new int[2];
+    readonly int[] silhouetteFogLowFogs = new int[2];
+    readonly int[] silhouetteFogLowDistances = new int[2];
+    // The march's size in blocks, and each half's width.
     int silhouetteFogLowWidth;
     int silhouetteFogLowHeight;
+    int silhouetteFogLowPackedWidth;
+
+    // Which tiles of the screen any fog can reach (lodsilhouettefogmask.fsh), so the upsample
+    // can pass over fog-free pixels with one read (0.5.3-dev.75).
+    int silhouetteFogMaskFramebuffer;
+    int silhouetteFogMaskTexture;
+    int silhouetteFogMaskWidth;
+    int silhouetteFogMaskHeight;
+
+    /// <summary>A mask tile's side in marched blocks: 8 screen pixels at half resolution.</summary>
+    internal const int SilhouetteFogMaskTileBlocks = 4;
 
     /// <summary>
     /// Diagnostic, session-only (`.dlfog fullres` / `halfres`): march every screen pixel instead
@@ -665,6 +680,7 @@ public partial class LodTerrainRenderer
             || silhouetteFogVolumeProg == null || silhouetteFogVolumeProg.LoadError
             || silhouetteFogUpsampleProg == null || silhouetteFogUpsampleProg.LoadError
             || silhouetteFogCompositeProg == null || silhouetteFogCompositeProg.LoadError
+            || silhouetteFogMaskProg == null || silhouetteFogMaskProg.LoadError
             || SilhouetteFogStrength <= 0f && SilhouetteFogSeamStrength <= 0f) return;
         float loginFade = 1f;
         if (silhouetteFogLoginStarted != 0)
@@ -717,6 +733,13 @@ public partial class LodTerrainRenderer
         int textureUnit2Flat = GL.GetInteger(GetPName.TextureBinding2D);
         GL.ActiveTexture(TextureUnit.Texture3);
         int textureUnit3 = GL.GetInteger(GetPName.TextureBinding2D);
+        // The upsample reads the march's second half and the tile mask on units 4 to 6.
+        GL.ActiveTexture(TextureUnit.Texture4);
+        int textureUnit4 = GL.GetInteger(GetPName.TextureBinding2D);
+        GL.ActiveTexture(TextureUnit.Texture5);
+        int textureUnit5 = GL.GetInteger(GetPName.TextureBinding2D);
+        GL.ActiveTexture(TextureUnit.Texture6);
+        int textureUnit6 = GL.GetInteger(GetPName.TextureBinding2D);
         GL.ActiveTexture((TextureUnit)activeTexture);
         IShaderProgram? incoming = ShaderProgramBase.CurrentShaderProgram;
         bool depthTest = GL.IsEnabled(EnableCap.DepthTest);
@@ -752,9 +775,8 @@ public partial class LodTerrainRenderer
             bool remember = SilhouetteFogMemory && SilhouetteFogHistoryUsable(projection, cam);
 
             // Pass one marches at half resolution, a quarter of the rays, or half of those when
-            // sparse. The target is never cleared: a block that does not march keeps its ray.
+            // sparse. The targets are never cleared: the half that does not march keeps its rays.
             EnsureSilhouetteFogLowTarget(primary.Width, primary.Height);
-            GL.Viewport(0, 0, silhouetteFogLowWidth, silhouetteFogLowHeight);
             GL.ColorMask(true, true, true, true);
             GL.Disable(EnableCap.Blend);
             bool sparse = remember && SilhouetteFogSparse && !silhouetteFogLowRecreated
@@ -781,7 +803,8 @@ public partial class LodTerrainRenderer
             p.Uniform("fieldTexelBlocks", silhouetteFogFieldTexelBlocks);
             p.Uniform("fogResolutionScale", SilhouetteFogResolutionScale);
             p.Uniform("fogSampleCorner", sampleCorner);
-            p.Uniform("fogMarchParity", marchParity);
+            p.Uniform("fogLowWidth", silhouetteFogLowWidth);
+            p.Uniform("fogLowHeight", silhouetteFogLowHeight);
             float reach = MathF.Max(1f, silhouetteFogReachBlocks);
             float globeEffect = silhouetteFogGlobe ? SilhouetteGlobeEffect : 0f;
             p.Uniform("farViewDistance", reach);
@@ -852,7 +875,33 @@ public partial class LodTerrainRenderer
             GL.BindTexture(TextureTarget.Texture3D, silhouetteFogNoiseTexture);
             GL.Uniform1(silhouetteFogNoiseLocation, 2);
             GL.ActiveTexture(TextureUnit.Texture0);
+            GL.Viewport(0, 0, silhouetteFogLowPackedWidth, silhouetteFogLowHeight);
             LodHitchMarks.Scope fogPart = SilhouetteFogCapturePart("vh:fog march");
+            try
+            {
+                for (int half = 0; half < 2; half++)
+                {
+                    if (marchParity >= 0 && half != marchParity) continue;
+                    GL.BindFramebuffer(FramebufferTarget.Framebuffer, silhouetteFogLowFramebuffers[half]);
+                    p.Uniform("fogMarchParity", half);
+                    GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
+                }
+            }
+            finally { fogPart.Leave(); }
+            p.Stop();
+
+            // Which tiles any fog can reach, so the upsample can pass over the rest.
+            GL.BindFramebuffer(FramebufferTarget.Framebuffer, silhouetteFogMaskFramebuffer);
+            GL.Viewport(0, 0, silhouetteFogMaskWidth, silhouetteFogMaskHeight);
+            p = silhouetteFogMaskProg!;
+            p.Use();
+            p.Uniform("fogLowWidth", silhouetteFogLowWidth);
+            p.Uniform("fogLowHeight", silhouetteFogLowHeight);
+            p.Uniform("fogMaskTileBlocks", SilhouetteFogMaskTileBlocks);
+            p.BindTexture2D("fogLowEven", silhouetteFogLowFogs[0], 1);
+            p.BindTexture2D("fogLowOdd", silhouetteFogLowFogs[1], 2);
+            GL.ActiveTexture(TextureUnit.Texture0);
+            fogPart = SilhouetteFogCapturePart("vh:fog mask");
             try { GL.DrawArrays(PrimitiveType.Triangles, 0, 3); }
             finally { fogPart.Leave(); }
             p.Stop();
@@ -885,10 +934,16 @@ public partial class LodTerrainRenderer
             p.Uniform("fogMemoryExact", SilhouetteFogMemoryExact);
             p.Uniform("fogMemoryFilled", SilhouetteFogMemoryFilled);
             p.Uniform("fogMemoryFastPixels", SilhouetteFogMemoryFastPixels);
+            p.Uniform("fogLowWidth", silhouetteFogLowWidth);
+            p.Uniform("fogLowHeight", silhouetteFogLowHeight);
+            p.Uniform("fogMaskTileBlocks", SilhouetteFogMaskTileBlocks);
             p.BindTexture2D("sceneDepth", primary.DepthTextureId, 0);
-            p.BindTexture2D("fogLow", silhouetteFogLowFog, 1);
-            p.BindTexture2D("fogLowDistance", silhouetteFogLowDistance, 2);
+            p.BindTexture2D("fogLowEven", silhouetteFogLowFogs[0], 1);
+            p.BindTexture2D("fogLowDistanceEven", silhouetteFogLowDistances[0], 2);
             p.BindTexture2D("fogHistory", silhouetteFogHistoryTexture[previousHistory], 3);
+            p.BindTexture2D("fogLowOdd", silhouetteFogLowFogs[1], 4);
+            p.BindTexture2D("fogLowDistanceOdd", silhouetteFogLowDistances[1], 5);
+            p.BindTexture2D("fogTileMask", silhouetteFogMaskTexture, 6);
             GL.ActiveTexture(TextureUnit.Texture0);
             fogPart = SilhouetteFogCapturePart("vh:fog resolve");
             try { GL.DrawArrays(PrimitiveType.Triangles, 0, 3); }
@@ -943,6 +998,8 @@ public partial class LodTerrainRenderer
                 silhouetteFogUpsampleProg!.Stop();
             if (ShaderProgramBase.CurrentShaderProgram == silhouetteFogCompositeProg)
                 silhouetteFogCompositeProg!.Stop();
+            if (ShaderProgramBase.CurrentShaderProgram == silhouetteFogMaskProg)
+                silhouetteFogMaskProg!.Stop();
             GL.BlendEquationSeparate(
                 (BlendEquationMode)blendEquationRgb, (BlendEquationMode)blendEquationAlpha);
             GL.BlendFuncSeparate(
@@ -964,6 +1021,12 @@ public partial class LodTerrainRenderer
             GL.BindTexture(TextureTarget.Texture2D, textureUnit2Flat);
             GL.ActiveTexture(TextureUnit.Texture3);
             GL.BindTexture(TextureTarget.Texture2D, textureUnit3);
+            GL.ActiveTexture(TextureUnit.Texture4);
+            GL.BindTexture(TextureTarget.Texture2D, textureUnit4);
+            GL.ActiveTexture(TextureUnit.Texture5);
+            GL.BindTexture(TextureTarget.Texture2D, textureUnit5);
+            GL.ActiveTexture(TextureUnit.Texture6);
+            GL.BindTexture(TextureTarget.Texture2D, textureUnit6);
             GL.ActiveTexture((TextureUnit)state.ActiveTexture);
             if (!LodGlStateGuard.TryRestore(silhouetteFogStateApi, state, out string restoreFailure))
                 failure ??= new InvalidOperationException(
@@ -1007,38 +1070,62 @@ public partial class LodTerrainRenderer
     }
 
     /// <summary>
-    /// Render thread, inside the draw's state guard. Binds the half-resolution march target,
-    /// recreating its two textures when the screen size or the march resolution changes.
+    /// Render thread, inside the draw's state guard. Makes the march's two half targets and the
+    /// tile mask, again when the screen size or the march resolution changes. Binds nothing the
+    /// caller relies on: each pass binds its own target.
     /// </summary>
     void EnsureSilhouetteFogLowTarget(int fullWidth, int fullHeight)
     {
         int scale = SilhouetteFogResolutionScale;
         int width = Math.Max(1, (fullWidth + scale - 1) / scale);
         int height = Math.Max(1, (fullHeight + scale - 1) / scale);
-        if (silhouetteFogLowFramebuffer == 0) silhouetteFogLowFramebuffer = GL.GenFramebuffer();
-        GL.BindFramebuffer(FramebufferTarget.Framebuffer, silhouetteFogLowFramebuffer);
-        if (silhouetteFogLowFog != 0 && width == silhouetteFogLowWidth
+        if (silhouetteFogLowFogs[0] != 0 && width == silhouetteFogLowWidth
             && height == silhouetteFogLowHeight) return;
 
         DisposeSilhouetteFogLowTextures();
+        int packedWidth = (width + 1) / 2;
+        int maskWidth = (width + SilhouetteFogMaskTileBlocks - 1) / SilhouetteFogMaskTileBlocks;
+        int maskHeight = (height + SilhouetteFogMaskTileBlocks - 1) / SilhouetteFogMaskTileBlocks;
         GL.ActiveTexture(TextureUnit.Texture0);
-        silhouetteFogLowFog = LowTexture(PixelInternalFormat.Rgba16f, PixelFormat.Rgba);
-        // The ray's length, and which texel of its block it was.
-        silhouetteFogLowDistance = LowTexture(PixelInternalFormat.Rg32f, PixelFormat.Rg);
-        GL.FramebufferTexture2D(FramebufferTarget.Framebuffer,
-            FramebufferAttachment.ColorAttachment0, TextureTarget.Texture2D, silhouetteFogLowFog, 0);
-        GL.FramebufferTexture2D(FramebufferTarget.Framebuffer,
-            FramebufferAttachment.ColorAttachment1, TextureTarget.Texture2D,
-            silhouetteFogLowDistance, 0);
-        GL.DrawBuffers(2, new[] { DrawBuffersEnum.ColorAttachment0, DrawBuffersEnum.ColorAttachment1 });
-        FramebufferErrorCode status = GL.CheckFramebufferStatus(FramebufferTarget.Framebuffer);
-        if (status != FramebufferErrorCode.FramebufferComplete)
-            throw new InvalidOperationException("half-resolution seam fog target incomplete: " + status);
+        for (int half = 0; half < 2; half++)
+        {
+            silhouetteFogLowFogs[half] = LowTexture(PixelInternalFormat.Rgba16f, PixelFormat.Rgba,
+                packedWidth, height);
+            // The ray's length, and which texel of its block it was.
+            silhouetteFogLowDistances[half] = LowTexture(PixelInternalFormat.Rg32f, PixelFormat.Rg,
+                packedWidth, height);
+            if (silhouetteFogLowFramebuffers[half] == 0)
+                silhouetteFogLowFramebuffers[half] = GL.GenFramebuffer();
+            GL.BindFramebuffer(FramebufferTarget.Framebuffer, silhouetteFogLowFramebuffers[half]);
+            GL.FramebufferTexture2D(FramebufferTarget.Framebuffer, FramebufferAttachment.ColorAttachment0,
+                TextureTarget.Texture2D, silhouetteFogLowFogs[half], 0);
+            GL.FramebufferTexture2D(FramebufferTarget.Framebuffer, FramebufferAttachment.ColorAttachment1,
+                TextureTarget.Texture2D, silhouetteFogLowDistances[half], 0);
+            GL.DrawBuffers(2, new[] { DrawBuffersEnum.ColorAttachment0, DrawBuffersEnum.ColorAttachment1 });
+            FramebufferErrorCode status = GL.CheckFramebufferStatus(FramebufferTarget.Framebuffer);
+            if (status != FramebufferErrorCode.FramebufferComplete)
+                throw new InvalidOperationException("half-resolution seam fog target incomplete: " + status);
+        }
+
+        silhouetteFogMaskTexture = LowTexture(PixelInternalFormat.R8, PixelFormat.Red, maskWidth, maskHeight);
+        if (silhouetteFogMaskFramebuffer == 0) silhouetteFogMaskFramebuffer = GL.GenFramebuffer();
+        GL.BindFramebuffer(FramebufferTarget.Framebuffer, silhouetteFogMaskFramebuffer);
+        GL.FramebufferTexture2D(FramebufferTarget.Framebuffer, FramebufferAttachment.ColorAttachment0,
+            TextureTarget.Texture2D, silhouetteFogMaskTexture, 0);
+        GL.DrawBuffer(DrawBufferMode.ColorAttachment0);
+        GL.ReadBuffer(ReadBufferMode.ColorAttachment0);
+        FramebufferErrorCode maskStatus = GL.CheckFramebufferStatus(FramebufferTarget.Framebuffer);
+        if (maskStatus != FramebufferErrorCode.FramebufferComplete)
+            throw new InvalidOperationException("seam fog tile mask target incomplete: " + maskStatus);
+
         silhouetteFogLowWidth = width;
         silhouetteFogLowHeight = height;
+        silhouetteFogLowPackedWidth = packedWidth;
+        silhouetteFogMaskWidth = maskWidth;
+        silhouetteFogMaskHeight = maskHeight;
         silhouetteFogLowRecreated = true;
 
-        int LowTexture(PixelInternalFormat internalFormat, PixelFormat format)
+        static int LowTexture(PixelInternalFormat internalFormat, PixelFormat format, int w, int h)
         {
             int texture = GL.GenTexture();
             if (texture == 0)
@@ -1053,7 +1140,7 @@ public partial class LodTerrainRenderer
                 (int)TextureWrapMode.ClampToEdge);
             GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT,
                 (int)TextureWrapMode.ClampToEdge);
-            GL.TexImage2D(TextureTarget.Texture2D, 0, internalFormat, width, height, 0, format,
+            GL.TexImage2D(TextureTarget.Texture2D, 0, internalFormat, w, h, 0, format,
                 PixelType.Float, IntPtr.Zero);
             return texture;
         }
@@ -1148,12 +1235,20 @@ public partial class LodTerrainRenderer
 
     void DisposeSilhouetteFogLowTextures()
     {
-        if (silhouetteFogLowFog != 0) GL.DeleteTexture(silhouetteFogLowFog);
-        if (silhouetteFogLowDistance != 0) GL.DeleteTexture(silhouetteFogLowDistance);
-        silhouetteFogLowFog = 0;
-        silhouetteFogLowDistance = 0;
+        for (int half = 0; half < 2; half++)
+        {
+            if (silhouetteFogLowFogs[half] != 0) GL.DeleteTexture(silhouetteFogLowFogs[half]);
+            if (silhouetteFogLowDistances[half] != 0) GL.DeleteTexture(silhouetteFogLowDistances[half]);
+            silhouetteFogLowFogs[half] = 0;
+            silhouetteFogLowDistances[half] = 0;
+        }
+        if (silhouetteFogMaskTexture != 0) GL.DeleteTexture(silhouetteFogMaskTexture);
+        silhouetteFogMaskTexture = 0;
         silhouetteFogLowWidth = 0;
         silhouetteFogLowHeight = 0;
+        silhouetteFogLowPackedWidth = 0;
+        silhouetteFogMaskWidth = 0;
+        silhouetteFogMaskHeight = 0;
     }
 
     void AttachSilhouetteFogFramebuffer(FrameBufferRef primary)
@@ -1209,7 +1304,9 @@ public partial class LodTerrainRenderer
             if (silhouetteFogFramebuffer != 0) GL.DeleteFramebuffer(silhouetteFogFramebuffer);
             if (silhouetteFogNoiseTexture != 0) GL.DeleteTexture(silhouetteFogNoiseTexture);
             DisposeSilhouetteFogLowTextures();
-            if (silhouetteFogLowFramebuffer != 0) GL.DeleteFramebuffer(silhouetteFogLowFramebuffer);
+            foreach (int framebuffer in silhouetteFogLowFramebuffers)
+                if (framebuffer != 0) GL.DeleteFramebuffer(framebuffer);
+            if (silhouetteFogMaskFramebuffer != 0) GL.DeleteFramebuffer(silhouetteFogMaskFramebuffer);
             DisposeSilhouetteFogHistory();
         }
         catch
@@ -1219,9 +1316,11 @@ public partial class LodTerrainRenderer
         Array.Clear(silhouetteFogHistoryTexture);
         Array.Clear(silhouetteFogHistoryFramebuffer);
         silhouetteFogHistoryValid = false;
-        silhouetteFogLowFramebuffer = 0;
-        silhouetteFogLowFog = 0;
-        silhouetteFogLowDistance = 0;
+        Array.Clear(silhouetteFogLowFramebuffers);
+        Array.Clear(silhouetteFogLowFogs);
+        Array.Clear(silhouetteFogLowDistances);
+        silhouetteFogMaskFramebuffer = 0;
+        silhouetteFogMaskTexture = 0;
         silhouetteFogVao = 0;
         silhouetteFogFramebuffer = 0;
         silhouetteFogAttachedColor = 0;

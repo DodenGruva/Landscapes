@@ -63,9 +63,18 @@ uniform int fogResolutionScale;
 // The texel of a one-surface block marched this frame, 0 to 3 (x + 2y), turning every frame;
 // -1 without the fog's memory, when every block takes the farthest or nearest as before.
 uniform int fogSampleCorner;
-// Which half of the blocks march this frame, by checkerboard square (0.5.3-dev.74); the other
-// half keep last frame's ray, which the memory blends in. -1 marches every block.
+// Which checkerboard half of the blocks this draw marches, 0 or 1 (0.5.3-dev.75). Each half
+// has its own target half as wide as the march: pixel (x, y) of half p is block
+// (2x + ((p + y) & 1), y). Packed so, every pixel the graphics card shades marches; 0.5.3-dev.74
+// skipped every other pixel of one full-size target instead, and since a card shades pixels in
+// groups that wait for their slowest member, that saved nothing. Sparse frames draw one half
+// and keep the other from the frame before; otherwise both halves are drawn.
 uniform int fogMarchParity;
+// The march's size in blocks: half the screen, or the whole screen under `.dlfog fullres`.
+// Two scalars, not an ivec2: the engine sets a vector of integers as floats, which the driver
+// refuses, and the uniform silently keeps its old value (G42).
+uniform int fogLowWidth;
+uniform int fogLowHeight;
 
 uniform vec4 rgbaFogIn;
 uniform vec3 sunPosition;
@@ -621,11 +630,17 @@ void main()
     // both sides of the edge. Over one surface: this frame's turn of the four, so over four
     // frames each texel has its own ray for the memory to gather.
     ivec2 depthSize = textureSize(sceneDepth, 0);
-    ivec2 lowTexel = ivec2(gl_FragCoord.xy);
+    ivec2 packedTexel = ivec2(gl_FragCoord.xy);
+    ivec2 lowTexel = ivec2(2 * packedTexel.x + ((fogMarchParity + packedTexel.y) & 1),
+        packedTexel.y);
     bool wantFar = ((lowTexel.x + lowTexel.y) & 1) == 0;
-    // Not this block's frame: leave last frame's ray and its record in place. The targets are
-    // never cleared, and the draw marches every block whenever it has nothing to keep.
-    if (fogMarchParity >= 0 && ((lowTexel.x + lowTexel.y) & 1) != fogMarchParity) discard;
+    // An odd width leaves one half's last column past the edge.
+    if (lowTexel.x >= fogLowWidth)
+    {
+        outFog = vec4(0.0);
+        outDistance = vec2(0.0);
+        return;
+    }
     // At full resolution a block is one pixel: there is no other corner to choose from.
     int blockSize = clamp(fogResolutionScale, 1, 2);
     int nearCorner = 0;
