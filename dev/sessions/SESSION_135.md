@@ -184,3 +184,5 @@ view's fog-off totals are confounded.
   - NVIDIA was not tested for any of dev.70-dev.81.
   - dev.81 was not played; it differs from the played dev.79 only in its version.
   - Run-to-run noise at his spot is about 0.01 ms per pass (dev.78 and dev.80 resolve 0.068 and 0.078 with unchanged code).
+  - `dev/DocCheck.ps1`: 14,604 checks, 2 failures, both the personal Windows paths in git-ignored files under
+    `notes/rain-weather-dev23` and `notes/rain-weather-dev25` already recorded in Session 133. Nothing tracked is affected.
