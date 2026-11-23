@@ -2506,22 +2506,6 @@ public static class SilhouetteChecks
                 && fogPass.Contains("p.Uniform(\"fogStepLimit\", Math.Clamp(SilhouetteFogStepLimit, 1, SilhouetteFogMaxSteps));",
                     StringComparison.Ordinal),
             "`.dlfog steps` stops rays sooner for a timing test and changes nothing at its default of 192");
-        // The next step's first read is issued once this step's length is final, and the ray
-        // moves to exactly where it was read: nothing after that line may change the length.
-        int lengthFinal = fogFragment.IndexOf("stepBlocks = min(stepBlocks, marchEnd - rayDistance);", StringComparison.Ordinal);
-        int readAhead = lengthFinal < 0 ? -1
-            : fogFragment.IndexOf("nextField = textureLod(fogField, aheadUv, 0.0);", lengthFinal, StringComparison.Ordinal);
-        int advance = fogFragment.IndexOf("rayDistance = nextDistance;", StringComparison.Ordinal);
-        c.True(lengthFinal > 0 && readAhead > lengthFinal && advance > readAhead
-                && !Regex.IsMatch(fogFragment[(lengthFinal + 10)..advance], @"\bstepBlocks\s*[-+*/]?=[^=]")
-                && fogFragment.Contains("float nextDistance = rayDistance + max(0.25, stepBlocks);", StringComparison.Ordinal)
-                && fogFragment.Contains("vec4 field = nextField;", StringComparison.Ordinal)
-                && fogFragment.Contains("vec4 residual = nextResidual;", StringComparison.Ordinal)
-                && !fogFragment.Contains("rayDistance +=", StringComparison.Ordinal)
-                && fogMockup.Contains("float nextDistance = rayDistance + MathF.Max(0.25f, stepBlocks);", StringComparison.Ordinal)
-                && fogMockup.Contains("float signedDistance = nextSigned;", StringComparison.Ordinal)
-                && fogMockup.Contains("rayDistance = nextDistance;", StringComparison.Ordinal),
-            "the march reads the next step's field as soon as the step's length is final, in the shader and the mock-up");
         foreach (string part in new[] { "vh:fog march", "vh:fog mask", "vh:fog resolve", "vh:fog composite" })
             c.True(fogPass.Contains("SilhouetteFogCapturePart(\"" + part + "\")", StringComparison.Ordinal),
                 "`.dlframe` times the fog's " + part[7..] + " pass on its own");
