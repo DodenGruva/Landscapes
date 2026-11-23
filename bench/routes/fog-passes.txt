@@ -1,0 +1,35 @@
+# The seam fog's three passes, timed (owner, 2026-11-22, for 0.5.3-dev.75).
+#
+# dev.74's capture in the owner's game showed the sparse march saving nothing and the upsample
+# as the fog's largest pass. dev.75 packs each checkerboard half of the march into its own target
+# and adds a tile mask so the upsample passes over fog-free pixels with one read. This route asks
+# `.dlframe 10 gpu` for the passes (vh:fog march, mask, resolve, composite) with the sparse march
+# on, with it off, and with the fog off, at two spots: high above the owner's valley with a
+# shallow look and the Cache at 1,024 so the seam is near and the fog covers much of the screen,
+# then the valley itself at the same Cache, where the fog is a thin band on the horizon.
+#
+# Each capture starts as its stop starts and runs 10 seconds; the stop's own settle covers it.
+# Each stop's screenshot is the look check: the fog should not change between sparse on and off,
+# and should show no tile-shaped holes or edges.
+#
+#   pwsh -File scripts/bench-windows.ps1 -Label fog-passes -Route bench/routes/fog-passes.txt `
+#     -Configuration Release -IntegratedSingleplayer -WorldName cavetales2 -SandboxProfile cavetales2 `
+#     -ServerConfig bench/configs/cave-tales-bench.json -ExtraMods <his eight zips> -PlayerSettings `
+#     -ViewDistance 32 -ChunkMask -GpuStats -Settle 20 -SettleMax 120 -Measure 15 -Laps 1 -WarmupLaps 0
+#
+# name               x          y       z           yaw    pitch
+
+warm1                513012.05  330.00  514130.02   181.2   -6.0  ! .dlset preset performance; .dlset silhouette-enabled on; .dlset silhouette-fog on; .dlset silhouette-reach 8192; .dlset draw-distance 1024; /time set 12:00; /time stop
+warm2                513012.05  330.00  514130.02   181.2   -6.0
+warm3                513012.05  330.00  514130.02   181.2   -6.0
+warm4                513012.05  330.00  514130.02   181.2   -6.0
+h-sparse-on          513012.05  330.00  514130.02   181.2   -6.0  ! .dlfog sparse on; .dlframe 10 gpu
+h-sparse-off         513012.05  330.00  514130.02   181.2   -6.0  ! .dlfog sparse off; .dlframe 10 gpu
+h-fog-off            513012.05  330.00  514130.02   181.2   -6.0  ! .dlfog off; .dlframe 10 gpu
+h-fog-back           513012.05  330.00  514130.02   181.2   -6.0  ! .dlfog on; .dlfog sparse on
+v-warm1              513012.05  224.92  514130.02   181.2  -12.8
+v-warm2              513012.05  224.92  514130.02   181.2  -12.8
+v-sparse-on          513012.05  224.92  514130.02   181.2  -12.8  ! .dlframe 10 gpu
+v-sparse-off         513012.05  224.92  514130.02   181.2  -12.8  ! .dlfog sparse off; .dlframe 10 gpu
+v-fog-off            513012.05  224.92  514130.02   181.2  -12.8  ! .dlfog off; .dlframe 10 gpu
+end                  513012.05  224.92  514130.02   181.2  -12.8  ! .dlfog on; .dlfog sparse on
