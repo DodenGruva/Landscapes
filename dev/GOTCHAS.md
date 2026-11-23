@@ -6779,3 +6779,23 @@ revealage each water layer took (`05a`, `05b`), compare like with like at matche
 the capture's `frame.json`.
 
 **Found:** 2026-11-22, dev.64, Session 133.
+
+### G383 - Uber-shader resolve with full-res fallback stalls whole GPU warps in heavy rain
+
+**Trigger:** compiling half-resolution weather upsampling (`traceMode == 2`) in the same shader as `traceVolume()` with a tight alpha-contrast fallback (`0.065`) and depth-mismatch fallback.
+
+**Trap:** every full-resolution pixel allocates the trace shader's worst-case register footprint, and any single pixel in a 32/64-thread warp hitting a rain streak, cloud rim, or foreground foliage silhouette stalls the entire warp into a full 5 km raymarch — making `dl:weather resolve` slower than the half-res trace itself (`0.936 ms` on dev.67, `0.656 ms` on dev.68).
+
+**Safer action:** keep upsampling in a dedicated lightweight shader (`lodweatherresolve.fsh`) with no raymarch code, skip `halfNear`/`halfMiddle` fetches when `weatherBounds` guarantees they are empty, fast-discard guaranteed-empty foreground silhouettes (`< localPrecipitationRadius` and below clouds), and use a 3x3 half-res depth search for rare mid-distance 1-pixel edges.
+
+**Found:** 2026-11-22, dev.68-dev.69, Session 134.
+
+### G384 - Uniform vertical noise scroll animates distant rain curtains in lockstep
+
+**Trigger:** animating distant volumetric rain with a single world-space `fallSeconds * 48.0` vertical offset on high-contrast streak noise.
+
+**Trap:** scrolling one uniform noise field downward at high speed makes the entire distant rain curtain slide in unison like a conveyor belt and adds temporal shimmer to half-resolution upsampling.
+
+**Safer action:** keep distant rain curtains structurally calm with the pre-baked multi-octave 3D volume (clouds still drift overhead and vanilla close-range particles handle falling raindrops) rather than scrolling a single streak sheet uniformly.
+
+**Found:** 2026-11-22, dev.68-dev.69, Session 134.

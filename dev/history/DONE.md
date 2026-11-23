@@ -2,6 +2,17 @@
 
 > Tier 3: append-only completion history moved out of `dev/TODO.md`. Released player-visible behavior also belongs in `CHANGELOG.md`.
 
+## 2026-11-22 — Wind-slanted organic rain curtains and volumetric weather GPU optimization (0.5.3-dev.67–dev.69)
+
+- Distant volumetric rain leans downwind with unsheltered sky wind (`ComputeRainSlant`), wears multi-octave wavy/feathered
+  edges across the 50-block edge belt, and pads 8x8 group bounds conservatively (dev.67, decision 104; owner: "Excellent!
+  This looks fantastic!").
+- Added hardware-linear `RGBA8` `rainLinearTexture`, deterministic quadratic march lattice (`18*k + 0.65*k^2`), below-cloud
+  fast path, `lastCloudCell` caching, pre-baked mipmapped `128x32x128` `RGBA8` 3D rain curtain volume (`MakeRainCurtainNoise`),
+  dedicated lightweight `lodweatherresolve` upsampling (decision 105, G383), and removed the unison vertical rain scroll
+  animation (G384). Interleaved 1440p GPU benchmark: `0.584 -> 0.332 ms` (`resolve 0.218 -> 0.087 ms`, `half 0.366 -> 0.245 ms`).
+  See [Session 134](../sessions/SESSION_134.md).
+
 ## 2026-11-22 — Seam band ground textures and the game's underwater light (0.5.3-dev.62–dev.66)
 
 - Band ground samples at the game's mip level (`GroundTextureDetail`, `.dltexture ground`) and wears the game's

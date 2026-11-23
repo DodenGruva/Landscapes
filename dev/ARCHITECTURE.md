@@ -1025,6 +1025,19 @@ live until the exact replacement persistence revision is acknowledged.
     level of the water block resting on the bed, sky - (d - 1), both in the engine's bytes (G380). Clarity stays a dial,
     default 0, and a value saved before dev.66 is reset to 0 once (`WaterLightModel`, as `ResetOutdatedFogDials` does). A terrain-shadow explanation was disproved by the owner's `.dlclouds shadowsplit`
     shot. See [Session 133](sessions/SESSION_133.md).
+104. **Distant rain shears with sky wind, wears organic feathered curtains, and drops unison vertical scroll** (owner,
+    2026-11-22; 0.5.3-dev.67, dev.69). `ComputeRainSlant` reads unsheltered sky wind (`BaseSlant 0.14`, capped at `0.45`)
+    and shears precipitation coordinates from `cloudLevel` with conservative slant+feather padding in `lodweatherbounds.fsh`.
+    Three static octaves (`broad`, `wisps`, `ribbons`) plus 64-block `billow` are pre-baked into a periodic `128x32x128`
+    `RGBA8` mipmapped 3D volume (`MakeRainCurtainNoise`), replacing 3-4 manual 3D fetches per step with 1 hardware-filtered
+    lookup and removing the uniform `fallSeconds * 48.0` vertical scroll (G384). See [Session 134](sessions/SESSION_134.md).
+105. **Half-res weather upsampling runs in a dedicated lightweight resolve shader** (owner, 2026-11-22; 0.5.3-dev.68-dev.69).
+    The ordered weather pass samples a hardware-linear `RGBA8` `rainLinearTexture` on a deterministic quadratic distance
+    lattice (`18*k + 0.65*k^2`) with a below-cloud fast path and `lastCloudCell` caching, then upsamples in standalone
+    `lodweatherresolve.fsh` without compiling `traceVolume()` into the full-res pass (G383): empty near/middle OIT bins are
+    skipped via `weatherBounds`, foreground silhouettes (`< localPrecipitationRadius` and below clouds) fast-discard, and
+    rare 1-pixel mid-distance silhouettes search the 3x3 half-res neighborhood instead of launching full-res raymarches. See
+    [Session 134](sessions/SESSION_134.md).
 
 ## Concurrency invariants
 

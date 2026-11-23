@@ -8,6 +8,10 @@ first.
 
 ## [Unreleased]
 
+- Distant volumetric rain curtains now lean downwind with sky wind instead of falling vertically, wear organic,
+  feathered edges instead of straight column walls, and no longer scroll downward in unison.
+- Optimized the Far Clouds volumetric weather pass with a hardware-filtered precipitation field, a pre-baked mipmapped
+  3D rain curtain volume, and a dedicated lightweight depth-aware half-resolution resolve shader.
 - Distant ground at the edge of vanilla terrain now wears the game's own textures exactly as the game draws them: the
   same sharpness, the same alternate pictures, sand and gravel turned the same way and grass tops mirrored the same way,
   so the handoff is hard to find. `.dltexture ground <n>` makes that ground sharper if wanted. The faint per-block speckle

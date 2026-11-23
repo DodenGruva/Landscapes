@@ -4,7 +4,7 @@
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
 **Status date:** `2026-11-22`
-**Mod version:** `0.5.3-dev.66` (`93eaacf`, [Session 133](dev/sessions/SESSION_133.md)), the latest private test build, verified and copy-installed in both profiles. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
+**Mod version:** `0.5.3-dev.69` (`d7af394`, [Session 134](dev/sessions/SESSION_134.md)), the latest private test build, verified and copy-installed in both profiles. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
@@ -15,26 +15,16 @@
 
 ## Current result
 
-**0.5.3-dev.66 makes the seam band's ground, dry and under water, match the game's own.** Five checkpoints in Session 133
-(`dev.62`-`dev.66`), each verified on 1.22.0 and 1.22.7 with zero failures (`28,397` assertions at dev.66) and copy-installed
-to both profiles. Protocol, blob and schema (`1/4/6`) are unchanged; two defaults changed (band speckle 0, water clarity 0),
-and a saved clarity is reset to 0 once (new config key `WaterLightModel`).
+**0.5.3-dev.69 gives distant volumetric rain wind slant and organic feathered curtains, removes unison vertical scrolling, and cuts ordered-weather GPU cost.** Three checkpoints in Session 134 (`dev.67`-`dev.69`), each verified on 1.22.0 and 1.22.7 (`28,406` assertions, 0 failures at dev.69), GPU shader-checked (`scripts/rain-curtain-check.py --volume` and column checks), and copy-installed to both profiles. Protocol, blob, schema (`1/4/6`) and saved settings are unchanged.
 
-- **Band ground textures (decision 101, dev.62):** sampled at the game's own mip level (`GroundTextureDetail` 0,
-  `.dltexture ground`), with the game's per-position alternates, sand and gravel quarter turns and mirrored grass tops from
-  the engine's hashes (held to `GameMath` at 20,000 positions), corrected cube-top orientation, and section-local placement
-  (G381). Owner with speckle off: **"I literally cannot tell where vanilla ends and LOD begins."**
-- **Speckle off and textured lakebeds (decision 102, dev.63):** a submerged face keeps its texture slot and carries the
-  water's darkening in colour-word bits 12-19 (G379). Owner: **"Looks much better."**
-- **The game's underwater light (decision 103, dev.64-dev.65):** a `.dlwater capture` showed the game's lakebed a constant
-  ~0.73 of ours at matched depth. The engine dims faces looking into water by 0.67 under smooth lighting and lights a bed
-  from the water block above it (sky - (d - 1)); `SubmergedLight` copies both in the engine's bytes (G380, G382). Clarity
-  defaults to 0. Owner on dev.64 at clarity 0: **"Outstanding!"** dev.65 (the default) and dev.66 (the one-time reset of a saved
-  clarity) are unplayed.
+- **Wind-slanted organic rain curtains (decision 104, dev.67):** rain shears downwind from `cloudLevel` by unsheltered sky wind (`ComputeRainSlant`), with organic multi-octave feathered edges and conservative slant+feather group bounds. Owner on dev.67: **"Excellent! This looks fantastic! I'm very happy with the appearance now."**
+- **Volumetric weather GPU optimization and calm curtains (decision 105, dev.68-dev.69):** paired `.dlframe 10 gpu` captures showed `dl:ordered-weather` at `1.714 ms` (`dev.67`) and `1.346 ms` (`dev.68` on a heavier rain scene). `dev.68`-`dev.69` add hardware-linear `RGBA8` `rainLinearTexture`, a quadratic march lattice with a below-cloud fast path and `lastCloudCell` caching, a pre-baked mipmapped `128x32x128` `RGBA8` 3D curtain volume (`MakeRainCurtainNoise`), a dedicated lightweight `lodweatherresolve` upsample shader with zero full-res fallback warp stalls (G383), and remove the uniform vertical `fallSeconds * 48.0` rain scroll (G384). Interleaved 1440p GPU benchmark: `0.584 -> 0.332 ms` (`resolve 0.218 -> 0.087 ms`, `half 0.366 -> 0.245 ms`).
 
-[Session 133](dev/sessions/SESSION_133.md) records the investigation, the disproved shadow theory, and each build's result.
+[Session 134](dev/sessions/SESSION_134.md) records the `.dlframe` profiling, shader architecture, and benchmarks.
 
 ## Previous checkpoints
+
+**0.5.3-dev.66, seam band ground textures and the game's underwater light (2026-11-22).** Session 133 (`dev.62`-`dev.66`, `28,397` assertions, 0 failures on both games, copy-installed in both profiles). Band ground textures match vanilla at the seam (`GroundTextureDetail` 0, per-position alternates/turns/mirrors, decision 101, G381; owner: "I literally cannot tell where vanilla ends and LOD begins."), speckle defaults to 0 and submerged faces keep their texture slot (decision 102, G379; owner: "Looks much better."), and `SubmergedLight` copies the engine's 0.67 liquid occlusion and `sky - (d - 1)` bed light with clarity 0 by default and a one-time reset of saved clarity (`WaterLightModel`, decision 103, G380, G382; owner: "Outstanding!"). See [Session 133](dev/sessions/SESSION_133.md).
 
 **0.5.3-dev.61, forest Z-prepass, bare-earth Horizon Mountain Shadow Map, and weather-free seam lighting (2026-11-21).**
 Session 132. Six checkpoints (`dev.56`-`dev.61`, `28,340` assertions, 0 failures on both games), copy-installed in both

@@ -4,7 +4,12 @@
 
 ## Start here
 
-Read [Session 133](sessions/SESSION_133.md) for **0.5.3-dev.66** (`93eaacf`), the latest local test build: seam band ground
+Read [Session 134](sessions/SESSION_134.md) for **0.5.3-dev.69** (`d7af394`), the latest local test build: wind-slanted
+organic feathered rain curtains (dev.67, decision 104; owner: "Excellent! This looks fantastic!"), hardware-linear
+`rainLinearTexture` and quadratic march lattice (dev.68), dedicated lightweight `lodweatherresolve` upsampling (decision
+105, G383), pre-baked mipmapped `128x32x128` 3D curtain volume, and removal of the unison vertical rain scroll (G384).
+Open check: in-game `.dlframe 10 gpu` confirmation on `dev.69` heavy rain and natural visual verdict on the calm curtains.
+Read [Session 133](sessions/SESSION_133.md) for **0.5.3-dev.66** (`93eaacf`): seam band ground
 textures sampled as the game samples them (dev.62, decision 101; owner: "I literally cannot tell where vanilla ends"),
 speckle off by default and textured lakebeds (dev.63, decision 102), and the game's own underwater light with clarity 0 by
 default, a saved clarity reset once (dev.64-dev.66, decision 103; owner: "Outstanding!"). Its open items are under "Seam band textures and lakebeds"
