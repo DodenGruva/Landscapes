@@ -1215,6 +1215,10 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             "Thunder for distant strokes: it arrives about three seconds a kilometre after the flash, quieter and "
             + "deeper the further away. Nearer storms keep the game's own thunder. 0% is silent. (.dlclouds thunder)",
             200, look => look.ThunderVolume, (look, v) => look with { ThunderVolume = v }),
+        new("lightning-sky", "Sky glow",
+            "How much the whole dark landscape, sky and clouds light up for a moment when lightning flashes, "
+            + "faintly even for a storm kilometres away. Only after dusk; 0% is off. (.dlclouds skyglow)",
+            300, look => look.SkyGlow, (look, v) => look with { SkyGlow = v }),
     };
 
     void ComposeLightningDials(GuiComposer composer)

@@ -53,8 +53,9 @@ internal static class StormLightning
     /// <param name="Bolts">The share of strokes beyond the game's own weather that end in a bolt to the ground, 0-1 (dev.84).</param>
     /// <param name="GroundGlow">How brightly cached ground under a flash or bolt lights, 0-3, 0 off (dev.85).</param>
     /// <param name="Thunder">Thunder's volume for our strokes, 0-2, 0 silent (dev.85).</param>
+    /// <param name="SkyGlow">How much the whole dark scene lights up for a flash, 0-3, 0 off (dev.86).</param>
     internal readonly record struct Look(bool On, float Rate, float Brightness, float Size, float Bolts = DefaultBolts,
-        float GroundGlow = 1f, float Thunder = 1f)
+        float GroundGlow = 1f, float Thunder = 1f, float SkyGlow = 1f)
     {
         internal static readonly Look Default = new(true, 1f, 1f, 1f);
     }
@@ -356,11 +357,89 @@ internal static class StormLightning
     /// <summary>Deeper the further away, as the air takes the high notes: 1.05 close, 0.6 at the far end.
     /// <paramref name="unit"/> in [0, 1) varies it a little stroke to stroke.</summary>
     internal static float ThunderPitch(double distance, double unit) =>
-        (float)(Math.Clamp(1.05 - Math.Max(0, distance) / 16000.0, 0.6, 1.05) * (0.92 + 0.16 * unit));
+        (float)(Math.Clamp(1.05 - Math.Max(0, distance) / 16000.0, 0.6, 1.05) * (0.86 + 0.28 * unit));
 
     /// <summary>The game's sound for a strike: its near crack for a bolt within 1.5 km, its distant rumble otherwise.</summary>
     internal static string ThunderSound(double distance, bool bolt) =>
         bolt && distance < 1500 ? "sounds/weather/lightning-near.ogg" : "sounds/weather/lightning-distant.ogg";
+
+    /// <summary>One sound of a thunderclap: which recording, its share of the clap's volume and pitch,
+    /// and how much later than the clap it starts, in seconds.</summary>
+    internal readonly record struct ThunderLayer(string Sound, float Volume, float Pitch, double Delay);
+
+    const string Distant = "sounds/weather/lightning-distant.ogg";
+    const string Near = "sounds/weather/lightning-near.ogg";
+    const string VeryNear = "sounds/weather/lightning-verynear.ogg";
+    const string NoDistance = "sounds/weather/lightning-nodistance.ogg";
+    const string Grumble = "sounds/weather/lowgrumble.ogg";
+
+    /// <summary>
+    /// A clap's sounds (dev.86; owner: repeated bolts sounded exactly alike). The game has five thunder
+    /// recordings; played slower they sound deeper and longer, so each strike picks one of four
+    /// treatments from its seed: far away the distant rumble, the low grumble, or the near and very
+    /// near claps slowed into long rolls; a bolt within 1.5 km the near or very near crack, or the
+    /// sharp crack with a slowed roll behind it. Nearly half get a quieter second rumble rolling in
+    /// 0.4-1.6 s later. The clap's own pitch (<see cref="ThunderPitch"/>) multiplies each layer's.
+    /// </summary>
+    internal static void ThunderLayers(double distance, bool bolt, ulong seed, List<ThunderLayer> into)
+    {
+        into.Clear();
+        int pick = (int)(Unit(seed, 130) * 4);
+        if (bolt && distance < 1500)
+        {
+            switch (pick)
+            {
+                case 0: into.Add(new(Near, 1f, 1f, 0)); break;
+                case 1: into.Add(new(VeryNear, 0.9f, 0.95f, 0)); break;
+                case 2: into.Add(new(NoDistance, 0.85f, 1f, 0)); into.Add(new(VeryNear, 0.5f, 0.7f, 0.25)); break;
+                default: into.Add(new(Near, 0.9f, 0.85f, 0)); break;
+            }
+        }
+        else
+        {
+            switch (pick)
+            {
+                case 0: into.Add(new(Distant, 1f, 1f, 0)); break;
+                case 1: into.Add(new(Grumble, 1.1f, 1f, 0)); break;
+                case 2: into.Add(new(VeryNear, 0.7f, 0.62f, 0)); break;
+                default: into.Add(new(Near, 0.75f, 0.72f, 0)); break;
+            }
+        }
+        if (Unit(seed, 131) < 0.45)
+            into.Add(new(Unit(seed, 132) < 0.5 ? Grumble : Distant, 0.45f, 0.85f, 0.4 + 1.2 * Unit(seed, 133)));
+    }
+
+    /// <summary>
+    /// How much the whole scene lights up for the flashes and bolts lit now (dev.86; owner: "lightning
+    /// far away can illuminate everything, albeit faintly"): each counts by its light, a bolt half as
+    /// much again, falling off with distance (0.86 at 1 km, 0.41 at 3 km, 0.15 at 6 km). Before the
+    /// Sky glow dial and the darkness.
+    /// </summary>
+    internal static float SkyGlow(ReadOnlySpan<Flash> flashes, ReadOnlySpan<BoltFlash> bolts, double fromX, double fromZ)
+    {
+        double glow = 0;
+        foreach (Flash f in flashes) glow += f.Light * Reach(f.X, f.Z);
+        foreach (BoltFlash b in bolts) glow += 1.5 * b.Light * Reach(b.X, b.Z);
+        return (float)glow;
+
+        double Reach(double x, double z)
+        {
+            double d = Math.Sqrt((x - fromX) * (x - fromX) + (z - fromZ) * (z - fromZ)) / 2500.0;
+            return 1.0 / (1.0 + d * d);
+        }
+    }
+
+    /// <summary>
+    /// The weight the scene's light, fog and clouds are pulled toward full brightness by: the glow
+    /// times the Sky glow dial, at most 0.35, all of it at night and none once the day is bright
+    /// (the game flashes its scene only below a daylight of 0.55).
+    /// </summary>
+    internal static float SkyGlowWeight(float glow, float dial, float dayLight)
+    {
+        float t = Math.Clamp((dayLight - 0.25f) / 0.3f, 0f, 1f);
+        float dark = 1f - t * t * (3f - 2f * t);
+        return Math.Clamp(glow * 0.12f * Math.Max(0f, dial), 0f, 0.35f) * dark;
+    }
 
     /// <summary>A unit hash of a stroke for its thunder's pitch.</summary>
     internal static double ThunderUnit(in Stroke stroke) => Unit(stroke.Seed, 120);

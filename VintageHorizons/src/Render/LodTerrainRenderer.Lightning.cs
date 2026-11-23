@@ -56,6 +56,7 @@ public partial class LodTerrainRenderer
 
     void UnregisterCloudLightning()
     {
+        RemoveSkyGlow();
         cloudLightning?.Dispose();
         cloudLightning = null;
         lightningStorms.Clear();
@@ -71,8 +72,9 @@ public partial class LodTerrainRenderer
         {
             StormLightning.Look look = lightningLook;
             string dials = string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                "rate {0:0.00}, brightness {1:0.00}, size {2:0.00}, bolts {3:0.00}, ground glow {4:0.00}, thunder {5:0.00}",
-                look.Rate, look.Brightness, look.Size, look.Bolts, look.GroundGlow, look.Thunder);
+                "rate {0:0.00}, brightness {1:0.00}, size {2:0.00}, bolts {3:0.00}, ground glow {4:0.00}, thunder {5:0.00}, "
+                + "sky glow {6:0.00} (now {7:0.000})",
+                look.Rate, look.Brightness, look.Size, look.Bolts, look.GroundGlow, look.Thunder, look.SkyGlow, skyGlowWeight);
             if (!look.On) return "distant lightning off (" + dials + ")";
             string pass = OrderedLightningDrawing ? "lit per pixel in our cloud pass"
                 : cloudLightning?.Patched == true ? "lit per 50-block tile in the game's cloud colour pass"
@@ -187,6 +189,7 @@ public partial class LodTerrainRenderer
         {
             lightningLitNow = lightningBoltCount = 0;
             thunderQueue.Clear();
+            SetSkyGlow(0f);
             lightningOffReason = "";
             return 0;
         }
@@ -194,6 +197,7 @@ public partial class LodTerrainRenderer
         if (player == null || capi.IsGamePaused)
         {
             lightningLitNow = lightningBoltCount = 0;
+            SetSkyGlow(0f);
             lightningOffReason = "paused";
             return 0;
         }
@@ -218,7 +222,11 @@ public partial class LodTerrainRenderer
             lightningStorms.Clear();
             lightningHeldStorms = 0;
             lightningOffReason = FarClouds.Enabled ? "working out where it rains" : "Far Clouds is off";
-            if (lightningTests.Count == 0) return 0;
+            if (lightningTests.Count == 0)
+            {
+                SetSkyGlow(0f);
+                return 0;
+            }
         }
         else
         {
@@ -241,6 +249,12 @@ public partial class LodTerrainRenderer
             lightningCanStrike ??= CanStrike, lightningLit, lightningBolts, out lightningBoltCount);
         CountStrokes(now, regionSize, seed, look);
         lightningLitNow = count;
+        float glow = count > 0 || lightningBoltCount > 0
+            ? StormLightning.SkyGlow(lightningLit.AsSpan(0, count), lightningBolts.AsSpan(0, lightningBoltCount),
+                player.Pos.X, player.Pos.Z)
+            : 0f;
+        // The flashes' light already carries Flash brightness and the daylight fade.
+        SetSkyGlow(StormLightning.SkyGlowWeight(glow, look.SkyGlow, calendar.DayLightStrength));
         return count;
     }
 
@@ -254,7 +268,7 @@ public partial class LodTerrainRenderer
     long thunderPlayed;
 
     /// <summary>At most this many rumbles on their way at once; more would only blur together.</summary>
-    const int MaxQueuedThunder = 12;
+    const int MaxQueuedThunder = 16;
 
     /// <summary>
     /// Thunder for a stroke that has just started: from its bolt, or its last pulse, at the speed of
@@ -269,9 +283,67 @@ public partial class LodTerrainRenderer
         float volume = StormLightning.ThunderVolume(distance, stroke.Bolt, lightningLook.Thunder);
         if (volume < 0.02f) return;
         double flashIn = Math.Max(0, stroke.Start + (stroke.Pulses - 1) * stroke.Gap - now);
-        long due = capi.ElapsedMilliseconds + (long)((flashIn + StormLightning.ThunderDelay(distance)) * 1000);
-        thunderQueue.Add((due, StormLightning.ThunderSound(distance, stroke.Bolt), volume,
-            StormLightning.ThunderPitch(distance, StormLightning.ThunderUnit(stroke))));
+        double arrives = flashIn + StormLightning.ThunderDelay(distance);
+        float pitch = StormLightning.ThunderPitch(distance, StormLightning.ThunderUnit(stroke));
+        // dev.86: one of several recordings and treatments per strike, sometimes a second roll behind.
+        StormLightning.ThunderLayers(distance, stroke.Bolt, stroke.Seed, thunderLayers);
+        foreach (StormLightning.ThunderLayer layer in thunderLayers)
+        {
+            long due = capi.ElapsedMilliseconds + (long)((arrives + layer.Delay) * 1000);
+            thunderQueue.Add((due, layer.Sound, Math.Min(1f, volume * layer.Volume), pitch * layer.Pitch));
+        }
+    }
+
+    readonly List<StormLightning.ThunderLayer> thunderLayers = new();
+
+    // The whole dark scene lit faintly by our flashes (dev.86): an ambient modifier of our own, kept
+    // last in the game's list so the night and the weather darken first and this lifts after them.
+    // Not one of LodSteadyFogColour's local modifiers, so distant terrain and the seam fog take it too.
+    internal const string SkyGlowModifierName = "dodenslandscapes-lightning";
+    AmbientModifier? skyGlowModifier;
+    long skyGlowOrderMs = long.MinValue;
+    float skyGlowWeight;
+
+    void SetSkyGlow(float weight)
+    {
+        skyGlowWeight = weight;
+        if (skyGlowModifier == null)
+        {
+            if (weight <= 0f) return;
+            skyGlowModifier = new AmbientModifier().EnsurePopulated();
+            skyGlowModifier.FlatFogDensity.Weight = 0f;
+            skyGlowModifier.FlatFogYPos.Weight = 0f;
+            skyGlowModifier.FogMin.Weight = 0f;
+            skyGlowModifier.FogDensity.Weight = 0f;
+            skyGlowModifier.CloudDensity.Weight = 0f;
+            skyGlowModifier.LerpSpeed.Weight = 0f;
+            skyGlowModifier.FogColor.Weight = 0f;
+            skyGlowModifier.AmbientColor.Weight = 0f;
+            skyGlowModifier.SceneBrightness.Value = 1f;
+            skyGlowModifier.FogBrightness.Value = 1f;
+            skyGlowModifier.CloudBrightness.Value = 1f;
+        }
+        var modifiers = capi.Ambient.CurrentModifiers;
+        long nowMs = capi.ElapsedMilliseconds;
+        if (!modifiers.ContainsKey(SkyGlowModifierName)
+            || (nowMs - skyGlowOrderMs > 5000 && modifiers.IndexOfKey(SkyGlowModifierName) != modifiers.Count - 1))
+        {
+            modifiers.Remove(SkyGlowModifierName);
+            modifiers[SkyGlowModifierName] = skyGlowModifier;
+            skyGlowOrderMs = nowMs;
+        }
+        skyGlowModifier.SceneBrightness.Weight = weight;
+        skyGlowModifier.FogBrightness.Weight = weight;
+        skyGlowModifier.CloudBrightness.Weight = Math.Min(1f, weight * 1.3f);
+    }
+
+    void RemoveSkyGlow()
+    {
+        if (skyGlowModifier == null) return;
+        try { capi.Ambient.CurrentModifiers.Remove(SkyGlowModifierName); }
+        catch { }
+        skyGlowModifier = null;
+        skyGlowWeight = 0f;
     }
 
     /// <summary>Plays the thunder whose time has come, as the game plays its own: not placed in the world.</summary>

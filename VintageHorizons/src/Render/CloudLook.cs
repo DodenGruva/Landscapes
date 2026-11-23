@@ -33,14 +33,16 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
     float WetGround = CloudLook.DefaultWetGround, float SnowGround = CloudLook.DefaultSnowGround,
     float HailGround = CloudLook.DefaultHailGround,
     bool Lightning = true, float LightningRate = 1f, float LightningBrightness = 1f, float LightningSize = 1f,
-    float LightningBolts = StormLightning.DefaultBolts, float GroundGlow = 1f, float ThunderVolume = 1f)
+    float LightningBolts = StormLightning.DefaultBolts, float GroundGlow = 1f, float ThunderVolume = 1f,
+    float SkyGlow = 1f)
 {
     /// <summary>The lightning switch and dials as the renderer takes them (dev.82). <c>Lightning</c>:
     /// distant lightning in storm clouds, off computes and lights nothing; <c>LightningRate</c>: how often
     /// strokes come, 0-4; <c>LightningBrightness</c>: how bright a flash is, 0-3; <c>LightningSize</c>: how
     /// far a flash spreads through the cloud and a stroke travels, 0.25-3.</summary>
     internal StormLightning.Look LightningLook =>
-        new(Lightning, LightningRate, LightningBrightness, LightningSize, LightningBolts, GroundGlow, ThunderVolume);
+        new(Lightning, LightningRate, LightningBrightness, LightningSize, LightningBolts, GroundGlow, ThunderVolume,
+            SkyGlow);
 
     internal const float DefaultWetGround = 0.4f, DefaultSnowGround = 0.45f, DefaultHailGround = 0.4f;
 
@@ -55,7 +57,7 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
         Math.Clamp(WetGround, 0f, 1f), Math.Clamp(SnowGround, 0f, 1f), Math.Clamp(HailGround, 0f, 1f),
         Lightning, Math.Clamp(LightningRate, 0f, 4f), Math.Clamp(LightningBrightness, 0f, 3f),
         Math.Clamp(LightningSize, 0.25f, 3f), Math.Clamp(LightningBolts, 0f, 1f), Math.Clamp(GroundGlow, 0f, 3f),
-        Math.Clamp(ThunderVolume, 0f, 2f));
+        Math.Clamp(ThunderVolume, 0f, 2f), Math.Clamp(SkyGlow, 0f, 3f));
 
     /// <summary>The cloud and shadow dials back to their defaults; haze and the ground under weather,
     /// which share Developer > Haze, and lightning, on Developer > Lightning, left as they are.</summary>
@@ -66,7 +68,7 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
             WetGround = WetGround, SnowGround = SnowGround, HailGround = HailGround,
             Lightning = Lightning, LightningRate = LightningRate, LightningBrightness = LightningBrightness,
             LightningSize = LightningSize, LightningBolts = LightningBolts, GroundGlow = GroundGlow,
-            ThunderVolume = ThunderVolume
+            ThunderVolume = ThunderVolume, SkyGlow = SkyGlow
         };
 
     /// <summary>Developer > Lightning back to its defaults, everything else left as it is.</summary>
@@ -75,7 +77,8 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
         {
             Lightning = Default.Lightning, LightningRate = Default.LightningRate,
             LightningBrightness = Default.LightningBrightness, LightningSize = Default.LightningSize,
-            LightningBolts = Default.LightningBolts, GroundGlow = Default.GroundGlow, ThunderVolume = Default.ThunderVolume
+            LightningBolts = Default.LightningBolts, GroundGlow = Default.GroundGlow, ThunderVolume = Default.ThunderVolume,
+            SkyGlow = Default.SkyGlow
         };
 
     /// <summary>Developer > Haze's dials (haze and the ground under weather) back to their defaults,

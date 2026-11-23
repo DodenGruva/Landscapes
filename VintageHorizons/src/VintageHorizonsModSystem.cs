@@ -359,6 +359,7 @@ public class VintageHorizonsConfig
     public float LightningBolts = Render.CloudLook.Default.LightningBolts;
     public float LightningGroundGlow = Render.CloudLook.Default.GroundGlow;
     public float ThunderVolume = Render.CloudLook.Default.ThunderVolume;
+    public float LightningSkyGlow = Render.CloudLook.Default.SkyGlow;
 
     /// <summary>
     /// The settings window shows its Developer tab, with every tuning dial. Off by default
@@ -4182,7 +4183,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         config.FarCloudsStormCoverage, config.FarCloudsStormThickness, config.FarCloudsStormDarkening,
         config.WetGround, config.SnowGround, config.HailGround,
         config.DistantLightning, config.LightningRate, config.LightningBrightness, config.LightningSize,
-        config.LightningBolts, config.LightningGroundGlow, config.ThunderVolume).Normalize();
+        config.LightningBolts, config.LightningGroundGlow, config.ThunderVolume, config.LightningSkyGlow).Normalize();
 
     /// <summary>Puts a cloud look in force at once, without saving it: the dials preview with this.</summary>
     void ApplyCloudLook(CloudLook look)
@@ -4231,6 +4232,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         config.LightningBolts = look.LightningBolts;
         config.LightningGroundGlow = look.GroundGlow;
         config.ThunderVolume = look.ThunderVolume;
+        config.LightningSkyGlow = look.SkyGlow;
         SaveConfig();
     }
 
@@ -5159,7 +5161,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "| hazedistance 0.5-16 (kilometres past vanilla to two thirds of it) | wetground 0-1 (rain darkens "
                 + "distant ground under it; 0 off) | snowground 0-1 (snow lightens it) | hailground 0-1 (hail lightens "
                 + "it, a little blue) | lightning on|off|test (flashes rolling through storm clouds; test lights one "
-                + "ahead whatever the weather) | lightningrate 0-4 | lightningbrightness 0-3 | lightningsize 0.25-3 | lightningbolts 0-1 (share of distant strokes that end in a bolt) | groundglow 0-3 (ground lit under a flash) | thunder 0-2 (thunder volume; 0 silent) "
+                + "ahead whatever the weather) | lightningrate 0-4 | lightningbrightness 0-3 | lightningsize 0.25-3 | lightningbolts 0-1 (share of distant strokes that end in a bolt) | groundglow 0-3 (ground lit under a flash) | thunder 0-2 (thunder volume; 0 silent) | skyglow 0-3 (the whole dark scene lit faintly by a flash) "
                 + "| lightningtest <blocks> (a test stroke that far ahead).")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("value"),
                       capi.ChatCommands.Parsers.OptionalWord("fill"))
@@ -5206,7 +5208,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                     return TextCommandResult.Success(dials);
                 }
 
-                if (value is "lightning" or "lightningrate" or "lightningbrightness" or "lightningsize" or "lightningbolts" or "groundglow" or "thunder" or "lightningtest")
+                if (value is "lightning" or "lightningrate" or "lightningbrightness" or "lightningsize" or "lightningbolts" or "groundglow" or "thunder" or "skyglow" or "lightningtest")
                 {
                     string word = args.Parsers[1].IsMissing ? "" : ((string)args[1]).ToLowerInvariant();
                     if (renderer == null)
@@ -5236,6 +5238,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                             "lightningbolts" => look with { LightningBolts = dial },
                             "groundglow" => look with { GroundGlow = dial },
                             "thunder" => look with { ThunderVolume = dial },
+                            "skyglow" => look with { SkyGlow = dial },
                             _ => look with { LightningSize = dial },
                         };
                     }

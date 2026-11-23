@@ -23,6 +23,64 @@ public static class StormLightningChecks
         OwnCloudPass(c);
         Thunder(c);
         GroundGlow(c);
+        ThunderVariety(c);
+        SkyGlow(c);
+    }
+
+    static void ThunderVariety(Check c)
+    {
+        var layers = new List<StormLightning.ThunderLayer>();
+        var farFirsts = new HashSet<(string, float)>();
+        var nearFirsts = new HashSet<(string, float)>();
+        int rolls = 0, claps = 0, missing = 0, loud = 0;
+        var seen = new HashSet<string>();
+        for (ulong seed = 1; seed < 2000; seed++)
+        {
+            StormLightning.ThunderLayers(5000, false, seed * 0x9E3779B97F4A7C15UL, layers);
+            farFirsts.Add((layers[0].Sound, layers[0].Pitch));
+            claps++;
+            if (layers.Count > 1) rolls++;
+            foreach (var l in layers)
+            {
+                seen.Add(l.Sound);
+                if (l.Volume > 1.15f) loud++;
+            }
+            StormLightning.ThunderLayers(800, true, seed * 0x9E3779B97F4A7C15UL, layers);
+            nearFirsts.Add((layers[0].Sound, layers[0].Pitch));
+            foreach (var l in layers) seen.Add(l.Sound);
+        }
+        c.Eq(4, farFirsts.Count, "four different treatments of distant thunder (owner: repeated claps sounded the same)");
+        c.Eq(4, nearFirsts.Count, "and four for a close bolt");
+        c.Near(0.45, rolls / (double)claps, 0.04, "nearly half roll on with a second, quieter rumble");
+        c.Eq(0, loud, "no layer louder than the clap allows");
+        foreach (string sound in seen)
+            c.True(File.Exists(Path.Combine(GameAssemblies.GamePath, "assets", "survival", sound)), "the game has " + sound);
+        StormLightning.ThunderLayers(5000, false, 42, layers);
+        var again = new List<StormLightning.ThunderLayer>();
+        StormLightning.ThunderLayers(5000, false, 42, again);
+        c.True(layers.SequenceEqual(again), "the same strike always sounds the same, for every player");
+        c.True(layers.All(l => l.Delay >= 0 && l.Delay <= 1.6), "a second roll comes within 1.6 s");
+    }
+
+    static void SkyGlow(Check c)
+    {
+        StormLightning.Flash[] at(double d) => [new StormLightning.Flash(d, 0, 150, 1f)];
+        float g1 = StormLightning.SkyGlow(at(1000), [], 0, 0);
+        float g3 = StormLightning.SkyGlow(at(3000), [], 0, 0);
+        float g6 = StormLightning.SkyGlow(at(6000), [], 0, 0);
+        c.True(g1 > g3 && g3 > g6 && g6 > 0.1f, "a flash lights the scene less the further away, still a little at 6 km");
+        c.True(StormLightning.SkyGlow([], [new StormLightning.BoltFlash(1000, 0, 1f, 1)], 0, 0) > g1,
+            "a bolt more than a flash in the cloud");
+        c.Eq(0f, StormLightning.SkyGlowWeight(5f, 1f, 1f), "none by day");
+        c.True(StormLightning.SkyGlowWeight(g1, 1f, 0f) > 0.05f, "a nearby flash lifts the dark scene");
+        c.True(StormLightning.SkyGlowWeight(100f, 3f, 0f) <= 0.35f, "never more than a faint lift, however many flashes");
+        c.Eq(0f, StormLightning.SkyGlowWeight(g1, 0f, 0f), "Sky glow 0 is off");
+        c.False(LodSteadyFogColour.IsLocal(LodTerrainRenderer.SkyGlowModifierName),
+            "distant terrain and the seam fog take the glow too, as they take the night");
+        CloudLook look = (CloudLook.Default with { SkyGlow = 7f }).Normalize();
+        c.True(look.SkyGlow == 3f && CloudLook.Default.LightningLook.SkyGlow == 1f, "Sky glow 0-3, on at 100% by default");
+        var legacy = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>("{}")!;
+        c.Eq(1f, legacy.LightningSkyGlow, "existing configs get it at its default");
     }
 
     static void Thunder(Check c)
