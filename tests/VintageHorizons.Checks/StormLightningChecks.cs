@@ -28,7 +28,48 @@ public static class StormLightningChecks
         Dev87(c);
         Dev88(c);
         Dev89(c);
+        Dev91(c);
     }
+
+    static void Dev91(Check c)
+    {
+        // Where each ground spot's light comes from: flashes from the cloud base, bolts from mid channel.
+        var bolts = new[]
+        {
+            new StormLightning.BoltFlash(0, 0, 1f, 1),
+            new StormLightning.BoltFlash(500, 0, 1f, 0, GroundY: 120),
+        };
+        var sources = new (double SourceY, bool Bolt)[StormLightning.MaxGroundFlashes];
+        StormLightning.GroundFlashSources(2, bolts, 4, 200, _ => 100, sources);
+        c.True(sources[0] == (200, false) && sources[1] == (200, false), "a flash's light comes from the cloud base");
+        c.True(sources[2] == (150, true), "our bolt's from halfway up its channel, its ground from the weather field");
+        c.True(sources[3] == (160, true), "the game's bolt's from halfway up, from the ground it struck");
+        StormLightning.GroundFlashSources(0, [new StormLightning.BoltFlash(0, 0, 1f, 1, GroundY: 260)], 1, 200, _ => 0, sources);
+        c.True(sources[0].SourceY == 200, "a bolt striking above the cloud base comes from the cloud base");
+
+        string finish = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes",
+            "shaderincludes", "lodsurfacefinish.fsh"));
+        foreach ((string where, string text) in new[] { ("distant terrain", finish),
+                     ("vanilla terrain", VintageHorizonsPatcherText()) })
+        {
+            c.True(text.Contains("clamp(0.5 + 0.9 * dot(vhFace, normalize(vhToLight)), 0.15, 1.3)", StringComparison.Ordinal),
+                $"{where}: surfaces turned toward a flash or bolt light more, away less (dev.91, C)");
+            c.True(text.Contains("vhSource.y > 0.5 && vhFlashShadows == 1", StringComparison.Ordinal)
+                    && text.Contains("vhBlocked = max(vhBlocked, clamp((vhLand - vhRay) / 8.0, 0.0, 1.0));", StringComparison.Ordinal),
+                $"{where}: hills and forests in the land height map hold a bolt's light back (dev.91, B)");
+            c.True(text.Contains("if (vhT * length(vhToLight.xz) < 10.0) continue;", StringComparison.Ordinal),
+                $"{where}: a pixel does not shadow itself with its own cell's mean top");
+        }
+        string renderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
+            "LodTerrainRenderer.VanillaShadows.cs"));
+        c.True(renderer.Contains("ApplyGroundLightning(program, vanilla: true);", StringComparison.Ordinal)
+                && renderer.Contains("terrainOn || vanillaBoltShadows ? shadowHeights.TextureId : fallbackTex", StringComparison.Ordinal),
+            "vanilla terrain gets the land height map for a bolt at night too, and keeps it by day");
+    }
+
+    static string VintageHorizonsPatcherText() =>
+        typeof(VanillaShadowShaderPatcher).GetField("FragmentHelpers",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null) as string ?? "";
 
     // The shader's flash shape, transcribed: a core and a glow fading through the cloud.
     static double FlashShape(double r2) =>
@@ -217,7 +258,7 @@ public static class StormLightningChecks
             "the Lightning page's nine dials end above the version line");
         string renderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
             "LodTerrainRenderer.VanillaShadows.cs"));
-        c.True(renderer.Contains("ApplyGroundLightning(program);", StringComparison.Ordinal),
+        c.True(renderer.Contains("ApplyGroundLightning(program, vanilla: true);", StringComparison.Ordinal),
             "vanilla terrain gets the glow's spots with its other frame values, whatever its shadows do");
         c.True((d with { GroundGlowArea = 20f }).Normalize().GroundGlowArea == 10f
                 && (d with { GroundGlowArea = 9f }).Normalize().GroundGlowArea == 9f && d.LightningLook.GroundArea == 1f,

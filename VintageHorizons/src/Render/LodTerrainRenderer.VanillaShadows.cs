@@ -166,7 +166,7 @@ public partial class LodTerrainRenderer
         AssignSamplerUnit(program, "vhHorizonShadowMap");
 
         // Distant lightning's ground glow on vanilla terrain (dev.90), whatever the shadows do.
-        ApplyGroundLightning(program);
+        ApplyGroundLightning(program, vanilla: true);
 
         if (!VanillaTerrainShadowsEnabled)
         {
@@ -276,7 +276,7 @@ public partial class LodTerrainRenderer
             SetUniformMatrix(program, "vhVanillaShadowMatrix", uniforms.ToShadowMapSpaceMatrixFar);
 
         int prevActive = GL.GetInteger(GetPName.ActiveTexture);
-        BindSampler2D(program, "vhShadowHeights", terrainOn ? shadowHeights.TextureId : fallbackTex);
+        BindSampler2D(program, "vhShadowHeights", terrainOn || vanillaBoltShadows ? shadowHeights.TextureId : fallbackTex);
         BindSampler2D(program, "vhFineShadowHeights", small ? fineShadowHeights.TextureId : fallbackTex);
         BindSampler2D(program, "vhCloudShadowBounds", bounds ? weatherBoundsTexture : fallbackTex);
         BindSampler2D(program, "vhCloudShadowProjection", cloudFade ? cloudShadowProjectionTexture : fallbackTex);

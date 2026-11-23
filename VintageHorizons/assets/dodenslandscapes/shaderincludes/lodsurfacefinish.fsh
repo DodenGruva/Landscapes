@@ -213,15 +213,42 @@
 
     // Distant lightning (dev.85): ground under a flash or a bolt catches its cold light for a moment,
     // in its own colour, whatever shade or shadow it is in.
+    // dev.91: each surface turned toward the light is lit more and away from it less, and hills and
+    // forests between a bolt and the ground (the terrain shadow height map) hold its light back.
     if (vhGroundFlashCount > 0)
     {
+        vec3 vhFace = normalize(cross(dFdx(worldPos.xyz), dFdy(worldPos.xyz)));
+        if (dot(vhFace, worldPos.xyz) > 0.0) vhFace = -vhFace;
         float vhFlashLit = 0.0;
         for (int vhFlash = 0; vhFlash < vhGroundFlashCount; vhFlash++)
         {
             vec4 vhF = vhGroundFlashes[vhFlash];
             vec2 vhD = (worldPos.xz - vhF.xy) / max(vhF.z, 1.0);
             float vhQ = max(0.0, 1.0 - dot(vhD, vhD));
-            vhFlashLit += vhF.w * vhQ * vhQ;
+            if (vhQ <= 0.0) continue;
+            vec2 vhSource = vhGroundFlashSource[vhFlash];
+            vec3 vhToLight = vec3(vhF.x - worldPos.x, vhSource.x - yLevel, vhF.y - worldPos.z);
+            float vhFacing = clamp(0.5 + 0.9 * dot(vhFace, normalize(vhToLight)), 0.15, 1.3);
+            float vhSight = 1.0;
+            if (vhSource.y > 0.5 && vhFlashShadows == 1 && length(vhToLight.xz) > 4.0)
+            {
+                float vhBlocked = 0.0;
+                for (int vhStep = 1; vhStep <= 10; vhStep++)
+                {
+                    float vhT = float(vhStep) / 11.0;
+                    vhT *= vhT;
+                    // Not the receiver's own 8-block cell: its mean top can stand above a pixel low on a slope.
+                    if (vhT * length(vhToLight.xz) < 10.0) continue;
+                    vec2 vhAt = worldPos.xz + vhToLight.xz * vhT;
+                    if (dot(vhAt, vhAt) > vhShadowReach * vhShadowReach) break;
+                    float vhLand = texture(vhShadowHeights, (vhAt + vhShadowWrap) / vhShadowSpan).r * 4096.0;
+                    float vhRay = yLevel + 2.0 + vhToLight.y * vhT;
+                    vhBlocked = max(vhBlocked, clamp((vhLand - vhRay) / 8.0, 0.0, 1.0));
+                    if (vhBlocked >= 1.0) break;
+                }
+                vhSight = 1.0 - vhBlocked;
+            }
+            vhFlashLit += vhF.w * vhQ * vhQ * vhFacing * vhSight;
         }
         terraColor.rgb += albedo * vhGroundFlashColour * min(vhFlashLit, 1.5);
     }

@@ -87,8 +87,31 @@ internal static class StormLightning
     /// <summary>A lit spot in the cloud: world X and Z, how far it reaches and how bright it is.</summary>
     internal readonly record struct Flash(double X, double Z, float Radius, float Light);
 
-    /// <summary>A bolt lit now: where it comes down, how bright, and the seed of its shape.</summary>
-    internal readonly record struct BoltFlash(double X, double Z, float Light, ulong Seed);
+    /// <summary>A bolt lit now: where it comes down, how bright, and the seed of its shape;
+    /// <paramref name="GroundY"/> where it strikes when known (the game's own bolts), NaN otherwise.</summary>
+    internal readonly record struct BoltFlash(double X, double Z, float Light, ulong Seed, double GroundY = double.NaN);
+
+    /// <summary>
+    /// Where each ground spot's light comes from (dev.91), in the order <see cref="GroundFlashes"/> wrote
+    /// them: a flash in the cloud from the cloud base, a bolt from halfway up its channel, which also
+    /// marks it as a bolt, whose light hills and forests block. <paramref name="groundOf"/> gives a bolt's
+    /// ground height where it does not carry one.
+    /// </summary>
+    internal static void GroundFlashSources(int flashes, ReadOnlySpan<BoltFlash> bolts, int spots, double cloudY,
+        Func<BoltFlash, double> groundOf, Span<(double SourceY, bool Bolt)> into)
+    {
+        for (int i = 0; i < spots && i < into.Length; i++)
+        {
+            if (i < flashes)
+            {
+                into[i] = (cloudY, false);
+                continue;
+            }
+            BoltFlash b = bolts[i - flashes];
+            double ground = double.IsFinite(b.GroundY) ? b.GroundY : groundOf(b);
+            into[i] = (0.5 * (Math.Min(ground, cloudY) + cloudY), true);
+        }
+    }
 
     /// <summary>Strokes a second for a region from the game's per-tick bolt chance.</summary>
     internal static float StrokesPerSecond(float ratePerTick, float rateDial) =>

@@ -308,6 +308,11 @@ uniform vec3 vhWetGround;
 uniform int vhGroundFlashCount;
 uniform vec4 vhGroundFlashes[16];
 uniform vec3 vhGroundFlashColour;
+// Where each spot's light comes from (dev.91): x the source's world height (a flash's cloud base, a
+// bolt's mid channel), y 1 for a bolt, whose light hills and forests block (the terrain shadow height
+// map, when vhFlashShadows is 1).
+uniform vec2 vhGroundFlashSource[16];
+uniform int vhFlashShadows;
 
 // Terrain shadows (LodShadowHeightField): the mean top of the land and its canopy per 8-block
 // cell, height / 4096, 0 unknown, in a repeating ring. Strength 0 is off, and the map is read only

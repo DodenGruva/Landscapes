@@ -326,7 +326,8 @@ public partial class LodTerrainRenderer
             float light = StormLightning.GameBoltLight(bolt.secondsAlive) * StormLightning.GameBoltShare;
             if (light <= 0.01f) continue;
             if (gameBoltCount < gameBolts.Length)
-                gameBolts[gameBoltCount++] = new StormLightning.BoltFlash(bolt.origin.X, bolt.origin.Z, light, 0);
+                gameBolts[gameBoltCount++] = new StormLightning.BoltFlash(bolt.origin.X, bolt.origin.Z, light, 0,
+                    bolt.origin.Y);
             count = StormLightning.AddFlash(lightningLit, count,
                 new StormLightning.Flash(bolt.origin.X, bolt.origin.Z, 150f * size, 1.2f * light * lightScale));
         }
@@ -414,7 +415,29 @@ public partial class LodTerrainRenderer
     readonly (double X, double Z, float Radius, float Light)[] groundFlashSpots =
         new (double, double, float, float)[StormLightning.MaxGroundFlashes];
     readonly float[] groundFlashUniforms = new float[StormLightning.MaxGroundFlashes * 4];
-    readonly Dictionary<int, (int Count, int Flashes, int Colour, int PerLight)> groundFlashLocations = new();
+    readonly (double SourceY, bool Bolt)[] groundFlashSourceSpots = new (double, bool)[StormLightning.MaxGroundFlashes];
+    readonly float[] groundFlashSourceUniforms = new float[StormLightning.MaxGroundFlashes * 2];
+    System.Func<StormLightning.BoltFlash, double>? boltGroundOf;
+
+    /// <summary>A vanilla program in use needs the land height map for a bolt's shadows this frame.</summary>
+    bool vanillaBoltShadows;
+
+    sealed class GroundFlashLocations(int id)
+    {
+        internal readonly int Count = OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashCount");
+        internal readonly int Flashes = OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashes");
+        internal readonly int Colour = OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashColour");
+        internal readonly int PerLight = OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashPerLight");
+        internal readonly int Source = OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashSource");
+        internal readonly int Shadows = OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhFlashShadows");
+    }
+
+    readonly Dictionary<int, GroundFlashLocations> groundFlashLocations = new();
+
+    /// <summary>A bolt's ground: where the weather field samples it, or sea level off the field.</summary>
+    double BoltGround(StormLightning.BoltFlash bolt) =>
+        lightningField is { } field && field.TryAt(bolt.X, bolt.Z, out FarRainTable.Cell cell, out _)
+            ? cell.Y : capi.World.SeaLevel;
 
     /// <summary>
     /// One over the light distant terrain has at the seam, where vanilla hands over to it (the terrain
@@ -434,16 +457,13 @@ public partial class LodTerrainRenderer
     /// Cached terrain's ground glow, set with the rest of a terrain program's frame values. Set by
     /// location so a program that optimised the glow out is simply skipped.
     /// </summary>
-    void ApplyGroundLightning(Vintagestory.API.Client.IShaderProgram prog)
+    void ApplyGroundLightning(Vintagestory.API.Client.IShaderProgram prog, bool vanilla = false)
     {
         if (prog is not Vintagestory.Client.NoObf.ShaderProgramBase native) return;
         int id = native.ProgramId;
         if (!groundFlashLocations.TryGetValue(id, out var at))
         {
-            at = (OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashCount"),
-                OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashes"),
-                OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashColour"),
-                OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashPerLight"));
+            at = new GroundFlashLocations(id);
             groundFlashLocations[id] = at;
         }
         if (at.Count < 0) return;
@@ -473,6 +493,34 @@ public partial class LodTerrainRenderer
         if (at.Flashes >= 0) OpenTK.Graphics.OpenGL4.GL.Uniform4(at.Flashes, count, groundFlashUniforms);
         var colour = CloudLightningShaderPatcher.FlashColour;
         if (at.Colour >= 0) OpenTK.Graphics.OpenGL4.GL.Uniform3(at.Colour, colour.R, colour.G, colour.B);
+
+        // dev.91: where each spot's light comes from, so surfaces turn to it and hills block a bolt's.
+        float cloudY = capi.ModLoader.GetModSystem<Vintagestory.GameContent.WeatherSystemClient>() is { } weather
+            ? weather.CloudLevelRel * capi.World.BlockAccessor.MapSizeY : capi.World.SeaLevel + 100;
+        StormLightning.GroundFlashSources(Math.Min(flashes, count), allBolts.AsSpan(0, bolts), count, cloudY,
+            boltGroundOf ??= BoltGround, groundFlashSourceSpots);
+        bool anyBolt = false;
+        for (int i = 0; i < count; i++)
+        {
+            groundFlashSourceUniforms[2 * i] = (float)groundFlashSourceSpots[i].SourceY;
+            groundFlashSourceUniforms[2 * i + 1] = groundFlashSourceSpots[i].Bolt ? 1f : 0f;
+            anyBolt |= groundFlashSourceSpots[i].Bolt;
+        }
+        if (at.Source >= 0) OpenTK.Graphics.OpenGL4.GL.Uniform2(at.Source, count, groundFlashSourceUniforms);
+        bool shadows = anyBolt && TerrainShadowsDrawable;
+        if (at.Shadows >= 0) OpenTK.Graphics.OpenGL4.GL.Uniform1(at.Shadows, shadows ? 1 : 0);
+        if (vanilla) vanillaBoltShadows = shadows;
+        if (!shadows || !vanilla) return;
+        // The vanilla shaders get the land height map only while sun shadows draw, never at night;
+        // a bolt's shadows need it whenever one is lit.
+        LodShadowHeightField.Shape coarse = LodShadowHeightField.Coarse;
+        SetUniform(native, "vhCameraY", (float)camPos.Y);
+        SetUniform(native, "vhShadowWrap", (float)RainWrap(camPos.X, coarse.SpanBlocks), (float)RainWrap(camPos.Z, coarse.SpanBlocks));
+        SetUniform(native, "vhShadowSpan", (float)coarse.SpanBlocks);
+        SetUniform(native, "vhShadowReach", coarse.ReachBlocks);
+        int active = OpenTK.Graphics.OpenGL4.GL.GetInteger(OpenTK.Graphics.OpenGL4.GetPName.ActiveTexture);
+        BindSampler2D(native, "vhShadowHeights", shadowHeights.TextureId);
+        OpenTK.Graphics.OpenGL4.GL.ActiveTexture((OpenTK.Graphics.OpenGL4.TextureUnit)active);
     }
 
     // Why strokes were dropped, for the log (dev.83): the owner saw the game's bolts but no flash.
