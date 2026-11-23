@@ -25,6 +25,67 @@ public static class StormLightningChecks
         GroundGlow(c);
         ThunderVariety(c);
         SkyGlow(c);
+        Dev87(c);
+    }
+
+    static void Dev87(Check c)
+    {
+        // Thunder no longer stretched far past its flash (owner: some claps much longer than the flash).
+        var layers = new List<StormLightning.ThunderLayer>();
+        float slowest = 2f;
+        bool veryNearFar = false;
+        for (ulong seed = 1; seed < 2000; seed++)
+            foreach (double d in new[] { 800.0, 3000, 11000 })
+                foreach (bool bolt in new[] { false, true })
+                {
+                    StormLightning.ThunderLayers(d, bolt, seed * 0x9E3779B97F4A7C15UL, layers);
+                    float clap = StormLightning.ThunderPitch(d, 0.0);
+                    foreach (var l in layers)
+                    {
+                        slowest = Math.Min(slowest, Math.Max(StormLightning.MinThunderPitch, clap * l.Pitch));
+                        veryNearFar |= (d > 1500 || !bolt) && l.Sound.EndsWith("verynear.ogg");
+                    }
+                }
+        c.True(slowest >= StormLightning.MinThunderPitch && StormLightning.MinThunderPitch >= 0.7f,
+            "no layer plays slower than 0.72, so none lasts more than about 1.4 times its recording");
+        c.False(veryNearFar, "the long very-near clap only for a close bolt");
+        StormLightning.ThunderLayers(3000, false, 7, layers);
+        c.True(layers.All(l => l.Delay <= 1.0), "a second roll follows within a second");
+
+        // The game's own bolts light the area as ours do.
+        c.Eq(0f, StormLightning.GameBoltLight(-0.01f), "dark before the game's bolt");
+        c.True(StormLightning.GameBoltLight(0.1f) > 0.9f, "bright as it lands");
+        c.True(StormLightning.GameBoltLight(0.5f) < StormLightning.GameBoltLight(0.2f), "fading after");
+        c.Eq(0f, StormLightning.GameBoltLight(0.71f), "gone when the game ends it");
+        var flashes = new StormLightning.Flash[StormLightning.MaxFlashes];
+        int n = 0;
+        for (int i = 0; i < StormLightning.MaxFlashes; i++)
+            n = StormLightning.AddFlash(flashes, n, new StormLightning.Flash(i, 0, 100, 0.1f));
+        n = StormLightning.AddFlash(flashes, n, new StormLightning.Flash(99, 0, 200, 1.2f));
+        c.True(n == StormLightning.MaxFlashes && flashes.Any(f => f.X == 99), "a bright game bolt takes a dim flash's place");
+        string renderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
+            "LodTerrainRenderer.Lightning.cs"));
+        c.True(renderer.Contains("count = CollectGameBolts(count, lightScale, look);", StringComparison.Ordinal)
+                && renderer.Contains("allBolts.AsSpan(0, bolts)", StringComparison.Ordinal)
+                && renderer.Contains("allBolts.AsSpan(0, glowBolts)", StringComparison.Ordinal),
+            "the game's bolts light the cloud, the ground and the dark scene");
+        c.False(renderer.Contains("gameBolts[i]", StringComparison.Ordinal)
+                && File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
+                    "LodTerrainRenderer.LightningBolts.cs")).Contains("allBolts", StringComparison.Ordinal),
+            "but we never draw them again: the game draws its own");
+
+        // A broad glow around each flash's core, in both cloud passes.
+        string body = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes",
+            "shaderincludes", "lodprecipitationbody.fsh"));
+        c.True(body.Contains("lit += f.w * (q * q + 0.35 * wide * wide);", StringComparison.Ordinal)
+                && CloudLightningShaderPatcher.Declarations.Contains("lit += f.w * (q * q + 0.35 * wide * wide);",
+                    StringComparison.Ordinal),
+            "the light reaches three times as far through the cloud, softly (owner: too isolated)");
+
+        string mod = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "VintageHorizonsModSystem.cs"));
+        c.True(mod.Contains("bolt = blocks >= 2f;", StringComparison.Ordinal)
+                && renderer.Contains("internal string AddLightningTest(double distance, bool bolt = true)", StringComparison.Ordinal),
+            ".dlclouds lightningtest 1 lights the cloud without a bolt");
     }
 
     static void ThunderVariety(Check c)
@@ -127,7 +188,8 @@ public static class StormLightningChecks
         c.True(spots[0].Radius > 150 && spots[0].Light < 0.8f, "under a flash a wider, softer spread");
         c.True(spots[1].X == 300 && spots[1].Light > 0.9f, "under a bolt a brighter pool");
         c.Eq(0, StormLightning.GroundFlashes(flashes, bolts, 0f, 1f, spots), "Ground glow 0 lights nothing");
-        c.Eq(StormLightning.MaxGroundFlashes, StormLightning.MaxFlashes + StormLightning.MaxBolts, "room for every flash and bolt");
+        c.Eq(StormLightning.MaxGroundFlashes, StormLightning.MaxFlashes + 2 * StormLightning.MaxBolts,
+            "room for every flash, our bolts and the game's");
 
         string assets = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes", "shaderincludes");
         string inputs = File.ReadAllText(Path.Combine(assets, "lodfragmentinputs.fsh"));

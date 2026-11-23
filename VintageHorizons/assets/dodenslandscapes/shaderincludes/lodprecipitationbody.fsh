@@ -25,8 +25,12 @@ vec3 flashLight(vec2 pointXZ, float aboveBase)
     {
         vec4 f = vhFlashes[i];
         vec2 d = (pointXZ - f.xy) / max(f.z, 1.0);
-        float q = max(0.0, 1.0 - dot(d, d));
-        lit += f.w * q * q;
+        float r2 = dot(d, d);
+        // A bright core, and a broad glow out to three times as far through the cloud (dev.87; owner:
+        // the light inside the cloud seemed too isolated, when lightning lights much more of it).
+        float q = max(0.0, 1.0 - r2);
+        float wide = max(0.0, 1.0 - r2 / 9.0);
+        lit += f.w * (q * q + 0.35 * wide * wide);
     }
     return vhFlashColour * (min(lit, 2.0) * mix(1.0, 0.5, smoothstep(0.0, 250.0, aboveBase)));
 }

@@ -5162,7 +5162,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "distant ground under it; 0 off) | snowground 0-1 (snow lightens it) | hailground 0-1 (hail lightens "
                 + "it, a little blue) | lightning on|off|test (flashes rolling through storm clouds; test lights one "
                 + "ahead whatever the weather) | lightningrate 0-4 | lightningbrightness 0-3 | lightningsize 0.25-3 | lightningbolts 0-1 (share of distant strokes that end in a bolt) | groundglow 0-3 (ground lit under a flash) | thunder 0-2 (thunder volume; 0 silent) | skyglow 0-3 (the whole dark scene lit faintly by a flash) "
-                + "| lightningtest <blocks> (a test stroke that far ahead).")
+                + "| lightningtest 1 (a test stroke in the cloud only) | lightningtest 2 (with its bolt) | lightningtest <blocks> (with its bolt, that far ahead).")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("value"),
                       capi.ChatCommands.Parsers.OptionalWord("fill"))
             .HandleWith(args =>
@@ -5215,11 +5215,20 @@ public partial class VintageHorizonsModSystem : ModSystem
                         return TextCommandResult.Success("[Landscapes] the distant-terrain renderer did not start; the client log says why.");
                     if (value == "lightningtest" || (value == "lightning" && word == "test"))
                     {
+                        // lightningtest 1: in the cloud only; 2: with its bolt; a larger number: that far ahead,
+                        // with its bolt (dev.87; owner wanted to test the light in the cloud on its own).
                         float blocks = 1500f;
+                        bool bolt = true;
                         if (value == "lightningtest" && word != "" && !TryParseSetting(word, out blocks))
-                            return TextCommandResult.Success("[Landscapes] use a distance in blocks, as in .dlclouds lightningtest 2500.");
+                            return TextCommandResult.Success("[Landscapes] use .dlclouds lightningtest 1 (in the cloud only), "
+                                + "2 (with a bolt) or a distance in blocks, as in .dlclouds lightningtest 2500.");
+                        if (value == "lightningtest" && word != "" && blocks < 10f)
+                        {
+                            bolt = blocks >= 2f;
+                            blocks = 1500f;
+                        }
                         string test = "[Landscapes] lightning test: "
-                            + renderer.AddLightningTest(Math.Clamp(blocks, 50f, FarClouds.MaxReachBlocks)) + ".";
+                            + renderer.AddLightningTest(Math.Clamp(blocks, 50f, FarClouds.MaxReachBlocks), bolt) + ".";
                         Mod.Logger.Notification(test);
                         return TextCommandResult.Success(test);
                     }

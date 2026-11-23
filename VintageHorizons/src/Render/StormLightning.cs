@@ -357,7 +357,14 @@ internal static class StormLightning
     /// <summary>Deeper the further away, as the air takes the high notes: 1.05 close, 0.6 at the far end.
     /// <paramref name="unit"/> in [0, 1) varies it a little stroke to stroke.</summary>
     internal static float ThunderPitch(double distance, double unit) =>
-        (float)(Math.Clamp(1.05 - Math.Max(0, distance) / 16000.0, 0.6, 1.05) * (0.86 + 0.28 * unit));
+        (float)(Math.Clamp(1.05 - Math.Max(0, distance) / 16000.0, 0.8, 1.05) * (0.9 + 0.2 * unit));
+
+    /// <summary>
+    /// The slowest a layer may play (dev.87): a lower pitch plays a recording slower and so longer,
+    /// and dev.86 stacked three of them (treatment, distance, spread) down to a third of the speed,
+    /// three times as long; the owner found some claps far longer than their flash.
+    /// </summary>
+    internal const float MinThunderPitch = 0.72f;
 
     /// <summary>The game's sound for a strike: its near crack for a bolt within 1.5 km, its distant rumble otherwise.</summary>
     internal static string ThunderSound(double distance, bool bolt) =>
@@ -384,15 +391,17 @@ internal static class StormLightning
     internal static void ThunderLayers(double distance, bool bolt, ulong seed, List<ThunderLayer> into)
     {
         into.Clear();
+        // dev.87: gentler slowing, and the very near clap (three times the distant one's length) only for
+        // a close bolt, so no clap outlasts its flash by much.
         int pick = (int)(Unit(seed, 130) * 4);
         if (bolt && distance < 1500)
         {
             switch (pick)
             {
                 case 0: into.Add(new(Near, 1f, 1f, 0)); break;
-                case 1: into.Add(new(VeryNear, 0.9f, 0.95f, 0)); break;
-                case 2: into.Add(new(NoDistance, 0.85f, 1f, 0)); into.Add(new(VeryNear, 0.5f, 0.7f, 0.25)); break;
-                default: into.Add(new(Near, 0.9f, 0.85f, 0)); break;
+                case 1: into.Add(new(VeryNear, 0.9f, 1f, 0)); break;
+                case 2: into.Add(new(NoDistance, 0.85f, 1f, 0)); into.Add(new(Near, 0.5f, 0.9f, 0.2)); break;
+                default: into.Add(new(Near, 0.9f, 0.9f, 0)); break;
             }
         }
         else
@@ -401,12 +410,12 @@ internal static class StormLightning
             {
                 case 0: into.Add(new(Distant, 1f, 1f, 0)); break;
                 case 1: into.Add(new(Grumble, 1.1f, 1f, 0)); break;
-                case 2: into.Add(new(VeryNear, 0.7f, 0.62f, 0)); break;
-                default: into.Add(new(Near, 0.75f, 0.72f, 0)); break;
+                case 2: into.Add(new(Distant, 0.9f, 0.88f, 0)); break;
+                default: into.Add(new(Near, 0.75f, 0.88f, 0)); break;
             }
         }
         if (Unit(seed, 131) < 0.45)
-            into.Add(new(Unit(seed, 132) < 0.5 ? Grumble : Distant, 0.45f, 0.85f, 0.4 + 1.2 * Unit(seed, 133)));
+            into.Add(new(Unit(seed, 132) < 0.5 ? Grumble : Distant, 0.4f, 0.95f, 0.3 + 0.7 * Unit(seed, 133)));
     }
 
     /// <summary>
@@ -444,8 +453,8 @@ internal static class StormLightning
     /// <summary>A unit hash of a stroke for its thunder's pitch.</summary>
     internal static double ThunderUnit(in Stroke stroke) => Unit(stroke.Seed, 120);
 
-    /// <summary>At most this many lit spots on the ground: the flashes and the bolts.</summary>
-    internal const int MaxGroundFlashes = MaxFlashes + MaxBolts;
+    /// <summary>At most this many lit spots on the ground: the flashes, our bolts and the game's (dev.87).</summary>
+    internal const int MaxGroundFlashes = MaxFlashes + 2 * MaxBolts;
 
     /// <summary>
     /// The spots of ground lit now (dev.85), x, z, radius, light, into <paramref name="into"/>: under
@@ -528,6 +537,22 @@ internal static class StormLightning
             count = Keep(into, count, new Flash(x, z, stroke.Radius, light));
         }
         return count;
+    }
+
+    /// <summary>One more flash into a full list: kept if brighter than the dimmest (dev.87: the game's own bolts).</summary>
+    internal static int AddFlash(Span<Flash> into, int count, Flash flash) => Keep(into, count, flash);
+
+    /// <summary>
+    /// The light of one of the game's own bolts (dev.87; owner: "vanilla's lightning bolts do not
+    /// illuminate the surrounding area like ours do"), from its <c>secondsAlive</c>: the game grows it
+    /// over its first 0.1 and ends it at 0.7, so it is bright as it lands and fades out after.
+    /// </summary>
+    internal static float GameBoltLight(float secondsAlive)
+    {
+        if (secondsAlive < 0f || secondsAlive > 0.7f) return 0f;
+        float grow = Math.Min(1f, secondsAlive / 0.1f);
+        float tail = 1f - secondsAlive / 0.7f;
+        return grow * MathF.Sqrt(tail);
     }
 
     /// <summary>Keeps the brightest: fills, then replaces the dimmest when a brighter one comes.</summary>

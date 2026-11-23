@@ -306,7 +306,7 @@ uniform vec3 vhWetGround;
 // Distant lightning's ground glow (dev.85): flashes and bolts, x, z relative to the camera, the
 // radius in blocks and the light, already scaled by Ground glow and the daylight fade. Count 0 is off.
 uniform int vhGroundFlashCount;
-uniform vec4 vhGroundFlashes[12];
+uniform vec4 vhGroundFlashes[16];
 uniform vec3 vhGroundFlashColour;
 
 // Terrain shadows (LodShadowHeightField): the mean top of the land and its canopy per 8-block

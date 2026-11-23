@@ -83,7 +83,7 @@ public partial class LodTerrainRenderer
                 : !boltShaderOk ? "bolts waiting for their shader" : $"{lightningBoltsSeen} bolts";
             string state = lightningOffReason.Length > 0 ? "; " + lightningOffReason : "";
             return $"distant lightning on ({dials}), {pass}: {lightningStorms.Count} thunderstorm regions in range"
-                + $" ({lightningHeldStorms} with the game's own weather), {lightningStrokesSeen} strokes, {bolts} and"
+                + $" ({lightningHeldStorms} with the game's own weather), {lightningStrokesSeen} strokes, {bolts}, {gameBoltsSeen} of the game's own bolts lit and"
                 + $" {thunderPlayed} thunderclaps this session ({thunderQueue.Count} on their way),"
                 + $" dropped {lightningDropDry} where too little rain falls, {lightningDropCold} too cold,"
                 + $" {lightningDropOff} off the weather map; {lightningLitNow} flashes lit now{state}";
@@ -91,7 +91,7 @@ public partial class LodTerrainRenderer
     }
 
     /// <summary>`.dlclouds lightning test`: a stroke in the clouds ahead, whatever the weather.</summary>
-    internal string AddLightningTest(double distance)
+    internal string AddLightningTest(double distance, bool bolt = true)
     {
         Vintagestory.API.Common.Entities.EntityPos? pos = capi.World?.Player?.Entity?.Pos;
         if (pos == null) return "no player";
@@ -104,13 +104,13 @@ public partial class LodTerrainRenderer
         float size = Math.Clamp(lightningLook.Size, 0.25f, 3f);
         var test = new StormLightning.Stroke(now + 0.05, pos.X + dirX * distance, pos.Z + dirZ * distance,
             dirZ, -dirX, 5, 0.14f, 110f * size, 170f * size, 1.1f, (ulong)Environment.TickCount64 * 0x9E3779B97F4A7C15UL,
-            Bolt: true);
+            Bolt: bolt);
         lightningTests.Add(test);
         QueueThunder(test, now);
         if (cloudLightning?.Patched != true && !OrderedLightningDrawing)
             return "added, but neither cloud pass takes it: " + LightningStatus;
         return string.Create(System.Globalization.CultureInfo.InvariantCulture,
-            $"a stroke {distance:0} blocks ahead, rolling across your view and ending in a bolt to the ground; the flash lights only where there is cloud");
+            $"a stroke {distance:0} blocks ahead, rolling across your view{(bolt ? " and ending in a bolt to the ground" : ", in the cloud only")}; the flash lights only where there is cloud");
     }
 
     // The bolts lit this frame (dev.84), drawn after the transparent pass.
@@ -248,9 +248,11 @@ public partial class LodTerrainRenderer
         int count = StormLightning.Collect(lightningStorms, lightningTests, now, seed, regionSize, look, lightScale,
             lightningCanStrike ??= CanStrike, lightningLit, lightningBolts, out lightningBoltCount);
         CountStrokes(now, regionSize, seed, look);
+        count = CollectGameBolts(count, lightScale, look);
         lightningLitNow = count;
-        float glow = count > 0 || lightningBoltCount > 0
-            ? StormLightning.SkyGlow(lightningLit.AsSpan(0, count), lightningBolts.AsSpan(0, lightningBoltCount),
+        int glowBolts = AllBolts();
+        float glow = count > 0 || glowBolts > 0
+            ? StormLightning.SkyGlow(lightningLit.AsSpan(0, count), allBolts.AsSpan(0, glowBolts),
                 player.Pos.X, player.Pos.Z)
             : 0f;
         // The flashes' light already carries Flash brightness and the daylight fade.
@@ -290,11 +292,55 @@ public partial class LodTerrainRenderer
         foreach (StormLightning.ThunderLayer layer in thunderLayers)
         {
             long due = capi.ElapsedMilliseconds + (long)((arrives + layer.Delay) * 1000);
-            thunderQueue.Add((due, layer.Sound, Math.Min(1f, volume * layer.Volume), pitch * layer.Pitch));
+            thunderQueue.Add((due, layer.Sound, Math.Min(1f, volume * layer.Volume),
+                Math.Max(StormLightning.MinThunderPitch, pitch * layer.Pitch)));
         }
     }
 
     readonly List<StormLightning.ThunderLayer> thunderLayers = new();
+
+    // The game's own bolts lit now (dev.87): they light the cloud above them, the ground under them
+    // and the dark scene as ours do; the game draws the bolts themselves, so they are not in ours.
+    readonly StormLightning.BoltFlash[] gameBolts = new StormLightning.BoltFlash[StormLightning.MaxBolts];
+    int gameBoltCount;
+    long gameBoltsSeen;
+    readonly HashSet<Vintagestory.GameContent.LightningFlash> gameBoltsCounted = new();
+    readonly StormLightning.BoltFlash[] allBolts = new StormLightning.BoltFlash[2 * StormLightning.MaxBolts];
+    Vintagestory.GameContent.WeatherSystemClient? lightningWeather;
+
+    int CollectGameBolts(int count, float lightScale, StormLightning.Look look)
+    {
+        gameBoltCount = 0;
+        var weather = rainWeather ?? (lightningWeather ??= capi.ModLoader.GetModSystem<Vintagestory.GameContent.WeatherSystemClient>());
+        if (weather?.simLightning?.lightningFlashes is not { Count: > 0 } live)
+        {
+            gameBoltsCounted.Clear();
+            return count;
+        }
+        float size = Math.Clamp(look.Size, 0.25f, 3f);
+        foreach (var bolt in live)
+        {
+            if (!bolt.Alive || bolt.origin == null) continue;
+            if (gameBoltsCounted.Add(bolt)) gameBoltsSeen++;
+            float light = StormLightning.GameBoltLight(bolt.secondsAlive);
+            if (light <= 0.01f) continue;
+            if (gameBoltCount < gameBolts.Length)
+                gameBolts[gameBoltCount++] = new StormLightning.BoltFlash(bolt.origin.X, bolt.origin.Z, light, 0);
+            count = StormLightning.AddFlash(lightningLit, count,
+                new StormLightning.Flash(bolt.origin.X, bolt.origin.Z, 200f * size, 1.2f * light * lightScale));
+        }
+        gameBoltsCounted.RemoveWhere(b => !b.Alive);
+        return count;
+    }
+
+    /// <summary>Our bolts and the game's in <see cref="allBolts"/>, for the glow on the ground and in the sky.</summary>
+    int AllBolts()
+    {
+        int n = 0;
+        for (int i = 0; i < lightningBoltCount; i++) allBolts[n++] = lightningBolts[i];
+        for (int i = 0; i < gameBoltCount; i++) allBolts[n++] = gameBolts[i];
+        return n;
+    }
 
     // The whole dark scene lit faintly by our flashes (dev.86): an ambient modifier of our own, kept
     // last in the game's list so the night and the weather darken first and this lifts after them.
@@ -387,12 +433,13 @@ public partial class LodTerrainRenderer
         if (at.Count < 0) return;
         int flashes = UpdateLightning();
         int count = 0;
-        if (lightningLook.GroundGlow > 0f && (flashes > 0 || lightningBoltCount > 0))
+        int bolts = AllBolts();
+        if (lightningLook.GroundGlow > 0f && (flashes > 0 || bolts > 0))
         {
             float boltScale = Math.Clamp(lightningLook.Brightness, 0f, 3f)
                 * StormLightning.DaylightFade(capi.World.Calendar.DayLightStrength);
             count = StormLightning.GroundFlashes(lightningLit.AsSpan(0, flashes),
-                lightningBolts.AsSpan(0, lightningBoltCount), Math.Clamp(lightningLook.GroundGlow, 0f, 3f), boltScale,
+                allBolts.AsSpan(0, bolts), Math.Clamp(lightningLook.GroundGlow, 0f, 3f), boltScale,
                 groundFlashSpots);
         }
         OpenTK.Graphics.OpenGL4.GL.Uniform1(at.Count, count);
