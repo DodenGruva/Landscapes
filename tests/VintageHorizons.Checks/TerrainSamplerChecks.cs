@@ -28,7 +28,7 @@ public static class TerrainSamplerChecks
         try
         {
             includes.SetValue(null, sources);
-            foreach (string variant in new[] { "lodterrain", "lodterrainindirect", "lodterrainpacked", "lodwaterdepth", "lodwater", "lodwateroit" })
+            foreach (string variant in new[] { "lodterrain", "lodterrainindirect", "lodterrainpacked", "lodterrainpackedsolid", "lodwaterdepth", "lodwater", "lodwateroit" })
             {
                 var program = new ShaderProgram();
                 var names = new HashSet<string>();
@@ -111,6 +111,26 @@ public static class TerrainSamplerChecks
                 c.True(surfFsh.Contains("#ifdef VH_PACKED", StringComparison.Ordinal)
                     && surfFsh.Contains("seasonAt(vhSeasonPage, floor(terrainPos)", StringComparison.Ordinal),
                     "packed terrain resolves climate/season/solid albedo in the post-Early-Z fragment pass");
+
+                // Dev.93 pure-solid shaders: pure ASCII, zero discard statements for full Early-Z/Hi-Z.
+                foreach (string file in new[]
+                {
+                    "lodterrainpackedsoliddepth.vsh", "lodterrainpackedsoliddepth.fsh",
+                    "lodterrainpackedsolid.vsh", "lodterrainpackedsolid.fsh"
+                })
+                {
+                    string raw = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+                        "assets", "dodenslandscapes", "shaders", file));
+                    c.True(raw.All(ch => ch < 128), file + " is pure ASCII (G10)");
+                }
+                string solidDepthFsh = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+                    "assets", "dodenslandscapes", "shaders", "lodterrainpackedsoliddepth.fsh"));
+                c.False(solidDepthFsh.Contains("discard", StringComparison.Ordinal),
+                    "lodterrainpackedsoliddepth.fsh contains no discard");
+                string solidColorRaw = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+                    "assets", "dodenslandscapes", "shaders", "lodterrainpackedsolid.fsh"));
+                c.True(solidColorRaw.Contains("#define VH_PURE_SOLID 1", StringComparison.Ordinal),
+                    "lodterrainpackedsolid.fsh enables VH_PURE_SOLID");
             }
         }
         finally
@@ -123,7 +143,8 @@ public static class TerrainSamplerChecks
         foreach (var (variable, success) in new[]
         {
             ("prog", "shaderOk"), ("indirectProg", "indirectShaderOk"),
-            ("packedProg", "packedShaderOk"), ("packedDepthProg", "packedDepthShaderOk")
+            ("packedProg", "packedShaderOk"), ("packedDepthProg", "packedDepthShaderOk"),
+            ("packedSolidProg", "packedSolidShaderOk"), ("packedSolidDepthProg", "packedSolidDepthShaderOk")
         })
         {
             string code = renderer.Replace("\r\n", "\n");

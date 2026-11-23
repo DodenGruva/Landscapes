@@ -1238,8 +1238,8 @@ public static class StaticAssetChecks
         // includes bring in are #if, not #ifdef, so they are not counted here.
         c.Eq(3, Occurrences(vertex, "#else"),
             "only the input, climate-uniform, and per-section declaration blocks have two halves");
-        c.Eq(5, Occurrences(fragment, "#else"),
-            "fragment alternatives map the water-coverage sample and post-Early-Z packed albedo");
+        c.Eq(6, Occurrences(fragment, "#else"),
+            "fragment alternatives map water coverage, post-Early-Z packed albedo, and pure-solid bypass");
     }
 
     /// <summary>Non-blank, non-comment lines: what a wrapper actually compiles.</summary>

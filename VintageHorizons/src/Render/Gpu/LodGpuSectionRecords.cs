@@ -192,7 +192,8 @@ internal readonly record struct LodGpuDrawBatch(
     int VertexPage,
     int IndexPage,
     int FirstCommand,
-    int CommandCount);
+    int CommandCount,
+    bool PureSolid = false);
 
 /// <summary>
 /// The measured Phase 6 boundary. Offline runs found no meaningful difference between
@@ -314,11 +315,12 @@ internal sealed class LodGpuIndirectBuilder
         long FirstPackedQuad,
         int PackedQuadCount,
         int ClusterCell,
-        bool Visible);
+        bool Visible,
+        bool PureSolid);
 
     readonly List<List<Entry>> buckets = new();
     readonly List<LodGpuDrawBatch> batches = new();
-    readonly Dictionary<long, int> bucketOfGroup = new();
+    readonly Dictionary<(long GroupId, bool PureSolid), int> bucketOfGroup = new();
     byte[] commands = [];
     byte[] records = [];
     byte[] boxes = [];
@@ -415,7 +417,8 @@ internal sealed class LodGpuIndirectBuilder
         in LodGpuGeometryMirror.MirroredSection section,
         in LodGpuSectionFacts facts,
         bool visible = true,
-        int quarters = 0)
+        int quarters = 0,
+        bool pureSolid = false)
     {
         bool geometryReady = Clustered
             ? section.ClusteredPackedQuads.IsLive && section.PackedClusters.Length > 0
@@ -446,7 +449,7 @@ internal sealed class LodGpuIndirectBuilder
                 return true;
             }
 
-            int clusterBucket = BucketFor(section.GroupId);
+            int clusterBucket = BucketFor(section.GroupId, pureSolid);
             foreach (LodPackedCluster cluster in section.PackedClusters)
             {
                 if (!LodStandInPolicy.DrawsCluster(quarters, cluster.Cell)) continue;
@@ -458,12 +461,13 @@ internal sealed class LodGpuIndirectBuilder
                     section.FirstClusteredPackedQuad + cluster.FirstQuad,
                     cluster.QuadCount,
                     cluster.Cell,
-                    visible));
+                    visible,
+                    pureSolid));
             }
         }
         else
         {
-            int bucket = BucketFor(section.GroupId);
+            int bucket = BucketFor(section.GroupId, pureSolid);
             buckets[bucket].Add(new Entry(
                 section,
                 facts,
@@ -472,19 +476,21 @@ internal sealed class LodGpuIndirectBuilder
                 section.FirstPackedQuad,
                 section.PackedQuadCount,
                 -1,
-                visible));
+                visible,
+                pureSolid));
         }
 
         AddedSections++;
         return true;
     }
 
-    int BucketFor(long groupId)
+    int BucketFor(long groupId, bool pureSolid)
     {
-        if (bucketOfGroup.TryGetValue(groupId, out int bucket)) return bucket;
+        var key = (groupId, pureSolid);
+        if (bucketOfGroup.TryGetValue(key, out int bucket)) return bucket;
         bucket = bucketCount++;
         if (buckets.Count < bucketCount) buckets.Add(new List<Entry>());
-        bucketOfGroup[groupId] = bucket;
+        bucketOfGroup[key] = bucket;
         return bucket;
     }
 
@@ -565,7 +571,8 @@ internal sealed class LodGpuIndirectBuilder
             }
 
             batches.Add(new LodGpuDrawBatch(
-                bucket[0].Section.GroupId, vertexPage, indexPage, first, CommandCount - first));
+                bucket[0].Section.GroupId, vertexPage, indexPage, first, CommandCount - first,
+                bucket[0].PureSolid));
         }
     }
 

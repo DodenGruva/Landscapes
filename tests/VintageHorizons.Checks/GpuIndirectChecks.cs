@@ -27,6 +27,8 @@ public static class GpuIndirectChecks
         LiveCullTelemetry(c);
         DepthSplitBoundary(c);
         TwoSameFrameBucketsStayIndependent(c);
+        PureSolidBatchSplitting(c);
+        TwoPassTemporalHzbOrderAndFallback(c);
     }
 
     static void DrawerDepthPrepass(Check c)
@@ -1072,6 +1074,163 @@ public static class GpuIndirectChecks
             LastDepthBias = occlusionDepthBias;
             LastBucket = bucket;
             return !Refuse;
+        }
+
+        public bool TwoPassAvailable { get; init; } = true;
+        public int TwoPassDispatches;
+        public float LastDeltaX, LastDeltaY, LastDeltaZ;
+
+        public bool DispatchTwoPass(
+            float[] prevViewProjection,
+            float cameraDeltaX, float cameraDeltaY, float cameraDeltaZ,
+            int prevHzbTexture, int screenWidth, int screenHeight, int levels, int count,
+            float occlusionDepthBias, LodGpuCullBucket bucket,
+            ReadOnlySpan<LodGpuCullIdentity> identities)
+        {
+            TwoPassDispatches++;
+            LastCount = count;
+            LastIdentityCount = identities.Length;
+            LastDepthBias = occlusionDepthBias;
+            LastBucket = bucket;
+            LastDeltaX = cameraDeltaX;
+            LastDeltaY = cameraDeltaY;
+            LastDeltaZ = cameraDeltaZ;
+            return !Refuse;
+        }
+    }
+
+    sealed class FakeTwoPassDrawBackend : ILodGpuTwoPassDrawBackend
+    {
+        public readonly List<string> Calls = new();
+        public int UploadCount;
+        public bool Create() { Calls.Add("create"); return true; }
+        public bool UploadFrame(ReadOnlySpan<byte> commands, ReadOnlySpan<byte> records)
+        {
+            UploadCount++;
+            Calls.Add("upload");
+            return true;
+        }
+        public bool BeginCull(ReadOnlySpan<byte> boxes) { Calls.Add("cull-begin"); return true; }
+        public bool EndCull() { Calls.Add("cull-end"); return true; }
+        public bool BeginTwoPassCull(ReadOnlySpan<byte> boxes, int commandBytes)
+        {
+            Calls.Add("p1-cull-begin");
+            return true;
+        }
+        public bool EndTwoPassCull() { Calls.Add("p1-cull-end"); return true; }
+        public bool BeginPass2Cull() { Calls.Add("p2-cull-begin"); return true; }
+        public bool EndPass2Cull() { Calls.Add("p2-cull-end"); return true; }
+        public bool BeginDraw() { Calls.Add("p1-draw-begin"); return true; }
+        public bool BeginDrawPass2() { Calls.Add("p2-draw-begin"); return true; }
+        public bool DrawBatch(int vertexPage, int indexPage, int firstCommand, int commandCount)
+        {
+            Calls.Add("batch");
+            return true;
+        }
+        public bool EndDraw() { Calls.Add("draw-end"); return true; }
+        public void Dispose() { }
+    }
+
+    static void PureSolidBatchSplitting(Check c)
+    {
+        var arenaBackend = new FakeIndirectBackend();
+        using var mirror = new LodGpuGeometryMirror(arenaBackend, 64L * 1024 * 1024);
+        var builder = new LodGpuIndirectBuilder(packed: true);
+        long kCutout = LodWorld.SectionKey(1, 0, 0);
+        long kSolid = LodWorld.SectionKey(1, 1, 0);
+        mirror.Mirror(Publication(kCutout));
+        mirror.Mirror(Publication(kSolid));
+
+        builder.Begin();
+        mirror.TryGet(kCutout, out LodGpuGeometryMirror.MirroredSection s1);
+        mirror.TryGet(kSolid, out LodGpuGeometryMirror.MirroredSection s2);
+        c.Eq(s1.GroupId, s2.GroupId, "adjacent L1 sections share one arena page group");
+        builder.Add(s1, Facts(kCutout), pureSolid: false);
+        builder.Add(s2, Facts(kSolid), pureSolid: true);
+        builder.End(mirror);
+
+        c.Eq(2, builder.Batches.Count, "cutout and pure-solid sections split into separate batches");
+        c.False(builder.Batches[0].PureSolid, "first batch preserves cutout flag");
+        c.True(builder.Batches[1].PureSolid, "second batch preserves pure-solid flag");
+    }
+
+    static void TwoPassTemporalHzbOrderAndFallback(Check c)
+    {
+        c.True(LodHzbClassifier.TwoPassPrimaryCullSource.All(ch => ch < 128),
+            "TwoPassPrimaryCullSource is pure ASCII");
+        c.True(LodHzbClassifier.TwoPassPrimaryCullSource.Contains("uniform vec3 cameraDelta;", StringComparison.Ordinal)
+            && LodHzbClassifier.TwoPassPrimaryCullSource.Contains("binding = 3", StringComparison.Ordinal)
+            && LodHzbClassifier.TwoPassPrimaryCullSource.Contains("TestBoxDetailed(lo + cameraDelta, hi + cameraDelta", StringComparison.Ordinal),
+            "TwoPassPrimaryCullSource shifts boxes by cameraDelta and populates pass2Commands at binding 3");
+
+        // Full two-pass frame: 1 upload -> p1 cull -> p1 draw -> 1 hzb build -> p2 cull -> p2 draw.
+        var backend = new FakeTwoPassDrawBackend();
+        var pass = new FakeCullDispatch();
+        using var drawer = new LodGpuIndirectDrawer(backend, _ => { });
+        LodGpuIndirectBuilder builder = BuiltList(out LodGpuGeometryMirror mirror);
+        try
+        {
+            var p1Req = new LodGpuTwoPassCullRequest(
+                pass, new float[16], 1.5f, -0.5f, 2.0f,
+                PrevHzbTexture: 1, ScreenW, ScreenH, Levels: 4,
+                LodHzbProjection.OcclusionDepthBias * 2f, LodGpuCullBucket.SplitNear);
+
+            bool ok = drawer.DrawTwoPass(
+                builder,
+                p1Req,
+                drawPass1: () =>
+                {
+                    backend.Calls.Add("p1-body");
+                    foreach (LodGpuDrawBatch b in builder.Batches)
+                        if (!drawer.IssueBatch(b, "p1")) return false;
+                    return true;
+                },
+                buildDepthPyramid: () => backend.Calls.Add("hzb-build"),
+                buildPass2Cull: () => Cull(pass),
+                drawPass2: () =>
+                {
+                    backend.Calls.Add("p2-body");
+                    foreach (LodGpuDrawBatch b in builder.Batches)
+                        if (!drawer.IssueBatch(b, "p2")) return false;
+                    return true;
+                });
+
+            c.True(ok, "two-pass draw succeeds");
+            c.True(drawer.Culled, "two-pass draw reports culled");
+            c.Eq(1, backend.UploadCount, "two-pass uploads commands/records exactly once");
+            c.Eq(1, pass.TwoPassDispatches, "Pass 1 compute ran once");
+            c.Eq(1, pass.Dispatches, "Pass 2 compute ran once");
+            c.True(backend.Calls.IndexOf("p1-cull-end") < backend.Calls.IndexOf("p1-draw-begin")
+                && backend.Calls.IndexOf("p1-body") < backend.Calls.IndexOf("hzb-build")
+                && backend.Calls.IndexOf("hzb-build") < backend.Calls.IndexOf("p2-cull-begin")
+                && backend.Calls.IndexOf("p2-cull-end") < backend.Calls.IndexOf("p2-draw-begin"),
+                "two-pass executes in exact order: p1 cull -> p1 draw -> hzb build -> p2 cull -> p2 draw");
+
+            // Frame 1 (no previous pyramid): Pass 1 draws unculled, builds pyramid, skips Pass 2.
+            backend.Calls.Clear();
+            bool frame1Ok = drawer.DrawTwoPass(
+                builder,
+                default,
+                drawPass1: () =>
+                {
+                    backend.Calls.Add("p1-body");
+                    foreach (LodGpuDrawBatch b in builder.Batches)
+                        if (!drawer.IssueBatch(b, "p1")) return false;
+                    return true;
+                },
+                buildDepthPyramid: () => backend.Calls.Add("hzb-build"),
+                buildPass2Cull: () => Cull(pass),
+                drawPass2: () => { backend.Calls.Add("p2-body"); return true; });
+
+            c.True(frame1Ok, "frame-1 unculled pass succeeds");
+            c.False(drawer.Culled, "frame 1 reports unculled");
+            c.True(backend.Calls.Contains("hzb-build"), "frame 1 builds depth pyramid for frame 2");
+            c.False(backend.Calls.Contains("p2-cull-begin") || backend.Calls.Contains("p2-body"),
+                "frame 1 skips Pass 2 completely");
+        }
+        finally
+        {
+            mirror.Dispose();
         }
     }
 }

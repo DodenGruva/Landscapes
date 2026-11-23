@@ -1,4 +1,5 @@
 using Vintagestory.API.Client;
+using Vintagestory.Client.NoObf;
 
 namespace VintageHorizons;
 
@@ -54,7 +55,8 @@ public partial class LodTerrainRenderer
         }
 
         IShaderProgram previous = prog!;
-        previous.Stop();
+        bool previousActive = ShaderProgramBase.CurrentShaderProgram == previous;
+        if (previousActive) previous.Stop();
         try
         {
             prog = waterSurfaceProg;
@@ -74,8 +76,11 @@ public partial class LodTerrainRenderer
         {
             waterSurfaceProg.Stop();
             prog = previous;
-            previous.Use();
-            RebindOwnSamplers(previous);
+            if (previousActive)
+            {
+                previous.Use();
+                RebindOwnSamplers(previous);
+            }
         }
     }
 

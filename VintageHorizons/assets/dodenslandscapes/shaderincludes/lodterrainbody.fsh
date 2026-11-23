@@ -55,7 +55,12 @@ vec4 vhPoolPicture(int run, uint index)
 #endif
 void main()
 {
+#ifdef VH_PURE_SOLID
+    int ownershipBand = 0;
+    float bandWeight = 0.0;
+#else
 #include lodownershiptest.fsh
+#endif
     // How far this fragment is from vanilla's own ground, as a 0..1 ramp: 1 at the seam,
     // 0 at the far edge of the band. Derived from the same integer section origin plus
     // section-local offset the ownership test above uses, for the same reason - a summed
@@ -67,8 +72,12 @@ void main()
     if (ownershipBand != 1) discard;
     outColor = vec4(1.0);
 #else
+#ifndef VH_PURE_SOLID
 #include lodbanddebug.fsh
+#endif
 #include lodsurfacecolor.fsh
+    float vhTextureShown = 0.0;
+#ifndef VH_PURE_SOLID
     // A reed's crossed plane wears the sheet the game's own far model wears, at every distance
     // the planes reach rather than only in the band. The game's reeds take no shading by facing.
     // Leaves (5, or 6 for a flat top) tile their sheet. With the vertex stage's shade under other
@@ -160,7 +169,6 @@ void main()
     // every vertex in the view, textures on or off. See lodterrainbody.vsh's vhBlockSlot.
     //
     // How much of the texture this fragment shows, for the stand-in noise further down.
-    float vhTextureShown = 0.0;
     if (!translucent && blockTextureEnabled == 1 && bandWeight > 0.0 && vhBlockSlot >= 0
         && vhFaceAxis < 4)
     {
@@ -364,6 +372,7 @@ void main()
             }
         }
     }
+#endif
     if (!translucent && band != 3 && frostAtVertex > 0.0) {
         // Vanilla frosts the colour-map tint, then lets the block texture continue to
         // provide its detail. Applying the ratio preserves that same separation here:
@@ -391,6 +400,7 @@ void main()
         albedo *= 1.0 + 0.10 * (n - 0.5) * (1.0 - vhTextureShown);
     }
 
+#ifndef VH_PURE_SOLID
     // Wear vanilla's colouring at the seam and relax outward. Land only: the owner reports
     // cached water surrounded by cached water already looks right, and the water defect at
     // the transition is depth fighting on the bed rather than the surface's colour.
@@ -423,43 +433,33 @@ void main()
         vec3 saturated = vec3(bandLuma) + (albedo - vec3(bandLuma)) * bandSaturate;
         albedo = mix(albedo, saturated, bandAmount) * mix(1.0, bandDarken, bandAmount);
     }
+#endif
 
     // Ground under far weather (dev.43; owner: a clear footprint under the rain so the player can
     // tell where it actually falls). Darker where it rains, as wet ground; lighter where it snows;
-    // lighter and a little blue where it hails. From the same cells the falling weather draws,
-    // blended between cell centres and edged by world-anchored noise so no 50-block square shows,
-    // and at full strength from an amount of 0.15. Land only, applied to the colour so lighting and
-    // fog still act on it. It fades out across the seam band: vanilla's own ground never changes.
+    // lighter and a little blue where it hails. Reads the hardware-linear RGBA8 weather cells
+    // texture (R=rain, G=snow, B=hail, A=amount, ClampToBorder 0) in 1 tap instead of 4 fetches,
+    // edged by world-anchored noise so no 50-block square shows, and faded out across the seam band.
     if (vhWetGroundEnabled == 1 && !translucent && bandWeight < 1.0)
     {
-        vec2 vhCellPos = (worldPos.xz - vhWeatherOrigin) / vhWeatherCellBlocks - 0.5;
-        ivec2 vhCell = ivec2(floor(vhCellPos));
-        vec2 vhWithin = vhCellPos - vec2(vhCell);
-        ivec2 vhCellCount = textureSize(vhWeatherCells, 0);
-        vec3 vhFalling = vec3(0.0); // rain, snow, hail
-        for (int vhCorner = 0; vhCorner < 4; vhCorner++)
+        vec2 vhWeatherUv = (worldPos.xz - vhWeatherOrigin)
+            / (vhWeatherCellBlocks * vec2(textureSize(vhWeatherCells, 0)));
+        vec4 vhWeatherSample = textureLod(vhWeatherCells, vhWeatherUv, 0.0);
+        float vhKindSum = vhWeatherSample.r + vhWeatherSample.g + vhWeatherSample.b;
+        if (vhKindSum > 0.0 && vhWeatherSample.a > 0.02)
         {
-            ivec2 vhStep = ivec2(vhCorner & 1, vhCorner >> 1);
-            ivec2 vhAt = vhCell + vhStep;
-            if (any(lessThan(vhAt, ivec2(0))) || any(greaterThanEqual(vhAt, vhCellCount))) continue;
-            vec2 vhCellData = texelFetch(vhWeatherCells, vhAt, 0).rg;
-            if (vhCellData.g < 0.1) continue;
-            vec2 vhAxes = mix(1.0 - vhWithin, vhWithin, vec2(vhStep));
-            float vhShare = vhAxes.x * vhAxes.y * clamp((vhCellData.r - 0.02) / 0.13, 0.0, 1.0);
-            vhFalling += vhShare * (vhCellData.g > 0.75 ? vec3(1.0, 0.0, 0.0)
-                : vhCellData.g > 0.375 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0));
-        }
-        float vhFallingTotal = vhFalling.r + vhFalling.g + vhFalling.b;
-        if (vhFallingTotal > 0.0)
-        {
-            float vhEdgeNoise = valuenoise(terrainPos / 23.0) - 0.5;
-            float vhCover = smoothstep(0.2, 0.7, vhFallingTotal + 0.35 * vhEdgeNoise) * (1.0 - bandWeight);
-            vec3 vhKind = vhFalling / vhFallingTotal;
-            // Snow and hail settle on tops more than on walls; rain wets both.
-            float vhSettles = 0.35 + 0.65 * clamp(normal.y, 0.0, 1.0);
-            albedo *= 1.0 - vhWetGround.x * vhKind.r * vhCover;
-            albedo = mix(albedo, vec3(0.93, 0.94, 0.97), vhWetGround.y * vhKind.g * vhCover * vhSettles);
-            albedo = mix(albedo, vec3(0.78, 0.87, 1.0), vhWetGround.z * vhKind.b * vhCover * vhSettles);
+            float vhFallingTotal = clamp((vhWeatherSample.a / vhKindSum - 0.02) / 0.13, 0.0, 1.0) * vhKindSum;
+            if (vhFallingTotal > 0.0)
+            {
+                float vhEdgeNoise = valuenoise(terrainPos / 23.0) - 0.5;
+                float vhCover = smoothstep(0.2, 0.7, vhFallingTotal + 0.35 * vhEdgeNoise) * (1.0 - bandWeight);
+                vec3 vhKind = vhWeatherSample.rgb / vhKindSum;
+                // Snow and hail settle on tops more than on walls; rain wets both.
+                float vhSettles = 0.35 + 0.65 * clamp(normal.y, 0.0, 1.0);
+                albedo *= 1.0 - vhWetGround.x * vhKind.r * vhCover;
+                albedo = mix(albedo, vec3(0.93, 0.94, 0.97), vhWetGround.y * vhKind.g * vhCover * vhSettles);
+                albedo = mix(albedo, vec3(0.78, 0.87, 1.0), vhWetGround.z * vhKind.b * vhCover * vhSettles);
+            }
         }
     }
 

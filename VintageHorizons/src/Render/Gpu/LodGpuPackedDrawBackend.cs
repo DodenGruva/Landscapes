@@ -10,22 +10,26 @@ namespace VintageHorizons;
 /// corners and six triangle indices, avoiding the first experiment's six full shader
 /// invocations while retaining MultiDrawElementsIndirect and the established cull layout.
 /// </summary>
-internal sealed class LodGpuOpenGlPackedDrawBackend : ILodGpuDrawBackend
+internal sealed class LodGpuOpenGlPackedDrawBackend : ILodGpuTwoPassDrawBackend
 {
     const int RecordBinding = 1;
     const int PackedQuadBinding = 0;
+    const int Pass2CommandBinding = 3;
 
     readonly ILodGlStateApi stateApi;
     readonly Action<string> warn;
     int vertexArray;
     int commandBuffer;
+    int pass2CommandBuffer;
     int recordBuffer;
     int boxBuffer;
     int sharedIndexBuffer;
     int commandCapacity;
+    int pass2CommandCapacity;
     int recordCapacity;
     int boxCapacity;
     int sharedIndexQuads;
+    int errorChecksRemaining = 8;
     LodGlStateSnapshot state;
     LodGlStateSnapshot cullState;
     bool inPass;
@@ -43,11 +47,12 @@ internal sealed class LodGpuOpenGlPackedDrawBackend : ILodGpuDrawBackend
         if (vertexArray != 0) return true;
         vertexArray = GL.GenVertexArray();
         commandBuffer = GL.GenBuffer();
+        pass2CommandBuffer = GL.GenBuffer();
         recordBuffer = GL.GenBuffer();
         boxBuffer = GL.GenBuffer();
         sharedIndexBuffer = GL.GenBuffer();
-        if (vertexArray == 0 || commandBuffer == 0 || recordBuffer == 0 || boxBuffer == 0
-            || sharedIndexBuffer == 0)
+        if (vertexArray == 0 || commandBuffer == 0 || pass2CommandBuffer == 0 || recordBuffer == 0
+            || boxBuffer == 0 || sharedIndexBuffer == 0)
             return Report("the driver refused a packed vertex array or buffer name");
 
         LodGlStateSnapshot incoming = LodGlStateGuard.Capture(stateApi, LodGlStateMask.VertexArray);
@@ -151,13 +156,34 @@ internal sealed class LodGpuOpenGlPackedDrawBackend : ILodGpuDrawBackend
     {
         const BufferTarget target = BufferTarget.CopyWriteBuffer;
         GL.BindBuffer(target, buffer);
-        if (data.Length > capacity) capacity = Math.Max(data.Length, capacity * 2);
+        bool grew = data.Length > capacity;
+        if (grew) capacity = Math.Max(data.Length, capacity * 2);
         GL.BufferData(target, capacity, IntPtr.Zero, BufferUsageHint.StreamDraw);
         fixed (byte* source = data)
             GL.BufferSubData(target, IntPtr.Zero, data.Length, (IntPtr)source);
-        ErrorCode error = GL.GetError();
-        return error == ErrorCode.NoError
-            || Report($"uploading {data.Length} bytes of {what} raised {error}");
+        if (grew || errorChecksRemaining > 0)
+        {
+            ErrorCode error = GL.GetError();
+            if (error != ErrorCode.NoError)
+                return Report($"uploading {data.Length} bytes of {what} raised {error}");
+        }
+        return true;
+    }
+
+    bool OrphanBuffer(int buffer, int requiredBytes, ref int capacity, BufferUsageHint hint, string what)
+    {
+        const BufferTarget target = BufferTarget.CopyWriteBuffer;
+        GL.BindBuffer(target, buffer);
+        bool grew = requiredBytes > capacity;
+        if (grew) capacity = Math.Max(requiredBytes, capacity * 2);
+        GL.BufferData(target, capacity, IntPtr.Zero, hint);
+        if (grew || errorChecksRemaining > 0)
+        {
+            ErrorCode error = GL.GetError();
+            if (error != ErrorCode.NoError)
+                return Report($"allocating {requiredBytes} bytes of {what} raised {error}");
+        }
+        return true;
     }
 
     public bool BeginCull(ReadOnlySpan<byte> boxes)
@@ -178,8 +204,12 @@ internal sealed class LodGpuOpenGlPackedDrawBackend : ILodGpuDrawBackend
             LodGpuOpenGlDrawBackend.CullBoxBinding, boxBuffer);
         GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,
             LodGpuOpenGlDrawBackend.CullCommandBinding, commandBuffer);
-        ErrorCode error = GL.GetError();
-        return error == ErrorCode.NoError || Report("binding the packed cull pass raised " + error);
+        if (errorChecksRemaining > 0)
+        {
+            ErrorCode error = GL.GetError();
+            if (error != ErrorCode.NoError) return Report("binding the packed cull pass raised " + error);
+        }
+        return true;
     }
 
     public bool EndCull()
@@ -187,14 +217,90 @@ internal sealed class LodGpuOpenGlPackedDrawBackend : ILodGpuDrawBackend
         if (!inCull) return true;
         inCull = false;
         GL.MemoryBarrier(MemoryBarrierFlags.CommandBarrierBit);
-        ErrorCode error = GL.GetError();
-        if (error != ErrorCode.NoError) return Report("the packed cull barrier raised " + error);
+        if (errorChecksRemaining > 0)
+        {
+            ErrorCode error = GL.GetError();
+            if (error != ErrorCode.NoError) return Report("the packed cull barrier raised " + error);
+        }
         return Restore(cullState, "packed cull pass");
     }
 
-    public bool BeginDraw()
+    public bool BeginTwoPassCull(ReadOnlySpan<byte> boxes, int commandBytes)
     {
-        if (vertexArray == 0) return false;
+        if (commandBuffer == 0 || pass2CommandBuffer == 0 || boxBuffer == 0
+            || boxes.Length == 0 || commandBytes <= 0)
+            return false;
+        if (inCull) return Report("a two-pass cull was begun while one was already open");
+
+        LodGlStateSnapshot incoming = LodGlStateGuard.Capture(
+            stateApi, LodGlStateMask.CopyWriteBuffer);
+        bool uploaded;
+        try
+        {
+            uploaded = Stream(boxBuffer, boxes, ref boxCapacity, "packed cull boxes")
+                && OrphanBuffer(pass2CommandBuffer, commandBytes, ref pass2CommandCapacity,
+                    BufferUsageHint.StreamCopy, "pass-2 packed commands");
+        }
+        finally { Restore(incoming, "two-pass cull setup"); }
+        if (!uploaded) return false;
+
+        cullState = LodGlStateGuard.Capture(stateApi, LodGlStateMask.ShaderStorageBuffer);
+        inCull = true;
+        GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,
+            LodGpuOpenGlDrawBackend.CullBoxBinding, boxBuffer);
+        GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,
+            LodGpuOpenGlDrawBackend.CullCommandBinding, commandBuffer);
+        GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,
+            Pass2CommandBinding, pass2CommandBuffer);
+        if (errorChecksRemaining > 0)
+        {
+            ErrorCode error = GL.GetError();
+            if (error != ErrorCode.NoError) return Report("binding the two-pass cull raised " + error);
+        }
+        return true;
+    }
+
+    public bool EndTwoPassCull()
+    {
+        if (!inCull) return true;
+        inCull = false;
+        GL.MemoryBarrier(MemoryBarrierFlags.CommandBarrierBit | MemoryBarrierFlags.ShaderStorageBarrierBit);
+        if (errorChecksRemaining > 0)
+        {
+            ErrorCode error = GL.GetError();
+            if (error != ErrorCode.NoError) return Report("the two-pass cull barrier raised " + error);
+        }
+        return Restore(cullState, "two-pass cull pass");
+    }
+
+    public bool BeginPass2Cull()
+    {
+        if (pass2CommandBuffer == 0 || boxBuffer == 0) return false;
+        if (inCull) return Report("a pass-2 cull was begun while one was already open");
+
+        cullState = LodGlStateGuard.Capture(stateApi, LodGlStateMask.ShaderStorageBuffer);
+        inCull = true;
+        GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,
+            LodGpuOpenGlDrawBackend.CullBoxBinding, boxBuffer);
+        GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer,
+            LodGpuOpenGlDrawBackend.CullCommandBinding, pass2CommandBuffer);
+        if (errorChecksRemaining > 0)
+        {
+            ErrorCode error = GL.GetError();
+            if (error != ErrorCode.NoError) return Report("binding the pass-2 cull raised " + error);
+        }
+        return true;
+    }
+
+    public bool EndPass2Cull() => EndCull();
+
+    public bool BeginDraw() => BeginDrawCore(commandBuffer);
+
+    public bool BeginDrawPass2() => BeginDrawCore(pass2CommandBuffer);
+
+    bool BeginDrawCore(int activeCommandBuffer)
+    {
+        if (vertexArray == 0 || activeCommandBuffer == 0) return false;
         state = LodGlStateGuard.Capture(stateApi,
             LodGlStateMask.VertexArray | LodGlStateMask.DrawIndirectBuffer
             | LodGlStateMask.ShaderStorageBuffer);
@@ -205,9 +311,13 @@ internal sealed class LodGpuOpenGlPackedDrawBackend : ILodGpuDrawBackend
         GL.BindBuffer(BufferTarget.ElementArrayBuffer, sharedIndexBuffer);
         GL.BindVertexBuffer(RecordBinding, recordBuffer, IntPtr.Zero,
             LodGpuSectionRecord.StrideBytes);
-        GL.BindBuffer(BufferTarget.DrawIndirectBuffer, commandBuffer);
-        ErrorCode error = GL.GetError();
-        return error == ErrorCode.NoError || Report("binding the packed indirect pass raised " + error);
+        GL.BindBuffer(BufferTarget.DrawIndirectBuffer, activeCommandBuffer);
+        if (errorChecksRemaining > 0)
+        {
+            ErrorCode error = GL.GetError();
+            if (error != ErrorCode.NoError) return Report("binding the packed indirect pass raised " + error);
+        }
+        return true;
     }
 
     public bool DrawBatch(int packedPage, int unusedIndexPage, int firstCommand, int commandCount)
@@ -220,15 +330,20 @@ internal sealed class LodGpuOpenGlPackedDrawBackend : ILodGpuDrawBackend
             (IntPtr)((long)firstCommand * LodGpuPackedIndirectCommand.StrideBytes),
             commandCount,
             LodGpuPackedIndirectCommand.StrideBytes);
-        ErrorCode error = GL.GetError();
-        return error == ErrorCode.NoError
-            || Report($"a packed multi-draw of {commandCount} commands raised {error}");
+        if (errorChecksRemaining > 0)
+        {
+            ErrorCode error = GL.GetError();
+            if (error != ErrorCode.NoError)
+                return Report($"a packed multi-draw of {commandCount} commands raised {error}");
+        }
+        return true;
     }
 
     public bool EndDraw()
     {
         if (!inPass) return true;
         inPass = false;
+        if (errorChecksRemaining > 0) errorChecksRemaining--;
         return Restore(state, "packed indirect pass");
     }
 
@@ -255,14 +370,16 @@ internal sealed class LodGpuOpenGlPackedDrawBackend : ILodGpuDrawBackend
         try
         {
             if (commandBuffer != 0) GL.DeleteBuffer(commandBuffer);
+            if (pass2CommandBuffer != 0) GL.DeleteBuffer(pass2CommandBuffer);
             if (recordBuffer != 0) GL.DeleteBuffer(recordBuffer);
             if (boxBuffer != 0) GL.DeleteBuffer(boxBuffer);
             if (sharedIndexBuffer != 0) GL.DeleteBuffer(sharedIndexBuffer);
             if (vertexArray != 0) GL.DeleteVertexArray(vertexArray);
         }
         catch { }
-        commandBuffer = recordBuffer = boxBuffer = sharedIndexBuffer = vertexArray = 0;
-        commandCapacity = recordCapacity = boxCapacity = 0;
+        commandBuffer = pass2CommandBuffer = recordBuffer = boxBuffer = sharedIndexBuffer = vertexArray = 0;
+        commandCapacity = pass2CommandCapacity = recordCapacity = boxCapacity = 0;
         sharedIndexQuads = 0;
+        errorChecksRemaining = 8;
     }
 }

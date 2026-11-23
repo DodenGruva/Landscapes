@@ -1803,18 +1803,20 @@ public partial class LodTerrainRenderer : IRenderer
     IShaderProgram? indirectProg;
     IShaderProgram? packedProg;
     IShaderProgram? packedDepthProg;
+    IShaderProgram? packedSolidProg;
+    IShaderProgram? packedSolidDepthProg;
     bool shaderOk;
     bool indirectShaderOk;
     bool packedShaderOk;
     bool packedDepthShaderOk;
-    // Per-bucket state for the zero-allocation Z-prepass callbacks.
-    IShaderProgram? prepassColorProg;
-    float prepassViewDist;
-    bool prepassApplyUniforms;
-    bool prepassDepthActive;
-    bool prepassColorActive;
-    Action? prepassBeginAction;
-    Action? prepassEndAction;
+    bool packedSolidShaderOk;
+    bool packedSolidDepthShaderOk;
+    // Reusable hardware GL_LINEAR sampler objects for packed opaque draws so vanillaWaterDepth,
+    // climateField and climateMaps can use 1-tap hardware bilinear without mutating texture state.
+    int linearClampSampler;
+    int linearRepeatSampler;
+    bool linearSamplersAttempted;
+    bool linearSamplersBound;
     /// <summary>Whether the one-line "shaders ready" report has been made since the last failure.</summary>
     bool reportedShadersOk;
     bool reportedPackedShaderOk;
@@ -1847,10 +1849,52 @@ public partial class LodTerrainRenderer : IRenderer
             if (value) gpuTelemetry.RequestTiming();
 
             depthPyramidEnabled = value;
+            if (!value) InvalidatePrevHzb();
         }
     }
 
     bool depthPyramidEnabled;
+
+    /// <summary>
+    /// Two-pass temporal HZB occlusion culling (0.5.3-dev.93). Pass 1 culls all clusters
+    /// against frame N-1's depth pyramid and draws previously-visible clusters; a single depth
+    /// pyramid is then built from frame N's depth buffer, and Pass 2 re-tests only clusters
+    /// Pass 1 skipped against frame N's fresh pyramid to rescue any disocclusion on the same
+    /// frame (zero pop-in, zero CPU readbacks, 1 pyramid build per frame). Session-only toggle
+    /// via `.dlhzb twopass on|off` for A/B comparison against the 512-block split.
+    /// </summary>
+    public bool TwoPassHzbEnabled
+    {
+        get => twoPassHzbEnabled;
+        set
+        {
+            if (twoPassHzbEnabled == value) return;
+            twoPassHzbEnabled = value;
+            InvalidatePrevHzb();
+            ResetDepthPyramidCounters();
+        }
+    }
+
+    bool twoPassHzbEnabled =
+        Environment.GetEnvironmentVariable("VINTAGEHORIZONS_GPU_TWOPASS") != "0";
+    bool twoPassThisFrame;
+    bool prevHzbValid;
+    long prevHzbWorldEpoch = -1;
+    long prevHzbFrame = -1;
+    int prevHzbWidth;
+    int prevHzbHeight;
+    int prevHzbLevels;
+    double prevHzbCamX;
+    double prevHzbCamY;
+    double prevHzbCamZ;
+    readonly float[] prevHzbViewProjection = new float[16];
+    public long TwoPassHzbFrames { get; private set; }
+
+    void InvalidatePrevHzb()
+    {
+        prevHzbValid = false;
+        prevHzbFrame = -1;
+    }
 
     /// <summary>
     /// Split cached opaque terrain at the measured 512-block boundary. The near bucket draws
@@ -1906,6 +1950,8 @@ public partial class LodTerrainRenderer : IRenderer
         SplitDepthNearCommands = 0;
         SplitDepthFarCommands = 0;
         SplitDepthMidBuilds = 0;
+        TwoPassHzbFrames = 0;
+        InvalidatePrevHzb();
         HzbHiddenButQuerySawIt = 0;
         HzbMissedWhatQueryHid = 0;
         HzbVerdictsChecked = 0;
@@ -2450,6 +2496,21 @@ public partial class LodTerrainRenderer : IRenderer
         packedDepthProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
         capi.Shader.RegisterFileShaderProgram("lodterrainpackeddepth", packedDepthProg);
         WarnIfIncludeMissing(packedDepthProg, "lodterrainpackeddepth");
+
+        // Pure-solid shading and depth variants for interior L1+ packed batches (0.5.3-dev.93).
+        // Zero discard statements unlock full-rate Z-only rasterization and hardware Early-Z.
+        packedSolidProg = capi.Shader.NewShaderProgram();
+        packedSolidProg.AssetDomain = "dodenslandscapes";
+        packedSolidProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
+        packedSolidProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
+        capi.Shader.RegisterFileShaderProgram("lodterrainpackedsolid", packedSolidProg);
+        WarnIfIncludeMissing(packedSolidProg, "lodterrainpackedsolid");
+
+        packedSolidDepthProg = capi.Shader.NewShaderProgram();
+        packedSolidDepthProg.AssetDomain = "dodenslandscapes";
+        packedSolidDepthProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
+        packedSolidDepthProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
+        capi.Shader.RegisterFileShaderProgram("lodterrainpackedsoliddepth", packedSolidDepthProg);
         // The depth-pyramid reduction. It shares nothing with the terrain shaders - no
         // include, no tint constant, no vertex format - because it draws one attributeless
         // triangle and writes depth. A driver that refuses it costs the pyramid and
@@ -2480,6 +2541,18 @@ public partial class LodTerrainRenderer : IRenderer
             capi.Logger.Warning(
                 "[Landscapes] the packed depth pre-pass shader failed to compile; "
                 + "opaque LOD terrain will draw in a single pass");
+        packedSolidShaderOk = packedSolidProg.Compile();
+        if (packedSolidShaderOk) LodTerrainSamplerLayout.Configure(packedSolidProg);
+        if (!packedSolidShaderOk)
+            capi.Logger.Warning(
+                "[Landscapes] the pure-solid packed shader failed to compile; "
+                + "interior L1+ batches will use the standard packed shader");
+        packedSolidDepthShaderOk = packedSolidDepthProg.Compile();
+        if (packedSolidDepthShaderOk) LodTerrainSamplerLayout.Configure(packedSolidDepthProg);
+        if (!packedSolidDepthShaderOk)
+            capi.Logger.Warning(
+                "[Landscapes] the pure-solid depth pre-pass shader failed to compile; "
+                + "interior L1+ batches will use the standard depth pre-pass shader");
         LoadWaterDepthShader();
         LoadWaterSurfaceShader();
         LoadWaterOitShader();
@@ -6150,7 +6223,20 @@ public partial class LodTerrainRenderer : IRenderer
         indirectDrawingThisFrame = indirectWanted;
         packedDrawingThisFrame = packedWanted;
         clusterDrawingThisFrame = clustersWanted;
-        depthSplitThisFrame = LateDepthPyramid
+        if (TwoPassHzbEnabled && LateDepthPyramid && GpuCullEnabled && DepthPyramidEnabled
+            && packedDrawingThisFrame && cullPass != null && !cullPass.Available)
+        {
+            cullPass.TryCreate();
+        }
+        twoPassThisFrame = TwoPassHzbEnabled
+            && LateDepthPyramid
+            && GpuCullEnabled
+            && DepthPyramidEnabled
+            && packedDrawingThisFrame
+            && (cullPass?.TwoPassAvailable ?? false)
+            && packedDrawer is { Ready: true };
+        depthSplitThisFrame = !twoPassThisFrame
+            && LateDepthPyramid
             && GpuCullEnabled
             && DepthPyramidEnabled
             && indirectDrawingThisFrame
@@ -6270,13 +6356,18 @@ public partial class LodTerrainRenderer : IRenderer
         // by accident - that is Phase 6 and it is a separate decision.
         // The split still needs this first picture for its near bucket. A second build after
         // the near draw adds cached occluders for the far bucket; both are same-frame.
-        LodHitchMarks.Scope part = LodHitchMarks.EnterPart(HitchLodBetween, HitchLodPyramid);
-        try { BuildDepthPyramid(); }
-        finally { part.Leave(); }
+        // In two-pass temporal HZB mode, depthPyramid still holds frame N-1's pyramid for
+        // Pass 1 culling; a single pyramid build runs after Pass 1 inside DrawTwoPassIndirectOpaque.
+        LodHitchMarks.Scope part;
+        if (!twoPassThisFrame)
+        {
+            part = LodHitchMarks.EnterPart(HitchLodBetween, HitchLodPyramid);
+            try { BuildDepthPyramid(); }
+            finally { part.Leave(); }
+        }
         hzbBoxes.Clear();
         hzbCollecting = DepthPyramidEnabled && DepthPyramidClassifying;
 
-        prog.Use();
         if (OpaqueBackfaceCulling)
         {
             // The public API exposes the enable switch but not the concrete client's
@@ -6289,7 +6380,14 @@ public partial class LodTerrainRenderer : IRenderer
             rapi.GlDisableCullFace();
         }
 
-        ApplyFrameUniforms(prog, viewDistance);
+        // Skip activating and uploading ~80 uniforms to the unused legacy `lodterrain` program
+        // on packed indirect frames; water uses its own dedicated shader programs.
+        bool legacyProgActive = !indirectDrawingThisFrame;
+        if (legacyProgActive)
+        {
+            prog.Use();
+            ApplyFrameUniforms(prog, viewDistance);
+        }
 
         float cullDistSq = LodFarDistance.CullDistanceSquared(FarViewDistanceCap);
 
@@ -6348,7 +6446,7 @@ public partial class LodTerrainRenderer : IRenderer
         DrawCost.Add(phaseStart);
 
         rapi.GlEnableCullFace();
-        prog.Stop();
+        if (legacyProgActive) prog.Stop();
 
         // After thin cover as well as opaque ground: both are drawn by the terrain program, so
         // both were nudged, and both have to be blended back or they would wobble.
@@ -6746,6 +6844,8 @@ public partial class LodTerrainRenderer : IRenderer
         }
         prog.Uniform("snowLineY", snowLineY);
         prog.Uniform("seasonTemperature", capi.Render.ShaderUniforms.SeasonTemperature);
+        if (ReferenceEquals(prog, packedProg) || ReferenceEquals(prog, packedSolidProg))
+            prog.Uniform("vhClimateLinear", linearSamplersBound ? 1 : 0);
     }
 
 
@@ -7127,6 +7227,7 @@ public partial class LodTerrainRenderer : IRenderer
             cullPass?.Dispose();
             cullPass = null;
             GpuCullEnabled = false;
+            InvalidatePrevHzb();
             ShadowIndirectCommands = 0;
             ShadowIndirectSections = 0;
             ShadowIndirectBatches = 0;
@@ -7299,6 +7400,12 @@ public partial class LodTerrainRenderer : IRenderer
             return;
         }
 
+        if (twoPassThisFrame)
+        {
+            DrawTwoPassIndirectOpaque();
+            return;
+        }
+
         if (depthSplitThisFrame && ActiveFarBuilder != null)
         {
             DrawSplitIndirectOpaque();
@@ -7307,6 +7414,373 @@ public partial class LodTerrainRenderer : IRenderer
 
         DrawIndirectBucket(nearBuilder, indirectRecorded, indirectLeftovers,
             applyFrameUniforms: true);
+        RejectIndirectLeftovers(indirectLeftovers);
+        LastIndirectLeftovers = indirectLeftovers.Count;
+    }
+
+    void EnsureLinearSamplers()
+    {
+        if (linearSamplersAttempted) return;
+        linearSamplersAttempted = true;
+        try
+        {
+            int clamp = GL.GenSampler();
+            int repeat = GL.GenSampler();
+            if (clamp == 0 || repeat == 0)
+            {
+                if (clamp != 0) GL.DeleteSampler(clamp);
+                if (repeat != 0) GL.DeleteSampler(repeat);
+                return;
+            }
+            GL.SamplerParameter(clamp, SamplerParameterName.TextureMinFilter, (int)TextureMinFilter.Linear);
+            GL.SamplerParameter(clamp, SamplerParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
+            GL.SamplerParameter(clamp, SamplerParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+            GL.SamplerParameter(clamp, SamplerParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+            GL.SamplerParameter(clamp, SamplerParameterName.TextureCompareMode, (int)TextureCompareMode.None);
+
+            GL.SamplerParameter(repeat, SamplerParameterName.TextureMinFilter, (int)TextureMinFilter.Linear);
+            GL.SamplerParameter(repeat, SamplerParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
+            GL.SamplerParameter(repeat, SamplerParameterName.TextureWrapS, (int)TextureWrapMode.Repeat);
+            GL.SamplerParameter(repeat, SamplerParameterName.TextureWrapT, (int)TextureWrapMode.Repeat);
+            GL.SamplerParameter(repeat, SamplerParameterName.TextureCompareMode, (int)TextureCompareMode.None);
+
+            if (GL.GetError() != ErrorCode.NoError)
+            {
+                GL.DeleteSampler(clamp);
+                GL.DeleteSampler(repeat);
+                return;
+            }
+            linearClampSampler = clamp;
+            linearRepeatSampler = repeat;
+        }
+        catch
+        {
+            DisposeLinearSamplers();
+        }
+    }
+
+    bool BindLinearSamplers()
+    {
+        EnsureLinearSamplers();
+        if (linearClampSampler == 0 || linearRepeatSampler == 0) return false;
+        GL.BindSampler(LodTerrainSamplerLayout.VanillaWaterDepth, linearClampSampler);
+        GL.BindSampler(LodTerrainSamplerLayout.ClimateMaps, linearClampSampler);
+        GL.BindSampler(LodTerrainSamplerLayout.ClimateField, linearRepeatSampler);
+        linearSamplersBound = true;
+        return true;
+    }
+
+    void UnbindLinearSamplers()
+    {
+        if (!linearSamplersBound) return;
+        linearSamplersBound = false;
+        GL.BindSampler(LodTerrainSamplerLayout.VanillaWaterDepth, 0);
+        GL.BindSampler(LodTerrainSamplerLayout.ClimateMaps, 0);
+        GL.BindSampler(LodTerrainSamplerLayout.ClimateField, 0);
+    }
+
+    void DisposeLinearSamplers()
+    {
+        linearSamplersBound = false;
+        try
+        {
+            if (linearClampSampler != 0) GL.DeleteSampler(linearClampSampler);
+            if (linearRepeatSampler != 0) GL.DeleteSampler(linearRepeatSampler);
+        }
+        catch { }
+        linearClampSampler = linearRepeatSampler = 0;
+        linearSamplersAttempted = false;
+    }
+
+    void ApplyPackedSolidDepthUniforms(IShaderProgram target)
+    {
+        var rapi = capi.Render;
+        target.UniformMatrix("viewMatrix", rapi.CameraMatrixOriginf);
+        target.UniformMatrix("projectionMatrix", rapi.CurrentProjectionMatrix);
+        target.Uniform("packedBackfaceCull", OpaqueBackfaceCulling ? 1 : 0);
+        target.Uniform("vhTaaBlockScale", taaActiveThisFrame ? taaBlockScale : 0f);
+        target.Uniform("vhTaaJitterX", taaJitterX);
+        target.Uniform("vhTaaJitterY", taaJitterY);
+        target.Uniform("vhTaaStartPixels", LodTaaMath.NudgeStartPixels(taaReachNow));
+        target.Uniform("vhTaaFullPixels", LodTaaMath.FullPixels(taaReachNow));
+        target.Uniform("bandSinkBlocks", Math.Max(0, BandSinkVoxels) / 16f);
+    }
+
+    bool IssuePackedPrepassAndColor(
+        LodGpuIndirectDrawer drawer,
+        LodGpuIndirectBuilder builder,
+        IShaderProgram drawProgram,
+        float viewDistance,
+        bool useDepthPrepass,
+        bool applyCutoutUniforms,
+        bool applySolidUniforms,
+        string prepassSpanName,
+        string colorSpanName)
+    {
+        bool useSolid = builder.Packed && packedSolidShaderOk && packedSolidProg != null
+            && !MaskDebugPaint && !BandDebugPaint;
+        bool useSolidDepth = useSolid && packedSolidDepthShaderOk && packedSolidDepthProg != null;
+
+        bool hasCutout = false;
+        bool hasSolid = false;
+        var batches = builder.Batches;
+        for (int i = 0; i < batches.Count; i++)
+        {
+            if (useSolid && batches[i].PureSolid) hasSolid = true;
+            else hasCutout = true;
+        }
+
+        int prevDepthFunc = 0;
+        bool prevDepthWrite = true;
+        if (useDepthPrepass)
+        {
+            prevDepthFunc = GL.GetInteger(GetPName.DepthFunc);
+            prevDepthWrite = GL.GetBoolean(GetPName.DepthWritemask);
+            GL.GetBoolean(GetPName.ColorWritemask, prepassColorMask);
+        }
+
+        IShaderProgram? activeProg = null;
+        try
+        {
+            if (useDepthPrepass)
+            {
+                var preSpan = LodFrameCapture.BeginGpu(prepassSpanName);
+                try
+                {
+                    GL.ColorMask(false, false, false, false);
+                    GL.DepthMask(true);
+                    GL.DepthFunc(DepthFunction.Less);
+
+                    if (hasCutout || !useSolidDepth)
+                    {
+                        packedDepthProg!.Use();
+                        activeProg = packedDepthProg;
+                        ApplyPackedDepthUniforms(packedDepthProg, viewDistance);
+                        for (int i = 0; i < batches.Count; i++)
+                        {
+                            LodGpuDrawBatch batch = batches[i];
+                            if (useSolidDepth && batch.PureSolid) continue;
+                            if (!drawer.IssueBatch(batch, "a depth pre-pass multi-draw was refused"))
+                                return false;
+                        }
+                        packedDepthProg.Stop();
+                        activeProg = null;
+                    }
+
+                    if (hasSolid && useSolidDepth)
+                    {
+                        packedSolidDepthProg!.Use();
+                        activeProg = packedSolidDepthProg;
+                        ApplyPackedSolidDepthUniforms(packedSolidDepthProg);
+                        for (int i = 0; i < batches.Count; i++)
+                        {
+                            LodGpuDrawBatch batch = batches[i];
+                            if (!batch.PureSolid) continue;
+                            if (!drawer.IssueBatch(batch, "a pure-solid depth pre-pass multi-draw was refused"))
+                                return false;
+                        }
+                        packedSolidDepthProg.Stop();
+                        activeProg = null;
+                    }
+                }
+                finally { preSpan.End(); }
+
+                GL.ColorMask(prepassColorMask[0], prepassColorMask[1], prepassColorMask[2], prepassColorMask[3]);
+                GL.DepthMask(false);
+                GL.DepthFunc(DepthFunction.Equal);
+            }
+
+            var colorSpan = LodFrameCapture.BeginGpu(colorSpanName);
+            bool linearBound = builder.Packed && BindLinearSamplers();
+            try
+            {
+                if (hasCutout)
+                {
+                    drawProgram.Use();
+                    activeProg = drawProgram;
+                    if (applyCutoutUniforms)
+                    {
+                        ApplyFrameUniforms(drawProgram, viewDistance);
+                    }
+                    else
+                    {
+                        RebindOwnSamplers(drawProgram);
+                        if (ReferenceEquals(drawProgram, packedProg))
+                            drawProgram.Uniform("vhClimateLinear", linearBound ? 1 : 0);
+                    }
+                    for (int i = 0; i < batches.Count; i++)
+                    {
+                        LodGpuDrawBatch batch = batches[i];
+                        if (useSolid && batch.PureSolid) continue;
+                        if (!drawer.IssueBatch(batch, "a multi-draw was refused"))
+                            return false;
+                    }
+                    drawProgram.Stop();
+                    activeProg = null;
+                }
+
+                if (hasSolid)
+                {
+                    packedSolidProg!.Use();
+                    activeProg = packedSolidProg;
+                    if (applySolidUniforms)
+                    {
+                        ApplyFrameUniforms(packedSolidProg, viewDistance);
+                    }
+                    else
+                    {
+                        RebindOwnSamplers(packedSolidProg);
+                        packedSolidProg.Uniform("vhClimateLinear", linearBound ? 1 : 0);
+                    }
+                    for (int i = 0; i < batches.Count; i++)
+                    {
+                        LodGpuDrawBatch batch = batches[i];
+                        if (!batch.PureSolid) continue;
+                        if (!drawer.IssueBatch(batch, "a pure-solid multi-draw was refused"))
+                            return false;
+                    }
+                    packedSolidProg.Stop();
+                    activeProg = null;
+                }
+            }
+            finally
+            {
+                if (linearBound) UnbindLinearSamplers();
+                colorSpan.End();
+            }
+
+            return true;
+        }
+        finally
+        {
+            if (activeProg != null) activeProg.Stop();
+            if (useDepthPrepass)
+            {
+                GL.ColorMask(prepassColorMask[0], prepassColorMask[1], prepassColorMask[2], prepassColorMask[3]);
+                GL.DepthMask(prevDepthWrite);
+                GL.DepthFunc((DepthFunction)prevDepthFunc);
+            }
+        }
+    }
+
+    LodGpuTwoPassCullRequest BuildTwoPassCullRequest()
+    {
+        if (!GpuCullEnabled || !DepthPyramidEnabled || cullPass == null || !cullPass.TwoPassAvailable)
+            return default;
+        cullPass.CountersWanted = DepthPyramidClassifying;
+
+        if (!prevHzbValid || depthPyramid == null || !depthPyramid.Allocated) return default;
+        if (prevHzbWorldEpoch != currentWorldEpoch() || prevHzbFrame != frameCounter - 1) return default;
+        (int frameWidth, int frameHeight) = GpuFrameSize();
+        if (prevHzbWidth != frameWidth || prevHzbHeight != frameHeight
+            || depthPyramid.Width != prevHzbWidth || depthPyramid.Height != prevHzbHeight)
+            return default;
+
+        double dx = camPos.X - prevHzbCamX;
+        double dy = camPos.Y - prevHzbCamY;
+        double dz = camPos.Z - prevHzbCamZ;
+        if (dx * dx + dy * dy + dz * dz > 64.0 * 64.0) return default;
+
+        return new LodGpuTwoPassCullRequest(
+            cullPass,
+            prevHzbViewProjection,
+            (float)dx, (float)dy, (float)dz,
+            depthPyramid.TextureName,
+            prevHzbWidth, prevHzbHeight, prevHzbLevels,
+            LodHzbProjection.OcclusionDepthBias * 2f,
+            LodGpuCullBucket.SplitNear);
+    }
+
+    void SnapshotPrevHzb()
+    {
+        if (!LastHzbBuild.Built || depthPyramid == null || !depthPyramid.Allocated)
+        {
+            InvalidatePrevHzb();
+            return;
+        }
+        prevHzbValid = true;
+        prevHzbWorldEpoch = currentWorldEpoch();
+        prevHzbFrame = frameCounter;
+        prevHzbWidth = depthPyramid.Width;
+        prevHzbHeight = depthPyramid.Height;
+        prevHzbLevels = depthPyramid.Levels;
+        prevHzbCamX = camPos.X;
+        prevHzbCamY = camPos.Y;
+        prevHzbCamZ = camPos.Z;
+        frustum.CopyViewProjection(prevHzbViewProjection);
+    }
+
+    /// <summary>
+    /// Two-pass temporal HZB occlusion culling over one unified command/record upload:
+    /// Pass 1 tests all clusters against frame N-1's pyramid and draws previously-visible
+    /// geometry; a single pyramid build captures frame N's vanilla + Pass 1 depth; Pass 2
+    /// re-tests only clusters Pass 1 skipped against frame N's fresh pyramid and rescues any
+    /// disoccluded geometry on the same frame.
+    /// </summary>
+    void DrawTwoPassIndirectOpaque()
+    {
+        TwoPassHzbFrames++;
+        LodGpuIndirectBuilder builder = ActiveNearBuilder!;
+        LodGpuIndirectDrawer drawer = packedDrawer!;
+        IShaderProgram drawProgram = packedProg!;
+        float viewDistance = ApprovedViewDistance();
+        bool useDepthPrepass = OpaqueDepthPrepass
+            && packedDepthShaderOk
+            && packedDepthProg != null
+            && !MaskDebugPaint;
+
+        bool drew = false;
+        try
+        {
+            LodGpuTwoPassCullRequest pass1Cull = BuildTwoPassCullRequest();
+            drew = drawer.DrawTwoPass(
+                builder,
+                pass1Cull,
+                drawPass1: () => IssuePackedPrepassAndColor(
+                    drawer, builder, drawProgram, viewDistance,
+                    useDepthPrepass,
+                    applyCutoutUniforms: true,
+                    applySolidUniforms: true,
+                    prepassSpanName: "vh:opaque pass1 prepass",
+                    colorSpanName: "vh:opaque pass1 color"),
+                buildDepthPyramid: () =>
+                {
+                    var span = LodFrameCapture.BeginGpu("vh:opaque hzb build");
+                    try
+                    {
+                        BuildDepthPyramid(splitMid: true);
+                        SnapshotPrevHzb();
+                    }
+                    finally { span.End(); }
+                },
+                buildPass2Cull: () => BuildCullRequest(LodGpuCullBucket.SplitFar),
+                drawPass2: () => IssuePackedPrepassAndColor(
+                    drawer, builder, drawProgram, viewDistance,
+                    useDepthPrepass: false,
+                    applyCutoutUniforms: false,
+                    applySolidUniforms: false,
+                    prepassSpanName: "vh:opaque pass2 prepass",
+                    colorSpanName: "vh:opaque pass2 color"));
+        }
+        catch (Exception e)
+        {
+            InvalidatePrevHzb();
+            capi.Logger.Error(
+                "[Landscapes] REQUIRED PACKED TERRAIN PATH FAILED during two-pass draw; "
+                + "cached opaque terrain is suppressed: {0}", e.Message);
+        }
+
+        if (drew)
+        {
+            LastIndirectBatches += drawer.LastBatches;
+            LastIndirectCommands += drawer.LastCommands;
+            OpaqueDrawCalls += drawer.LastBatches;
+        }
+        else
+        {
+            indirectLeftovers.AddRange(indirectRecorded);
+        }
+
         RejectIndirectLeftovers(indirectLeftovers);
         LastIndirectLeftovers = indirectLeftovers.Count;
     }
@@ -7348,15 +7822,21 @@ public partial class LodTerrainRenderer : IRenderer
             // Between opaque buckets, never after water. Water writes depth even though it is
             // blended, so including it would allow transparent surfaces to hide solid ground.
             // G78: the engine refuses the reduction shader while lodterrain is still active.
-            prog!.Stop();
+            bool progWasActive = ShaderProgramBase.CurrentShaderProgram == prog;
+            if (progWasActive) prog!.Stop();
             try
             {
-                BuildDepthPyramid(splitMid: true);
-                if (LastHzbBuild.Built) SplitDepthMidBuilds++;
+                var hzbSpan = LodFrameCapture.BeginGpu("vh:opaque hzb build");
+                try
+                {
+                    BuildDepthPyramid(splitMid: true);
+                    if (LastHzbBuild.Built) SplitDepthMidBuilds++;
+                }
+                finally { hzbSpan.End(); }
             }
             finally
             {
-                prog.Use();
+                if (progWasActive) prog!.Use();
             }
         }
 
@@ -7450,32 +7930,6 @@ public partial class LodTerrainRenderer : IRenderer
         }
     }
 
-    void BeginPackedDepthPrepass()
-    {
-        packedDepthProg!.Use();
-        prepassDepthActive = true;
-        ApplyPackedDepthUniforms(packedDepthProg, prepassViewDist);
-        GL.ColorMask(false, false, false, false);
-        GL.DepthMask(true);
-        GL.DepthFunc(DepthFunction.Less);
-    }
-
-    void EndPackedDepthPrepass()
-    {
-        if (prepassDepthActive)
-        {
-            packedDepthProg!.Stop();
-            prepassDepthActive = false;
-        }
-        GL.ColorMask(prepassColorMask[0], prepassColorMask[1], prepassColorMask[2], prepassColorMask[3]);
-        GL.DepthMask(false);
-        GL.DepthFunc(DepthFunction.Equal);
-        prepassColorProg!.Use();
-        prepassColorActive = true;
-        if (prepassApplyUniforms)
-            ApplyFrameUniforms(prepassColorProg, prepassViewDist);
-    }
-
     /// <summary>Issues one complete command bucket and reports any uncovered geometry.</summary>
     void DrawIndirectBucket(
         LodGpuIndirectBuilder builder,
@@ -7483,7 +7937,6 @@ public partial class LodTerrainRenderer : IRenderer
         List<long> leftovers,
         bool applyFrameUniforms)
     {
-
         bool drew = false;
         LodGpuIndirectDrawer drawer = builder.Packed ? packedDrawer! : indirectDrawer!;
         IShaderProgram drawProgram = builder.Packed ? packedProg! : indirectProg!;
@@ -7492,22 +7945,9 @@ public partial class LodTerrainRenderer : IRenderer
             && packedDepthShaderOk
             && packedDepthProg != null
             && !MaskDebugPaint;
-        int prevDepthFunc = 0;
-        bool prevDepthWrite = true;
-        prepassDepthActive = false;
-        prepassColorActive = false;
-        if (useDepthPrepass)
-        {
-            prevDepthFunc = GL.GetInteger(GetPName.DepthFunc);
-            prevDepthWrite = GL.GetBoolean(GetPName.DepthWritemask);
-            GL.GetBoolean(GetPName.ColorWritemask, prepassColorMask);
-            prepassColorProg = drawProgram;
-            prepassViewDist = ApprovedViewDistance();
-            prepassApplyUniforms = applyFrameUniforms;
-            prepassBeginAction ??= BeginPackedDepthPrepass;
-            prepassEndAction ??= EndPackedDepthPrepass;
-        }
-        prog!.Stop();
+        float viewDistance = ApprovedViewDistance();
+        bool progWasActive = ShaderProgramBase.CurrentShaderProgram == prog;
+        if (progWasActive) prog!.Stop();
         try
         {
             LodGpuCullBucket cullBucket = !depthSplitThisFrame
@@ -7515,21 +7955,26 @@ public partial class LodTerrainRenderer : IRenderer
                 : ReferenceEquals(builder, ActiveFarBuilder)
                     ? LodGpuCullBucket.SplitFar
                     : LodGpuCullBucket.SplitNear;
-            if (useDepthPrepass)
-            {
-                drew = drawer.Draw(builder, BuildCullRequest(cullBucket),
-                    prepassBeginAction, prepassEndAction);
-            }
-            else
-            {
-                drawProgram.Use();
-                prepassColorActive = true;
-                if (applyFrameUniforms)
-                {
-                    ApplyFrameUniforms(drawProgram, ApprovedViewDistance());
-                }
-                drew = drawer.Draw(builder, BuildCullRequest(cullBucket));
-            }
+            string prepassSpan = cullBucket == LodGpuCullBucket.SplitFar
+                ? "vh:opaque far prepass"
+                : cullBucket == LodGpuCullBucket.SplitNear
+                    ? "vh:opaque near prepass"
+                    : "vh:opaque prepass";
+            string colorSpan = cullBucket == LodGpuCullBucket.SplitFar
+                ? "vh:opaque far color"
+                : cullBucket == LodGpuCullBucket.SplitNear
+                    ? "vh:opaque near color"
+                    : "vh:opaque color";
+            drew = drawer.DrawCustom(
+                builder,
+                BuildCullRequest(cullBucket),
+                () => IssuePackedPrepassAndColor(
+                    drawer, builder, drawProgram, viewDistance,
+                    useDepthPrepass,
+                    applyCutoutUniforms: applyFrameUniforms,
+                    applySolidUniforms: applyFrameUniforms,
+                    prepassSpanName: prepassSpan,
+                    colorSpanName: colorSpan));
         }
         catch (Exception e)
         {
@@ -7539,45 +7984,11 @@ public partial class LodTerrainRenderer : IRenderer
         }
         finally
         {
-            if (useDepthPrepass)
+            if (progWasActive)
             {
-                GL.ColorMask(prepassColorMask[0], prepassColorMask[1], prepassColorMask[2], prepassColorMask[3]);
-                GL.DepthMask(prevDepthWrite);
-                GL.DepthFunc((DepthFunction)prevDepthFunc);
-                if (prepassDepthActive)
-                {
-                    packedDepthProg!.Stop();
-                    prepassDepthActive = false;
-                }
+                prog!.Use();
+                RebindOwnSamplers(prog);
             }
-            if (prepassColorActive)
-            {
-                drawProgram.Stop();
-                prepassColorActive = false;
-            }
-            prog.Use();
-
-            // Use() is not free of side effects, and this is the bug that cost four builds.
-            //
-            // ShaderProgramBase.Use() re-binds every sampler the shared includes declare -
-            // shadowMapFar, shadowMapNear, sky, glow, liquidDepth - to whichever texture unit
-            // the LINKER gave that name in THIS program. Those numbers are per program, and
-            // the three variants here declare different sampler sets, so a unit that is free
-            // in the packed program is not necessarily free in the legacy one. Texture unit
-            // bindings are global GL state, so one of those binds can land on unit 7 and take
-            // the seam field away.
-            //
-            // The opaque pass never saw it: it re-applies the frame uniforms immediately after
-            // its own Use(), which rebinds everything. The water pass did, because nothing
-            // re-applied anything between this Use() and its draws - and water and thin cover
-            // are the two things drawn there. The result was a seam field that sampled a
-            // shadow map and read ~0, which the shader reads as "distance zero from vanilla",
-            // which is full band strength, over the whole field window and nowhere else. A
-            // flat square, on water and on flowers, with the ground beside it correct.
-            //
-            // Exactly G42's shape: not an error, not a log line, and a wrong value that looks
-            // like a legitimate answer.
-            RebindOwnSamplers(prog);
         }
 
         if (drew)
@@ -8661,7 +9072,71 @@ public partial class LodTerrainRenderer : IRenderer
         //
         // A stand-in covering only some quarters submits only their clusters. Clusters are cut
         // exactly at quarter edges, so this is that quarter's geometry and nothing else.
-        return builder.Add(section, lastSectionFacts, quarters: StandInQuartersFor(key));
+        bool pureSolid = StandInQuartersFor(key) == 0 && IsPureSolidSection(key, ApprovedViewDistance());
+        return builder.Add(section, lastSectionFacts, quarters: StandInQuartersFor(key), pureSolid: pureSolid);
+    }
+
+    bool IsPureSolidSection(long key, float viewDistance)
+    {
+        if (!packedDrawingThisFrame || !packedSolidShaderOk || packedSolidProg == null) return false;
+        if (MaskDebugPaint || BandDebugPaint) return false;
+        // L0 carries foliage cutouts, crossed plants, bush sheets, vines and markers (vhFace >= 6).
+        // L1+ sections only ever emit axis-aligned solid cube faces (vhFace 0..5).
+        if (LodWorld.KeyLevel(key) < 1) return false;
+
+        int footprint = LodWorld.KeyFootprintBlocks(key);
+        double originX = LodWorld.KeySx(key) * (double)footprint;
+        double originZ = LodWorld.KeySz(key) * (double)footprint;
+
+        double nearDx = Math.Max(0.0, Math.Max(originX - camPos.X, camPos.X - (originX + footprint)));
+        double nearDz = Math.Max(0.0, Math.Max(originZ - camPos.Z, camPos.Z - (originZ + footprint)));
+        double nearestDist = Math.Sqrt(nearDx * nearDx + nearDz * nearDz);
+
+        double farDx = Math.Max(Math.Abs(camPos.X - originX), Math.Abs(camPos.X - (originX + footprint)));
+        double farDz = Math.Max(Math.Abs(camPos.Z - originZ), Math.Abs(camPos.Z - (originZ + footprint)));
+        double farthestDist = Math.Sqrt(farDx * farDx + farDz * farDz);
+
+        bool maskOwnsPixels = readinessMaskActive && readinessMask != null;
+        float handoff = maskOwnsPixels
+            ? MaskNearFloor()
+            : readinessOwnsHandoff
+                ? readinessHandoffDistance
+                : LodNearHandoff.InnerDiscardRadius(viewDistance);
+        if (nearestDist <= handoff + 4.0) return false;
+
+        float distStart = viewDistance * 0.785f;
+        float farLimit = TerrainFadeDistance - 512f - 32f;
+        if (farLimit <= distStart || farthestDist >= farLimit) return false;
+
+        int edgeChunks = footprint / VanillaReadinessMask.ChunkBlocks;
+        int secMinChunkX = LodWorld.KeySx(key) * edgeChunks;
+        int secMaxChunkX = secMinChunkX + edgeChunks - 1;
+        int secMinChunkZ = LodWorld.KeySz(key) * edgeChunks;
+        int secMaxChunkZ = secMinChunkZ + edgeChunks - 1;
+
+        if (maskOwnsPixels && readiness != null)
+        {
+            bool overlapX = secMaxChunkX >= readiness.ActiveMinChunkX
+                && secMinChunkX - 1 < readiness.ActiveMinChunkX + readiness.ActiveWidth;
+            bool overlapZ = secMaxChunkZ >= readiness.ActiveMinChunkZ
+                && secMinChunkZ - 1 < readiness.ActiveMinChunkZ + readiness.ActiveDepth;
+            if (overlapX && overlapZ) return false;
+        }
+
+        if (BandEnabled && seamFieldActive && seamField != null)
+        {
+            int secMinCellX = secMinChunkX * 4;
+            int secMaxCellX = (secMaxChunkX + 1) * 4;
+            int secMinCellZ = secMinChunkZ * 4;
+            int secMaxCellZ = (secMaxChunkZ + 1) * 4;
+            bool overlapX = secMaxCellX >= seamField.MinCellX
+                && secMinCellX < seamField.MinCellX + seamField.WidthCells;
+            bool overlapZ = secMaxCellZ >= seamField.MinCellZ
+                && secMinCellZ < seamField.MinCellZ + seamField.DepthCells;
+            if (overlapX && overlapZ) return false;
+        }
+
+        return true;
     }
 
     int culledThisFrame;
@@ -8752,6 +9227,7 @@ public partial class LodTerrainRenderer : IRenderer
         catch (Exception e)
         {
             LastHzbBuild = default;
+            InvalidatePrevHzb();
             DepthPyramidEnabled = false;
             capi.Logger.Warning(
                 "[Landscapes] depth pyramid disabled for this session; rendering is "
@@ -9425,6 +9901,13 @@ public partial class LodTerrainRenderer : IRenderer
                 + "game's nearby hills can hide anything - cached hills cannot. "
                 + "Switch with .vhlate on";
 
+        if (TwoPassHzbEnabled && (cullPass?.TwoPassAvailable ?? false))
+        {
+            return $"two-pass temporal HZB (.dlhzb twopass on): {TwoPassHzbFrames} frames, "
+                + "1 depth pyramid build per frame; Pass 1 culls against frame N-1 and Pass 2 "
+                + "rescues newly disoccluded clusters against frame N on the same frame.";
+        }
+
         if (SplitDepthFrames == 0)
             return "same-frame near/far split requested, but no split frame has drawn yet";
 
@@ -9546,6 +10029,7 @@ public partial class LodTerrainRenderer : IRenderer
         ClimateMemory.Clear();
         snowLineY = pendingSnowLineY = 99999;
         DisposeTemporalOcclusionQueries();
+        InvalidatePrevHzb();
         ClearReadiness();
     }
 
@@ -9582,6 +10066,7 @@ public partial class LodTerrainRenderer : IRenderer
         DisposeReadinessMaskTexture();
         DisposeSeamFieldTexture();
         DisposeBlockTableTexture();
+        DisposeLinearSamplers();
         blockLightTiles.Dispose();
         shadowHeights.Dispose();
         fineShadowHeights.Dispose();

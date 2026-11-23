@@ -5698,8 +5698,10 @@ public partial class VintageHorizonsModSystem : ModSystem
         // nothing at all - so the only thing to look for while it is on is whether the
         // frame rate moves, which is the number that decides whether the phase continues.
         capi.ChatCommands.Create("dlhzb")
-            .WithDescription("Build the depth pyramid used to find terrain hidden behind hills. Measurement only; hides nothing. Off by default and not saved. `.dlhzb why` explains the piece you are looking at.")
-            .WithArgs(capi.ChatCommands.Parsers.OptionalWord("on"))
+            .WithDescription("Depth-pyramid occlusion culling and diagnostics. `.dlhzb twopass on|off` switches two-pass temporal HZB vs the 512-block split; `.dlhzb why` explains the piece you are looking at.")
+            .WithArgs(
+                capi.ChatCommands.Parsers.OptionalWord("on"),
+                capi.ChatCommands.Parsers.OptionalWord("value"))
             .HandleWith(args =>
             {
                 if (renderer == null)
@@ -5718,6 +5720,23 @@ public partial class VintageHorizonsModSystem : ModSystem
 
                 string word = ((string)args[0]).ToLowerInvariant();
 
+                if (word == "twopass")
+                {
+                    if (args.Parsers[1].IsMissing)
+                    {
+                        return TextCommandResult.Success(
+                            $"[Landscapes] two-pass temporal HZB is {(renderer.TwoPassHzbEnabled ? "on" : "off")} "
+                            + "(on by default, session-only). Use `.dlhzb twopass off` to compare against the 512-block split.");
+                    }
+                    string mode = ((string)args[1]).ToLowerInvariant();
+                    if (mode != "on" && mode != "off")
+                        return TextCommandResult.Error("[Landscapes] use: .dlhzb twopass on | off");
+                    renderer.TwoPassHzbEnabled = mode == "on";
+                    return TextCommandResult.Success(
+                        $"[Landscapes] two-pass temporal HZB {(renderer.TwoPassHzbEnabled ? "on" : "off")} "
+                        + "(session-only). " + renderer.DescribeLateDepthPyramid());
+                }
+
                 // Look at a piece of far terrain and ask about that one. A counter says how
                 // often something happens; only this can be checked against what is on the
                 // screen in front of the person running it.
@@ -5733,7 +5752,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 }
 
                 if (word != "on" && word != "off")
-                    return TextCommandResult.Error("[Landscapes] use: .dlhzb on | off | why");
+                    return TextCommandResult.Error("[Landscapes] use: .dlhzb on | off | why | twopass [on|off]");
 
                 renderer.DepthPyramidEnabled = word == "on";
                 // Asking for the pyramid by name is asking for its measurement: the start-up

@@ -10,6 +10,7 @@ namespace VintageHorizons;
 internal interface ILodGpuCullDispatch
 {
     bool Available { get; }
+    bool TwoPassAvailable => false;
 
     bool Dispatch(
         float[] viewProjection,
@@ -21,6 +22,20 @@ internal interface ILodGpuCullDispatch
         float occlusionDepthBias,
         LodGpuCullBucket bucket,
         ReadOnlySpan<LodGpuCullIdentity> identities);
+
+    bool DispatchTwoPass(
+        float[] prevViewProjection,
+        float cameraDeltaX,
+        float cameraDeltaY,
+        float cameraDeltaZ,
+        int prevHzbTexture,
+        int screenWidth,
+        int screenHeight,
+        int levels,
+        int count,
+        float occlusionDepthBias,
+        LodGpuCullBucket bucket,
+        ReadOnlySpan<LodGpuCullIdentity> identities) => false;
 }
 
 /// <summary>
@@ -49,6 +64,8 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
     readonly LodGpuTelemetry? gpuTelemetry;
     readonly ILodGlStateApi stateApi = new LodOpenGlStateApi();
     int program;
+    int twoPassProgram;
+    int errorChecksRemaining = 4;
 
     // Resolved once at link time rather than per dispatch. Ten glGetUniformLocation calls
     // three times a frame is not a measured cost, but the lookup is a driver-side string
@@ -62,6 +79,16 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
     int uniformHzb = -1;
     int uniformOcclusionDepthBias = -1;
     int uniformTelemetryEnabled = -1;
+    int twoPassUniformViewProjection = -1;
+    int twoPassUniformCameraDelta = -1;
+    int twoPassUniformScreenWidth = -1;
+    int twoPassUniformScreenHeight = -1;
+    int twoPassUniformLevelCount = -1;
+    int twoPassUniformSectionCount = -1;
+    int twoPassUniformHzb = -1;
+    int twoPassUniformOcclusionDepthBias = -1;
+    int twoPassUniformTelemetryEnabled = -1;
+    bool twoPassAttempted;
     bool disabled;
     bool telemetryDisabled;
     int telemetryEpoch;
@@ -84,6 +111,7 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
     }
 
     public bool Available => program != 0 && !disabled;
+    public bool TwoPassAvailable => twoPassProgram != 0 && !disabled;
 
     public string LastFailure { get; private set; } = "";
 
@@ -134,6 +162,7 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
             uniformOcclusionDepthBias = GL.GetUniformLocation(program, "occlusionDepthBias");
             uniformTelemetryEnabled = GL.GetUniformLocation(program, "telemetryEnabled");
             LastFailure = "";
+            TryCreateTwoPassProgram();
             return true;
         }
         catch (Exception e)
@@ -144,6 +173,58 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
         {
             try { if (shader != 0) GL.DeleteShader(shader); }
             catch { /* the program holds its own reference once linked */ }
+        }
+    }
+
+    void TryCreateTwoPassProgram()
+    {
+        if (twoPassProgram != 0 || twoPassAttempted) return;
+        twoPassAttempted = true;
+        int shader = 0;
+        try
+        {
+            shader = GL.CreateShader(ShaderType.ComputeShader);
+            GL.ShaderSource(shader, LodHzbClassifier.TwoPassPrimaryCullSource);
+            GL.CompileShader(shader);
+            GL.GetShader(shader, ShaderParameter.CompileStatus, out int compiled);
+            if (compiled == 0)
+            {
+                warn("[Landscapes] Two-pass HZB compute shader did not compile; falling back to split HZB: "
+                    + GL.GetShaderInfoLog(shader));
+                return;
+            }
+
+            int created = GL.CreateProgram();
+            GL.AttachShader(created, shader);
+            GL.LinkProgram(created);
+            GL.GetProgram(created, GetProgramParameterName.LinkStatus, out int linked);
+            if (linked == 0)
+            {
+                string log = GL.GetProgramInfoLog(created);
+                GL.DeleteProgram(created);
+                warn("[Landscapes] Two-pass HZB compute program did not link; falling back to split HZB: " + log);
+                return;
+            }
+
+            twoPassProgram = created;
+            twoPassUniformViewProjection = GL.GetUniformLocation(twoPassProgram, "viewProjection");
+            twoPassUniformCameraDelta = GL.GetUniformLocation(twoPassProgram, "cameraDelta");
+            twoPassUniformScreenWidth = GL.GetUniformLocation(twoPassProgram, "screenWidth");
+            twoPassUniformScreenHeight = GL.GetUniformLocation(twoPassProgram, "screenHeight");
+            twoPassUniformLevelCount = GL.GetUniformLocation(twoPassProgram, "levelCount");
+            twoPassUniformSectionCount = GL.GetUniformLocation(twoPassProgram, "sectionCount");
+            twoPassUniformHzb = GL.GetUniformLocation(twoPassProgram, "hzb");
+            twoPassUniformOcclusionDepthBias = GL.GetUniformLocation(twoPassProgram, "occlusionDepthBias");
+            twoPassUniformTelemetryEnabled = GL.GetUniformLocation(twoPassProgram, "telemetryEnabled");
+        }
+        catch (Exception e)
+        {
+            warn("[Landscapes] Two-pass HZB compute setup failed; falling back to split HZB: " + e.Message);
+        }
+        finally
+        {
+            try { if (shader != 0) GL.DeleteShader(shader); }
+            catch { }
         }
     }
 
@@ -212,8 +293,12 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
                 }
             }
 
-            ErrorCode error = GL.GetError();
-            if (error != ErrorCode.NoError) return Disable("culling raised " + error);
+            if (errorChecksRemaining > 0)
+            {
+                errorChecksRemaining--;
+                ErrorCode error = GL.GetError();
+                if (error != ErrorCode.NoError) return Disable("culling raised " + error);
+            }
 
             if (telemetrySlot >= 0) FinishTelemetrySample(telemetrySlot, bucket);
 
@@ -229,6 +314,99 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
         {
             if (!LodGlStateGuard.TryRestore(stateApi, state, out string failure))
                 Disable("the cull pass did not restore GL state exactly: " + failure);
+        }
+    }
+
+    public bool DispatchTwoPass(
+        float[] prevViewProjection,
+        float cameraDeltaX,
+        float cameraDeltaY,
+        float cameraDeltaZ,
+        int prevHzbTexture,
+        int screenWidth,
+        int screenHeight,
+        int levels,
+        int count,
+        float occlusionDepthBias,
+        LodGpuCullBucket bucket,
+        ReadOnlySpan<LodGpuCullIdentity> identities)
+    {
+        if (!TwoPassAvailable) return false;
+        if (prevHzbTexture == 0 || count <= 0) return false;
+        if (prevViewProjection == null || prevViewProjection.Length < 16) return false;
+        if (levels <= 0 || screenWidth <= 0 || screenHeight <= 0) return false;
+        if (!float.IsFinite(occlusionDepthBias) || occlusionDepthBias < 0f) return false;
+        if (!float.IsFinite(cameraDeltaX) || !float.IsFinite(cameraDeltaY) || !float.IsFinite(cameraDeltaZ))
+            return false;
+
+        LodGlStateSnapshot state = LodGlStateGuard.Capture(
+            stateApi,
+            LodGlStateMask.Program | LodGlStateMask.ShaderStorageBuffer
+                | LodGlStateMask.Texture2DUnit0);
+
+        try
+        {
+            ReadReadyTelemetry();
+            int telemetrySlot = BeginTelemetrySample(bucket);
+
+            GL.UseProgram(twoPassProgram);
+            GL.ActiveTexture(TextureUnit.Texture0);
+            GL.BindTexture(TextureTarget.Texture2D, prevHzbTexture);
+
+            GL.UniformMatrix4(twoPassUniformViewProjection, 1, false, prevViewProjection);
+            GL.Uniform3(twoPassUniformCameraDelta, cameraDeltaX, cameraDeltaY, cameraDeltaZ);
+            GL.Uniform1(twoPassUniformScreenWidth, screenWidth);
+            GL.Uniform1(twoPassUniformScreenHeight, screenHeight);
+            GL.Uniform1(twoPassUniformLevelCount, levels);
+            GL.Uniform1(twoPassUniformSectionCount, count);
+            GL.Uniform1(twoPassUniformHzb, 0);
+            GL.Uniform1(twoPassUniformOcclusionDepthBias, occlusionDepthBias);
+            GL.Uniform1(twoPassUniformTelemetryEnabled, telemetrySlot >= 0 ? 1 : 0);
+
+            bool timing = gpuTelemetry?.BeginCull(bucket) ?? false;
+            bool dispatched = false;
+            try
+            {
+                GL.DispatchCompute(GroupsFor(count), 1, 1);
+                dispatched = true;
+            }
+            finally
+            {
+                if (timing)
+                {
+                    if (dispatched) gpuTelemetry!.EndCull(bucket);
+                    else gpuTelemetry!.DiscardCull(bucket);
+                }
+            }
+
+            if (errorChecksRemaining > 0)
+            {
+                errorChecksRemaining--;
+                ErrorCode error = GL.GetError();
+                if (error != ErrorCode.NoError)
+                {
+                    warn("[Landscapes] Two-pass HZB dispatch raised " + error + "; falling back to split HZB.");
+                    ReleaseTwoPass();
+                    return false;
+                }
+            }
+
+            if (telemetrySlot >= 0) FinishTelemetrySample(telemetrySlot, bucket);
+
+            Dispatches++;
+            SectionsTested += count;
+            return true;
+        }
+        catch (Exception e)
+        {
+            warn("[Landscapes] Two-pass HZB dispatch failed; falling back to split HZB: " + e.Message);
+            ReleaseTwoPass();
+            return false;
+        }
+        finally
+        {
+            if (!LodGlStateGuard.TryRestore(stateApi, state, out string failure))
+                Disable("the two-pass cull did not restore GL state exactly: " + failure);
         }
     }
 
@@ -422,8 +600,16 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
         }
     }
 
+    void ReleaseTwoPass()
+    {
+        try { if (twoPassProgram != 0) GL.DeleteProgram(twoPassProgram); }
+        catch { /* Context teardown must continue. */ }
+        twoPassProgram = 0;
+    }
+
     void Release()
     {
+        ReleaseTwoPass();
         try { if (program != 0) GL.DeleteProgram(program); }
         catch { /* Context teardown must continue. */ }
         program = 0;

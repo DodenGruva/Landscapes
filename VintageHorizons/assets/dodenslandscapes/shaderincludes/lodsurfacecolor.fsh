@@ -47,22 +47,37 @@
     bool vhHaveClimate = false;
     if (climateFieldEnabled == 1)
     {
-        float fx = terrainPos.x / climateCellBlocks - 0.5;
-        float fz = terrainPos.z / climateCellBlocks - 0.5;
-        int lo = climateMinCellX;
-        int hi = climateMinCellX + climateCapacity - 2;
-        int cx = clamp(int(floor(fx)), lo, hi);
-        int loZ = climateMinCellZ;
-        int hiZ = climateMinCellZ + climateCapacity - 2;
-        int cz = clamp(int(floor(fz)), loZ, hiZ);
+        if (vhClimateLinear == 1)
+        {
+            float vhCap = float(climateCapacity);
+            float vhFx = clamp(terrainPos.x / climateCellBlocks - 0.5,
+                float(climateMinCellX), float(climateMinCellX + climateCapacity - 1));
+            float vhFz = clamp(terrainPos.z / climateCellBlocks - 0.5,
+                float(climateMinCellZ), float(climateMinCellZ + climateCapacity - 1));
+            int vhBaseX = climateMinCellX & ~(climateCapacity - 1);
+            int vhBaseZ = climateMinCellZ & ~(climateCapacity - 1);
+            vec2 vhClUv = vec2(vhFx - float(vhBaseX) + 0.5, vhFz - float(vhBaseZ) + 0.5) / vhCap;
+            vhClimateSample = textureLod(climateField, vhClUv, 0.0);
+        }
+        else
+        {
+            float fx = terrainPos.x / climateCellBlocks - 0.5;
+            float fz = terrainPos.z / climateCellBlocks - 0.5;
+            int lo = climateMinCellX;
+            int hi = climateMinCellX + climateCapacity - 2;
+            int cx = clamp(int(floor(fx)), lo, hi);
+            int loZ = climateMinCellZ;
+            int hiZ = climateMinCellZ + climateCapacity - 2;
+            int cz = clamp(int(floor(fz)), loZ, hiZ);
 
-        vec4 c00 = climateCell(cx, cz);
-        vec4 c10 = climateCell(cx + 1, cz);
-        vec4 c01 = climateCell(cx, cz + 1);
-        vec4 c11 = climateCell(cx + 1, cz + 1);
-        vhClimateSample = mix(mix(c00, c10, clamp(fx - float(cx), 0.0, 1.0)),
-                              mix(c01, c11, clamp(fx - float(cx), 0.0, 1.0)),
-                              clamp(fz - float(cz), 0.0, 1.0));
+            vec4 c00 = climateCell(cx, cz);
+            vec4 c10 = climateCell(cx + 1, cz);
+            vec4 c01 = climateCell(cx, cz + 1);
+            vec4 c11 = climateCell(cx + 1, cz + 1);
+            vhClimateSample = mix(mix(c00, c10, clamp(fx - float(cx), 0.0, 1.0)),
+                                  mix(c01, c11, clamp(fx - float(cx), 0.0, 1.0)),
+                                  clamp(fz - float(cz), 0.0, 1.0));
+        }
         snowLineAtVertex = climateSnowMinY + vhClimateSample.a * 255.0 * climateSnowStepY;
         vhHaveClimate = true;
     }
@@ -77,8 +92,10 @@
         float vhHereTemp = vhFrostAdjusted + seasonTemperature;
         if (vhHereTemp < 0.333)
         {
-            float vhFrostNoise = (valuenoise(terrainPos / 2.0)
-                + valuenoise(terrainPos * 2.0)) * 1.25 - 0.5;
+            // Past L0 the 0.5-block and 2-block frost noises are sub-pixel; use their mean 0.75.
+            float vhFrostNoise = columnBlocks > 1.5
+                ? 0.75
+                : (valuenoise(terrainPos / 2.0) + valuenoise(terrainPos * 2.0)) * 1.25 - 0.5;
             frostAtVertex = max(0.0, vhFrostNoise)
                 * clamp((0.333 - vhHereTemp) * 15.0, 0.0, 1.0);
         }

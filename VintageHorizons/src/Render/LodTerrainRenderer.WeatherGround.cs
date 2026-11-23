@@ -35,7 +35,7 @@ public partial class LodTerrainRenderer
             UploadRainTable(field);
             uploadedRain = field;
         }
-        if (rainTableTexture == 0) return;
+        if (rainLinearTexture == 0) return;
         groundWeather = field;
         groundWeatherOrigin.X = (float)(field.Grid.OriginTileX * (double)FarRainTable.TileBlocks - camPos.X);
         groundWeatherOrigin.Y = (float)(field.Grid.OriginTileZ * (double)FarRainTable.TileBlocks - camPos.Z);
@@ -48,7 +48,7 @@ public partial class LodTerrainRenderer
         ApplyGroundLightning(prog);
         prog.Uniform("vhWetGroundEnabled", groundWeather != null ? 1 : 0);
         if (groundWeather == null) return;
-        prog.BindTexture2D("vhWeatherCells", rainTableTexture, LodTerrainSamplerLayout.WeatherCells);
+        prog.BindTexture2D("vhWeatherCells", rainLinearTexture, LodTerrainSamplerLayout.WeatherCells);
         prog.Uniform("vhWeatherOrigin", groundWeatherOrigin);
         prog.Uniform("vhWeatherCellBlocks", (float)FarRainTable.TileBlocks);
         prog.Uniform("vhWetGround", groundWeatherStrength);
@@ -57,7 +57,7 @@ public partial class LodTerrainRenderer
     void RebindWeatherGround(IShaderProgram target)
     {
         if (groundWeather != null)
-            target.BindTexture2D("vhWeatherCells", rainTableTexture, LodTerrainSamplerLayout.WeatherCells);
+            target.BindTexture2D("vhWeatherCells", rainLinearTexture, LodTerrainSamplerLayout.WeatherCells);
     }
 
     /// <summary>For <c>.dlclouds</c>: whether the ground under far weather is drawing, and why not.</summary>

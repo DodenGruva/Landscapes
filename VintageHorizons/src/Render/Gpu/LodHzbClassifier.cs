@@ -526,6 +526,131 @@ void main()
 }
 ";
 
+    /// <summary>
+    /// Pass 1 of two-pass temporal HZB occlusion culling. Tests each frame-N box shifted by
+    /// cameraDelta against frame N-1's depth pyramid and viewProjection:
+    /// - Occluded last frame: zeroed in Pass 1 commands, copied live into Pass 2 commands so
+    ///   Pass 2 re-tests it against frame N's fresh depth pyramid and rescues any disocclusion
+    ///   on the same frame.
+    /// - Visible or undecided last frame: kept live in Pass 1 commands and zeroed in Pass 2 so
+    ///   Pass 2 skips it immediately on line 1.
+    /// </summary>
+    internal const string TwoPassPrimaryCullSource = @"#version 430
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Boxes { vec4 boxes[]; };
+layout(std430, binding = 1) buffer Commands { uint commands[]; };
+layout(std430, binding = 2) buffer LiveCullStats { uint liveCullStats[]; };
+layout(std430, binding = 3) writeonly buffer Pass2Commands { uint pass2Commands[]; };
+
+" + SharedSource + @"
+uniform vec3 cameraDelta;
+const uint COMMAND_WORDS = 5u;
+const uint INSTANCE_COUNT_WORD = 1u;
+const uint STATS_TESTED_COMMANDS = 0u;
+const uint STATS_CULLED_COMMANDS = 1u;
+const uint STATS_TESTED_INDICES = 2u;
+const uint STATS_CULLED_INDICES = 3u;
+const uint STATS_VISIBLE = 4u;
+const uint STATS_OCCLUDED = 5u;
+const uint STATS_FAILED_OPEN = 6u;
+const uint STATS_BACKGROUND = 7u;
+const uint STATS_NEAR_PLANE = 8u;
+const uint STATS_OFF_SCREEN = 9u;
+const uint STATS_DEGENERATE = 10u;
+const uint STATS_BAND_BASE = 11u;
+const uint STATS_BAND_STRIDE = 6u;
+uniform int telemetryEnabled;
+
+uint DistanceBand(float distanceBlocks)
+{
+    if (distanceBlocks < 1000.0) return 0u;
+    if (distanceBlocks < 2000.0) return 1u;
+    if (distanceBlocks < 4000.0) return 2u;
+    if (distanceBlocks < 8000.0) return 3u;
+    if (distanceBlocks < 16000.0) return 4u;
+    return 5u;
+}
+
+void CountVerdict(uint verdict)
+{
+    uint word = verdict == VERDICT_OCCLUDED ? STATS_OCCLUDED
+        : verdict == VERDICT_FAILED_OPEN ? STATS_FAILED_OPEN
+        : verdict == VERDICT_BACKGROUND ? STATS_BACKGROUND
+        : verdict == VERDICT_NEAR_PLANE ? STATS_NEAR_PLANE
+        : verdict == VERDICT_OFF_SCREEN ? STATS_OFF_SCREEN
+        : verdict == VERDICT_DEGENERATE ? STATS_DEGENERATE
+        : STATS_VISIBLE;
+    atomicAdd(liveCullStats[word], 1u);
+}
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= uint(sectionCount)) return;
+
+    uint commandWord = index * COMMAND_WORDS;
+    uint indexCount = commands[commandWord];
+    uint instanceCount = commands[commandWord + INSTANCE_COUNT_WORD];
+    pass2Commands[commandWord] = indexCount;
+    pass2Commands[commandWord + 2u] = commands[commandWord + 2u];
+    pass2Commands[commandWord + 3u] = commands[commandWord + 3u];
+    pass2Commands[commandWord + 4u] = commands[commandWord + 4u];
+
+    if (instanceCount == 0u)
+    {
+        pass2Commands[commandWord + INSTANCE_COUNT_WORD] = 0u;
+        return;
+    }
+
+    vec3 lo = boxes[index * 2u].xyz;
+    vec3 hi = boxes[index * 2u + 1u].xyz;
+    float nearestDepth;
+    float farthestDepth;
+    int level;
+    ivec4 texelRect;
+    uint verdict = TestBoxDetailed(lo + cameraDelta, hi + cameraDelta, TEXELS_PRIMARY,
+        nearestDepth, farthestDepth, level, texelRect);
+
+    if (telemetryEnabled != 0)
+    {
+        atomicAdd(liveCullStats[STATS_TESTED_COMMANDS], 1u);
+        atomicAdd(liveCullStats[STATS_TESTED_INDICES], indexCount);
+        CountVerdict(verdict);
+
+        float distanceBlocks = length((lo.xz + hi.xz) * 0.5);
+        uint bandWord = STATS_BAND_BASE + DistanceBand(distanceBlocks) * STATS_BAND_STRIDE;
+        atomicAdd(liveCullStats[bandWord], 1u);
+        atomicAdd(liveCullStats[bandWord + 2u], indexCount);
+        if (verdict == VERDICT_BACKGROUND)
+            atomicAdd(liveCullStats[bandWord + 4u], 1u);
+        if (verdict == VERDICT_FAILED_OPEN || verdict == VERDICT_NEAR_PLANE
+            || verdict == VERDICT_OFF_SCREEN || verdict == VERDICT_DEGENERATE)
+            atomicAdd(liveCullStats[bandWord + 5u], 1u);
+    }
+
+    if (verdict == VERDICT_OCCLUDED)
+    {
+        commands[commandWord + INSTANCE_COUNT_WORD] = 0u;
+        pass2Commands[commandWord + INSTANCE_COUNT_WORD] = instanceCount;
+        if (telemetryEnabled != 0)
+        {
+            atomicAdd(liveCullStats[STATS_CULLED_COMMANDS], 1u);
+            atomicAdd(liveCullStats[STATS_CULLED_INDICES], indexCount);
+            uint bandWord = STATS_BAND_BASE
+                + DistanceBand(length((lo.xz + hi.xz) * 0.5)) * STATS_BAND_STRIDE;
+            atomicAdd(liveCullStats[bandWord + 1u], 1u);
+            atomicAdd(liveCullStats[bandWord + 3u], indexCount);
+        }
+    }
+    else
+    {
+        pass2Commands[commandWord + INSTANCE_COUNT_WORD] = 0u;
+    }
+}
+";
+
     readonly ILodGlStateApi stateApi = new LodOpenGlStateApi();
     readonly Action<string> warn;
 

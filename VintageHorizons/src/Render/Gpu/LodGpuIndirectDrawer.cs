@@ -41,6 +41,42 @@ internal interface ILodGpuDrawBackend : IDisposable
 }
 
 /// <summary>
+/// Optional capability for two-pass temporal HZB culling. Holds a second indirect command
+/// buffer populated by Pass 1's compute shader with every cluster Pass 1 skipped, then re-tested
+/// by Pass 2's compute shader against the current frame's depth pyramid without re-uploading
+/// boxes or records.
+/// </summary>
+internal interface ILodGpuTwoPassDrawBackend : ILodGpuDrawBackend
+{
+    bool BeginTwoPassCull(ReadOnlySpan<byte> boxes, int commandBytes);
+    bool EndTwoPassCull();
+    bool BeginPass2Cull();
+    bool EndPass2Cull();
+    bool BeginDrawPass2();
+}
+
+/// <summary>Pass 1 temporal cull request against the previous frame's depth pyramid.</summary>
+internal readonly record struct LodGpuTwoPassCullRequest(
+    ILodGpuCullDispatch? Pass,
+    float[]? PrevViewProjection,
+    float CameraDeltaX,
+    float CameraDeltaY,
+    float CameraDeltaZ,
+    int PrevHzbTexture,
+    int ScreenWidth,
+    int ScreenHeight,
+    int Levels,
+    float OcclusionDepthBias,
+    LodGpuCullBucket Bucket)
+{
+    public bool Wanted =>
+        Pass is { Available: true, TwoPassAvailable: true }
+        && PrevViewProjection is { Length: >= 16 }
+        && PrevHzbTexture != 0
+        && ScreenWidth > 0 && ScreenHeight > 0 && Levels > 0;
+}
+
+/// <summary>
 /// Everything the cull step needs, gathered so the drawer can run it without knowing what a
 /// depth pyramid is. A default value - no pass - means this frame draws every command the CPU
 /// approved, which is the complete picture and the behaviour of every frame before Phase 5.
@@ -235,6 +271,272 @@ internal sealed class LodGpuIndirectDrawer : IDisposable
         return true;
     }
 
+    /// <summary>Issues one multi-draw batch inside an open BeginDraw/EndDraw scope.</summary>
+    public bool IssueBatch(in LodGpuDrawBatch batch, string failureWhat)
+    {
+        if (Failed) return false;
+        try
+        {
+            if (backend.DrawBatch(batch.VertexPage, batch.IndexPage, batch.FirstCommand, batch.CommandCount))
+                return true;
+            Fail(failureWhat);
+            return false;
+        }
+        catch (Exception e)
+        {
+            Fail(failureWhat + ": " + e.Message);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Uploads, optionally culls, opens draw state, invokes <paramref name="drawPass"/> to issue
+    /// batches (allowing shader switching between cutout and pure-solid batches), and closes state.
+    /// </summary>
+    public bool DrawCustom(
+        LodGpuIndirectBuilder builder,
+        in LodGpuCullRequest cull,
+        Func<bool> drawPass)
+    {
+        Culled = false;
+        LastBatches = 0;
+        LastCommands = 0;
+        if (Failed) return false;
+        if (builder.CommandCount == 0 || builder.Batches.Count == 0) return false;
+
+        if (!created)
+        {
+            if (!Try(backend.Create, "the vertex array and command buffers were refused"))
+                return false;
+            created = true;
+        }
+
+        if (!Try(() => backend.UploadFrame(builder.Commands, builder.Records),
+                "this frame's commands could not be uploaded"))
+            return false;
+
+        Culled = TryCull(builder, cull);
+
+        if (!Try(backend.BeginDraw, "the indirect pass could not bind its state")) return false;
+
+        bool drewAll = false;
+        try
+        {
+            drewAll = drawPass();
+        }
+        finally
+        {
+            try
+            {
+                if (!backend.EndDraw())
+                    Fail("the indirect pass did not restore its state exactly");
+            }
+            catch (Exception e)
+            {
+                Fail("the indirect pass did not restore its state exactly: " + e.Message);
+            }
+        }
+
+        if (!drewAll || Failed) return false;
+
+        LastBatches = builder.Batches.Count;
+        LastCommands = builder.CommandCount;
+        FramesDrawn++;
+        BatchesDrawn += LastBatches;
+        CommandsDrawn += LastCommands;
+        VisibleCommandsDrawn += builder.VisibleCommands;
+        return true;
+    }
+
+    /// <summary>
+    /// Runs two-pass temporal HZB occlusion culling over one unified command/record upload:
+    /// 1. Pass 1 culls against frame N-1's depth pyramid and writes skipped commands into pass2.
+    /// 2. Pass 1 draws surviving commands (prepass + color).
+    /// 3. <paramref name="buildDepthPyramid"/> builds frame N's depth pyramid ONCE from vanilla + Pass 1.
+    /// 4. If Pass 1 culled, Pass 2 re-tests pass2 commands against frame N's fresh pyramid and draws
+    ///    any newly disoccluded clusters on this same frame (zero pop-in, zero CPU readbacks).
+    /// </summary>
+    public bool DrawTwoPass(
+        LodGpuIndirectBuilder builder,
+        in LodGpuTwoPassCullRequest pass1Cull,
+        Func<bool> drawPass1,
+        Action buildDepthPyramid,
+        Func<LodGpuCullRequest> buildPass2Cull,
+        Func<bool> drawPass2)
+    {
+        Culled = false;
+        LastBatches = 0;
+        LastCommands = 0;
+        if (Failed) return false;
+        if (builder.CommandCount == 0 || builder.Batches.Count == 0) return false;
+        if (backend is not ILodGpuTwoPassDrawBackend twoPassBackend)
+            return false;
+
+        if (!created)
+        {
+            if (!Try(backend.Create, "the vertex array and command buffers were refused"))
+                return false;
+            created = true;
+        }
+
+        if (!Try(() => backend.UploadFrame(builder.Commands, builder.Records),
+                "this frame's commands could not be uploaded"))
+            return false;
+
+        bool pass1Culled = TryTwoPassCull(twoPassBackend, builder, pass1Cull);
+
+        if (!Try(backend.BeginDraw, "the indirect pass 1 could not bind its state")) return false;
+        bool pass1Ok = false;
+        try
+        {
+            pass1Ok = drawPass1();
+        }
+        finally
+        {
+            try
+            {
+                if (!backend.EndDraw())
+                    Fail("the indirect pass 1 did not restore its state exactly");
+            }
+            catch (Exception e)
+            {
+                Fail("the indirect pass 1 did not restore its state exactly: " + e.Message);
+            }
+        }
+        if (!pass1Ok || Failed) return false;
+
+        // Build frame N's depth pyramid once from vanilla + Pass 1 terrain.
+        buildDepthPyramid();
+
+        int totalBatches = builder.Batches.Count;
+        if (pass1Culled)
+        {
+            LodGpuCullRequest pass2Cull = buildPass2Cull();
+            TryPass2Cull(twoPassBackend, builder, pass2Cull);
+
+            if (!Try(twoPassBackend.BeginDrawPass2, "the indirect pass 2 could not bind its state"))
+                return false;
+            bool pass2Ok = false;
+            try
+            {
+                pass2Ok = drawPass2();
+            }
+            finally
+            {
+                try
+                {
+                    if (!backend.EndDraw())
+                        Fail("the indirect pass 2 did not restore its state exactly");
+                }
+                catch (Exception e)
+                {
+                    Fail("the indirect pass 2 did not restore its state exactly: " + e.Message);
+                }
+            }
+            if (!pass2Ok || Failed) return false;
+            totalBatches += builder.Batches.Count;
+            Culled = true;
+            CullFrames++;
+        }
+
+        LastBatches = totalBatches;
+        LastCommands = builder.CommandCount;
+        FramesDrawn++;
+        BatchesDrawn += totalBatches;
+        CommandsDrawn += LastCommands;
+        VisibleCommandsDrawn += builder.VisibleCommands;
+        return true;
+    }
+
+    bool TryTwoPassCull(
+        ILodGpuTwoPassDrawBackend twoPassBackend,
+        LodGpuIndirectBuilder builder,
+        in LodGpuTwoPassCullRequest cull)
+    {
+        if (!cull.Wanted) return false;
+        if (builder.Boxes.Length == 0) return false;
+
+        bool begun;
+        try { begun = twoPassBackend.BeginTwoPassCull(builder.Boxes, builder.Commands.Length); }
+        catch { return false; }
+        if (!begun) return false;
+
+        bool dispatched = false;
+        try
+        {
+            var span = LodFrameCapture.BeginGpu("vh:opaque pass1 cull");
+            try
+            {
+                dispatched = cull.Pass!.DispatchTwoPass(
+                    cull.PrevViewProjection!,
+                    cull.CameraDeltaX, cull.CameraDeltaY, cull.CameraDeltaZ,
+                    cull.PrevHzbTexture,
+                    cull.ScreenWidth, cull.ScreenHeight, cull.Levels,
+                    builder.CommandCount, cull.OcclusionDepthBias,
+                    cull.Bucket,
+                    builder.Identities);
+            }
+            finally { span.End(); }
+        }
+        catch { dispatched = false; }
+        finally
+        {
+            try
+            {
+                if (!twoPassBackend.EndTwoPassCull())
+                    Fail("the two-pass cull did not restore its state exactly");
+            }
+            catch (Exception e)
+            {
+                Fail("the two-pass cull did not restore its state exactly: " + e.Message);
+            }
+        }
+        return dispatched;
+    }
+
+    bool TryPass2Cull(
+        ILodGpuTwoPassDrawBackend twoPassBackend,
+        LodGpuIndirectBuilder builder,
+        in LodGpuCullRequest cull)
+    {
+        if (!cull.Wanted) return false;
+
+        bool begun;
+        try { begun = twoPassBackend.BeginPass2Cull(); }
+        catch { return false; }
+        if (!begun) return false;
+
+        bool dispatched = false;
+        try
+        {
+            var span = LodFrameCapture.BeginGpu("vh:opaque pass2 cull");
+            try
+            {
+                dispatched = cull.Pass!.Dispatch(
+                    cull.ViewProjection!, cull.HzbTexture,
+                    cull.ScreenWidth, cull.ScreenHeight, cull.Levels,
+                    builder.CommandCount, cull.OcclusionDepthBias,
+                    cull.Bucket,
+                    builder.Identities);
+            }
+            finally { span.End(); }
+        }
+        catch { dispatched = false; }
+        finally
+        {
+            try
+            {
+                if (!twoPassBackend.EndPass2Cull())
+                    Fail("the pass-2 cull did not restore its state exactly");
+            }
+            catch (Exception e)
+            {
+                Fail("the pass-2 cull did not restore its state exactly: " + e.Message);
+            }
+        }
+        return dispatched;
+    }
+
     /// <summary>
     /// Runs the cull, or does not, and never throws either way.
     ///
@@ -266,12 +568,22 @@ internal sealed class LodGpuIndirectDrawer : IDisposable
         bool dispatched = false;
         try
         {
-            dispatched = cull.Pass!.Dispatch(
-                cull.ViewProjection!, cull.HzbTexture,
-                cull.ScreenWidth, cull.ScreenHeight, cull.Levels,
-                builder.CommandCount, cull.OcclusionDepthBias,
-                cull.Bucket,
-                builder.Identities);
+            string cullSpanName = cull.Bucket == LodGpuCullBucket.SplitFar
+                ? "vh:opaque far cull"
+                : cull.Bucket == LodGpuCullBucket.SplitNear
+                    ? "vh:opaque near cull"
+                    : "vh:opaque cull";
+            var span = LodFrameCapture.BeginGpu(cullSpanName);
+            try
+            {
+                dispatched = cull.Pass!.Dispatch(
+                    cull.ViewProjection!, cull.HzbTexture,
+                    cull.ScreenWidth, cull.ScreenHeight, cull.Levels,
+                    builder.CommandCount, cull.OcclusionDepthBias,
+                    cull.Bucket,
+                    builder.Identities);
+            }
+            finally { span.End(); }
         }
         catch
         {

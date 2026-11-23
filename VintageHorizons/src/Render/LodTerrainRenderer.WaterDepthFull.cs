@@ -142,6 +142,7 @@ public partial class LodTerrainRenderer
     {
         bool exact = ExactWaterDepthReady;
         target.Uniform("vhExactWaterDepth", exact ? 1 : 0);
+        target.Uniform("vhVanillaWaterLinear", exact && linearSamplersBound ? 1 : 0);
         if (!exact) return;
         target.BindTexture2D("vanillaWaterDepth", waterVanillaDepthTexture,
             LodTerrainSamplerLayout.VanillaWaterDepth);

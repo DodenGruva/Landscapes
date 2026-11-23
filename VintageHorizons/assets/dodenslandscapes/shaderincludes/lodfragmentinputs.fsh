@@ -564,6 +564,7 @@ uniform float climateSnowMinY;
 uniform float climateSnowStepY;
 uniform float snowLineY;
 uniform float seasonTemperature;
+uniform int vhClimateLinear;
 
 vec4 climateCell(int cellX, int cellZ)
 {
@@ -591,6 +592,13 @@ vec3 seasonAt(int page, vec3 p, bool leaves)
 
 vec4 climateColor(int page, float temperature, float rainfall)
 {
+    if (vhClimateLinear == 1)
+    {
+        ivec2 mapSize = textureSize(climateMaps, 0);
+        float u = (clamp(temperature, 0.0, 255.0) + 0.5) / float(mapSize.x);
+        float v = (float(page * 256) + clamp(rainfall, 0.0, 255.0) + 0.5) / float(mapSize.y);
+        return textureLod(climateMaps, vec2(u, v), 0.0);
+    }
     float u = clamp(temperature, 0.0, 255.0);
     float v = clamp(rainfall, 0.0, 255.0);
     int x0 = clamp(int(u), 0, 254);

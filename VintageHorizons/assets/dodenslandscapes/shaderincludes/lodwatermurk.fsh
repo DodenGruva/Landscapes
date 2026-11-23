@@ -16,11 +16,18 @@ uniform sampler2D vanillaWaterDepth;
 uniform sampler2D vhCachedWaterDepth;
 // 1 when both images belong to this frame; 0 falls back to the engine's helpers.
 uniform int vhExactWaterDepth;
+// 1 when a hardware GL_LINEAR sampler object is bound on vanillaWaterDepth.
+uniform int vhVanillaWaterLinear;
 
 // The quarter snapshot at this full-resolution pixel, bilinear as the engine reads liquidDepth.
-// texelFetch, because the snapshot's own filter is nearest for the ownership tests' == 1.0.
+// Uses hardware bilinear when a linear sampler object overrides the nearest texture filter;
+// falls back to 4-tap texelFetch otherwise so callers without sampler objects stay exact.
 float vhVanillaWaterDepthAt(vec2 pixel)
 {
+    if (vhVanillaWaterLinear == 1)
+    {
+        return textureLod(vanillaWaterDepth, pixel / vec2(textureSize(vhCachedWaterDepth, 0)), 0.0).r;
+    }
     ivec2 size = textureSize(vanillaWaterDepth, 0);
     vec2 q = pixel * vec2(size) / vec2(textureSize(vhCachedWaterDepth, 0)) - 0.5;
     ivec2 i = ivec2(floor(q));
@@ -45,8 +52,10 @@ float vhUnderwaterMurkiness()
 {
     if (vhExactWaterDepth == 0) return getUnderwaterMurkiness();
     if (cameraUnderwater > 0.7) return 0.0;
+    float d0 = vhLiquidDepthAt(gl_FragCoord.xy);
+    if (d0 >= 1.0) return 0.0;
     float ldepth = linearDepth(max(
-        vhLiquidDepthAt(gl_FragCoord.xy),
+        d0,
         vhLiquidDepthAt(gl_FragCoord.xy + vec2(0.0, 3.0))));
     float fdepth = linearDepth(gl_FragCoord.z);
     return clamp(max(0.0, fdepth - ldepth) * 350.0, 0.0, 1.0);

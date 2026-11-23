@@ -256,6 +256,7 @@ public partial class VintageHorizonsModSystem
         Entry(lines, ".dlhzb", renderer.DepthPyramidEnabled);
         Entry(lines, ".dlhzb measuring", renderer.DepthPyramidClassifying);
         Entry(lines, "GPU late depth", renderer.LateDepthPyramid);
+        Entry(lines, ".dlhzb twopass", renderer.TwoPassHzbEnabled);
         Entry(lines, ".dltaa", renderer.DistantAntiAliasing);
         Entry(lines, ".dltaa show", renderer.TaaShowWeight);
         Entry(lines, ".dltaa reach", Number(renderer.TaaReachPixels, "0.#") + " px");
