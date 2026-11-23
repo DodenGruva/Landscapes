@@ -613,7 +613,9 @@ live until the exact replacement persistence revision is acknowledged.
     1.0, after the water capture at 0.99, so water cannot repaint the seam over it. It marches at
     half resolution into its own two-target framebuffer (premultiplied fog, and each ray's length)
     with blending off, then a depth-aware upsample composites into a framebuffer that owns only the
-    primary `ColorAttachment0`, with premultiplied blending configured explicitly. Both passes
+    primary `ColorAttachment0`, with premultiplied blending configured explicitly. Since 0.5.3-dev.71
+    the upsample resolves into the fog's own memory and a separate composite pass blends it
+    (decisions 106-107). Both passes
     sample primary depth read-only; the composite writes RGB only and preserves primary alpha/depth.
     A shader/draw/GL failure disables Farseer for the session rather than continuing with a
     plausible no-fog fallback. Fog work may not change water shaders, water depth/revealage, water
@@ -631,7 +633,7 @@ live until the exact replacement persistence revision is acknowledged.
     blocks deep hides the seam on its own: its vertical column is 3.5 optical depth over a band of
     the measured stray plus a small margin, noise varies but never opens it there, and past the band
     it frays out in lobes (G245, G247). It rests on the surface each ray lands on near its landing
-    point, clamped to the sampled seam height, and march steps may not jump it (G252-G253). The
+    point, clamped to the sampled seam height, and march steps may not jump it (G252-G253, G386). The
     **bank** is scenery: over a core of the measured stray plus a margin it does not thin, beyond it
     it fades exponentially, coverage erosion turns its rim into strands, and a faint haze continues
     the fade. It is quoted along a level crossing, not its vertical column, so it stays see-through
@@ -1038,6 +1040,22 @@ live until the exact replacement persistence revision is acknowledged.
     skipped via `weatherBounds`, foreground silhouettes (`< localPrecipitationRadius` and below clouds) fast-discard, and
     rare 1-pixel mid-distance silhouettes search the 3x3 half-res neighborhood instead of launching full-res raymarches. See
     [Session 134](sessions/SESSION_134.md).
+106. **The seam fog remembers, and never refuses its memory by depth** (owner, 2026-11-22; 0.5.3-dev.71). The march turns
+    one-surface blocks through their four texels (0, 3, 1, 2) and records each ray's length and texel (RG32F); edge
+    blocks keep the far/near choice. A resolve blends this frame's estimate with the last result, reprojected as distant
+    anti-aliasing reprojects, held to the 3x3 range of marched rays, 0.75 kept where the pixel's own ray was marched and
+    0.9 where it was filled in, halved by 24 pixels of motion. No depth test refuses history: the anti-aliasing nudge
+    changes the depth under every edge pixel each frame (G385). The result lives in two ping-pong full-resolution RGBA16F
+    textures; a composite lays it over the scene. `.dlfog memory off` restores the old fog. The strip's step cap uses the
+    closing rate (G386). See [Session 135](sessions/SESSION_135.md).
+107. **The seam fog spends work only where it draws** (owner's goal, 2026-11-22: "hyper-optimized, when possible";
+    0.5.3-dev.74-dev.78). With the memory on, the march marches one checkerboard half of its 8x8-block tiles a frame and
+    draws only those tiles as squares; a tile not marched this frame keeps the memory, which moved with the camera. A tile
+    mask (one texel per 4x4 blocks) marks where fog can reach, and the resolve draws one square per foggy mask tile, so no
+    fog-free pixel is started. No fog read takes implicit derivatives. Measured on the owner's card and rejected:
+    per-pixel and whole-tile discards (0-17% saved, G387), checkerboard halves packed into narrower targets (G389),
+    reading the next step's field early (no change), a lower step budget (far fog vanishes; G388). `.dlfog sparse`,
+    `probe` and `steps` are session-only comparisons. See [Session 135](sessions/SESSION_135.md).
 
 ## Concurrency invariants
 

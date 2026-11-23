@@ -2,6 +2,18 @@
 
 > Tier 3: append-only completion history moved out of `dev/TODO.md`. Released player-visible behavior also belongs in `CHANGELOG.md`.
 
+## 2026-11-23 — Seam fog memory, slope striations and a third off its cost (0.5.3-dev.70–dev.81)
+
+- The fog's edge shimmer was distant anti-aliasing's nudge read through depth (G385); a reprojected memory with turning
+  sample texels and no depth rejection fixed it (dev.71, decision 106; owner: "substantially better").
+- Stripes up steep slopes were steps jumping the strip; the cap now uses the closing rate (dev.73, G386; owner:
+  "Acceptable").
+- Done from the Session 115 item "If the graphics card's share is most of it": the fog's passes are timed one by one
+  (`.dlframe` sub-spans), and its cost at the owner's spot fell from 0.395 to 0.249 ms by marching half its tiles a frame
+  and drawing only tiles with fog (dev.74-dev.78, decision 107, G387-G389). The step-budget probe showed the march is
+  bound by its slowest rays (G388); reading ahead (dev.80) was reverted (dev.81). See
+  [Session 135](../sessions/SESSION_135.md).
+
 ## 2026-11-22 — Wind-slanted organic rain curtains and volumetric weather GPU optimization (0.5.3-dev.67–dev.69)
 
 - Distant volumetric rain leans downwind with unsheltered sky wind (`ComputeRainSlant`), wears multi-octave wavy/feathered

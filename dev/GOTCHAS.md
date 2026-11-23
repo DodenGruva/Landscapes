@@ -6799,3 +6799,101 @@ the capture's `frame.json`.
 **Safer action:** keep distant rain curtains structurally calm with the pre-baked multi-octave 3D volume (clouds still drift overhead and vanilla close-range particles handle falling raindrops) rather than scrolling a single streak sheet uniformly.
 
 **Found:** 2026-11-22, dev.68-dev.69, Session 134.
+
+### G385 - Anything reading cached depth after distant anti-aliasing sees the nudge
+
+**Trigger:** a pass that runs after distant anti-aliasing (the seam fog, at `AfterOIT`) and makes a per-pixel choice from
+the scene's depth, such as which surface a fog ray lands on.
+
+**Trap:** distant anti-aliasing nudges cached terrain by a sub-pixel offset every frame and averages only the colour. Along
+a tree or ridge, a pixel's depth flips between the tree and what is behind it, the fog over the two differs a lot, and the
+edge flickers with the camera still (owner's replay 2026-11-22; gone with `.dltaa nudge 0`). Refusing history by depth to
+fix it fails: the nudge alone changes the depth under every edge pixel each frame, so the refusal fires exactly there.
+
+**Safer action:** average the pass over frames with a reprojected memory held to the current frame's neighbourhood, and
+no depth rejection (decision 106), as distant anti-aliasing itself learned in 0.4.57. Ask for `.dltaa nudge 0` first to
+confirm a new edge flicker has this cause.
+
+**Found:** 2026-11-22, 0.5.3-dev.70-dev.71, Session 135.
+
+### G386 - A step cap sized by the ray's own slope jumps a layer resting on rising ground
+
+**Trigger:** G252's cap on how far a step may descend toward the seam strip, sized by `-rayDirection.y`.
+
+**Trap:** looking uphill along a seam, the ground under the strip rises to meet a nearly level ray far faster than the ray
+descends. Steps sized by the ray's slope jumped the 3-block strip, drawing horizontal stripes fixed to the land, arcs and
+see-through patches up steep slopes (owner's replay, dev.71). A first theory, the strip's anchor reach (dev.72), was wrong:
+widening it only spread the fog and whitened canopies.
+
+**Safer action:** size the cap by the closing rate: the larger of the ray's descent and how fast its height over the strip
+fell across the previous step, which costs no extra lookup (dev.73). Reproduce in `scripts/fog-mockup` with ground climbing
+along the seam and compare against one-block steps.
+
+**Found:** 2026-11-22, 0.5.3-dev.72-dev.73, Session 135.
+
+### G387 - A thrown-away pixel can cost about what a finished one does
+
+**Trigger:** cutting a pass's work with `discard`, per pixel or for whole tiles, or with an early exit, on the owner's AMD
+RX 9070 XT.
+
+**Trap:** the work is not saved. A per-pixel checkerboard discard in the fog march saved nothing (dev.74), discarding whole
+8x8-block tiles saved 17% (dev.76), and a resolve that threw every pixel away first thing cost 0.130 ms against 0.111 for
+its real work (dev.77 `.dlfog probe empty`), while drawing one pixel cost 0.003 (`probe tiny`). A read with implicit
+derivatives (`texture()`) likely keeps discarded pixels running as helpers for their neighbours (inferred).
+
+**Safer action:** do not start pixels that should not be shaded: draw only the tiles that need the pass, as squares a
+vertex shader places or collapses (dev.77 march, dev.78 resolve: -39%), and name the level of every read in passes that
+discard (`textureLod`, `texelFetch`). Before blaming a pass's work, time it with a one-pixel probe and an all-discard
+probe.
+
+**Found:** 2026-11-22 to 2026-11-23, 0.5.3-dev.74-dev.78, Session 135.
+
+### G388 - A march can be bound by its slowest rays, not by how many it marches
+
+**Trigger:** making a raymarch sparser (half its rays a frame) to save time.
+
+**Trap:** on the owner's card the fog march drawn into one pixel cost 0.004 ms, so it had no fixed cost, yet marching half
+the rays saved only about 15%. With the step budget at 192/128/64/32 it cost 0.133/0.124/0.099/0.068: the card runs every
+foggy ray at once, and the pass lasts as long as the longest chain of dependent steps. Reading the next step's field early
+(dev.80) changed nothing measurable and was reverted.
+
+**Safer action:** test with a step-budget probe (`.dlfog steps <n>`) before investing in sparseness, and expect sparseness
+to pay more on a weaker card that must queue its rays (unmeasured). Cutting the budget thins the far fog (owner: at 64,
+very far seam fog vanished at intermittent spots).
+
+**Found:** 2026-11-23, 0.5.3-dev.77-dev.80, Session 135.
+
+### G389 - Packing a checkerboard half into a narrower target makes each ray dearer
+
+**Trigger:** marching one checkerboard half of the blocks into a half-width target so a sparse frame shades only them.
+
+**Trap:** each group of pixels the card shades together then covers twice the screen, its rays part ways and read memory
+further apart. The fog's full march cost 0.227 ms packed (dev.75) against 0.183 unpacked (dev.76) at the same spot.
+
+**Safer action:** keep a pass's rays neighbours: choose whole tiles, not alternate pixels, and draw only those tiles
+(G387).
+
+**Found:** 2026-11-22, 0.5.3-dev.75-dev.76, Session 135.
+
+### G390 - A long chat reply is laid out again on every later command
+
+**Trigger:** a chat command that replies with a long report, such as `.dlfog` before dev.71.
+
+**Trap:** every later chat command froze the game 0.1-0.55 s, growing through the session (owner's dev.70 log, timing
+matched to the replies). After the replies were shortened his worst frames per minute fell from 300-970 ms to 77-169 ms.
+
+**Safer action:** answer a command in one short line and write the full report to the log.
+
+**Found:** 2026-11-22, 0.5.3-dev.70-dev.71, Session 135.
+
+### G391 - `GL.GetFloat` with an array needs a library the mod does not reference
+
+**Trigger:** saving the clear colour with `GL.GetFloat(GetPName.ColorClearValue, float[])` to clear a target and put it back.
+
+**Trap:** overload resolution pulls in OpenTK.Mathematics (`Vector2`, `Matrix4` overloads), which the mod does not
+reference: the build fails with CS0012.
+
+**Safer action:** clear one attachment directly with `GL.ClearBuffer(ClearBuffer.Color, 0, values)` from a reused array;
+it leaves the game's clear colour alone, so nothing needs saving.
+
+**Found:** 2026-11-22, 0.5.3-dev.76, Session 135.

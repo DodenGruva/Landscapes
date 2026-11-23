@@ -4,6 +4,12 @@
 
 ## Start here
 
+Read [Session 135](sessions/SESSION_135.md) for **0.5.3-dev.81** (`b68f846`), the latest local test build: the seam fog's
+memory (dev.71, decision 106; owner: "substantially better"), the slope striation fix (dev.73, G386; owner: "Acceptable"),
+and the fog's cost cut from 0.395 to 0.249 ms at the owner's spot (dev.74-dev.78, decision 107, G387-G389). dev.81 is the
+played dev.79 with a new version. **Next planned work:** Distant Lights on every face, as the game lights it (owner,
+2026-11-23), in [PLAN_DISTANT_LIGHT_EVERY_FACE](plans/PLAN_DISTANT_LIGHT_EVERY_FACE.md); its open questions need the
+owner first. Open items are under "What Session 135 left open" below.
 Read [Session 134](sessions/SESSION_134.md) for **0.5.3-dev.69** (`d7af394`), the latest local test build: wind-slanted
 organic feathered rain curtains (dev.67, decision 104; owner: "Excellent! This looks fantastic!"), hardware-linear
 `rainLinearTexture` and quadratic march lattice (dev.68), dedicated lightweight `lodweatherresolve` upsampling (decision
@@ -102,8 +108,9 @@ decision 54), and the game's chunk thread rests when it has nothing to do (0.4.1
 - **Low-sun speckle:** terrain shadows at a grazing sun may stripe voxel slopes (dev.19 is their first real low-sun test).
 - **The fast tier's count on 1.22.7 varied** on single runs (27,300-27,504 against 27,607, 0 failures, full on rerun);
   find which group runs fewer assertions sometimes.
-- **The seam fog without its dither (dev.12) is unseen in game.** Ask whether the splotchy shimmer is gone and whether
-  smooth bands replaced it; the mock-up only covers full resolution (G348).
+- **The seam fog without its dither (dev.12):** the owner looked at the fog closely through dev.70-dev.80 (Session 135)
+  and named the edge shimmer (G385) and slope stripes (G386), both fixed, but never a splotchy shimmer. Not asked
+  directly; close it if he confirms.
 - **Far climate:** unverified on a dedicated server, with a second player, and on a world with the base game's own generator; the server's
   minute line in `server-debug.log` says what it generated and matched.
 - **Far Clouds' default (off) and cost on a weaker machine;** the game's cloud thread allocates 22-33 MB/s of `Vec3d` on the
@@ -193,12 +200,24 @@ in the git-ignored `notes/`). Distance haze and terrain shadows are done (Sessio
   image, as they do for vanilla's own water.
 
 
+### What Session 135 left open
+
+- **Lighting every face** ([plan](plans/PLAN_DISTANT_LIGHT_EVERY_FACE.md)): ask the owner its open questions (tall walls,
+  light inside leaves, the memory cap, a forced re-sweep) before build 1.
+- **The fog on a weaker card:** sparse march saves about 15% of the march on the owner's RX 9070 XT, where every foggy ray
+  runs at once (G388); on a card that queues its rays it should save more. Unmeasured; so is NVIDIA for dev.70-dev.81.
+- **The fog's look after dev.76-dev.78:** the owner said sparse looked the same as off in dev.74 and reported no square
+  cut-offs at fog edges after the tile builds, but no look check of dev.76-dev.78 was reported, fast turns included.
+- **dev.81** is unplayed; it is dev.79's source with a new version.
+- **Run-to-run noise** at the owner's spot is about 0.01 ms per fog pass; compare captures from one session where possible.
+
 ### What Session 122 left open
 
 
 - **Distant Lights on NVIDIA:** compiled and ran on the RTX 3060 Ti in Session 125; the night glow was not looked at there.
 - **Limits accepted for now:** top surfaces only, so roofs and treetops stay dark and ground under trees records nothing;
-  a wall takes the light of the ground at its foot; cached water is unlit; land gains light only as chunks load again, and a
+  a wall takes the light of the ground at its foot; cached water is unlit (the owner asked on 2026-11-23 for every face
+  lit as the game lights it: [plan](plans/PLAN_DISTANT_LIGHT_EVERY_FACE.md)); land gains light only as chunks load again, and a
   `FingerprintRule` bump would force one re-sweep per world. Past 1,024 lit sections the rest stay unlit, counted and not
   logged, and surface lava was not measured against that.
 - **Small lag spikes (set aside by the owner, 2026-11-01):** 20-50 ms frames while moving, from mixed sources. Not solved. If he
@@ -349,8 +368,9 @@ in the git-ignored `notes/`). Distance haze and terrain shadows are done (Sessio
   `ValueTuple<PlanPoint, ...>[]` arrays, built on every field rebuild from
   `QueueSilhouetteFogVolume`. Moving that tracing to the build worker, or reusing its arrays, is the
   obvious main-thread saving.
-- **If the graphics card's share is most of it:** march the fog at a lower resolution, or march half
-  of the pixels each frame and reuse the rest; both soften the fog a little. Not started; owner's call.
+- **The graphics card's share** is now timed pass by pass and was cut (Session 135, decision 107). The main-thread
+  share above is still open: the owner's dev.76 log has `.dlfog` reports reading 161 and 47 microseconds preparing
+  Farseer and the fog, 21 and 16 issuing the pass, but how long the fog had been on before each is not known (G285).
 - **The veil's look, unconfirmed in game:** in the mock-up the wall's stepped outline and flat foot
   show faintly between streams, and the strands below the foot are darker than the sky when the sun is
   behind the cliff (the floating terrain shades them; lighting them was tried and rejected). The owner

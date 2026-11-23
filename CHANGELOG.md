@@ -8,6 +8,12 @@ first.
 
 ## [Unreleased]
 
+- The seam fog no longer shimmers along the edges of distant trees and ridges: it now remembers its last frames, which
+  also brings back far detail that the half-resolution march used to lose.
+- Fixed: looking up a steep slope along the seam, the fog no longer shows horizontal stripes and see-through patches.
+- The seam fog costs about a third less on the graphics card: it marches half its rays each frame and only works where
+  there is fog to show. `.dlfog memory`, `.dlfog sparse`, `.dlfog probe` and `.dlfog steps` compare or time it for a
+  session; `.dlframe` now times each of its passes. `.dlfog` answers in one line and writes its full report to the log.
 - Distant volumetric rain curtains now lean downwind with sky wind instead of falling vertically, wear organic,
   feathered edges instead of straight column walls, and no longer scroll downward in unison.
 - Optimized the Far Clouds volumetric weather pass with a hardware-filtered precipitation field, a pre-baked mipmapped
@@ -49,6 +55,14 @@ first.
 - When Far Clouds per-pixel cloud shadows are active, stepping into a localized vanilla rain shower no longer darkens
   neighboring sunlit valleys or washes out mountain and tree shadows across the vanilla/LOD handoff: cloud shadows darken
   only the ground actually under clouds and fade direct sun shadows per pixel beneath them.
+
+## [0.5.3-dev.81] - 2026-11-23
+
+Private test checkpoint for the seam fog: a frame-to-frame memory ends the shimmer along distant trees and ridges (dev.71,
+owner: "Looks substantially better with memory on!"), steps no longer jump the seam strip up steep slopes (dev.73, owner:
+"Acceptable"), and the fog costs about a third less on the graphics card by marching half its tiles a frame and working
+only where there is fog (dev.74-dev.78; 0.395 to 0.249 ms at the owner's spot). dev.80's read-ahead gave nothing and was
+taken out; dev.81 is the played dev.79 with a new version. [Session 135](dev/sessions/SESSION_135.md)
 
 ## [0.5.3-dev.66] - 2026-11-22
 
