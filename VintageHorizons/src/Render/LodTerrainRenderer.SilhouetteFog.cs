@@ -144,6 +144,17 @@ public partial class LodTerrainRenderer
     /// <summary>The order one-surface blocks visit their texels (x + 2y): diagonals first.</summary>
     static readonly int[] SilhouetteFogSampleCorners = { 0, 3, 1, 2 };
 
+    /// <summary>
+    /// Half the march (0.5.3-dev.74), session switch `.dlfog sparse on|off` for comparison: with
+    /// the memory on, only one checkerboard half of the blocks march each frame and the other
+    /// half keep last frame's ray, so the march - most of the fog's cost - does half the work.
+    /// Each half then visits its four texels over eight frames instead of four.
+    /// </summary>
+    public bool SilhouetteFogSparse { get; set; } = true;
+
+    /// <summary>Set when the march targets were made afresh: they hold no ray worth keeping.</summary>
+    bool silhouetteFogLowRecreated;
+
     // The full-resolution result, which is also next frame's memory: two textures taken in turn,
     // each with its own framebuffer, so one is read while the other is written.
     readonly int[] silhouetteFogHistoryTexture = new int[2];
@@ -734,14 +745,28 @@ public partial class LodTerrainRenderer
             GL.Disable(EnableCap.ScissorTest);
             GL.BindVertexArray(silhouetteFogVao);
 
-            // Pass one marches at half resolution, a quarter of the rays. Every pixel writes,
-            // so the target needs no clear.
+            // Whether last frame's result can be remembered: decided first, because with nothing
+            // to remember every block must march.
+            Vec3d cam = capi.World.Player.Entity.CameraPos;
+            EnsureSilhouetteFogHistory(primary.Width, primary.Height);
+            bool remember = SilhouetteFogMemory && SilhouetteFogHistoryUsable(projection, cam);
+
+            // Pass one marches at half resolution, a quarter of the rays, or half of those when
+            // sparse. The target is never cleared: a block that does not march keeps its ray.
             EnsureSilhouetteFogLowTarget(primary.Width, primary.Height);
             GL.Viewport(0, 0, silhouetteFogLowWidth, silhouetteFogLowHeight);
             GL.ColorMask(true, true, true, true);
             GL.Disable(EnableCap.Blend);
+            bool sparse = remember && SilhouetteFogSparse && !silhouetteFogLowRecreated
+                && SilhouetteFogResolutionScale == 2;
+            silhouetteFogLowRecreated = false;
+            // Sparse, each checkerboard half marches every other frame and steps through the
+            // four texels at half the pace, so each half still visits all four.
+            int sampleCorner = SilhouetteFogMemory
+                ? SilhouetteFogSampleCorners[(sparse ? silhouetteFogSampleTurn >> 1 : silhouetteFogSampleTurn) & 3]
+                : -1;
+            int marchParity = sparse ? silhouetteFogSampleTurn & 1 : -1;
 
-            Vec3d cam = capi.World.Player.Entity.CameraPos;
             IShaderProgram p = silhouetteFogVolumeProg;
             p.Use();
             p.UniformMatrix("invProjection", silhouetteFogInvProjection);
@@ -755,9 +780,8 @@ public partial class LodTerrainRenderer
             p.Uniform("fieldHeight", (float)silhouetteFogFieldHeight);
             p.Uniform("fieldTexelBlocks", silhouetteFogFieldTexelBlocks);
             p.Uniform("fogResolutionScale", SilhouetteFogResolutionScale);
-            int sampleCorner = SilhouetteFogMemory
-                ? SilhouetteFogSampleCorners[silhouetteFogSampleTurn & 3] : -1;
             p.Uniform("fogSampleCorner", sampleCorner);
+            p.Uniform("fogMarchParity", marchParity);
             float reach = MathF.Max(1f, silhouetteFogReachBlocks);
             float globeEffect = silhouetteFogGlobe ? SilhouetteGlobeEffect : 0f;
             p.Uniform("farViewDistance", reach);
@@ -828,14 +852,14 @@ public partial class LodTerrainRenderer
             GL.BindTexture(TextureTarget.Texture3D, silhouetteFogNoiseTexture);
             GL.Uniform1(silhouetteFogNoiseLocation, 2);
             GL.ActiveTexture(TextureUnit.Texture0);
-            GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
+            LodHitchMarks.Scope fogPart = SilhouetteFogCapturePart("vh:fog march");
+            try { GL.DrawArrays(PrimitiveType.Triangles, 0, 3); }
+            finally { fogPart.Leave(); }
             p.Stop();
 
             // Pass two rebuilds full resolution, depth-aware so fog does not spread across a
             // near object's edge, and blends it with the memory of the last frame. It writes
             // the fog's own result texture, which the next frame remembers.
-            EnsureSilhouetteFogHistory(primary.Width, primary.Height);
-            bool remember = SilhouetteFogMemory && SilhouetteFogHistoryUsable(projection, cam);
             if (remember)
                 Mat4f.Multiply(silhouetteFogPrevViewProjection, silhouetteFogPrevProjection,
                     silhouetteFogPrevView);
@@ -866,7 +890,9 @@ public partial class LodTerrainRenderer
             p.BindTexture2D("fogLowDistance", silhouetteFogLowDistance, 2);
             p.BindTexture2D("fogHistory", silhouetteFogHistoryTexture[previousHistory], 3);
             GL.ActiveTexture(TextureUnit.Texture0);
-            GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
+            fogPart = SilhouetteFogCapturePart("vh:fog resolve");
+            try { GL.DrawArrays(PrimitiveType.Triangles, 0, 3); }
+            finally { fogPart.Leave(); }
             p.Stop();
 
             // Pass three lays the result over the primary colour.
@@ -888,7 +914,9 @@ public partial class LodTerrainRenderer
             p.Use();
             p.BindTexture2D("fogResolved", silhouetteFogHistoryTexture[nextHistory], 1);
             GL.ActiveTexture(TextureUnit.Texture0);
-            GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
+            fogPart = SilhouetteFogCapturePart("vh:fog composite");
+            try { GL.DrawArrays(PrimitiveType.Triangles, 0, 3); }
+            finally { fogPart.Leave(); }
             p.Stop();
 
             // What the next frame remembers, and from where it was seen.
@@ -900,7 +928,8 @@ public partial class LodTerrainRenderer
             silhouetteFogPrevCamX = cam.X;
             silhouetteFogPrevCamY = cam.Y;
             silhouetteFogPrevCamZ = cam.Z;
-            silhouetteFogSampleTurn = (silhouetteFogSampleTurn + 1) & 3;
+            // Eight frames: sparse, two halves times four texels.
+            silhouetteFogSampleTurn = (silhouetteFogSampleTurn + 1) & 7;
         }
         catch (Exception e)
         {
@@ -1007,6 +1036,7 @@ public partial class LodTerrainRenderer
             throw new InvalidOperationException("half-resolution seam fog target incomplete: " + status);
         silhouetteFogLowWidth = width;
         silhouetteFogLowHeight = height;
+        silhouetteFogLowRecreated = true;
 
         int LowTexture(PixelInternalFormat internalFormat, PixelFormat format)
         {
@@ -1028,6 +1058,13 @@ public partial class LodTerrainRenderer
             return texture;
         }
     }
+
+    /// <summary>
+    /// One of the fog's three passes, timed on its own by `.dlframe` (0.5.3-dev.74), so a
+    /// capture says which of them the fog's time goes to.
+    /// </summary>
+    static LodHitchMarks.Scope SilhouetteFogCapturePart(string part) =>
+        LodFrameCapture.IsRecording ? LodHitchMarks.EnterPart("vh:fog between passes", part) : default;
 
     /// <summary>
     /// Render thread, inside the draw's state guard. The two full-resolution result textures

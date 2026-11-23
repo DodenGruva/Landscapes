@@ -63,6 +63,9 @@ uniform int fogResolutionScale;
 // The texel of a one-surface block marched this frame, 0 to 3 (x + 2y), turning every frame;
 // -1 without the fog's memory, when every block takes the farthest or nearest as before.
 uniform int fogSampleCorner;
+// Which half of the blocks march this frame, by checkerboard square (0.5.3-dev.74); the other
+// half keep last frame's ray, which the memory blends in. -1 marches every block.
+uniform int fogMarchParity;
 
 uniform vec4 rgbaFogIn;
 uniform vec3 sunPosition;
@@ -136,6 +139,8 @@ const float NoiseTexelsPerCell = 4.0;
 // Past this mip a 64-texel repeat is two texels or fewer: the lookup is the channel's mean.
 const float NoiseFlatLod = 5.0;
 const float SunProbeBlocks = 14.0;
+// Samples this close to the last look toward the sun reuse it (0.5.3-dev.74).
+const float SunProbeReuseBlocks = 3.0;
 // Steps through thin fog may grow to this fraction of the distance: far away the fog's detail
 // is smaller than a pixel, and a ray skimming along the seam must still reach its far end
 // within the step budget. Dense fog keeps short steps whatever the distance.
@@ -228,7 +233,11 @@ struct FogNoise
     vec4 broad;
     // The eroding pattern, remapped to spread over the whole range.
     float body;
-    float thread;
+    // Where the finer threads would be looked up, and at which mip. vhFogShape looks them up
+    // only where they can change anything: they erode partly dense fog, never none or full
+    // (0.5.3-dev.74).
+    vec3 threadCells;
+    float detailLod;
     float detailWeight;
     float baseLod;
     // The curtain's flowing tendrils, remapped like the body; 0.5 where none was looked up.
@@ -343,7 +352,8 @@ FogNoise vhFogSampleNoise(vec3 fogWorld, float pixelBlocks, bool cheap, bool ban
     n.broad = vec4(0.5);
     n.body = 0.5;
     n.baseLod = 0.0;
-    n.thread = 0.5;
+    n.threadCells = vec3(0.0);
+    n.detailLod = 0.0;
     n.detailWeight = 0.0;
 
     if (!bankless)
@@ -369,11 +379,9 @@ FogNoise vhFogSampleNoise(vec3 fogWorld, float pixelBlocks, bool cheap, bool ban
         {
             // Finer thread-like noise, faded out where its threads would be narrower than a
             // pixel and sparkle.
-            float detailLod = vhFogNoiseLod(pixelBlocks, cellsPerBlock * 3.3);
-            n.detailWeight = 1.0 - smoothstep(-0.3, 1.4, detailLod);
-            if (n.detailWeight > 0.0)
-                n.thread = vhFogNoise(q * vec3(3.3, 2.7, 3.3) + vec3(5.2, 1.7, 9.4),
-                    detailLod).a;
+            n.detailLod = vhFogNoiseLod(pixelBlocks, cellsPerBlock * 3.3);
+            n.detailWeight = 1.0 - smoothstep(-0.3, 1.4, n.detailLod);
+            n.threadCells = q * vec3(3.3, 2.7, 3.3) + vec3(5.2, 1.7, 9.4);
         }
     }
 
@@ -477,10 +485,12 @@ void vhFogShape(vec4 field, float weight, float height, float stripHeight, float
     float density = clamp((n.body - threshold) / max(0.001, 1.0 - threshold), 0.0, 1.0);
     density = mix(density, vhFogExpectedDensity(threshold), smoothstep(1.0, 3.0, n.baseLod));
 
-    // 4. Feathery edges: the threads fray the thin parts.
-    if (n.detailWeight > 0.0)
+    // 4. Feathery edges: the threads fray the thin parts. No fog stays none and full fog stays
+    //    full whatever the threads do, so only partly dense fog pays for their lookup.
+    if (n.detailWeight > 0.0 && fogEdgeSoftness > 0.0 && density > 0.0 && density < 1.0)
     {
-        float ridge = 1.0 - abs(2.0 * n.thread - 1.0);
+        float thread = vhFogNoise(n.threadCells, n.detailLod).a;
+        float ridge = 1.0 - abs(2.0 * thread - 1.0);
         float erosion = clamp(fogEdgeSoftness, 0.0, 1.0) * 0.8 * ridge * n.detailWeight
             * (1.0 - 0.7 * density);
         density = clamp((density - erosion) / max(0.001, 1.0 - erosion), 0.0, 1.0);
@@ -613,6 +623,9 @@ void main()
     ivec2 depthSize = textureSize(sceneDepth, 0);
     ivec2 lowTexel = ivec2(gl_FragCoord.xy);
     bool wantFar = ((lowTexel.x + lowTexel.y) & 1) == 0;
+    // Not this block's frame: leave last frame's ray and its record in place. The targets are
+    // never cleared, and the draw marches every block whenever it has nothing to keep.
+    if (fogMarchParity >= 0 && ((lowTexel.x + lowTexel.y) & 1) != fogMarchParity) discard;
     // At full resolution a block is one pixel: there is no other corner to choose from.
     int blockSize = clamp(fogResolutionScale, 1, 2);
     int nearCorner = 0;
@@ -713,6 +726,14 @@ void main()
     // measured, at the previous step: how fast the two are closing (0.5.3-dev.73).
     float lastStripHeight = 0.0;
     float lastStripAt = -1.0;
+    // The last look toward the sun: where it was taken from, whether it fell inside the field,
+    // and the fog it found there.
+    vec3 probedAt = vec3(1.0e9);
+    bool probeInside = false;
+    float probedBank = 0.0;
+    float probedStrip = 0.0;
+    float probedCurtain = 0.0;
+    float probedRock = 0.0;
     // Faint steps reuse the last lit colour instead of paying for their own lighting.
     vec3 litColour = rgbaFogIn.rgb * 0.85;
 
@@ -927,54 +948,70 @@ void main()
                     float stripShade = stripAbove * 0.5 / sunHeight * (1.0 - sunk);
                     float towardSun = bank * max(1.0, ScaleHeightFraction * top) / sunHeight
                         + stripShade;
-                    vec3 probePosition = fieldPosition + sunDirection * SunProbeBlocks;
-                    vec2 probeUv = probePosition.xz / vec2(fieldBlocksX, fieldBlocksZ);
-                    if (all(greaterThanEqual(probeUv, vec2(0.0)))
-                        && all(lessThanEqual(probeUv, vec2(1.0))))
+                    // The look toward the sun is taken afresh only once the march has moved
+                    // SunProbeReuseBlocks from the last one; samples closer than that reuse it
+                    // (0.5.3-dev.74). Dense fog is crossed in steps of a block or less, so most
+                    // of its samples shared a look they each paid for.
+                    if (distance(fieldPosition, probedAt) > SunProbeReuseBlocks)
                     {
-                        vec4 probeField = texture(fogField, probeUv);
-                        float probeGround = probeField.g - globeDrop;
-                        float probeHeight = probePosition.y - probeGround;
-                        FogNoise probeNoise = vhFogSampleNoise(
-                            fogWorldPosition + sunDirection * SunProbeBlocks, pixelBlocks, true,
-                            vhFogBankless(probeField.r, probeHeight) && !residualActive,
-                            false, vec2(0.0), 0.0, 0.0);
-                        float probeBank;
-                        float probeStrip;
-                        float probeAbove;
-                        float probeTop;
-                        float probeCurtain;
-                        vhFogShape(probeField, clamp(probeField.a, 0.0, 1.0), probeHeight,
-                            probeHeight, probeGround - fogCurtainFloorY, probeNoise,
-                            probeBank, probeStrip, probeAbove, probeTop, probeCurtain);
-                        if (residualWeight > 0.0)
+                        probedAt = fieldPosition;
+                        vec3 probePosition = fieldPosition + sunDirection * SunProbeBlocks;
+                        vec2 probeUv = probePosition.xz / vec2(fieldBlocksX, fieldBlocksZ);
+                        probeInside = all(greaterThanEqual(probeUv, vec2(0.0)))
+                            && all(lessThanEqual(probeUv, vec2(1.0)));
+                        if (probeInside)
                         {
-                            vec4 probeResidual = texture(fogResidual, probeUv);
-                            float probeOldGround = probeResidual.g - globeDrop;
-                            float probeOldHeight = probePosition.y - probeOldGround;
-                            float oldBank;
-                            float oldStrip;
-                            float oldCurtain;
-                            vhFogShape(probeResidual,
-                                clamp(probeResidual.a - fogResidualElapsed, 0.0, 1.0),
-                                probeOldHeight, probeOldHeight, probeOldGround - fogCurtainFloorY,
-                                probeNoise, oldBank, oldStrip, probeAbove, probeTop, oldCurtain);
-                            probeBank = max(probeBank, oldBank);
-                            probeStrip = max(probeStrip, oldStrip);
-                            probeCurtain = max(probeCurtain, oldCurtain);
+                            vec4 probeField = texture(fogField, probeUv);
+                            float probeGround = probeField.g - globeDrop;
+                            float probeHeight = probePosition.y - probeGround;
+                            FogNoise probeNoise = vhFogSampleNoise(
+                                fogWorldPosition + sunDirection * SunProbeBlocks, pixelBlocks, true,
+                                vhFogBankless(probeField.r, probeHeight) && !residualActive,
+                                false, vec2(0.0), 0.0, 0.0);
+                            float probeBank;
+                            float probeStrip;
+                            float probeAbove;
+                            float probeTop;
+                            float probeCurtain;
+                            vhFogShape(probeField, clamp(probeField.a, 0.0, 1.0), probeHeight,
+                                probeHeight, probeGround - fogCurtainFloorY, probeNoise,
+                                probeBank, probeStrip, probeAbove, probeTop, probeCurtain);
+                            if (residualWeight > 0.0)
+                            {
+                                vec4 probeResidual = texture(fogResidual, probeUv);
+                                float probeOldGround = probeResidual.g - globeDrop;
+                                float probeOldHeight = probePosition.y - probeOldGround;
+                                float oldBank;
+                                float oldStrip;
+                                float oldCurtain;
+                                vhFogShape(probeResidual,
+                                    clamp(probeResidual.a - fogResidualElapsed, 0.0, 1.0),
+                                    probeOldHeight, probeOldHeight, probeOldGround - fogCurtainFloorY,
+                                    probeNoise, oldBank, oldStrip, probeAbove, probeTop, oldCurtain);
+                                probeBank = max(probeBank, oldBank);
+                                probeStrip = max(probeStrip, oldStrip);
+                                probeCurtain = max(probeCurtain, oldCurtain);
+                            }
+                            // A look that ends inside the cached terrain, under its ground, is in
+                            // the cliff's shadow - also below the wall's foot, where the look runs
+                            // up into the terrain's underside.
+                            probedBank = probeBank;
+                            probedStrip = probeStrip;
+                            probedCurtain = probeCurtain;
+                            probedRock = fogCurtainActive != 0
+                                ? smoothstep(0.0, fogStripHalfBlocks, -probeField.r)
+                                    * smoothstep(0.0, 4.0, -probeHeight) : 0.0;
                         }
+                    }
+                    if (probeInside)
+                    {
                         // The curtain is dense: lit through its skin like the strip, so only a
                         // little of it, or of the strip, toward the sun counts for its mist or
-                        // for the strip below the lip. A look that ends inside the cached
-                        // terrain, under its ground, is in the cliff's shadow - also below the
-                        // wall's foot, where the look runs up into the terrain's underside.
+                        // for the strip below the lip.
                         float curtainShare = max(curtain / extinction, sunk);
-                        float rock = fogCurtainActive != 0
-                            ? smoothstep(0.0, fogStripHalfBlocks, -probeField.r)
-                                * smoothstep(0.0, 4.0, -probeHeight) : 0.0;
-                        towardSun = (bank * 0.35 + probeBank
-                                + probeStrip * mix(1.0, 0.15, curtainShare) + 0.15 * probeCurtain)
-                            * SunProbeBlocks * 1.6 + stripShade + 4.0 * rock
+                        towardSun = (bank * 0.35 + probedBank
+                                + probedStrip * mix(1.0, 0.15, curtainShare) + 0.15 * probedCurtain)
+                            * SunProbeBlocks * 1.6 + stripShade + 4.0 * probedRock
                             + CurtainGapShade * (curtain / extinction) * (1.0 - pointNoise.streak);
                     }
                     // Beer's law plus a softer lobe standing in for light scattered many times.

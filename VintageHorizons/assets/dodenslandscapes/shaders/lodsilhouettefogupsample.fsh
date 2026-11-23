@@ -53,15 +53,6 @@ void main()
 {
     ivec2 fullSize = textureSize(sceneDepth, 0);
     ivec2 texel = clamp(ivec2(gl_FragCoord.xy), ivec2(0), fullSize - ivec2(1));
-    // The same endpoint reconstruction as the march, so equal surfaces compare equal.
-    float depth = min(texelFetch(sceneDepth, texel, 0).r, 0.999999);
-    vec2 screenUv = (vec2(texel) + 0.5) / vec2(fullSize);
-    vec4 viewPoint = invProjection * vec4(screenUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
-    bool reconstructs = abs(viewPoint.w) >= 0.0000001;
-    vec3 viewPosition = reconstructs ? viewPoint.xyz / viewPoint.w : vec3(0.0);
-    float surfaceDistance = length(viewPosition);
-    float tolerance = surfaceDistance * 0.03 + 1.0;
-
     int scale = clamp(fogResolutionScale, 1, 2);
     ivec2 lowSize = textureSize(fogLow, 0);
     // Where the marched rays lie: this frame's texel of each block when the texels turn, else
@@ -74,6 +65,36 @@ void main()
     vec2 lowPosition = (vec2(texel) - marchedOffset) / float(scale);
     ivec2 lowBase = ivec2(floor(lowPosition));
     vec2 fraction = lowPosition - vec2(lowBase);
+
+    // The nine marched rays around this pixel: the blend's four, this pixel's own and the range
+    // the memory is held to are all among them (0.5.3-dev.74).
+    ivec2 centreBlock = ivec2(floor(lowPosition + 0.5));
+    vec4 around[9];
+    float strongest = 0.0;
+    for (int i = 0; i < 9; i++)
+    {
+        ivec2 at = clamp(centreBlock + ivec2(i % 3 - 1, i / 3 - 1), ivec2(0), lowSize - ivec2(1));
+        around[i] = texelFetch(fogLow, at, 0);
+        strongest = max(strongest, around[i].a);
+    }
+    // None of them has fog the composite would draw: neither the blend nor the memory, held to
+    // their range, can either. Most of the screen stops here, before any depth or history read.
+    if (strongest < 0.002)
+    {
+        outFog = vec4(0.0);
+        return;
+    }
+
+    // The same endpoint reconstruction as the march, so equal surfaces compare equal.
+    float depth = min(texelFetch(sceneDepth, texel, 0).r, 0.999999);
+    vec2 screenUv = (vec2(texel) + 0.5) / vec2(fullSize);
+    vec4 viewPoint = invProjection * vec4(screenUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+    bool reconstructs = abs(viewPoint.w) >= 0.0000001;
+    vec3 viewPosition = reconstructs ? viewPoint.xyz / viewPoint.w : vec3(0.0);
+    float surfaceDistance = length(viewPosition);
+    float tolerance = surfaceDistance * 0.03 + 1.0;
+
+    ivec2 firstAround = centreBlock - ivec2(1);
     vec4 blended = vec4(0.0);
     float weights = 0.0;
     vec4 closest = vec4(0.0);
@@ -81,8 +102,10 @@ void main()
     for (int corner = 0; corner < 4; corner++)
     {
         ivec2 offset = ivec2(corner & 1, corner >> 1);
-        ivec2 sampleTexel = clamp(lowBase + offset, ivec2(0), lowSize - ivec2(1));
-        vec4 fog = texelFetch(fogLow, sampleTexel, 0);
+        ivec2 unclamped = lowBase + offset;
+        ivec2 sampleTexel = clamp(unclamped, ivec2(0), lowSize - ivec2(1));
+        ivec2 index = unclamped - firstAround;
+        vec4 fog = around[index.y * 3 + index.x];
         float gap = abs(texelFetch(fogLowDistance, sampleTexel, 0).r - surfaceDistance);
         float bilinear = (offset.x == 1 ? fraction.x : 1.0 - fraction.x)
             * (offset.y == 1 ? fraction.y : 1.0 - fraction.y);
@@ -123,16 +146,10 @@ void main()
                 // also say: the range they span, which across an edge holds both sides.
                 vec4 lo = current;
                 vec4 hi = current;
-                ivec2 centreBlock = ivec2(floor(lowPosition + 0.5));
-                for (int y = -1; y <= 1; y++)
+                for (int i = 0; i < 9; i++)
                 {
-                    for (int x = -1; x <= 1; x++)
-                    {
-                        ivec2 at = clamp(centreBlock + ivec2(x, y), ivec2(0), lowSize - ivec2(1));
-                        vec4 neighbour = texelFetch(fogLow, at, 0);
-                        lo = min(lo, neighbour);
-                        hi = max(hi, neighbour);
-                    }
+                    lo = min(lo, around[i]);
+                    hi = max(hi, around[i]);
                 }
                 vec4 remembered = clamp(texture(fogHistory, previousUv), lo, hi);
                 float motion = length((previousUv - screenUv) * vec2(fullSize));

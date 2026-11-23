@@ -38,7 +38,7 @@ sealed class ShippedFog
     // A cost proxy, since the mock-up cannot time a GPU: march steps, full samples, and the
     // curtain's extra lookups (its tendrils, and the outward direction's four field reads),
     // summed over every ray this marcher has drawn.
-    public long Rays, Steps, Samples, StreakLookups, OutwardLookups, BanklessSamples;
+    public long Rays, Steps, Samples, Probes, StreakLookups, OutwardLookups, BanklessSamples;
 
     public ShippedFog(string shaderSource, FogDials dials, NoiseTexture noise, float coreBlocks,
         float stripHalfBlocks, bool curtain = false)
@@ -89,7 +89,9 @@ sealed class ShippedFog
     struct FogNoise
     {
         public Vector4 Broad;
-        public float Body, Thread, DetailWeight, BaseLod, Streak, Tongue, Drip;
+        public float Body, DetailLod, DetailWeight, BaseLod, Streak, Tongue, Drip;
+        // Looked up in Shape, only where partly dense fog can be eroded (0.5.3-dev.74).
+        public Vector3 ThreadCells;
     }
 
     /// <summary>vhFogSampleNoise.</summary>
@@ -116,7 +118,6 @@ sealed class ShippedFog
         var n = new FogNoise();
         n.Broad = new Vector4(0.5f);
         n.Body = 0.5f;
-        n.Thread = 0.5f;
         n.DetailWeight = 0f;
         n.BaseLod = 0f;
         if (!bankless)
@@ -132,15 +133,12 @@ sealed class ShippedFog
             n.BaseLod = NoiseLod(pixelBlocks, cellsPerBlock);
             float body = cheap ? Noise(q, n.BaseLod).X * 0.9f + 0.05f : Fbm(q, n.BaseLod);
             n.Body = SmoothStep(0.18f, 0.82f, body);
-            n.Thread = 0.5f;
             n.DetailWeight = 0f;
             if (!cheap)
             {
-                float detailLod = NoiseLod(pixelBlocks, cellsPerBlock * 3.3f);
-                n.DetailWeight = 1f - SmoothStep(-0.3f, 1.4f, detailLod);
-                if (n.DetailWeight > 0f)
-                    n.Thread = Noise(q * new Vector3(3.3f, 2.7f, 3.3f) + new Vector3(5.2f, 1.7f, 9.4f),
-                        detailLod).W;
+                n.DetailLod = NoiseLod(pixelBlocks, cellsPerBlock * 3.3f);
+                n.DetailWeight = 1f - SmoothStep(-0.3f, 1.4f, n.DetailLod);
+                n.ThreadCells = q * new Vector3(3.3f, 2.7f, 3.3f) + new Vector3(5.2f, 1.7f, 9.4f);
             }
         }
         n.Streak = 0.5f;
@@ -217,9 +215,10 @@ sealed class ShippedFog
         float threshold = 1f - coverage * Mix(1f, 1.7f, Clamp01(d.Coverage));
         float density = Clamp01((n.Body - threshold) / MathF.Max(0.001f, 1f - threshold));
         density = Mix(density, ExpectedDensity(threshold), SmoothStep(1f, 3f, n.BaseLod));
-        if (n.DetailWeight > 0f)
+        if (n.DetailWeight > 0f && d.Softness > 0f && density > 0f && density < 1f)
         {
-            float ridge = 1f - MathF.Abs(2f * n.Thread - 1f);
+            float thread = Noise(n.ThreadCells, n.DetailLod).W;
+            float ridge = 1f - MathF.Abs(2f * thread - 1f);
             float erosion = Clamp01(d.Softness) * 0.8f * ridge * n.DetailWeight * (1f - 0.7f * density);
             density = Clamp01((density - erosion) / MathF.Max(0.001f, 1f - erosion));
         }
@@ -340,10 +339,13 @@ sealed class ShippedFog
         float previousExtinction = 0f;
         // How fast the ray closes on the strip's surface, measured over the previous step (0.5.3-dev.73).
         float lastStripHeight = 0f, lastStripAt = -1f;
+        // The last look toward the sun, reused by samples within SunProbeReuseBlocks of it.
+        Vector3 probedAt = new(1e9f);
+        float probedBank = 0f, probedStrip = 0f, probedCurtain = 0f, probedRock = 0f;
         Vector3 litColour = Scene.FogColour * 0.85f;
         int maxSteps = (int)K("MaxFogSteps");
 
-        long steps = 0, samples = 0, streaks = 0, outwards = 0, bankless = 0;
+        long steps = 0, samples = 0, streaks = 0, outwards = 0, bankless = 0, probes = 0;
         for (int stepIndex = 0; stepIndex < maxSteps; stepIndex++)
         {
             steps++;
@@ -462,28 +464,33 @@ sealed class ShippedFog
                         float sunk = curtain ? 1f - SmoothStep(-4f, 0f, heightAboveGround) : 0f;
                         float stripShade = stripAbove * 0.5f / sunHeight * (1f - sunk);
                         float sunProbe = K("SunProbeBlocks");
-                        Vector3 probe = fieldPosition + sunDirection * sunProbe;
-                        float probeHeight = probe.Y - Scene.GroundY;
-                        float probeSigned = fields.Current(probe.X, probe.Z);
-                        FogNoise pn = SampleNoise(probe, pixelBlocks, true,
-                            bankless: Bankless(probeSigned, probeHeight) && !residualActive);
-                        Shape(probeSigned, 1f, probeHeight, probeHeight, wallDepth, pn,
-                            out float probeBank, out float probeStrip, out _, out _, out float probeCurtain);
-                        if (residualActive)
+                        if (Vector3.Distance(fieldPosition, probedAt) > K("SunProbeReuseBlocks"))
                         {
-                            Shape(fields.Residual!(probe.X, probe.Z), residualWeight, probeHeight,
-                                probeHeight, wallDepth, pn, out float oldBank, out float oldStrip, out _, out _,
-                                out float oldCurtain);
-                            probeBank = MathF.Max(probeBank, oldBank);
-                            probeStrip = MathF.Max(probeStrip, oldStrip);
-                            probeCurtain = MathF.Max(probeCurtain, oldCurtain);
+                            probedAt = fieldPosition;
+                            probes++;
+                            Vector3 probe = fieldPosition + sunDirection * sunProbe;
+                            float probeHeight = probe.Y - Scene.GroundY;
+                            float probeSigned = fields.Current(probe.X, probe.Z);
+                            FogNoise pn = SampleNoise(probe, pixelBlocks, true,
+                                bankless: Bankless(probeSigned, probeHeight) && !residualActive);
+                            Shape(probeSigned, 1f, probeHeight, probeHeight, wallDepth, pn,
+                                out probedBank, out probedStrip, out _, out _, out probedCurtain);
+                            if (residualActive)
+                            {
+                                Shape(fields.Residual!(probe.X, probe.Z), residualWeight, probeHeight,
+                                    probeHeight, wallDepth, pn, out float oldBank, out float oldStrip, out _, out _,
+                                    out float oldCurtain);
+                                probedBank = MathF.Max(probedBank, oldBank);
+                                probedStrip = MathF.Max(probedStrip, oldStrip);
+                                probedCurtain = MathF.Max(probedCurtain, oldCurtain);
+                            }
+                            probedRock = curtain
+                                ? SmoothStep(0f, stripHalfBlocks, -probeSigned) * SmoothStep(0f, 4f, -probeHeight) : 0f;
                         }
-                        float rock = curtain
-                            ? SmoothStep(0f, stripHalfBlocks, -probeSigned) * SmoothStep(0f, 4f, -probeHeight) : 0f;
                         float curtainShare = MathF.Max(curtainHere / extinction, sunk);
-                        float towardSun = (bank * 0.35f + probeBank
-                                + probeStrip * Mix(1f, 0.15f, curtainShare) + 0.15f * probeCurtain)
-                            * sunProbe * 1.6f + stripShade + 4f * rock
+                        float towardSun = (bank * 0.35f + probedBank
+                                + probedStrip * Mix(1f, 0.15f, curtainShare) + 0.15f * probedCurtain)
+                            * sunProbe * 1.6f + stripShade + 4f * probedRock
                             + K("CurtainGapShade") * (curtainHere / extinction) * (1f - n.Streak);
                         float direct = (MathF.Exp(-towardSun) + 0.6f * MathF.Exp(-towardSun * 0.25f)) / 1.6f;
                         float bankLift = Clamp01(MathF.Max(0f, heightAboveGround) / MathF.Max(1f, top));
@@ -507,6 +514,7 @@ sealed class ShippedFog
         Interlocked.Increment(ref Rays);
         Interlocked.Add(ref Steps, steps);
         Interlocked.Add(ref Samples, samples);
+        Interlocked.Add(ref Probes, probes);
         Interlocked.Add(ref StreakLookups, streaks);
         Interlocked.Add(ref OutwardLookups, outwards);
         Interlocked.Add(ref BanklessSamples, bankless);

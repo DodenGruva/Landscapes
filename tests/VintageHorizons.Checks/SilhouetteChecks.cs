@@ -2317,7 +2317,11 @@ public static class SilhouetteChecks
         c.True(fogFragment.Contains("layout(location = 1) out vec2 outDistance;", StringComparison.Ordinal)
                 && fogFragment.Contains("bool wantFar = ((lowTexel.x + lowTexel.y) & 1) == 0;",
                     StringComparison.Ordinal)
-                && !fogFragment.Contains("discard", StringComparison.Ordinal)
+                // Its one discard is the sparse march's: a block that does not march this frame keeps
+                // its last ray in the never-cleared targets.
+                && Regex.Matches(fogFragment, "discard").Count == 1
+                && fogFragment.Contains("if (fogMarchParity >= 0 && ((lowTexel.x + lowTexel.y) & 1) != fogMarchParity) discard;",
+                    StringComparison.Ordinal)
                 && upsample.Contains("exp(-gap / tolerance)", StringComparison.Ordinal)
                 && fogPass.Contains("EnsureSilhouetteFogLowTarget(primary.Width, primary.Height);",
                     StringComparison.Ordinal)
@@ -2362,7 +2366,7 @@ public static class SilhouetteChecks
                     StringComparison.Ordinal)
                 && fogPass.Contains("p.BindTexture2D(\"fogResolved\", silhouetteFogHistoryTexture[nextHistory], 1);",
                     StringComparison.Ordinal)
-                && fogPass.Contains("? SilhouetteFogSampleCorners[silhouetteFogSampleTurn & 3] : -1;",
+                && fogPass.Contains("? SilhouetteFogSampleCorners[(sparse ? silhouetteFogSampleTurn >> 1 : silhouetteFogSampleTurn) & 3]",
                     StringComparison.Ordinal)
                 && fogPass.Contains("DisposeSilhouetteFogHistory();", StringComparison.Ordinal)
                 && mod.Contains("renderer.SilhouetteFogMemory = value == null", StringComparison.Ordinal),
@@ -2374,6 +2378,42 @@ public static class SilhouetteChecks
         c.True(Regex.Matches(upsample, @"uniform\s+\w+\s+(\w+)\s*;").Select(m => m.Groups[1].Value)
                 .All(name => fogPass.Contains("\"" + name + "\"", StringComparison.Ordinal)),
             "every uniform the fog upsample declares is uploaded or bound by the draw");
+        string fogMockup = Source("..", "scripts", "fog-mockup", "ShippedFog.cs");
+        c.True(fogFragment.Contains("if (n.detailWeight > 0.0 && fogEdgeSoftness > 0.0 && density > 0.0 && density < 1.0)",
+                    StringComparison.Ordinal)
+                && fogFragment.Contains("float thread = vhFogNoise(n.threadCells, n.detailLod).a;", StringComparison.Ordinal)
+                && !fogFragment.Contains("n.thread =", StringComparison.Ordinal)
+                && fogMockup.Contains("float thread = Noise(n.ThreadCells, n.DetailLod).W;", StringComparison.Ordinal),
+            "the thread noise is looked up only where partly dense fog can be eroded, in the shader and the mock-up");
+        c.True(fogFragment.Contains("const float SunProbeReuseBlocks = 3.0;", StringComparison.Ordinal)
+                && fogFragment.Contains("if (distance(fieldPosition, probedAt) > SunProbeReuseBlocks)", StringComparison.Ordinal)
+                && fogFragment.Contains("towardSun = (bank * 0.35 + probedBank", StringComparison.Ordinal)
+                && fogMockup.Contains("Vector3.Distance(fieldPosition, probedAt) > K(\"SunProbeReuseBlocks\")",
+                    StringComparison.Ordinal),
+            "a look toward the sun is reused by samples within 3 blocks of it, in the shader and the mock-up");
+        string fogComposite = Source("assets", "dodenslandscapes", "shaders", "lodsilhouettefogcomposite.fsh");
+        c.True(upsample.Contains("if (strongest < 0.002)", StringComparison.Ordinal)
+                && fogComposite.Contains("if (fog.a < 0.002) discard;", StringComparison.Ordinal)
+                && upsample.IndexOf("if (strongest < 0.002)", StringComparison.Ordinal)
+                    < upsample.IndexOf("texelFetch(sceneDepth", StringComparison.Ordinal)
+                && upsample.IndexOf("if (strongest < 0.002)", StringComparison.Ordinal)
+                    < upsample.IndexOf("texture(fogHistory", StringComparison.Ordinal),
+            "the upsample stops before any depth or memory read where no ray around a pixel has fog the "
+                + "composite would draw");
+        c.True(fogFragment.Contains("uniform int fogMarchParity;", StringComparison.Ordinal)
+                && fogPass.Contains("p.Uniform(\"fogMarchParity\", marchParity);", StringComparison.Ordinal)
+                && fogPass.Contains("bool sparse = remember && SilhouetteFogSparse && !silhouetteFogLowRecreated",
+                    StringComparison.Ordinal)
+                && fogPass.Contains("int marchParity = sparse ? silhouetteFogSampleTurn & 1 : -1;", StringComparison.Ordinal)
+                && fogPass.Contains("(sparse ? silhouetteFogSampleTurn >> 1 : silhouetteFogSampleTurn) & 3", StringComparison.Ordinal)
+                && fogPass.Contains("silhouetteFogSampleTurn = (silhouetteFogSampleTurn + 1) & 7;", StringComparison.Ordinal)
+                && fogPass.Contains("silhouetteFogLowRecreated = true;", StringComparison.Ordinal)
+                && mod.Contains("renderer.SilhouetteFogSparse = value == null", StringComparison.Ordinal),
+            "the sparse march runs only with something to remember and kept rays to keep, each half "
+                + "visits all four texels, and `.dlfog sparse` compares it");
+        foreach (string part in new[] { "vh:fog march", "vh:fog resolve", "vh:fog composite" })
+            c.True(fogPass.Contains("SilhouetteFogCapturePart(\"" + part + "\")", StringComparison.Ordinal),
+                "`.dlframe` times the fog's " + part[7..] + " pass on its own");
         c.True(silhouetteFogMemoryShares(), "the memory keeps more where a pixel was filled in than where it was marched");
         static bool silhouetteFogMemoryShares() =>
             LodTerrainRenderer.SilhouetteFogMemoryFilled > LodTerrainRenderer.SilhouetteFogMemoryExact

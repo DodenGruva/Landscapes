@@ -99,7 +99,8 @@ public partial class VintageHorizonsModSystem
         capi.ChatCommands.Create("dlfog")
             .WithDescription("Seam fog: on, off, or no argument to toggle. Session-only; the "
                 + "Seam fog switch in .dlconfig saves it. memory on/off: the fog's frame-to-frame "
-                + "memory, for comparison. fullres / halfres: diagnostic, march every pixel (about "
+                + "memory, for comparison. sparse on/off: march half the blocks each frame (needs "
+                + "the memory), for comparison. fullres / halfres: diagnostic, march every pixel (about "
                 + "four times the cost) or the usual one ray per 2x2 block. stats: the full report, "
                 + "written to the log.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("action"),
@@ -125,6 +126,11 @@ public partial class VintageHorizonsModSystem
                             return TextCommandResult.Error("[Landscapes] use .dlfog memory on or .dlfog memory off");
                         renderer.SilhouetteFogMemory = value == null ? !renderer.SilhouetteFogMemory : value == "on";
                         break;
+                    case "sparse":
+                        if (value is not (null or "on" or "off"))
+                            return TextCommandResult.Error("[Landscapes] use .dlfog sparse on or .dlfog sparse off");
+                        renderer.SilhouetteFogSparse = value == null ? !renderer.SilhouetteFogSparse : value == "on";
+                        break;
                     case "fullres":
                     case "halfres":
                         renderer.SilhouetteFogFullResolution = action == "fullres";
@@ -133,7 +139,7 @@ public partial class VintageHorizonsModSystem
                         break;
                     default:
                         return TextCommandResult.Error("[Landscapes] use .dlfog, .dlfog on, .dlfog off, "
-                            + ".dlfog memory on|off, .dlfog fullres, .dlfog halfres or .dlfog stats");
+                            + ".dlfog memory on|off, .dlfog sparse on|off, .dlfog fullres, .dlfog halfres or .dlfog stats");
                 }
                 // The full report goes to the log only: a long reply in chat made every later
                 // command freeze the game while the chat laid it out again (owner's dev.70 test).
@@ -175,7 +181,8 @@ public partial class VintageHorizonsModSystem
 
     string DescribeSeamFogShort() => !renderer.SilhouetteFogEnabled
         ? "seam fog off"
-        : "seam fog on, memory " + (renderer.SilhouetteFogMemory ? "on" : "off") + ", "
+        : "seam fog on, memory " + (renderer.SilhouetteFogMemory ? "on" : "off")
+            + ", sparse " + (renderer.SilhouetteFogSparse ? "on" : "off") + ", "
             + (renderer.SilhouetteFogFullResolution ? "full resolution (diagnostic)" : "half resolution");
 
     string DescribeSeamFog() => !renderer.SilhouetteFogEnabled
@@ -194,7 +201,8 @@ public partial class VintageHorizonsModSystem
                 ? "full resolution, every pixel (diagnostic, about four times the cost)"
                 : "half resolution, one ray per 2x2 block")
             + (renderer.SilhouetteFogMemory
-                ? ", with its frame-to-frame memory"
+                ? ", with its frame-to-frame memory" + (renderer.SilhouetteFogSparse
+                    ? ", half the blocks marching each frame" : ", every block marching each frame")
                 : ", without its frame-to-frame memory (comparison)")
             + "; moved fog "
             + $"dissolves over {renderer.SilhouetteFogFadeSeconds:0.0} s; "
