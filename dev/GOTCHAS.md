@@ -6897,3 +6897,125 @@ reference: the build fails with CS0012.
 it leaves the game's clear colour alone, so nothing needs saving.
 
 **Found:** 2026-11-22, 0.5.3-dev.76, Session 135.
+
+### G392 - The game decides weather events with the climate as it is now
+
+**Trigger:** deciding where the game has a thunderstorm, or any weather event, from the far weather field.
+
+**Trap:** the game weighs events and stops them with `climateCond` read as now values: `Rainfall` there is the rain
+falling now (`rainCloudness - 0.5`), not the yearly rainfall, and `Temperature` includes season and hour. The field holds
+the land's yearly mean temperature, so a summer storm the game was throwing bolts from was judged too cold and every stroke
+dropped (owner, dev.82: test strokes lit, natural storms never flashed).
+
+**Safer action:** where the client holds the region, take the game's own event and trust its temperature check; elsewhere
+weigh events by the field's falling rain. Log why strokes are dropped, so the next test settles it.
+
+**Found:** 2026-11-23, 0.5.3-dev.82-dev.83, Session 136.
+
+### G393 - A lower pitch makes a sound longer
+
+**Trigger:** varying thunder by playing a recording at a lower pitch, more than once over.
+
+**Trap:** pitch is playback speed. dev.86 stacked a deeper treatment, deepening with distance and a wider random spread,
+down to a third of the speed: claps three times as long as their recording, far longer than their flash (owner).
+
+**Safer action:** floor the combined pitch (0.72 since dev.87) and keep long recordings for the cases that suit them.
+
+**Found:** 2026-11-23, 0.5.3-dev.86-dev.87, Session 136.
+
+### G394 - The game's cloud colour is one value per 50-block tile
+
+**Trigger:** lighting clouds by changing `cloudmap.fsh`, the game's cloud colour pass.
+
+**Trap:** it writes one pixel per cloud tile and the cloud march reads that colour whole across the tile, so a flash showed
+as a patchwork of lit squares (owner's 12:53 replay).
+
+**Safer action:** light per sample in our ordered weather pass, which draws the clouds whenever it is on; give the game's
+pass flashes only while ours does not draw.
+
+**Found:** 2026-11-23, 0.5.3-dev.82-dev.84, Session 136.
+
+### G395 - Light centred on the cloud base draws a slab, not a cloud
+
+**Trigger:** lighting a flash by horizontal distance and fading it with height above the cloud base.
+
+**Trap:** the bright layer is the thin underside; from the side the flash read as a flat strip with the cloud above it dark
+(owner's 15:11 replay).
+
+**Safer action:** place the flash inside the cloud (120 blocks above the cloud level) and light by 3D distance, a little
+taller than wide, with a glow that fades through the whole cloud.
+
+**Found:** 2026-11-23, 0.5.3-dev.88-dev.89, Session 136.
+
+### G396 - The patched vanilla shaders get the land height map only while sun shadows draw
+
+**Trigger:** reading `vhShadowHeights` in the vanilla world shaders for anything but sun shadows.
+
+**Trap:** `BindVanillaWorldShadows` returns before binding it when no sun shadow is active, which is all night, and by day
+with terrain shadows off it binds a stand-in texture. Lightning, which matters at night, would read whatever was bound.
+
+**Safer action:** bind the map, `vhCameraY` and the wrap, span and reach yourself when you need them, and keep the real map
+in the late binding while you do (`vanillaBoltShadows`).
+
+**Found:** 2026-11-23, 0.5.3-dev.91, Session 136.
+
+### G397 - A vanilla pixel is already its texture times its light
+
+**Trigger:** adding light to vanilla terrain inside `applyFogAndShadow*`, where `rgbaPixel` is the lit colour.
+
+**Trap:** adding a fixed amount ignores the surface's colour; multiplying barely shows at night, where the light is small.
+Neither matches distant terrain, which adds `albedo * glow`, so the handoff would show an edge.
+
+**Safer action:** divide by distant terrain's light at the seam (`1.05 * sunLightLevel * ambient * brightness floor`,
+`GroundFlashPerLight`) to get the texture back, then add as distant terrain does. Exact for sky-lit ground; under lamps it
+underestimates.
+
+**Found:** 2026-11-23, 0.5.3-dev.90, Session 136.
+
+### G398 - Reading a replay offline: seekable, whole-frame, visible pane
+
+**Trigger:** checking the owner's ReLive replays in the browser pane.
+
+**Trap:** Python's `http.server` has no range requests, so the video cannot seek and stays on its first frame; a hidden pane
+throttles playback to a trickle of frames; and sampling only part of each frame missed dark clouds and their flashes, which
+I then reported as a clear sky (owner corrected it).
+
+**Safer action:** serve the folder with a small range-request server, seek frame by frame, measure the whole frame and
+local cells for jumps, and look at the frames before describing a scene.
+
+**Found:** 2026-11-23, Session 136.
+
+### G399 - Ambient modifiers blend in the order they were added
+
+**Trigger:** adding an `AmbientModifier` of our own to `capi.Ambient.CurrentModifiers`.
+
+**Trap:** `UpdateAmbient` blends each in insertion order; one added before the game's night or weather modifiers is pulled
+back by them.
+
+**Safer action:** add it once the world is up and check every few seconds that it is still last (`IndexOfKey`); remove and
+re-add it if not. Name it outside `LodSteadyFogColour.LocalModifiers` when distant terrain and the seam fog should take it.
+
+**Found:** 2026-11-23, 0.5.3-dev.86, Session 136.
+
+### G400 - The game's survival assets load in the `game` domain
+
+**Trigger:** checking that a game sound or file exists before using it, such as `sounds/weather/lightning-distant.ogg`.
+
+**Trap:** the file is under `assets/survival/`, not `assets/game/`, though the game asks for it as `game:`; a check looking
+only in `assets/game` fails.
+
+**Safer action:** look in both folders.
+
+**Found:** 2026-11-23, 0.5.3-dev.85, Session 136.
+
+### G401 - A comment inside a patcher's shader constant breaks `vanilla-shadow-check.py`
+
+**Trigger:** writing `//` comments between the quoted parts of `FragmentHelpers` or another constant the script reads.
+
+**Trap:** the script pulls the constants out of `VanillaShadowShaderPatcher.cs` with a pattern that expects only quoted
+parts joined by `+`; it fails to extract them. A `const string` cannot take an interpolated number either (CS0133).
+
+**Safer action:** put the explanation on the member's doc comment, write numbers literally and tie them to their C#
+constant with a check. When the patcher gains a line, mirror it in the script.
+
+**Found:** 2026-11-23, 0.5.3-dev.90, Session 136.

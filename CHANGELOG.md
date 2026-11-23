@@ -8,6 +8,21 @@ first.
 
 ## [Unreleased]
 
+- **Distant lightning.** Thunderstorms now flash out to the horizon wherever the game would have one: warm, heavy rain.
+  A flash lights its whole cloud from inside, brightest where it starts and fading through the cloud, so it glows from
+  the side as well as below, and the rain under it catches the light. Every player sees the same lightning.
+- Beyond the game's own weather, some strokes end in a jagged, branching bolt to the ground, wide enough to see
+  kilometres away and hidden by nearer hills. Nearby storms keep the game's own bolts, which now light their
+  surroundings too.
+- Thunder for distant strokes arrives about three seconds a kilometre after the flash, quieter and deeper the further
+  away, in several voices from the game's own recordings. Nearby storms keep the game's own thunder.
+- In the dark, lightning lights the land, sky and clouds faintly even from kilometres away. The ground under a flash or
+  bolt glows, on vanilla terrain as well as distant terrain; slopes facing the strike light more than those turned
+  away, and hills and forests shade a bolt's light.
+- All on the Developer tab's new **Lightning** page: a switch, Lightning rate, Flash brightness, Flash size, Ground
+  bolts, Ground glow, Flash glow area, Bolt glow area, Thunder volume and Sky glow. Needs Far Clouds. `.dlclouds
+  lightning on|off|test`, `lightningtest 1` (a test stroke in the cloud only), `lightningtest 2` (with a bolt) and a
+  `.dlclouds` command for each dial.
 - The seam fog no longer shimmers along the edges of distant trees and ridges: it now remembers its last frames, which
   also brings back far detail that the half-resolution march used to lose.
 - Fixed: looking up a steep slope along the seam, the fog no longer shows horizontal stripes and see-through patches.

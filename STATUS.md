@@ -4,40 +4,44 @@
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
 **Status date:** `2026-11-23`
-**Mod version:** `0.5.3-dev.81` (`b68f846`, [Session 135](dev/sessions/SESSION_135.md)), the latest private test build, verified and copy-installed in both profiles; it is the owner-played dev.79 source with a new version. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
+**Mod version:** `0.5.3-dev.92` (`a02b8be`, [Session 136](dev/sessions/SESSION_136.md)), the latest private test build, verified and copy-installed in both profiles; dev.82-dev.91 owner-played, dev.92 is dev.91 with his settings as defaults. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
-**Source files:** `190` C# files under `VintageHorizons/src`
+**Source files:** `194` C# files under `VintageHorizons/src`
 **Assist protocol:** `1` (feature bit 3 and the append-only far-climate pair since 0.5.3-dev.6)
 **Blob format:** `4`
 **Database schema:** `6` (column fingerprints carry their own rule version, now `2`)
 
 ## Current result
 
-**0.5.3-dev.81: the seam fog stops shimmering at distant edges, no longer stripes up steep slopes, and costs a third
-less on the graphics card.** Twelve checkpoints in Session 135 (`dev.70`-`dev.81`), each verified with 0 failures on 1.22.0
-and 1.22.7 (`28,419` / `28,431` assertions for dev.81) and copy-installed in both profiles; dev.70-dev.80 owner-played.
+**0.5.3-dev.92: distant lightning.** Eleven checkpoints in Session 136 (`dev.82`-`dev.92`), each verified with 0 failures
+on 1.22.0 and 1.22.7 (`28,630` assertions for dev.92) and copy-installed in both profiles; dev.82-dev.91 owner-played.
 
-- **Fog memory (decision 106, dev.71):** the edge shimmer was distant anti-aliasing's nudge read through depth (G385;
-  confirmed with `.dltaa nudge 0`). The fog now keeps a reprojected full-resolution memory, turning which texel of each
-  block is marched, with no depth rejection. Owner: **"Looks substantially better with memory on! Excellent."**
-- **Slope stripes (dev.73):** steps sized by the ray's own slope jumped the seam strip on rising ground; the cap now uses
-  the closing rate (G386). Owner: **"Fog looks much better. Acceptable."** The anchor-reach theory (dev.72) was wrong.
-- **Fog cost (decision 107, dev.74-dev.78):** `.dlframe` times the march, mask, resolve and composite. At the owner's spot
-  the fog fell from 0.395 ms (dev.74) to 0.249 ms (dev.78): the sparse march marches half its 8x8-block tiles a frame and
-  draws only those; the resolve draws only tiles with fog. On his card thrown-away pixels cost about as much as finished
-  ones (G387) and the march is bound by its slowest rays (G388), so marching half the rays saves about 15% there.
-  Reading the next step ahead (dev.80) gave nothing and was reverted (dev.81).
-- **Session-only tools:** `.dlfog memory|sparse|fullres|halfres|probe|steps|stats`; `.dlfog` replies in one line and
-  writes its report to the log (G390).
-- **Next planned:** Distant Lights on every face, as the game lights it
-  ([plan](dev/plans/PLAN_DISTANT_LIGHT_EVERY_FACE.md)), not started; its open questions need the owner first.
+- **Where (decision 108):** the game's own thunderstorms: its event where it runs the region (trusting its temperature,
+  G392), its weights with the rain falling now elsewhere. Strokes are hashed from the clock, so every player sees the same.
+- **Flashes (decision 109):** lit per sample in our cloud pass as a ball of light inside the cloud, fading through the
+  whole cloud (G394-G395); rain under a flash catches it. Owner: **"Excellent."**
+- **Bolts (decision 110):** beyond the game's own weather, 35% of strokes end in a branching bolt drawn wide enough to see
+  kilometres away and hidden by nearer land; the game's own bolts light the area at 0.6.
+- **Thunder (decision 111):** the game's recordings, about three seconds a kilometre late, quieter and deeper with
+  distance, four treatments and second rolls, no slower than 0.72 (G393). Owner: **"The sound works great."**
+- **Light on the land (decision 112):** sky glow lifts the dark scene (own ambient modifier, G399); the ground under flashes
+  and bolts glows on distant and vanilla terrain (G397), by facing, with land and forests shading bolts (G396). Owner on
+  dev.91: **"Everything looks good."**
+- **Settings:** Developer > Lightning (switch and nine dials, the owner's values as defaults); `.dlclouds lightning on|off|
+  test`, `lightningtest 1|2`.
+- **Frame cost at the close:** looking toward a mountain the GPU frame is 4.2-4.4 ms against 3.0 ms the other way; about
+  1 ms of that is cached terrain, the storm about 0.1 ms (frame report in [TODO](dev/TODO.md)). **Next planned:** that
+  terrain cost (owner).
+- **Shader checks:** in OpenGL on both games, the seven patched vanilla world shaders, the weather pass and the new
+  terrain glow block (`scripts/lightning-glow-check.py`) compile and pass their pixel tests.
 
-[Session 135](dev/sessions/SESSION_135.md) records the captures, the probes and every build.
+[Session 136](dev/sessions/SESSION_136.md) records every build, the owner's replays and the captures.
 
 ## Previous checkpoints
 
+**0.5.3-dev.81, the seam fog stops shimmering and costs a third less (2026-11-23).** Session 135 (`dev.70`-`dev.81`, `28,419` / `28,431` assertions, 0 failures on both games, copy-installed in both profiles). The fog keeps a reprojected memory without depth rejection (decision 106, G385; owner: "substantially better"), its strip step uses the closing rate on slopes (G386; owner: "Acceptable"), and it marches half its tiles a frame and draws only foggy tiles (decision 107, G387-G389): 0.395 -> 0.249 ms at the owner's spot. See [Session 135](dev/sessions/SESSION_135.md).
 **0.5.3-dev.69, wind-slanted organic rain curtains and a cheaper volumetric weather pass (2026-11-22).** Session 134 (`dev.67`-`dev.69`, `28,406` assertions, 0 failures on both games, copy-installed in both profiles). Wind-slanted organic rain curtains (decision 104; owner: "Excellent! This looks fantastic!") and a dedicated lightweight weather resolve with a baked 3D curtain volume (decision 105, G383-G384; interleaved 1440p benchmark `0.584 -> 0.332 ms`). See [Session 134](dev/sessions/SESSION_134.md).
 
 **0.5.3-dev.66, seam band ground textures and the game's underwater light (2026-11-22).** Session 133 (`dev.62`-`dev.66`, `28,397` assertions, 0 failures on both games, copy-installed in both profiles). Band ground textures match vanilla at the seam (`GroundTextureDetail` 0, per-position alternates/turns/mirrors, decision 101, G381; owner: "I literally cannot tell where vanilla ends and LOD begins."), speckle defaults to 0 and submerged faces keep their texture slot (decision 102, G379; owner: "Looks much better."), and `SubmergedLight` copies the engine's 0.67 liquid occlusion and `sky - (d - 1)` bed light with clarity 0 by default and a one-time reset of saved clarity (`WaterLightModel`, decision 103, G380, G382; owner: "Outstanding!"). See [Session 133](dev/sessions/SESSION_133.md).
@@ -1406,7 +1410,7 @@ It covers:
 ## Next work
 
 Begin with [Session 128](dev/sessions/SESSION_128.md) and the weather acceptance section of [TODO](dev/TODO.md).
-The latest private build is 0.5.3-dev.66 ([Session 133](dev/sessions/SESSION_133.md); its open items are in TODO). Visual acceptance on a natural storm route and paired `.dlframe` measurements
+The latest private build is 0.5.3-dev.92 ([Session 136](dev/sessions/SESSION_136.md)); the next planned work is the cached terrain cost in views full of distant land (TODO). Visual acceptance on a natural storm route and paired `.dlframe` measurements
 are the next weather checks. Distance haze and the earlier non-weather verification debt remain listed in TODO.
 
 1. **Publishing, on the owner's calls:** 0.5.2 is the latest release, tagged `v0.5.2` and pushed to the public

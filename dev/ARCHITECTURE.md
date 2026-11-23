@@ -1056,6 +1056,41 @@ live until the exact replacement persistence revision is acknowledged.
     per-pixel and whole-tile discards (0-17% saved, G387), checkerboard halves packed into narrower targets (G389),
     reading the next step's field early (no change), a lower step budget (far fog vanishes; G388). `.dlfog sparse`,
     `probe` and `steps` are session-only comparisons. See [Session 135](sessions/SESSION_135.md).
+108. **Distant lightning follows the game's own thunderstorms, and its strokes follow the clock** (owner, 2026-11-23;
+    0.5.3-dev.82-dev.84). A thunderstorm is the game's weather event: where the client holds the region, its own event,
+    whose temperature check is trusted (the field holds the yearly mean, G392); elsewhere the game's event weights at the
+    region's centre with the rain falling now, drawn per region group and 7.5-hour epoch (`FarWeatherPick.EventDraw`).
+    Visible strokes are 0.4 of the game's bolt rate. Half-second slots hashed with world seed and region start and shape
+    each stroke, so nothing is stored and every player sees the same; a stroke tries four spots in its region for rain
+    before it is dropped. `StormLightning` holds the rules; a minute summary goes to `client-debug.log`. Rejected: a storm
+    model of our own. See [Session 136](sessions/SESSION_136.md).
+109. **A flash is lit per sample in our cloud pass, as a ball of light fading through its cloud** (owner, 2026-11-23;
+    0.5.3-dev.84, dev.89). The ordered weather pass (`lodprecipitationbody.fsh`) lights each cloud sample from up to eight
+    flashes centred 120 blocks above the cloud level, vertical distance divided by 1.4: a bright core and a glow
+    `0.45 / (1 + 0.2 r^2)` gone by eight radii, so the whole cloud a flash is in glows from below, the sides and the top;
+    rain under it catches it by horizontal distance. While our pass draws, the game's cloud colour pass
+    (`CloudLightningShaderPatcher`, fail-open) gets no flashes: it lights whole 50-block tiles (G394). Rejected: per-tile
+    light; light at the cloud base (a slab from the side, G395).
+110. **Our bolts fall only beyond the game's own weather; the game's bolts light the area too** (owner, 2026-11-23;
+    0.5.3-dev.84, dev.87, dev.89). Ground bolts (35% of distant strokes by default) are CPU-built ribbons at least a few
+    pixels wide with branches, drawn after the transparent pass with additive blending and hidden by the scene's depth.
+    Regions the game runs keep its bolts, read from `simLightning.lightningFlashes` and lit at 0.6 of ours over a smaller
+    spot (owner: proportionally off for its thin bolt); we never draw them again. Rain or cloud in front of a bolt does
+    not dim it.
+111. **Thunder is the game's recordings, late and quieter with distance, never doubling the game's** (owner, 2026-11-23;
+    0.5.3-dev.85-dev.87). Strokes beyond the game's own weather (and test strokes) queue thunder at 343 blocks a second,
+    volume `0.9 * exp(-d / 4000)` times the dial (a bolt 1.35x, none past 12 km), deeper with distance, as weather sound,
+    not placed in the world. Four seeded treatments of the game's five recordings and a quieter second roll in nearly half;
+    no layer slower than 0.72 (G393). Near storms keep the game's thunder.
+112. **The dark scene and the ground light up with lightning, by facing, with hills shading bolts** (owner, 2026-11-23;
+    0.5.3-dev.85-dev.91). Sky glow is an ambient modifier of our own (`dodenslandscapes-lightning`), kept last (G399) and not
+    local, pulling scene, fog and cloud brightness toward full by at most 0.35, none by day. Ground glow adds lit spots
+    under flashes and bolts (separate area dials) on cached terrain (`lodsurfacefinish.fsh`) and, through the vanilla
+    world shader patch, on vanilla terrain, whose pixel is divided by distant terrain's seam light first (G397). Each spot
+    knows its source (a flash's cloud base, a bolt's mid channel); surfaces light by `clamp(0.5 + 0.9 dot(n, toSource),
+    0.15, 1.3)` with derivative normals, and for bolts ten samples of the coarse land height map hold the light back
+    behind hills and forests (G396). Rejected: a shadow map per bolt (an extra scene render per strike, engine hooking,
+    a hitch each time). The defaults are the owner's.
 
 ## Concurrency invariants
 

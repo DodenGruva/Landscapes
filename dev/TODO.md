@@ -4,7 +4,13 @@
 
 ## Start here
 
-Read [Session 135](sessions/SESSION_135.md) for **0.5.3-dev.81** (`b68f846`), the latest local test build: the seam fog's
+Read [Session 136](sessions/SESSION_136.md) for **0.5.3-dev.92** (`a02b8be`), the latest local test build: distant
+lightning (decisions 108-112, G392-G401). Flashes light their whole cloud, bolts fall beyond the game's own weather, thunder
+arrives late and quieter with distance, and the dark land, sky and clouds light faintly, by facing, with hills shading bolts.
+Owner on dev.91: "Everything looks good." dev.92 sets his settings as defaults. **Next planned work (owner, 2026-11-23):**
+why cached terrain costs about 1 ms more in views full of distant land; see "Cached terrain cost in views full of distant
+land" under "What Session 136 left open" below, with the frame report. Lighting every face (below) stays planned.
+Read [Session 135](sessions/SESSION_135.md) for **0.5.3-dev.81** (`b68f846`): the seam fog's
 memory (dev.71, decision 106; owner: "substantially better"), the slope striation fix (dev.73, G386; owner: "Acceptable"),
 and the fog's cost cut from 0.395 to 0.249 ms at the owner's spot (dev.74-dev.78, decision 107, G387-G389). dev.81 is the
 played dev.79 with a new version. **Next planned work:** Distant Lights on every face, as the game lights it (owner,
@@ -199,6 +205,32 @@ in the git-ignored `notes/`). Distance haze and terrain shadows are done (Sessio
 - **With terrain off** a faint rim around water stays on the sky; it is the engine's sky and clouds reading the quarter
   image, as they do for vanilla's own water.
 
+
+### What Session 136 left open
+
+- **Cached terrain cost in views full of distant land (planned, owner 2026-11-23).** At his spot on dev.91 he saw about
+  300 FPS one way and about 220 toward a mountain with a storm behind it. Four `.dlframe 10 gpu` captures
+  (`%APPDATA%\VintagestoryData\Doden's Landscapes\frame-captures\frames-20261123-2158*` to `-2201*`, RX 9070 XT), medians:
+
+  | | Open view (`220050`, 2,996 frames) | Mountain + storm (`215855`, `220010`, `220125`) |
+  |---|---|---|
+  | Frame | 3.24 ms (308 fps) | 4.26-4.43 ms (226-235 fps) |
+  | GPU total | 3.00 ms | 4.17-4.35 ms |
+  | `vh:lod opaque` | 1.30 ms | 2.25-2.40 ms |
+  | `dl:ordered-weather` | 0.54 ms | 0.51-0.67 ms |
+  | `vh:silhouettefog` | 0.09 ms | 0.07-0.17 ms |
+  | `vh:lightningbolts` | 0 | 0 (no bolt fell) |
+
+  GPU-bound both ways; about 1 ms of the 1.3 ms difference is drawing cached terrain, the storm about 0.1 ms, and the
+  slowest 1% of frames are within about 0.3 ms of the median. Find out why the mountain view's terrain costs that much
+  (how many sections and triangles it draws, overdraw on the mountain face behind nearer land, the depth prepass, the
+  per-pixel shading of far levels) and what would make it cheaper; measure before and after at the same spot.
+- **Not seen yet:** a bolt hidden behind a hill (he found it hard to frame); hill shadows from a bolt in a natural storm
+  (dev.91); dev.92's defaults (version and defaults only).
+- **Not built:** rain or cloud between the camera and a bolt does not dim it; the game's fallback cloud pass (with the
+  ordered volume off) still lights whole tiles; thunder is not directional; vanilla ground under torches or lamps catches
+  less glow than it should; individual objects cast no lightning shadows (only land and forests, from the height map).
+- **Unmeasured:** NVIDIA for dev.82-dev.92; GPU time while a bolt is lit.
 
 ### What Session 135 left open
 
