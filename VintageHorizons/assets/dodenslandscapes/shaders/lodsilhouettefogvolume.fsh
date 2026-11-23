@@ -63,6 +63,10 @@ uniform int fogResolutionScale;
 // The texel of a one-surface block marched this frame, 0 to 3 (x + 2y), turning every frame;
 // -1 without the fog's memory, when every block takes the farthest or nearest as before.
 uniform int fogSampleCorner;
+// How far above or below the sampled seam height the strip may rest on the surface a ray
+// lands on: StripAnchorReachBlocks unless `.dlfog anchor` sets it for the session
+// (0.5.3-dev.72, a test for the stripes where the seam climbs a steep slope).
+uniform float fogStripAnchorReach;
 
 uniform vec4 rgbaFogIn;
 uniform vec3 sunPosition;
@@ -130,6 +134,7 @@ const float StripMarginBlocks = 6.0;
 // sampled seam height; far from it, on the sampled height.
 const float StripAnchorNearBlocks = 24.0;
 const float StripAnchorFarBlocks = 64.0;
+// The default of the reach below; fogStripAnchorReach is what the march uses.
 const float StripAnchorReachBlocks = 16.0;
 const float NoisePeriod = 16.0;
 const float NoiseTexelsPerCell = 4.0;
@@ -317,7 +322,7 @@ float vhFogDroop(float signedDistance)
 bool vhFogBankless(float signedDistance, float height)
 {
     return fogCurtainActive != 0
-        && height + vhFogDroop(signedDistance) < -(fogFloorDepthBlocks + StripAnchorReachBlocks);
+        && height + vhFogDroop(signedDistance) < -(fogFloorDepthBlocks + fogStripAnchorReach);
 }
 
 // The curtain's furthest reach out from the smoothed edge: its band, its lip, its longest
@@ -592,7 +597,7 @@ float vhFogFloorBelow(float curtainGap, float ground, float bankFloor)
 float vhFogStripGround(float sampledGround, float landing)
 {
     return sampledGround + clamp(landing - sampledGround,
-        -StripAnchorReachBlocks, StripAnchorReachBlocks);
+        -fogStripAnchorReach, fogStripAnchorReach);
 }
 
 // How far from the camera the surface under one screen texel lies, for comparing the texels
@@ -696,8 +701,8 @@ void main()
     // The highest bank top is 1.3 heights and its ceiling ends at 1.15 of that; the strip's
     // highest top is 1.44 of its depth, its profile ends at 1.35 of that, and it may rest up
     // to its anchor reach above the sampled ground.
-    float bankCeiling = max(fogHeightBlocks * 1.5, StripAnchorReachBlocks + stripDepth * 1.95);
-    float bankFloor = fogFloorDepthBlocks + StripAnchorReachBlocks;
+    float bankCeiling = max(fogHeightBlocks * 1.5, fogStripAnchorReach + stripDepth * 1.95);
+    float bankFloor = fogFloorDepthBlocks + fogStripAnchorReach;
     bool residualActive = fogResidualActive != 0;
 
     // Sunlight. A sun below the horizon still lights from just above it while the day fades.
@@ -834,7 +839,7 @@ void main()
             // Nor anywhere sideways but beside the wall, where a curtain can be (0.4.154: looked
             // up over the whole bank near the ground, they were most of the curtain's cost).
             bool wantStreak = fogCurtainActive != 0
-                && heightAboveGround < CurtainLipRiseBlocks + StripAnchorReachBlocks
+                && heightAboveGround < CurtainLipRiseBlocks + fogStripAnchorReach
                 && (residualActive || vhFogCurtainGap(field.r, curtainReach) <= 0.0);
             // Out from the edge: up the field's signed distance. Central differences a texel
             // either side, so the direction turns smoothly instead of jumping at each texel of

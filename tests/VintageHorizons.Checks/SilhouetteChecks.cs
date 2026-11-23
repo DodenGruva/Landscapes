@@ -2365,6 +2365,18 @@ public static class SilhouetteChecks
         c.True(Regex.Matches(upsample, @"uniform\s+\w+\s+(\w+)\s*;").Select(m => m.Groups[1].Value)
                 .All(name => fogPass.Contains("\"" + name + "\"", StringComparison.Ordinal)),
             "every uniform the fog upsample declares is uploaded or bound by the draw");
+        c.True(fogFragment.Contains("uniform float fogStripAnchorReach;", StringComparison.Ordinal)
+                && fogFragment.Contains("-fogStripAnchorReach, fogStripAnchorReach);", StringComparison.Ordinal)
+                && !Regex.IsMatch(fogFragment, @"[^ ]StripAnchorReachBlocks[^ =]")
+                && fogPass.Contains("p.Uniform(\"fogStripAnchorReach\", anchor);", StringComparison.Ordinal)
+                && fogPass.Contains("float anchor = SilhouetteFogStripAnchorReach;", StringComparison.Ordinal)
+                && mod.Contains("renderer.SilhouetteFogStripAnchorReach = blocks;", StringComparison.Ordinal),
+            "the strip's anchor reach is one session value the march and the field's height bounds share, "
+                + "set by `.dlfog anchor`; the shader's constant is only its default");
+        c.True(fogPass.Contains(
+                "float silhouetteFogStripAnchorReach = LodSilhouetteFogVolume.StripAnchorReachBlocks;",
+                StringComparison.Ordinal),
+            "the anchor reach starts at the shader's default");
         c.True(silhouetteFogMemoryShares(), "the memory keeps more where a pixel was filled in than where it was marched");
         static bool silhouetteFogMemoryShares() =>
             LodTerrainRenderer.SilhouetteFogMemoryFilled > LodTerrainRenderer.SilhouetteFogMemoryExact
