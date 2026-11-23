@@ -53,6 +53,10 @@ uniform float globeStart;
 uniform float globeEffect;
 // Blocks one pixel covers per block of distance, so detail smaller than a pixel is filtered.
 uniform float fogPixelScale;
+// Screen pixels per marched pixel along each axis: 2 marches one ray per 2x2 block (the
+// default), 1 marches every pixel (`.dlfog fullres`, a diagnostic that costs about four times as
+// much).
+uniform int fogResolutionScale;
 
 uniform vec4 rgbaFogIn;
 uniform vec3 sunPosition;
@@ -591,11 +595,13 @@ void main()
     ivec2 depthSize = textureSize(sceneDepth, 0);
     ivec2 lowTexel = ivec2(gl_FragCoord.xy);
     bool wantFar = ((lowTexel.x + lowTexel.y) & 1) == 0;
-    ivec2 depthTexel = clamp(lowTexel * 2, ivec2(0), depthSize - ivec2(1));
+    // At full resolution a block is one pixel: there is no other corner to choose from.
+    int blockSize = clamp(fogResolutionScale, 1, 2);
+    ivec2 depthTexel = clamp(lowTexel * blockSize, ivec2(0), depthSize - ivec2(1));
     float opaqueDepth = texelFetch(sceneDepth, depthTexel, 0).r;
-    for (int corner = 1; corner < 4; corner++)
+    for (int corner = 1; corner < blockSize * blockSize; corner++)
     {
-        ivec2 candidate = clamp(lowTexel * 2 + ivec2(corner & 1, corner >> 1),
+        ivec2 candidate = clamp(lowTexel * blockSize + ivec2(corner & 1, corner >> 1),
             ivec2(0), depthSize - ivec2(1));
         float candidateDepth = texelFetch(sceneDepth, candidate, 0).r;
         if (wantFar ? candidateDepth > opaqueDepth : candidateDepth < opaqueDepth)

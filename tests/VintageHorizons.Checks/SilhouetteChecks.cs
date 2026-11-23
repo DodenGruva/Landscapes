@@ -2317,6 +2317,18 @@ public static class SilhouetteChecks
                     StringComparison.Ordinal),
             "the fog marches a quarter of the rays at half resolution, recording each ray's length, "
                 + "and a depth-aware upsample rebuilds full resolution");
+        c.True(fogFragment.Contains("uniform int fogResolutionScale;", StringComparison.Ordinal)
+                && upsample.Contains("uniform int fogResolutionScale;", StringComparison.Ordinal)
+                && fogFragment.Contains("ivec2 depthTexel = clamp(lowTexel * blockSize,", StringComparison.Ordinal)
+                && fogFragment.Contains("corner < blockSize * blockSize", StringComparison.Ordinal)
+                && upsample.Contains("/ float(clamp(fogResolutionScale, 1, 2)) - 0.5", StringComparison.Ordinal)
+                && fogPass.Split("p.Uniform(\"fogResolutionScale\", SilhouetteFogResolutionScale);").Length == 3
+                && fogPass.Contains("int width = Math.Max(1, (fullWidth + scale - 1) / scale);",
+                    StringComparison.Ordinal)
+                && mod.Contains("renderer.SilhouetteFogFullResolution = action == \"fullres\";",
+                    StringComparison.Ordinal),
+            "`.dlfog fullres` marches every pixel: both fog programs declare and receive the scale, and "
+                + "the march target is sized by it");
         c.True(fogFragment.Contains("lod + 1.02 < NoiseFlatLod", StringComparison.Ordinal)
                 && fogFragment.Contains("if (contribution >= 0.0005)", StringComparison.Ordinal)
                 && fogFragment.Contains("scattered += litColour * contribution;",

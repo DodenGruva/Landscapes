@@ -112,6 +112,16 @@ public partial class LodTerrainRenderer
     int silhouetteFogLowHeight;
 
     /// <summary>
+    /// Diagnostic, session-only (`.dlfog fullres` / `halfres`): march every screen pixel instead
+    /// of one ray per 2x2 block, at about four times the cost, to see which of the fog's edge
+    /// artefacts come from the half-resolution grid.
+    /// </summary>
+    public bool SilhouetteFogFullResolution { get; set; }
+
+    /// <summary>Screen pixels per marched pixel along each axis.</summary>
+    int SilhouetteFogResolutionScale => SilhouetteFogFullResolution ? 1 : 2;
+
+    /// <summary>
     /// The player's seam-fog switch. Off draws no fog pass and builds no fog field, so the
     /// difference in frame time is the fog's whole cost; Farseer is then not held for a field.
     /// </summary>
@@ -702,6 +712,7 @@ public partial class LodTerrainRenderer
             p.Uniform("fieldWidth", (float)silhouetteFogFieldWidth);
             p.Uniform("fieldHeight", (float)silhouetteFogFieldHeight);
             p.Uniform("fieldTexelBlocks", silhouetteFogFieldTexelBlocks);
+            p.Uniform("fogResolutionScale", SilhouetteFogResolutionScale);
             float reach = MathF.Max(1f, silhouetteFogReachBlocks);
             float globeEffect = silhouetteFogGlobe ? SilhouetteGlobeEffect : 0f;
             p.Uniform("farViewDistance", reach);
@@ -794,6 +805,7 @@ public partial class LodTerrainRenderer
             p = silhouetteFogUpsampleProg;
             p.Use();
             p.UniformMatrix("invProjection", silhouetteFogInvProjection);
+            p.Uniform("fogResolutionScale", SilhouetteFogResolutionScale);
             p.BindTexture2D("sceneDepth", primary.DepthTextureId, 0);
             p.BindTexture2D("fogLow", silhouetteFogLowFog, 1);
             p.BindTexture2D("fogLowDistance", silhouetteFogLowDistance, 2);
@@ -876,12 +888,13 @@ public partial class LodTerrainRenderer
 
     /// <summary>
     /// Render thread, inside the draw's state guard. Binds the half-resolution march target,
-    /// recreating its two textures when the screen size changes.
+    /// recreating its two textures when the screen size or the march resolution changes.
     /// </summary>
     void EnsureSilhouetteFogLowTarget(int fullWidth, int fullHeight)
     {
-        int width = Math.Max(1, (fullWidth + 1) / 2);
-        int height = Math.Max(1, (fullHeight + 1) / 2);
+        int scale = SilhouetteFogResolutionScale;
+        int width = Math.Max(1, (fullWidth + scale - 1) / scale);
+        int height = Math.Max(1, (fullHeight + scale - 1) / scale);
         if (silhouetteFogLowFramebuffer == 0) silhouetteFogLowFramebuffer = GL.GenFramebuffer();
         GL.BindFramebuffer(FramebufferTarget.Framebuffer, silhouetteFogLowFramebuffer);
         if (silhouetteFogLowFog != 0 && width == silhouetteFogLowWidth

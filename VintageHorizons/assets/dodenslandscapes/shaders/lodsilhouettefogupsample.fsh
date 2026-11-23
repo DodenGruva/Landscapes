@@ -10,6 +10,9 @@ uniform sampler2D sceneDepth;
 uniform sampler2D fogLow;
 uniform sampler2D fogLowDistance;
 uniform mat4 invProjection;
+// Screen pixels per marched pixel along each axis, as the march used: 2 by default, 1 under
+// `.dlfog fullres`, where each pixel finds its own ray exactly and nothing is blended.
+uniform int fogResolutionScale;
 
 layout(location = 0) out vec4 outColor;
 
@@ -26,7 +29,7 @@ void main()
     float tolerance = surfaceDistance * 0.03 + 1.0;
 
     ivec2 lowSize = textureSize(fogLow, 0);
-    vec2 lowPosition = (vec2(texel) + 0.5) * 0.5 - 0.5;
+    vec2 lowPosition = (vec2(texel) + 0.5) / float(clamp(fogResolutionScale, 1, 2)) - 0.5;
     ivec2 lowBase = ivec2(floor(lowPosition));
     vec2 fraction = lowPosition - vec2(lowBase);
     vec4 blended = vec4(0.0);

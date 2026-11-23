@@ -98,7 +98,8 @@ public partial class VintageHorizonsModSystem
         // A quick A/B switch for judging the seam fog's frame-time cost while playing.
         capi.ChatCommands.Create("dlfog")
             .WithDescription("Seam fog: on, off, or no argument to toggle. Session-only; the "
-                + "Seam fog switch in .dlconfig saves it.")
+                + "Seam fog switch in .dlconfig saves it. fullres / halfres: diagnostic, march "
+                + "every pixel (about four times the cost) or the usual one ray per 2x2 block.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("action"))
             .HandleWith(args =>
             {
@@ -115,10 +116,15 @@ public partial class VintageHorizonsModSystem
                     case "off":
                         ApplySilhouetteSettings(current with { FogEnabled = action == "on" });
                         break;
+                    case "fullres":
+                    case "halfres":
+                        renderer.SilhouetteFogFullResolution = action == "fullres";
+                        break;
                     case "stats":
                         break;
                     default:
-                        return TextCommandResult.Error("[Landscapes] use .dlfog, .dlfog on or .dlfog off");
+                        return TextCommandResult.Error(
+                            "[Landscapes] use .dlfog, .dlfog on, .dlfog off, .dlfog fullres or .dlfog halfres");
                 }
                 string line = "[Landscapes] " + DescribeSeamFog()
                     + " (the command is session-only).";
@@ -167,7 +173,11 @@ public partial class VintageHorizonsModSystem
             + $"{renderer.SilhouetteFogSpillBlocks:0}-block spread, "
             + $"{renderer.SilhouetteFogHeightBlocks:0} blocks high, core "
             + $"{renderer.SilhouetteFogCoreBlocks:0} blocks each side "
-            + $"(staircase strays {renderer.SilhouetteFogStaircaseDeviation:0.0}); moved fog "
+            + $"(staircase strays {renderer.SilhouetteFogStaircaseDeviation:0.0}); marched at "
+            + (renderer.SilhouetteFogFullResolution
+                ? "full resolution, every pixel (diagnostic, about four times the cost)"
+                : "half resolution, one ray per 2x2 block")
+            + "; moved fog "
             + $"dissolves over {renderer.SilhouetteFogFadeSeconds:0.0} s; "
             + renderer.SilhouetteFogFieldSummary
             + $"; main thread a frame: {renderer.SilhouettePrepareMicros:0} microseconds preparing Farseer "
