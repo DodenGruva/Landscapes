@@ -101,9 +101,10 @@ public partial class VintageHorizonsModSystem
                 + "Seam fog switch in .dlconfig saves it. memory on/off: the fog's frame-to-frame "
                 + "memory, for comparison. sparse on/off: march half the blocks each frame (needs "
                 + "the memory), for comparison. fullres / halfres: diagnostic, march every pixel (about "
-                + "four times the cost) or the usual one ray per 2x2 block. probe empty/tiny/off: "
+                + "four times the cost) or the usual one ray per 2x2 block. probe empty/tiny/march/off: "
                 + "timing diagnostic, the fog's upsample does no work (empty) or draws one pixel "
-                + "(tiny); the fog is not drawn meanwhile. stats: the full report, written to the log.")
+                + "(tiny), or the march draws one pixel (march); the fog is not drawn properly "
+                + "meanwhile. stats: the full report, written to the log.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("action"),
                 capi.ChatCommands.Parsers.OptionalWord("value"))
             .HandleWith(args =>
@@ -143,8 +144,10 @@ public partial class VintageHorizonsModSystem
                             case "off": renderer.SilhouetteFogProbe = LodTerrainRenderer.SilhouetteFogProbeMode.Off; break;
                             case "empty": renderer.SilhouetteFogProbe = LodTerrainRenderer.SilhouetteFogProbeMode.Empty; break;
                             case "tiny": renderer.SilhouetteFogProbe = LodTerrainRenderer.SilhouetteFogProbeMode.Tiny; break;
+                            case "march": renderer.SilhouetteFogProbe = LodTerrainRenderer.SilhouetteFogProbeMode.March; break;
                             default:
-                                return TextCommandResult.Error("[Landscapes] use .dlfog probe empty, .dlfog probe tiny or .dlfog probe off");
+                                return TextCommandResult.Error("[Landscapes] use .dlfog probe empty, .dlfog probe tiny, "
+                                    + ".dlfog probe march or .dlfog probe off");
                         }
                         break;
                     case "stats":
@@ -152,7 +155,7 @@ public partial class VintageHorizonsModSystem
                     default:
                         return TextCommandResult.Error("[Landscapes] use .dlfog, .dlfog on, .dlfog off, "
                             + ".dlfog memory on|off, .dlfog sparse on|off, .dlfog fullres, .dlfog halfres, "
-                            + ".dlfog probe empty|tiny|off or .dlfog stats");
+                            + ".dlfog probe empty|tiny|march|off or .dlfog stats");
                 }
                 // The full report goes to the log only: a long reply in chat made every later
                 // command freeze the game while the chat laid it out again (owner's dev.70 test).
@@ -203,6 +206,7 @@ public partial class VintageHorizonsModSystem
     {
         LodTerrainRenderer.SilhouetteFogProbeMode.Empty => ", probe empty: the upsample does no work and the fog is not drawn",
         LodTerrainRenderer.SilhouetteFogProbeMode.Tiny => ", probe tiny: the upsample draws one pixel and the fog is not drawn",
+        LodTerrainRenderer.SilhouetteFogProbeMode.March => ", probe march: the march draws one pixel and the fog keeps its last rays",
         _ => "",
     };
 

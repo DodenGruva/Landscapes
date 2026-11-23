@@ -179,9 +179,10 @@ public partial class LodTerrainRenderer
     /// A timing diagnostic for the fog's upsample (`.dlfog probe`, 0.5.3-dev.77, session-only).
     /// Empty: every pixel is thrown away before any read, so the pass's cost with no work shows.
     /// Tiny: the pass draws one pixel, so only what drawing it at all costs shows. Either way the
-    /// fog is not drawn.
+    /// fog is not drawn. March (0.5.3-dev.78): the march draws one pixel, so the part of its cost
+    /// that does not depend on how many rays it marches shows; the fog keeps its last rays.
     /// </summary>
-    public enum SilhouetteFogProbeMode { Off, Empty, Tiny }
+    public enum SilhouetteFogProbeMode { Off, Empty, Tiny, March }
 
     public SilhouetteFogProbeMode SilhouetteFogProbe { get; set; }
 
@@ -901,9 +902,22 @@ public partial class LodTerrainRenderer
                 int tilesY = (silhouetteFogLowHeight + SilhouetteFogSparseTileBlocks - 1) / SilhouetteFogSparseTileBlocks;
                 marchVertices = 6 * tilesY * ((tilesX + 1) / 2);
             }
+            // `.dlfog probe march`: one pixel, so the capture shows what the march costs that
+            // does not depend on its rays.
+            bool probeMarch = SilhouetteFogProbe == SilhouetteFogProbeMode.March;
+            bool marchScissorWasOn = probeMarch && GL.IsEnabled(EnableCap.ScissorTest);
+            if (probeMarch)
+            {
+                GL.Enable(EnableCap.ScissorTest);
+                GL.Scissor(0, 0, 1, 1);
+            }
             LodHitchMarks.Scope fogPart = SilhouetteFogCapturePart("vh:fog march");
             try { GL.DrawArrays(PrimitiveType.Triangles, 0, marchVertices); }
-            finally { fogPart.Leave(); }
+            finally
+            {
+                fogPart.Leave();
+                if (probeMarch && !marchScissorWasOn) GL.Disable(EnableCap.ScissorTest);
+            }
             p.Stop();
 
             // Which tiles any fog can reach, so the upsample can pass over the rest.
@@ -954,6 +968,8 @@ public partial class LodTerrainRenderer
             p.Uniform("fogMaskTileBlocks", SilhouetteFogMaskTileBlocks);
             p.Uniform("fogMarchParity", marchParity);
             p.Uniform("fogResolveProbe", SilhouetteFogProbe == SilhouetteFogProbeMode.Empty ? 1 : 0);
+            p.Uniform("fogFullWidth", primary.Width);
+            p.Uniform("fogFullHeight", primary.Height);
             p.BindTexture2D("sceneDepth", primary.DepthTextureId, 0);
             p.BindTexture2D("fogLow", silhouetteFogLowFog, 1);
             p.BindTexture2D("fogLowDistance", silhouetteFogLowDistance, 2);
@@ -968,8 +984,11 @@ public partial class LodTerrainRenderer
                 GL.Enable(EnableCap.ScissorTest);
                 GL.Scissor(0, 0, 1, 1);
             }
+            // One square per tile of the mask; the vertex shader collapses those with no fog, so
+            // no pixel of them is started (0.5.3-dev.78).
+            int resolveVertices = 6 * silhouetteFogMaskWidth * silhouetteFogMaskHeight;
             fogPart = SilhouetteFogCapturePart("vh:fog resolve");
-            try { GL.DrawArrays(PrimitiveType.Triangles, 0, 3); }
+            try { GL.DrawArrays(PrimitiveType.Triangles, 0, resolveVertices); }
             finally
             {
                 fogPart.Leave();

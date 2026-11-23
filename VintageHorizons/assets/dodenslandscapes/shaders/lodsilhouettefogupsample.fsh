@@ -2,9 +2,13 @@
 
 // Rebuilds the half-resolution seam fog at full resolution, and keeps a memory of it. The
 // result is premultiplied fog written to the fog's own history texture; a separate composite
-// pass lays it over the scene. The texture is cleared before this pass, and a pixel with no fog
-// to show writes nothing (0.5.3-dev.76): writing zeros over the whole screen was most of this
-// pass's cost wherever the fog was thin.
+// pass lays it over the scene. The texture is cleared before this pass, and only tiles the tile
+// mask marks as foggy are drawn (lodsilhouettefogupsample.vsh, 0.5.3-dev.78): on the owner's card
+// starting this shader for a pixel cost about as much as finishing it, even when it threw the
+// pixel away at once (`.dlfog probe empty`, 0.130 ms against 0.111 for the real work).
+//
+// Every read names its level (no texture here has mip levels), so no read needs the
+// neighbouring pixels' coordinates and a thrown-away pixel need not keep running for them.
 //
 // This frame's estimate: each screen pixel blends the four nearest marched rays by position,
 // but only as far as each ray ended at about the same distance as this pixel's own: fog
@@ -35,10 +39,6 @@ uniform sampler2D fogLowDistance;
 // frame behind.
 uniform int fogMarchParity;
 const int SparseTileBlocks = 8;
-// Which tiles of fogMaskTileBlocks x fogMaskTileBlocks blocks have any fog this pixel could read
-// (lodsilhouettefogmask.fsh): a fog-free pixel stops after one read.
-uniform sampler2D fogTileMask;
-uniform int fogMaskTileBlocks;
 // The previous frame's result, filtered linearly.
 uniform sampler2D fogHistory;
 uniform mat4 invProjection;
@@ -92,9 +92,6 @@ void main()
     ivec2 fullSize = textureSize(sceneDepth, 0);
     ivec2 texel = clamp(ivec2(gl_FragCoord.xy), ivec2(0), fullSize - ivec2(1));
     int scale = clamp(fogResolutionScale, 1, 2);
-    // No fog anywhere this pixel could read: one read decides it, and nothing is written over
-    // the cleared texture.
-    if (texelFetch(fogTileMask, (texel / scale) / fogMaskTileBlocks, 0).r < 0.5) discard;
     // Where the marched rays lie: this frame's texel of each block when the texels turn, else
     // the middle of each block, as before the memory.
     bool remembering = fogSampleCorner >= 0;
@@ -198,7 +195,7 @@ void main()
                     lo = min(lo, around[i]);
                     hi = max(hi, around[i]);
                 }
-                vec4 remembered = clamp(texture(fogHistory, previousUv), lo, hi);
+                vec4 remembered = clamp(textureLod(fogHistory, previousUv, 0.0), lo, hi);
                 float motion = length((previousUv - screenUv) * vec2(fullSize));
                 float share = (exact ? fogMemoryExact : fogMemoryFilled)
                     * mix(1.0, 0.5, smoothstep(0.0, max(1.0, fogMemoryFastPixels), motion));

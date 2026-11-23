@@ -63,6 +63,9 @@ uniform int fogResolutionScale;
 // The texel of a one-surface block marched this frame, 0 to 3 (x + 2y), turning every frame;
 // -1 without the fog's memory, when every block takes the farthest or nearest as before.
 uniform int fogSampleCorner;
+// The field, residual and depth have no mip levels: every read names level 0, so no read needs
+// its neighbouring pixels' coordinates (0.5.3-dev.78; the picture is unchanged).
+//
 // A sparse frame marches only one checkerboard half of the march's tiles: the vertex shader
 // draws just those tiles (lodsilhouettefogvolume.vsh), so this shader never runs for the others,
 // which keep last frame's rays.
@@ -743,7 +746,7 @@ void main()
         if (any(lessThan(fieldUv, vec2(0.0))) || any(greaterThan(fieldUv, vec2(1.0))))
             break;
 
-        vec4 field = texture(fogField, fieldUv);
+        vec4 field = textureLod(fogField, fieldUv, 0.0);
         float horizontal = length(relative.xz);
         float globe = clamp((horizontal - globeStart)
             / max(1.0, farViewDistance - globeStart), 0.0, 1.0);
@@ -760,7 +763,7 @@ void main()
         if (residualActive)
         {
             // A dissolving field still holds fog wherever it has weight left.
-            vec4 residual = texture(fogResidual, fieldUv);
+            vec4 residual = textureLod(fogResidual, fieldUv, 0.0);
             if (residual.a - fogResidualElapsed > 0.0)
             {
                 float residualGround = residual.g - globeDrop;
@@ -843,7 +846,7 @@ void main()
             fieldPosition = cameraInField + relative;
             vec2 middleUv = clamp(fieldPosition.xz / vec2(fieldBlocksX, fieldBlocksZ),
                 vec2(0.0), vec2(1.0));
-            field = texture(fogField, middleUv);
+            field = textureLod(fogField, middleUv, 0.0);
             globe = clamp((length(relative.xz) - globeStart)
                 / max(1.0, farViewDistance - globeStart), 0.0, 1.0);
             globeDrop = globeEffect * globe * globe * farViewDistance;
@@ -876,10 +879,10 @@ void main()
             {
                 vec2 fieldTexel = 1.0 / vec2(fieldWidth, fieldHeight);
                 outward = vec2(
-                    texture(fogField, middleUv + vec2(fieldTexel.x, 0.0)).r
-                        - texture(fogField, middleUv - vec2(fieldTexel.x, 0.0)).r,
-                    texture(fogField, middleUv + vec2(0.0, fieldTexel.y)).r
-                        - texture(fogField, middleUv - vec2(0.0, fieldTexel.y)).r);
+                    textureLod(fogField, middleUv + vec2(fieldTexel.x, 0.0), 0.0).r
+                        - textureLod(fogField, middleUv - vec2(fieldTexel.x, 0.0), 0.0).r,
+                    textureLod(fogField, middleUv + vec2(0.0, fieldTexel.y), 0.0).r
+                        - textureLod(fogField, middleUv - vec2(0.0, fieldTexel.y), 0.0).r);
                 float outwardLength = length(outward);
                 outward = outwardLength > 0.00001 ? outward / outwardLength : vec2(0.0);
             }
@@ -900,7 +903,7 @@ void main()
             float residualWeight = 0.0;
             if (residualActive)
             {
-                residual = texture(fogResidual, middleUv);
+                residual = textureLod(fogResidual, middleUv, 0.0);
                 residualWeight = clamp(residual.a - fogResidualElapsed, 0.0, 1.0);
                 if (residualWeight > 0.0)
                 {
@@ -958,7 +961,7 @@ void main()
                             && all(lessThanEqual(probeUv, vec2(1.0)));
                         if (probeInside)
                         {
-                            vec4 probeField = texture(fogField, probeUv);
+                            vec4 probeField = textureLod(fogField, probeUv, 0.0);
                             float probeGround = probeField.g - globeDrop;
                             float probeHeight = probePosition.y - probeGround;
                             FogNoise probeNoise = vhFogSampleNoise(
@@ -975,7 +978,7 @@ void main()
                                 probeBank, probeStrip, probeAbove, probeTop, probeCurtain);
                             if (residualWeight > 0.0)
                             {
-                                vec4 probeResidual = texture(fogResidual, probeUv);
+                                vec4 probeResidual = textureLod(fogResidual, probeUv, 0.0);
                                 float probeOldGround = probeResidual.g - globeDrop;
                                 float probeOldHeight = probePosition.y - probeOldGround;
                                 float oldBank;
