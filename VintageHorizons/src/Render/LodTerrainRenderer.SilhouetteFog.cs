@@ -42,6 +42,7 @@ public partial class LodTerrainRenderer
     BeforeStageRenderer? silhouetteFogStageRenderer;
     IShaderProgram? silhouetteFogVolumeProg;
     IShaderProgram? silhouetteFogUpsampleProg;
+    IShaderProgram? silhouetteFogCompositeProg;
     int silhouetteFogFieldTexture;
     int silhouetteFogVao;
     bool silhouetteFogVolumeFailed;
@@ -120,6 +121,46 @@ public partial class LodTerrainRenderer
 
     /// <summary>Screen pixels per marched pixel along each axis.</summary>
     int SilhouetteFogResolutionScale => SilhouetteFogFullResolution ? 1 : 2;
+
+    /// <summary>
+    /// The fog's memory (0.5.3-dev.71), session switch `.dlfog memory on|off` for comparison.
+    /// On, the upsample blends each frame with where the same surface was in the last one, and
+    /// one-surface blocks march a different texel each frame. Off, it is the fog as it was: no
+    /// history is read and the march takes the farthest or nearest texel everywhere.
+    /// </summary>
+    public bool SilhouetteFogMemory { get; set; } = true;
+
+    /// <summary>
+    /// How much of the memory a pixel keeps each frame: where its own ray was marched this
+    /// frame, and where it was filled in from its neighbours. At 300 frames a second 0.9 holds
+    /// about ten frames, more than the eight positions distant anti-aliasing nudges through.
+    /// </summary>
+    internal const float SilhouetteFogMemoryExact = 0.75f;
+    internal const float SilhouetteFogMemoryFilled = 0.9f;
+
+    /// <summary>Screen pixels a surface moves in one frame by which the memory is halved.</summary>
+    internal const float SilhouetteFogMemoryFastPixels = 24f;
+
+    /// <summary>The order one-surface blocks visit their texels (x + 2y): diagonals first.</summary>
+    static readonly int[] SilhouetteFogSampleCorners = { 0, 3, 1, 2 };
+
+    // The full-resolution result, which is also next frame's memory: two textures taken in turn,
+    // each with its own framebuffer, so one is read while the other is written.
+    readonly int[] silhouetteFogHistoryTexture = new int[2];
+    readonly int[] silhouetteFogHistoryFramebuffer = new int[2];
+    int silhouetteFogHistoryWidth;
+    int silhouetteFogHistoryHeight;
+    int silhouetteFogHistoryCurrent;
+    bool silhouetteFogHistoryValid;
+    long silhouetteFogHistoryFrame;
+    int silhouetteFogSampleTurn;
+    double silhouetteFogPrevCamX;
+    double silhouetteFogPrevCamY;
+    double silhouetteFogPrevCamZ;
+    readonly float[] silhouetteFogPrevView = new float[16];
+    readonly float[] silhouetteFogPrevProjection = new float[16];
+    readonly float[] silhouetteFogPrevViewProjection = new float[16];
+    readonly Vec3f silhouetteFogCameraDelta = new();
 
     /// <summary>
     /// The player's seam-fog switch. Off draws no fog pass and builds no fog field, so the
@@ -612,6 +653,7 @@ public partial class LodTerrainRenderer
             || silhouetteFogNoiseTexture == 0 || silhouetteFogBoundaryEdges == 0
             || silhouetteFogVolumeProg == null || silhouetteFogVolumeProg.LoadError
             || silhouetteFogUpsampleProg == null || silhouetteFogUpsampleProg.LoadError
+            || silhouetteFogCompositeProg == null || silhouetteFogCompositeProg.LoadError
             || SilhouetteFogStrength <= 0f && SilhouetteFogSeamStrength <= 0f) return;
         float loginFade = 1f;
         if (silhouetteFogLoginStarted != 0)
@@ -713,6 +755,9 @@ public partial class LodTerrainRenderer
             p.Uniform("fieldHeight", (float)silhouetteFogFieldHeight);
             p.Uniform("fieldTexelBlocks", silhouetteFogFieldTexelBlocks);
             p.Uniform("fogResolutionScale", SilhouetteFogResolutionScale);
+            int sampleCorner = SilhouetteFogMemory
+                ? SilhouetteFogSampleCorners[silhouetteFogSampleTurn & 3] : -1;
+            p.Uniform("fogSampleCorner", sampleCorner);
             float reach = MathF.Max(1f, silhouetteFogReachBlocks);
             float globeEffect = silhouetteFogGlobe ? SilhouetteGlobeEffect : 0f;
             p.Uniform("farViewDistance", reach);
@@ -786,8 +831,45 @@ public partial class LodTerrainRenderer
             GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
             p.Stop();
 
-            // Pass two rebuilds full resolution into the primary colour, depth-aware so fog
-            // does not spread across a near object's edge.
+            // Pass two rebuilds full resolution, depth-aware so fog does not spread across a
+            // near object's edge, and blends it with the memory of the last frame. It writes
+            // the fog's own result texture, which the next frame remembers.
+            EnsureSilhouetteFogHistory(primary.Width, primary.Height);
+            bool remember = SilhouetteFogMemory && SilhouetteFogHistoryUsable(projection, cam);
+            if (remember)
+                Mat4f.Multiply(silhouetteFogPrevViewProjection, silhouetteFogPrevProjection,
+                    silhouetteFogPrevView);
+            silhouetteFogCameraDelta.X = (float)(cam.X - silhouetteFogPrevCamX);
+            silhouetteFogCameraDelta.Y = (float)(cam.Y - silhouetteFogPrevCamY);
+            silhouetteFogCameraDelta.Z = (float)(cam.Z - silhouetteFogPrevCamZ);
+            int previousHistory = silhouetteFogHistoryCurrent;
+            int nextHistory = previousHistory ^ 1;
+            GL.BindFramebuffer(FramebufferTarget.Framebuffer,
+                silhouetteFogHistoryFramebuffer[nextHistory]);
+            GL.Viewport(0, 0, primary.Width, primary.Height);
+            GL.ColorMask(true, true, true, true);
+            GL.Disable(EnableCap.Blend);
+            p = silhouetteFogUpsampleProg;
+            p.Use();
+            p.UniformMatrix("invProjection", silhouetteFogInvProjection);
+            p.UniformMatrix("invView", silhouetteFogInvView);
+            p.UniformMatrix("prevViewProjection", silhouetteFogPrevViewProjection);
+            p.Uniform("cameraDelta", silhouetteFogCameraDelta);
+            p.Uniform("fogResolutionScale", SilhouetteFogResolutionScale);
+            p.Uniform("fogSampleCorner", sampleCorner);
+            p.Uniform("fogHistoryValid", remember ? 1 : 0);
+            p.Uniform("fogMemoryExact", SilhouetteFogMemoryExact);
+            p.Uniform("fogMemoryFilled", SilhouetteFogMemoryFilled);
+            p.Uniform("fogMemoryFastPixels", SilhouetteFogMemoryFastPixels);
+            p.BindTexture2D("sceneDepth", primary.DepthTextureId, 0);
+            p.BindTexture2D("fogLow", silhouetteFogLowFog, 1);
+            p.BindTexture2D("fogLowDistance", silhouetteFogLowDistance, 2);
+            p.BindTexture2D("fogHistory", silhouetteFogHistoryTexture[previousHistory], 3);
+            GL.ActiveTexture(TextureUnit.Texture0);
+            GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
+            p.Stop();
+
+            // Pass three lays the result over the primary colour.
             AttachSilhouetteFogFramebuffer(primary);
             GL.Viewport(0, 0, primary.Width, primary.Height);
             // Primary alpha is owned by the later OIT/water composition. Fog changes RGB only.
@@ -802,16 +884,23 @@ public partial class LodTerrainRenderer
                 BlendingFactorDest.OneMinusSrcAlpha,
                 BlendingFactorSrc.One,
                 BlendingFactorDest.OneMinusSrcAlpha);
-            p = silhouetteFogUpsampleProg;
+            p = silhouetteFogCompositeProg;
             p.Use();
-            p.UniformMatrix("invProjection", silhouetteFogInvProjection);
-            p.Uniform("fogResolutionScale", SilhouetteFogResolutionScale);
-            p.BindTexture2D("sceneDepth", primary.DepthTextureId, 0);
-            p.BindTexture2D("fogLow", silhouetteFogLowFog, 1);
-            p.BindTexture2D("fogLowDistance", silhouetteFogLowDistance, 2);
+            p.BindTexture2D("fogResolved", silhouetteFogHistoryTexture[nextHistory], 1);
             GL.ActiveTexture(TextureUnit.Texture0);
             GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
             p.Stop();
+
+            // What the next frame remembers, and from where it was seen.
+            silhouetteFogHistoryCurrent = nextHistory;
+            silhouetteFogHistoryValid = SilhouetteFogMemory;
+            silhouetteFogHistoryFrame = frameCounter;
+            Array.Copy(view, silhouetteFogPrevView, 16);
+            Array.Copy(projection, silhouetteFogPrevProjection, 16);
+            silhouetteFogPrevCamX = cam.X;
+            silhouetteFogPrevCamY = cam.Y;
+            silhouetteFogPrevCamZ = cam.Z;
+            silhouetteFogSampleTurn = (silhouetteFogSampleTurn + 1) & 3;
         }
         catch (Exception e)
         {
@@ -823,6 +912,8 @@ public partial class LodTerrainRenderer
                 silhouetteFogVolumeProg.Stop();
             if (ShaderProgramBase.CurrentShaderProgram == silhouetteFogUpsampleProg)
                 silhouetteFogUpsampleProg!.Stop();
+            if (ShaderProgramBase.CurrentShaderProgram == silhouetteFogCompositeProg)
+                silhouetteFogCompositeProg!.Stop();
             GL.BlendEquationSeparate(
                 (BlendEquationMode)blendEquationRgb, (BlendEquationMode)blendEquationAlpha);
             GL.BlendFuncSeparate(
@@ -903,7 +994,8 @@ public partial class LodTerrainRenderer
         DisposeSilhouetteFogLowTextures();
         GL.ActiveTexture(TextureUnit.Texture0);
         silhouetteFogLowFog = LowTexture(PixelInternalFormat.Rgba16f, PixelFormat.Rgba);
-        silhouetteFogLowDistance = LowTexture(PixelInternalFormat.R32f, PixelFormat.Red);
+        // The ray's length, and which texel of its block it was.
+        silhouetteFogLowDistance = LowTexture(PixelInternalFormat.Rg32f, PixelFormat.Rg);
         GL.FramebufferTexture2D(FramebufferTarget.Framebuffer,
             FramebufferAttachment.ColorAttachment0, TextureTarget.Texture2D, silhouetteFogLowFog, 0);
         GL.FramebufferTexture2D(FramebufferTarget.Framebuffer,
@@ -935,6 +1027,86 @@ public partial class LodTerrainRenderer
                 PixelType.Float, IntPtr.Zero);
             return texture;
         }
+    }
+
+    /// <summary>
+    /// Render thread, inside the draw's state guard. The two full-resolution result textures
+    /// the fog's memory takes in turn, recreated when the screen size changes; new ones hold
+    /// nothing worth remembering.
+    /// </summary>
+    void EnsureSilhouetteFogHistory(int width, int height)
+    {
+        if (silhouetteFogHistoryTexture[0] != 0 && width == silhouetteFogHistoryWidth
+            && height == silhouetteFogHistoryHeight) return;
+
+        DisposeSilhouetteFogHistory();
+        GL.ActiveTexture(TextureUnit.Texture0);
+        for (int i = 0; i < 2; i++)
+        {
+            int texture = GL.GenTexture();
+            if (texture == 0)
+                throw new InvalidOperationException("a seam fog memory texture was not created");
+            silhouetteFogHistoryTexture[i] = texture;
+            GL.BindTexture(TextureTarget.Texture2D, texture);
+            // Linear, so the memory can be read between texels where the view has moved.
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter,
+                (int)TextureMinFilter.Linear);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter,
+                (int)TextureMagFilter.Linear);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS,
+                (int)TextureWrapMode.ClampToEdge);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT,
+                (int)TextureWrapMode.ClampToEdge);
+            GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba16f, width, height,
+                0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+
+            int framebuffer = GL.GenFramebuffer();
+            silhouetteFogHistoryFramebuffer[i] = framebuffer;
+            GL.BindFramebuffer(FramebufferTarget.Framebuffer, framebuffer);
+            GL.FramebufferTexture2D(FramebufferTarget.Framebuffer,
+                FramebufferAttachment.ColorAttachment0, TextureTarget.Texture2D, texture, 0);
+            GL.DrawBuffer(DrawBufferMode.ColorAttachment0);
+            GL.ReadBuffer(ReadBufferMode.ColorAttachment0);
+            FramebufferErrorCode status = GL.CheckFramebufferStatus(FramebufferTarget.Framebuffer);
+            if (status != FramebufferErrorCode.FramebufferComplete)
+                throw new InvalidOperationException("seam fog memory target incomplete: " + status);
+        }
+        silhouetteFogHistoryWidth = width;
+        silhouetteFogHistoryHeight = height;
+        silhouetteFogHistoryCurrent = 0;
+        silhouetteFogHistoryValid = false;
+    }
+
+    /// <summary>
+    /// Whether last frame's result may be remembered: there was one, drawn a frame or two ago,
+    /// through the same lens, from about the same place.
+    /// </summary>
+    bool SilhouetteFogHistoryUsable(float[] projection, Vec3d cam)
+    {
+        if (!silhouetteFogHistoryValid) return false;
+        if (frameCounter - silhouetteFogHistoryFrame > 2) return false;
+        if (Math.Abs(projection[0] - silhouetteFogPrevProjection[0]) > 1e-4f * Math.Abs(projection[0])
+            || Math.Abs(projection[5] - silhouetteFogPrevProjection[5]) > 1e-4f * Math.Abs(projection[5]))
+            return false;
+        double dx = cam.X - silhouetteFogPrevCamX;
+        double dy = cam.Y - silhouetteFogPrevCamY;
+        double dz = cam.Z - silhouetteFogPrevCamZ;
+        return dx * dx + dy * dy + dz * dz <= TaaMaxCameraStep * TaaMaxCameraStep;
+    }
+
+    void DisposeSilhouetteFogHistory()
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            if (silhouetteFogHistoryTexture[i] != 0) GL.DeleteTexture(silhouetteFogHistoryTexture[i]);
+            if (silhouetteFogHistoryFramebuffer[i] != 0)
+                GL.DeleteFramebuffer(silhouetteFogHistoryFramebuffer[i]);
+            silhouetteFogHistoryTexture[i] = 0;
+            silhouetteFogHistoryFramebuffer[i] = 0;
+        }
+        silhouetteFogHistoryWidth = 0;
+        silhouetteFogHistoryHeight = 0;
+        silhouetteFogHistoryValid = false;
     }
 
     void DisposeSilhouetteFogLowTextures()
@@ -1001,11 +1173,15 @@ public partial class LodTerrainRenderer
             if (silhouetteFogNoiseTexture != 0) GL.DeleteTexture(silhouetteFogNoiseTexture);
             DisposeSilhouetteFogLowTextures();
             if (silhouetteFogLowFramebuffer != 0) GL.DeleteFramebuffer(silhouetteFogLowFramebuffer);
+            DisposeSilhouetteFogHistory();
         }
         catch
         {
             // Teardown must continue over objects the driver already released.
         }
+        Array.Clear(silhouetteFogHistoryTexture);
+        Array.Clear(silhouetteFogHistoryFramebuffer);
+        silhouetteFogHistoryValid = false;
         silhouetteFogLowFramebuffer = 0;
         silhouetteFogLowFog = 0;
         silhouetteFogLowDistance = 0;

@@ -4,9 +4,12 @@
 // this has no internal surfaces whose alpha can stack into lines at corners or height slices.
 //
 // It runs at half resolution (0.4.124): each pixel marches the ray of one texel of its 2x2
-// block, alternately the farthest and the nearest, and records that ray's length so
-// lodsilhouettefogupsample.fsh can rebuild full resolution without spreading fog across depth
-// edges. Output is premultiplied: fog colour times opacity, and opacity.
+// block and records that ray's length and which texel it was, so lodsilhouettefogupsample.fsh
+// can rebuild full resolution without spreading fog across depth edges. Where the block is one
+// surface the texel turns through all four over four frames (0.5.3-dev.71), and the fog's
+// memory in the upsample gathers every pixel's own ray; across a depth edge it is the farthest
+// on even checkerboard squares and the nearest on odd ones, so both sides find a matching ray
+// in the same frame. Output is premultiplied: fog colour times opacity, and opacity.
 //
 // The medium has two parts (0.4.125). A strip only a few blocks deep lies on the seam itself,
 // over the measured band the 32-block staircase strays across, and hides it from every angle;
@@ -57,6 +60,9 @@ uniform float fogPixelScale;
 // default), 1 marches every pixel (`.dlfog fullres`, a diagnostic that costs about four times as
 // much).
 uniform int fogResolutionScale;
+// The texel of a one-surface block marched this frame, 0 to 3 (x + 2y), turning every frame;
+// -1 without the fog's memory, when every block takes the farthest or nearest as before.
+uniform int fogSampleCorner;
 
 uniform vec4 rgbaFogIn;
 uniform vec3 sunPosition;
@@ -95,7 +101,8 @@ uniform float fogCurtainFloorY;
 uniform float fogFallBlocks;
 
 layout(location = 0) out vec4 outFog;
-layout(location = 1) out float outDistance;
+// The marched ray's length, and which texel of the block it was (x + 2y).
+layout(location = 1) out vec2 outDistance;
 
 // The bank's optical depths are quoted along a level crossing through its ground layer, square
 // to the seam: how see-through it is from the ground, which is how it is mostly seen. Its
@@ -588,28 +595,55 @@ float vhFogStripGround(float sampledGround, float landing)
         -StripAnchorReachBlocks, StripAnchorReachBlocks);
 }
 
+// How far from the camera the surface under one screen texel lies, for comparing the texels
+// of a block. The tiny sky clamp keeps an infinite-view projection from producing w=0.
+float vhFogTexelDistance(ivec2 texel, ivec2 depthSize, float depth)
+{
+    vec2 uv = (vec2(texel) + 0.5) / vec2(depthSize);
+    vec4 view = invProjection * vec4(uv * 2.0 - 1.0, min(depth, 0.999999) * 2.0 - 1.0, 1.0);
+    return abs(view.w) < 0.0000001 ? 1.0e30 : length(view.xyz / view.w);
+}
+
 void main()
 {
-    // One texel of this pixel's 2x2 block: the farthest on even checkerboard squares and the
-    // nearest on odd ones, so the upsample finds a matching ray on both sides of a depth edge.
+    // One texel of this pixel's 2x2 block. Across a depth edge: the farthest on even
+    // checkerboard squares and the nearest on odd ones, so the upsample finds a matching ray on
+    // both sides of the edge. Over one surface: this frame's turn of the four, so over four
+    // frames each texel has its own ray for the memory to gather.
     ivec2 depthSize = textureSize(sceneDepth, 0);
     ivec2 lowTexel = ivec2(gl_FragCoord.xy);
     bool wantFar = ((lowTexel.x + lowTexel.y) & 1) == 0;
     // At full resolution a block is one pixel: there is no other corner to choose from.
     int blockSize = clamp(fogResolutionScale, 1, 2);
-    ivec2 depthTexel = clamp(lowTexel * blockSize, ivec2(0), depthSize - ivec2(1));
-    float opaqueDepth = texelFetch(sceneDepth, depthTexel, 0).r;
-    for (int corner = 1; corner < blockSize * blockSize; corner++)
+    int nearCorner = 0;
+    int farCorner = 0;
+    float nearest = 1.0e30;
+    float farthest = -1.0;
+    for (int corner = 0; corner < blockSize * blockSize; corner++)
     {
         ivec2 candidate = clamp(lowTexel * blockSize + ivec2(corner & 1, corner >> 1),
             ivec2(0), depthSize - ivec2(1));
-        float candidateDepth = texelFetch(sceneDepth, candidate, 0).r;
-        if (wantFar ? candidateDepth > opaqueDepth : candidateDepth < opaqueDepth)
+        float candidateDistance = vhFogTexelDistance(candidate, depthSize,
+            texelFetch(sceneDepth, candidate, 0).r);
+        if (candidateDistance < nearest)
         {
-            depthTexel = candidate;
-            opaqueDepth = candidateDepth;
+            nearest = candidateDistance;
+            nearCorner = corner;
+        }
+        if (candidateDistance > farthest)
+        {
+            farthest = candidateDistance;
+            farCorner = corner;
         }
     }
+    // The same tolerance the upsample matches distances by: inside it the block is one surface.
+    bool oneSurface = farthest - nearest <= nearest * 0.03 + 1.0;
+    int chosenCorner = blockSize == 1 ? 0
+        : fogSampleCorner >= 0 && oneSurface ? (fogSampleCorner & 3)
+        : wantFar ? farCorner : nearCorner;
+    ivec2 depthTexel = clamp(lowTexel * blockSize + ivec2(chosenCorner & 1, chosenCorner >> 1),
+        ivec2(0), depthSize - ivec2(1));
+    float opaqueDepth = texelFetch(sceneDepth, depthTexel, 0).r;
     vec2 screenUv = (vec2(depthTexel) + 0.5) / vec2(depthSize);
     // Pull an exact camera-relative endpoint from opaque depth. The tiny sky clamp avoids an
     // infinite-view projection producing w=0; the march is capped to Farseer's reach below.
@@ -617,16 +651,17 @@ void main()
     vec4 viewPoint = invProjection
         * vec4(screenUv * 2.0 - 1.0, reconstructDepth * 2.0 - 1.0, 1.0);
     outFog = vec4(0.0);
-    outDistance = 0.0;
+    outDistance = vec2(0.0, float(chosenCorner));
     if (abs(viewPoint.w) < 0.0000001) return;
     viewPoint /= viewPoint.w;
     vec3 relativeEndpoint = (invView * viewPoint).xyz;
-    outDistance = length(relativeEndpoint);
-    float endpointDistance = min(outDistance, farViewDistance);
+    float landingDistance = length(relativeEndpoint);
+    outDistance.x = landingDistance;
+    float endpointDistance = min(landingDistance, farViewDistance);
     if (endpointDistance <= 0.001) return;
     vec3 rayDirection = normalize(relativeEndpoint);
     // The surface this ray lands on, if it lands at all; the sky has nothing for the strip.
-    bool lands = opaqueDepth < 1.0 && outDistance <= farViewDistance;
+    bool lands = opaqueDepth < 1.0 && landingDistance <= farViewDistance;
     float landingY = cameraInField.y + relativeEndpoint.y;
 
     float fieldBlocksX = fieldWidth * fieldTexelBlocks;

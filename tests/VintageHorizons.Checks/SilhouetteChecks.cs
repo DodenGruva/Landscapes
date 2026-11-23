@@ -1955,6 +1955,8 @@ public static class SilhouetteChecks
             + Source("assets", "dodenslandscapes", "shaders", "lodsilhouettefogvolume.fsh")
             + Source("assets", "dodenslandscapes", "shaders", "lodsilhouettefogupsample.vsh")
             + Source("assets", "dodenslandscapes", "shaders", "lodsilhouettefogupsample.fsh")
+            + Source("assets", "dodenslandscapes", "shaders", "lodsilhouettefogcomposite.vsh")
+            + Source("assets", "dodenslandscapes", "shaders", "lodsilhouettefogcomposite.fsh")
             + File.ReadAllText(Path.Combine(engine, "fogandlight.vsh"))
             + File.ReadAllText(Path.Combine(engine, "fogandlight.fsh"));
         c.True(names.Count >= 15, $"found the silhouette pass's uniform uploads ({names.Count})");
@@ -2303,14 +2305,14 @@ public static class SilhouetteChecks
                 && mod.Contains("public int SilhouetteFogModel;", StringComparison.Ordinal),
             "fog dials saved for an older fog model are reset once, and an unreadable file is never overwritten");
         string upsample = Source("assets", "dodenslandscapes", "shaders", "lodsilhouettefogupsample.fsh");
-        c.True(fogFragment.Contains("layout(location = 1) out float outDistance;", StringComparison.Ordinal)
+        c.True(fogFragment.Contains("layout(location = 1) out vec2 outDistance;", StringComparison.Ordinal)
                 && fogFragment.Contains("bool wantFar = ((lowTexel.x + lowTexel.y) & 1) == 0;",
                     StringComparison.Ordinal)
                 && !fogFragment.Contains("discard", StringComparison.Ordinal)
                 && upsample.Contains("exp(-gap / tolerance)", StringComparison.Ordinal)
                 && fogPass.Contains("EnsureSilhouetteFogLowTarget(primary.Width, primary.Height);",
                     StringComparison.Ordinal)
-                && fogPass.Contains("PixelInternalFormat.R32f", StringComparison.Ordinal)
+                && fogPass.Contains("PixelInternalFormat.Rg32f", StringComparison.Ordinal)
                 && fogPass.Contains("DrawBuffersEnum.ColorAttachment1", StringComparison.Ordinal)
                 && fogPass.Contains("p = silhouetteFogUpsampleProg;", StringComparison.Ordinal)
                 && pass.Contains("bool upsampleOk = silhouetteFogUpsampleProg.Compile();",
@@ -2319,9 +2321,9 @@ public static class SilhouetteChecks
                 + "and a depth-aware upsample rebuilds full resolution");
         c.True(fogFragment.Contains("uniform int fogResolutionScale;", StringComparison.Ordinal)
                 && upsample.Contains("uniform int fogResolutionScale;", StringComparison.Ordinal)
-                && fogFragment.Contains("ivec2 depthTexel = clamp(lowTexel * blockSize,", StringComparison.Ordinal)
+                && fogFragment.Contains("ivec2 depthTexel = clamp(lowTexel * blockSize", StringComparison.Ordinal)
                 && fogFragment.Contains("corner < blockSize * blockSize", StringComparison.Ordinal)
-                && upsample.Contains("/ float(clamp(fogResolutionScale, 1, 2)) - 0.5", StringComparison.Ordinal)
+                && upsample.Contains("int scale = clamp(fogResolutionScale, 1, 2);", StringComparison.Ordinal)
                 && fogPass.Split("p.Uniform(\"fogResolutionScale\", SilhouetteFogResolutionScale);").Length == 3
                 && fogPass.Contains("int width = Math.Max(1, (fullWidth + scale - 1) / scale);",
                     StringComparison.Ordinal)
@@ -2329,6 +2331,44 @@ public static class SilhouetteChecks
                     StringComparison.Ordinal),
             "`.dlfog fullres` marches every pixel: both fog programs declare and receive the scale, and "
                 + "the march target is sized by it");
+        string composite = Source("assets", "dodenslandscapes", "shaders", "lodsilhouettefogcomposite.fsh");
+        string silhouettePass = Source("src", "Render", "LodTerrainRenderer.Silhouette.cs");
+        c.True(fogFragment.Contains("uniform int fogSampleCorner;", StringComparison.Ordinal)
+                && fogFragment.Contains("fogSampleCorner >= 0 && oneSurface ? (fogSampleCorner & 3)",
+                    StringComparison.Ordinal)
+                && fogFragment.Contains("outDistance = vec2(0.0, float(chosenCorner));", StringComparison.Ordinal)
+                && upsample.Contains("uniform sampler2D fogHistory;", StringComparison.Ordinal)
+                && upsample.Contains("vec4 remembered = clamp(texture(fogHistory, previousUv), lo, hi);",
+                    StringComparison.Ordinal)
+                && upsample.Contains("bool exact = int(ownRay.y + 0.5) == ownCorner;", StringComparison.Ordinal)
+                && !upsample.Contains("discard", StringComparison.Ordinal)
+                && composite.Contains("if (fog.a < 0.002) discard;", StringComparison.Ordinal)
+                && silhouettePass.Contains("bool compositeOk = silhouetteFogCompositeProg.Compile();",
+                    StringComparison.Ordinal)
+                && silhouettePass.Contains("RegisterFileShaderProgram(\"lodsilhouettefogcomposite\"",
+                    StringComparison.Ordinal)
+                && fogPass.Contains("bool remember = SilhouetteFogMemory && SilhouetteFogHistoryUsable(projection, cam);",
+                    StringComparison.Ordinal)
+                && fogPass.Contains("p.BindTexture2D(\"fogHistory\", silhouetteFogHistoryTexture[previousHistory], 3);",
+                    StringComparison.Ordinal)
+                && fogPass.Contains("p.BindTexture2D(\"fogResolved\", silhouetteFogHistoryTexture[nextHistory], 1);",
+                    StringComparison.Ordinal)
+                && fogPass.Contains("? SilhouetteFogSampleCorners[silhouetteFogSampleTurn & 3] : -1;",
+                    StringComparison.Ordinal)
+                && fogPass.Contains("DisposeSilhouetteFogHistory();", StringComparison.Ordinal)
+                && mod.Contains("renderer.SilhouetteFogMemory = value == null", StringComparison.Ordinal),
+            "the fog remembers: one-surface blocks turn through their texels, the upsample blends with the "
+                + "reprojected last frame held to this frame's neighbours, a composite lays the result over "
+                + "the scene, and `.dlfog memory off` brings back the fog as it was");
+        // The memory's turning texel is the one screen-keyed choice in the march; it is averaged by
+        // the memory and gone without it (G348's screen-fixed grain had no memory to average it).
+        c.True(Regex.Matches(upsample, @"uniform\s+\w+\s+(\w+)\s*;").Select(m => m.Groups[1].Value)
+                .All(name => fogPass.Contains("\"" + name + "\"", StringComparison.Ordinal)),
+            "every uniform the fog upsample declares is uploaded or bound by the draw");
+        c.True(silhouetteFogMemoryShares(), "the memory keeps more where a pixel was filled in than where it was marched");
+        static bool silhouetteFogMemoryShares() =>
+            LodTerrainRenderer.SilhouetteFogMemoryFilled > LodTerrainRenderer.SilhouetteFogMemoryExact
+            && LodTerrainRenderer.SilhouetteFogMemoryFilled < 1f && LodTerrainRenderer.SilhouetteFogMemoryExact > 0f;
         c.True(fogFragment.Contains("lod + 1.02 < NoiseFlatLod", StringComparison.Ordinal)
                 && fogFragment.Contains("if (contribution >= 0.0005)", StringComparison.Ordinal)
                 && fogFragment.Contains("scattered += litColour * contribution;",

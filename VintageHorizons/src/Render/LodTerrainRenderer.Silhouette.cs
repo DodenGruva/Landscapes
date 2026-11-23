@@ -168,10 +168,19 @@ public partial class LodTerrainRenderer
         silhouetteFogUpsampleProg.FragmentShader =
             capi.Shader.NewShader(EnumShaderType.FragmentShader);
         capi.Shader.RegisterFileShaderProgram("lodsilhouettefogupsample", silhouetteFogUpsampleProg);
+        silhouetteFogCompositeProg = capi.Shader.NewShaderProgram();
+        silhouetteFogCompositeProg.AssetDomain = "dodenslandscapes";
+        silhouetteFogCompositeProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
+        silhouetteFogCompositeProg.FragmentShader =
+            capi.Shader.NewShader(EnumShaderType.FragmentShader);
+        capi.Shader.RegisterFileShaderProgram("lodsilhouettefogcomposite", silhouetteFogCompositeProg);
         bool terrainOk = silhouetteProg.Compile();
         bool fogOk = silhouetteFogVolumeProg.Compile();
         bool upsampleOk = silhouetteFogUpsampleProg.Compile();
-        silhouetteShaderOk = terrainOk && fogOk && upsampleOk;
+        bool compositeOk = silhouetteFogCompositeProg.Compile();
+        silhouetteShaderOk = terrainOk && fogOk && upsampleOk && compositeOk;
+        // A recompiled program starts with nothing to remember.
+        silhouetteFogHistoryValid = false;
         if (terrainOk) LodTerrainSamplerLayout.Configure(silhouetteProg);
         if (silhouetteShaderOk)
         {
@@ -232,6 +241,7 @@ public partial class LodTerrainRenderer
         if (!silhouetteShaderOk || silhouetteProg == null || silhouetteProg.LoadError
             || silhouetteFogVolumeProg == null || silhouetteFogVolumeProg.LoadError
             || silhouetteFogUpsampleProg == null || silhouetteFogUpsampleProg.LoadError
+            || silhouetteFogCompositeProg == null || silhouetteFogCompositeProg.LoadError
             || silhouetteFogVolumeFailed)
         {
             ReleaseSilhouetteMeshes();

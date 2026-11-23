@@ -1,20 +1,53 @@
 #version 330 core
 
-// Rebuilds the half-resolution seam fog at full resolution. Each screen pixel blends the four
-// nearest half-resolution samples by position, but only as far as each sample's ray ended at
-// about the same distance as this pixel's own: fog marched past a far hillside does not bleed
-// onto a near tree in front of it. The checkerboard of farthest and nearest rays gives both
-// sides of a depth edge a matching sample. The result is premultiplied fog.
+// Rebuilds the half-resolution seam fog at full resolution, and keeps a memory of it. The
+// result is premultiplied fog written to the fog's own history texture; a separate composite
+// pass lays it over the scene.
+//
+// This frame's estimate: each screen pixel blends the four nearest marched rays by position,
+// but only as far as each ray ended at about the same distance as this pixel's own: fog
+// marched past a far hillside does not bleed onto a near tree in front of it. A pixel whose
+// own ray was marched this frame takes it exactly.
+//
+// The memory (0.5.3-dev.71): the estimate is blended with where the same surface was in the
+// previous frame's result. Two things need it. Distant anti-aliasing nudges cached terrain by a
+// fraction of a pixel every frame, so along a tree or ridge in the fog a pixel lands on the
+// tree one frame and on the ground behind the next, and the fog over them differs a lot: the
+// edge flickered with the camera still (owner, 2026-11-22). Averaged over frames it settles
+// where the anti-aliased terrain settles. And one-surface blocks march a different texel each
+// frame, so over four frames the memory holds every pixel's own ray: full-resolution detail
+// far away at half-resolution cost.
+//
+// History is held to the colours the marched rays around the pixel show this frame, so fog
+// cannot trail behind a moving edge. No depth test refuses history: the nudge alone changes
+// the depth under an edge pixel every frame, and refusing there would bring the flicker back
+// (the same lesson as distant anti-aliasing's 0.4.57).
 
 uniform sampler2D sceneDepth;
 uniform sampler2D fogLow;
+// The marched ray's length, and which texel of its block it was (x + 2y).
 uniform sampler2D fogLowDistance;
+// The previous frame's result, filtered linearly.
+uniform sampler2D fogHistory;
 uniform mat4 invProjection;
+uniform mat4 invView;
+// Last frame's projection times its view, and how far the camera moved since.
+uniform mat4 prevViewProjection;
+uniform vec3 cameraDelta;
 // Screen pixels per marched pixel along each axis, as the march used: 2 by default, 1 under
 // `.dlfog fullres`, where each pixel finds its own ray exactly and nothing is blended.
 uniform int fogResolutionScale;
+// The texel one-surface blocks marched this frame (x + 2y); -1 without the memory, when the
+// march took the farthest or nearest texel everywhere and nothing is remembered.
+uniform int fogSampleCorner;
+uniform int fogHistoryValid;
+// The share of the memory kept where this pixel's own ray was marched this frame, and where it
+// was filled in from its neighbours; less of both while the view turns fast.
+uniform float fogMemoryExact;
+uniform float fogMemoryFilled;
+uniform float fogMemoryFastPixels;
 
-layout(location = 0) out vec4 outColor;
+layout(location = 0) out vec4 outFog;
 
 void main()
 {
@@ -24,12 +57,21 @@ void main()
     float depth = min(texelFetch(sceneDepth, texel, 0).r, 0.999999);
     vec2 screenUv = (vec2(texel) + 0.5) / vec2(fullSize);
     vec4 viewPoint = invProjection * vec4(screenUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
-    float surfaceDistance = abs(viewPoint.w) < 0.0000001
-        ? 0.0 : length(viewPoint.xyz / viewPoint.w);
+    bool reconstructs = abs(viewPoint.w) >= 0.0000001;
+    vec3 viewPosition = reconstructs ? viewPoint.xyz / viewPoint.w : vec3(0.0);
+    float surfaceDistance = length(viewPosition);
     float tolerance = surfaceDistance * 0.03 + 1.0;
 
+    int scale = clamp(fogResolutionScale, 1, 2);
     ivec2 lowSize = textureSize(fogLow, 0);
-    vec2 lowPosition = (vec2(texel) + 0.5) / float(clamp(fogResolutionScale, 1, 2)) - 0.5;
+    // Where the marched rays lie: this frame's texel of each block when the texels turn, else
+    // the middle of each block, as before the memory.
+    bool remembering = fogSampleCorner >= 0;
+    bool turning = remembering && scale == 2;
+    vec2 marchedOffset = turning
+        ? vec2(float(fogSampleCorner & 1), float(fogSampleCorner >> 1))
+        : vec2(0.5 * float(scale) - 0.5);
+    vec2 lowPosition = (vec2(texel) - marchedOffset) / float(scale);
     ivec2 lowBase = ivec2(floor(lowPosition));
     vec2 fraction = lowPosition - vec2(lowBase);
     vec4 blended = vec4(0.0);
@@ -54,7 +96,54 @@ void main()
         }
     }
     // No sample ended near this pixel's surface: take the nearest match rather than a blend.
-    vec4 fog = weights > 0.001 ? blended / weights : closest;
-    if (fog.a < 0.002) discard;
-    outColor = fog;
+    vec4 current = weights > 0.001 ? blended / weights : closest;
+
+    // This pixel's own ray, if its block marched it this frame: then it is exact. Without the
+    // memory the blend stands as it always did.
+    ivec2 ownBlock = clamp(texel / scale, ivec2(0), lowSize - ivec2(1));
+    int ownCorner = scale == 2 ? (texel.x & 1) + 2 * (texel.y & 1) : 0;
+    vec2 ownRay = texelFetch(fogLowDistance, ownBlock, 0).rg;
+    bool exact = int(ownRay.y + 0.5) == ownCorner;
+    if (exact && (remembering || scale == 1)) current = texelFetch(fogLow, ownBlock, 0);
+
+    vec4 result = current;
+    if (fogHistoryValid == 1 && remembering && reconstructs)
+    {
+        // Where this pixel's surface was on screen last frame. The fog lies along the ray in
+        // front of it; the surface is the one place on that ray both frames can agree on.
+        vec3 relative = (invView * vec4(viewPosition, 1.0)).xyz + cameraDelta;
+        vec4 previousClip = prevViewProjection * vec4(relative, 1.0);
+        if (previousClip.w > 0.0)
+        {
+            vec2 previousUv = previousClip.xy / previousClip.w * 0.5 + 0.5;
+            if (all(greaterThanEqual(previousUv, vec2(0.0)))
+                && all(lessThanEqual(previousUv, vec2(1.0))))
+            {
+                // History may only say what the rays marched around this pixel this frame could
+                // also say: the range they span, which across an edge holds both sides.
+                vec4 lo = current;
+                vec4 hi = current;
+                ivec2 centreBlock = ivec2(floor(lowPosition + 0.5));
+                for (int y = -1; y <= 1; y++)
+                {
+                    for (int x = -1; x <= 1; x++)
+                    {
+                        ivec2 at = clamp(centreBlock + ivec2(x, y), ivec2(0), lowSize - ivec2(1));
+                        vec4 neighbour = texelFetch(fogLow, at, 0);
+                        lo = min(lo, neighbour);
+                        hi = max(hi, neighbour);
+                    }
+                }
+                vec4 remembered = clamp(texture(fogHistory, previousUv), lo, hi);
+                float motion = length((previousUv - screenUv) * vec2(fullSize));
+                float share = (exact ? fogMemoryExact : fogMemoryFilled)
+                    * mix(1.0, 0.5, smoothstep(0.0, max(1.0, fogMemoryFastPixels), motion));
+                result = mix(current, remembered, share);
+            }
+        }
+    }
+    // A value that is not a number would otherwise never leave the memory while the view is
+    // still.
+    if (any(isnan(result)) || any(isinf(result))) result = current;
+    outFog = clamp(result, vec4(0.0), vec4(1.0));
 }

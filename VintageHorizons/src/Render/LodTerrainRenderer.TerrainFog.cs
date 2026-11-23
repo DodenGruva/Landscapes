@@ -130,7 +130,8 @@ public partial class LodTerrainRenderer
             LoadSilhouetteShader();
         }
         if (!silhouetteShaderOk || silhouetteFogVolumeProg == null || silhouetteFogVolumeProg.LoadError
-            || silhouetteFogUpsampleProg == null || silhouetteFogUpsampleProg.LoadError)
+            || silhouetteFogUpsampleProg == null || silhouetteFogUpsampleProg.LoadError
+            || silhouetteFogCompositeProg == null || silhouetteFogCompositeProg.LoadError)
         {
             // A compile failure is a session failure, as it is for Farseer: nothing plausible
             // is drawn in the fog's place.
