@@ -58,6 +58,9 @@ uniform int fogHistoryValid;
 uniform float fogMemoryExact;
 uniform float fogMemoryFilled;
 uniform float fogMemoryFastPixels;
+// `.dlfog probe empty` (0.5.3-dev.77, a timing diagnostic): 1 throws every pixel away before any
+// read, so a capture shows what this pass costs with no work to do. The fog is not drawn.
+uniform int fogResolveProbe;
 
 layout(location = 0) out vec4 outFog;
 
@@ -85,6 +88,7 @@ bool vhFresh(ivec2 block)
 
 void main()
 {
+    if (fogResolveProbe == 1) discard;
     ivec2 fullSize = textureSize(sceneDepth, 0);
     ivec2 texel = clamp(ivec2(gl_FragCoord.xy), ivec2(0), fullSize - ivec2(1));
     int scale = clamp(fogResolutionScale, 1, 2);

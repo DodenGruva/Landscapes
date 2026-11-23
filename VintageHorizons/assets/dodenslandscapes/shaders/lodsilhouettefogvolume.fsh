@@ -63,19 +63,9 @@ uniform int fogResolutionScale;
 // The texel of a one-surface block marched this frame, 0 to 3 (x + 2y), turning every frame;
 // -1 without the fog's memory, when every block takes the farthest or nearest as before.
 uniform int fogSampleCorner;
-// Which half of the march's tiles of SparseTileBlocks x SparseTileBlocks blocks march this
-// frame, by checkerboard (0.5.3-dev.76); the other half keep last frame's rays, and the upsample
-// fills them from the fog's memory. -1 marches every block.
-//
-// A graphics card shades pixels in groups of 32 or 64 that wait for their slowest member, so
-// what it skips has to be whole groups. 0.5.3-dev.74 skipped every other block: every group
-// stayed half busy and nothing was saved. 0.5.3-dev.75 packed each checkerboard half into a
-// target half as wide: every pixel worked, but each group spread over twice the screen, its rays
-// parted ways and read memory further apart, and each ray cost about half again as much (owner's
-// capture: 0.23 ms for the whole march against dev.74's 0.15). A tile is at least one whole group
-// and its rays stay neighbours.
-uniform int fogMarchParity;
-const int SparseTileBlocks = 8;
+// A sparse frame marches only one checkerboard half of the march's tiles: the vertex shader
+// draws just those tiles (lodsilhouettefogvolume.vsh), so this shader never runs for the others,
+// which keep last frame's rays.
 
 uniform vec4 rgbaFogIn;
 uniform vec3 sunPosition;
@@ -633,9 +623,6 @@ void main()
     ivec2 depthSize = textureSize(sceneDepth, 0);
     ivec2 lowTexel = ivec2(gl_FragCoord.xy);
     bool wantFar = ((lowTexel.x + lowTexel.y) & 1) == 0;
-    // Not this tile's frame: its last rays and their records stay in the never-cleared targets.
-    ivec2 tile = lowTexel / SparseTileBlocks;
-    if (fogMarchParity >= 0 && ((tile.x + tile.y) & 1) != fogMarchParity) discard;
     // At full resolution a block is one pixel: there is no other corner to choose from.
     int blockSize = clamp(fogResolutionScale, 1, 2);
     int nearCorner = 0;

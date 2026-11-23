@@ -169,6 +169,22 @@ public partial class LodTerrainRenderer
     /// </summary>
     public bool SilhouetteFogSparse { get; set; } = true;
 
+    /// <summary>
+    /// The size of the sparse march's tiles in blocks, as both fog shaders declare it
+    /// (SparseTileBlocks). Since 0.5.3-dev.77 a sparse frame draws only its half of the tiles.
+    /// </summary>
+    internal const int SilhouetteFogSparseTileBlocks = 8;
+
+    /// <summary>
+    /// A timing diagnostic for the fog's upsample (`.dlfog probe`, 0.5.3-dev.77, session-only).
+    /// Empty: every pixel is thrown away before any read, so the pass's cost with no work shows.
+    /// Tiny: the pass draws one pixel, so only what drawing it at all costs shows. Either way the
+    /// fog is not drawn.
+    /// </summary>
+    public enum SilhouetteFogProbeMode { Off, Empty, Tiny }
+
+    public SilhouetteFogProbeMode SilhouetteFogProbe { get; set; }
+
     /// <summary>Set when the march targets were made afresh: they hold no ray worth keeping.</summary>
     bool silhouetteFogLowRecreated;
 
@@ -874,8 +890,19 @@ public partial class LodTerrainRenderer
             GL.BindFramebuffer(FramebufferTarget.Framebuffer, silhouetteFogLowFramebuffer);
             GL.Viewport(0, 0, silhouetteFogLowWidth, silhouetteFogLowHeight);
             p.Uniform("fogMarchParity", marchParity);
+            p.Uniform("fogLowWidth", silhouetteFogLowWidth);
+            p.Uniform("fogLowHeight", silhouetteFogLowHeight);
+            // Sparse: one square per marching tile, the same number in every row (the vertex
+            // shader collapses a row's missing last one); otherwise one full-screen triangle.
+            int marchVertices = 3;
+            if (marchParity >= 0)
+            {
+                int tilesX = (silhouetteFogLowWidth + SilhouetteFogSparseTileBlocks - 1) / SilhouetteFogSparseTileBlocks;
+                int tilesY = (silhouetteFogLowHeight + SilhouetteFogSparseTileBlocks - 1) / SilhouetteFogSparseTileBlocks;
+                marchVertices = 6 * tilesY * ((tilesX + 1) / 2);
+            }
             LodHitchMarks.Scope fogPart = SilhouetteFogCapturePart("vh:fog march");
-            try { GL.DrawArrays(PrimitiveType.Triangles, 0, 3); }
+            try { GL.DrawArrays(PrimitiveType.Triangles, 0, marchVertices); }
             finally { fogPart.Leave(); }
             p.Stop();
 
@@ -926,15 +953,28 @@ public partial class LodTerrainRenderer
             p.Uniform("fogMemoryFastPixels", SilhouetteFogMemoryFastPixels);
             p.Uniform("fogMaskTileBlocks", SilhouetteFogMaskTileBlocks);
             p.Uniform("fogMarchParity", marchParity);
+            p.Uniform("fogResolveProbe", SilhouetteFogProbe == SilhouetteFogProbeMode.Empty ? 1 : 0);
             p.BindTexture2D("sceneDepth", primary.DepthTextureId, 0);
             p.BindTexture2D("fogLow", silhouetteFogLowFog, 1);
             p.BindTexture2D("fogLowDistance", silhouetteFogLowDistance, 2);
             p.BindTexture2D("fogHistory", silhouetteFogHistoryTexture[previousHistory], 3);
             p.BindTexture2D("fogTileMask", silhouetteFogMaskTexture, 4);
             GL.ActiveTexture(TextureUnit.Texture0);
+            // `.dlfog probe tiny`: one pixel, so the capture shows what drawing the pass costs.
+            bool probeTiny = SilhouetteFogProbe == SilhouetteFogProbeMode.Tiny;
+            bool scissorWasOn = probeTiny && GL.IsEnabled(EnableCap.ScissorTest);
+            if (probeTiny)
+            {
+                GL.Enable(EnableCap.ScissorTest);
+                GL.Scissor(0, 0, 1, 1);
+            }
             fogPart = SilhouetteFogCapturePart("vh:fog resolve");
             try { GL.DrawArrays(PrimitiveType.Triangles, 0, 3); }
-            finally { fogPart.Leave(); }
+            finally
+            {
+                fogPart.Leave();
+                if (probeTiny && !scissorWasOn) GL.Disable(EnableCap.ScissorTest);
+            }
             p.Stop();
 
             // Pass three lays the result over the primary colour.

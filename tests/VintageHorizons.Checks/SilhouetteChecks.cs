@@ -2319,13 +2319,9 @@ public static class SilhouetteChecks
         c.True(fogFragment.Contains("layout(location = 1) out vec2 outDistance;", StringComparison.Ordinal)
                 && fogFragment.Contains("bool wantFar = ((lowTexel.x + lowTexel.y) & 1) == 0;",
                     StringComparison.Ordinal)
-                // The one discard skips whole tiles, so a GPU wave is all marched or all skipped
-                // (dev.74's per-pixel checkerboard saved nothing, dev.75's packed halves made each
-                // ray dearer).
-                && fogFragment.Split("discard").Length == 2
-                && fogFragment.Contains("ivec2 tile = lowTexel / SparseTileBlocks;", StringComparison.Ordinal)
-                && fogFragment.Contains("if (fogMarchParity >= 0 && ((tile.x + tile.y) & 1) != fogMarchParity) discard;",
-                    StringComparison.Ordinal)
+                // No discard: a sparse frame draws only its tiles, so every pixel shaded marches
+                // (throwing pixels away saved nothing in dev.74 and 17% in dev.76).
+                && !fogFragment.Contains("discard", StringComparison.Ordinal)
                 && upsample.Contains("exp(-cornerGap[corner] / tolerance)", StringComparison.Ordinal)
                 && fogPass.Contains("EnsureSilhouetteFogLowTarget(primary.Width, primary.Height);",
                     StringComparison.Ordinal)
@@ -2412,19 +2408,26 @@ public static class SilhouetteChecks
         c.True(resultBind > 0 && resultClear > resultBind && upsampleUse > resultClear
                 && fogPass.Contains("static readonly float[] SilhouetteFogNoFog = new float[4];", StringComparison.Ordinal)
                 && !fogPass.Contains("GL.ClearColor(", StringComparison.Ordinal)
-                && upsample.Split("discard").Length == 3,
+                && upsample.Split("discard").Length == 4,
             "the fog's result is cleared to no fog before the upsample, which skips fog-free pixels, without "
                 + "touching the game's clear colour or allocating");
         c.True(upsample.Contains("bool vhFresh(ivec2 block)", StringComparison.Ordinal)
                 && upsample.Contains("return fogMarchParity < 0 || ((tile.x + tile.y) & 1) == fogMarchParity;",
                     StringComparison.Ordinal)
                 && upsample.Contains("const int SparseTileBlocks = 8;", StringComparison.Ordinal)
-                && fogFragment.Contains("const int SparseTileBlocks = 8;", StringComparison.Ordinal)
+                && fogVertex.Contains("const int SparseTileBlocks = 8;", StringComparison.Ordinal)
+                && fogPass.Contains("internal const int SilhouetteFogSparseTileBlocks = 8;", StringComparison.Ordinal)
                 && upsample.Contains("if (anyFresh && !cornerFresh[corner]) continue;", StringComparison.Ordinal)
                 && upsample.Contains("if (!anyFresh) share = 1.0;", StringComparison.Ordinal),
             "on a sparse frame the upsample blends only rays marched this frame where any are near, and "
                 + "where none are it keeps the memory, which moved with the camera");
-        c.True(fogFragment.Contains("uniform int fogMarchParity;", StringComparison.Ordinal)
+        c.True(fogVertex.Contains("uniform int fogMarchParity;", StringComparison.Ordinal)
+                && fogVertex.Contains("int column = 2 * (quad - row * perRow) + ((row + fogMarchParity) & 1);",
+                    StringComparison.Ordinal)
+                && fogVertex.Contains("vec2 block = column < tilesX ? vec2(min(corner, lowSize)) : vec2(0.0);",
+                    StringComparison.Ordinal)
+                && fogPass.Contains("marchVertices = 6 * tilesY * ((tilesX + 1) / 2);", StringComparison.Ordinal)
+                && fogPass.Contains("GL.DrawArrays(PrimitiveType.Triangles, 0, marchVertices);", StringComparison.Ordinal)
                 && fogPass.Split("p.Uniform(\"fogMarchParity\", marchParity);").Length == 3
                 && !fogPass.Contains("packedWidth", StringComparison.Ordinal)
                 && fogPass.Contains("bool sparse = remember && SilhouetteFogSparse && !silhouetteFogLowRecreated",
@@ -2457,6 +2460,18 @@ public static class SilhouetteChecks
         c.True(Regex.Matches(fogMask, @"uniform\s+\w+\s+(\w+)\s*;").Select(m => m.Groups[1].Value)
                 .All(name => fogPass.Contains("\"" + name + "\"", StringComparison.Ordinal)),
             "every uniform the fog's tile mask declares is uploaded or bound by the draw");
+        // The upsample's timing probe: a discard before any read, or a one-pixel scissor that is
+        // put back as it was.
+        int probeDiscard = upsample.IndexOf("if (fogResolveProbe == 1) discard;", StringComparison.Ordinal);
+        c.True(probeDiscard > 0 && probeDiscard < upsample.IndexOf("texelFetch(fogTileMask", StringComparison.Ordinal)
+                && probeDiscard > upsample.IndexOf("void main()", StringComparison.Ordinal)
+                && fogPass.Contains("p.Uniform(\"fogResolveProbe\", SilhouetteFogProbe == SilhouetteFogProbeMode.Empty ? 1 : 0);",
+                    StringComparison.Ordinal)
+                && fogPass.Contains("bool scissorWasOn = probeTiny && GL.IsEnabled(EnableCap.ScissorTest);", StringComparison.Ordinal)
+                && fogPass.Contains("if (probeTiny && !scissorWasOn) GL.Disable(EnableCap.ScissorTest);", StringComparison.Ordinal)
+                && mod.Contains("case \"tiny\": renderer.SilhouetteFogProbe = LodTerrainRenderer.SilhouetteFogProbeMode.Tiny; break;",
+                    StringComparison.Ordinal),
+            "`.dlfog probe empty|tiny|off` times the fog's upsample with no work or one pixel, and restores the scissor");
         foreach (string part in new[] { "vh:fog march", "vh:fog mask", "vh:fog resolve", "vh:fog composite" })
             c.True(fogPass.Contains("SilhouetteFogCapturePart(\"" + part + "\")", StringComparison.Ordinal),
                 "`.dlframe` times the fog's " + part[7..] + " pass on its own");
