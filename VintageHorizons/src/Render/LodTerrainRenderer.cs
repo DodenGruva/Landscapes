@@ -2345,6 +2345,7 @@ public partial class LodTerrainRenderer : IRenderer
         RegisterSilhouetteFogStage();
         RegisterRainShaftStage();
         RegisterVanillaShadowStage();
+        RegisterCloudLightning();
     }
 
     void RegisterRenderer()
@@ -9587,6 +9588,7 @@ public partial class LodTerrainRenderer : IRenderer
         UnregisterSilhouetteFogStage();
         UnregisterRainShaftStage();
         UnregisterVanillaShadowStage();
+        UnregisterCloudLightning();
         ReleaseSilhouetteMeshes();
         world.SectionBecameResident -= OnSectionBecameResident;
         capi.Event.ChunkDirty -= OnReadinessChunkDirty;

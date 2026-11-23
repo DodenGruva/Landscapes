@@ -1,0 +1,278 @@
+using Vintagestory.GameContent;
+
+namespace VintageHorizons.Render;
+
+/// <summary>
+/// Distant lightning (owner, 2026-11-23; 0.5.3-dev.82): flashes that roll through storm clouds and
+/// light them from inside, out to the far clouds' reach. The pure rules; the renderer feeds them the
+/// weather field and hands the result to the game's cloud colour pass
+/// (<see cref="CloudLightningShaderPatcher"/>).
+///
+/// <para>Where: the game's own thunderstorms. A thunderstorm is a weather event (light or heavy
+/// thunder), chosen per region from the region's rainfall and temperature by weight, beside "no
+/// event" and hail (<c>weatherevents/*.json</c>; <c>LightningRate</c> is the chance per 25 ms tick that
+/// the server throws a bolt). Where the client holds the region's real weather, its event is used;
+/// farther out the event is drawn as the game draws it, from the same weights, deterministically per
+/// region group and epoch, as the far weather draws its patterns (<see cref="FarWeatherPick"/>). A
+/// stroke strikes only where the weather field says it is raining and at least the event's
+/// minimum temperature.</para>
+///
+/// <para>When: nothing is stored. Time is cut into half-second slots; a hash of world seed, region
+/// and slot decides whether a stroke starts in that slot and shapes it, so the flashes lit at any
+/// moment are a function of the world clock alone and every player sees the same ones. A stroke is
+/// two to six pulses, each a short flicker a little further along a line through the cloud.</para>
+/// </summary>
+internal static class StormLightning
+{
+    /// <summary>The cloud shader's array size: the brightest flashes this frame, the rest dropped.</summary>
+    internal const int MaxFlashes = 8;
+
+    internal const double SlotSeconds = 0.5;
+
+    /// <summary>Longer than any stroke: six pulses at the widest gap plus the longest pulse.</summary>
+    internal const double LongestStrokeSeconds = 1.5;
+
+    /// <summary>The server rolls for a bolt every 25 ms.</summary>
+    internal const double GameTicksPerSecond = 40;
+
+    /// <summary>
+    /// The share of the game's bolt rate drawn as strokes at a rate dial of 100%: heavy thunder rolls
+    /// 0.4 bolts a second per 512-block region, which over a horizon of storm regions flickers
+    /// without rest; 0.4 of it is a stroke every six seconds or so per region.
+    /// </summary>
+    internal const float VisualShare = 0.4f;
+
+    /// <summary>A stroke needs at least this much falling rain under it (the game's bolts need its
+    /// rain cloud overlay over 0.15 at the region centre).</summary>
+    internal const float MinRainAmount = 0.1f;
+
+    /// <param name="On">The master switch; off computes nothing and lights nothing.</param>
+    /// <param name="Rate">How often, 1 the default, 0-4.</param>
+    /// <param name="Brightness">How bright a flash is, 1 the default, 0-3.</param>
+    /// <param name="Size">How far a flash spreads through the cloud and how far a stroke travels, 1 the default, 0.25-3.</param>
+    internal readonly record struct Look(bool On, float Rate, float Brightness, float Size)
+    {
+        internal static readonly Look Default = new(true, 1f, 1f, 1f);
+    }
+
+    /// <summary>A region with a thunderstorm and how many strokes a second it throws.</summary>
+    internal readonly record struct Storm(int RegionX, int RegionZ, float StrokesPerSecond, float MinTemperature);
+
+    /// <summary>One stroke's shape, all from its hash.</summary>
+    internal readonly record struct Stroke(double Start, double X, double Z, double DirX, double DirZ,
+        int Pulses, float Gap, float Step, float Radius, float Strength, ulong Seed);
+
+    /// <summary>A lit spot in the cloud: world X and Z, how far it reaches and how bright it is.</summary>
+    internal readonly record struct Flash(double X, double Z, float Radius, float Light);
+
+    /// <summary>Strokes a second for a region from the game's per-tick bolt chance.</summary>
+    internal static float StrokesPerSecond(float ratePerTick, float rateDial) =>
+        Math.Max(0f, ratePerTick) * (float)GameTicksPerSecond * VisualShare * Math.Max(0f, rateDial);
+
+    /// <summary>
+    /// The weather event the game would choose for a region with this climate, by its own weights
+    /// and one draw: its bolt chance per tick and minimum temperature, zero for an event without
+    /// lightning.
+    /// </summary>
+    internal static (float RatePerTick, float MinTemperature) FarEvent(WeatherEventConfig[] configs,
+        float rainfall, float temperature, double draw)
+    {
+        if (configs.Length == 0) return (0f, 0f);
+        int index = FarWeatherPick.Pick(configs, rainfall, temperature, draw);
+        WeatherEventConfig chosen = configs[index];
+        if (chosen.getWeight(rainfall, temperature) <= 0f || chosen.Lightning is not { } lightning)
+            return (0f, 0f);
+        // The game's WeatherEvent.OnBeginUse: LightningRate / 100 per tick.
+        return (lightning.LightningRate / 100f, lightning.MinTemperature);
+    }
+
+    /// <summary>The real weather of a region the client holds, or <c>Known</c> false.</summary>
+    internal readonly record struct RegionEvent(bool Known, float RatePerTick, float MinTemperature);
+
+    /// <summary>
+    /// Every region over <paramref name="field"/> with a thunderstorm. <paramref name="real"/> gives
+    /// the game's own event where the client holds the region; elsewhere the far draw at the
+    /// region's centre cell decides. Regions whose centre is off the field are skipped.
+    /// </summary>
+    internal static void FindStorms(FarRainTable.Result field, int regionSize, int seed, double totalHours,
+        WeatherEventConfig[]? configs, Func<int, int, RegionEvent> real, float rateDial, List<Storm> into)
+    {
+        into.Clear();
+        if (regionSize <= 0 || rateDial <= 0f) return;
+        FarRainTable.Grid grid = field.Grid;
+        int firstX = FloorDiv(grid.OriginTileX * FarRainTable.TileBlocks, regionSize);
+        int firstZ = FloorDiv(grid.OriginTileZ * FarRainTable.TileBlocks, regionSize);
+        int lastX = FloorDiv((grid.OriginTileX + grid.Width) * FarRainTable.TileBlocks - 1, regionSize);
+        int lastZ = FloorDiv((grid.OriginTileZ + grid.Width) * FarRainTable.TileBlocks - 1, regionSize);
+        for (int rz = firstZ; rz <= lastZ; rz++)
+        {
+            for (int rx = firstX; rx <= lastX; rx++)
+            {
+                float rate, minTemperature;
+                RegionEvent held = real(rx, rz);
+                if (held.Known)
+                {
+                    rate = held.RatePerTick;
+                    minTemperature = held.MinTemperature;
+                }
+                else
+                {
+                    if (configs == null) continue;
+                    double centreX = (rx + 0.5) * regionSize, centreZ = (rz + 0.5) * regionSize;
+                    if (!field.TryAt(centreX, centreZ, out FarRainTable.Cell cell, out _)) continue;
+                    long epoch = FarWeatherPick.Epoch(seed, rx, rz, totalHours);
+                    (rate, minTemperature) = FarEvent(configs, cell.Rainfall, cell.Temperature,
+                        FarWeatherPick.EventDraw(seed, rx, rz, epoch));
+                }
+                float perSecond = StrokesPerSecond(rate, rateDial);
+                if (perSecond > 0f) into.Add(new Storm(rx, rz, perSecond, minTemperature));
+            }
+        }
+    }
+
+    /// <summary>Whether a stroke starts in this region and slot, and its shape.</summary>
+    internal static bool TryStroke(int seed, int regionX, int regionZ, long slot, int regionSize,
+        float strokesPerSecond, float size, out Stroke stroke)
+    {
+        stroke = default;
+        if (strokesPerSecond <= 0f || regionSize <= 0) return false;
+        ulong h = Hash(seed, regionX, regionZ, slot);
+        double chance = 1.0 - Math.Exp(-strokesPerSecond * SlotSeconds);
+        if (Unit(h, 0) >= chance) return false;
+        size = Math.Clamp(size, 0.25f, 3f);
+        double angle = Unit(h, 4) * 2.0 * Math.PI;
+        stroke = new Stroke(
+            Start: slot * SlotSeconds + Unit(h, 1) * SlotSeconds,
+            X: (regionX + Unit(h, 2)) * regionSize,
+            Z: (regionZ + Unit(h, 3)) * regionSize,
+            DirX: Math.Cos(angle), DirZ: Math.Sin(angle),
+            Pulses: 2 + (int)(Unit(h, 5) * 5),
+            Gap: 0.07f + 0.15f * (float)Unit(h, 6),
+            Step: (60f + 100f * (float)Unit(h, 7)) * size,
+            Radius: (110f + 110f * (float)Unit(h, 8)) * size,
+            Strength: 0.6f + 0.6f * (float)Unit(h, 9),
+            Seed: h);
+        return true;
+    }
+
+    /// <summary>How long pulse <paramref name="k"/> of a stroke lasts, 0.06-0.16 s.</summary>
+    internal static double PulseSeconds(in Stroke stroke, int k) => 0.06 + 0.1 * Unit(stroke.Seed, 20 + k);
+
+    /// <summary>
+    /// Pulse <paramref name="k"/>'s light at <paramref name="now"/>, 0 outside it: a 15 ms rise, a
+    /// quadratic fade, each pulse its own strength.
+    /// </summary>
+    internal static float PulseLight(in Stroke stroke, double now, int k)
+    {
+        double t = now - (stroke.Start + k * stroke.Gap);
+        double length = PulseSeconds(stroke, k);
+        if (t < 0 || t > length) return 0f;
+        double rise = Math.Min(1.0, t / 0.015);
+        double fade = 1.0 - t / length;
+        double flicker = 0.55 + 0.45 * Unit(stroke.Seed, 40 + k);
+        return (float)(stroke.Strength * rise * fade * fade * flicker);
+    }
+
+    /// <summary>Where pulse <paramref name="k"/> lights: a step further along the stroke, a little to the side.</summary>
+    internal static (double X, double Z) PulseAt(in Stroke stroke, int k)
+    {
+        double along = stroke.Step * k;
+        double side = (Unit(stroke.Seed, 60 + k) - 0.5) * stroke.Step * 0.8;
+        return (stroke.X + stroke.DirX * along - stroke.DirZ * side,
+                stroke.Z + stroke.DirZ * along + stroke.DirX * side);
+    }
+
+    /// <summary>
+    /// The flashes lit at <paramref name="now"/>, brightest first, at most <see cref="MaxFlashes"/>.
+    /// <paramref name="canStrike"/> says whether a stroke may start at a block for a storm's minimum
+    /// temperature; <paramref name="extra"/> strokes (the test command) light whatever the weather.
+    /// <paramref name="lightScale"/> is brightness times the daylight fade.
+    /// </summary>
+    internal static int Collect(IReadOnlyList<Storm> storms, IReadOnlyList<Stroke> extra, double now, int seed,
+        int regionSize, Look look, float lightScale, Func<double, double, float, bool> canStrike, Span<Flash> into)
+    {
+        int count = 0;
+        if (!look.On || lightScale <= 0f || into.Length == 0) return 0;
+        long firstSlot = (long)Math.Floor((now - LongestStrokeSeconds) / SlotSeconds);
+        long lastSlot = (long)Math.Floor(now / SlotSeconds);
+        for (int s = 0; s < storms.Count; s++)
+        {
+            Storm storm = storms[s];
+            for (long slot = firstSlot; slot <= lastSlot; slot++)
+            {
+                if (!TryStroke(seed, storm.RegionX, storm.RegionZ, slot, regionSize, storm.StrokesPerSecond,
+                        look.Size, out Stroke stroke))
+                    continue;
+                if (stroke.Start > now || now - stroke.Start > LongestStrokeSeconds) continue;
+                if (!canStrike(stroke.X, stroke.Z, storm.MinTemperature)) continue;
+                count = AddPulses(stroke, now, lightScale, into, count);
+            }
+        }
+        for (int i = 0; i < extra.Count; i++) count = AddPulses(extra[i], now, lightScale, into, count);
+        return count;
+    }
+
+    static int AddPulses(in Stroke stroke, double now, float lightScale, Span<Flash> into, int count)
+    {
+        for (int k = 0; k < stroke.Pulses; k++)
+        {
+            float light = PulseLight(stroke, now, k) * lightScale;
+            if (light <= 0.002f) continue;
+            (double x, double z) = PulseAt(stroke, k);
+            count = Keep(into, count, new Flash(x, z, stroke.Radius, light));
+        }
+        return count;
+    }
+
+    /// <summary>Keeps the brightest: fills, then replaces the dimmest when a brighter one comes.</summary>
+    static int Keep(Span<Flash> into, int count, Flash flash)
+    {
+        if (count < into.Length)
+        {
+            into[count] = flash;
+            return count + 1;
+        }
+        int dimmest = 0;
+        for (int i = 1; i < into.Length; i++)
+            if (into[i].Light < into[dimmest].Light) dimmest = i;
+        if (flash.Light > into[dimmest].Light) into[dimmest] = flash;
+        return count;
+    }
+
+    /// <summary>
+    /// How much of a flash shows by daylight: all of it at night, a quarter in full day. The game
+    /// flashes only below a daylight of 0.55; in-cloud light is still faintly seen by day.
+    /// </summary>
+    internal static float DaylightFade(float dayLight)
+    {
+        float t = Math.Clamp((dayLight - 0.2f) / 0.6f, 0f, 1f);
+        return 1f - 0.75f * t * t * (3f - 2f * t);
+    }
+
+    /// <summary>
+    /// The world clock in real seconds: the calendar's hours over its speed, the same on every
+    /// client the server keeps in step.
+    /// </summary>
+    internal static double ClockSeconds(double totalHours, float speedOfTime, float speedMultiplier) =>
+        totalHours * 3600.0 / Math.Max(0.001, (double)speedOfTime * Math.Max(0.001f, speedMultiplier));
+
+    static int FloorDiv(int a, int b) => (int)Math.Floor((double)a / b);
+
+    static double Unit(ulong h, int index) => (Mix(h + (ulong)index * 0x9E3779B97F4A7C15UL) >> 11) * (1.0 / (1UL << 53));
+
+    static ulong Hash(int seed, int regionX, int regionZ, long slot)
+    {
+        ulong h = (ulong)(uint)seed * 0xD1B54A32D192ED03UL;
+        h = Mix(h ^ (uint)regionX);
+        h = Mix(h ^ ((ulong)(uint)regionZ << 1));
+        return Mix(h ^ (ulong)slot);
+    }
+
+    static ulong Mix(ulong z)
+    {
+        z += 0x9E3779B97F4A7C15UL;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
+        return z ^ (z >> 31);
+    }
+}

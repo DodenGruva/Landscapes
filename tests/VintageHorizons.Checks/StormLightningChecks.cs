@@ -1,0 +1,235 @@
+using Vintagestory.API.MathTools;
+using Vintagestory.GameContent;
+using VintageHorizons.Render;
+
+namespace VintageHorizons.Checks;
+
+/// <summary>
+/// Distant lightning (dev.82): the cloud shader rewrite against the game's own cloudmap.fsh, the
+/// thunderstorm draw by the game's weights, and strokes that are a pure function of the clock.
+/// </summary>
+public static class StormLightningChecks
+{
+    public static void Run(Check c)
+    {
+        ShaderRewrite(c);
+        EventDraw(c);
+        Strokes(c);
+        Collecting(c);
+        Storms(c);
+        Settings(c);
+    }
+
+    static void ShaderRewrite(Check c)
+    {
+        string path = Path.Combine(GameAssemblies.GamePath, "assets", "game", "shaders", "cloudmap.fsh");
+        if (!File.Exists(path))
+        {
+            c.True(false, "the game's cloudmap.fsh is present to check the rewrite against: " + path);
+            return;
+        }
+        string game = File.ReadAllText(path);
+        c.True(CloudLightningShaderPatcher.TryPatch(game, out string patched, out string reason),
+            "the game's cloud colour pass takes the flashes" + (reason.Length > 0 ? ": " + reason : ""));
+        c.False(CloudLightningShaderPatcher.TryPatch(patched, out _, out _), "a changed source is never changed twice");
+
+        int main = patched.IndexOf("void main()", StringComparison.Ordinal);
+        int declared = patched.IndexOf("uniform int vhFlashCount;", StringComparison.Ordinal);
+        int function = patched.IndexOf("vec3 vhFlashLight(vec3 tile)", StringComparison.Ordinal);
+        int anchor = patched.IndexOf(CloudLightningShaderPatcher.LightAnchor, StringComparison.Ordinal);
+        int applied = patched.IndexOf("colour.rgb += vhFlashLight(tilePosition);", StringComparison.Ordinal);
+        int tile = patched.IndexOf("vec3 tilePosition", main, StringComparison.Ordinal);
+        c.True(declared >= 0 && function > declared && main > function,
+            "the uniforms and the light function come before main");
+        c.True(tile > main && anchor > tile && applied > anchor
+                && patched.IndexOf("\n", anchor, StringComparison.Ordinal) < applied,
+            "the light is added inside main, on the line after the game's last colour work, after tilePosition exists");
+        c.Eq(1, Count(patched, "vhFlashLight(tilePosition)"), "the light is added once");
+        c.Eq(1, Count(patched, CloudLightningShaderPatcher.LightAnchor), "the anchor line is kept, once");
+        c.Eq(Count(patched, "{"), Count(patched, "}"), "braces still balance");
+        c.Eq(Count(patched, "("), Count(patched, ")"), "parentheses still balance");
+        c.True(patched.Contains($"uniform vec4 vhFlashes[{StormLightning.MaxFlashes}];", StringComparison.Ordinal),
+            "the array holds as many flashes as the renderer sends");
+        c.Eq(game, patched.Replace(CloudLightningShaderPatcher.Declarations, "")
+                .Replace(CloudLightningShaderPatcher.Application, ""),
+            "nothing of the game's own source changes but the two insertions");
+        c.False(CloudLightningShaderPatcher.TryPatch(game.Replace(CloudLightningShaderPatcher.LightAnchor, ""), out _, out _),
+            "a cloud shader without the anchor is left alone");
+    }
+
+    static int Count(string s, string part)
+    {
+        int n = 0;
+        for (int i = s.IndexOf(part, StringComparison.Ordinal); i >= 0; i = s.IndexOf(part, i + part.Length, StringComparison.Ordinal))
+            n++;
+        return n;
+    }
+
+    static WeatherEventConfig[] GameEvents() =>
+    [
+        // weatherevents/*.json, in the game's load order.
+        new WeatherEventConfig
+        {
+            Code = "heavythunder", Weight = 1, WeightFunction = EnumChanceFunction.TestRainTemp, MinTemp = 12, MinRain = 0.3f,
+            Lightning = new LightningConfig { MinTemperature = 12, LightningRate = 1 }
+        },
+        new WeatherEventConfig { Code = "largehail", Weight = 0.2f, WeightFunction = EnumChanceFunction.TestRainTemp, MinTemp = 18, MinRain = 0.3f },
+        new WeatherEventConfig
+        {
+            Code = "lightthunder", Weight = 1, WeightFunction = EnumChanceFunction.TestRainTemp, MinTemp = 12, MinRain = 0.2f,
+            Lightning = new LightningConfig { MinTemperature = 12, LightningRate = 0.5f }
+        },
+        new WeatherEventConfig { Code = "noevent", Weight = 5 },
+        new WeatherEventConfig { Code = "smallhail", Weight = 0.2f },
+    ];
+
+    static void EventDraw(Check c)
+    {
+        WeatherEventConfig[] events = GameEvents();
+        int coldThunder = 0, warmHeavy = 0, warmLight = 0;
+        const int draws = 20000;
+        for (int i = 0; i < draws; i++)
+        {
+            double draw = (i + 0.5) / draws;
+            if (StormLightning.FarEvent(events, 0.9f, 5f, draw).RatePerTick > 0f) coldThunder++;
+            (float rate, float min) = StormLightning.FarEvent(events, 0.9f, 25f, draw);
+            if (rate == 0.01f && min == 12f) warmHeavy++;
+            if (rate == 0.005f && min == 12f) warmLight++;
+        }
+        c.Eq(0, coldThunder, "below the game's 12 degrees no thunderstorm is ever drawn");
+        // Weights at rain 0.9 and 25 degrees: heavy 0.6, large hail 0.2 * 0.6, light 0.7, none 5, small hail 0.2.
+        double sum = 0.6 + 0.12 + 0.7 + 5 + 0.2;
+        c.Near(0.6 / sum, warmHeavy / (double)draws, 0.002, "heavy thunder takes its share of the game's weights");
+        c.Near(0.7 / sum, warmLight / (double)draws, 0.002, "light thunder takes its share of the game's weights");
+        c.Eq(0f, StormLightning.FarEvent([], 1f, 30f, 0.5).RatePerTick, "no event configs, no thunder");
+        c.Near(0.01 * 40 * 0.4, StormLightning.StrokesPerSecond(0.01f, 1f), 1e-6,
+            "heavy thunder's bolt chance a tick becomes 0.16 strokes a second at the default rate");
+        c.Eq(0f, StormLightning.StrokesPerSecond(0.01f, 0f), "rate 0 throws nothing");
+    }
+
+    static void Strokes(Check c)
+    {
+        const int seed = 12345, size = 512;
+        int hits = 0, outside = 0, tooLong = 0, badPulses = 0, differ = 0;
+        const int slots = 40000;
+        const float rate = 0.16f;
+        for (long slot = 0; slot < slots; slot++)
+        {
+            if (!StormLightning.TryStroke(seed, 3, -7, slot, size, rate, 1f, out var s)) continue;
+            hits++;
+            if (s.X < 3 * size || s.X >= 4 * size || s.Z < -7 * size || s.Z >= -6 * size) outside++;
+            if (s.Start < slot * StormLightning.SlotSeconds || s.Start >= (slot + 1) * StormLightning.SlotSeconds) outside++;
+            if (s.Pulses is < 2 or > 6) badPulses++;
+            double end = 0;
+            for (int k = 0; k < s.Pulses; k++)
+                end = Math.Max(end, k * s.Gap + StormLightning.PulseSeconds(s, k));
+            if (end > StormLightning.LongestStrokeSeconds) tooLong++;
+            StormLightning.TryStroke(seed, 3, -7, slot, size, rate, 1f, out var again);
+            if (again != s) differ++;
+        }
+        c.Near(1 - Math.Exp(-rate * StormLightning.SlotSeconds), hits / (double)slots, 0.006,
+            "strokes start as often as the rate says");
+        c.Eq(0, outside, "a stroke starts inside its region and its slot");
+        c.Eq(0, badPulses, "two to six pulses");
+        c.Eq(0, tooLong, "no stroke outlasts the look-back window");
+        c.Eq(0, differ, "the same clock gives the same stroke: every player sees the same lightning");
+
+        long first = -1;
+        for (long slot = 0; first < 0; slot++)
+            if (StormLightning.TryStroke(seed, 0, 0, slot, size, 1f, 1f, out _)) first = slot;
+        StormLightning.TryStroke(seed, 0, 0, first, size, 1f, 1f, out var stroke);
+        c.Eq(0f, StormLightning.PulseLight(stroke, stroke.Start - 0.01, 0), "dark before the stroke");
+        c.True(StormLightning.PulseLight(stroke, stroke.Start + 0.02, 0) > 0.2f, "bright just after it starts");
+        c.Eq(0f, StormLightning.PulseLight(stroke, stroke.Start + StormLightning.PulseSeconds(stroke, 0) + 0.001, 0),
+            "dark again after the pulse");
+        (double x1, double z1) = StormLightning.PulseAt(stroke, 0);
+        (double x3, double z3) = StormLightning.PulseAt(stroke, 1);
+        double along = (x3 - x1) * stroke.DirX + (z3 - z1) * stroke.DirZ;
+        c.True(along > 0.4 * stroke.Step, "each pulse lights further along the stroke");
+        c.True(StormLightning.TryStroke(seed, 0, 0, first, size, 1f, 2f, out var big) && big.Radius > stroke.Radius * 1.9f,
+            "Flash size widens the flash");
+
+        c.Near(1f, StormLightning.DaylightFade(0f), 1e-6, "all of a flash shows at night");
+        c.Near(0.25f, StormLightning.DaylightFade(1f), 1e-6, "a quarter of it by full day");
+        c.Near(60.0, StormLightning.ClockSeconds(1.0, 60f, 1f), 1e-9, "an hour of game time is a real minute at the default speed");
+    }
+
+    static void Collecting(Check c)
+    {
+        var look = StormLightning.Look.Default;
+        var flashes = new StormLightning.Flash[StormLightning.MaxFlashes];
+        var storms = new List<StormLightning.Storm> { new(0, 0, 4f, 12f) };
+        int lit = 0, dry = 0;
+        for (double t = 100; t < 160; t += 0.03)
+        {
+            lit += StormLightning.Collect(storms, [], t, 7, 512, look, 1f, (_, _, _) => true, flashes) > 0 ? 1 : 0;
+            dry += StormLightning.Collect(storms, [], t, 7, 512, look, 1f, (_, _, _) => false, flashes);
+        }
+        c.True(lit > 50, "a busy storm lights flashes over a minute");
+        c.Eq(0, dry, "no flash where it is not raining warm enough");
+        c.Eq(0, StormLightning.Collect(storms, [], 120, 7, 512, look with { On = false }, 1f, (_, _, _) => true, flashes),
+            "off lights nothing");
+
+        var many = new List<StormLightning.Stroke>();
+        for (int i = 0; i < 20; i++)
+            many.Add(new StormLightning.Stroke(10.0, i * 100, 0, 1, 0, 1, 0.1f, 100, 150, 0.1f + i * 0.05f, (ulong)i));
+        int count = StormLightning.Collect([], many, 10.02, 7, 512, look, 1f, (_, _, _) => false, flashes);
+        c.Eq(StormLightning.MaxFlashes, count, "at most the shader's eight");
+        float dimmestKept = flashes.Take(count).Min(f => f.Light);
+        float brightestDropped = 0f;
+        foreach (var s in many)
+        {
+            float light = StormLightning.PulseLight(s, 10.02, 0);
+            if (!flashes.Take(count).Any(f => Math.Abs(f.X - s.X) < 1e-6)) brightestDropped = Math.Max(brightestDropped, light);
+        }
+        c.True(dimmestKept >= brightestDropped, "the brightest are kept; test strokes light whatever the weather");
+    }
+
+    static void Storms(Check c)
+    {
+        // A 4 x 4 region square of 50-block cells (2048 blocks), warm and wet everywhere.
+        var grid = new FarRainTable.Grid(41, 0, 0);
+        var cells = new FarRainTable.Cell[41 * 41];
+        for (int i = 0; i < cells.Length; i++)
+            cells[i] = new FarRainTable.Cell(0.5f, 1f, 110, FarRainTable.HeightSource.SeaLevel,
+                FarRainTable.ClimateSource.ClimateField, EnumPrecipitationType.Rain, false, 25f, 0.9f);
+        var field = new FarRainTable.Result(grid, 1, 1000, 2, default, cells, new byte[cells.Length * 2], 0, 0,
+            System.Diagnostics.Stopwatch.GetTimestamp());
+        var found = new List<StormLightning.Storm>();
+        StormLightning.FindStorms(field, 512, 99, 1000.0, GameEvents(),
+            (x, z) => x == 1 && z == 1 ? new StormLightning.RegionEvent(true, 0.01f, 12f)
+                : x == 2 && z == 2 ? new StormLightning.RegionEvent(true, 0f, 0f) : default,
+            1f, found);
+        c.True(found.Any(s => s.RegionX == 1 && s.RegionZ == 1 && Math.Abs(s.StrokesPerSecond - 0.16f) < 1e-5),
+            "a region the client holds uses the game's own thunderstorm");
+        c.False(found.Any(s => s.RegionX == 2 && s.RegionZ == 2), "a held region without one has none, whatever the far draw");
+        c.True(found.All(s => s.RegionX is >= 0 and <= 4 && s.RegionZ is >= 0 and <= 4), "only regions over the field");
+
+        int far = 0;
+        for (int hours = 0; hours < 7500; hours += 8)
+        {
+            StormLightning.FindStorms(field, 512, 99, hours, GameEvents(), (_, _) => default, 1f, found);
+            far += found.Count;
+        }
+        c.True(far > 0, "far regions draw thunderstorms from their climate as time goes on");
+        StormLightning.FindStorms(field, 512, 99, 1000.0, null, (_, _) => default, 1f, found);
+        c.Eq(0, found.Count, "without the game's event list, far regions stay quiet");
+    }
+
+    static void Settings(Check c)
+    {
+        CloudLook look = CloudLook.Default with { LightningRate = 9f, LightningBrightness = -1f, LightningSize = 0f, Lightning = false };
+        CloudLook normal = look.Normalize();
+        c.True(normal.LightningRate == 4f && normal.LightningBrightness == 0f && normal.LightningSize == 0.25f && !normal.Lightning,
+            "the lightning dials are clamped and the switch kept");
+        c.True(look.WithCloudDefaults().LightningRate == 9f && !look.WithCloudDefaults().Lightning,
+            "Clouds' Defaults leaves lightning alone");
+        CloudLook reset = (look with { ShadowDepth = 0.1f }).WithLightningDefaults();
+        c.True(reset.Lightning && reset.LightningRate == 1f && reset.LightningSize == 1f && reset.ShadowDepth == 0.1f,
+            "Lightning's Defaults resets only lightning");
+        c.True(CloudLook.Default.Lightning, "distant lightning is on by default");
+        var legacy = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>("{}")!;
+        c.True(legacy.DistantLightning && legacy.LightningRate == 1f && legacy.LightningBrightness == 1f
+            && legacy.LightningSize == 1f, "existing configs get lightning on at its defaults");
+    }
+}

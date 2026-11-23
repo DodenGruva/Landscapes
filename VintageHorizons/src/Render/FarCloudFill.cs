@@ -944,6 +944,17 @@ internal static class FarWeatherPick
         return Unit(Hash(seed, gx, gz, epoch, 2));
     }
 
+    /// <summary>
+    /// The weather-event draw for a region's group in an epoch (dev.82: thunderstorms for distant
+    /// lightning), in [0, 1). Like <see cref="Draw"/>, one per group of nine, as the game's region
+    /// rand is shared by the group; its own salt so events do not follow patterns.
+    /// </summary>
+    internal static double EventDraw(int seed, int regionX, int regionZ, long epoch)
+    {
+        (int gx, int gz) = Group(regionX, regionZ);
+        return Unit(Hash(seed, gx, gz, epoch, 3));
+    }
+
     static double Unit(ulong h) => (h >> 11) * (1.0 / (1UL << 53));
 
     static ulong Hash(int seed, int a, int b, long c, int salt)

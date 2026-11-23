@@ -269,7 +269,8 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     const int PlantsGroup = 4;
     const int CloudsGroup = 5;
     const int HazeGroup = 6;
-    static readonly string[] DeveloperGroupNames = { "Anti-aliasing", "Farseer look", "Seam fog", "Seam band", "Plants", "Clouds", "Haze" };
+    const int LightningGroup = 7;
+    static readonly string[] DeveloperGroupNames = { "Anti-aliasing", "Farseer look", "Seam fog", "Seam band", "Plants", "Clouds", "Haze", "Lightning" };
 
     // The anti-aliasing rows: where each slider starts, how wide it is, and the row pitch.
     const double DialSliderX = VintageHorizonsConfigLayout.DialSliderX;
@@ -883,6 +884,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         "plants" or "plant" or "leaves" => DeveloperTab,
         "clouds" or "cloud" => DeveloperTab,
         "haze" => DeveloperTab,
+        "lightning" => DeveloperTab,
         "generate" => GenerateTab,
         "developer" or "dev" or "antialiasing" or "anti-aliasing" or "aa" => DeveloperTab,
         _ => null,
@@ -894,6 +896,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         "plants" or "plant" or "leaves" => PlantsGroup,
         "clouds" or "cloud" => CloudsGroup,
         "haze" => HazeGroup,
+        "lightning" => LightningGroup,
         "antialiasing" or "anti-aliasing" or "aa" => AntiAliasingGroup,
         _ => null,
     };
@@ -1181,6 +1184,57 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         }
     }
 
+    const string LightningTip =
+        "Flashes that roll through distant storm clouds and light them from inside, where the game has a "
+        + "thunderstorm: warm, heavy rain. Best at dusk and at night; faint by day. Off computes and lights "
+        + "nothing. Needs Far Clouds. (.dlclouds lightning on|off; .dlclouds lightning test lights one ahead)";
+
+    /// <summary>Developer > Lightning (dev.82): how often, how bright and how big the flashes are.</summary>
+    static readonly CloudDial[] LightningDials =
+    {
+        new("lightning-rate", "Lightning rate",
+            "How often strokes come in a thunderstorm, as a share of the default. The default is a stroke "
+            + "every few seconds for each 512-block stretch of heavy storm. (.dlclouds lightningrate)",
+            400, look => look.LightningRate, (look, v) => look with { LightningRate = v }),
+        new("lightning-brightness", "Flash brightness",
+            "How bright a flash lights its cloud. (.dlclouds lightningbrightness)",
+            300, look => look.LightningBrightness, (look, v) => look with { LightningBrightness = v }),
+        new("lightning-size", "Flash size",
+            "How far a flash spreads through the cloud, and how far a stroke rolls from one pulse to the "
+            + "next. (.dlclouds lightningsize)",
+            300, look => look.LightningSize, (look, v) => look with { LightningSize = v }, Min: 25),
+    };
+
+    void ComposeLightningDials(GuiComposer composer)
+    {
+        double y = VintageHorizonsConfigLayout.DialRowsY;
+        AddToggle(composer, 0, y, "distant-lightning", "Distant lightning", "", LightningTip, on =>
+        {
+            pendingCloudLook = pendingCloudLook with { Lightning = on };
+            clouds.PreviewLook(pendingCloudLook);
+        });
+        y += RowHeight + 18;
+        foreach (CloudDial dial in LightningDials)
+        {
+            composer.AddStaticText(dial.Title, CairoFont.WhiteSmallishText(),
+                ElementBounds.Fixed(Margin, Y(y + 3), DialSliderX - Margin - 12, 26));
+            AddTip(composer, dial.Tip, CairoFont.WhiteSmallText(), 380,
+                ElementBounds.Fixed(Margin, Y(y - 2), DialSliderX - Margin - 12, 34), $"tip-{dial.Key}");
+            composer.AddSlider(value => OnCloudDialChanged(dial, value),
+                ElementBounds.Fixed(DialSliderX, Y(y), DialSliderWidth, 30), dial.Key);
+            composer.AddDynamicText(CloudDialLabel(dial), CairoFont.WhiteSmallText(),
+                ElementBounds.Fixed(DialSliderX + DialSliderWidth + 15, Y(y + 4), 110, 22), $"{dial.Key}-label");
+            y += DialRowHeight;
+        }
+    }
+
+    void SetLightningValues()
+    {
+        if (!ShowingGroup(LightningGroup)) return;
+        activeComposer!.GetSwitch("distant-lightning").On = pendingCloudLook.Lightning;
+        SetDialValues(LightningDials);
+    }
+
     void SetHazeValues()
     {
         if (!ShowingGroup(HazeGroup)) return;
@@ -1318,7 +1372,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     {
         pendingCloudLook = dial.Write(pendingCloudLook, Math.Clamp(percent, dial.Min, dial.Max) / 100f).Normalize();
         clouds.PreviewLook(pendingCloudLook);
-        if (ShowingGroup(CloudsGroup) || ShowingGroup(HazeGroup))
+        if (ShowingGroup(CloudsGroup) || ShowingGroup(HazeGroup) || ShowingGroup(LightningGroup))
             activeComposer!.GetDynamicText($"{dial.Key}-label").SetNewText(CloudDialLabel(dial), false, true, false);
         return true;
     }
@@ -1644,6 +1698,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         else if (developerGroup == PlantsGroup) ComposePlantDials(composer);
         else if (developerGroup == CloudsGroup) ComposeCloudSwitches(composer);
         else if (developerGroup == HazeGroup) ComposeHazeDials(composer);
+        else if (developerGroup == LightningGroup) ComposeLightningDials(composer);
         else ComposeSilhouetteDials(composer, developerGroup == SeamFogGroup);
     }
 
@@ -1826,6 +1881,11 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         if (developerGroup == HazeGroup)
         {
             SetHazeValues();
+            return;
+        }
+        if (developerGroup == LightningGroup)
+        {
+            SetLightningValues();
             return;
         }
         if (developerGroup == AntiAliasingGroup)
@@ -2585,6 +2645,14 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             pendingCloudLook = pendingCloudLook.WithHazeDefaults();
             clouds.PreviewLook(pendingCloudLook);
             SetHazeValues();
+            return true;
+        }
+
+        if (shownTab == DeveloperTab && developerGroup == LightningGroup)
+        {
+            pendingCloudLook = pendingCloudLook.WithLightningDefaults();
+            clouds.PreviewLook(pendingCloudLook);
+            SetLightningValues();
             return true;
         }
 

@@ -349,6 +349,15 @@ public class VintageHorizonsConfig
     public float HailGround = Render.CloudLook.DefaultHailGround;
 
     /// <summary>
+    /// Distant lightning (dev.82): flashes rolling through storm clouds, on Developer > Lightning and
+    /// `.dlclouds lightning on|off|rate|brightness|size|test` (<see cref="Render.CloudLook"/>). Needs Far Clouds.
+    /// </summary>
+    public bool DistantLightning = Render.CloudLook.Default.Lightning;
+    public float LightningRate = Render.CloudLook.Default.LightningRate;
+    public float LightningBrightness = Render.CloudLook.Default.LightningBrightness;
+    public float LightningSize = Render.CloudLook.Default.LightningSize;
+
+    /// <summary>
     /// The settings window shows its Developer tab, with every tuning dial. Off by default
     /// (owner, 2026-10-19); the dials' values stay in force whether or not it is shown.
     /// </summary>
@@ -480,7 +489,8 @@ public partial class VintageHorizonsModSystem : ModSystem
         + " " + (renderer?.RainShaftsStatus ?? "rain shafts: no terrain renderer")
         + "; " + (renderer?.TerrainShadowStatus ?? "terrain shadows: no terrain renderer")
         + (renderer == null ? "" : ", " + renderer.VanillaShadowStatus)
-        + "; " + (renderer?.WeatherGroundStatus() ?? "ground under weather: no terrain renderer") + ".";
+        + "; " + (renderer?.WeatherGroundStatus() ?? "ground under weather: no terrain renderer")
+        + "; " + (renderer?.LightningStatus ?? "distant lightning: no terrain renderer") + ".";
 
     /// <summary>Compare the actual inputs to vanilla's local particles with the published rain cell.</summary>
     string RainHereStatus()
@@ -4167,7 +4177,8 @@ public partial class VintageHorizonsModSystem : ModSystem
         config.FarCloudsRainTone, config.FarCloudsRainDensity, config.FarCloudsRainClouds, config.TerrainShadows,
         config.SmallTerrainShadows, config.HazeStrength, config.HazeDistanceKm,
         config.FarCloudsStormCoverage, config.FarCloudsStormThickness, config.FarCloudsStormDarkening,
-        config.WetGround, config.SnowGround, config.HailGround).Normalize();
+        config.WetGround, config.SnowGround, config.HailGround,
+        config.DistantLightning, config.LightningRate, config.LightningBrightness, config.LightningSize).Normalize();
 
     /// <summary>Puts a cloud look in force at once, without saving it: the dials preview with this.</summary>
     void ApplyCloudLook(CloudLook look)
@@ -4186,6 +4197,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         renderer.WetGroundDarkening = look.WetGround;
         renderer.SnowGroundLightening = look.SnowGround;
         renderer.HailGroundLightening = look.HailGround;
+        renderer.LightningLook = look.LightningLook;
     }
 
     /// <summary>Applies a cloud look and saves it: the dials' Save and the `.dlclouds` numbers.</summary>
@@ -4208,6 +4220,10 @@ public partial class VintageHorizonsModSystem : ModSystem
         config.WetGround = look.WetGround;
         config.SnowGround = look.SnowGround;
         config.HailGround = look.HailGround;
+        config.DistantLightning = look.Lightning;
+        config.LightningRate = look.LightningRate;
+        config.LightningBrightness = look.LightningBrightness;
+        config.LightningSize = look.LightningSize;
         SaveConfig();
     }
 
@@ -5135,7 +5151,9 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "only) | haze 0-1 (distance haze at the horizon; 0 off) "
                 + "| hazedistance 0.5-16 (kilometres past vanilla to two thirds of it) | wetground 0-1 (rain darkens "
                 + "distant ground under it; 0 off) | snowground 0-1 (snow lightens it) | hailground 0-1 (hail lightens "
-                + "it, a little blue).")
+                + "it, a little blue) | lightning on|off|test (flashes rolling through storm clouds; test lights one "
+                + "ahead whatever the weather) | lightningrate 0-4 | lightningbrightness 0-3 | lightningsize 0.25-3 "
+                + "| lightningtest <blocks> (a test stroke that far ahead).")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("value"),
                       capi.ChatCommands.Parsers.OptionalWord("fill"))
             .HandleWith(args =>
@@ -5179,6 +5197,44 @@ public partial class VintageHorizonsModSystem : ModSystem
                     string dials = "[Landscapes] " + CloudLookText(ConfiguredCloudLook()) + ". Saved.";
                     Mod.Logger.Notification(dials);
                     return TextCommandResult.Success(dials);
+                }
+
+                if (value is "lightning" or "lightningrate" or "lightningbrightness" or "lightningsize" or "lightningtest")
+                {
+                    string word = args.Parsers[1].IsMissing ? "" : ((string)args[1]).ToLowerInvariant();
+                    if (renderer == null)
+                        return TextCommandResult.Success("[Landscapes] the distant-terrain renderer did not start; the client log says why.");
+                    if (value == "lightningtest" || (value == "lightning" && word == "test"))
+                    {
+                        float blocks = 1500f;
+                        if (value == "lightningtest" && word != "" && !TryParseSetting(word, out blocks))
+                            return TextCommandResult.Success("[Landscapes] use a distance in blocks, as in .dlclouds lightningtest 2500.");
+                        string test = "[Landscapes] lightning test: "
+                            + renderer.AddLightningTest(Math.Clamp(blocks, 50f, FarClouds.MaxReachBlocks)) + ".";
+                        Mod.Logger.Notification(test);
+                        return TextCommandResult.Success(test);
+                    }
+                    CloudLook look = ConfiguredCloudLook();
+                    if (value == "lightning" && word is "on" or "off")
+                        look = look with { Lightning = word == "on" };
+                    else if (value != "lightning")
+                    {
+                        if (!TryParseSetting(word, out float dial))
+                            return TextCommandResult.Success("[Landscapes] use a number, as in .dlclouds " + value + " 1.5. Now: "
+                                + renderer.LightningStatus + ".");
+                        look = value switch
+                        {
+                            "lightningrate" => look with { LightningRate = dial },
+                            "lightningbrightness" => look with { LightningBrightness = dial },
+                            _ => look with { LightningSize = dial },
+                        };
+                    }
+                    else if (word != "")
+                        return TextCommandResult.Success("[Landscapes] use .dlclouds lightning on, off or test.");
+                    if (word != "") SaveCloudLook(look);
+                    string lightningReply = "[Landscapes] " + renderer.LightningStatus + (word != "" ? ". Saved." : ".");
+                    Mod.Logger.Notification(lightningReply);
+                    return TextCommandResult.Success(lightningReply);
                 }
 
                 if (value == "shadowsplit")

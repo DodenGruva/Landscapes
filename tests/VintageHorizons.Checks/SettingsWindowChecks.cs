@@ -198,7 +198,7 @@ public static class SettingsWindowChecks
             "Farseer stays Low and the seam fog says Varies, its cost following how much fog is on screen (owner)");
         c.True(dialog.Contains("\"Plant Detail\", \"Low\", PlantDetailTip, OnPlantDetailChanged", StringComparison.Ordinal)
                 && dialog.Contains("else if (developerGroup == PlantsGroup) ComposePlantDials(composer);", StringComparison.Ordinal)
-                && dialog.Contains("\"Seam band\", \"Plants\", \"Clouds\", \"Haze\" }", StringComparison.Ordinal),
+                && dialog.Contains("\"Seam band\", \"Plants\", \"Clouds\", \"Haze\", \"Lightning\" }", StringComparison.Ordinal),
             "Plant Detail is on General and each plant feature under Developer > Plants (owner, 2026-11-03)");
 
         // Owner, 2026-11-17: Far Clouds, its far weather and its shadows are switches under Developer > Clouds,

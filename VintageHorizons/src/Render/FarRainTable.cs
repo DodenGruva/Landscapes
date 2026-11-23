@@ -26,8 +26,12 @@ internal sealed class FarRainTable
         float Temperature, float Rainfall, EnumPrecipitationType Type, float SnowThreshold,
         bool TypeKnown);
 
+    /// <param name="Temperature">The cell's temperature in degrees at its sample height, as the
+    /// game's climate gives it; distant lightning needs a thunderstorm's minimum (dev.82).</param>
+    /// <param name="Rainfall">The cell's climate rainfall, 0-1, which the game's weather events weigh.</param>
     internal readonly record struct Cell(float Amount, float Cloudiness, int Y,
-        HeightSource Height, ClimateSource Climate, EnumPrecipitationType Type, bool TypeKnown)
+        HeightSource Height, ClimateSource Climate, EnumPrecipitationType Type, bool TypeKnown,
+        float Temperature = 0f, float Rainfall = 0f)
     {
         internal PrecipitationCode VisualType => Amount > DropletCutoff ? Type switch
         {
@@ -271,7 +275,8 @@ internal sealed class FarRainTable
 
     internal static Cell CreateCell(Input input, float cloudiness) =>
         new(Precipitation(cloudiness), Math.Clamp(cloudiness, 0f, 1f), input.Y, input.Height, input.Climate,
-            ResolveType(input.Type, input.Temperature, input.SnowThreshold), input.TypeKnown);
+            ResolveType(input.Type, input.Temperature, input.SnowThreshold), input.TypeKnown,
+            input.Temperature, input.Rainfall);
 
     internal static EnumPrecipitationType ResolveType(EnumPrecipitationType type, float temperature, float snowThreshold) =>
         type != EnumPrecipitationType.Auto ? type
