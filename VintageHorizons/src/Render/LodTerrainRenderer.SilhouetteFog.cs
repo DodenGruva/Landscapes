@@ -131,23 +131,6 @@ public partial class LodTerrainRenderer
     public bool SilhouetteFogMemory { get; set; } = true;
 
     /// <summary>
-    /// How far above or below the sampled seam height the strip may rest on the surface a ray
-    /// lands on (0.5.3-dev.72, session test `.dlfog anchor <blocks>`). Where the seam climbs a
-    /// slope steeper than this, the 32-block staircase can rise out of the strip and show through
-    /// the fog as stripes looking along the seam (owner, 2026-11-22); this tries larger reaches.
-    /// </summary>
-    public float SilhouetteFogStripAnchorReach
-    {
-        get => silhouetteFogStripAnchorReach;
-        set => silhouetteFogStripAnchorReach = float.IsFinite(value)
-            ? Math.Clamp(value, MinSilhouetteFogStripAnchorReach, MaxSilhouetteFogStripAnchorReach)
-            : LodSilhouetteFogVolume.StripAnchorReachBlocks;
-    }
-    float silhouetteFogStripAnchorReach = LodSilhouetteFogVolume.StripAnchorReachBlocks;
-    internal const float MinSilhouetteFogStripAnchorReach = 0f;
-    internal const float MaxSilhouetteFogStripAnchorReach = 128f;
-
-    /// <summary>
     /// How much of the memory a pixel keeps each frame: where its own ray was marched this
     /// frame, and where it was filled in from its neighbours. At 300 frames a second 0.9 holds
     /// about ten frames, more than the eight positions distant anti-aliasing nudges through.
@@ -789,8 +772,7 @@ public partial class LodTerrainRenderer
                 maxGround = MathF.Max(maxGround, silhouetteFogResidualLayer.MaxGroundY);
             }
             // The strip may rest up to its anchor reach off the sampled ground.
-            float anchor = SilhouetteFogStripAnchorReach;
-            p.Uniform("fogStripAnchorReach", anchor);
+            float anchor = LodSilhouetteFogVolume.StripAnchorReachBlocks;
             float fieldMinY = minGround - SilhouetteFogFloorDepthBlocks - anchor - globeDrop - 4f;
             // The curtain reaches down to the wall's foot and fades out a little below it.
             if (silhouetteFogCurtain)

@@ -2192,6 +2192,15 @@ public static class SilhouetteChecks
                 && fogFragment.Contains("stepBlocks = min(stepBlocks, max(0.3, (stripRoom + 0.35 * stripDepth) / descent));",
                     StringComparison.Ordinal),
             "the strip rests on the surface each ray lands on, and no step jumps over it");
+        string mockup = Source("..", "scripts", "fog-mockup", "ShippedFog.cs");
+        c.True(fogFragment.Contains("closing = max(closing, (lastStripHeight - stripHeightNow) / (rayDistance - lastStripAt));",
+                    StringComparison.Ordinal)
+                && fogFragment.Contains("float descent = max(0.02, closing);", StringComparison.Ordinal)
+                && !fogFragment.Contains("float descent = max(0.02, -rayDirection.y);", StringComparison.Ordinal)
+                && mockup.Contains("closing = MathF.Max(closing, (lastStripHeight - stripHeightNow) / (rayDistance - lastStripAt));",
+                    StringComparison.Ordinal),
+            "a step onto the strip is limited by how fast the ray closes on it, so looking uphill along a "
+                + "seam it cannot jump over the strip; the mock-up marches the same way");
         c.True(fogFragment.Contains("float signedDistance = field.r", StringComparison.Ordinal)
                 && fogFragment.Contains("weight * cut", StringComparison.Ordinal)
                 && fogFragment.Contains("pow(envelope, 0.75)", StringComparison.Ordinal)
@@ -2365,18 +2374,6 @@ public static class SilhouetteChecks
         c.True(Regex.Matches(upsample, @"uniform\s+\w+\s+(\w+)\s*;").Select(m => m.Groups[1].Value)
                 .All(name => fogPass.Contains("\"" + name + "\"", StringComparison.Ordinal)),
             "every uniform the fog upsample declares is uploaded or bound by the draw");
-        c.True(fogFragment.Contains("uniform float fogStripAnchorReach;", StringComparison.Ordinal)
-                && fogFragment.Contains("-fogStripAnchorReach, fogStripAnchorReach);", StringComparison.Ordinal)
-                && !Regex.IsMatch(fogFragment, @"[^ ]StripAnchorReachBlocks[^ =]")
-                && fogPass.Contains("p.Uniform(\"fogStripAnchorReach\", anchor);", StringComparison.Ordinal)
-                && fogPass.Contains("float anchor = SilhouetteFogStripAnchorReach;", StringComparison.Ordinal)
-                && mod.Contains("renderer.SilhouetteFogStripAnchorReach = blocks;", StringComparison.Ordinal),
-            "the strip's anchor reach is one session value the march and the field's height bounds share, "
-                + "set by `.dlfog anchor`; the shader's constant is only its default");
-        c.True(fogPass.Contains(
-                "float silhouetteFogStripAnchorReach = LodSilhouetteFogVolume.StripAnchorReachBlocks;",
-                StringComparison.Ordinal),
-            "the anchor reach starts at the shader's default");
         c.True(silhouetteFogMemoryShares(), "the memory keeps more where a pixel was filled in than where it was marched");
         static bool silhouetteFogMemoryShares() =>
             LodTerrainRenderer.SilhouetteFogMemoryFilled > LodTerrainRenderer.SilhouetteFogMemoryExact

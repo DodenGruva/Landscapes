@@ -338,6 +338,8 @@ sealed class ShippedFog
             MathF.Max(Scene.SunColour.X, MathF.Max(Scene.SunColour.Y, Scene.SunColour.Z)));
         sunTint = Vector3.Lerp(Vector3.One, sunTint, 0.6f * daylight);
         float previousExtinction = 0f;
+        // How fast the ray closes on the strip's surface, measured over the previous step (0.5.3-dev.73).
+        float lastStripHeight = 0f, lastStripAt = -1f;
         Vector3 litColour = Scene.FogColour * 0.85f;
         int maxSteps = (int)K("MaxFogSteps");
 
@@ -381,10 +383,15 @@ sealed class ShippedFog
                 - Mix(Scene.GroundY, StripGround(Scene.GroundY, landing.Y), landingNow);
             if (outside <= 0f && stripBand <= 0f && (!curtain || stripHeightNow > -d.Floor - 2f))
             {
-                float descent = MathF.Max(0.02f, -rayDirection.Y);
+                float closing = -rayDirection.Y;
+                if (lastStripAt >= 0f && rayDistance > lastStripAt)
+                    closing = MathF.Max(closing, (lastStripHeight - stripHeightNow) / (rayDistance - lastStripAt));
+                float descent = MathF.Max(0.02f, closing);
                 float stripRoom = MathF.Max(0f, stripHeightNow - stripDepth * 1.95f);
                 stepBlocks = MathF.Min(stepBlocks, MathF.Max(0.3f, (stripRoom + 0.35f * stripDepth) / descent));
             }
+            lastStripHeight = stripHeightNow;
+            lastStripAt = rayDistance;
             if (curtain && outside <= 0f && curtainGap <= 0f)
             {
                 float coreGap = MathF.Max(signedDistance - (stripHalfBlocks + K("CurtainLipBlocks")

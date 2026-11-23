@@ -100,9 +100,8 @@ public partial class VintageHorizonsModSystem
             .WithDescription("Seam fog: on, off, or no argument to toggle. Session-only; the "
                 + "Seam fog switch in .dlconfig saves it. memory on/off: the fog's frame-to-frame "
                 + "memory, for comparison. fullres / halfres: diagnostic, march every pixel (about "
-                + "four times the cost) or the usual one ray per 2x2 block. anchor <blocks>: how far "
-                + "the seam strip may rest above or below the seam's sampled height (default 16), a "
-                + "test for stripes on steep slopes. stats: the full report, written to the log.")
+                + "four times the cost) or the usual one ray per 2x2 block. stats: the full report, "
+                + "written to the log.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("action"),
                 capi.ChatCommands.Parsers.OptionalWord("value"))
             .HandleWith(args =>
@@ -130,24 +129,11 @@ public partial class VintageHorizonsModSystem
                     case "halfres":
                         renderer.SilhouetteFogFullResolution = action == "fullres";
                         break;
-                    case "anchor":
-                        if (value != null)
-                        {
-                            if (!float.TryParse(value, System.Globalization.NumberStyles.Float,
-                                    System.Globalization.CultureInfo.InvariantCulture, out float blocks)
-                                || !float.IsFinite(blocks))
-                                return TextCommandResult.Error("[Landscapes] use .dlfog anchor <blocks>, "
-                                    + $"0 to {LodTerrainRenderer.MaxSilhouetteFogStripAnchorReach:0}; "
-                                    + $"{LodSilhouetteFogVolume.StripAnchorReachBlocks:0} is the default");
-                            renderer.SilhouetteFogStripAnchorReach = blocks;
-                        }
-                        break;
                     case "stats":
                         break;
                     default:
                         return TextCommandResult.Error("[Landscapes] use .dlfog, .dlfog on, .dlfog off, "
-                            + ".dlfog memory on|off, .dlfog anchor <blocks>, .dlfog fullres, .dlfog halfres "
-                            + "or .dlfog stats");
+                            + ".dlfog memory on|off, .dlfog fullres, .dlfog halfres or .dlfog stats");
                 }
                 // The full report goes to the log only: a long reply in chat made every later
                 // command freeze the game while the chat laid it out again (owner's dev.70 test).
@@ -189,11 +175,8 @@ public partial class VintageHorizonsModSystem
 
     string DescribeSeamFogShort() => !renderer.SilhouetteFogEnabled
         ? "seam fog off"
-        : "seam fog on, memory " + (renderer.SilhouetteFogMemory ? "on" : "off")
-            + $", strip anchor {renderer.SilhouetteFogStripAnchorReach:0.#} blocks"
-            + (renderer.SilhouetteFogStripAnchorReach == LodSilhouetteFogVolume.StripAnchorReachBlocks
-                ? " (default)" : $" (default {LodSilhouetteFogVolume.StripAnchorReachBlocks:0})")
-            + ", " + (renderer.SilhouetteFogFullResolution ? "full resolution (diagnostic)" : "half resolution");
+        : "seam fog on, memory " + (renderer.SilhouetteFogMemory ? "on" : "off") + ", "
+            + (renderer.SilhouetteFogFullResolution ? "full resolution (diagnostic)" : "half resolution");
 
     string DescribeSeamFog() => !renderer.SilhouetteFogEnabled
         ? "seam fog off: no fog pass is drawn and no fog field is built"
@@ -213,7 +196,6 @@ public partial class VintageHorizonsModSystem
             + (renderer.SilhouetteFogMemory
                 ? ", with its frame-to-frame memory"
                 : ", without its frame-to-frame memory (comparison)")
-            + $"; strip anchor reach {renderer.SilhouetteFogStripAnchorReach:0.#} blocks"
             + "; moved fog "
             + $"dissolves over {renderer.SilhouetteFogFadeSeconds:0.0} s; "
             + renderer.SilhouetteFogFieldSummary
