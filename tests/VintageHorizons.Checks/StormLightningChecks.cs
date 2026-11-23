@@ -26,6 +26,7 @@ public static class StormLightningChecks
         ThunderVariety(c);
         SkyGlow(c);
         Dev87(c);
+        Dev88(c);
     }
 
     static void Dev87(Check c)
@@ -139,9 +140,35 @@ public static class StormLightningChecks
         c.False(LodSteadyFogColour.IsLocal(LodTerrainRenderer.SkyGlowModifierName),
             "distant terrain and the seam fog take the glow too, as they take the night");
         CloudLook look = (CloudLook.Default with { SkyGlow = 7f }).Normalize();
-        c.True(look.SkyGlow == 3f && CloudLook.Default.LightningLook.SkyGlow == 1f, "Sky glow 0-3, on at 100% by default");
+        c.True(look.SkyGlow == 3f && CloudLook.Default.LightningLook.SkyGlow == 1.5f, "Sky glow 0-3, 150% by default (owner)");
         var legacy = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>("{}")!;
-        c.Eq(1f, legacy.LightningSkyGlow, "existing configs get it at its default");
+        c.Eq(1.5f, legacy.LightningSkyGlow, "configs without it get the default");
+    }
+
+    static void Dev88(Check c)
+    {
+        CloudLook d = CloudLook.Default;
+        c.True(d.Lightning && d.LightningRate == 1f && d.LightningBrightness == 2f && d.LightningSize == 1.75f
+                && d.LightningBolts == 0.35f && d.GroundGlow == 3f && d.ThunderVolume == 1f && d.SkyGlow == 1.5f,
+            "the defaults are the owner's settings of 2026-11-23");
+        var look = StormLightning.Look.Default;
+        c.True(look.Brightness == 2f && look.Size == 1.75f && look.GroundGlow == 3f && look.SkyGlow == 1.5f,
+            "the renderer starts from the same defaults before the config arrives");
+        var flashes = new[] { new StormLightning.Flash(0, 0, 150, 1f) };
+        var bolts = new[] { new StormLightning.BoltFlash(500, 0, 1f, 1) };
+        var spots = new (double X, double Z, float Radius, float Light)[StormLightning.MaxGroundFlashes];
+        StormLightning.GroundFlashes(flashes, bolts, 1f, 1f, spots, 1f);
+        float flashRadius = spots[0].Radius, boltRadius = spots[1].Radius, flashLight = spots[0].Light;
+        StormLightning.GroundFlashes(flashes, bolts, 1f, 1f, spots, 2f);
+        c.True(spots[0].Radius == 2 * flashRadius && spots[1].Radius == 2 * boltRadius && spots[0].Light == flashLight,
+            "Glow area widens the ground glow under flashes and bolts without changing its brightness");
+        c.True((d with { GroundGlowArea = 9f }).Normalize().GroundGlowArea == 4f && d.LightningLook.GroundArea == 1f,
+            "Glow area 25-400%, 100% by default, handed to the renderer");
+        var legacy = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>("{}")!;
+        c.Eq(1f, legacy.LightningGroundGlowArea, "configs without it get the default");
+        c.True(VintageHorizonsConfigLayout.DialRowsY + 28 + 18 + 7 * VintageHorizonsConfigDialog.LightningDialRowHeight + 30
+                <= VintageHorizonsConfigLayout.VersionY,
+            "the Lightning page's eight dials end above the version line");
     }
 
     static void Thunder(Check c)
@@ -207,13 +234,16 @@ public static class StormLightningChecks
             "every terrain program gets the glow with its frame values");
 
         CloudLook look = (CloudLook.Default with { GroundGlow = 9f, ThunderVolume = -1f }).Normalize();
-        c.True(look.GroundGlow == 3f && look.ThunderVolume == 0f, "Ground glow 0-3, Thunder volume 0-2");
-        c.True(CloudLook.Default.LightningLook.GroundGlow == 1f && CloudLook.Default.LightningLook.Thunder == 1f,
-            "both on at 100% by default and handed to the renderer");
+        c.True(look.GroundGlow == 6f && look.ThunderVolume == 0f,
+            "Ground glow 0-6 (dev.88: the owner set it at 300%, the old top), Thunder volume 0-2");
+        c.True(CloudLook.Default.LightningLook.GroundGlow == 3f && CloudLook.Default.LightningLook.Thunder == 1f,
+            "ground glow 300% and thunder 100% by default (owner's settings), handed to the renderer");
         var legacy = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>("{}")!;
-        c.True(legacy.LightningGroundGlow == 1f && legacy.ThunderVolume == 1f, "existing configs get them at their defaults");
-        CloudLook reset = (CloudLook.Default with { GroundGlow = 2f, ThunderVolume = 0.3f }).WithLightningDefaults();
-        c.True(reset.GroundGlow == 1f && reset.ThunderVolume == 1f, "Lightning's Defaults resets them");
+        c.True(legacy.LightningGroundGlow == 3f && legacy.ThunderVolume == 1f, "configs without them get the defaults");
+        CloudLook reset = (CloudLook.Default with { GroundGlow = 2f, ThunderVolume = 0.3f, GroundGlowArea = 3f })
+            .WithLightningDefaults();
+        c.True(reset.GroundGlow == 3f && reset.ThunderVolume == 1f && reset.GroundGlowArea == 1f,
+            "Lightning's Defaults resets them");
     }
 
     static void Placement(Check c)
@@ -533,13 +563,14 @@ public static class StormLightningChecks
         c.True(look.WithCloudDefaults().LightningRate == 9f && !look.WithCloudDefaults().Lightning,
             "Clouds' Defaults leaves lightning alone");
         CloudLook reset = (look with { ShadowDepth = 0.1f }).WithLightningDefaults();
-        c.True(reset.Lightning && reset.LightningRate == 1f && reset.LightningSize == 1f && reset.ShadowDepth == 0.1f,
+        c.True(reset.Lightning && reset.LightningRate == 1f && reset.LightningSize == CloudLook.DefaultLightningSize
+                && reset.ShadowDepth == 0.1f,
             "Lightning's Defaults resets only lightning");
         c.True(CloudLook.Default.Lightning, "distant lightning is on by default");
         var legacy = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>("{}")!;
-        c.True(legacy.DistantLightning && legacy.LightningRate == 1f && legacy.LightningBrightness == 1f
-            && legacy.LightningSize == 1f && legacy.LightningBolts == StormLightning.DefaultBolts,
-            "existing configs get lightning on at its defaults");
+        c.True(legacy.DistantLightning && legacy.LightningRate == 1f && legacy.LightningBrightness == 2f
+            && legacy.LightningSize == 1.75f && legacy.LightningBolts == StormLightning.DefaultBolts,
+            "configs without them get lightning on at its defaults");
         c.True((CloudLook.Default with { LightningBolts = 3f }).Normalize().LightningBolts == 1f
                 && (CloudLook.Default with { LightningBolts = 0.6f }).LightningLook.Bolts == 0.6f,
             "Ground bolts is clamped to 0-1 and reaches the renderer");

@@ -1210,7 +1210,11 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         new("lightning-ground", "Ground glow",
             "How brightly distant ground under a flash or a bolt lights up for a moment. 0% is off. "
             + "(.dlclouds groundglow)",
-            300, look => look.GroundGlow, (look, v) => look with { GroundGlow = v }),
+            600, look => look.GroundGlow, (look, v) => look with { GroundGlow = v }),
+        new("lightning-ground-area", "Glow area",
+            "How far the ground glow spreads around a flash or a bolt: Ground glow sets how bright it is, this how "
+            + "wide. (.dlclouds glowarea)",
+            400, look => look.GroundGlowArea, (look, v) => look with { GroundGlowArea = v }, Min: 25),
         new("lightning-thunder", "Thunder volume",
             "Thunder for distant strokes: it arrives about three seconds a kilometre after the flash, quieter and "
             + "deeper the further away. Nearer storms keep the game's own thunder. 0% is silent. (.dlclouds thunder)",
@@ -1240,9 +1244,13 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
                 ElementBounds.Fixed(DialSliderX, Y(y), DialSliderWidth, 30), dial.Key);
             composer.AddDynamicText(CloudDialLabel(dial), CairoFont.WhiteSmallText(),
                 ElementBounds.Fixed(DialSliderX + DialSliderWidth + 15, Y(y + 4), 110, 22), $"{dial.Key}-label");
-            y += DialRowHeight;
+            y += LightningDialRowHeight;
         }
     }
+
+    /// <summary>Eight dials under the switch (dev.88): a little closer than the other pages so the last
+    /// still ends above the version line in the 640-unit window.</summary>
+    internal const double LightningDialRowHeight = 44;
 
     void SetLightningValues()
     {

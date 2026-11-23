@@ -54,10 +54,13 @@ internal static class StormLightning
     /// <param name="GroundGlow">How brightly cached ground under a flash or bolt lights, 0-3, 0 off (dev.85).</param>
     /// <param name="Thunder">Thunder's volume for our strokes, 0-2, 0 silent (dev.85).</param>
     /// <param name="SkyGlow">How much the whole dark scene lights up for a flash, 0-3, 0 off (dev.86).</param>
+    /// <param name="GroundArea">How far the ground glow spreads around a flash or bolt, 0.25-4 (dev.88).</param>
     internal readonly record struct Look(bool On, float Rate, float Brightness, float Size, float Bolts = DefaultBolts,
-        float GroundGlow = 1f, float Thunder = 1f, float SkyGlow = 1f)
+        float GroundGlow = CloudLook.DefaultGroundGlow, float Thunder = 1f, float SkyGlow = CloudLook.DefaultSkyGlow,
+        float GroundArea = 1f)
     {
-        internal static readonly Look Default = new(true, 1f, 1f, 1f);
+        internal static readonly Look Default =
+            new(true, 1f, CloudLook.DefaultLightningBrightness, CloudLook.DefaultLightningSize);
     }
 
     internal const float DefaultBolts = 0.35f;
@@ -462,19 +465,20 @@ internal static class StormLightning
     /// Ground glow and, for bolts, the daylight fade (flashes carry it already). Returns how many.
     /// </summary>
     internal static int GroundFlashes(ReadOnlySpan<Flash> flashes, ReadOnlySpan<BoltFlash> bolts, float glow,
-        float boltScale, Span<(double X, double Z, float Radius, float Light)> into)
+        float boltScale, Span<(double X, double Z, float Radius, float Light)> into, float area = 1f)
     {
         if (glow <= 0f) return 0;
+        area = Math.Clamp(area, 0.25f, 4f);
         int n = 0;
         foreach (Flash f in flashes)
         {
             if (n >= into.Length) break;
-            into[n++] = (f.X, f.Z, f.Radius * 1.3f, f.Light * 0.5f * glow);
+            into[n++] = (f.X, f.Z, f.Radius * 1.3f * area, f.Light * 0.5f * glow);
         }
         foreach (BoltFlash b in bolts)
         {
             if (n >= into.Length) break;
-            into[n++] = (b.X, b.Z, 140f, b.Light * 1.4f * glow * boltScale);
+            into[n++] = (b.X, b.Z, 140f * area, b.Light * 1.4f * glow * boltScale);
         }
         return n;
     }

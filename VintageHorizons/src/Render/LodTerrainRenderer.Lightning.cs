@@ -73,8 +73,8 @@ public partial class LodTerrainRenderer
             StormLightning.Look look = lightningLook;
             string dials = string.Format(System.Globalization.CultureInfo.InvariantCulture,
                 "rate {0:0.00}, brightness {1:0.00}, size {2:0.00}, bolts {3:0.00}, ground glow {4:0.00}, thunder {5:0.00}, "
-                + "sky glow {6:0.00} (now {7:0.000})",
-                look.Rate, look.Brightness, look.Size, look.Bolts, look.GroundGlow, look.Thunder, look.SkyGlow, skyGlowWeight);
+                + "sky glow {6:0.00} (now {7:0.000}), glow area {8:0.00}",
+                look.Rate, look.Brightness, look.Size, look.Bolts, look.GroundGlow, look.Thunder, look.SkyGlow, skyGlowWeight, look.GroundArea);
             if (!look.On) return "distant lightning off (" + dials + ")";
             string pass = OrderedLightningDrawing ? "lit per pixel in our cloud pass"
                 : cloudLightning?.Patched == true ? "lit per 50-block tile in the game's cloud colour pass"
@@ -439,8 +439,8 @@ public partial class LodTerrainRenderer
             float boltScale = Math.Clamp(lightningLook.Brightness, 0f, 3f)
                 * StormLightning.DaylightFade(capi.World.Calendar.DayLightStrength);
             count = StormLightning.GroundFlashes(lightningLit.AsSpan(0, flashes),
-                allBolts.AsSpan(0, bolts), Math.Clamp(lightningLook.GroundGlow, 0f, 3f), boltScale,
-                groundFlashSpots);
+                allBolts.AsSpan(0, bolts), Math.Clamp(lightningLook.GroundGlow, 0f, 6f), boltScale,
+                groundFlashSpots, lightningLook.GroundArea);
         }
         OpenTK.Graphics.OpenGL4.GL.Uniform1(at.Count, count);
         if (count == 0) return;
