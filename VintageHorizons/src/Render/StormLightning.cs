@@ -112,8 +112,12 @@ internal static class StormLightning
                 RegionEvent held = real(rx, rz);
                 if (held.Known)
                 {
+                    // The game's own thunderstorm: its server already weighed the temperature now
+                    // (season and hour included) and throws bolts by it, while the field holds the
+                    // land's yearly mean, which can be well below the minimum in a warm summer
+                    // storm (dev.83). Only the rain under a stroke is checked here.
                     rate = held.RatePerTick;
-                    minTemperature = held.MinTemperature;
+                    minTemperature = float.NegativeInfinity;
                 }
                 else
                 {
@@ -121,7 +125,11 @@ internal static class StormLightning
                     double centreX = (rx + 0.5) * regionSize, centreZ = (rz + 0.5) * regionSize;
                     if (!field.TryAt(centreX, centreZ, out FarRainTable.Cell cell, out _)) continue;
                     long epoch = FarWeatherPick.Epoch(seed, rx, rz, totalHours);
-                    (rate, minTemperature) = FarEvent(configs, cell.Rainfall, cell.Temperature,
+                    // The game weighs its events with the region's climate read as "now values",
+                    // whose Rainfall is the falling precipitation, not the yearly rainfall
+                    // (WeatherSystemBase: climate.Rainfall = rainCloudness - 0.5): thunder needs
+                    // 0.2-0.3 of rain actually falling at the region's centre (dev.83).
+                    (rate, minTemperature) = FarEvent(configs, cell.Amount, cell.Temperature,
                         FarWeatherPick.EventDraw(seed, rx, rz, epoch));
                 }
                 float perSecond = StrokesPerSecond(rate, rateDial);

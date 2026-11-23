@@ -79,7 +79,8 @@ public partial class LodTerrainRenderer
             string state = lightningOffReason.Length > 0 ? "; " + lightningOffReason : "";
             return $"distant lightning on ({dials}): {lightningStorms.Count} thunderstorm regions in range"
                 + $" ({lightningHeldStorms} with the game's own weather), {lightningStrokesSeen} strokes this session,"
-                + $" {lightningLitNow} flashes lit now{state}";
+                + $" dropped {lightningDropDry} where too little rain falls, {lightningDropCold} too cold,"
+                + $" {lightningDropOff} off the weather map; {lightningLitNow} flashes lit now{state}";
         }
     }
 
@@ -170,7 +171,20 @@ public partial class LodTerrainRenderer
         return count;
     }
 
-    /// <summary>The session's stroke count for the status line: each stroke once, when it starts.</summary>
+    // Why strokes were dropped, for the log (dev.83): the owner saw the game's bolts but no flash.
+    long lightningDropDry, lightningDropCold, lightningDropOff;
+    long lightningLogMs = long.MinValue;
+    long lightningLoggedSeen = -1, lightningLoggedDropped = -1;
+
+    /// <summary>A minute between the summary lines.</summary>
+    const long LightningLogMs = 60_000;
+
+    enum StrikeVerdict { Strikes, OffField, Dry, Cold }
+
+    /// <summary>
+    /// Each stroke once, when it starts: counted as thrown or as dropped and why; and once a minute,
+    /// while there is anything to say, a summary line in client-debug.log.
+    /// </summary>
     void CountStrokes(double now, int regionSize, int seed, StormLightning.Look look)
     {
         double newest = lightningLastStrokeStart;
@@ -182,18 +196,37 @@ public partial class LodTerrainRenderer
                 if (!StormLightning.TryStroke(seed, storm.RegionX, storm.RegionZ, s, regionSize,
                         storm.StrokesPerSecond, look.Size, out StormLightning.Stroke stroke)) continue;
                 if (stroke.Start <= lightningLastStrokeStart || stroke.Start > now) continue;
-                if (!CanStrike(stroke.X, stroke.Z, storm.MinTemperature)) continue;
-                lightningStrokesSeen++;
                 newest = Math.Max(newest, stroke.Start);
+                switch (Judge(stroke.X, stroke.Z, storm.MinTemperature))
+                {
+                    case StrikeVerdict.Strikes: lightningStrokesSeen++; break;
+                    case StrikeVerdict.Dry: lightningDropDry++; break;
+                    case StrikeVerdict.Cold: lightningDropCold++; break;
+                    default: lightningDropOff++; break;
+                }
             }
         }
         lightningLastStrokeStart = newest;
+
+        long nowMs = capi.ElapsedMilliseconds;
+        long dropped = lightningDropDry + lightningDropCold + lightningDropOff;
+        if (nowMs - lightningLogMs < LightningLogMs) return;
+        if (lightningStorms.Count == 0 && lightningStrokesSeen == lightningLoggedSeen && dropped == lightningLoggedDropped)
+            return;
+        lightningLogMs = nowMs;
+        lightningLoggedSeen = lightningStrokesSeen;
+        lightningLoggedDropped = dropped;
+        capi.Logger.Debug("[Landscapes] {0}", LightningStatus);
     }
 
-    bool CanStrike(double x, double z, float minTemperature)
+    bool CanStrike(double x, double z, float minTemperature) => Judge(x, z, minTemperature) == StrikeVerdict.Strikes;
+
+    StrikeVerdict Judge(double x, double z, float minTemperature)
     {
-        if (lightningField is not { } field || !field.TryAt(x, z, out FarRainTable.Cell cell, out _)) return false;
-        return cell.DrawsRain && cell.Amount >= StormLightning.MinRainAmount && cell.Temperature >= minTemperature;
+        if (lightningField is not { } field || !field.TryAt(x, z, out FarRainTable.Cell cell, out _))
+            return StrikeVerdict.OffField;
+        if (!cell.DrawsRain || cell.Amount < StormLightning.MinRainAmount) return StrikeVerdict.Dry;
+        return cell.Temperature >= minTemperature ? StrikeVerdict.Strikes : StrikeVerdict.Cold;
     }
 
     /// <summary>The game's own event for a region the client holds; the far draw decides the rest.</summary>

@@ -200,8 +200,9 @@ public static class StormLightningChecks
             (x, z) => x == 1 && z == 1 ? new StormLightning.RegionEvent(true, 0.01f, 12f)
                 : x == 2 && z == 2 ? new StormLightning.RegionEvent(true, 0f, 0f) : default,
             1f, found);
-        c.True(found.Any(s => s.RegionX == 1 && s.RegionZ == 1 && Math.Abs(s.StrokesPerSecond - 0.16f) < 1e-5),
-            "a region the client holds uses the game's own thunderstorm");
+        c.True(found.Any(s => s.RegionX == 1 && s.RegionZ == 1 && Math.Abs(s.StrokesPerSecond - 0.16f) < 1e-5
+                && float.IsNegativeInfinity(s.MinTemperature)),
+            "a region the client holds uses the game's own thunderstorm and trusts its temperature check (dev.83)");
         c.False(found.Any(s => s.RegionX == 2 && s.RegionZ == 2), "a held region without one has none, whatever the far draw");
         c.True(found.All(s => s.RegionX is >= 0 and <= 4 && s.RegionZ is >= 0 and <= 4), "only regions over the field");
 
@@ -212,6 +213,19 @@ public static class StormLightningChecks
             far += found.Count;
         }
         c.True(far > 0, "far regions draw thunderstorms from their climate as time goes on");
+
+        // A wet climate under light rain: the game weighs the rain falling now, not the yearly rainfall.
+        var drizzle = new FarRainTable.Cell[cells.Length];
+        for (int i = 0; i < drizzle.Length; i++) drizzle[i] = cells[i] with { Amount = 0.15f, Rainfall = 0.9f };
+        var drizzleField = new FarRainTable.Result(grid, 1, 1000, 2, default, drizzle, new byte[drizzle.Length * 2], 0, 0,
+            System.Diagnostics.Stopwatch.GetTimestamp());
+        int drizzleStorms = 0;
+        for (int hours = 0; hours < 7500; hours += 8)
+        {
+            StormLightning.FindStorms(drizzleField, 512, 99, hours, GameEvents(), (_, _) => default, 1f, found);
+            drizzleStorms += found.Count;
+        }
+        c.Eq(0, drizzleStorms, "light rain below the game's 0.2 never draws a far thunderstorm, however wet the climate (dev.83)");
         StormLightning.FindStorms(field, 512, 99, 1000.0, null, (_, _) => default, 1f, found);
         c.Eq(0, found.Count, "without the game's event list, far regions stay quiet");
     }
