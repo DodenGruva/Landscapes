@@ -346,18 +346,24 @@ sealed class ShippedFog
         int maxSteps = (int)K("MaxFogSteps");
 
         long steps = 0, samples = 0, streaks = 0, outwards = 0, bankless = 0, probes = 0;
+        // The field at the next step's start is read as soon as the step's length is known,
+        // before its fog is sampled, as the shader does (0.5.3-dev.80): the same values, read
+        // earlier.
+        Vector3 nextPosition = cam + rayDirection * rayDistance;
+        float nextSigned = fields.Current(nextPosition.X, nextPosition.Z);
+        float nextOldSigned = residualActive ? fields.Residual!(nextPosition.X, nextPosition.Z) : 0f;
         for (int stepIndex = 0; stepIndex < maxSteps; stepIndex++)
         {
             steps++;
             if (rayDistance >= marchEnd || transmittance < 0.01f) break;
-            Vector3 fieldPosition = cam + rayDirection * rayDistance;
-            float signedDistance = fields.Current(fieldPosition.X, fieldPosition.Z);
+            Vector3 fieldPosition = nextPosition;
+            float signedDistance = nextSigned;
             float nearest = MathF.Abs(signedDistance);
             float stripBand = MathF.Abs(signedDistance) - stripReach;
             float curtainGap = CurtainGap(signedDistance, curtainReach);
             if (residualActive)
             {
-                float oldSigned = fields.Residual!(fieldPosition.X, fieldPosition.Z);
+                float oldSigned = nextOldSigned;
                 float old = MathF.Abs(oldSigned);
                 nearest = MathF.Min(nearest, old);
                 stripBand = MathF.Min(stripBand, old - stripReach);
@@ -406,6 +412,10 @@ sealed class ShippedFog
             }
             stepBlocks = MathF.Min(stepBlocks, marchEnd - rayDistance);
             previousExtinction = 0f;
+            float nextDistance = rayDistance + MathF.Max(0.25f, stepBlocks);
+            nextPosition = cam + rayDirection * nextDistance;
+            nextSigned = fields.Current(nextPosition.X, nextPosition.Z);
+            if (residualActive) nextOldSigned = fields.Residual!(nextPosition.X, nextPosition.Z);
 
             if (horizontalOutside <= 0f && verticalOutside <= 0f)
             {
@@ -509,7 +519,7 @@ sealed class ShippedFog
                     scattered += litColour * contribution;
                 }
             }
-            rayDistance += MathF.Max(0.25f, stepBlocks);
+            rayDistance = nextDistance;
         }
         Interlocked.Increment(ref Rays);
         Interlocked.Add(ref Steps, steps);

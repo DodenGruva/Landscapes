@@ -740,6 +740,15 @@ void main()
     float probedRock = 0.0;
     // Faint steps reuse the last lit colour instead of paying for their own lighting.
     vec3 litColour = rgbaFogIn.rgb * 0.85;
+    // The field where the next step starts is read as soon as this step's length is known,
+    // before this step's fog is sampled (0.5.3-dev.80). The march lasts as long as its longest
+    // rays, each step waiting on its reads in turn (owner's dev.79 captures: half the step budget
+    // cut a quarter of the march, half the rays only 15%); this way the next step's first read
+    // and this step's middle read are waited on together. The same reads at the same places:
+    // the fog mock-up draws byte-identical pictures.
+    vec2 aheadUv = (cameraInField + rayDirection * rayDistance).xz / vec2(fieldBlocksX, fieldBlocksZ);
+    vec4 nextField = textureLod(fogField, aheadUv, 0.0);
+    vec4 nextResidual = residualActive ? textureLod(fogResidual, aheadUv, 0.0) : vec4(0.0);
 
     for (int stepIndex = 0; stepIndex < MaxFogSteps; stepIndex++)
     {
@@ -750,7 +759,7 @@ void main()
         if (any(lessThan(fieldUv, vec2(0.0))) || any(greaterThan(fieldUv, vec2(1.0))))
             break;
 
-        vec4 field = textureLod(fogField, fieldUv, 0.0);
+        vec4 field = nextField;
         float horizontal = length(relative.xz);
         float globe = clamp((horizontal - globeStart)
             / max(1.0, farViewDistance - globeStart), 0.0, 1.0);
@@ -767,7 +776,7 @@ void main()
         if (residualActive)
         {
             // A dissolving field still holds fog wherever it has weight left.
-            vec4 residual = textureLod(fogResidual, fieldUv, 0.0);
+            vec4 residual = nextResidual;
             if (residual.a - fogResidualElapsed > 0.0)
             {
                 float residualGround = residual.g - globeDrop;
@@ -840,6 +849,11 @@ void main()
         }
         stepBlocks = min(stepBlocks, marchEnd - rayDistance);
         previousExtinction = 0.0;
+        // Nothing below changes the step's length: the next step's start is known now.
+        float nextDistance = rayDistance + max(0.25, stepBlocks);
+        aheadUv = (cameraInField + rayDirection * nextDistance).xz / vec2(fieldBlocksX, fieldBlocksZ);
+        nextField = textureLod(fogField, aheadUv, 0.0);
+        if (residualActive) nextResidual = textureLod(fogResidual, aheadUv, 0.0);
 
         if (horizontalOutside <= 0.0 && verticalOutside <= 0.0)
         {
@@ -1043,7 +1057,7 @@ void main()
                 scattered += litColour * contribution;
             }
         }
-        rayDistance += max(0.25, stepBlocks);
+        rayDistance = nextDistance;
     }
 
     // Premultiplied. The cap keeps a trace of what lies behind even the densest fog.
