@@ -71,8 +71,8 @@ public partial class LodTerrainRenderer
         {
             StormLightning.Look look = lightningLook;
             string dials = string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                "rate {0:0.00}, brightness {1:0.00}, size {2:0.00}, bolts {3:0.00}",
-                look.Rate, look.Brightness, look.Size, look.Bolts);
+                "rate {0:0.00}, brightness {1:0.00}, size {2:0.00}, bolts {3:0.00}, ground glow {4:0.00}, thunder {5:0.00}",
+                look.Rate, look.Brightness, look.Size, look.Bolts, look.GroundGlow, look.Thunder);
             if (!look.On) return "distant lightning off (" + dials + ")";
             string pass = OrderedLightningDrawing ? "lit per pixel in our cloud pass"
                 : cloudLightning?.Patched == true ? "lit per 50-block tile in the game's cloud colour pass"
@@ -81,7 +81,8 @@ public partial class LodTerrainRenderer
                 : !boltShaderOk ? "bolts waiting for their shader" : $"{lightningBoltsSeen} bolts";
             string state = lightningOffReason.Length > 0 ? "; " + lightningOffReason : "";
             return $"distant lightning on ({dials}), {pass}: {lightningStorms.Count} thunderstorm regions in range"
-                + $" ({lightningHeldStorms} with the game's own weather), {lightningStrokesSeen} strokes and {bolts} this session,"
+                + $" ({lightningHeldStorms} with the game's own weather), {lightningStrokesSeen} strokes, {bolts} and"
+                + $" {thunderPlayed} thunderclaps this session ({thunderQueue.Count} on their way),"
                 + $" dropped {lightningDropDry} where too little rain falls, {lightningDropCold} too cold,"
                 + $" {lightningDropOff} off the weather map; {lightningLitNow} flashes lit now{state}";
         }
@@ -99,9 +100,11 @@ public partial class LodTerrainRenderer
         double flat = Math.Sqrt(view.X * view.X + view.Z * view.Z);
         double dirX = flat > 1e-4 ? view.X / flat : 0, dirZ = flat > 1e-4 ? view.Z / flat : 1;
         float size = Math.Clamp(lightningLook.Size, 0.25f, 3f);
-        lightningTests.Add(new StormLightning.Stroke(now + 0.05, pos.X + dirX * distance, pos.Z + dirZ * distance,
+        var test = new StormLightning.Stroke(now + 0.05, pos.X + dirX * distance, pos.Z + dirZ * distance,
             dirZ, -dirX, 5, 0.14f, 110f * size, 170f * size, 1.1f, (ulong)Environment.TickCount64 * 0x9E3779B97F4A7C15UL,
-            Bolt: true));
+            Bolt: true);
+        lightningTests.Add(test);
+        QueueThunder(test, now);
         if (cloudLightning?.Patched != true && !OrderedLightningDrawing)
             return "added, but neither cloud pass takes it: " + LightningStatus;
         return string.Create(System.Globalization.CultureInfo.InvariantCulture,
@@ -179,23 +182,32 @@ public partial class LodTerrainRenderer
     /// </summary>
     int UpdateLightning()
     {
-        lightningLitNow = 0;
-        lightningBoltCount = 0;
         StormLightning.Look look = lightningLook;
         if (!look.On)
         {
+            lightningLitNow = lightningBoltCount = 0;
+            thunderQueue.Clear();
             lightningOffReason = "";
             return 0;
         }
         var player = capi.World?.Player?.Entity;
         if (player == null || capi.IsGamePaused)
         {
+            lightningLitNow = lightningBoltCount = 0;
             lightningOffReason = "paused";
             return 0;
         }
         var calendar = capi.World!.Calendar;
         double now = StormLightning.ClockSeconds(calendar.TotalHours, calendar.SpeedOfTime, calendar.CalendarSpeedMul);
+        // Terrain, clouds and bolts each ask once a frame; the clock stands still within one (dev.85).
+        if (now == lightningUpdatedAt && look == lightningUpdatedLook && lightningTests.Count == lightningUpdatedTests)
+            return lightningLitNow;
+        lightningUpdatedAt = now;
+        lightningUpdatedLook = look;
+        lightningLitNow = lightningBoltCount = 0;
         lightningTests.RemoveAll(s => now - s.Start > StormLightning.LongestStrokeSeconds);
+        lightningUpdatedTests = lightningTests.Count;
+        PlayDueThunder();
 
         FarRainTable.Result? field = FarClouds.Enabled ? rainTable.Latest : null;
         lightningField = field;
@@ -232,6 +244,100 @@ public partial class LodTerrainRenderer
         return count;
     }
 
+    // Once a frame (dev.85): the clock, switch and test count the flashes were last worked out for.
+    double lightningUpdatedAt = double.NaN;
+    StormLightning.Look lightningUpdatedLook;
+    int lightningUpdatedTests = -1;
+
+    // Thunder waiting for its sound to arrive (dev.85): when, which sound, how loud, how deep.
+    readonly List<(long DueMs, string Sound, float Volume, float Pitch)> thunderQueue = new();
+    long thunderPlayed;
+
+    /// <summary>At most this many rumbles on their way at once; more would only blur together.</summary>
+    const int MaxQueuedThunder = 12;
+
+    /// <summary>
+    /// Thunder for a stroke that has just started: from its bolt, or its last pulse, at the speed of
+    /// sound, quieter and deeper with distance (owner, 2026-11-23: "it should scale with distance").
+    /// </summary>
+    void QueueThunder(in StormLightning.Stroke stroke, double now)
+    {
+        if (lightningLook.Thunder <= 0f || capi.World?.Player?.Entity?.Pos is not { } pos) return;
+        if (thunderQueue.Count >= MaxQueuedThunder) return;
+        (double x, double z) = StormLightning.BoltAt(stroke);
+        double distance = Math.Sqrt((x - pos.X) * (x - pos.X) + (z - pos.Z) * (z - pos.Z));
+        float volume = StormLightning.ThunderVolume(distance, stroke.Bolt, lightningLook.Thunder);
+        if (volume < 0.02f) return;
+        double flashIn = Math.Max(0, stroke.Start + (stroke.Pulses - 1) * stroke.Gap - now);
+        long due = capi.ElapsedMilliseconds + (long)((flashIn + StormLightning.ThunderDelay(distance)) * 1000);
+        thunderQueue.Add((due, StormLightning.ThunderSound(distance, stroke.Bolt), volume,
+            StormLightning.ThunderPitch(distance, StormLightning.ThunderUnit(stroke))));
+    }
+
+    /// <summary>Plays the thunder whose time has come, as the game plays its own: not placed in the world.</summary>
+    void PlayDueThunder()
+    {
+        if (thunderQueue.Count == 0) return;
+        long nowMs = capi.ElapsedMilliseconds;
+        for (int i = thunderQueue.Count - 1; i >= 0; i--)
+        {
+            var (due, sound, volume, pitch) = thunderQueue[i];
+            if (due > nowMs) continue;
+            thunderQueue.RemoveAt(i);
+            // Over half a minute late (a long pause) it no longer belongs to any flash.
+            if (nowMs - due > 30_000) continue;
+            capi.World.PlaySoundAt(new AssetLocation(sound), 0, 0, 0, null, EnumSoundType.Weather, pitch, 32f, volume);
+            thunderPlayed++;
+        }
+    }
+
+    // The ground's lit spots this frame, camera-relative, for the terrain shaders (dev.85).
+    readonly (double X, double Z, float Radius, float Light)[] groundFlashSpots =
+        new (double, double, float, float)[StormLightning.MaxGroundFlashes];
+    readonly float[] groundFlashUniforms = new float[StormLightning.MaxGroundFlashes * 4];
+    readonly Dictionary<int, (int Count, int Flashes, int Colour)> groundFlashLocations = new();
+
+    /// <summary>
+    /// Cached terrain's ground glow, set with the rest of a terrain program's frame values. Set by
+    /// location so a program that optimised the glow out is simply skipped.
+    /// </summary>
+    void ApplyGroundLightning(Vintagestory.API.Client.IShaderProgram prog)
+    {
+        if (prog is not Vintagestory.Client.NoObf.ShaderProgramBase native) return;
+        int id = native.ProgramId;
+        if (!groundFlashLocations.TryGetValue(id, out var at))
+        {
+            at = (OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashCount"),
+                OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashes"),
+                OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashColour"));
+            groundFlashLocations[id] = at;
+        }
+        if (at.Count < 0) return;
+        int flashes = UpdateLightning();
+        int count = 0;
+        if (lightningLook.GroundGlow > 0f && (flashes > 0 || lightningBoltCount > 0))
+        {
+            float boltScale = Math.Clamp(lightningLook.Brightness, 0f, 3f)
+                * StormLightning.DaylightFade(capi.World.Calendar.DayLightStrength);
+            count = StormLightning.GroundFlashes(lightningLit.AsSpan(0, flashes),
+                lightningBolts.AsSpan(0, lightningBoltCount), Math.Clamp(lightningLook.GroundGlow, 0f, 3f), boltScale,
+                groundFlashSpots);
+        }
+        OpenTK.Graphics.OpenGL4.GL.Uniform1(at.Count, count);
+        if (count == 0) return;
+        for (int i = 0; i < count; i++)
+        {
+            var spot = groundFlashSpots[i];
+            groundFlashUniforms[4 * i] = (float)(spot.X - camPos.X);
+            groundFlashUniforms[4 * i + 1] = (float)(spot.Z - camPos.Z);
+            groundFlashUniforms[4 * i + 2] = spot.Radius;
+            groundFlashUniforms[4 * i + 3] = spot.Light;
+        }
+        if (at.Flashes >= 0) OpenTK.Graphics.OpenGL4.GL.Uniform4(at.Flashes, count, groundFlashUniforms);
+        var colour = CloudLightningShaderPatcher.FlashColour;
+        if (at.Colour >= 0) OpenTK.Graphics.OpenGL4.GL.Uniform3(at.Colour, colour.R, colour.G, colour.B);
+    }
+
     // Why strokes were dropped, for the log (dev.83): the owner saw the game's bolts but no flash.
     long lightningDropDry, lightningDropCold, lightningDropOff;
     long lightningLogMs = long.MinValue;
@@ -264,6 +370,8 @@ public partial class LodTerrainRenderer
                 {
                     lightningStrokesSeen++;
                     if (placed.Bolt) lightningBoltsSeen++;
+                    // Near storms keep the game's own thunder, as they keep its bolts.
+                    if (!storm.Held) QueueThunder(placed, now);
                     continue;
                 }
                 // Dropped after every try: the reason is the first spot's.

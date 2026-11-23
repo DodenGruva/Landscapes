@@ -1207,6 +1207,14 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             "The share of strokes that end in a bolt to the ground, in storms beyond the game's own weather; "
             + "nearer storms keep the game's own bolts. 0% keeps all the lightning in the clouds. (.dlclouds lightningbolts)",
             100, look => look.LightningBolts, (look, v) => look with { LightningBolts = v }),
+        new("lightning-ground", "Ground glow",
+            "How brightly distant ground under a flash or a bolt lights up for a moment. 0% is off. "
+            + "(.dlclouds groundglow)",
+            300, look => look.GroundGlow, (look, v) => look with { GroundGlow = v }),
+        new("lightning-thunder", "Thunder volume",
+            "Thunder for distant strokes: it arrives about three seconds a kilometre after the flash, quieter and "
+            + "deeper the further away. Nearer storms keep the game's own thunder. 0% is silent. (.dlclouds thunder)",
+            200, look => look.ThunderVolume, (look, v) => look with { ThunderVolume = v }),
     };
 
     void ComposeLightningDials(GuiComposer composer)

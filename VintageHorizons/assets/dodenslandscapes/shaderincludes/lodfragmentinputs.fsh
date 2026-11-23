@@ -303,6 +303,12 @@ uniform vec2 vhWeatherOrigin;
 uniform float vhWeatherCellBlocks;
 uniform vec3 vhWetGround;
 
+// Distant lightning's ground glow (dev.85): flashes and bolts, x, z relative to the camera, the
+// radius in blocks and the light, already scaled by Ground glow and the daylight fade. Count 0 is off.
+uniform int vhGroundFlashCount;
+uniform vec4 vhGroundFlashes[12];
+uniform vec3 vhGroundFlashColour;
+
 // Terrain shadows (LodShadowHeightField): the mean top of the land and its canopy per 8-block
 // cell, height / 4096, 0 unknown, in a repeating ring. Strength 0 is off, and the map is read only
 // above it. Wrap is the camera's X and Z modulo the span; reach is how far from the camera the

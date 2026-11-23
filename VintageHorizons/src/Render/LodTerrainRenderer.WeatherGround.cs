@@ -45,6 +45,7 @@ public partial class LodTerrainRenderer
 
     void ApplyWeatherGround(IShaderProgram prog)
     {
+        ApplyGroundLightning(prog);
         prog.Uniform("vhWetGroundEnabled", groundWeather != null ? 1 : 0);
         if (groundWeather == null) return;
         prog.BindTexture2D("vhWeatherCells", rainTableTexture, LodTerrainSamplerLayout.WeatherCells);

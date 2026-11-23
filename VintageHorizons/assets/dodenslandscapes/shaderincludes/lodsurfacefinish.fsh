@@ -211,6 +211,21 @@
     vec4 terraColor = vec4(albedo, outAlpha);
     terraColor.rgb *= shade * light;
 
+    // Distant lightning (dev.85): ground under a flash or a bolt catches its cold light for a moment,
+    // in its own colour, whatever shade or shadow it is in.
+    if (vhGroundFlashCount > 0)
+    {
+        float vhFlashLit = 0.0;
+        for (int vhFlash = 0; vhFlash < vhGroundFlashCount; vhFlash++)
+        {
+            vec4 vhF = vhGroundFlashes[vhFlash];
+            vec2 vhD = (worldPos.xz - vhF.xy) / max(vhF.z, 1.0);
+            float vhQ = max(0.0, 1.0 - dot(vhD, vhD));
+            vhFlashLit += vhF.w * vhQ * vhQ;
+        }
+        terraColor.rgb += albedo * vhGroundFlashColour * min(vhFlashLit, 1.5);
+    }
+
     // Vanilla's own two water surface terms, on the same band the ground's corrections use.
     // Both are transcribed from chunkliquid.fsh's cold-liquid branch for the case a distant
     // LOD lake is in: still water, so its flow vector is zero and the flow counter passes

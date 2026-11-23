@@ -21,6 +21,79 @@ public static class StormLightningChecks
         Placement(c);
         Bolts(c);
         OwnCloudPass(c);
+        Thunder(c);
+        GroundGlow(c);
+    }
+
+    static void Thunder(Check c)
+    {
+        c.Near(3.0, StormLightning.ThunderDelay(1029), 0.01, "thunder from a kilometre arrives about three seconds late");
+        c.Near(0.9 * Math.Exp(-1000 / 4000.0), StormLightning.ThunderVolume(1000, false, 1f), 1e-5, "a flash at 1 km rumbles at about 0.7");
+        c.True(StormLightning.ThunderVolume(4000, false, 1f) < 0.4f && StormLightning.ThunderVolume(9000, false, 1f) < 0.12f,
+            "a third of that at 4 km, a tenth at 9 km");
+        float near = StormLightning.ThunderVolume(800, false, 1f);
+        bool falls = true;
+        for (int d = 800; d < 12000; d += 200)
+            falls &= StormLightning.ThunderVolume(d + 200, false, 1f) <= StormLightning.ThunderVolume(d, false, 1f);
+        c.True(falls, "always quieter further away (owner: it should scale with distance)");
+        c.True(StormLightning.ThunderVolume(2000, true, 1f) > StormLightning.ThunderVolume(2000, false, 1f),
+            "a bolt is louder than a flash in the cloud");
+        c.Eq(0f, StormLightning.ThunderVolume(2000, true, 0f), "Thunder volume 0 is silent");
+        c.Eq(0f, StormLightning.ThunderVolume(13000, true, 2f), "nothing beyond twelve kilometres");
+        c.True(StormLightning.ThunderVolume(0, true, 2f) <= 1f, "never past full volume");
+        c.True(StormLightning.ThunderPitch(9000, 0.5) < StormLightning.ThunderPitch(1000, 0.5), "deeper far away");
+        c.True(StormLightning.ThunderSound(1000, true).EndsWith("lightning-near.ogg")
+                && StormLightning.ThunderSound(1000, false).EndsWith("lightning-distant.ogg")
+                && StormLightning.ThunderSound(4000, true).EndsWith("lightning-distant.ogg"),
+            "the game's near crack for a close bolt, its distant rumble otherwise");
+        foreach (string sound in new[] { StormLightning.ThunderSound(1000, true), StormLightning.ThunderSound(4000, false) })
+            // The survival folder's files load in the "game" domain, as the game's own thunder asks for them.
+            c.True(File.Exists(Path.Combine(GameAssemblies.GamePath, "assets", "survival", sound))
+                    || File.Exists(Path.Combine(GameAssemblies.GamePath, "assets", "game", sound)),
+                "the game has " + sound);
+        string renderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
+            "LodTerrainRenderer.Lightning.cs"));
+        c.True(renderer.Contains("if (!storm.Held) QueueThunder(placed, now);", StringComparison.Ordinal),
+            "near storms keep the game's own thunder");
+        c.True(renderer.Contains("EnumSoundType.Weather", StringComparison.Ordinal),
+            "thunder plays as weather, under the game's weather volume");
+    }
+
+    static void GroundGlow(Check c)
+    {
+        var flashes = new[] { new StormLightning.Flash(100, 200, 150, 0.8f) };
+        var bolts = new[] { new StormLightning.BoltFlash(300, 400, 0.9f, 1) };
+        var spots = new (double X, double Z, float Radius, float Light)[StormLightning.MaxGroundFlashes];
+        int n = StormLightning.GroundFlashes(flashes, bolts, 1f, 1f, spots);
+        c.Eq(2, n, "a spot under each flash and each bolt");
+        c.True(spots[0].Radius > 150 && spots[0].Light < 0.8f, "under a flash a wider, softer spread");
+        c.True(spots[1].X == 300 && spots[1].Light > 0.9f, "under a bolt a brighter pool");
+        c.Eq(0, StormLightning.GroundFlashes(flashes, bolts, 0f, 1f, spots), "Ground glow 0 lights nothing");
+        c.Eq(StormLightning.MaxGroundFlashes, StormLightning.MaxFlashes + StormLightning.MaxBolts, "room for every flash and bolt");
+
+        string assets = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes", "shaderincludes");
+        string inputs = File.ReadAllText(Path.Combine(assets, "lodfragmentinputs.fsh"));
+        string finish = File.ReadAllText(Path.Combine(assets, "lodsurfacefinish.fsh"));
+        c.True(inputs.Contains($"uniform vec4 vhGroundFlashes[{StormLightning.MaxGroundFlashes}];", StringComparison.Ordinal),
+            "the terrain shader holds every lit spot");
+        int lit = finish.IndexOf("terraColor.rgb *= shade * light;", StringComparison.Ordinal);
+        int glow = finish.IndexOf("terraColor.rgb += albedo * vhGroundFlashColour", StringComparison.Ordinal);
+        int fog = finish.IndexOf("terraColor = applyFog(terraColor, groundFog);", StringComparison.Ordinal);
+        c.True(lit > 0 && glow > lit && fog > glow, "the glow comes after the ground's own light and before fog and haze");
+        c.Eq(Count(finish, "{"), Count(finish, "}"), "braces still balance in the terrain finish");
+        string weatherGround = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
+            "LodTerrainRenderer.WeatherGround.cs"));
+        c.True(weatherGround.Contains("ApplyGroundLightning(prog);", StringComparison.Ordinal),
+            "every terrain program gets the glow with its frame values");
+
+        CloudLook look = (CloudLook.Default with { GroundGlow = 9f, ThunderVolume = -1f }).Normalize();
+        c.True(look.GroundGlow == 3f && look.ThunderVolume == 0f, "Ground glow 0-3, Thunder volume 0-2");
+        c.True(CloudLook.Default.LightningLook.GroundGlow == 1f && CloudLook.Default.LightningLook.Thunder == 1f,
+            "both on at 100% by default and handed to the renderer");
+        var legacy = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>("{}")!;
+        c.True(legacy.LightningGroundGlow == 1f && legacy.ThunderVolume == 1f, "existing configs get them at their defaults");
+        CloudLook reset = (CloudLook.Default with { GroundGlow = 2f, ThunderVolume = 0.3f }).WithLightningDefaults();
+        c.True(reset.GroundGlow == 1f && reset.ThunderVolume == 1f, "Lightning's Defaults resets them");
     }
 
     static void Placement(Check c)

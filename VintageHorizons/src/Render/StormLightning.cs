@@ -51,7 +51,10 @@ internal static class StormLightning
     /// <param name="Brightness">How bright a flash is, 1 the default, 0-3.</param>
     /// <param name="Size">How far a flash spreads through the cloud and how far a stroke travels, 1 the default, 0.25-3.</param>
     /// <param name="Bolts">The share of strokes beyond the game's own weather that end in a bolt to the ground, 0-1 (dev.84).</param>
-    internal readonly record struct Look(bool On, float Rate, float Brightness, float Size, float Bolts = DefaultBolts)
+    /// <param name="GroundGlow">How brightly cached ground under a flash or bolt lights, 0-3, 0 off (dev.85).</param>
+    /// <param name="Thunder">Thunder's volume for our strokes, 0-2, 0 silent (dev.85).</param>
+    internal readonly record struct Look(bool On, float Rate, float Brightness, float Size, float Bolts = DefaultBolts,
+        float GroundGlow = 1f, float Thunder = 1f)
     {
         internal static readonly Look Default = new(true, 1f, 1f, 1f);
     }
@@ -327,6 +330,65 @@ internal static class StormLightning
             if (bolts[i].Light < bolts[dimmest].Light) dimmest = i;
         if (light > bolts[dimmest].Light) bolts[dimmest] = bolt;
         return count;
+    }
+
+    /// <summary>The speed of sound, blocks a second; thunder from a kilometre arrives three seconds late.</summary>
+    internal const double SoundBlocksPerSecond = 343;
+
+    /// <summary>Thunder from further away than this is not played.</summary>
+    internal const double ThunderReachBlocks = 12000;
+
+    /// <summary>How long after the flash its thunder arrives, in seconds.</summary>
+    internal static double ThunderDelay(double distance) => Math.Max(0, distance) / SoundBlocksPerSecond;
+
+    /// <summary>
+    /// Thunder's volume at a distance (dev.85; owner: "it should scale with distance"): 0.9 close by,
+    /// falling to a third at 4 km and a tenth at 9 km; a bolt is louder than a flash in the cloud.
+    /// Times the Thunder volume dial, at most 1; 0 beyond <see cref="ThunderReachBlocks"/>.
+    /// </summary>
+    internal static float ThunderVolume(double distance, bool bolt, float dial)
+    {
+        if (dial <= 0f || distance > ThunderReachBlocks) return 0f;
+        double level = 0.9 * Math.Exp(-Math.Max(0, distance) / 4000.0) * (bolt ? 1.35 : 1.0);
+        return (float)Math.Clamp(level * dial, 0.0, 1.0);
+    }
+
+    /// <summary>Deeper the further away, as the air takes the high notes: 1.05 close, 0.6 at the far end.
+    /// <paramref name="unit"/> in [0, 1) varies it a little stroke to stroke.</summary>
+    internal static float ThunderPitch(double distance, double unit) =>
+        (float)(Math.Clamp(1.05 - Math.Max(0, distance) / 16000.0, 0.6, 1.05) * (0.92 + 0.16 * unit));
+
+    /// <summary>The game's sound for a strike: its near crack for a bolt within 1.5 km, its distant rumble otherwise.</summary>
+    internal static string ThunderSound(double distance, bool bolt) =>
+        bolt && distance < 1500 ? "sounds/weather/lightning-near.ogg" : "sounds/weather/lightning-distant.ogg";
+
+    /// <summary>A unit hash of a stroke for its thunder's pitch.</summary>
+    internal static double ThunderUnit(in Stroke stroke) => Unit(stroke.Seed, 120);
+
+    /// <summary>At most this many lit spots on the ground: the flashes and the bolts.</summary>
+    internal const int MaxGroundFlashes = MaxFlashes + MaxBolts;
+
+    /// <summary>
+    /// The spots of ground lit now (dev.85), x, z, radius, light, into <paramref name="into"/>: under
+    /// each flash a wide, soft spread of half its light, under each bolt a smaller, bright pool. Times
+    /// Ground glow and, for bolts, the daylight fade (flashes carry it already). Returns how many.
+    /// </summary>
+    internal static int GroundFlashes(ReadOnlySpan<Flash> flashes, ReadOnlySpan<BoltFlash> bolts, float glow,
+        float boltScale, Span<(double X, double Z, float Radius, float Light)> into)
+    {
+        if (glow <= 0f) return 0;
+        int n = 0;
+        foreach (Flash f in flashes)
+        {
+            if (n >= into.Length) break;
+            into[n++] = (f.X, f.Z, f.Radius * 1.3f, f.Light * 0.5f * glow);
+        }
+        foreach (BoltFlash b in bolts)
+        {
+            if (n >= into.Length) break;
+            into[n++] = (b.X, b.Z, 140f, b.Light * 1.4f * glow * boltScale);
+        }
+        return n;
     }
 
     /// <summary>One straight piece of a bolt: its ends in world blocks, its width and light as a share of the main channel's.</summary>
