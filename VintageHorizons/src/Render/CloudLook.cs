@@ -35,8 +35,8 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
     bool Lightning = true, float LightningRate = 1f,
     float LightningBrightness = CloudLook.DefaultLightningBrightness, float LightningSize = CloudLook.DefaultLightningSize,
     float LightningBolts = StormLightning.DefaultBolts, float GroundGlow = CloudLook.DefaultGroundGlow,
-    float ThunderVolume = 1f, float SkyGlow = CloudLook.DefaultSkyGlow, float GroundGlowArea = 1f,
-    float BoltGlowArea = 1f)
+    float ThunderVolume = 1f, float SkyGlow = CloudLook.DefaultSkyGlow, float GroundGlowArea = CloudLook.DefaultGroundGlowArea,
+    float BoltGlowArea = CloudLook.DefaultBoltGlowArea)
 {
     /// <summary>The lightning switch and dials as the renderer takes them (dev.82). <c>Lightning</c>:
     /// distant lightning in storm clouds, off computes and lights nothing; <c>LightningRate</c>: how often
@@ -46,10 +46,11 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
         new(Lightning, LightningRate, LightningBrightness, LightningSize, LightningBolts, GroundGlow, ThunderVolume,
             SkyGlow, GroundGlowArea, BoltGlowArea);
 
-    /// <summary>The owner's own lightning settings, taken as the defaults (2026-11-23 screenshot): flash brightness
-    /// 200%, flash size 175%, ground glow 300%, sky glow 150%; rate, bolts and thunder as they were.</summary>
-    internal const float DefaultLightningBrightness = 2f, DefaultLightningSize = 1.75f, DefaultGroundGlow = 3f,
-        DefaultSkyGlow = 1.5f;
+    /// <summary>The owner's own lightning settings, taken as the defaults (his 2026-11-23 16:07 screenshot): flash
+    /// brightness 150%, flash size 175%, ground glow 300%, flash glow area 300%, bolt glow area 800%, sky glow 150%;
+    /// rate 100%, bolts 35% and thunder 100%.</summary>
+    internal const float DefaultLightningBrightness = 1.5f, DefaultLightningSize = 1.75f, DefaultGroundGlow = 3f,
+        DefaultSkyGlow = 1.5f, DefaultGroundGlowArea = 3f, DefaultBoltGlowArea = 8f;
 
     internal const float DefaultWetGround = 0.4f, DefaultSnowGround = 0.45f, DefaultHailGround = 0.4f;
 

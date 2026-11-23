@@ -58,7 +58,7 @@ internal static class StormLightning
     /// <param name="BoltArea">How far it spreads around a bolt, 0.25-10 (dev.90; owner: bolts and cloud flashes apart).</param>
     internal readonly record struct Look(bool On, float Rate, float Brightness, float Size, float Bolts = DefaultBolts,
         float GroundGlow = CloudLook.DefaultGroundGlow, float Thunder = 1f, float SkyGlow = CloudLook.DefaultSkyGlow,
-        float GroundArea = 1f, float BoltArea = 1f)
+        float GroundArea = CloudLook.DefaultGroundGlowArea, float BoltArea = CloudLook.DefaultBoltGlowArea)
     {
         internal static readonly Look Default =
             new(true, 1f, CloudLook.DefaultLightningBrightness, CloudLook.DefaultLightningSize);

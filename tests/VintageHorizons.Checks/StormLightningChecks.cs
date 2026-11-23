@@ -231,11 +231,11 @@ public static class StormLightningChecks
     static void Dev88(Check c)
     {
         CloudLook d = CloudLook.Default;
-        c.True(d.Lightning && d.LightningRate == 1f && d.LightningBrightness == 2f && d.LightningSize == 1.75f
+        c.True(d.Lightning && d.LightningRate == 1f && d.LightningBrightness == 1.5f && d.LightningSize == 1.75f && d.GroundGlowArea == 3f && d.BoltGlowArea == 8f
                 && d.LightningBolts == 0.35f && d.GroundGlow == 3f && d.ThunderVolume == 1f && d.SkyGlow == 1.5f,
             "the defaults are the owner's settings of 2026-11-23");
         var look = StormLightning.Look.Default;
-        c.True(look.Brightness == 2f && look.Size == 1.75f && look.GroundGlow == 3f && look.SkyGlow == 1.5f,
+        c.True(look.Brightness == 1.5f && look.Size == 1.75f && look.GroundGlow == 3f && look.SkyGlow == 1.5f && look.GroundArea == 3f && look.BoltArea == 8f,
             "the renderer starts from the same defaults before the config arrives");
         var flashes = new[] { new StormLightning.Flash(0, 0, 150, 1f) };
         var bolts = new[] { new StormLightning.BoltFlash(500, 0, 1f, 1) };
@@ -248,11 +248,11 @@ public static class StormLightningChecks
         StormLightning.GroundFlashes(flashes, bolts, 1f, 1f, spots, 1f, 10f);
         c.True(spots[0].Radius == flashRadius && spots[1].Radius == 10 * boltRadius,
             "Bolt glow area widens it under bolts only (dev.90; owner: bolts at 1000%, not the cloud flashes)");
-        c.True((d with { BoltGlowArea = 20f }).Normalize().BoltGlowArea == 10f && d.LightningLook.BoltArea == 1f
-                && (d with { BoltGlowArea = 5f }).WithLightningDefaults().BoltGlowArea == 1f,
+        c.True((d with { BoltGlowArea = 20f }).Normalize().BoltGlowArea == 10f && d.LightningLook.BoltArea == 8f
+                && (d with { BoltGlowArea = 5f }).WithLightningDefaults().BoltGlowArea == 8f,
             "Bolt glow area 25-1000%, 100% by default, reset with Lightning's Defaults");
         var legacyBolt = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>("{}")!;
-        c.Eq(1f, legacyBolt.LightningBoltGlowArea, "configs without it get the default");
+        c.Eq(8f, legacyBolt.LightningBoltGlowArea, "configs without it get the default");
         c.True(VintageHorizonsConfigLayout.DialRowsY + 28 + 18 + 8 * VintageHorizonsConfigDialog.LightningDialRowHeight + 30
                 <= VintageHorizonsConfigLayout.VersionY,
             "the Lightning page's nine dials end above the version line");
@@ -261,10 +261,10 @@ public static class StormLightningChecks
         c.True(renderer.Contains("ApplyGroundLightning(program, vanilla: true);", StringComparison.Ordinal),
             "vanilla terrain gets the glow's spots with its other frame values, whatever its shadows do");
         c.True((d with { GroundGlowArea = 20f }).Normalize().GroundGlowArea == 10f
-                && (d with { GroundGlowArea = 9f }).Normalize().GroundGlowArea == 9f && d.LightningLook.GroundArea == 1f,
+                && (d with { GroundGlowArea = 9f }).Normalize().GroundGlowArea == 9f && d.LightningLook.GroundArea == 3f,
             "Glow area 25-1000% (dev.89: the owner had 400% at the top), 100% by default, handed to the renderer");
         var legacy = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>("{}")!;
-        c.Eq(1f, legacy.LightningGroundGlowArea, "configs without it get the default");
+        c.Eq(3f, legacy.LightningGroundGlowArea, "configs without it get the default");
         c.True(VintageHorizonsConfigLayout.DialRowsY + 28 + 18 + 7 * VintageHorizonsConfigDialog.LightningDialRowHeight + 30
                 <= VintageHorizonsConfigLayout.VersionY,
             "the Lightning page's eight dials end above the version line");
@@ -341,7 +341,7 @@ public static class StormLightningChecks
         c.True(legacy.LightningGroundGlow == 3f && legacy.ThunderVolume == 1f, "configs without them get the defaults");
         CloudLook reset = (CloudLook.Default with { GroundGlow = 2f, ThunderVolume = 0.3f, GroundGlowArea = 3f })
             .WithLightningDefaults();
-        c.True(reset.GroundGlow == 3f && reset.ThunderVolume == 1f && reset.GroundGlowArea == 1f,
+        c.True(reset.GroundGlow == 3f && reset.ThunderVolume == 1f && reset.GroundGlowArea == 3f,
             "Lightning's Defaults resets them");
     }
 
@@ -667,7 +667,7 @@ public static class StormLightningChecks
             "Lightning's Defaults resets only lightning");
         c.True(CloudLook.Default.Lightning, "distant lightning is on by default");
         var legacy = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>("{}")!;
-        c.True(legacy.DistantLightning && legacy.LightningRate == 1f && legacy.LightningBrightness == 2f
+        c.True(legacy.DistantLightning && legacy.LightningRate == 1f && legacy.LightningBrightness == 1.5f
             && legacy.LightningSize == 1.75f && legacy.LightningBolts == StormLightning.DefaultBolts,
             "configs without them get lightning on at its defaults");
         c.True((CloudLook.Default with { LightningBolts = 3f }).Normalize().LightningBolts == 1f
