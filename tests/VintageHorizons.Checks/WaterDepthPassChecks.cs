@@ -128,8 +128,11 @@ public static class WaterDepthPassChecks
             && full.Contains("&& waterJunctionSnapshotReady"),
             "the exact picture is used only when this frame drew both images");
         c.True(renderer.Contains("BindExactWaterDepth(target);")
-            && silhouettePass.Contains("BindExactWaterDepth(p);"),
-            "every program that reads it binds it before drawing");
+            && (renderer.Contains("if (!ReferenceEquals(prog, waterDepthProg))\n            BindExactWaterDepth(prog);")
+                || renderer.Contains("if (!ReferenceEquals(prog, waterDepthProg))\r\n            BindExactWaterDepth(prog);")),
+            "ApplyFrameUniforms and RebindOwnSamplers both bind exact water depth so vanilla shadow patching cannot leave unit 10 clobbered");
+        c.True(silhouettePass.Contains("BindExactWaterDepth(p);"),
+            "silhouette pass binds exact water depth before drawing");
         c.True(LodTerrainSamplerLayout.Bindings.Contains(("vhCachedWaterDepth", LodTerrainSamplerLayout.CachedWaterDepth)),
             "the full-resolution image has a reserved unit the engine cannot hand to a table");
     }

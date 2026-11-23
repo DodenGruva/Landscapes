@@ -6846,6 +6846,12 @@ public partial class LodTerrainRenderer : IRenderer
         prog.Uniform("seasonTemperature", capi.Render.ShaderUniforms.SeasonTemperature);
         if (ReferenceEquals(prog, packedProg) || ReferenceEquals(prog, packedSolidProg))
             prog.Uniform("vhClimateLinear", linearSamplersBound ? 1 : 0);
+        // Every terrain/water shader except the water-depth pass itself reads exact water depth
+        // on units 10 and 17. VanillaShadowShaderPatcher binds vhCloudShadowBounds to unit 10
+        // during vanilla opaque terrain (0.37), so Pass 1 must rebind unit 10/17 here rather
+        // than relying on RebindOwnSamplers alone.
+        if (!ReferenceEquals(prog, waterDepthProg))
+            BindExactWaterDepth(prog);
     }
 
 
@@ -7503,6 +7509,12 @@ public partial class LodTerrainRenderer : IRenderer
         target.Uniform("vhTaaJitterY", taaJitterY);
         target.Uniform("vhTaaStartPixels", LodTaaMath.NudgeStartPixels(taaReachNow));
         target.Uniform("vhTaaFullPixels", LodTaaMath.FullPixels(taaReachNow));
+        DefaultShaderUniforms engineUniforms = rapi.ShaderUniforms;
+        prepassPlayerPos.Set(
+            (float)engineUniforms.playerReferencePos.X,
+            (float)engineUniforms.playerReferencePos.Y,
+            (float)engineUniforms.playerReferencePos.Z);
+        target.Uniform("playerpos", prepassPlayerPos);
         target.Uniform("bandSinkBlocks", Math.Max(0, BandSinkVoxels) / 16f);
     }
 
@@ -7605,6 +7617,7 @@ public partial class LodTerrainRenderer : IRenderer
                     else
                     {
                         RebindOwnSamplers(drawProgram);
+                        RestoreUseOverwrittenUniforms(drawProgram, viewDistance);
                         if (ReferenceEquals(drawProgram, packedProg))
                             drawProgram.Uniform("vhClimateLinear", linearBound ? 1 : 0);
                     }
@@ -7630,6 +7643,7 @@ public partial class LodTerrainRenderer : IRenderer
                     else
                     {
                         RebindOwnSamplers(packedSolidProg);
+                        RestoreUseOverwrittenUniforms(packedSolidProg, viewDistance);
                         packedSolidProg.Uniform("vhClimateLinear", linearBound ? 1 : 0);
                     }
                     for (int i = 0; i < batches.Count; i++)
@@ -8160,8 +8174,23 @@ public partial class LodTerrainRenderer : IRenderer
     /// Cheap enough to be unconditional: four binds, once per pass, against a defect that is
     /// invisible until someone paints a debug colour and notices the shape is wrong.
     /// </summary>
+    void RestoreUseOverwrittenUniforms(IShaderProgram target, float viewDistance)
+    {
+        // ShaderProgramBase.Use() resets viewDistance to ClientSettings.ViewDistance and
+        // playerpos to shaderUniforms.PlayerPos whenever a program includes fogandlight/vertexwarp.
+        target.Uniform("viewDistance", viewDistance);
+        DefaultShaderUniforms engineUniforms = capi.Render.ShaderUniforms;
+        prepassPlayerPos.Set(
+            (float)engineUniforms.playerReferencePos.X,
+            (float)engineUniforms.playerReferencePos.Y,
+            (float)engineUniforms.playerReferencePos.Z);
+        target.Uniform("playerpos", prepassPlayerPos);
+    }
+
     void RebindOwnSamplers(IShaderProgram target)
     {
+        if (DistantLightsEnabled && blockLightTiles.TextureId != 0)
+            target.BindTexture2D("blockLightTiles", blockLightTiles.TextureId, BlockLightUnit);
         if (readinessMaskActive && readinessMask != null && readinessMaskTexture != null)
             target.BindTexture2D("readinessMask", readinessMaskTexture.TextureId,
                 ReadinessMaskUnit);
