@@ -2495,6 +2495,17 @@ public static class SilhouetteChecks
                     StringComparison.Ordinal),
             "`.dlfog probe empty|tiny|march|off` times the fog's upsample or march with no work or one pixel, "
                 + "and restores the scissor");
+        // The step-limit test: the same budget in shader and renderer, and the limit only ever
+        // stops a ray sooner.
+        c.True(fogFragment.Contains("const int MaxFogSteps = 192;", StringComparison.Ordinal)
+                && fogPass.Contains("internal const int SilhouetteFogMaxSteps = 192;", StringComparison.Ordinal)
+                && fogPass.Contains("public int SilhouetteFogStepLimit { get; set; } = SilhouetteFogMaxSteps;",
+                    StringComparison.Ordinal)
+                && fogFragment.Contains("if (rayDistance >= marchEnd || transmittance < 0.01 || stepIndex >= fogStepLimit) break;",
+                    StringComparison.Ordinal)
+                && fogPass.Contains("p.Uniform(\"fogStepLimit\", Math.Clamp(SilhouetteFogStepLimit, 1, SilhouetteFogMaxSteps));",
+                    StringComparison.Ordinal),
+            "`.dlfog steps` stops rays sooner for a timing test and changes nothing at its default of 192");
         foreach (string part in new[] { "vh:fog march", "vh:fog mask", "vh:fog resolve", "vh:fog composite" })
             c.True(fogPass.Contains("SilhouetteFogCapturePart(\"" + part + "\")", StringComparison.Ordinal),
                 "`.dlframe` times the fog's " + part[7..] + " pass on its own");

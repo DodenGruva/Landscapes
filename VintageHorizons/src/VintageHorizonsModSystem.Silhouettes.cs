@@ -104,7 +104,9 @@ public partial class VintageHorizonsModSystem
                 + "four times the cost) or the usual one ray per 2x2 block. probe empty/tiny/march/off: "
                 + "timing diagnostic, the fog's upsample does no work (empty) or draws one pixel "
                 + "(tiny), or the march draws one pixel (march); the fog is not drawn properly "
-                + "meanwhile. stats: the full report, written to the log.")
+                + "meanwhile. steps <n>: timing test, every ray stops after n steps (1 to 192; "
+                + "steps alone puts back 192); thick fog may look thinner meanwhile. stats: the full "
+                + "report, written to the log.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("action"),
                 capi.ChatCommands.Parsers.OptionalWord("value"))
             .HandleWith(args =>
@@ -150,12 +152,23 @@ public partial class VintageHorizonsModSystem
                                     + ".dlfog probe march or .dlfog probe off");
                         }
                         break;
+                    case "steps":
+                        if (value == null)
+                            renderer.SilhouetteFogStepLimit = LodTerrainRenderer.SilhouetteFogMaxSteps;
+                        else if (int.TryParse(value, out int steps) && steps >= 1
+                            && steps <= LodTerrainRenderer.SilhouetteFogMaxSteps)
+                            renderer.SilhouetteFogStepLimit = steps;
+                        else
+                            return TextCommandResult.Error("[Landscapes] use .dlfog steps 1 to "
+                                + LodTerrainRenderer.SilhouetteFogMaxSteps + ", or .dlfog steps alone for the usual "
+                                + LodTerrainRenderer.SilhouetteFogMaxSteps);
+                        break;
                     case "stats":
                         break;
                     default:
                         return TextCommandResult.Error("[Landscapes] use .dlfog, .dlfog on, .dlfog off, "
                             + ".dlfog memory on|off, .dlfog sparse on|off, .dlfog fullres, .dlfog halfres, "
-                            + ".dlfog probe empty|tiny|march|off or .dlfog stats");
+                            + ".dlfog probe empty|tiny|march|off, .dlfog steps <n> or .dlfog stats");
                 }
                 // The full report goes to the log only: a long reply in chat made every later
                 // command freeze the game while the chat laid it out again (owner's dev.70 test).
@@ -202,7 +215,9 @@ public partial class VintageHorizonsModSystem
             + (renderer.SilhouetteFogFullResolution ? "full resolution (diagnostic)" : "half resolution")
             + SeamFogProbeText();
 
-    string SeamFogProbeText() => renderer.SilhouetteFogProbe switch
+    string SeamFogProbeText() => (renderer.SilhouetteFogStepLimit < LodTerrainRenderer.SilhouetteFogMaxSteps
+            ? $", rays stop after {renderer.SilhouetteFogStepLimit} steps (test)" : "")
+        + renderer.SilhouetteFogProbe switch
     {
         LodTerrainRenderer.SilhouetteFogProbeMode.Empty => ", probe empty: the upsample does no work and the fog is not drawn",
         LodTerrainRenderer.SilhouetteFogProbeMode.Tiny => ", probe tiny: the upsample draws one pixel and the fog is not drawn",

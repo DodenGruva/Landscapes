@@ -186,6 +186,15 @@ public partial class LodTerrainRenderer
 
     public SilhouetteFogProbeMode SilhouetteFogProbe { get; set; }
 
+    /// <summary>The march's step budget per ray, as the shader declares it (MaxFogSteps).</summary>
+    internal const int SilhouetteFogMaxSteps = 192;
+
+    /// <summary>
+    /// A timing test (`.dlfog steps &lt;n&gt;`, 0.5.3-dev.79, session-only): every ray stops after this
+    /// many steps. At <see cref="SilhouetteFogMaxSteps"/> nothing changes.
+    /// </summary>
+    public int SilhouetteFogStepLimit { get; set; } = SilhouetteFogMaxSteps;
+
     /// <summary>Set when the march targets were made afresh: they hold no ray worth keeping.</summary>
     bool silhouetteFogLowRecreated;
 
@@ -891,6 +900,7 @@ public partial class LodTerrainRenderer
             GL.BindFramebuffer(FramebufferTarget.Framebuffer, silhouetteFogLowFramebuffer);
             GL.Viewport(0, 0, silhouetteFogLowWidth, silhouetteFogLowHeight);
             p.Uniform("fogMarchParity", marchParity);
+            p.Uniform("fogStepLimit", Math.Clamp(SilhouetteFogStepLimit, 1, SilhouetteFogMaxSteps));
             p.Uniform("fogLowWidth", silhouetteFogLowWidth);
             p.Uniform("fogLowHeight", silhouetteFogLowHeight);
             // Sparse: one square per marching tile, the same number in every row (the vertex

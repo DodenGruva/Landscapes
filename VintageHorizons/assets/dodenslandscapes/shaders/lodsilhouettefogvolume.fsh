@@ -149,6 +149,10 @@ const float SunProbeReuseBlocks = 3.0;
 // within the step budget. Dense fog keeps short steps whatever the distance.
 const float FarStepFraction = 0.02;
 const int MaxFogSteps = 192;
+// `.dlfog steps <n>` (0.5.3-dev.79 test, session-only): stops every ray after this many steps,
+// to time whether the march lasts as long as its longest rays. MaxFogSteps when unset, which
+// changes nothing.
+uniform int fogStepLimit;
 // The curtain is a veil, not a wall (owner, 2026-10-18: less coverage looks more real and costs
 // less): a sheet from a little behind the outermost stretch of wall out over the band's margin
 // and fringe, dense in its falling streams and nearly clear between them, so the wall shows
@@ -739,7 +743,7 @@ void main()
 
     for (int stepIndex = 0; stepIndex < MaxFogSteps; stepIndex++)
     {
-        if (rayDistance >= marchEnd || transmittance < 0.01) break;
+        if (rayDistance >= marchEnd || transmittance < 0.01 || stepIndex >= fogStepLimit) break;
         vec3 relative = rayDirection * rayDistance;
         vec3 fieldPosition = cameraInField + relative;
         vec2 fieldUv = fieldPosition.xz / vec2(fieldBlocksX, fieldBlocksZ);
