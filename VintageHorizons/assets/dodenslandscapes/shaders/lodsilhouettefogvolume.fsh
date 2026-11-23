@@ -63,18 +63,19 @@ uniform int fogResolutionScale;
 // The texel of a one-surface block marched this frame, 0 to 3 (x + 2y), turning every frame;
 // -1 without the fog's memory, when every block takes the farthest or nearest as before.
 uniform int fogSampleCorner;
-// Which checkerboard half of the blocks this draw marches, 0 or 1 (0.5.3-dev.75). Each half
-// has its own target half as wide as the march: pixel (x, y) of half p is block
-// (2x + ((p + y) & 1), y). Packed so, every pixel the graphics card shades marches; 0.5.3-dev.74
-// skipped every other pixel of one full-size target instead, and since a card shades pixels in
-// groups that wait for their slowest member, that saved nothing. Sparse frames draw one half
-// and keep the other from the frame before; otherwise both halves are drawn.
+// Which half of the march's tiles of SparseTileBlocks x SparseTileBlocks blocks march this
+// frame, by checkerboard (0.5.3-dev.76); the other half keep last frame's rays, and the upsample
+// fills them from the fog's memory. -1 marches every block.
+//
+// A graphics card shades pixels in groups of 32 or 64 that wait for their slowest member, so
+// what it skips has to be whole groups. 0.5.3-dev.74 skipped every other block: every group
+// stayed half busy and nothing was saved. 0.5.3-dev.75 packed each checkerboard half into a
+// target half as wide: every pixel worked, but each group spread over twice the screen, its rays
+// parted ways and read memory further apart, and each ray cost about half again as much (owner's
+// capture: 0.23 ms for the whole march against dev.74's 0.15). A tile is at least one whole group
+// and its rays stay neighbours.
 uniform int fogMarchParity;
-// The march's size in blocks: half the screen, or the whole screen under `.dlfog fullres`.
-// Two scalars, not an ivec2: the engine sets a vector of integers as floats, which the driver
-// refuses, and the uniform silently keeps its old value (G42).
-uniform int fogLowWidth;
-uniform int fogLowHeight;
+const int SparseTileBlocks = 8;
 
 uniform vec4 rgbaFogIn;
 uniform vec3 sunPosition;
@@ -630,17 +631,11 @@ void main()
     // both sides of the edge. Over one surface: this frame's turn of the four, so over four
     // frames each texel has its own ray for the memory to gather.
     ivec2 depthSize = textureSize(sceneDepth, 0);
-    ivec2 packedTexel = ivec2(gl_FragCoord.xy);
-    ivec2 lowTexel = ivec2(2 * packedTexel.x + ((fogMarchParity + packedTexel.y) & 1),
-        packedTexel.y);
+    ivec2 lowTexel = ivec2(gl_FragCoord.xy);
     bool wantFar = ((lowTexel.x + lowTexel.y) & 1) == 0;
-    // An odd width leaves one half's last column past the edge.
-    if (lowTexel.x >= fogLowWidth)
-    {
-        outFog = vec4(0.0);
-        outDistance = vec2(0.0);
-        return;
-    }
+    // Not this tile's frame: its last rays and their records stay in the never-cleared targets.
+    ivec2 tile = lowTexel / SparseTileBlocks;
+    if (fogMarchParity >= 0 && ((tile.x + tile.y) & 1) != fogMarchParity) discard;
     // At full resolution a block is one pixel: there is no other corner to choose from.
     int blockSize = clamp(fogResolutionScale, 1, 2);
     int nearCorner = 0;

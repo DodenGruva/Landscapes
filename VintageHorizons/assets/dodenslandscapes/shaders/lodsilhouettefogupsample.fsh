@@ -2,7 +2,9 @@
 
 // Rebuilds the half-resolution seam fog at full resolution, and keeps a memory of it. The
 // result is premultiplied fog written to the fog's own history texture; a separate composite
-// pass lays it over the scene.
+// pass lays it over the scene. The texture is cleared before this pass, and a pixel with no fog
+// to show writes nothing (0.5.3-dev.76): writing zeros over the whole screen was most of this
+// pass's cost wherever the fog was thin.
 //
 // This frame's estimate: each screen pixel blends the four nearest marched rays by position,
 // but only as far as each ray ended at about the same distance as this pixel's own: fog
@@ -24,18 +26,15 @@
 // (the same lesson as distant anti-aliasing's 0.4.57).
 
 uniform sampler2D sceneDepth;
-// The march's two checkerboard halves (0.5.3-dev.75): block (x, y) is in the even half when x + y
-// is even, at (x / 2, y) of its half. Each holds the fog, and the ray's length with which texel
-// of its block it was (x + 2y).
-uniform sampler2D fogLowEven;
-uniform sampler2D fogLowOdd;
-uniform sampler2D fogLowDistanceEven;
-uniform sampler2D fogLowDistanceOdd;
-// The march's size in blocks.
-// Two scalars, not an ivec2: the engine sets a vector of integers as floats, which the driver
-// refuses, and the uniform silently keeps its old value (G42).
-uniform int fogLowWidth;
-uniform int fogLowHeight;
+uniform sampler2D fogLow;
+// The marched ray's length, and which texel of its block it was (x + 2y).
+uniform sampler2D fogLowDistance;
+// Which checkerboard half of the march's tiles marched this frame (lodsilhouettefogvolume.fsh);
+// -1 when all did. A block of the other half holds last frame's ray: a pixel among only such
+// blocks takes its fog from the memory, carried with the camera, rather than from a ray one
+// frame behind.
+uniform int fogMarchParity;
+const int SparseTileBlocks = 8;
 // Which tiles of fogMaskTileBlocks x fogMaskTileBlocks blocks have any fog this pixel could read
 // (lodsilhouettefogmask.fsh): a fog-free pixel stops after one read.
 uniform sampler2D fogTileMask;
@@ -64,25 +63,24 @@ layout(location = 0) out vec4 outFog;
 
 ivec2 vhClampBlock(ivec2 block)
 {
-    return clamp(block, ivec2(0), ivec2(fogLowWidth, fogLowHeight) - ivec2(1));
+    return clamp(block, ivec2(0), textureSize(fogLow, 0) - ivec2(1));
 }
 
 vec4 vhLowFog(ivec2 block)
 {
-    block = vhClampBlock(block);
-    ivec2 packedTexel = ivec2(block.x >> 1, block.y);
-    return ((block.x + block.y) & 1) == 0
-        ? texelFetch(fogLowEven, packedTexel, 0)
-        : texelFetch(fogLowOdd, packedTexel, 0);
+    return texelFetch(fogLow, vhClampBlock(block), 0);
 }
 
 vec2 vhLowRay(ivec2 block)
 {
-    block = vhClampBlock(block);
-    ivec2 packedTexel = ivec2(block.x >> 1, block.y);
-    return ((block.x + block.y) & 1) == 0
-        ? texelFetch(fogLowDistanceEven, packedTexel, 0).rg
-        : texelFetch(fogLowDistanceOdd, packedTexel, 0).rg;
+    return texelFetch(fogLowDistance, vhClampBlock(block), 0).rg;
+}
+
+// Whether a block's ray was marched this frame.
+bool vhFresh(ivec2 block)
+{
+    ivec2 tile = vhClampBlock(block) / SparseTileBlocks;
+    return fogMarchParity < 0 || ((tile.x + tile.y) & 1) == fogMarchParity;
 }
 
 void main()
@@ -90,12 +88,9 @@ void main()
     ivec2 fullSize = textureSize(sceneDepth, 0);
     ivec2 texel = clamp(ivec2(gl_FragCoord.xy), ivec2(0), fullSize - ivec2(1));
     int scale = clamp(fogResolutionScale, 1, 2);
-    // No fog anywhere this pixel could read: one read decides it.
-    if (texelFetch(fogTileMask, (texel / scale) / fogMaskTileBlocks, 0).r < 0.5)
-    {
-        outFog = vec4(0.0);
-        return;
-    }
+    // No fog anywhere this pixel could read: one read decides it, and nothing is written over
+    // the cleared texture.
+    if (texelFetch(fogTileMask, (texel / scale) / fogMaskTileBlocks, 0).r < 0.5) discard;
     // Where the marched rays lie: this frame's texel of each block when the texels turn, else
     // the middle of each block, as before the memory.
     bool remembering = fogSampleCorner >= 0;
@@ -120,11 +115,7 @@ void main()
     // None of them has fog the composite would draw: neither the blend nor the memory, held to
     // their range, can either. A pixel in a tile with fog elsewhere stops here, before any
     // depth or history read.
-    if (strongest < 0.002)
-    {
-        outFog = vec4(0.0);
-        return;
-    }
+    if (strongest < 0.002) discard;
 
     // The same endpoint reconstruction as the march, so equal surfaces compare equal.
     float depth = min(texelFetch(sceneDepth, texel, 0).r, 0.999999);
@@ -135,27 +126,39 @@ void main()
     float surfaceDistance = length(viewPosition);
     float tolerance = surfaceDistance * 0.03 + 1.0;
 
+    // The blend's four rays: from those marched this frame where there are any.
     ivec2 firstAround = centreBlock - ivec2(1);
+    vec4 cornerFog[4];
+    float cornerGap[4];
+    float cornerWeight[4];
+    bool cornerFresh[4];
+    bool anyFresh = false;
+    for (int corner = 0; corner < 4; corner++)
+    {
+        ivec2 offset = ivec2(corner & 1, corner >> 1);
+        ivec2 unclamped = lowBase + offset;
+        ivec2 index = unclamped - firstAround;
+        cornerFog[corner] = around[index.y * 3 + index.x];
+        cornerGap[corner] = abs(vhLowRay(unclamped).r - surfaceDistance);
+        float bilinear = (offset.x == 1 ? fraction.x : 1.0 - fraction.x)
+            * (offset.y == 1 ? fraction.y : 1.0 - fraction.y);
+        cornerWeight[corner] = bilinear * exp(-cornerGap[corner] / tolerance);
+        cornerFresh[corner] = vhFresh(unclamped);
+        anyFresh = anyFresh || cornerFresh[corner];
+    }
     vec4 blended = vec4(0.0);
     float weights = 0.0;
     vec4 closest = vec4(0.0);
     float closestGap = 1e30;
     for (int corner = 0; corner < 4; corner++)
     {
-        ivec2 offset = ivec2(corner & 1, corner >> 1);
-        ivec2 unclamped = lowBase + offset;
-        ivec2 index = unclamped - firstAround;
-        vec4 fog = around[index.y * 3 + index.x];
-        float gap = abs(vhLowRay(unclamped).r - surfaceDistance);
-        float bilinear = (offset.x == 1 ? fraction.x : 1.0 - fraction.x)
-            * (offset.y == 1 ? fraction.y : 1.0 - fraction.y);
-        float weight = bilinear * exp(-gap / tolerance);
-        blended += fog * weight;
-        weights += weight;
-        if (gap < closestGap)
+        if (anyFresh && !cornerFresh[corner]) continue;
+        blended += cornerFog[corner] * cornerWeight[corner];
+        weights += cornerWeight[corner];
+        if (cornerGap[corner] < closestGap)
         {
-            closestGap = gap;
-            closest = fog;
+            closestGap = cornerGap[corner];
+            closest = cornerFog[corner];
         }
     }
     // No sample ended near this pixel's surface: take the nearest match rather than a blend.
@@ -166,7 +169,7 @@ void main()
     ivec2 ownBlock = vhClampBlock(texel / scale);
     int ownCorner = scale == 2 ? (texel.x & 1) + 2 * (texel.y & 1) : 0;
     vec2 ownRay = vhLowRay(ownBlock);
-    bool exact = int(ownRay.y + 0.5) == ownCorner;
+    bool exact = int(ownRay.y + 0.5) == ownCorner && vhFresh(ownBlock);
     if (exact && (remembering || scale == 1)) current = vhLowFog(ownBlock);
 
     vec4 result = current;
@@ -195,6 +198,9 @@ void main()
                 float motion = length((previousUv - screenUv) * vec2(fullSize));
                 float share = (exact ? fogMemoryExact : fogMemoryFilled)
                     * mix(1.0, 0.5, smoothstep(0.0, max(1.0, fogMemoryFastPixels), motion));
+                // No ray around this pixel was marched this frame: the memory, carried with the
+                // camera, is newer than any of them.
+                if (!anyFresh) share = 1.0;
                 result = mix(current, remembered, share);
             }
         }
