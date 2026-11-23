@@ -73,8 +73,8 @@ public partial class LodTerrainRenderer
             StormLightning.Look look = lightningLook;
             string dials = string.Format(System.Globalization.CultureInfo.InvariantCulture,
                 "rate {0:0.00}, brightness {1:0.00}, size {2:0.00}, bolts {3:0.00}, ground glow {4:0.00}, thunder {5:0.00}, "
-                + "sky glow {6:0.00} (now {7:0.000}), glow area {8:0.00}",
-                look.Rate, look.Brightness, look.Size, look.Bolts, look.GroundGlow, look.Thunder, look.SkyGlow, skyGlowWeight, look.GroundArea);
+                + "sky glow {6:0.00} (now {7:0.000}), glow area {8:0.00} under flashes and {9:0.00} under bolts",
+                look.Rate, look.Brightness, look.Size, look.Bolts, look.GroundGlow, look.Thunder, look.SkyGlow, skyGlowWeight, look.GroundArea, look.BoltArea);
             if (!look.On) return "distant lightning off (" + dials + ")";
             string pass = OrderedLightningDrawing ? "lit per pixel in our cloud pass"
                 : cloudLightning?.Patched == true ? "lit per 50-block tile in the game's cloud colour pass"
@@ -414,7 +414,21 @@ public partial class LodTerrainRenderer
     readonly (double X, double Z, float Radius, float Light)[] groundFlashSpots =
         new (double, double, float, float)[StormLightning.MaxGroundFlashes];
     readonly float[] groundFlashUniforms = new float[StormLightning.MaxGroundFlashes * 4];
-    readonly Dictionary<int, (int Count, int Flashes, int Colour)> groundFlashLocations = new();
+    readonly Dictionary<int, (int Count, int Flashes, int Colour, int PerLight)> groundFlashLocations = new();
+
+    /// <summary>
+    /// One over the light distant terrain has at the seam, where vanilla hands over to it (the terrain
+    /// shader's 1.05 * sunLightLevel * ambient * brightness floor): a vanilla pixel divided by it is its
+    /// texture again, for ground the sky lights. At most 30, for the darkest nights (dev.90).
+    /// </summary>
+    float GroundFlashPerLight()
+    {
+        float sun = LightSunLevel ? SunLightLevel() : 1f;
+        float floor = BrightnessFloorScale(seamAmbient, sun, capi.Settings.Float["minbrightness"],
+            capi.Settings.Int["maxDynamicLights"]);
+        float ambient = 0.299f * seamAmbient.X + 0.587f * seamAmbient.Y + 0.114f * seamAmbient.Z;
+        return 1f / Math.Max(1f / 30f, 1.05f * sun * ambient * floor);
+    }
 
     /// <summary>
     /// Cached terrain's ground glow, set with the rest of a terrain program's frame values. Set by
@@ -428,7 +442,8 @@ public partial class LodTerrainRenderer
         {
             at = (OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashCount"),
                 OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashes"),
-                OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashColour"));
+                OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashColour"),
+                OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashPerLight"));
             groundFlashLocations[id] = at;
         }
         if (at.Count < 0) return;
@@ -441,10 +456,12 @@ public partial class LodTerrainRenderer
                 * StormLightning.DaylightFade(capi.World.Calendar.DayLightStrength);
             count = StormLightning.GroundFlashes(lightningLit.AsSpan(0, flashes),
                 allBolts.AsSpan(0, bolts), Math.Clamp(lightningLook.GroundGlow, 0f, 6f), boltScale,
-                groundFlashSpots, lightningLook.GroundArea);
+                groundFlashSpots, lightningLook.GroundArea, lightningLook.BoltArea);
         }
         OpenTK.Graphics.OpenGL4.GL.Uniform1(at.Count, count);
         if (count == 0) return;
+        // Vanilla terrain only (dev.90): the inverse of distant terrain's light at the seam.
+        if (at.PerLight >= 0) OpenTK.Graphics.OpenGL4.GL.Uniform1(at.PerLight, GroundFlashPerLight());
         for (int i = 0; i < count; i++)
         {
             var spot = groundFlashSpots[i];

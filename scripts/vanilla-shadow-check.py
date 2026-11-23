@@ -45,6 +45,7 @@ SHADOW_NEAR_TERM = extract_cs_string("ShadowNearTerm")
 DAY_BOOST_LINE = extract_cs_string("DayBoostLine")
 NORMAL_FLOOR_EXPR = extract_cs_string("NormalFloorExpr")
 WATER_SPECULAR_EXPR = extract_cs_string("WaterSpecularExpr")
+GROUND_FLASH_LINE = extract_cs_string("GroundFlashLine")
 
 
 def patch_vertex(source):
@@ -81,7 +82,8 @@ def inject_debug(source, anchor):
     fog = source.find(FRAG_FOG_LINE, start)
     if fog < 0 or fog - start > 600:
         return source
-    return source[:fog] + "if (vhShadowSplitDebug == 1) rgbaPixel.rgb = vhApplyShadowDebug(rgbaPixel.rgb);\n\t" + source[fog:]
+    return (source[:fog] + GROUND_FLASH_LINE
+            + "if (vhShadowSplitDebug == 1) rgbaPixel.rgb = vhApplyShadowDebug(rgbaPixel.rgb);\n\t" + source[fog:])
 
 
 def patch_fragment(source):

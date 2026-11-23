@@ -165,6 +165,9 @@ public partial class LodTerrainRenderer
         AssignSamplerUnit(program, "vhLodShadowMap");
         AssignSamplerUnit(program, "vhHorizonShadowMap");
 
+        // Distant lightning's ground glow on vanilla terrain (dev.90), whatever the shadows do.
+        ApplyGroundLightning(program);
+
         if (!VanillaTerrainShadowsEnabled)
         {
             SetUniform(program, "vhVanillaShadowsOn", 0);

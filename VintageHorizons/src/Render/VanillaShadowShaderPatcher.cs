@@ -498,6 +498,22 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "    return b;\n"
         + "}\n"
         + "\n"
+        + "uniform int vhGroundFlashCount;\n"
+        + "uniform vec4 vhGroundFlashes[16];\n"
+        + "uniform vec3 vhGroundFlashColour;\n"
+        + "uniform float vhGroundFlashPerLight;\n"
+        + "\n"
+        + "vec3 vhGroundFlash(vec3 lit) {\n"
+        + "    float vhFlashLit = 0.0;\n"
+        + "    for (int vhFlash = 0; vhFlash < vhGroundFlashCount; vhFlash++) {\n"
+        + "        vec4 vhF = vhGroundFlashes[vhFlash];\n"
+        + "        vec2 vhD = (vhWorldPos.xz - vhF.xy) / max(vhF.z, 1.0);\n"
+        + "        float vhQ = max(0.0, 1.0 - dot(vhD, vhD));\n"
+        + "        vhFlashLit += vhF.w * vhQ * vhQ;\n"
+        + "    }\n"
+        + "    return lit * vhGroundFlashPerLight * vhGroundFlashColour * min(vhFlashLit, 1.5);\n"
+        + "}\n"
+        + "\n"
         + "vec3 vhApplyShadowDebug(vec3 col) {\n"
         + "    float m = max(vhDbgVanilla, max(vhDbgHill, vhDbgCloud));\n"
         + "    if (m <= 0.01) return col;\n"
@@ -620,6 +636,17 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Distant lightning's ground glow on vanilla terrain, after shadow and before fog (dev.90; owner: our
+    /// light did not spill into the vanilla area). <c>vhGroundFlash</c> in <see cref="FragmentHelpers"/>
+    /// takes the same lit spots as cached terrain, camera-relative. A vanilla pixel is already its texture
+    /// times its light, so dividing by the light at the seam (<c>vhGroundFlashPerLight</c>, the inverse of
+    /// distant terrain's own light there) recovers the texture for sky-lit ground, and the glow is added as
+    /// distant terrain adds it: no edge where vanilla hands over.
+    /// </summary>
+    internal const string GroundFlashLine =
+        "if (vhGroundFlashCount > 0) rgbaPixel.rgb += vhGroundFlash(rgbaPixel.rgb);\n\t";
+
     static string InjectDebugAfterAnchor(string source, string fnAnchor)
     {
         int start = source.IndexOf(fnAnchor, StringComparison.Ordinal);
@@ -627,6 +654,7 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         int fogAt = source.IndexOf(FragmentApplyFogLine, start, StringComparison.Ordinal);
         if (fogAt < 0 || fogAt - start > 600) return source;
         return source[..fogAt]
+            + GroundFlashLine
             + "if (vhShadowSplitDebug == 1) rgbaPixel.rgb = vhApplyShadowDebug(rgbaPixel.rgb);\n\t"
             + source[fogAt..];
     }

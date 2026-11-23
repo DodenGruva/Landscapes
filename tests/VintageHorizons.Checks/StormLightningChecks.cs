@@ -202,8 +202,23 @@ public static class StormLightningChecks
         StormLightning.GroundFlashes(flashes, bolts, 1f, 1f, spots, 1f);
         float flashRadius = spots[0].Radius, boltRadius = spots[1].Radius, flashLight = spots[0].Light;
         StormLightning.GroundFlashes(flashes, bolts, 1f, 1f, spots, 2f);
-        c.True(spots[0].Radius == 2 * flashRadius && spots[1].Radius == 2 * boltRadius && spots[0].Light == flashLight,
-            "Glow area widens the ground glow under flashes and bolts without changing its brightness");
+        c.True(spots[0].Radius == 2 * flashRadius && spots[1].Radius == boltRadius && spots[0].Light == flashLight,
+            "Flash glow area widens the glow under cloud flashes only, without changing its brightness");
+        StormLightning.GroundFlashes(flashes, bolts, 1f, 1f, spots, 1f, 10f);
+        c.True(spots[0].Radius == flashRadius && spots[1].Radius == 10 * boltRadius,
+            "Bolt glow area widens it under bolts only (dev.90; owner: bolts at 1000%, not the cloud flashes)");
+        c.True((d with { BoltGlowArea = 20f }).Normalize().BoltGlowArea == 10f && d.LightningLook.BoltArea == 1f
+                && (d with { BoltGlowArea = 5f }).WithLightningDefaults().BoltGlowArea == 1f,
+            "Bolt glow area 25-1000%, 100% by default, reset with Lightning's Defaults");
+        var legacyBolt = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>("{}")!;
+        c.Eq(1f, legacyBolt.LightningBoltGlowArea, "configs without it get the default");
+        c.True(VintageHorizonsConfigLayout.DialRowsY + 28 + 18 + 8 * VintageHorizonsConfigDialog.LightningDialRowHeight + 30
+                <= VintageHorizonsConfigLayout.VersionY,
+            "the Lightning page's nine dials end above the version line");
+        string renderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
+            "LodTerrainRenderer.VanillaShadows.cs"));
+        c.True(renderer.Contains("ApplyGroundLightning(program);", StringComparison.Ordinal),
+            "vanilla terrain gets the glow's spots with its other frame values, whatever its shadows do");
         c.True((d with { GroundGlowArea = 20f }).Normalize().GroundGlowArea == 10f
                 && (d with { GroundGlowArea = 9f }).Normalize().GroundGlowArea == 9f && d.LightningLook.GroundArea == 1f,
             "Glow area 25-1000% (dev.89: the owner had 400% at the top), 100% by default, handed to the renderer");

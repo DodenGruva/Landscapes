@@ -361,6 +361,7 @@ public class VintageHorizonsConfig
     public float ThunderVolume = Render.CloudLook.Default.ThunderVolume;
     public float LightningSkyGlow = Render.CloudLook.Default.SkyGlow;
     public float LightningGroundGlowArea = Render.CloudLook.Default.GroundGlowArea;
+    public float LightningBoltGlowArea = Render.CloudLook.Default.BoltGlowArea;
 
     /// <summary>
     /// The settings window shows its Developer tab, with every tuning dial. Off by default
@@ -4185,7 +4186,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         config.WetGround, config.SnowGround, config.HailGround,
         config.DistantLightning, config.LightningRate, config.LightningBrightness, config.LightningSize,
         config.LightningBolts, config.LightningGroundGlow, config.ThunderVolume, config.LightningSkyGlow,
-        config.LightningGroundGlowArea).Normalize();
+        config.LightningGroundGlowArea, config.LightningBoltGlowArea).Normalize();
 
     /// <summary>Puts a cloud look in force at once, without saving it: the dials preview with this.</summary>
     void ApplyCloudLook(CloudLook look)
@@ -4236,6 +4237,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         config.ThunderVolume = look.ThunderVolume;
         config.LightningSkyGlow = look.SkyGlow;
         config.LightningGroundGlowArea = look.GroundGlowArea;
+        config.LightningBoltGlowArea = look.BoltGlowArea;
         SaveConfig();
     }
 
@@ -5164,7 +5166,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "| hazedistance 0.5-16 (kilometres past vanilla to two thirds of it) | wetground 0-1 (rain darkens "
                 + "distant ground under it; 0 off) | snowground 0-1 (snow lightens it) | hailground 0-1 (hail lightens "
                 + "it, a little blue) | lightning on|off|test (flashes rolling through storm clouds; test lights one "
-                + "ahead whatever the weather) | lightningrate 0-4 | lightningbrightness 0-3 | lightningsize 0.25-3 | lightningbolts 0-1 (share of distant strokes that end in a bolt) | groundglow 0-6 (ground lit under a flash) | glowarea 0.25-10 (how far that light spreads) | thunder 0-2 (thunder volume; 0 silent) | skyglow 0-3 (the whole dark scene lit faintly by a flash) "
+                + "ahead whatever the weather) | lightningrate 0-4 | lightningbrightness 0-3 | lightningsize 0.25-3 | lightningbolts 0-1 (share of distant strokes that end in a bolt) | groundglow 0-6 (ground lit under a flash) | glowarea 0.25-10 (how far that light spreads under a cloud flash) | boltglowarea 0.25-10 (under a bolt) | thunder 0-2 (thunder volume; 0 silent) | skyglow 0-3 (the whole dark scene lit faintly by a flash) "
                 + "| lightningtest 1 (a test stroke in the cloud only) | lightningtest 2 (with its bolt) | lightningtest <blocks> (with its bolt, that far ahead).")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("value"),
                       capi.ChatCommands.Parsers.OptionalWord("fill"))
@@ -5211,7 +5213,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                     return TextCommandResult.Success(dials);
                 }
 
-                if (value is "lightning" or "lightningrate" or "lightningbrightness" or "lightningsize" or "lightningbolts" or "groundglow" or "thunder" or "skyglow" or "glowarea" or "lightningtest")
+                if (value is "lightning" or "lightningrate" or "lightningbrightness" or "lightningsize" or "lightningbolts" or "groundglow" or "thunder" or "skyglow" or "glowarea" or "boltglowarea" or "lightningtest")
                 {
                     string word = args.Parsers[1].IsMissing ? "" : ((string)args[1]).ToLowerInvariant();
                     if (renderer == null)
@@ -5252,6 +5254,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                             "thunder" => look with { ThunderVolume = dial },
                             "skyglow" => look with { SkyGlow = dial },
                             "glowarea" => look with { GroundGlowArea = dial },
+                            "boltglowarea" => look with { BoltGlowArea = dial },
                             _ => look with { LightningSize = dial },
                         };
                     }

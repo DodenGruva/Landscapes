@@ -199,9 +199,18 @@ public static class TerrainShadowChecks
                     c.True(!patchedFrag.Contains("vhEarlyAlpha", StringComparison.Ordinal),
                         $"{passName} does not receive chunkopaque-only early alpha discard");
 
+                c.True(patchedFrag.Contains(VanillaShadowShaderPatcher.GroundFlashLine, StringComparison.Ordinal)
+                        && patchedFrag.IndexOf(VanillaShadowShaderPatcher.GroundFlashLine, StringComparison.Ordinal)
+                            < patchedFrag.IndexOf("vec4 outcolor = applyFog(rgbaPixel, fogAmount);", StringComparison.Ordinal)
+                                + 400,
+                    $"{passName} adds distant lightning's ground glow before fog (dev.90: light spills into vanilla terrain)");
+                c.True(patchedFrag.Contains($"uniform vec4 vhGroundFlashes[{StormLightning.MaxGroundFlashes}];", StringComparison.Ordinal),
+                    $"{passName} holds every lit spot");
                 var names = new HashSet<string>();
                 collectUniforms.Invoke(dummy, [patchedVert, names]);
                 collectUniforms.Invoke(dummy, [patchedFrag, names]);
+                foreach (string u in new[] { "vhGroundFlashCount", "vhGroundFlashColour", "vhGroundFlashPerLight" })
+                    c.True(names.Contains(u), $"patched {passName} exposes uniform {u}");
                 foreach (string u in requiredUniforms)
                     c.True(names.Contains(u), $"patched {passName} exposes uniform {u}");
                 foreach (string s in requiredSamplers)

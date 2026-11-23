@@ -1211,10 +1211,14 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             "How brightly distant ground under a flash or a bolt lights up for a moment. 0% is off. "
             + "(.dlclouds groundglow)",
             600, look => look.GroundGlow, (look, v) => look with { GroundGlow = v }),
-        new("lightning-ground-area", "Glow area",
-            "How far the ground glow spreads around a flash or a bolt: Ground glow sets how bright it is, this how "
+        new("lightning-ground-area", "Flash glow area",
+            "How far the ground glow spreads under a flash in the cloud: Ground glow sets how bright it is, this how "
             + "wide. (.dlclouds glowarea)",
             1000, look => look.GroundGlowArea, (look, v) => look with { GroundGlowArea = v }, Min: 25),
+        new("lightning-bolt-area", "Bolt glow area",
+            "How far the ground glow spreads around a bolt where it strikes, apart from the cloud flashes. "
+            + "(.dlclouds boltglowarea)",
+            1000, look => look.BoltGlowArea, (look, v) => look with { BoltGlowArea = v }, Min: 25),
         new("lightning-thunder", "Thunder volume",
             "Thunder for distant strokes: it arrives about three seconds a kilometre after the flash, quieter and "
             + "deeper the further away. Nearer storms keep the game's own thunder. 0% is silent. (.dlclouds thunder)",
@@ -1248,9 +1252,9 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         }
     }
 
-    /// <summary>Eight dials under the switch (dev.88): a little closer than the other pages so the last
-    /// still ends above the version line in the 640-unit window.</summary>
-    internal const double LightningDialRowHeight = 44;
+    /// <summary>Nine dials under the switch (dev.90): closer than the other pages so the last still ends
+    /// above the version line in the 640-unit window.</summary>
+    internal const double LightningDialRowHeight = 40;
 
     void SetLightningValues()
     {
