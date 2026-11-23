@@ -63,7 +63,7 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
         Math.Clamp(WetGround, 0f, 1f), Math.Clamp(SnowGround, 0f, 1f), Math.Clamp(HailGround, 0f, 1f),
         Lightning, Math.Clamp(LightningRate, 0f, 4f), Math.Clamp(LightningBrightness, 0f, 3f),
         Math.Clamp(LightningSize, 0.25f, 3f), Math.Clamp(LightningBolts, 0f, 1f), Math.Clamp(GroundGlow, 0f, 6f),
-        Math.Clamp(ThunderVolume, 0f, 2f), Math.Clamp(SkyGlow, 0f, 3f), Math.Clamp(GroundGlowArea, 0.25f, 4f));
+        Math.Clamp(ThunderVolume, 0f, 2f), Math.Clamp(SkyGlow, 0f, 3f), Math.Clamp(GroundGlowArea, 0.25f, 10f));
 
     /// <summary>The cloud and shadow dials back to their defaults; haze and the ground under weather,
     /// which share Developer > Haze, and lightning, on Developer > Lightning, left as they are.</summary>

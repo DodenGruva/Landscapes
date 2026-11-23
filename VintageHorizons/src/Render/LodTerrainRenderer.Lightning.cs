@@ -322,12 +322,13 @@ public partial class LodTerrainRenderer
         {
             if (!bolt.Alive || bolt.origin == null) continue;
             if (gameBoltsCounted.Add(bolt)) gameBoltsSeen++;
-            float light = StormLightning.GameBoltLight(bolt.secondsAlive);
+            // dev.89: a share of our bolts' light (owner: the light seemed too much for the game's thin bolt).
+            float light = StormLightning.GameBoltLight(bolt.secondsAlive) * StormLightning.GameBoltShare;
             if (light <= 0.01f) continue;
             if (gameBoltCount < gameBolts.Length)
                 gameBolts[gameBoltCount++] = new StormLightning.BoltFlash(bolt.origin.X, bolt.origin.Z, light, 0);
             count = StormLightning.AddFlash(lightningLit, count,
-                new StormLightning.Flash(bolt.origin.X, bolt.origin.Z, 200f * size, 1.2f * light * lightScale));
+                new StormLightning.Flash(bolt.origin.X, bolt.origin.Z, 150f * size, 1.2f * light * lightScale));
         }
         gameBoltsCounted.RemoveWhere(b => !b.Alive);
         return count;

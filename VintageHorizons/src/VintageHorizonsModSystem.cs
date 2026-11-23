@@ -5164,7 +5164,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "| hazedistance 0.5-16 (kilometres past vanilla to two thirds of it) | wetground 0-1 (rain darkens "
                 + "distant ground under it; 0 off) | snowground 0-1 (snow lightens it) | hailground 0-1 (hail lightens "
                 + "it, a little blue) | lightning on|off|test (flashes rolling through storm clouds; test lights one "
-                + "ahead whatever the weather) | lightningrate 0-4 | lightningbrightness 0-3 | lightningsize 0.25-3 | lightningbolts 0-1 (share of distant strokes that end in a bolt) | groundglow 0-6 (ground lit under a flash) | glowarea 0.25-4 (how far that light spreads) | thunder 0-2 (thunder volume; 0 silent) | skyglow 0-3 (the whole dark scene lit faintly by a flash) "
+                + "ahead whatever the weather) | lightningrate 0-4 | lightningbrightness 0-3 | lightningsize 0.25-3 | lightningbolts 0-1 (share of distant strokes that end in a bolt) | groundglow 0-6 (ground lit under a flash) | glowarea 0.25-10 (how far that light spreads) | thunder 0-2 (thunder volume; 0 silent) | skyglow 0-3 (the whole dark scene lit faintly by a flash) "
                 + "| lightningtest 1 (a test stroke in the cloud only) | lightningtest 2 (with its bolt) | lightningtest <blocks> (with its bolt, that far ahead).")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("value"),
                       capi.ChatCommands.Parsers.OptionalWord("fill"))

@@ -54,7 +54,7 @@ internal static class StormLightning
     /// <param name="GroundGlow">How brightly cached ground under a flash or bolt lights, 0-3, 0 off (dev.85).</param>
     /// <param name="Thunder">Thunder's volume for our strokes, 0-2, 0 silent (dev.85).</param>
     /// <param name="SkyGlow">How much the whole dark scene lights up for a flash, 0-3, 0 off (dev.86).</param>
-    /// <param name="GroundArea">How far the ground glow spreads around a flash or bolt, 0.25-4 (dev.88).</param>
+    /// <param name="GroundArea">How far the ground glow spreads around a flash or bolt, 0.25-10 (dev.88; to 10 in dev.89, owner had 4 at the top).</param>
     internal readonly record struct Look(bool On, float Rate, float Brightness, float Size, float Bolts = DefaultBolts,
         float GroundGlow = CloudLook.DefaultGroundGlow, float Thunder = 1f, float SkyGlow = CloudLook.DefaultSkyGlow,
         float GroundArea = 1f)
@@ -468,7 +468,7 @@ internal static class StormLightning
         float boltScale, Span<(double X, double Z, float Radius, float Light)> into, float area = 1f)
     {
         if (glow <= 0f) return 0;
-        area = Math.Clamp(area, 0.25f, 4f);
+        area = Math.Clamp(area, 0.25f, 10f);
         int n = 0;
         foreach (Flash f in flashes)
         {
@@ -551,6 +551,13 @@ internal static class StormLightning
     /// illuminate the surrounding area like ours do"), from its <c>secondsAlive</c>: the game grows it
     /// over its first 0.1 and ends it at 0.7, so it is bright as it lands and fades out after.
     /// </summary>
+    /// <summary>
+    /// How much of a bolt's light one of the game's own gives (dev.89; owner: "the large amount of
+    /// illumination seems proportionally off for the tiny lightning bolt of vanilla"). Its spot in the
+    /// cloud is three quarters as wide as ours, too.
+    /// </summary>
+    internal const float GameBoltShare = 0.6f;
+
     internal static float GameBoltLight(float secondsAlive)
     {
         if (secondsAlive < 0f || secondsAlive > 0.7f) return 0f;

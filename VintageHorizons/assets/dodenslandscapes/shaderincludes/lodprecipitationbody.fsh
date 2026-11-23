@@ -16,23 +16,49 @@ uniform int vhFlashCount;
 uniform vec4 vhFlashes[8];
 uniform vec3 vhFlashColour;
 
-// The light the flashes give at a camera-relative point; brightest in the lower cloud, where
-// a flash shows through the base, and half as bright 250 blocks up inside it.
-vec3 flashLight(vec2 pointXZ, float aboveBase)
+// A flash's centre, this far above the game's cloud level: inside the body of the cloud, whose base
+// sits a little below that level and whose top can rise 500 blocks above it (dev.89).
+const float vhFlashHeight = 120.0;
+
+// One flash's light at a distance, r2 the squared distance in flash radii: a bright core, and a
+// glow that fades gently through the whole cloud the flash is in: about a ninth of the centre's light
+// three radii away, a twentieth at five, gone by eight (dev.89; owner: "the entire cloud in which the lightning
+// originates should light up, with fading light as it gets further away from the source").
+float flashShape(float r2)
+{
+    float q = max(0.0, 1.0 - r2);
+    float glow = 0.45 / (1.0 + 0.2 * r2) * (1.0 - smoothstep(25.0, 64.0, r2));
+    return q * q + glow;
+}
+
+// The light the flashes give inside the cloud at a camera-relative point (dev.89; owner's dev.88
+// video: each flash was a thin bright slab along the cloud's underside, the cloud above it dark,
+// so from the side it read as a flat strip). Each flash is a ball of light inside the cloud, a
+// little taller than wide, so the whole billow around it glows: its base, its sides and its top.
+vec3 flashLight(vec3 point)
+{
+    float lit = 0.0;
+    float above = point.y + cameraY - (cloudLevel + vhFlashHeight);
+    for (int i = 0; i < vhFlashCount; i++)
+    {
+        vec4 f = vhFlashes[i];
+        vec3 d = vec3(point.x - f.x, above / 1.4, point.z - f.y) / max(f.z, 1.0);
+        lit += f.w * flashShape(dot(d, d));
+    }
+    return vhFlashColour * min(lit, 2.0);
+}
+
+// Under the cloud, rain catches the flash by how far it is across from it.
+vec3 flashLightAcross(vec2 pointXZ)
 {
     float lit = 0.0;
     for (int i = 0; i < vhFlashCount; i++)
     {
         vec4 f = vhFlashes[i];
         vec2 d = (pointXZ - f.xy) / max(f.z, 1.0);
-        float r2 = dot(d, d);
-        // A bright core, and a broad glow out to three times as far through the cloud (dev.87; owner:
-        // the light inside the cloud seemed too isolated, when lightning lights much more of it).
-        float q = max(0.0, 1.0 - r2);
-        float wide = max(0.0, 1.0 - r2 / 9.0);
-        lit += f.w * (q * q + 0.35 * wide * wide);
+        lit += f.w * flashShape(dot(d, d));
     }
-    return vhFlashColour * (min(lit, 2.0) * mix(1.0, 0.5, smoothstep(0.0, 250.0, aboveBase)));
+    return vhFlashColour * min(lit, 2.0);
 }
 #if VH_CLOUDS_ONLY == 0
 // Hardware-linear RGBA8 map: R = rain, G = snow, B = hail, A = amount (0 on dry cells),
@@ -244,7 +270,7 @@ void marchFallSpan(inout vec4 result, float from, float to, vec3 ray,
             vec3 colourSum = vec3(0.0);
             // Rain under a flash catches its light, most just under the cloud base (dev.84).
             vec3 rainFlash = vhFlashCount > 0
-                ? flashLight(point.xz, 0.0) * (0.7 * exp(-below / 180.0)) : vec3(0.0);
+                ? flashLightAcross(point.xz) * (0.7 * exp(-below / 180.0)) : vec3(0.0);
 
             if (typeW.x > 0.0)
             {
@@ -416,8 +442,7 @@ void traceVolume(vec4 viewEnd)
             vec3 cloudFlash = vec3(0.0);
             if (vhFlashCount > 0 && layer.x > 0.0)
             {
-                vec3 inside = ray * layer.y;
-                cloudFlash = flashLight(inside.xz, inside.y + cameraY - base);
+                cloudFlash = flashLight(ray * layer.y);
             }
 #if VH_CLOUDS_ONLY > 0
             if (layer.x > 0.0) composite(outVolume, texelFetch(cloudColour, clouds.cell, 0).rgb + cloudFlash, layer.x, layer.y);

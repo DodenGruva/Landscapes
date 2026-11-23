@@ -27,6 +27,48 @@ public static class StormLightningChecks
         SkyGlow(c);
         Dev87(c);
         Dev88(c);
+        Dev89(c);
+    }
+
+    // The shader's flash shape, transcribed: a core and a glow fading through the cloud.
+    static double FlashShape(double r2) =>
+        Math.Pow(Math.Max(0, 1 - r2), 2)
+        + 0.45 / (1 + 0.2 * r2) * (1 - SmoothStep(25, 64, r2));
+
+    static double SmoothStep(double a, double b, double x)
+    {
+        double t = Math.Clamp((x - a) / (b - a), 0, 1);
+        return t * t * (3 - 2 * t);
+    }
+
+    static void Dev89(Check c)
+    {
+        string body = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes",
+            "shaderincludes", "lodprecipitationbody.fsh"));
+        c.True(body.Contains("vec3 flashLight(vec3 point)", StringComparison.Ordinal)
+                && body.Contains("cloudFlash = flashLight(ray * layer.y);", StringComparison.Ordinal)
+                && body.Contains("vec3 d = vec3(point.x - f.x, above / 1.4, point.z - f.y) / max(f.z, 1.0);", StringComparison.Ordinal),
+            "each flash is a ball of light inside the cloud, not a slab at its base (owner's dev.88 video)");
+        c.False(body.Contains("aboveBase", StringComparison.Ordinal), "the upper cloud is no longer dimmed");
+        c.True(body.Contains("flashLightAcross(point.xz) * (0.7 * exp(-below / 180.0))", StringComparison.Ordinal),
+            "rain under the cloud still catches it by how far across");
+        c.Eq(Count(body, "{"), Count(body, "}"), "braces still balance in the cloud pass");
+
+        double atOne = FlashShape(1), atThree = FlashShape(9), atFive = FlashShape(25), atEight = FlashShape(64);
+        double centre = FlashShape(0);
+        c.True(atOne > 0.3 && atThree / centre > 0.1 && atFive / centre > 0.05 && atEight == 0,
+            "brightest at the source, a ninth of it three radii out, a twentieth at five, gone at eight: the whole cloud, fading");
+        bool falls = true;
+        for (double r = 0; r < 8; r += 0.05) falls &= FlashShape((r + 0.05) * (r + 0.05)) <= FlashShape(r * r) + 1e-12;
+        c.True(falls, "always dimmer further from the source");
+
+        c.True(StormLightning.GameBoltShare is > 0.4f and < 0.8f,
+            "the game's thin bolt lights a little less than ours (owner: proportionally off)");
+        string renderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
+            "LodTerrainRenderer.Lightning.cs"));
+        c.True(renderer.Contains("StormLightning.GameBoltLight(bolt.secondsAlive) * StormLightning.GameBoltShare",
+                StringComparison.Ordinal),
+            "the share applies to the cloud, the ground and the sky alike");
     }
 
     static void Dev87(Check c)
@@ -78,10 +120,10 @@ public static class StormLightningChecks
         // A broad glow around each flash's core, in both cloud passes.
         string body = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes",
             "shaderincludes", "lodprecipitationbody.fsh"));
-        c.True(body.Contains("lit += f.w * (q * q + 0.35 * wide * wide);", StringComparison.Ordinal)
-                && CloudLightningShaderPatcher.Declarations.Contains("lit += f.w * (q * q + 0.35 * wide * wide);",
-                    StringComparison.Ordinal),
-            "the light reaches three times as far through the cloud, softly (owner: too isolated)");
+        const string glow = "0.45 / (1.0 + 0.2 * r2) * (1.0 - smoothstep(25.0, 64.0, r2))";
+        c.True(body.Contains(glow, StringComparison.Ordinal)
+                && CloudLightningShaderPatcher.Declarations.Contains(glow, StringComparison.Ordinal),
+            "the light fades through the whole cloud, in both cloud passes (owner: too isolated, then dev.89)");
 
         string mod = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "VintageHorizonsModSystem.cs"));
         c.True(mod.Contains("bolt = blocks >= 2f;", StringComparison.Ordinal)
@@ -162,8 +204,9 @@ public static class StormLightningChecks
         StormLightning.GroundFlashes(flashes, bolts, 1f, 1f, spots, 2f);
         c.True(spots[0].Radius == 2 * flashRadius && spots[1].Radius == 2 * boltRadius && spots[0].Light == flashLight,
             "Glow area widens the ground glow under flashes and bolts without changing its brightness");
-        c.True((d with { GroundGlowArea = 9f }).Normalize().GroundGlowArea == 4f && d.LightningLook.GroundArea == 1f,
-            "Glow area 25-400%, 100% by default, handed to the renderer");
+        c.True((d with { GroundGlowArea = 20f }).Normalize().GroundGlowArea == 10f
+                && (d with { GroundGlowArea = 9f }).Normalize().GroundGlowArea == 9f && d.LightningLook.GroundArea == 1f,
+            "Glow area 25-1000% (dev.89: the owner had 400% at the top), 100% by default, handed to the renderer");
         var legacy = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>("{}")!;
         c.Eq(1f, legacy.LightningGroundGlowArea, "configs without it get the default");
         c.True(VintageHorizonsConfigLayout.DialRowsY + 28 + 18 + 7 * VintageHorizonsConfigDialog.LightningDialRowHeight + 30
@@ -323,7 +366,7 @@ public static class StormLightningChecks
         string assets = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes");
         string body = File.ReadAllText(Path.Combine(assets, "shaderincludes", "lodprecipitationbody.fsh"));
         c.True(body.Contains($"uniform vec4 vhFlashes[{StormLightning.MaxFlashes}];", StringComparison.Ordinal)
-                && body.Contains("vec3 flashLight(vec2 pointXZ, float aboveBase)", StringComparison.Ordinal),
+                && body.Contains("vec3 flashLight(vec3 point)", StringComparison.Ordinal),
             "our cloud pass declares the flashes and lights them per sample");
         c.Eq(2, Count(body, "+ cloudFlash"), "both cloud composites take the flash, clouds-only and with rain");
         c.True(body.Contains("composite(result, colourSum / extinction + rainFlash,", StringComparison.Ordinal),

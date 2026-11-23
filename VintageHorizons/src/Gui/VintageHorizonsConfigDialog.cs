@@ -1214,7 +1214,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         new("lightning-ground-area", "Glow area",
             "How far the ground glow spreads around a flash or a bolt: Ground glow sets how bright it is, this how "
             + "wide. (.dlclouds glowarea)",
-            400, look => look.GroundGlowArea, (look, v) => look with { GroundGlowArea = v }, Min: 25),
+            1000, look => look.GroundGlowArea, (look, v) => look with { GroundGlowArea = v }, Min: 25),
         new("lightning-thunder", "Thunder volume",
             "Thunder for distant strokes: it arrives about three seconds a kilometre after the flash, quieter and "
             + "deeper the further away. Nearer storms keep the game's own thunder. 0% is silent. (.dlclouds thunder)",
