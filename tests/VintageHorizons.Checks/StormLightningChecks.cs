@@ -18,6 +18,107 @@ public static class StormLightningChecks
         Collecting(c);
         Storms(c);
         Settings(c);
+        Placement(c);
+        Bolts(c);
+        OwnCloudPass(c);
+    }
+
+    static void Placement(Check c)
+    {
+        // Rain over only the western quarter of a 512-block region.
+        Func<double, double, float, bool> westOnly = (x, _, _) => x < 128;
+        int single = 0, placed = 0, outside = 0, tried = 0;
+        for (long slot = 0; slot < 20000; slot++)
+        {
+            if (!StormLightning.TryStroke(5, 0, 0, slot, 512, 1f, 1f, out var stroke)) continue;
+            tried++;
+            if (westOnly(stroke.X, stroke.Z, 0f)) single++;
+            var moved = stroke;
+            if (!StormLightning.Place(ref moved, 0, 0, 512, 0f, westOnly)) continue;
+            placed++;
+            if (moved.X >= 128 || moved.X < 0 || moved.Z < 0 || moved.Z >= 512) outside++;
+        }
+        c.Eq(0, outside, "a placed stroke lands where it rains, inside its region");
+        c.Near(1 - Math.Pow(0.75, StormLightning.PlacementTries), placed / (double)tried, 0.02,
+            "trying four spots finds a storm covering a quarter of its region about two times in three (dev.84)");
+        c.True(placed > 2.5 * single, "far more strokes land than with the one spot of dev.83");
+    }
+
+    static void Bolts(Check c)
+    {
+        var held = new StormLightning.Storm(0, 0, 1f, 0f, Held: true);
+        var far = held with { Held = false };
+        int heldBolts = 0, allBolts = 0, noBolts = 0, strokes = 0;
+        for (long slot = 0; slot < 5000; slot++)
+        {
+            if (StormLightning.TryStroke(9, held, slot, 512, 1f, 1f, out var h) && h.Bolt) heldBolts++;
+            if (StormLightning.TryStroke(9, far, slot, 512, 1f, 1f, out var a)) { strokes++; if (a.Bolt) allBolts++; }
+            if (StormLightning.TryStroke(9, far, slot, 512, 1f, 0f, out var n) && n.Bolt) noBolts++;
+        }
+        c.Eq(0, heldBolts, "no bolts of ours where the game throws its own");
+        c.Eq(strokes, allBolts, "Ground bolts at 100% ends every distant stroke in a bolt");
+        c.Eq(0, noBolts, "at 0% none");
+
+        long first = 0;
+        while (!StormLightning.TryStroke(9, far, first, 512, 1f, 1f, out _)) first++;
+        StormLightning.TryStroke(9, far, first, 512, 1f, 1f, out var stroke);
+        double fall = stroke.Start + (stroke.Pulses - 1) * stroke.Gap;
+        c.Eq(0f, StormLightning.BoltLight(stroke, fall - 0.01), "no bolt before the last pulse");
+        c.True(StormLightning.BoltLight(stroke, fall + 0.025) > 0.5f, "the bolt falls with the last pulse");
+        c.Eq(0f, StormLightning.BoltLight(stroke, fall + StormLightning.BoltSeconds + 0.01), "and is gone after its return strokes");
+        c.True(fall + StormLightning.BoltSeconds - stroke.Start <= StormLightning.LongestStrokeSeconds,
+            "a bolt ends inside the stroke's look-back window");
+        c.Eq(0f, StormLightning.BoltLight(stroke with { Bolt = false }, fall + 0.025), "a stroke without a bolt has none");
+
+        var path = new List<StormLightning.BoltSegment>();
+        StormLightning.BoltPath(stroke.Seed, 1000, 2000, 192, 110, path);
+        var again = new List<StormLightning.BoltSegment>();
+        StormLightning.BoltPath(stroke.Seed, 1000, 2000, 192, 110, again);
+        c.True(path.SequenceEqual(again), "the same seed draws the same bolt");
+        var trunk = path.Where(s => s.Width == 1f).ToList();
+        c.True(trunk.Count >= 8 && Math.Abs(trunk[0].Y0 - 192) < 1e-9 && Math.Abs(trunk[^1].Y1 - 110) < 1e-6,
+            "the main channel runs from the cloud base to the ground");
+        c.True(trunk.Zip(trunk.Skip(1)).All(p => p.First.X1 == p.Second.X0 && p.First.Y1 == p.Second.Y0),
+            "the main channel is one unbroken line");
+        c.True(path.All(s => Math.Min(s.Y0, s.Y1) >= 110 - 1e-6), "nothing goes below the ground");
+        c.True(path.All(s => Math.Abs(s.X1 - 1000) < 120 && Math.Abs(s.Z1 - 2000) < 120), "it stays near its line");
+        c.True(path.Count > trunk.Count, "and has a branch or two, thinner and dimmer");
+        StormLightning.BoltPath(stroke.Seed, 0, 0, 100, 96, path);
+        c.Eq(0, path.Count, "no bolt where the ground reaches the cloud");
+
+        var flashes = new StormLightning.Flash[StormLightning.MaxFlashes];
+        var bolts = new StormLightning.BoltFlash[StormLightning.MaxBolts];
+        var tests = Enumerable.Range(0, 10).Select(i => new StormLightning.Stroke(10, i * 50, 0, 1, 0, 1, 0.1f, 50, 100, 1f,
+            (ulong)i, Bolt: true)).ToList();
+        StormLightning.Collect([], tests, 10.03, 1, 512, StormLightning.Look.Default, 1f, (_, _, _) => false,
+            flashes, bolts, out int boltCount);
+        c.Eq(StormLightning.MaxBolts, boltCount, "at most four bolts at once; test strokes always bolt");
+    }
+
+    static void OwnCloudPass(Check c)
+    {
+        string assets = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes");
+        string body = File.ReadAllText(Path.Combine(assets, "shaderincludes", "lodprecipitationbody.fsh"));
+        c.True(body.Contains($"uniform vec4 vhFlashes[{StormLightning.MaxFlashes}];", StringComparison.Ordinal)
+                && body.Contains("vec3 flashLight(vec2 pointXZ, float aboveBase)", StringComparison.Ordinal),
+            "our cloud pass declares the flashes and lights them per sample");
+        c.Eq(2, Count(body, "+ cloudFlash"), "both cloud composites take the flash, clouds-only and with rain");
+        c.True(body.Contains("composite(result, colourSum / extinction + rainFlash,", StringComparison.Ordinal),
+            "rain under a flash catches it");
+        c.Eq(Count(body, "{"), Count(body, "}"), "braces still balance in the cloud pass");
+        string renderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
+            "LodTerrainRenderer.PrecipitationVolume.cs"));
+        c.True(renderer.Contains("shader.Uniform(\"cloudLevel\", frame.CloudLevel);\n            ApplyOrderedLightning(shader, camera);",
+                StringComparison.Ordinal)
+            || renderer.Contains("shader.Uniform(\"cloudLevel\", frame.CloudLevel);\r\n            ApplyOrderedLightning(shader, camera);",
+                StringComparison.Ordinal),
+            "the flashes are set on the cloud pass's program right after it is put in use");
+        foreach (string file in new[] { "lodlightningbolt.vsh", "lodlightningbolt.fsh" })
+        {
+            string source = File.ReadAllText(Path.Combine(assets, "shaders", file));
+            c.True(source.StartsWith("#version 330 core", StringComparison.Ordinal) && Count(source, "{") == Count(source, "}"),
+                file + " is a whole GLSL 330 shader");
+        }
     }
 
     static void ShaderRewrite(Check c)
@@ -244,6 +345,10 @@ public static class StormLightningChecks
         c.True(CloudLook.Default.Lightning, "distant lightning is on by default");
         var legacy = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>("{}")!;
         c.True(legacy.DistantLightning && legacy.LightningRate == 1f && legacy.LightningBrightness == 1f
-            && legacy.LightningSize == 1f, "existing configs get lightning on at its defaults");
+            && legacy.LightningSize == 1f && legacy.LightningBolts == StormLightning.DefaultBolts,
+            "existing configs get lightning on at its defaults");
+        c.True((CloudLook.Default with { LightningBolts = 3f }).Normalize().LightningBolts == 1f
+                && (CloudLook.Default with { LightningBolts = 0.6f }).LightningLook.Bolts == 0.6f,
+            "Ground bolts is clamped to 0-1 and reaches the renderer");
     }
 }

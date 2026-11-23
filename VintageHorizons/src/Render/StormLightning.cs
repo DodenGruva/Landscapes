@@ -50,20 +50,37 @@ internal static class StormLightning
     /// <param name="Rate">How often, 1 the default, 0-4.</param>
     /// <param name="Brightness">How bright a flash is, 1 the default, 0-3.</param>
     /// <param name="Size">How far a flash spreads through the cloud and how far a stroke travels, 1 the default, 0.25-3.</param>
-    internal readonly record struct Look(bool On, float Rate, float Brightness, float Size)
+    /// <param name="Bolts">The share of strokes beyond the game's own weather that end in a bolt to the ground, 0-1 (dev.84).</param>
+    internal readonly record struct Look(bool On, float Rate, float Brightness, float Size, float Bolts = DefaultBolts)
     {
         internal static readonly Look Default = new(true, 1f, 1f, 1f);
     }
 
-    /// <summary>A region with a thunderstorm and how many strokes a second it throws.</summary>
-    internal readonly record struct Storm(int RegionX, int RegionZ, float StrokesPerSecond, float MinTemperature);
+    internal const float DefaultBolts = 0.35f;
 
-    /// <summary>One stroke's shape, all from its hash.</summary>
+    /// <summary>At most this many bolts drawn at once.</summary>
+    internal const int MaxBolts = 4;
+
+    /// <summary>How many spots in its region a stroke tries before it gives up for lack of rain (dev.84).</summary>
+    internal const int PlacementTries = 4;
+
+    /// <summary>
+    /// A region with a thunderstorm and how many strokes a second it throws. <paramref name="Held"/>:
+    /// the game runs this region's weather and throws its own bolts there, so ours stay in the cloud.
+    /// </summary>
+    internal readonly record struct Storm(int RegionX, int RegionZ, float StrokesPerSecond, float MinTemperature,
+        bool Held = false);
+
+    /// <summary>One stroke's shape, all from its hash. <paramref name="Bolt"/>: its last pulse drops a
+    /// bolt to the ground.</summary>
     internal readonly record struct Stroke(double Start, double X, double Z, double DirX, double DirZ,
-        int Pulses, float Gap, float Step, float Radius, float Strength, ulong Seed);
+        int Pulses, float Gap, float Step, float Radius, float Strength, ulong Seed, bool Bolt = false);
 
     /// <summary>A lit spot in the cloud: world X and Z, how far it reaches and how bright it is.</summary>
     internal readonly record struct Flash(double X, double Z, float Radius, float Light);
+
+    /// <summary>A bolt lit now: where it comes down, how bright, and the seed of its shape.</summary>
+    internal readonly record struct BoltFlash(double X, double Z, float Light, ulong Seed);
 
     /// <summary>Strokes a second for a region from the game's per-tick bolt chance.</summary>
     internal static float StrokesPerSecond(float ratePerTick, float rateDial) =>
@@ -133,13 +150,52 @@ internal static class StormLightning
                         FarWeatherPick.EventDraw(seed, rx, rz, epoch));
                 }
                 float perSecond = StrokesPerSecond(rate, rateDial);
-                if (perSecond > 0f) into.Add(new Storm(rx, rz, perSecond, minTemperature));
+                if (perSecond > 0f) into.Add(new Storm(rx, rz, perSecond, minTemperature, held.Known));
             }
         }
     }
 
     /// <summary>Whether a stroke starts in this region and slot, and its shape.</summary>
     internal static bool TryStroke(int seed, int regionX, int regionZ, long slot, int regionSize,
+        float strokesPerSecond, float size, out Stroke stroke) =>
+        TryStroke(seed, new Storm(regionX, regionZ, strokesPerSecond, 0f, Held: true), slot, regionSize, size, 0f,
+            out stroke);
+
+    /// <summary>
+    /// Whether a stroke starts in this storm's region and slot, and its shape. A stroke in a region
+    /// the game does not run ends in a bolt for <paramref name="boltShare"/> of its hashes.
+    /// </summary>
+    internal static bool TryStroke(int seed, Storm storm, long slot, int regionSize, float size, float boltShare,
+        out Stroke stroke)
+    {
+        if (!TryStrokeShape(seed, storm.RegionX, storm.RegionZ, slot, regionSize, storm.StrokesPerSecond, size,
+                out stroke))
+            return false;
+        if (!storm.Held && Unit(stroke.Seed, 11) < boltShare) stroke = stroke with { Bolt = true };
+        return true;
+    }
+
+    /// <summary>
+    /// Moves a stroke to the first of <see cref="PlacementTries"/> spots in its region where
+    /// <paramref name="canStrike"/> allows it: the first spot is the stroke's own, the rest from its
+    /// hash. A storm covers part of its 512-block region; trying again keeps the rate the game's
+    /// (dev.84; the owner's dev.83 log dropped eight strokes of ten for lack of rain).
+    /// </summary>
+    internal static bool Place(ref Stroke stroke, int regionX, int regionZ, int regionSize, float minTemperature,
+        Func<double, double, float, bool> canStrike)
+    {
+        for (int attempt = 0; attempt < PlacementTries; attempt++)
+        {
+            double x = attempt == 0 ? stroke.X : (regionX + Unit(stroke.Seed, 80 + 2 * attempt)) * regionSize;
+            double z = attempt == 0 ? stroke.Z : (regionZ + Unit(stroke.Seed, 81 + 2 * attempt)) * regionSize;
+            if (!canStrike(x, z, minTemperature)) continue;
+            stroke = stroke with { X = x, Z = z };
+            return true;
+        }
+        return false;
+    }
+
+    static bool TryStrokeShape(int seed, int regionX, int regionZ, long slot, int regionSize,
         float strokesPerSecond, float size, out Stroke stroke)
     {
         stroke = default;
@@ -190,6 +246,28 @@ internal static class StormLightning
                 stroke.Z + stroke.DirZ * along + stroke.DirX * side);
     }
 
+    /// <summary>How long a bolt shows: its first flash and the return strokes that flicker after it.</summary>
+    internal const double BoltSeconds = 0.38;
+
+    /// <summary>
+    /// A bolt's light at <paramref name="now"/>: it falls with the stroke's last pulse, a 20 ms rise,
+    /// then two or three return strokes flickering on a fading tail, 0 outside it.
+    /// </summary>
+    internal static float BoltLight(in Stroke stroke, double now)
+    {
+        if (!stroke.Bolt) return 0f;
+        double t = now - (stroke.Start + (stroke.Pulses - 1) * stroke.Gap);
+        if (t < 0 || t > BoltSeconds) return 0f;
+        double rise = Math.Min(1.0, t / 0.02);
+        double tail = 1.0 - t / BoltSeconds;
+        int beat = (int)(t / 0.06);
+        double flicker = beat == 0 ? 1.0 : 0.35 + 0.65 * Unit(stroke.Seed, 100 + beat);
+        return (float)(rise * tail * Math.Sqrt(tail) * flicker);
+    }
+
+    /// <summary>Where a stroke's bolt comes down: under its last pulse.</summary>
+    internal static (double X, double Z) BoltAt(in Stroke stroke) => PulseAt(stroke, stroke.Pulses - 1);
+
     /// <summary>
     /// The flashes lit at <paramref name="now"/>, brightest first, at most <see cref="MaxFlashes"/>.
     /// <paramref name="canStrike"/> says whether a stroke may start at a block for a storm's minimum
@@ -197,27 +275,106 @@ internal static class StormLightning
     /// <paramref name="lightScale"/> is brightness times the daylight fade.
     /// </summary>
     internal static int Collect(IReadOnlyList<Storm> storms, IReadOnlyList<Stroke> extra, double now, int seed,
-        int regionSize, Look look, float lightScale, Func<double, double, float, bool> canStrike, Span<Flash> into)
+        int regionSize, Look look, float lightScale, Func<double, double, float, bool> canStrike, Span<Flash> into) =>
+        Collect(storms, extra, now, seed, regionSize, look, lightScale, canStrike, into, [], out _);
+
+    /// <summary>As above, and the bolts lit now into <paramref name="bolts"/>, the brightest kept.</summary>
+    internal static int Collect(IReadOnlyList<Storm> storms, IReadOnlyList<Stroke> extra, double now, int seed,
+        int regionSize, Look look, float lightScale, Func<double, double, float, bool> canStrike, Span<Flash> into,
+        Span<BoltFlash> bolts, out int boltCount)
     {
         int count = 0;
+        boltCount = 0;
         if (!look.On || lightScale <= 0f || into.Length == 0) return 0;
         long firstSlot = (long)Math.Floor((now - LongestStrokeSeconds) / SlotSeconds);
         long lastSlot = (long)Math.Floor(now / SlotSeconds);
+        float boltShare = Math.Clamp(look.Bolts, 0f, 1f);
         for (int s = 0; s < storms.Count; s++)
         {
             Storm storm = storms[s];
             for (long slot = firstSlot; slot <= lastSlot; slot++)
             {
-                if (!TryStroke(seed, storm.RegionX, storm.RegionZ, slot, regionSize, storm.StrokesPerSecond,
-                        look.Size, out Stroke stroke))
+                if (!TryStroke(seed, storm, slot, regionSize, look.Size, boltShare, out Stroke stroke))
                     continue;
                 if (stroke.Start > now || now - stroke.Start > LongestStrokeSeconds) continue;
-                if (!canStrike(stroke.X, stroke.Z, storm.MinTemperature)) continue;
+                if (!Place(ref stroke, storm.RegionX, storm.RegionZ, regionSize, storm.MinTemperature, canStrike))
+                    continue;
                 count = AddPulses(stroke, now, lightScale, into, count);
+                boltCount = AddBolt(stroke, now, bolts, boltCount);
             }
         }
-        for (int i = 0; i < extra.Count; i++) count = AddPulses(extra[i], now, lightScale, into, count);
+        for (int i = 0; i < extra.Count; i++)
+        {
+            count = AddPulses(extra[i], now, lightScale, into, count);
+            boltCount = AddBolt(extra[i], now, bolts, boltCount);
+        }
         return count;
+    }
+
+    static int AddBolt(in Stroke stroke, double now, Span<BoltFlash> bolts, int count)
+    {
+        float light = BoltLight(stroke, now);
+        if (light <= 0.01f || bolts.Length == 0) return count;
+        (double x, double z) = BoltAt(stroke);
+        var bolt = new BoltFlash(x, z, light, stroke.Seed);
+        if (count < bolts.Length)
+        {
+            bolts[count] = bolt;
+            return count + 1;
+        }
+        int dimmest = 0;
+        for (int i = 1; i < bolts.Length; i++)
+            if (bolts[i].Light < bolts[dimmest].Light) dimmest = i;
+        if (light > bolts[dimmest].Light) bolts[dimmest] = bolt;
+        return count;
+    }
+
+    /// <summary>One straight piece of a bolt: its ends in world blocks, its width and light as a share of the main channel's.</summary>
+    internal readonly record struct BoltSegment(double X0, double Y0, double Z0, double X1, double Y1, double Z1,
+        float Width, float Light);
+
+    /// <summary>
+    /// A bolt's path from the cloud base (<paramref name="topY"/>) down to the ground
+    /// (<paramref name="groundY"/>) at (<paramref name="x"/>, <paramref name="z"/>): a jagged main
+    /// channel of steps a few blocks long that wanders and pulls back toward its line, and one or two
+    /// thinner, dimmer branches that fork off its upper part and die out in the air. Same seed, same path.
+    /// </summary>
+    internal static void BoltPath(ulong seed, double x, double z, double topY, double groundY, List<BoltSegment> into)
+    {
+        into.Clear();
+        double height = topY - groundY;
+        if (height < 8) return;
+        int steps = Math.Clamp((int)(height / 7), 8, 60);
+        double dy = height / steps;
+        double ox = 0, oz = 0, px = x, py = topY, pz = z;
+        var trunk = new (double X, double Y, double Z)[steps + 1];
+        trunk[0] = (px, py, pz);
+        for (int i = 1; i <= steps; i++)
+        {
+            ox = ox * 0.8 + (Unit(seed, 200 + 2 * i) - 0.5) * dy * 1.6;
+            oz = oz * 0.8 + (Unit(seed, 201 + 2 * i) - 0.5) * dy * 1.6;
+            double y = topY - i * dy;
+            trunk[i] = (x + ox, y, z + oz);
+            into.Add(new BoltSegment(trunk[i - 1].X, trunk[i - 1].Y, trunk[i - 1].Z, trunk[i].X, y, trunk[i].Z, 1f, 1f));
+        }
+        int branches = 1 + (int)(Unit(seed, 150) * 2);
+        for (int b = 0; b < branches; b++)
+        {
+            int at = 1 + (int)(Unit(seed, 160 + b) * steps * 0.6);
+            double angle = Unit(seed, 170 + b) * 2 * Math.PI;
+            double reach = (0.25 + 0.3 * Unit(seed, 180 + b)) * (steps - at);
+            (double bx, double by, double bz) = trunk[at];
+            double sx = Math.Cos(angle) * dy * 0.9, sz = Math.Sin(angle) * dy * 0.9;
+            for (int i = 1; i <= (int)reach; i++)
+            {
+                double nx = bx + sx + (Unit(seed, 400 + 40 * b + 2 * i) - 0.5) * dy * 1.4;
+                double nz = bz + sz + (Unit(seed, 401 + 40 * b + 2 * i) - 0.5) * dy * 1.4;
+                double ny = by - dy * 0.8;
+                float fade = 1f - (float)i / (float)(reach + 1);
+                into.Add(new BoltSegment(bx, by, bz, nx, ny, nz, 0.55f * fade + 0.2f, 0.5f * fade));
+                (bx, by, bz) = (nx, ny, nz);
+            }
+        }
     }
 
     static int AddPulses(in Stroke stroke, double now, float lightScale, Span<Flash> into, int count)

@@ -1203,6 +1203,10 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             "How far a flash spreads through the cloud, and how far a stroke rolls from one pulse to the "
             + "next. (.dlclouds lightningsize)",
             300, look => look.LightningSize, (look, v) => look with { LightningSize = v }, Min: 25),
+        new("lightning-bolts", "Ground bolts",
+            "The share of strokes that end in a bolt to the ground, in storms beyond the game's own weather; "
+            + "nearer storms keep the game's own bolts. 0% keeps all the lightning in the clouds. (.dlclouds lightningbolts)",
+            100, look => look.LightningBolts, (look, v) => look with { LightningBolts = v }),
     };
 
     void ComposeLightningDials(GuiComposer composer)

@@ -71,14 +71,17 @@ public partial class LodTerrainRenderer
         {
             StormLightning.Look look = lightningLook;
             string dials = string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                "rate {0:0.00}, brightness {1:0.00}, size {2:0.00}", look.Rate, look.Brightness, look.Size);
+                "rate {0:0.00}, brightness {1:0.00}, size {2:0.00}, bolts {3:0.00}",
+                look.Rate, look.Brightness, look.Size, look.Bolts);
             if (!look.On) return "distant lightning off (" + dials + ")";
-            if (cloudLightning == null) return "distant lightning not available: " + lightningOffReason;
-            if (cloudLightning.Failure is { } failure) return "distant lightning not drawing: " + failure;
-            if (!cloudLightning.Patched) return "distant lightning waiting for the game's cloud shader (volumetric clouds only)";
+            string pass = OrderedLightningDrawing ? "lit per pixel in our cloud pass"
+                : cloudLightning?.Patched == true ? "lit per 50-block tile in the game's cloud colour pass"
+                : "no cloud pass takes it yet" + (cloudLightning?.Failure is { } failure ? " (" + failure + ")" : "");
+            string bolts = boltsFailed ? "bolts stopped after a render error"
+                : !boltShaderOk ? "bolts waiting for their shader" : $"{lightningBoltsSeen} bolts";
             string state = lightningOffReason.Length > 0 ? "; " + lightningOffReason : "";
-            return $"distant lightning on ({dials}): {lightningStorms.Count} thunderstorm regions in range"
-                + $" ({lightningHeldStorms} with the game's own weather), {lightningStrokesSeen} strokes this session,"
+            return $"distant lightning on ({dials}), {pass}: {lightningStorms.Count} thunderstorm regions in range"
+                + $" ({lightningHeldStorms} with the game's own weather), {lightningStrokesSeen} strokes and {bolts} this session,"
                 + $" dropped {lightningDropDry} where too little rain falls, {lightningDropCold} too cold,"
                 + $" {lightningDropOff} off the weather map; {lightningLitNow} flashes lit now{state}";
         }
@@ -97,19 +100,87 @@ public partial class LodTerrainRenderer
         double dirX = flat > 1e-4 ? view.X / flat : 0, dirZ = flat > 1e-4 ? view.Z / flat : 1;
         float size = Math.Clamp(lightningLook.Size, 0.25f, 3f);
         lightningTests.Add(new StormLightning.Stroke(now + 0.05, pos.X + dirX * distance, pos.Z + dirZ * distance,
-            dirZ, -dirX, 5, 0.14f, 110f * size, 170f * size, 1.1f, (ulong)Environment.TickCount64 * 0x9E3779B97F4A7C15UL));
-        if (cloudLightning?.Patched != true) return "added, but the game's cloud shader is not changed: " + LightningStatus;
+            dirZ, -dirX, 5, 0.14f, 110f * size, 170f * size, 1.1f, (ulong)Environment.TickCount64 * 0x9E3779B97F4A7C15UL,
+            Bolt: true));
+        if (cloudLightning?.Patched != true && !OrderedLightningDrawing)
+            return "added, but neither cloud pass takes it: " + LightningStatus;
         return string.Create(System.Globalization.CultureInfo.InvariantCulture,
-            $"a stroke {distance:0} blocks ahead, rolling across your view; it lights only where there is cloud");
+            $"a stroke {distance:0} blocks ahead, rolling across your view and ending in a bolt to the ground; the flash lights only where there is cloud");
+    }
+
+    // The bolts lit this frame (dev.84), drawn after the transparent pass.
+    readonly StormLightning.BoltFlash[] lightningBolts = new StormLightning.BoltFlash[StormLightning.MaxBolts];
+    int lightningBoltCount;
+    long lightningBoltsSeen;
+
+    // Our own cloud pass (the ordered weather volume) lights flashes per pixel; while it draws, the
+    // game's tile colour pass, which can only light whole 50-block tiles, is given none (dev.84).
+    long orderedLightningMs = long.MinValue;
+    readonly Dictionary<int, (int Count, int Flashes, int Colour)> orderedFlashLocations = new();
+    readonly float[] orderedFlashes = new float[StormLightning.MaxFlashes * 4];
+
+    bool OrderedLightningDrawing => capi.ElapsedMilliseconds - orderedLightningMs < 250;
+
+    /// <summary>The game's cloud colour pass: flashes relative to the player, none while our cloud pass draws them.</summary>
+    int ComputeLightningFlashes()
+    {
+        if (OrderedLightningDrawing) return 0;
+        var player = capi.World?.Player?.Entity;
+        int count = UpdateLightning();
+        if (player == null) return 0;
+        float[] flashes = cloudLightning!.Flashes;
+        for (int i = 0; i < count; i++)
+        {
+            StormLightning.Flash flash = lightningLit[i];
+            flashes[4 * i] = (float)(flash.X - player.Pos.X);
+            flashes[4 * i + 1] = (float)(flash.Z - player.Pos.Z);
+            flashes[4 * i + 2] = flash.Radius;
+            flashes[4 * i + 3] = flash.Light;
+        }
+        return count;
     }
 
     /// <summary>
-    /// Runs as the game puts its cloud colour pass in use, once a frame: fills the patcher's flash list,
-    /// relative to the player as the pass places its tiles, and returns how many.
+    /// Our cloud pass (<c>lodprecipitationbody.fsh</c>): the flashes relative to the camera, as its rays
+    /// place their samples. Set on whichever of its programs draws, after <c>Use</c>.
     /// </summary>
-    int ComputeLightningFlashes()
+    void ApplyOrderedLightning(Vintagestory.API.Client.IShaderProgram shader, Vintagestory.API.MathTools.Vec3d camera)
+    {
+        if (shader is not Vintagestory.Client.NoObf.ShaderProgramBase native) return;
+        int id = native.ProgramId;
+        if (!orderedFlashLocations.TryGetValue(id, out var at))
+        {
+            at = (OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhFlashCount"),
+                OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhFlashes"),
+                OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhFlashColour"));
+            orderedFlashLocations[id] = at;
+        }
+        orderedLightningMs = capi.ElapsedMilliseconds;
+        int count = UpdateLightning();
+        if (at.Count >= 0) OpenTK.Graphics.OpenGL4.GL.Uniform1(at.Count, count);
+        if (count == 0) return;
+        for (int i = 0; i < count; i++)
+        {
+            StormLightning.Flash flash = lightningLit[i];
+            orderedFlashes[4 * i] = (float)(flash.X - camera.X);
+            orderedFlashes[4 * i + 1] = (float)(flash.Z - camera.Z);
+            orderedFlashes[4 * i + 2] = flash.Radius;
+            orderedFlashes[4 * i + 3] = flash.Light;
+        }
+        if (at.Flashes >= 0) OpenTK.Graphics.OpenGL4.GL.Uniform4(at.Flashes, count, orderedFlashes);
+        var colour = CloudLightningShaderPatcher.FlashColour;
+        if (at.Colour >= 0) OpenTK.Graphics.OpenGL4.GL.Uniform3(at.Colour, colour.R, colour.G, colour.B);
+    }
+
+    /// <summary>
+    /// Works out the flashes and bolts lit now into <see cref="lightningLit"/> and
+    /// <see cref="lightningBolts"/>, and returns the flash count. A pure function of the clock and the
+    /// weather, so the cloud passes may each ask in the same frame.
+    /// </summary>
+    int UpdateLightning()
     {
         lightningLitNow = 0;
+        lightningBoltCount = 0;
         StormLightning.Look look = lightningLook;
         if (!look.On)
         {
@@ -155,18 +226,8 @@ public partial class LodTerrainRenderer
         float lightScale = Math.Clamp(look.Brightness, 0f, 3f)
             * StormLightning.DaylightFade(calendar.DayLightStrength);
         int count = StormLightning.Collect(lightningStorms, lightningTests, now, seed, regionSize, look, lightScale,
-            lightningCanStrike ??= CanStrike, lightningLit);
+            lightningCanStrike ??= CanStrike, lightningLit, lightningBolts, out lightningBoltCount);
         CountStrokes(now, regionSize, seed, look);
-
-        float[] flashes = cloudLightning!.Flashes;
-        for (int i = 0; i < count; i++)
-        {
-            StormLightning.Flash flash = lightningLit[i];
-            flashes[4 * i] = (float)(flash.X - player.Pos.X);
-            flashes[4 * i + 1] = (float)(flash.Z - player.Pos.Z);
-            flashes[4 * i + 2] = flash.Radius;
-            flashes[4 * i + 3] = flash.Light;
-        }
         lightningLitNow = count;
         return count;
     }
@@ -193,13 +254,21 @@ public partial class LodTerrainRenderer
         {
             for (long s = slot - 1; s <= slot; s++)
             {
-                if (!StormLightning.TryStroke(seed, storm.RegionX, storm.RegionZ, s, regionSize,
-                        storm.StrokesPerSecond, look.Size, out StormLightning.Stroke stroke)) continue;
+                if (!StormLightning.TryStroke(seed, storm, s, regionSize, look.Size, Math.Clamp(look.Bolts, 0f, 1f),
+                        out StormLightning.Stroke stroke)) continue;
                 if (stroke.Start <= lightningLastStrokeStart || stroke.Start > now) continue;
                 newest = Math.Max(newest, stroke.Start);
+                StormLightning.Stroke placed = stroke;
+                if (StormLightning.Place(ref placed, storm.RegionX, storm.RegionZ, regionSize, storm.MinTemperature,
+                        lightningCanStrike ??= CanStrike))
+                {
+                    lightningStrokesSeen++;
+                    if (placed.Bolt) lightningBoltsSeen++;
+                    continue;
+                }
+                // Dropped after every try: the reason is the first spot's.
                 switch (Judge(stroke.X, stroke.Z, storm.MinTemperature))
                 {
-                    case StrikeVerdict.Strikes: lightningStrokesSeen++; break;
                     case StrikeVerdict.Dry: lightningDropDry++; break;
                     case StrikeVerdict.Cold: lightningDropCold++; break;
                     default: lightningDropOff++; break;

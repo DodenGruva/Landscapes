@@ -313,6 +313,7 @@ public partial class LodTerrainRenderer
             shader.Uniform("cloudOrigin", rainCloudOriginXZ);
             shader.Uniform("cloudTileBlocks", frame.TileSize);
             shader.Uniform("cloudLevel", frame.CloudLevel);
+            ApplyOrderedLightning(shader, camera);
             shader.BindTexture2D("sceneDepth", primary.DepthTextureId, 0);
             shader.BindTexture2D("liquidDepth", liquid.DepthTextureId, 1);
             shader.BindTexture2D("cloudMap", frame.TextureId, 3);

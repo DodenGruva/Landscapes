@@ -2346,6 +2346,7 @@ public partial class LodTerrainRenderer : IRenderer
         RegisterRainShaftStage();
         RegisterVanillaShadowStage();
         RegisterCloudLightning();
+        RegisterLightningBoltStage();
     }
 
     void RegisterRenderer()
@@ -2486,6 +2487,7 @@ public partial class LodTerrainRenderer : IRenderer
         LoadTaaShaders();
         LoadRainShaftShaders();
         LoadVanillaShadowShader();
+        LoadLightningBoltShader();
         LoadSilhouetteShader();
         if (gpuFailureInjection.Take(LodGpuFailureStage.FastShaders))
         {
@@ -9589,6 +9591,7 @@ public partial class LodTerrainRenderer : IRenderer
         UnregisterRainShaftStage();
         UnregisterVanillaShadowStage();
         UnregisterCloudLightning();
+        UnregisterLightningBoltStage();
         ReleaseSilhouetteMeshes();
         world.SectionBecameResident -= OnSectionBecameResident;
         capi.Event.ChunkDirty -= OnReadinessChunkDirty;

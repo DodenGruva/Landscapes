@@ -10,6 +10,26 @@ uniform float cameraY;
 uniform vec2 cloudOrigin;
 uniform float cloudTileBlocks;
 uniform float cloudLevel;
+// Distant lightning (dev.84): x, z relative to the camera, the radius in blocks, the light. Lit per
+// sample, so a flash is round and smooth where the game's colour pass could only light whole tiles.
+uniform int vhFlashCount;
+uniform vec4 vhFlashes[8];
+uniform vec3 vhFlashColour;
+
+// The light the flashes give at a camera-relative point; brightest in the lower cloud, where
+// a flash shows through the base, and half as bright 250 blocks up inside it.
+vec3 flashLight(vec2 pointXZ, float aboveBase)
+{
+    float lit = 0.0;
+    for (int i = 0; i < vhFlashCount; i++)
+    {
+        vec4 f = vhFlashes[i];
+        vec2 d = (pointXZ - f.xy) / max(f.z, 1.0);
+        float q = max(0.0, 1.0 - dot(d, d));
+        lit += f.w * q * q;
+    }
+    return vhFlashColour * (min(lit, 2.0) * mix(1.0, 0.5, smoothstep(0.0, 250.0, aboveBase)));
+}
 #if VH_CLOUDS_ONLY == 0
 // Hardware-linear RGBA8 map: R = rain, G = snow, B = hail, A = amount (0 on dry cells),
 // clamped to a transparent black border so outer edges feather smoothly to zero.
@@ -218,6 +238,9 @@ void marchFallSpan(inout vec4 result, float from, float to, vec3 ray,
 
             float extinction = 0.0;
             vec3 colourSum = vec3(0.0);
+            // Rain under a flash catches its light, most just under the cloud base (dev.84).
+            vec3 rainFlash = vhFlashCount > 0
+                ? flashLight(point.xz, 0.0) * (0.7 * exp(-below / 180.0)) : vec3(0.0);
 
             if (typeW.x > 0.0)
             {
@@ -249,7 +272,7 @@ void marchFallSpan(inout vec4 result, float from, float to, vec3 ray,
             }
 
             if (extinction > 0.0)
-                composite(result, colourSum / extinction,
+                composite(result, colourSum / extinction + rainFlash,
                     extinction * strength * underside * edgeMask * handoff * dt, distance);
         }
         spanFrom = spanEnd;
@@ -386,8 +409,14 @@ void traceVolume(vec4 viewEnd)
             float base = cloudLevel + cloud.b * cloudTileBlocks;
             float top = cloudLevel + cloud.a * cloudTileBlocks;
             vec2 layer = measureCloud(from, end, ray.y, cloud.r, base, top);
+            vec3 cloudFlash = vec3(0.0);
+            if (vhFlashCount > 0 && layer.x > 0.0)
+            {
+                vec3 inside = ray * layer.y;
+                cloudFlash = flashLight(inside.xz, inside.y + cameraY - base);
+            }
 #if VH_CLOUDS_ONLY > 0
-            if (layer.x > 0.0) composite(outVolume, texelFetch(cloudColour, clouds.cell, 0).rgb, layer.x, layer.y);
+            if (layer.x > 0.0) composite(outVolume, texelFetch(cloudColour, clouds.cell, 0).rgb + cloudFlash, layer.x, layer.y);
 #else
             float f0 = max(from, fallFrom), f1 = min(end, fallTo);
             bool cellFall = crossesFall && f1 > f0 && clipAxis(ray.y, -cameraY, base - cameraY, f0, f1);
@@ -410,7 +439,7 @@ void traceVolume(vec4 viewEnd)
                     pendingFrom = -1.0;
                     if (outVolume.a >= 0.995) break;
                 }
-                vec3 litCloud = texelFetch(cloudColour, clouds.cell, 0).rgb;
+                vec3 litCloud = texelFetch(cloudColour, clouds.cell, 0).rgb + cloudFlash;
                 if (ray.y < 0.0) composite(outVolume, litCloud, layer.x, layer.y);
                 if (cellFall && outVolume.a < 0.965)
                     marchFallSpan(outVolume, f0, f1, ray, invRainSpan, cloudSize, ground, localInterval);
