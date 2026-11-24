@@ -4,7 +4,13 @@
 
 ## Start here
 
-Read [Session 140](sessions/SESSION_140.md) for **0.5.3-dev.101** (`5763cb4`), the latest local test build: General in
+Read [Session 141](sessions/SESSION_141.md) for **0.5.3-dev.107** (`45e1e85`), the latest local test build: Wave 2
+opaque LOD GPU optimization (decisions 118–119, G411–G413). Skipped L1+ solid Z-prepass, stripped dead water code and
+unused varyings (`34 -> 19` floats on L1+), added the lean `VH_NO_SEAM` Outer-L0 tier with exact per-cell mask/seam
+classification, added a 64^3 `R8` 3D hardware value-noise LUT, and added a `.dlframe` chat completion notice. Cut
+`vh:lod opaque` by `-26.5%` on top of Wave 1 (`1.992 -> 1.465 ms`, `216.2 -> 253.8 FPS` on RX 9070 XT). Confirmed
+running on NVIDIA RTX 3060 Ti with flickering shadow issues noted for follow-up under "What Session 141 left open".
+Read [Session 140](sessions/SESSION_140.md) for **0.5.3-dev.101** (`5763cb4`): General in
 three columns with Clouds, Rain and Shadows switches, one-line level boxes, presets that set clouds, rain and shadows
 (decision 117, G410). Unplayed; open items under "What Session 140 left open".
 Read [Session 139](sessions/SESSION_139.md) for **0.5.3-dev.100** (`f8abc6e`): the seam fog
@@ -231,6 +237,18 @@ in the git-ignored `notes/`). Distance haze and terrain shadows are done (Sessio
     clusters oscillating under TAA jitter / `2x` vs `1x` HZB bias.
   - Further fragment/prepass cuts if desired: split L1+ solid lighting/shadow work by distance, or test skipping the
     depth prepass on pure-solid batches when two-pass temporal HZB already draws front-to-back.
+
+### What Session 141 left open
+
+- **NVIDIA RTX 3060 Ti flickering shadows:** owner confirmed `0.5.3-dev.107` runs on the NVIDIA card but exhibits
+  flickering shadow issues; investigate on NVIDIA (check shadow map depth/bias/sampling, `VanillaShadowShaderPatcher`,
+  and sampler object interaction on `GL_DEPTH_COMPONENT` / `sampler2DShadow`).
+- **Shallow distant water moiré shimmer (pre-existing):** owner captured `Vintage Story_replay_2026.11.24-01.30.mp4`
+  showing angle-dependent moiré shimmer on 1–2 block shallow distant lakes (audited Wave 2 diffs: water shaders and
+  water depth were untouched). Isolate via `.dlwater foam 0`, `.dlwater texture off`, and `.dltaa off` at that angle
+  when polishing water.
+- **Optional Pass 2 indirect-count compaction:** `vh:opaque pass2 color` sits at `0.072 ms` (`4.9%` of opaque);
+  `GL.Arb.MultiDrawElementsIndirectCount` remains an optional future micro-optimization if chasing `<0.04 ms`.
 
 ### What Session 140 left open
 

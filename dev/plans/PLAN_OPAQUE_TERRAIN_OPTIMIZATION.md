@@ -1,8 +1,20 @@
 # Plan — Opaque LOD Terrain GPU Optimization (Wave 2)
 
 > Tier 3 plan. Written at the close of Session 137 (`2026-11-23`) after `0.5.3-dev.93`–`dev.95` shipped Wave 1.
-> Read [Session 137](../sessions/SESSION_137.md), `dev/ARCHITECTURE.md` decisions 113–114, and `dev/GOTCHAS.md`
-> G388, G402, and G403 before starting any item here.
+> **Wave 2 completed in Session 141 (`2026-11-24`, `0.5.3-dev.102`–`dev.107`).** See [Session 141](../sessions/SESSION_141.md), `dev/ARCHITECTURE.md` decisions 118–119, and `dev/GOTCHAS.md` G411–G413.
+
+## Wave 2 Outcome Summary (`0.5.3-dev.102`–`dev.107`)
+
+On the owner's AMD Radeon RX 9070 XT (`1920x1080`, mountain/autumn-valley overlook), Wave 2 cut `vh:lod opaque` by **`-0.527 ms` (`-26.5%`)** on top of Wave 1 (`1.992 -> 1.465 ms`), raising median frame rate from **`216.2 FPS` (`4.625 ms`) to `253.8 FPS` (`3.940 ms`, `+37.6 FPS`)** with zero visual compromise:
+
+- **Item 1 (Skip L1+ solid Z-prepass):** **Shipped** (`dev.103`, `.dlprepass solid on|off`, off by default) — **`-0.175 ms` net**.
+- **Item 2 (Zero-discard L0 `GL_EQUAL` color):** **Tested & reverted** (`dev.103` → reverted `dev.104`) — only `0.022 ms` saved and caused coplanar vanilla/LOD seam Z-fighting (G411).
+- **Item 3 (Stationary Pass 2 overhead):** **Measured & padded** (`dev.104`, `.dlhzb taapad on|off`, `1 px` TAA pad) — `0.076 -> 0.072 ms` (`4.9%` of opaque); `MultiDrawElementsIndirectCount` left optional.
+- **Item 4 (Shader specialization & trim):** **Shipped across three parts** — dead water-code strip + lean varyings (`34 -> 19` floats on L1+) + 3D shadow-matrix fade guard (`dev.104`, `-0.170 ms` on L1+); lean `VH_NO_SEAM` Outer-L0 shader tier (`lodterrainpackedouter*`, `.dlprepass outer on|off`) + depth-prepass water-warp strip + seam breakup noise skip + exact per-cell mask/seam-band classifier (`dev.105`–`dev.106`, `-0.084 ms`, G412); `64x64x64` `R8` 3D hardware value-noise LUT on reserved unit `27` (`.dlprepass noiselut on|off`, `dev.107`, `-0.084 ms`, G413).
+- **Item 5 (Daytime tall-mountain cloud-shadow fallback):** **Measured & skipped** (`dev.102`) — `0.011 ms` delta in a daytime peak-in-clouds view; negligible.
+- **Item 6 (Cross-GPU NVIDIA verification):** **Partially verified** — owner confirmed `0.5.3-dev.107` runs on NVIDIA RTX 3060 Ti; noted flickering shadow issues logged in `dev/TODO.md` for a dedicated follow-up.
+
+---
 
 ## Goal
 

@@ -8,6 +8,13 @@ first.
 
 ## [Unreleased]
 
+- **Faster opaque distant terrain rendering (Wave 2).** Skipped the redundant depth pre-pass on pure-solid distant L1+
+  terrain (`.dlprepass solid on|off`), stripped unreachable water-shader math and unused vertex varyings from packed
+  opaque shaders, added a dedicated lean Outer-L0 shader tier beyond the vanilla seam band with exact per-cell
+  mask/seam-band classification (`.dlprepass outer on|off`), and moved fragment 3D value noise (surface breakup, frost,
+  weather edges, and seasonal rows) onto a precomputed 64x64x64 hardware-filtered 3D noise texture
+  (`.dlprepass noiselut on|off`), cutting opaque LOD GPU time by another ~26% with zero visual compromise.
+- `.dlframe` now posts a completion message directly in in-game chat when a frame capture finishes saving.
 - **Faster distant terrain behind mountains and hills.** Replaced the fixed 512-block occlusion split with single-pyramid
   two-pass temporal HZB occlusion culling (default on, `.dlhzb twopass on|off` to compare), so mountains and ridges at any
   distance hide terrain behind them while Pass 2 rescues newly revealed hills on the same frame with zero pop-in.

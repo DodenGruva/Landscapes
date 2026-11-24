@@ -7158,3 +7158,51 @@ old name stops working without an error of its own (dev.101 shortened four names
 `Key` is stable and also accepted.
 
 **Found:** 2026-11-23, 0.5.3-dev.101, Session 140.
+
+### G411 - Omitting `lodownershiptest.fsh` in a `GL_EQUAL` color pass causes vanilla/LOD seam Z-fighting
+
+**Trigger:** trying to unlock hardware Early-Z on `lodterrainpacked` by creating a zero-discard `GL_EQUAL` color
+variant (`lodterrainpackedprepassed`) that assumes `lodterrainpackeddepth` already rejected owned pixels.
+
+**Trap:** on coplanar vanilla/LOD seam faces, `lodterrainpackeddepth` discards owned LOD pixels, leaving `Z_vanilla`
+in the depth buffer. Without `lodownershiptest.fsh`, `GL_EQUAL` passes against `Z_vanilla` on the color pass, so LOD
+fragments overwrite live vanilla terrain and produce striped Z-fighting across the seam (and on RDNA 4 only saved
+`0.022 ms`).
+
+**Safer action:** never omit `lodownershiptest.fsh` on any batch that can overlap vanilla chunks. Instead, separate
+sections that are provably outside the readiness mask and seam band into `OuterCutout` (`VH_NO_SEAM`) or `PureSolid`
+(`VH_PURE_SOLID` + `VH_NO_SEAM`) tiers (decision 118).
+
+**Found:** 2026-11-24, 0.5.3-dev.103 (reverted in dev.104), Session 141.
+
+### G412 - Bounding-square checks on `readiness` / `seamField` misclassify most of L0 as seam-active
+
+**Trigger:** deciding whether a section can use `OuterCutout` or `PureSolid` by testing only whether its chunk/cell
+range overlaps the rectangular `[MinCellX..MinCellX+WidthCells] x [MinCellZ..MinCellZ+DepthCells]` window of
+`VanillaReadinessMask` and `VanillaSeamDistanceField`.
+
+**Trap:** vanilla's loaded footprint and seam band are roughly circular inside a much larger axis-aligned bounding
+square. In `dev.105`, bounding-square overlap forced 3,148 of 3,788 L0 commands (`83%`) and corner L1+ sections onto
+the heavy seam-band shader even though every cell in those sections had zero ownership and `bandWeight == 0`.
+
+**Safer action:** query actual per-cell occupancy via `VanillaReadinessMask.HasReadyInWindow` (O(1) per-column ready
+counters, +/-1 chunk wall margin) and `VanillaSeamDistanceField.HasCellBelow` with `ActiveSeamCellLimit()` (`dev.106`
+jumped outer-L0 commands `640 -> 1,552`).
+
+**Found:** 2026-11-24, 0.5.3-dev.105–dev.106, Session 141.
+
+### G413 - Vintage Story's shader sampler scanner ignores `uniform sampler3D`
+
+**Trigger:** adding a `uniform sampler3D` (such as `vhNoiseLut3d`) to `LodTerrainSamplerLayout.Bindings` and expecting
+`ShaderProgramBase.textureLocations` / `uniformLocations` to track and bind it.
+
+**Trap:** Vintage Story's `ShaderProgram.collectTextureNames()` only matches 2D and 2D-shadow samplers, so a `sampler3D`
+is absent from `textureLocations` (throwing `KeyNotFoundException` in `TerrainSamplerChecks` and risking silent unit 0
+reads if bound only through `uniformLocations`).
+
+**Safer action:** reserve a unit above all 2D entries in `LodTerrainSamplerLayout` (e.g., `NoiseLut3d = 27`), keep it
+out of `Bindings`, resolve its location once per compiled `ProgramId` via `GL.GetUniformLocation` (cleared in
+`LoadShader()`), and bind via `GL.Uniform1` + `GL.ActiveTexture` + `GL.BindTexture(TextureTarget.Texture3D, ...)`
+while saving and restoring `ActiveTexture` (decision 119).
+
+**Found:** 2026-11-24, 0.5.3-dev.107, Session 141.

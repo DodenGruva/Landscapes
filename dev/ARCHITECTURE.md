@@ -1137,6 +1137,26 @@ live until the exact replacement persistence revision is acknowledged.
     preset sets them: Performance none; Balanced clouds and the large terrain shadows, without rain or small shadows;
     Quality and Max all; the reaches stay the player's. Every way a preset is chosen applies them (the window, the
     first-run prompt, `.dlset preset`). Rejected: seven rows of two; full names with the cost words in the hovers.
+118. **Three-tier packed opaque shader specialization and single-pass pure-solid L1+** (owner-verified, 2026-11-24;
+    `0.5.3-dev.103`–`dev.106`, [Session 141](sessions/SESSION_141.md)). Packed opaque multi-draw batches split by
+    `LodGpuBatchKind` into three tiers classified by exact per-cell `VanillaReadinessMask.HasReadyInWindow` and
+    `VanillaSeamDistanceField.HasCellBelow` queries (G412): (1) `Cutout` (inner L0 touching vanilla/seam, stand-ins,
+    far edge) runs `lodterrainpackeddepth` + `lodterrainpacked`; (2) `OuterCutout` (L0 beyond readiness mask and active
+    seam band, `.dlprepass outer on|off`) compiles out ownership, the seam-band block texture decoder, and seam speckle
+    via `VH_NO_SEAM` (`lodterrainpackedouter*`, 23 color / 4 depth varyings); (3) `PureSolid` (interior L1+,
+    `VH_PURE_SOLID` + `VH_NO_SEAM`) skips the depth pre-pass by default (`SolidDepthPrepass = false`, `.dlprepass solid
+    on|off`) and draws front-to-back in a single `DepthFunc(Less)` + `DepthMask(true)` pass after L0, with dead water
+    code and 15 unused varyings stripped (`34 -> 19` floats) and a `vhBoxDist < vhLodShadowFade.y` guard before the 3D
+    shadow-matrix multiply. Rejected: omitting `lodownershiptest.fsh` in L0 `GL_EQUAL` (`nodiscard`, causes coplanar
+    vanilla/LOD seam Z-fighting, G411); enabling `.dltint leafcheap` by default (visible autumn canopy change).
+119. **64x64x64 3D hardware value-noise LUT for terrain fragment shading** (owner-verified, 2026-11-24; `0.5.3-dev.107`,
+    [Session 141](sessions/SESSION_141.md)). `LodTerrainNoiseLut` uploads a deterministic 64^3 `R8` tileable lattice
+    (256 KiB) once as `GL_TEXTURE_3D` (`GL_LINEAR`, `GL_REPEAT`) on reserved unit `27` (`LodTerrainSamplerLayout.NoiseLut3d`,
+    bound via cached `GL.GetUniformLocation` + `GL.Uniform1` because the engine's sampler scanner ignores `sampler3D`,
+    G413). `vhValueNoise(vec3 p)` computes cubic Hermite smoothstep weights, wraps integer cell coordinates modulo 64
+    before adding `d + 0.5` for exact float32 precision at 512k+ blocks, and issues one hardware trilinear lookup in
+    place of four `cmod289` permutations across surface breakup, frost, weather edge, and seasonal row noise
+    (`.dlprepass noiselut on|off`).
 
 ## Concurrency invariants
 

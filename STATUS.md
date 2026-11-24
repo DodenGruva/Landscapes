@@ -3,34 +3,46 @@
 > Tier 2: current state and verification evidence. Historical measurements and development
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
-**Status date:** `2026-11-23`
-**Mod version:** `0.5.3-dev.101` (`5763cb4`, [Session 140](dev/sessions/SESSION_140.md)), the latest private test build, verified and copy-installed in both profiles; unplayed. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
+**Status date:** `2026-11-24`
+**Mod version:** `0.5.3-dev.107` (`45e1e85`, [Session 141](dev/sessions/SESSION_141.md)), the latest private test build, verified and copy-installed in both profiles; owner-played on RX 9070 XT and confirmed running on RTX 3060 Ti. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
-**Source files:** `194` C# files under `VintageHorizons/src`
+**Source files:** `195` C# files under `VintageHorizons/src`
 **Assist protocol:** `1` (feature bit 3 and the append-only far-climate pair since 0.5.3-dev.6)
 **Blob format:** `4`
 **Database schema:** `6` (column fingerprints carry their own rule version, now `2`)
 
 ## Current result
 
-**0.5.3-dev.101: General in three columns, with Clouds, Rain and Shadows.** One checkpoint in Session 140, verified with 0
-failures on 1.22.0 and 1.22.7 (`28,745` assertions on 1.22.7) and copy-installed in both profiles; not yet seen in game
-(decision 117).
+**0.5.3-dev.107: Wave 2 opaque LOD terrain GPU optimization (`-26.5%` opaque GPU time on top of Wave 1).** Six
+checkpoints in Session 141 (`dev.102`–`dev.107`), verified with 0 failures on 1.22.0 and 1.22.7 (`28,856` assertions),
+all 9 terrain/water shaders compiled and linked in real headless OpenGL, copy-installed in both profiles, and
+owner-tested across every checkpoint (decisions 118–119, G411–G413).
 
-- **Switches:** three columns of five under the owner's short names, with new Clouds (Far Clouds, on in a fresh install),
-  Rain (needs Clouds, greyed while it is off) and Shadows (off builds no shadow maps, the dials keep their values).
-- **Bar:** the L1-L6 boxes are one line ("L1 928"), the map 44 units shorter; the weather handles hide while off.
-- **Presets** set clouds, rain and shadows: Performance none, Balanced clouds and large shadows without rain or small
-  shadows, Quality and Max all; through the window, the first-run prompt and `.dlset`, which gains `clouds`, `rain` and
-  `shadows`. The version label fits its box.
-- **Evidence:** built and harness-tested (layout and preset checks). Text fit in the game's font is unverified; the new
-  cost words are provisional.
+- **Measured RX 9070 XT progression (`1920x1080`, mountain/autumn-valley overlook):** `vh:lod opaque` dropped from
+  `1.992 ms` (`dev.102`, Wave 1 baseline) to **`1.465 ms`** (`dev.107`, **`-0.527 ms` / `-26.5%`**), raising median
+  frame rate from **`216.2 FPS` (`4.625 ms`) to `253.8 FPS` (`3.940 ms`, `+37.6 FPS`)** with zero visual degradation
+  (Pass 1 pre-pass `0.564 -> 0.344 ms`, Pass 1 color `1.319 -> 0.996 ms`).
+- **What shipped:** single-pass `Less` rendering for pure-solid interior L1+ batches (`SolidDepthPrepass = false`,
+  `.dlprepass solid on|off`, `-0.175 ms`); dead water-code strip, lean varyings (`34 -> 19` floats on L1+), and 3D
+  shadow-matrix fade guard (`-0.170 ms` on L1+); lean `VH_NO_SEAM` Outer-L0 shader tier (`lodterrainpackedouter*`,
+  `.dlprepass outer on|off`) with exact per-cell `VanillaReadinessMask` + `VanillaSeamDistanceField` classification,
+  depth-prepass water-warp strip, and seam breakup noise skip (`-0.084 ms`); `64x64x64` `R8` 3D hardware value-noise
+  LUT on reserved unit `27` (`.dlprepass noiselut on|off`, `-0.084 ms`); Pass 1 TAA 1px HZB pad (`.dlhzb taapad`);
+  and in-game chat completion notice when `.dlframe` finishes saving.
+- **Reverted / skipped:** zero-discard L0 `GL_EQUAL` color (`nodiscard`, `dev.103`) caused coplanar vanilla/LOD seam
+  Z-fighting (`Z_vanilla` passes `GL_EQUAL`) and was reverted in `dev.104` (G411); daytime tall-mountain cloud-shadow
+  fallback measured `0.011 ms` and was skipped.
+- **Cross-GPU note:** runs on the owner's NVIDIA RTX 3060 Ti with flickering shadow issues noted for a separate
+  follow-up.
 
-[Session 140](dev/sessions/SESSION_140.md) records the agreed design and the build.
+[Session 141](dev/sessions/SESSION_141.md) records the per-checkpoint measurements and verification;
+[PLAN_OPAQUE_TERRAIN_OPTIMIZATION](dev/plans/PLAN_OPAQUE_TERRAIN_OPTIMIZATION.md) records the Wave 2 item outcomes.
 
 ## Previous checkpoints
+
+**0.5.3-dev.101: General in three columns, with Clouds, Rain and Shadows (2026-11-23).** Session 140 (`5763cb4`, `28,745` assertions, 0 failures on both games, copy-installed in both profiles; decision 117, G410). Three columns of five switches under short names with new Clouds, Rain (needs Clouds, greyed while off) and Shadows (off builds no shadow maps) switches; one-line L1-L6 boxes ("L1 928") and 44-unit shorter distance bar; presets set clouds, rain and shadows across the window, first-run prompt and `.dlset`. See [Session 140](dev/sessions/SESSION_140.md).
 
 **0.5.3-dev.100: the seam fog behind clouds and in their shade (2026-11-23).** Session 139 (`dev.99`-`dev.100`, 0 failures on both games, copy-installed in both profiles; owner-played). Cloud between the camera and the fog hides it (G407, G409; owner: "Excellent"), and the fog takes the ground's cloud and mountain shade with a Terrain shade dial (decision 116, G408; owner: 292 FPS on and off, "It looks great"). See [Session 139](dev/sessions/SESSION_139.md).
 
