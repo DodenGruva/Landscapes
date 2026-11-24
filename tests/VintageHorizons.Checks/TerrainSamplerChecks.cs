@@ -109,8 +109,20 @@ public static class TerrainSamplerChecks
                 c.True(depthFsh.Contains("if (vhFaceAxis == 4)", StringComparison.Ordinal),
                     "depth pre-pass skips reed/crop cob lookups on leaf sheets");
                 c.True(surfFsh.Contains("#ifdef VH_PACKED", StringComparison.Ordinal)
-                    && surfFsh.Contains("seasonAt(vhSeasonPage, floor(terrainPos)", StringComparison.Ordinal),
+                    && surfFsh.Contains("seasonAt(vhSeasonPage, vhSeasonPos, vhIsLeaves)", StringComparison.Ordinal),
                     "packed terrain resolves climate/season/solid albedo in the post-Early-Z fragment pass");
+                // G300: NVIDIA interpolates flat face plane coordinates slightly below the integer
+                // plane, so flooring raw terrainPos/yLevel flips discrete seasonal grass rows and
+                // rainfall steps pixel-by-pixel across flat grass tops and walls.
+                c.True(surfFsh.Contains("vhSnapPlane(yLevel)", StringComparison.Ordinal)
+                    && surfFsh.Contains("vhSnapPlane(terrainPos.y)", StringComparison.Ordinal)
+                    && !surfFsh.Contains("int(floor(yLevel))", StringComparison.Ordinal)
+                    && !surfFsh.Contains("seasonAt(vhSeasonPage, floor(terrainPos)", StringComparison.Ordinal),
+                    "packed fragment rainfall and seasonal lookups snap flat-face plane coordinates (G300)");
+                string ownTestFsh = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+                    "assets", "dodenslandscapes", "shaderincludes", "lodownershiptest.fsh"));
+                c.True(ownTestFsh.Contains("snapToPlane(sectionLocal.y, 32.0)", StringComparison.Ordinal),
+                    "ownership test snaps Y onto 32-block chunk planes (G300)");
 
                 // Dev.93 pure-solid shaders, dev.104 opaque-only dead-code strip, and dev.105 outer-L0 split:
                 // pure ASCII, zero discard on pure-solid, VH_NO_SEAM on outer-L0 and pure-solid,

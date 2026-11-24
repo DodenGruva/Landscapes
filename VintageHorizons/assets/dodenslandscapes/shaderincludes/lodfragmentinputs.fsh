@@ -609,6 +609,14 @@ vec4 climateCell(int cellX, int cellZ)
     return texelFetch(climateField, ivec2(cellX & wrap, cellZ & wrap), 0);
 }
 
+// Same plane-snapping tolerance as lodownership.fsh (MASK_PLANE_SLACK = 1/32 block, G300).
+// Defined here because VH_NO_SEAM shaders omit lodownership.fsh.
+float vhSnapPlane(float v)
+{
+    float nearest = floor(v + 0.5);
+    return abs(v - nearest) < 0.03125 ? nearest : v;
+}
+
 vec3 seasonAt(int page, vec3 p, bool leaves)
 {
     float rowNoise;

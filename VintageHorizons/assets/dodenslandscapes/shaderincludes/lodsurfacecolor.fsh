@@ -117,7 +117,7 @@
         vec2 vhClimate = vhClimateSample.rg * 255.0;
         float vhSeaDist = yLevel - climateSeaLevel;
         float vhAdjusted = clamp(vhClimate.x - vhSeaDist / 1.5, 0.0, 255.0);
-        int vhRainY = int(floor(yLevel));
+        int vhRainY = int(floor(vhSnapPlane(yLevel)));
         float vhRainfall = clamp(
             vhClimate.y
             + float((vhRainY - climateRainSeaLevel) / 2)
@@ -137,8 +137,22 @@
         if (vhSeasonPage < 255 && vhSeasonAmount > 0.0)
         {
             bool vhIsLeaves = (vhMaterialFlags & 1) != 0;
-            // Snap to block coordinates so discrete seasonal rows never step mid-block.
-            vhSeason = mix(vhSeason, seasonAt(vhSeasonPage, floor(terrainPos), vhIsLeaves), vhSeasonAmount);
+            // Snap each face's constant plane coordinate before flooring so NVIDIA's sub-ULP
+            // interpolation below whole-block planes (G300) cannot flip discrete seasonal rows
+            // pixel-by-pixel across flat grass tops or walls. Walls use round() because float32
+            // ULP at 512k+ world coordinates exceeds 1/32 block; horizontal faces keep 1/32 slack
+            // so half-block slabs and quarter-block mats stay in their own block.
+            bool vhSnapX = vhFaceAxis == 2;
+            bool vhSnapZ = vhFaceAxis == 3;
+#ifdef VH_PURE_SOLID
+            vhSnapX = abs(normal.x) > 0.5;
+            vhSnapZ = abs(normal.z) > 0.5;
+#endif
+            vec3 vhSeasonPos = floor(vec3(
+                vhSnapX ? floor(terrainPos.x + 0.5) : terrainPos.x,
+                vhSnapPlane(terrainPos.y),
+                vhSnapZ ? floor(terrainPos.z + 0.5) : terrainPos.z));
+            vhSeason = mix(vhSeason, seasonAt(vhSeasonPage, vhSeasonPos, vhIsLeaves), vhSeasonAmount);
         }
 
         vec4 vhClimateTint = climateColor(vhTintPage, vhAdjusted, vhRainfall);

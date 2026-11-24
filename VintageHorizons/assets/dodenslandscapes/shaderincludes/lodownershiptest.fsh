@@ -50,7 +50,10 @@
     // to the cell ABOVE the block - and an air cell is never marked owned (G40), so that error
     // can only ever leave cached ground drawn, which is the safe direction. A floor face and
     // every wall fragment away from a ceiling already address their own cell.
-    int cellY = int(floor(sectionLocal.y / 32.0));
+    // Snap Y onto 32-block chunk planes (G300): NVIDIA interpolates a top face at y = 32*k
+    // slightly below the plane on some pixels, flipping cellY between the owned solid chunk
+    // below and the unowned air chunk above.
+    int cellY = int(floor(snapToPlane(sectionLocal.y, 32.0) / 32.0));
     int cellZ = maskSectionOriginZ + int(floor((sectionLocal.z - planeOffsetZ * float(edgeZ)) / 32.0));
 
     // Cached water immediately around the camera, by CHUNK rather than by distance, so its
