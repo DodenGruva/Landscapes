@@ -33,6 +33,12 @@ internal static class LodTerrainSamplerLayout
     internal const int VanillaOitRevealageBefore = 24;
     internal const int LodShadowMap = 25;
     internal const int HorizonShadowMap = 26;
+    /// <summary>
+    /// Reserved unit for the 3D value-noise LUT (<c>sampler3D vhNoiseLut3d</c>). Kept above
+    /// every 2D sampler in <see cref="Bindings"/>; the engine's sampler scanner tracks 2D/shadow
+    /// samplers only, so this unit is bound directly via <c>GL.Uniform1</c> + <c>Texture3D</c>.
+    /// </summary>
+    internal const int NoiseLut3d = 27;
 
     internal static readonly (string Name, int Unit)[] Bindings =
     [

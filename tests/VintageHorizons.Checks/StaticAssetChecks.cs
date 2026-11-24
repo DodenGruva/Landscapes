@@ -1488,9 +1488,10 @@ public static class StaticAssetChecks
             "the vertex shader declares a stable section noise origin");
         c.True(renderer.Contains("prog.Uniform(\"noiseOrigin\"", StringComparison.Ordinal),
             "the renderer uploads the stable section noise origin");
-        c.True(fragment.Contains("valuenoise(terrainPos / period)", StringComparison.Ordinal),
+        c.True(fragment.Contains("vhValueNoise(terrainPos / period)", StringComparison.Ordinal),
             "terrain colour noise uses the stable terrain coordinate");
-        c.False(fragment.Contains("valuenoise(worldPos", StringComparison.Ordinal),
+        c.False(fragment.Contains("valuenoise(worldPos", StringComparison.Ordinal)
+            || fragment.Contains("vhValueNoise(worldPos", StringComparison.Ordinal),
             "terrain colour noise never follows the camera-relative render position");
 
         BlendBandWiring(c, vertex, fragment, renderer);

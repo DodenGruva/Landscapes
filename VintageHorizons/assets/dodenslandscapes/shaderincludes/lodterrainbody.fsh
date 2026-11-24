@@ -402,7 +402,7 @@ void main()
     // such noise, and the band's copy of it should not either.
     if (!translucent && vhTextureShown < 0.999) {
         float period = max(4.0, columnBlocks * 6.0);
-        float n = valuenoise(terrainPos / period);
+        float n = vhValueNoise(terrainPos / period);
         albedo *= 1.0 + 0.10 * (n - 0.5) * (1.0 - vhTextureShown);
     }
 
@@ -457,7 +457,7 @@ void main()
             float vhFallingTotal = clamp((vhWeatherSample.a / vhKindSum - 0.02) / 0.13, 0.0, 1.0) * vhKindSum;
             if (vhFallingTotal > 0.0)
             {
-                float vhEdgeNoise = valuenoise(terrainPos / 23.0) - 0.5;
+                float vhEdgeNoise = vhValueNoise(terrainPos / 23.0) - 0.5;
                 float vhCover = smoothstep(0.2, 0.7, vhFallingTotal + 0.35 * vhEdgeNoise) * (1.0 - bandWeight);
                 vec3 vhKind = vhWeatherSample.rgb / vhKindSum;
                 // Snow and hail settle on tops more than on walls; rain wets both.

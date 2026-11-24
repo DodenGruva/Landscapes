@@ -189,6 +189,25 @@ public static class TerrainSamplerChecks
                     "assets", "dodenslandscapes", "shaderincludes", "lodsurfacefinish.fsh"));
                 c.True(finishFsh.Contains("vhBoxDist < vhLodShadowFade.y", StringComparison.Ordinal),
                     "lodsurfacefinish.fsh skips the 3D shadow matrix multiply outside vhLodShadowFade.y");
+
+                // Dev.107 3D hardware value-noise LUT: 64^3 uniform deterministic lattice.
+                byte[] lut = LodTerrainNoiseLut.BuildLattice();
+                c.Eq(LodTerrainNoiseLut.TexelCount, lut.Length, "3D noise LUT has 64^3 texels");
+                byte[] lutAgain = LodTerrainNoiseLut.BuildLattice();
+                c.True(lut.AsSpan().SequenceEqual(lutAgain), "3D noise LUT lattice is deterministic");
+                long sum = 0;
+                byte minVal = 255, maxVal = 0;
+                for (int i = 0; i < lut.Length; i++)
+                {
+                    byte v = lut[i];
+                    sum += v;
+                    if (v < minVal) minVal = v;
+                    if (v > maxVal) maxVal = v;
+                }
+                double mean = sum / (double)lut.Length / 255.0;
+                c.True(mean > 0.49 && mean < 0.51, $"3D noise LUT mean stays centred near 0.5 (got {mean:0.0000})");
+                c.Eq(0, minVal, "3D noise LUT covers minimum byte value");
+                c.Eq(255, maxVal, "3D noise LUT covers maximum byte value");
             }
         }
         finally

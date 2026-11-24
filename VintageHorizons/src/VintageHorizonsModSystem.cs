@@ -5703,7 +5703,7 @@ public partial class VintageHorizonsModSystem : ModSystem
             });
 
         capi.ChatCommands.Create("dlprepass")
-            .WithDescription("Opaque depth pre-pass and shader-tier controls (session-only): `.dlprepass [on|off]`, `.dlprepass solid [on|off]` (L1+ solid pre-pass, off by default), `.dlprepass outer [on|off]` (lean outer-L0 shader pair, on by default).")
+            .WithDescription("Opaque depth pre-pass and shader-tier controls (session-only): `.dlprepass [on|off]`, `.dlprepass solid [on|off]`, `.dlprepass outer [on|off]`, `.dlprepass noiselut [on|off]` (3D hardware noise LUT, on by default).")
             .WithArgs(
                 capi.ChatCommands.Parsers.OptionalWord("mode"),
                 capi.ChatCommands.Parsers.OptionalWord("value"))
@@ -5715,7 +5715,8 @@ public partial class VintageHorizonsModSystem : ModSystem
                 string Status() =>
                     $"[Landscapes] opaque depth pre-pass {(renderer.OpaqueDepthPrepass ? "on" : "off")}, "
                     + $"solid {(renderer.SolidDepthPrepass ? "on" : "off")}, "
-                    + $"outer L0 {(renderer.OuterL0FastPath ? "on" : "off")} (session-only).";
+                    + $"outer L0 {(renderer.OuterL0FastPath ? "on" : "off")}, "
+                    + $"noise LUT {(renderer.NoiseLutEnabled ? "on" : "off")} (session-only).";
 
                 if (args.Parsers[0].IsMissing)
                     return TextCommandResult.Success(Status());
@@ -5763,8 +5764,19 @@ public partial class VintageHorizonsModSystem : ModSystem
                     return TextCommandResult.Success(Status() + " Applies on the next frame.");
                 }
 
+                if (word == "noiselut")
+                {
+                    if (args.Parsers[1].IsMissing)
+                        return TextCommandResult.Success(Status());
+                    string val = ((string)args[1]).ToLowerInvariant();
+                    if (!TryParseToggle(val, out bool flag))
+                        return TextCommandResult.Error("[Landscapes] use: .dlprepass noiselut on | off");
+                    renderer.NoiseLutEnabled = flag;
+                    return TextCommandResult.Success(Status() + " Applies on the next frame.");
+                }
+
                 if (!TryParseToggle(word, out bool master))
-                    return TextCommandResult.Error("[Landscapes] use: .dlprepass [on|off] | solid [on|off] | outer [on|off]");
+                    return TextCommandResult.Error("[Landscapes] use: .dlprepass [on|off] | solid [on|off] | outer [on|off] | noiselut [on|off]");
 
                 renderer.OpaqueDepthPrepass = master;
                 return TextCommandResult.Success(Status() + " Applies on the next frame.");

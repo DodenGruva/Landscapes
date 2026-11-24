@@ -972,6 +972,13 @@ public partial class LodTerrainRenderer : IRenderer
     public bool OuterL0FastPath { get; set; } = true;
 
     /// <summary>
+    /// Whether fragment 3D value noise (surface breakup, frost, weather edge, and seasonal leaf
+    /// row) uses the precomputed 64x64x64 hardware-trilinear 3D texture instead of per-pixel
+    /// cmod289 ALU permutations. On by default (Wave 2). Toggle with `.dlprepass noiselut on|off`.
+    /// </summary>
+    public bool NoiseLutEnabled { get; set; } = true;
+
+    /// <summary>
     /// Cull each section with the vertical extent of its own mesh rather than a
     /// bedrock-to-sky box. Sections never recorded how tall the terrain inside them was,
     /// so looking up or down kept every section the side planes did not reject. The gate
@@ -1836,6 +1843,9 @@ public partial class LodTerrainRenderer : IRenderer
     int linearRepeatSampler;
     bool linearSamplersAttempted;
     bool linearSamplersBound;
+    int noiseLut3dTexture;
+    bool noiseLutAttempted;
+    readonly Dictionary<int, int> noiseLut3dLocations = new();
     /// <summary>Whether the one-line "shaders ready" report has been made since the last failure.</summary>
     bool reportedShadersOk;
     bool reportedPackedShaderOk;
@@ -2466,6 +2476,7 @@ public partial class LodTerrainRenderer : IRenderer
     public bool LoadShader()
     {
         shaderLoadAttempts++;
+        noiseLut3dLocations.Clear();
         prog = capi.Shader.NewShaderProgram();
         prog.AssetDomain = "dodenslandscapes";
 
@@ -6907,6 +6918,8 @@ public partial class LodTerrainRenderer : IRenderer
         // than relying on RebindOwnSamplers alone.
         if (!ReferenceEquals(prog, waterDepthProg))
             BindExactWaterDepth(prog);
+        if (!ReferenceEquals(prog, waterDepthProg))
+            BindNoiseLut3d(prog);
     }
 
 
@@ -7551,6 +7564,87 @@ public partial class LodTerrainRenderer : IRenderer
         catch { }
         linearClampSampler = linearRepeatSampler = 0;
         linearSamplersAttempted = false;
+    }
+
+    void EnsureNoiseLut3d()
+    {
+        if (noiseLutAttempted) return;
+        noiseLutAttempted = true;
+        int prevActive = GL.GetInteger(GetPName.ActiveTexture);
+        GL.ActiveTexture(TextureUnit.Texture0);
+        int prevBinding = GL.GetInteger(GetPName.TextureBinding3D);
+        int prevAlign = GL.GetInteger(GetPName.UnpackAlignment);
+        int tex = 0;
+        try
+        {
+            while (GL.GetError() != ErrorCode.NoError) { }
+            tex = GL.GenTexture();
+            if (tex == 0) return;
+            GL.BindTexture(TextureTarget.Texture3D, tex);
+            GL.PixelStore(PixelStoreParameter.UnpackAlignment, 1);
+            GL.TexParameter(TextureTarget.Texture3D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.Repeat);
+            GL.TexParameter(TextureTarget.Texture3D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.Repeat);
+            GL.TexParameter(TextureTarget.Texture3D, TextureParameterName.TextureWrapR, (int)TextureWrapMode.Repeat);
+            GL.TexParameter(TextureTarget.Texture3D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Linear);
+            GL.TexParameter(TextureTarget.Texture3D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
+            int size = LodTerrainNoiseLut.Size;
+            GL.TexImage3D(TextureTarget.Texture3D, 0, PixelInternalFormat.R8,
+                size, size, size, 0, PixelFormat.Red, PixelType.UnsignedByte, LodTerrainNoiseLut.Texels);
+            if (GL.GetError() != ErrorCode.NoError)
+            {
+                GL.DeleteTexture(tex);
+                return;
+            }
+            noiseLut3dTexture = tex;
+        }
+        catch
+        {
+            if (tex != 0)
+            {
+                try { GL.DeleteTexture(tex); } catch { }
+            }
+            noiseLut3dTexture = 0;
+        }
+        finally
+        {
+            GL.PixelStore(PixelStoreParameter.UnpackAlignment, prevAlign);
+            GL.BindTexture(TextureTarget.Texture3D, prevBinding);
+            GL.ActiveTexture((TextureUnit)prevActive);
+        }
+    }
+
+    void BindNoiseLut3d(IShaderProgram target)
+    {
+        EnsureNoiseLut3d();
+        bool active = NoiseLutEnabled && noiseLut3dTexture != 0;
+        target.Uniform("vhNoiseLutEnabled", active ? 1 : 0);
+        if (noiseLut3dTexture == 0) return;
+
+        if (target is ShaderProgramBase native)
+        {
+            int programId = native.ProgramId;
+            if (!noiseLut3dLocations.TryGetValue(programId, out int loc))
+            {
+                loc = GL.GetUniformLocation(programId, "vhNoiseLut3d");
+                noiseLut3dLocations[programId] = loc;
+            }
+            if (loc >= 0) GL.Uniform1(loc, LodTerrainSamplerLayout.NoiseLut3d);
+        }
+        int prevActive = GL.GetInteger(GetPName.ActiveTexture);
+        GL.ActiveTexture(TextureUnit.Texture0 + LodTerrainSamplerLayout.NoiseLut3d);
+        GL.BindTexture(TextureTarget.Texture3D, noiseLut3dTexture);
+        GL.ActiveTexture((TextureUnit)prevActive);
+    }
+
+    void DisposeNoiseLut3d()
+    {
+        if (noiseLut3dTexture != 0)
+        {
+            try { GL.DeleteTexture(noiseLut3dTexture); } catch { }
+            noiseLut3dTexture = 0;
+        }
+        noiseLut3dLocations.Clear();
+        noiseLutAttempted = false;
     }
 
     void ApplyPackedSolidDepthUniforms(IShaderProgram target)
@@ -8517,6 +8611,7 @@ public partial class LodTerrainRenderer : IRenderer
         if (HorizonShadowMapReady)
             target.BindTexture2D("vhHorizonShadowMap", horizonShadowTexture, LodTerrainSamplerLayout.HorizonShadowMap);
         RebindWeatherGround(target);
+        BindNoiseLut3d(target);
         BindExactWaterDepth(target);
     }
 
@@ -10394,6 +10489,7 @@ public partial class LodTerrainRenderer : IRenderer
         DisposeSeamFieldTexture();
         DisposeBlockTableTexture();
         DisposeLinearSamplers();
+        DisposeNoiseLut3d();
         blockLightTiles.Dispose();
         shadowHeights.Dispose();
         fineShadowHeights.Dispose();

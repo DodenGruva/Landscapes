@@ -557,6 +557,24 @@ layout(location = 3) out vec4 outGPosition;
 #endif
 
 #include noise3d.ash
+uniform sampler3D vhNoiseLut3d;
+uniform int vhNoiseLutEnabled;
+
+// Hardware-trilinear 64x64x64 3D cubic-Hermite value noise (0.5.3-dev.107).
+// Wraps integer cell modulo 64 before adding the Hermite fraction so float32 stays exact
+// at large world coordinates (512k+ blocks). Falls back to engine valuenoise when off.
+float vhValueNoise(vec3 p)
+{
+    if (vhNoiseLutEnabled == 1)
+    {
+        vec3 a = floor(p);
+        vec3 d = p - a;
+        d = d * d * (3.0 - 2.0 * d);
+        vec3 cell = a - floor(a * (1.0 / 64.0)) * 64.0;
+        return textureLod(vhNoiseLut3d, (cell + d + 0.5) * (1.0 / 64.0), 0.0).r;
+    }
+    return valuenoise(p);
+}
 #ifdef VH_PACKED
 // Post-Early-Z climate, seasonal and frost tinting for packed terrain (0.5.3-dev.57).
 // Runs only on the 1x winning visible pixels after the GL_EQUAL Z-prepass instead of on
@@ -602,8 +620,8 @@ vec3 seasonAt(int page, vec3 p, bool leaves)
     else
     {
         rowNoise = leaves
-            ? (valuenoise(p / 6.0) + valuenoise(p / 2.0) - 0.55) * 1.25
-            : (valuenoise(p / 24.0) + valuenoise(p / 12.0) - 0.55) * 1.25;
+            ? (vhValueNoise(p / 6.0) + vhValueNoise(p / 2.0) - 0.55) * 1.25
+            : (vhValueNoise(p / 24.0) + vhValueNoise(p / 12.0) - 0.55) * 1.25;
     }
     int row = clamp(int(rowNoise * 16.0), 0, 15);
     return texelFetch(seasonColumn, ivec2(row, page), 0).rgb;

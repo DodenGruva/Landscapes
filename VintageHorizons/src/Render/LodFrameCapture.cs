@@ -236,10 +236,16 @@ internal sealed class LodFrameCapture(ICoreClientAPI api, ILogger logger)
             File.Move(partial, current.Path);
             lastPath = current.Path;
             logger.Notification("[Landscapes] Frame capture saved, {0} frames. {1}", current.Count, current.Path);
+            string chatMessage = $"[Landscapes] Frame capture saved ({current.Count} frames).";
+            try { api.Event.EnqueueMainThreadTask(() => api.ShowChatMessage(chatMessage), "dlframe-saved"); }
+            catch { }
         }
         catch (Exception error)
         {
             logger.Warning("[Landscapes] Frame capture could not be saved. {0}", error.Message);
+            string chatError = $"[Landscapes] Frame capture could not be saved: {error.Message}";
+            try { api.Event.EnqueueMainThreadTask(() => api.ShowChatMessage(chatError), "dlframe-failed"); }
+            catch { }
         }
     }
 

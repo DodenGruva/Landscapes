@@ -100,7 +100,7 @@
             // Past L0 the 0.5-block and 2-block frost noises are sub-pixel; use their mean 0.75.
             float vhFrostNoise = columnBlocks > 1.5
                 ? 0.75
-                : (valuenoise(terrainPos / 2.0) + valuenoise(terrainPos * 2.0)) * 1.25 - 0.5;
+                : (vhValueNoise(terrainPos / 2.0) + vhValueNoise(terrainPos * 2.0)) * 1.25 - 0.5;
             frostAtVertex = max(0.0, vhFrostNoise)
                 * clamp((0.333 - vhHereTemp) * 15.0, 0.0, 1.0);
         }
