@@ -24,20 +24,35 @@ uniform int vhVanillaWaterLinear;
 // falls back to 4-tap texelFetch otherwise so callers without sampler objects stay exact.
 float vhVanillaWaterDepthAt(vec2 pixel)
 {
+    vec2 fullSize = vec2(textureSize(vhCachedWaterDepth, 0));
+    float d;
     if (vhVanillaWaterLinear == 1)
     {
-        return textureLod(vanillaWaterDepth, pixel / vec2(textureSize(vhCachedWaterDepth, 0)), 0.0).r;
+        d = textureLod(vanillaWaterDepth, pixel / fullSize, 0.0).r;
     }
-    ivec2 size = textureSize(vanillaWaterDepth, 0);
-    vec2 q = pixel * vec2(size) / vec2(textureSize(vhCachedWaterDepth, 0)) - 0.5;
-    ivec2 i = ivec2(floor(q));
-    vec2 f = q - floor(q);
-    ivec2 last = size - ivec2(1);
-    float a = texelFetch(vanillaWaterDepth, clamp(i, ivec2(0), last), 0).r;
-    float b = texelFetch(vanillaWaterDepth, clamp(i + ivec2(1, 0), ivec2(0), last), 0).r;
-    float c = texelFetch(vanillaWaterDepth, clamp(i + ivec2(0, 1), ivec2(0), last), 0).r;
-    float d = texelFetch(vanillaWaterDepth, clamp(i + ivec2(1, 1), ivec2(0), last), 0).r;
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    else
+    {
+        ivec2 size = textureSize(vanillaWaterDepth, 0);
+        vec2 q = pixel * vec2(size) / fullSize - 0.5;
+        ivec2 i = ivec2(floor(q));
+        vec2 f = q - floor(q);
+        ivec2 last = size - ivec2(1);
+        float a = texelFetch(vanillaWaterDepth, clamp(i, ivec2(0), last), 0).r;
+        float b = texelFetch(vanillaWaterDepth, clamp(i + ivec2(1, 0), ivec2(0), last), 0).r;
+        float c = texelFetch(vanillaWaterDepth, clamp(i + ivec2(0, 1), ivec2(0), last), 0).r;
+        float e = texelFetch(vanillaWaterDepth, clamp(i + ivec2(1, 1), ivec2(0), last), 0).r;
+        d = mix(mix(a, b, f.x), mix(c, e, f.x), f.y);
+    }
+    // At the vanilla-to-LOD water junction, vanillaWaterDepth holds 1.0 on the cached side
+    // so filtering it alone blends water depth toward 1.0 and pushes ldepth behind the seabed.
+    // Whenever any texel in the 2x2 vanilla footprint holds water (d < 1.0), read the combined
+    // and repaired liquidDepth instead so the junction stays seamless while distant cached
+    // shores (where d == 1.0) keep exact full-resolution cached water depth.
+    if (d < 1.0)
+    {
+        d = textureLod(liquidDepth, pixel / frameSize.xy, 0.0).r;
+    }
+    return d;
 }
 
 float vhLiquidDepthAt(vec2 pixel)
