@@ -2607,7 +2607,7 @@ public static class StaticAssetChecks
             && scale.Contains("$\"L{i}\"", StringComparison.Ordinal),
             "the distance map shades and labels all seven LOD bands");
         c.True(scale.Contains("vanillaViewDistance", StringComparison.Ordinal)
-            && scale.Contains("Vanilla {vanillaViewDistance:N0}", StringComparison.Ordinal)
+            && scale.Contains("Vanilla {vanillaViewDistance.ToString(\"N0\", CultureInfo.InvariantCulture)}", StringComparison.Ordinal)
             && mod.Contains("ClientSettings.ViewDistance = value;", StringComparison.Ordinal)
             && mod.Contains("GraphicsPreset.Custom.PresetId", StringComparison.Ordinal),
             "the scale adjusts the real vanilla render distance and marks its preset Custom");
@@ -2658,11 +2658,13 @@ public static class StaticAssetChecks
         c.True(scale.Contains("values[dragging - 1] + LodWorld.ThresholdStepBlocks", StringComparison.Ordinal)
             && scale.Contains("values[dragging + 1] - LodWorld.ThresholdStepBlocks", StringComparison.Ordinal),
             "each LOD marker remains constrained by both neighbours");
-        c.True(scale.Contains("$\"L{index + 1} {blocks}\"", StringComparison.Ordinal)
-            && LodThresholdScaleElement.MarkerTextFor(0, 928) == "L1 928"
-            && scale.Contains("MarkerText(index), CairoFont.WhiteDetailText()", StringComparison.Ordinal)
-            && scale.Contains("Render2DLoadedTexture(label, labelX", StringComparison.Ordinal),
-            "the moving LOD handles use the Vanilla font, each a single line \"L1 928\" (owner, 2026-11-23)");
+        c.True(LodThresholdScaleElement.MarkerTextFor(0, 928) == "L1 928"
+                && LodThresholdScaleElement.MarkerTextFor(4, 2560) == "L5 2,560"
+                && scale.Contains("MarkerText(index), CairoFont.WhiteDetailText()", StringComparison.Ordinal)
+                && !scale.Contains("WhiteDetailText().WithFontSize(12)", StringComparison.Ordinal)
+                && scale.Contains("iconSize, iconSize, 0, RainIconColor", StringComparison.Ordinal)
+                && scale.Contains("Render2DLoadedTexture(label, labelX", StringComparison.Ordinal),
+            "every threshold handle uses the same uniform comma-formatted font and explicit blue rain icon color");
         c.True(scale.Contains("const int MaxDrawDistance = 32768", StringComparison.Ordinal)
             && scale.Contains("const int DrawDistanceStep = 128", StringComparison.Ordinal)
             && dialog.Contains("MaxDrawDistance = LodThresholdScaleLayout.MaxDrawDistance", StringComparison.Ordinal),
@@ -2826,7 +2828,8 @@ public static class StaticAssetChecks
                 - VintageHorizonsConfigLayout.Margin - 12 >= 280
             && dialog.Contains("row.Title, CairoFont.WhiteSmallishText()", StringComparison.Ordinal),
             "long anti-aliasing labels get a wide single-line smallish-text column");
-        c.True(VintageHorizonsConfigLayout.ScaleHeight >= LodThresholdScaleElement.BandOffsetY + 61 + 24
+        c.True(VintageHorizonsConfigLayout.ScaleHeight
+                    >= LodThresholdScaleElement.BandOffsetY + LodThresholdScaleElement.BottomDistanceLabelOffsetY + 22
                 && VintageHorizonsConfigLayout.ScaleY + VintageHorizonsConfigLayout.ScaleHeight
                     <= VintageHorizonsConfigLayout.RuleY,
             "the distance map holds its lanes down to the Farseer box and finishes above the rule");

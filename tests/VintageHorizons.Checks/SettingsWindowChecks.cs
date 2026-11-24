@@ -62,10 +62,12 @@ public static class SettingsWindowChecks
     static void DeveloperGroupsCoverEveryDial(Check c)
     {
         string dialog = Source("Gui", "VintageHorizonsConfigDialog.cs");
-        c.True(dialog.Contains("\"Anti-aliasing\", \"Farseer look\", \"Seam fog\"", StringComparison.Ordinal)
+        c.True(dialog.Contains("\"Anti-aliasing\", \"Farseer\", \"Seam fog\"", StringComparison.Ordinal)
                 && dialog.Contains("\"developer-groups\");", StringComparison.Ordinal)
                 && dialog.Contains("GetHorizontalTabs(\"developer-groups\").activeElement = developerGroup;", StringComparison.Ordinal),
-            "Developer picks one of three groups from sub-tabs at the top of the page");
+            "Developer picks its groups from sub-tabs at the top of the page, with Farseer shortened");
+        c.False(dialog.Contains("clouds.Status()", StringComparison.Ordinal),
+            "Developer > Clouds omits the wall of diagnostic status text at the bottom");
         c.False(dialog.Contains("pendingAllCores = false;", StringComparison.Ordinal),
             "Defaults leaves the all-cores collector as it is (owner, 2026-10-19)");
         c.True(dialog.Contains("foreach (LodTaaSliders.Row row in LodTaaSliders.All)", StringComparison.Ordinal)

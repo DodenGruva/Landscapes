@@ -1,3 +1,4 @@
+using System.Globalization;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
@@ -141,20 +142,21 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
     const int SilhouetteMarker = LodWorld.MaxLevel + 2;
     const int CloudMarker = LodWorld.MaxLevel + 3;
     const int RainMarker = LodWorld.MaxLevel + 4;
-    // Each weather handle has its own row so the handles stay usable at identical distances.
-    // 0.5.3-dev.101 (owner, 2026-11-23): the L1-L6 boxes are one line ("L1 928"), so every lane
-    // moved in toward the bar and the whole map is 44 units shorter, room for the switches below.
-    internal const double BandOffsetY = 85;
-    const double TopDistanceLabelOffsetY = -85;
-    const double CloudLabelOffsetY = -60;
-    const double RainLabelOffsetY = -41;
-    const double UpperLodLabelOffsetY = -22;
-    const double LowerLodLabelOffsetY = 37;
-    const double BottomDistanceLabelOffsetY = 61;
-    const int MarkerLabelWidth = 80;
+    // Each handle lane uses the same 20-unit text box (22 with border), with 4 units between
+    // stacked lanes and 10 units of stem between the inner LOD handles and the bar itself.
+    internal const double BandOffsetY = 110;
+    const double TopDistanceLabelOffsetY = -110;
+    const double CloudLabelOffsetY = -84;
+    const double RainLabelOffsetY = -58;
+    const double UpperLodLabelOffsetY = -32;
+    const double LowerLodLabelOffsetY = 42;
+    internal const double BottomDistanceLabelOffsetY = 68;
+    const int MarkerLabelWidth = 88;
     const int MarkerLabelHeight = 20;
-    const int WeatherLabelWidth = 110;
-    const int WeatherLabelHeight = 16;
+    const int WeatherLabelWidth = 132;
+    const int WeatherLabelHeight = 20;
+    static readonly int CloudIconColor = ColorUtil.ToRgba(255, 218, 227, 242);
+    static readonly int RainIconColor = ColorUtil.ToRgba(255, 99, 196, 242);
 
     public override bool Focusable => true;
 
@@ -219,10 +221,12 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
         cloudLabel = NewWeatherLabel("Clouds", cloudReach, "Vanilla");
         rainLabel = NewWeatherLabel("Rain", rainReach, "Off");
         int iconSize = scaledi(14);
+        // Pass explicit RGBA colors: Vintage Story's SvgLoader swaps R/B for Cairo BGRA when
+        // color is null, then uploads as GL_RGBA, which turned the blue rain drop yellow/gold.
         cloudIcon = api.Gui.LoadSvgWithPadding(new AssetLocation("dodenslandscapes:textures/gui/threshold-cloud.svg"),
-            iconSize, iconSize, 0, null);
+            iconSize, iconSize, 0, CloudIconColor);
         rainIcon = api.Gui.LoadSvgWithPadding(new AssetLocation("dodenslandscapes:textures/gui/threshold-rain.svg"),
-            iconSize, iconSize, 0, null);
+            iconSize, iconSize, 0, RainIconColor);
 
         solidTexture = new LoadedTexture(api, 0, 1, 1);
         api.Render.LoadOrUpdateTextureFromRgba(
@@ -292,7 +296,7 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
         float left = (float)Bounds.renderX + (float)scaled(12);
         float width = Math.Max(1, (float)Bounds.InnerWidth - (float)scaled(24));
         float bandY = (float)Bounds.renderY + (float)scaled(BandOffsetY);
-        float bandHeight = (float)scaled(34);
+        float bandHeight = (float)scaled(32);
         const float z = 50;
 
         // Vanilla owns a separate neutral span. The coloured L0-L6 spans begin only at its
@@ -612,21 +616,23 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
     }
 
     LoadedTexture NewVanillaLabel() => api.Gui.TextTexture.GenTextTexture(
-        $"Vanilla {vanillaViewDistance:N0}", CairoFont.WhiteDetailText(),
-        scaledi(112), scaledi(20), null!, EnumTextOrientation.Center, true);
+        $"Vanilla {vanillaViewDistance.ToString("N0", CultureInfo.InvariantCulture)}", CairoFont.WhiteDetailText(),
+        scaledi(116), scaledi(MarkerLabelHeight), null!, EnumTextOrientation.Center, true);
 
     LoadedTexture NewDistanceLabel(string name, int value) => api.Gui.TextTexture.GenTextTexture(
-        $"{name} {value:N0}", CairoFont.WhiteDetailText(), scaledi(132), scaledi(20),
-        null!, EnumTextOrientation.Center, true);
+        $"{name} {value.ToString("N0", CultureInfo.InvariantCulture)}", CairoFont.WhiteDetailText(),
+        scaledi(132), scaledi(MarkerLabelHeight), null!, EnumTextOrientation.Center, true);
 
     LoadedTexture NewWeatherLabel(string name, int value, string off) => api.Gui.TextTexture.GenTextTexture(
-        name + " " + (value > 0 ? value.ToString("N0") : off), CairoFont.WhiteDetailText().WithFontSize(12),
-        scaledi(WeatherLabelWidth), scaledi(WeatherLabelHeight), null!, EnumTextOrientation.Center, true);
+        name + " " + (value > 0 ? value.ToString("N0", CultureInfo.InvariantCulture) : off),
+        CairoFont.WhiteDetailText(), scaledi(WeatherLabelWidth), scaledi(WeatherLabelHeight),
+        null!, EnumTextOrientation.Center, true);
 
     internal string MarkerText(int index) => MarkerTextFor(index, values[index]);
 
-    /// <summary>One line, the level and its distance (owner, 2026-11-23; two lines until dev.100).</summary>
-    internal static string MarkerTextFor(int index, int blocks) => $"L{index + 1} {blocks}";
+    /// <summary>One line, the level and its distance (owner, 2026-11-23; uniform comma-formatted font).</summary>
+    internal static string MarkerTextFor(int index, int blocks) =>
+        $"L{index + 1} {blocks.ToString("N0", CultureInfo.InvariantCulture)}";
 
     void RefreshMarkerLabel(int index)
     {
@@ -653,10 +659,10 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
         api.Render.Render2DTexture(solidTexture.TextureId, labelX - (float)scaled(2),
             handleY + (float)scaled(1), label.Width + (float)scaled(4), label.Height, z + 2.1f,
             new Vec4f(0.08f, 0.08f, 0.08f, 0.94f));
-        api.Render.Render2DLoadedTexture(label, labelX + (icon == null ? 0 : (float)scaled(7)), handleY, z + 3);
+        api.Render.Render2DLoadedTexture(label, labelX + (icon == null ? 0 : (float)scaled(8)), handleY, z + 3);
         if (icon != null)
-            api.Render.Render2DLoadedTexture(icon, labelX + (float)scaled(4),
-                handleY + (label.Height - icon.Height) / 2f, z + 3);
+            api.Render.Render2DLoadedTexture(icon, labelX + (float)scaled(3),
+                handleY + (float)scaled(1) + (label.Height - icon.Height) / 2f, z + 3);
     }
 
     void RenderBandBorder(float x, float y, float width, float height, float z, int color)

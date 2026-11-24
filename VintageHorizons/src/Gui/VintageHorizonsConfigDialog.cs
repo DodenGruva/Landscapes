@@ -105,36 +105,32 @@ internal static class VintageHorizonsConfigLayout
     /// title and a help line stood here; the bar's Cache box already shows the draw distance, and
     /// the help line is the title's hover.
     /// </summary>
-    internal const double LodTitleY = 86;
+    internal const double LodTitleY = 84;
 
     /// <summary>
     /// A small line under the title saying why Automatic is recommended (owner, 2026-10-19).
     /// </summary>
-    internal const double AutoNoteY = 114;
-    internal const double ScaleY = 138;
+    internal const double AutoNoteY = 112;
+    internal const double ScaleY = 136;
 
     /// <summary>
-    /// 170 since the L1-L6 boxes became one line (owner, 2026-11-23; 0.5.3-dev.101); 214 until then,
-    /// so each lane of two-line marker boxes had a gap to the next (at 200 the Farseer box sat on the
-    /// lower LOD boxes, owner's 0.4.166 screenshot). The lanes themselves are in
-    /// <see cref="LodThresholdScaleElement"/>; the lowest box ends at 169.
+    /// 202 so the uniform 20-tall distance handles have 10 units of stem clear of the bar itself
+    /// and 4 units between stacked lanes, down to the Farseer box at BandOffsetY + 68 + 22 = 200.
     /// </summary>
-    internal const double ScaleHeight = 170;
+    internal const double ScaleHeight = 202;
 
     /// <summary>
     /// A horizontal rule under the bar parts the distances from the switches (owner, 2026-10-19),
     /// where the draw distance heading used to be.
     /// </summary>
-    internal const double RuleY = 310;
+    internal const double RuleY = 342;
     internal const double RuleHeight = 4;
 
     /// <summary>
-    /// Visual features head everything under the rule (owner, 2026-10-19): six lines of two
-    /// columns, Farseer beside its seam fog first and all-cores collection under the fog, at a
-    /// roomier 30-unit pitch now that the page has the space.
+    /// Visual features head everything under the rule (owner, 2026-10-19).
     /// </summary>
-    internal const double VisualHeadingY = 320;
-    internal const double VisualRowsY = 370;
+    internal const double VisualHeadingY = 350;
+    internal const double VisualRowsY = 394;
 
     /// <summary>
     /// Both section titles, LOD Thresholds and Visual features, at one size between the row labels
@@ -281,7 +277,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     const int ShadowsGroup = 6;
     const int HazeGroup = 7;
     const int LightningGroup = 8;
-    static readonly string[] DeveloperGroupNames = { "Anti-aliasing", "Farseer look", "Seam fog", "Seam band", "Plants", "Clouds", "Shadows", "Haze", "Lightning" };
+    static readonly string[] DeveloperGroupNames = { "Anti-aliasing", "Farseer", "Seam fog", "Seam band", "Plants", "Clouds", "Shadows", "Haze", "Lightning" };
 
     // The anti-aliasing rows: where each slider starts, how wide it is, and the row pitch.
     const double DialSliderX = VintageHorizonsConfigLayout.DialSliderX;
@@ -1480,11 +1476,10 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             100, look => look.StormThickness, (look, v) => look with { StormThickness = v }),
     };
 
-    const double CloudDialRowHeight = 34;
+    const double CloudDialRowHeight = 42;
 
     /// <summary>
-    /// Developer > Clouds (owner, 2026-11-17): the switches in two columns, the look's dials under
-    /// them, and below those what <c>.dlclouds</c> reports, as it stood when the group was opened.
+    /// Developer > Clouds: the cloud/weather switches in two columns and the cloud/rain dials under them.
     /// </summary>
     void ComposeCloudSwitches(GuiComposer composer)
     {
@@ -1511,12 +1506,6 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             double x = VintageHorizonsConfigLayout.ColumnX(i % 2);
             ComposeCloudDial(composer, StormCloudDials[i], y + i / 2 * CloudDialRowHeight, x, x + 168, 165);
         }
-        y += StormCloudDials.Length / 2 * CloudDialRowHeight;
-
-        double statusY = y + 8;
-        composer.AddStaticText(clouds.Status(), CairoFont.WhiteSmallText(),
-            ElementBounds.Fixed(Margin, Y(statusY), Width - 2 * Margin,
-                VintageHorizonsConfigLayout.VersionY - 6 - statusY));
     }
 
     void ComposeCloudDial(GuiComposer composer, CloudDial dial, double y, double x, double sliderX, double sliderWidth)

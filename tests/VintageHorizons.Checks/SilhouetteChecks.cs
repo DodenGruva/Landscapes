@@ -2628,7 +2628,7 @@ public static class SilhouetteChecks
                 && scale.Contains("silhouettesEnabled", StringComparison.Ordinal)
                 && scale.Contains("MarkerText(index)", StringComparison.Ordinal)
                 && scale.Contains("MarkerText(index), CairoFont.WhiteDetailText()", StringComparison.Ordinal)
-                && scale.Contains("$\"L{index + 1} {blocks}\"", StringComparison.Ordinal),
+                && scale.Contains("$\"L{index + 1} {blocks.ToString(\"N0\", CultureInfo.InvariantCulture)}\"", StringComparison.Ordinal),
             "General's distance scale uses the Vanilla label font and puts each LOD distance on one line beside its name (owner, 2026-11-23)");
         c.True(dialog.Contains("int reach = LodSilhouetteSettings.ClampReach(blocks);",
                     StringComparison.Ordinal)
