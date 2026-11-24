@@ -7145,3 +7145,16 @@ and the answer jumps as the camera moves up or down.
 (high - low), 0, 1)`), as both cloud marches do since dev.99; check against an exact `exp(-cover * path / tile)`.
 
 **Found:** 2026-11-23, 0.5.3-dev.99, Session 139.
+
+### G410 - Renaming a settings-window switch renames its `.dlset` command
+
+**Trigger:** shortening or rewording a General switch's title.
+
+**Trap:** `.dlset` names each window row by its title's slug (`SettingSlug`), so "Vanilla and LOD Seam Blending" answered to
+`vanilla-and-lod-seam-blending` and "Seam Blending" now answers to `seam-blending`; any note, chat habit or script using the
+old name stops working without an error of its own (dev.101 shortened four names).
+
+**Safer action:** say the new command name when a title changes, and grep the README and notes for the old slug. A row's
+`Key` is stable and also accepted.
+
+**Found:** 2026-11-23, 0.5.3-dev.101, Session 140.

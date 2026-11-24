@@ -213,7 +213,7 @@ mods, which is where a dedicated-server admin sees them.
 ### Smoother exploring: All-Cores Garbage Collection
 
 The small freezes while exploring new terrain are .NET garbage collections. The **All-Cores
-Garbage Collection** switch on the settings' General page, off by default and left alone by
+GC** switch on the settings' General page, off by default and left alone by
 Defaults, that makes the game use every core for
 them (.NET's Server GC): on the owner's PC they ran 15-25 times less often and the 1% low rose
 from about 40-57 to 92-138 FPS. It costs about 0.3-0.5 GB of memory, and the first minute

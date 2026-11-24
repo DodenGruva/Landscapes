@@ -1130,6 +1130,13 @@ live until the exact replacement persistence revision is acknowledged.
     the darker winning (G408), scaled by the Terrain shade dial (default 100%, 0 skips it). The fog's own sun shading and
     colour, with decision 59's 30% share of the player's weather, are unchanged. Rejected: the fog before the clouds
     composite (cloud behind a bank against the sky would cover it); a fog front distance in the memory; per-step shading.
+117. **General's switches are three columns of five, with Clouds, Rain and Shadows, and presets set them** (owner,
+    2026-11-23; `0.5.3-dev.101`, [Session 140](sessions/SESSION_140.md)). Fifteen switches under short names (Farseer
+    Horizon, Seam Blending, Anti-Aliasing, All-Cores GC); the bar's L1-L6 boxes are one line. Clouds is Far Clouds (on in a
+    fresh install), Rain needs it and is greyed while it is off, Shadows off builds no shadow maps and keeps the dials. A
+    preset sets them: Performance none; Balanced clouds and the large terrain shadows, without rain or small shadows;
+    Quality and Max all; the reaches stay the player's. Every way a preset is chosen applies them (the window, the
+    first-run prompt, `.dlset preset`). Rejected: seven rows of two; full names with the cost words in the hovers.
 
 ## Concurrency invariants
 

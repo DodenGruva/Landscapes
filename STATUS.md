@@ -4,7 +4,7 @@
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
 **Status date:** `2026-11-23`
-**Mod version:** `0.5.3-dev.100` (`f8abc6e`, [Session 139](dev/sessions/SESSION_139.md)), the latest private test build, verified and copy-installed in both profiles; owner-played dev.99-dev.100 ("It looks great"). **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
+**Mod version:** `0.5.3-dev.101` (`5763cb4`, [Session 140](dev/sessions/SESSION_140.md)), the latest private test build, verified and copy-installed in both profiles; unplayed. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
@@ -15,25 +15,24 @@
 
 ## Current result
 
-**0.5.3-dev.100: the seam fog behind clouds and in their shade.** Two checkpoints in Session 139 (`dev.99`-`dev.100`),
-each verified with 0 failures on 1.22.0 and 1.22.7 and copy-installed in both profiles; owner-played (decision 116).
+**0.5.3-dev.101: General in three columns, with Clouds, Rain and Shadows.** One checkpoint in Session 140, verified with 0
+failures on 1.22.0 and 1.22.7 (`28,745` assertions on 1.22.7) and copy-installed in both profiles; not yet seen in game
+(decision 117).
 
-- **Clouds hide the fog (dev.99, G407):** seen from above, the fog was drawn over the clouds, being laid over the scene
-  after them. Its march now measures the cloud between the camera and the fog as the cloud pass does and lets that much
-  show; a camera under the clouds does no work. Both cloud marches take each step's exact share of a slab (G409). Owner:
-  **"Excellent."**
-- **The fog takes the ground's shade (dev.100, G408):** under overcast it stayed bright while the land was shaded. It now
-  takes, at its average depth, the shade cached terrain gets there: cloud shadow at the cloud shadow depth and the
-  mountain shadow, the darker winning. Developer > Seam fog > **Terrain shade** (default 100%, 0 skips it). Owner: no
-  performance hit (**292 FPS** on and off at his fog test scene), **"It looks great. The fog feels like its a natural
-  part of the world now and feels like it has more depth now."**
-- **Evidence:** human-tested (look and FPS) and harness-tested: `scripts/seam-fog-cloud-check.py` compiles the fog march
-  in OpenGL on both games and matches exact values (cloud in front 0.223 and 0.120; shade under solid cloud 0.450 as
-  terrain, behind a ridge 0.400, dial off 1.000).
+- **Switches:** three columns of five under the owner's short names, with new Clouds (Far Clouds, on in a fresh install),
+  Rain (needs Clouds, greyed while it is off) and Shadows (off builds no shadow maps, the dials keep their values).
+- **Bar:** the L1-L6 boxes are one line ("L1 928"), the map 44 units shorter; the weather handles hide while off.
+- **Presets** set clouds, rain and shadows: Performance none, Balanced clouds and large shadows without rain or small
+  shadows, Quality and Max all; through the window, the first-run prompt and `.dlset`, which gains `clouds`, `rain` and
+  `shadows`. The version label fits its box.
+- **Evidence:** built and harness-tested (layout and preset checks). Text fit in the game's font is unverified; the new
+  cost words are provisional.
 
-[Session 139](dev/sessions/SESSION_139.md) records both builds and the checks.
+[Session 140](dev/sessions/SESSION_140.md) records the agreed design and the build.
 
 ## Previous checkpoints
+
+**0.5.3-dev.100: the seam fog behind clouds and in their shade (2026-11-23).** Session 139 (`dev.99`-`dev.100`, 0 failures on both games, copy-installed in both profiles; owner-played). Cloud between the camera and the fog hides it (G407, G409; owner: "Excellent"), and the fog takes the ground's cloud and mountain shade with a Terrain shade dial (decision 116, G408; owner: 292 FPS on and off, "It looks great"). See [Session 139](dev/sessions/SESSION_139.md).
 
 **0.5.3-dev.98: a lightning bolt and its cloud agree (2026-11-23).** Session 138 (`dev.96`-`dev.98`, `28,734` assertions, 0 failures on both games, copy-installed in both profiles). The cloud stays lit for the bolt's life (G406; owner: "Much better"), a bright ball sits where the bolt enters the cloud's underside, for the game's bolts too (G405), and cloud in front of or around our bolt hides it (G404, decision 115; owner confirmed from above the clouds). See [Session 138](dev/sessions/SESSION_138.md).
 
@@ -1410,7 +1409,7 @@ It covers:
 ## Next work
 
 Begin with [Session 128](dev/sessions/SESSION_128.md) and the weather acceptance section of [TODO](dev/TODO.md).
-The latest private build is 0.5.3-dev.100 ([Session 139](dev/sessions/SESSION_139.md)), owner-played. Planned, on the owner's order: the opaque terrain Wave 2 ([plan](dev/plans/PLAN_OPAQUE_TERRAIN_OPTIMIZATION.md)) and Distant Lights on every face ([plan](dev/plans/PLAN_DISTANT_LIGHT_EVERY_FACE.md)). Visual acceptance on a natural storm route and paired `.dlframe` measurements
+The latest private build is 0.5.3-dev.101 ([Session 140](dev/sessions/SESSION_140.md)), awaiting the owner's look at the reworked General page. Planned, on the owner's order: the opaque terrain Wave 2 ([plan](dev/plans/PLAN_OPAQUE_TERRAIN_OPTIMIZATION.md)) and Distant Lights on every face ([plan](dev/plans/PLAN_DISTANT_LIGHT_EVERY_FACE.md)). Visual acceptance on a natural storm route and paired `.dlframe` measurements
 are the next weather checks. Distance haze and the earlier non-weather verification debt remain listed in TODO.
 
 1. **Publishing, on the owner's calls:** 0.5.2 is the latest release, tagged `v0.5.2` and pushed to the public

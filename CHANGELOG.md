@@ -35,6 +35,11 @@ first.
 - The seam fog is lit like the land under it: an overcast sky, a passing cloud's shadow or a mountain's shadow darkens it
   as it darkens the ground, so it no longer glows under a storm. **Terrain shade** on the Developer tab's Seam fog page
   sets how much of the ground's shade it takes (100% by default, 0 for the old look).
+- Settings > General has room for the new features: the switches are three columns under shorter names, with new
+  **Clouds**, **Rain** and **Shadows** switches, and the distance bar's level boxes are one line. Rain needs Clouds;
+  Shadows off builds no shadow maps. Far clouds are on in a fresh install.
+- The presets now set clouds, rain and shadows: Performance has none, Balanced clouds and the shadows of hills and
+  mountains, Quality and Max everything. `.dlset clouds|rain|shadows on|off` switches each.
 - All on the Developer tab's new **Lightning** page: a switch, Lightning rate, Flash brightness, Flash size, Ground
   bolts, Ground glow, Flash glow area, Bolt glow area, Thunder volume and Sky glow. Needs Far Clouds. `.dlclouds
   lightning on|off|test`, `lightningtest 1` (a test stroke in the cloud only), `lightningtest 2` (with a bolt) and a
@@ -86,6 +91,12 @@ first.
 - When Far Clouds per-pixel cloud shadows are active, stepping into a localized vanilla rain shower no longer darkens
   neighboring sunlit valleys or washes out mountain and tree shadows across the vanilla/LOD handoff: cloud shadows darken
   only the ground actually under clouds and fade direct sun shadows per pixel beneath them.
+
+## [0.5.3-dev.101] - 2026-11-23
+
+Private test checkpoint reworking General: three columns of switches under short names with new Clouds, Rain and Shadows
+switches, one-line level boxes on the distance bar, presets that set clouds, rain and shadows, and a version label that
+fits. Not yet seen in game. [Session 140](dev/sessions/SESSION_140.md)
 
 ## [0.5.3-dev.100] - 2026-11-23
 

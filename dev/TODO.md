@@ -4,7 +4,10 @@
 
 ## Start here
 
-Read [Session 139](sessions/SESSION_139.md) for **0.5.3-dev.100** (`f8abc6e`), the latest local test build: the seam fog
+Read [Session 140](sessions/SESSION_140.md) for **0.5.3-dev.101** (`5763cb4`), the latest local test build: General in
+three columns with Clouds, Rain and Shadows switches, one-line level boxes, presets that set clouds, rain and shadows
+(decision 117, G410). Unplayed; open items under "What Session 140 left open".
+Read [Session 139](sessions/SESSION_139.md) for **0.5.3-dev.100** (`f8abc6e`): the seam fog
 stands behind clouds and takes the ground's cloud and mountain shade, with a Terrain shade dial (decision 116, G407-G409).
 Owner-played: no performance hit (292 FPS on and off), "It looks great". Open items under "What Session 139 left open".
 Read [Session 138](sessions/SESSION_138.md) for **0.5.3-dev.98** (`0f7f671`): a lightning
@@ -228,6 +231,13 @@ in the git-ignored `notes/`). Distance haze and terrain shadows are done (Sessio
     clusters oscillating under TAA jitter / `2x` vs `1x` HZB bias.
   - Further fragment/prepass cuts if desired: split L1+ solid lighting/shadow work by distance, or test skipping the
     depth prepass on pure-solid batches when two-pass temporal HZB already draws front-to-back.
+
+### What Session 140 left open
+
+- **Owner's look:** dev.101 in game: the short names and cost words in their columns, the bar's lanes, Rain greyed while
+  Clouds is off, the version label.
+- **Cost words** for Clouds (Minimal), Rain (Low) and Shadows (Low) are provisional; price each preset whole with clouds,
+  rain and shadows (as Session 124 did) and small shadows alone.
 
 ### What Session 139 left open
 
