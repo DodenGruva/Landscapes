@@ -45,7 +45,7 @@ public partial class LodTerrainRenderer
     FarCloudShadows.Frame boltCloudFrame;
     double boltCloudCameraX, boltCloudCameraZ;
     long boltCloudFrameMs = long.MinValue;
-    readonly Vec2f boltCloudOrigin = new();
+    readonly Vec2f cloudMapOrigin = new();
 
     void RememberBoltCloudFrame(FarCloudShadows.Frame frame, Vec3d camera)
     {
@@ -55,14 +55,15 @@ public partial class LodTerrainRenderer
         boltCloudFrameMs = capi.ElapsedMilliseconds;
     }
 
-    /// <summary>The cloud map for the bolt shader, or false when our cloud pass has not drawn lately.</summary>
-    bool BoltCloudMap(Vec3d cam, out FarCloudShadows.Frame frame)
+    /// <summary>The cloud map our cloud pass drew this frame, for passes laid over the scene after it (the bolts,
+    /// the seam fog since dev.99), with its corner relative to <paramref name="cam"/>; false when it has not drawn lately.</summary>
+    bool CloudMapThisFrame(Vec3d cam, out FarCloudShadows.Frame frame)
     {
         frame = boltCloudFrame;
         if (!frame.On || frame.TextureId == 0 || capi.ElapsedMilliseconds - boltCloudFrameMs > 250) return false;
         // The map's origin was taken against the cloud pass's camera; the same frame's, but say it exactly.
-        boltCloudOrigin.X = (float)(frame.OriginX + (boltCloudCameraX - cam.X));
-        boltCloudOrigin.Y = (float)(frame.OriginZ + (boltCloudCameraZ - cam.Z));
+        cloudMapOrigin.X = (float)(frame.OriginX + (boltCloudCameraX - cam.X));
+        cloudMapOrigin.Y = (float)(frame.OriginZ + (boltCloudCameraZ - cam.Z));
         return true;
     }
 
@@ -173,11 +174,11 @@ public partial class LodTerrainRenderer
             p.UniformMatrix("invView", boltInvView);
             p.Uniform("boltColour", boltColour);
             p.BindTexture2D("sceneDepth", primary.DepthTextureId, 0);
-            bool clouds = BoltCloudMap(cam, out FarCloudShadows.Frame cloudFrame);
+            bool clouds = CloudMapThisFrame(cam, out FarCloudShadows.Frame cloudFrame);
             p.Uniform("cloudHides", clouds ? 1 : 0);
             if (clouds)
             {
-                p.Uniform("cloudOrigin", boltCloudOrigin);
+                p.Uniform("cloudOrigin", cloudMapOrigin);
                 p.Uniform("cloudTileBlocks", cloudFrame.TileSize);
                 p.Uniform("cloudLevel", cloudFrame.CloudLevel);
                 p.Uniform("cameraY", (float)cam.Y);

@@ -281,6 +281,55 @@ bool vhFogSlab(float origin, float direction, float minimum, float maximum,
     return nearDistance <= farDistance;
 }
 
+// Cloud in front of the fog (0.5.3-dev.99; owner's 19:30-19:32 shots from above the clouds: the seam
+// fog showed through them). The fog is laid over the finished scene after the clouds, which leave no
+// depth, so it measures the cloud between the camera and where its ray first enters the fog's box
+// itself, from the game's cloud map our cloud pass drew this frame, as the cloud pass measures it
+// (cover times path through each tile's slab, in tiles), and lets that much of the cloud show.
+// cloudHides 0 (no map, or the volume pass off): nothing changes. A camera under the clouds never
+// crosses one before the fog, and the clip below then costs nothing.
+uniform sampler2D cloudMap;
+uniform int cloudHides;
+uniform vec2 cloudOrigin;      // the map's corner, camera-relative
+uniform float cloudTileBlocks;
+uniform float cloudLevel;
+
+float vhCloudDepthBefore(vec3 direction, float until)
+{
+    if (cloudHides == 0 || until <= 0.0) return 0.0;
+    // Every tile's slab lies within these: underside at least 62.5 under the cloud level, top at
+    // most 537.5 over it (cloudmap.fsh).
+    float from = 0.0;
+    float to = until;
+    if (!vhFogSlab(cameraInField.y, direction.y, cloudLevel - 65.0, cloudLevel + 540.0, from, to)
+        || to <= max(0.0, from)) return 0.0;
+    from = max(0.0, from);
+    int steps = int(clamp(ceil((to - from) / 16.0), 1.0, 96.0));
+    float dt = (to - from) / float(steps);
+    ivec2 size = textureSize(cloudMap, 0);
+    float depth = 0.0;
+    for (int i = 0; i < steps && depth < 8.0; i++)
+    {
+        float t0 = from + float(i) * dt;
+        vec3 p = direction * (t0 + 0.5 * dt);
+        ivec2 cell = ivec2(floor((p.xz - cloudOrigin) / cloudTileBlocks));
+        if (any(lessThan(cell, ivec2(0))) || any(greaterThanEqual(cell, size))) continue;
+        vec4 cloud = texelFetch(cloudMap, cell, 0);
+        if (cloud.r <= 0.0) continue;
+        // The share of this step inside the tile's slab, exactly in height, so the depth does not
+        // step as the slab's edges cross the samples.
+        float y0 = cameraInField.y + direction.y * t0;
+        float y1 = y0 + direction.y * dt;
+        float low = min(y0, y1), high = max(y0, y1);
+        float base = cloudLevel + cloud.b * cloudTileBlocks;
+        float top = cloudLevel + cloud.a * cloudTileBlocks;
+        float inside = high - low < 0.0001 ? (low >= base && low <= top ? 1.0 : 0.0)
+            : clamp((min(high, top) - max(low, base)) / (high - low), 0.0, 1.0);
+        depth += cloud.r * dt * inside / cloudTileBlocks;
+    }
+    return depth;
+}
+
 // Mip level at which one noise texel covers a pixel, for a lookup scaled by cellsPerBlock.
 float vhFogNoiseLod(float pixelBlocks, float cellsPerBlock)
 {
@@ -1051,4 +1100,6 @@ void main()
     float alpha = min(opacity, 0.99);
     if (alpha < 0.002) return;
     outFog = vec4(scattered * (alpha / max(opacity, 0.0001)), alpha);
+    // Cloud between the camera and the fog's box stands in front of the fog (dev.99).
+    if (cloudHides != 0) outFog *= exp(-vhCloudDepthBefore(rayDirection, max(0.0, marchStart)));
 }

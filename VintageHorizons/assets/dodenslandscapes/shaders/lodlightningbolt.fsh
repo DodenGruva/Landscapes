@@ -33,14 +33,22 @@ float cloudDepthTo(vec3 point)
     float depth = 0.0;
     for (int i = 0; i < steps && depth < 8.0; i++)
     {
-        vec3 p = direction * ((float(i) + 0.5) * dt);
+        float t0 = float(i) * dt;
+        vec3 p = direction * (t0 + 0.5 * dt);
         ivec2 cell = ivec2(floor((p.xz - cloudOrigin) / cloudTileBlocks));
         if (any(lessThan(cell, ivec2(0))) || any(greaterThanEqual(cell, size))) continue;
         vec4 cloud = texelFetch(cloudMap, cell, 0);
-        float worldY = p.y + cameraY;
-        if (cloud.r > 0.0 && worldY >= cloudLevel + cloud.b * cloudTileBlocks
-            && worldY <= cloudLevel + cloud.a * cloudTileBlocks)
-            depth += cloud.r * dt / cloudTileBlocks;
+        if (cloud.r <= 0.0) continue;
+        // The share of this step inside the tile's slab, exactly in height (dev.99), so the depth
+        // does not step as the slab's edges cross the samples.
+        float y0 = cameraY + direction.y * t0;
+        float y1 = y0 + direction.y * dt;
+        float low = min(y0, y1), high = max(y0, y1);
+        float base = cloudLevel + cloud.b * cloudTileBlocks;
+        float top = cloudLevel + cloud.a * cloudTileBlocks;
+        float inside = high - low < 0.0001 ? (low >= base && low <= top ? 1.0 : 0.0)
+            : clamp((min(high, top) - max(low, base)) / (high - low), 0.0, 1.0);
+        depth += cloud.r * dt * inside / cloudTileBlocks;
     }
     return depth;
 }

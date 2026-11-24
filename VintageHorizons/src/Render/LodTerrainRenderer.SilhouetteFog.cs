@@ -885,6 +885,17 @@ public partial class LodTerrainRenderer
             // Always bound, so the sampler is valid; read only while active.
             p.BindTexture2D("fogResidual",
                 residualActive ? silhouetteFogResidualTexture : silhouetteFogFieldTexture, 3);
+            // dev.99: cloud between the camera and the fog hides it (owner, from above the clouds).
+            // Unit 4 is kept and given back with the others below.
+            bool fogClouds = CloudMapThisFrame(cam, out VintageHorizons.Render.FarCloudShadows.Frame fogCloudFrame);
+            p.Uniform("cloudHides", fogClouds ? 1 : 0);
+            if (fogClouds)
+            {
+                p.Uniform("cloudOrigin", cloudMapOrigin);
+                p.Uniform("cloudTileBlocks", fogCloudFrame.TileSize);
+                p.Uniform("cloudLevel", fogCloudFrame.CloudLevel);
+                p.BindTexture2D("cloudMap", fogCloudFrame.TextureId, 4);
+            }
             // The engine's uniform collector has no sampler3D, so this unit is bound directly.
             if (silhouetteFogNoiseProgram != p.ProgramId)
             {

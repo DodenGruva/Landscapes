@@ -442,8 +442,8 @@ public static class StormLightningChecks
         // cloud tile's own underside, and the bolt goes into the cloud there instead of showing through it.
         string boltFragment = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets",
             "dodenslandscapes", "shaders", "lodlightningbolt.fsh"));
-        c.True(boltFragment.Contains("depth += cloud.r * dt / cloudTileBlocks;", StringComparison.Ordinal)
-                && boltFragment.Contains("worldY >= cloudLevel + cloud.b * cloudTileBlocks", StringComparison.Ordinal)
+        c.True(boltFragment.Contains("depth += cloud.r * dt * inside / cloudTileBlocks;", StringComparison.Ordinal)
+                && boltFragment.Contains("float base = cloudLevel + cloud.b * cloudTileBlocks;", StringComparison.Ordinal)
                 && boltFragment.Contains("float shown = exp(-cloudDepthTo(boltPosition));", StringComparison.Ordinal)
                 && boltFragment.Contains("* air * shown)", StringComparison.Ordinal)
                 && Count(boltFragment, "{") == Count(boltFragment, "}"),
@@ -457,6 +457,19 @@ public static class StormLightningChecks
                 && boltRenderer.Contains("p.Uniform(\"cloudHides\", clouds ? 1 : 0);", StringComparison.Ordinal)
                 && boltRenderer.Contains("GL.BindTexture(TextureTarget.Texture2D, unit1Texture);", StringComparison.Ordinal),
             "the bolt reads the cloud map our cloud pass drew this frame, and gives unit 1 back");
+        // dev.99 (owner's 19:30-19:32 shots from above the clouds): the seam fog, laid over the scene after
+        // the clouds, is hidden by the cloud between the camera and its box, measured the same way.
+        string fogFragment = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets",
+            "dodenslandscapes", "shaders", "lodsilhouettefogvolume.fsh"));
+        string fogRenderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
+            "LodTerrainRenderer.SilhouetteFog.cs"));
+        c.True(fogFragment.Contains("depth += cloud.r * dt * inside / cloudTileBlocks;", StringComparison.Ordinal)
+                && fogFragment.Contains("if (cloudHides != 0) outFog *= exp(-vhCloudDepthBefore(rayDirection, max(0.0, marchStart)));",
+                    StringComparison.Ordinal)
+                && fogRenderer.Contains("p.BindTexture2D(\"cloudMap\", fogCloudFrame.TextureId, 4);", StringComparison.Ordinal)
+                && fogRenderer.Contains("p.Uniform(\"cloudHides\", fogClouds ? 1 : 0);", StringComparison.Ordinal)
+                && Count(fogFragment, "{") == Count(fogFragment, "}"),
+            "cloud in front of the seam fog hides it, as the cloud pass measures that cloud");
         c.Eq((105.0, 196.0), StormLightning.GameBoltTop(100, 200, new Vec3d(5, 90, -4)),
             "the game's bolt is lit over the top of its own line");
         c.Eq((100.0, 200.0), StormLightning.GameBoltTop(100, 200, null), "or over where it strikes");
