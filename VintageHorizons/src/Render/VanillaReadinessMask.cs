@@ -48,6 +48,7 @@ internal sealed class VanillaReadinessMask
     readonly int capacityMask;
     readonly int verticalChunks;
     readonly int[] texels;
+    readonly int[] columnReadyCounts;
 
     public VanillaReadinessMask(int horizontalCapacity, int verticalChunkCount)
     {
@@ -61,6 +62,7 @@ internal sealed class VanillaReadinessMask
         capacityMask = horizontalCapacity - 1;
         verticalChunks = verticalChunkCount;
         texels = new int[checked(horizontalCapacity * horizontalCapacity * verticalChunkCount)];
+        columnReadyCounts = new int[checked(horizontalCapacity * horizontalCapacity)];
         Dirty = true;
     }
 
@@ -95,12 +97,37 @@ internal sealed class VanillaReadinessMask
     /// deliberately excluded from the mask (G40). Asking for all of them would report solid
     /// ground as being outside vanilla entirely.
     /// </summary>
-    public bool ColumnHasReady(int chunkX, int chunkZ)
+    int ColumnIndex(int chunkX, int chunkZ) =>
+        (chunkZ & capacityMask) * capacity + (chunkX & capacityMask);
+
+    public bool ColumnHasReady(int chunkX, int chunkZ) =>
+        columnReadyCounts[ColumnIndex(chunkX, chunkZ)] > 0;
+
+    /// <summary>
+    /// True when any ground-owned chunk column lies in the intersection of
+    /// <c>[minChunkX..maxChunkX] x [minChunkZ..maxChunkZ]</c> and the active mask window.
+    /// Used by section shader-tier classification so sections sitting in the empty corners of the
+    /// mask's square bounding box can take the lean outer-L0 or pure-solid shaders.
+    /// </summary>
+    public bool HasReadyInWindow(
+        int minChunkX, int maxChunkX, int minChunkZ, int maxChunkZ,
+        int activeMinChunkX, int activeMinChunkZ, int activeWidth, int activeDepth)
     {
-        for (int y = 0; y < verticalChunks; y++)
+        if (ReadyTexels <= 0 || activeWidth <= 0 || activeDepth <= 0) return false;
+        int loX = Math.Max(minChunkX, activeMinChunkX);
+        int hiX = Math.Min(maxChunkX, activeMinChunkX + activeWidth - 1);
+        if (loX > hiX) return false;
+        int loZ = Math.Max(minChunkZ, activeMinChunkZ);
+        int hiZ = Math.Min(maxChunkZ, activeMinChunkZ + activeDepth - 1);
+        if (loZ > hiZ) return false;
+
+        for (int cz = loZ; cz <= hiZ; cz++)
         {
-            if (texels[TexelIndex(chunkX, y, chunkZ, capacity, verticalChunks)] == ReadyTexel)
-                return true;
+            int row = (cz & capacityMask) * capacity;
+            for (int cx = loX; cx <= hiX; cx++)
+            {
+                if (columnReadyCounts[row + (cx & capacityMask)] > 0) return true;
+            }
         }
         return false;
     }
@@ -130,8 +157,16 @@ internal sealed class VanillaReadinessMask
             : (texels[index] == ReadyTexel ? WaterOnlyTexel : texels[index]);
         if (texels[index] == value) return false;
 
-        if (ready && texels[index] != ReadyTexel) ReadyTexels++;
-        else if (!ready && texels[index] == ReadyTexel) ReadyTexels--;
+        if (ready && texels[index] != ReadyTexel)
+        {
+            ReadyTexels++;
+            columnReadyCounts[ColumnIndex(cell.X, cell.Z)]++;
+        }
+        else if (!ready && texels[index] == ReadyTexel)
+        {
+            ReadyTexels--;
+            columnReadyCounts[ColumnIndex(cell.X, cell.Z)]--;
+        }
         texels[index] = value;
         Dirty = true;
         Revision++;
@@ -209,6 +244,7 @@ internal sealed class VanillaReadinessMask
     {
         if (ReadyTexels == 0 && WaterColumns == 0 && !Dirty) return;
         Array.Clear(texels);
+        Array.Clear(columnReadyCounts);
         ReadyTexels = 0;
         WaterColumns = 0;
         Dirty = true;
@@ -231,6 +267,7 @@ internal sealed class VanillaReadinessMask
             Dirty = true;
             Revision++;
         }
+        columnReadyCounts[ColumnIndex(chunkX, chunkZ)] = 0;
     }
 
     /// <summary>Records that the GPU accepted the current buffer.</summary>

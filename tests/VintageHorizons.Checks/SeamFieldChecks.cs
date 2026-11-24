@@ -22,6 +22,7 @@ public static class SeamFieldChecks
         EmptyOwnershipLeavesNoBand(c);
         WindowAndEncoding(c);
         RefusesAWindowLargerThanItsCapacity(c);
+        ExactPerCellRangeQueries(c);
     }
 
     /// <summary>
@@ -137,6 +138,44 @@ public static class SeamFieldChecks
             threw = true;
         }
         c.True(threw, "a window wider than the ring is refused rather than silently wrapped onto itself");
+    }
+
+    static void ExactPerCellRangeQueries(Check c)
+    {
+        var mask = new VanillaReadinessMask(MaskCapacity, VerticalChunks);
+        mask.Set(new VanillaChunkCell(4, 1, 4), true);
+        mask.Set(new VanillaChunkCell(4, 2, 4), true);
+
+        c.True(mask.HasReadyInWindow(3, 5, 3, 5, 0, 0, MaskCapacity, MaskCapacity),
+            "mask range overlapping the owned column reports ready");
+        c.False(mask.HasReadyInWindow(0, 2, 0, 2, 0, 0, MaskCapacity, MaskCapacity),
+            "empty corner inside the active mask square reports not ready");
+
+        mask.Set(new VanillaChunkCell(4, 1, 4), false);
+        c.True(mask.ColumnHasReady(4, 4), "clearing one vertical slice leaves column ready while another remains");
+        mask.Set(new VanillaChunkCell(4, 2, 4), false);
+        c.False(mask.ColumnHasReady(4, 4), "clearing the last vertical slice clears column readiness");
+        c.False(mask.HasReadyInWindow(3, 5, 3, 5, 0, 0, MaskCapacity, MaskCapacity),
+            "mask range reports empty once column has no ready slices");
+
+        mask.Set(new VanillaChunkCell(4, 1, 4), true);
+        var field = Build(mask);
+        c.True(field.HasCellBelow(16, 20, 16, 20, 4), "owned cells lie below active seam limit");
+        c.True(field.HasCellBelow(22, 24, 16, 18, 4), "cell at distance 3 lies strictly below limit 4");
+        c.False(field.HasCellBelow(23, 28, 16, 18, 4), "cells at distance >= 4 are outside limit 4");
+        c.False(field.HasCellBelow(0, 4, 0, 4, 4), "far corner of the active field square is outside limit 4");
+
+        mask.ClearColumn(4, 4);
+        c.False(mask.ColumnHasReady(4, 4), "ClearColumn resets per-column readiness counter");
+
+        foreach (var (width, inner, step) in new[] { (112f, 62f, 8f), (112f, 62f, 16f), (100f, 62f, 16f), (64f, 0f, 8f) })
+        {
+            int limit = VanillaSeamDistanceField.ActiveSeamCellLimit(width, inner, step);
+            float wBefore = Math.Clamp(1f - MathF.Floor(Math.Max(0f, (limit - 1) * 8f - inner) / step) * step / width, 0f, 1f);
+            float wAt = Math.Clamp(1f - MathF.Floor(Math.Max(0f, limit * 8f - inner) / step) * step / width, 0f, 1f);
+            c.True(wBefore > 0f, $"ActiveSeamCellLimit({width},{inner},{step})={limit}: cell {limit - 1} still has positive band weight");
+            c.Eq(0f, wAt, $"ActiveSeamCellLimit({width},{inner},{step})={limit}: cell {limit} reaches zero band weight");
+        }
     }
 
     static VanillaSeamDistanceField Build(VanillaReadinessMask mask)

@@ -250,6 +250,59 @@ internal sealed class VanillaSeamDistanceField
     static int Step(int value, int cost) =>
         value >= Unreached ? Unreached : Math.Min(Unreached, value + cost);
 
+    /// <summary>
+    /// Smallest integer cell distance whose stepped seam-band weight reaches zero, matching
+    /// <c>lodbanddebug.fsh</c>. Any cell with distance &gt;= this limit has <c>bandWeight == 0</c>.
+    /// </summary>
+    public static int ActiveSeamCellLimit(float bandWidthBlocks, float bandInnerBlocks, float bandStepBlocks)
+    {
+        float width = Math.Max(1f, bandWidthBlocks);
+        float inner = Math.Max(0f, bandInnerBlocks);
+        float step = Math.Max(CellBlocks, bandStepBlocks);
+        int limit = (int)Math.Ceiling((inner + width) / CellBlocks);
+        while (limit > 0)
+        {
+            float seamBlocks = Math.Max(0f, (limit - 1) * (float)CellBlocks - inner);
+            float stepped = MathF.Floor(seamBlocks / step) * step;
+            if (stepped < width) break;
+            limit--;
+        }
+        while (limit <= MaxDistanceCells)
+        {
+            float seamBlocks = Math.Max(0f, limit * (float)CellBlocks - inner);
+            float stepped = MathF.Floor(seamBlocks / step) * step;
+            if (stepped >= width) break;
+            limit++;
+        }
+        return Math.Min(MaxDistanceCells + 1, limit);
+    }
+
+    /// <summary>
+    /// True when any cell inside <c>[minQueryX..maxQueryX] x [minQueryZ..maxQueryZ]</c> intersects
+    /// the active field window and stores a distance strictly less than <paramref name="exclusiveMaxCells"/>.
+    /// </summary>
+    public bool HasCellBelow(int minQueryX, int maxQueryX, int minQueryZ, int maxQueryZ, int exclusiveMaxCells)
+    {
+        if (width <= 0 || depth <= 0 || exclusiveMaxCells <= 0) return false;
+        int loX = Math.Max(minQueryX, minCellX);
+        int hiX = Math.Min(maxQueryX, minCellX + width - 1);
+        if (loX > hiX) return false;
+        int loZ = Math.Max(minQueryZ, minCellZ);
+        int hiZ = Math.Min(maxQueryZ, minCellZ + depth - 1);
+        if (loZ > hiZ) return false;
+
+        for (int z = loZ; z <= hiZ; z++)
+        {
+            int row = (z & capacityMask) * capacity;
+            for (int x = loX; x <= hiX; x++)
+            {
+                int cells = (texels[row + (x & capacityMask)] >> 16) & 0xFF;
+                if (cells < exclusiveMaxCells) return true;
+            }
+        }
+        return false;
+    }
+
     /// <summary>Records that the GPU accepted the current buffer.</summary>
     public void MarkUploaded()
     {

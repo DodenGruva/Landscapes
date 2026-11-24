@@ -9434,24 +9434,26 @@ public partial class LodTerrainRenderer : IRenderer
 
         if (maskOwnsPixels && readiness != null)
         {
-            bool overlapX = secMaxChunkX >= readiness.ActiveMinChunkX
-                && secMinChunkX - 1 < readiness.ActiveMinChunkX + readiness.ActiveWidth;
-            bool overlapZ = secMaxChunkZ >= readiness.ActiveMinChunkZ
-                && secMinChunkZ - 1 < readiness.ActiveMinChunkZ + readiness.ActiveDepth;
-            if (overlapX && overlapZ) return LodGpuBatchKind.Cutout;
+            if (readinessMask!.HasReadyInWindow(
+                secMinChunkX - 1, secMaxChunkX + 1, secMinChunkZ - 1, secMaxChunkZ + 1,
+                readiness.ActiveMinChunkX, readiness.ActiveMinChunkZ,
+                readiness.ActiveWidth, readiness.ActiveDepth))
+            {
+                return LodGpuBatchKind.Cutout;
+            }
         }
 
         if (BandEnabled && seamFieldActive && seamField != null)
         {
-            int secMinCellX = secMinChunkX * 4;
-            int secMaxCellX = (secMaxChunkX + 1) * 4;
-            int secMinCellZ = secMinChunkZ * 4;
-            int secMaxCellZ = (secMaxChunkZ + 1) * 4;
-            bool overlapX = secMaxCellX >= seamField.MinCellX
-                && secMinCellX < seamField.MinCellX + seamField.WidthCells;
-            bool overlapZ = secMaxCellZ >= seamField.MinCellZ
-                && secMinCellZ < seamField.MinCellZ + seamField.DepthCells;
-            if (overlapX && overlapZ) return LodGpuBatchKind.Cutout;
+            int activeSeamCells = VanillaSeamDistanceField.ActiveSeamCellLimit(
+                BandWidthBlocks, BandInnerBlocks, BandStepBlocks);
+            if (seamField.HasCellBelow(
+                secMinChunkX * 4 - 1, (secMaxChunkX + 1) * 4,
+                secMinChunkZ * 4 - 1, (secMaxChunkZ + 1) * 4,
+                activeSeamCells))
+            {
+                return LodGpuBatchKind.Cutout;
+            }
         }
 
         return canSolid ? LodGpuBatchKind.PureSolid : LodGpuBatchKind.OuterCutout;
