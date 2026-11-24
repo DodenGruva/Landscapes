@@ -8,6 +8,9 @@ first.
 
 ## [Unreleased]
 
+- Fixed an NVIDIA-only two-tone flickering shimmer on distant cached grass blocks (regression when seasonal/climate
+  tinting moved to the per-pixel shader): flat block tops and walls now snap to their exact block plane before seasonal
+  and rainfall lookups, and chunk-Y ownership snaps to 32-block boundaries.
 - **Faster opaque distant terrain rendering (Wave 2).** Skipped the redundant depth pre-pass on pure-solid distant L1+
   terrain (`.dlprepass solid on|off`), stripped unreachable water-shader math and unused vertex varyings from packed
   opaque shaders, added a dedicated lean Outer-L0 shader tier beyond the vanilla seam band with exact per-cell

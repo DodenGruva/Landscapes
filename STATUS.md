@@ -4,7 +4,7 @@
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
 **Status date:** `2026-11-24`
-**Mod version:** `0.5.3-dev.107` (`45e1e85`, [Session 141](dev/sessions/SESSION_141.md)), the latest private test build, verified and copy-installed in both profiles; owner-played on RX 9070 XT and confirmed running on RTX 3060 Ti. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
+**Mod version:** `0.5.3-dev.108` (`ae5030b`, [Session 142](dev/sessions/SESSION_142.md)), the latest private test build, verified and copy-installed in both profiles; owner-verified on NVIDIA RTX 3060 Ti. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
@@ -15,32 +15,33 @@
 
 ## Current result
 
-**0.5.3-dev.107: Wave 2 opaque LOD terrain GPU optimization (`-26.5%` opaque GPU time on top of Wave 1).** Six
-checkpoints in Session 141 (`dev.102`–`dev.107`), verified with 0 failures on 1.22.0 and 1.22.7 (`28,856` assertions),
-all 9 terrain/water shaders compiled and linked in real headless OpenGL, copy-installed in both profiles, and
-owner-tested across every checkpoint (decisions 118–119, G411–G413).
+**0.5.3-dev.108: NVIDIA cached grass seasonal-row flicker fix.** Single checkpoint in Session 142 (`ae5030b`),
+verified with 0 failures on `1.22.0` and `1.22.7` (`28,858` assertions), all 10 non-OIT terrain/water shaders compiled
+and linked cleanly in real headless OpenGL, copy-installed in both profiles, and owner-verified on NVIDIA RTX 3060 Ti
+("Excellent. That fixed it.", G414).
 
-- **Measured RX 9070 XT progression (`1920x1080`, mountain/autumn-valley overlook):** `vh:lod opaque` dropped from
-  `1.992 ms` (`dev.102`, Wave 1 baseline) to **`1.465 ms`** (`dev.107`, **`-0.527 ms` / `-26.5%`**), raising median
-  frame rate from **`216.2 FPS` (`4.625 ms`) to `253.8 FPS` (`3.940 ms`, `+37.6 FPS`)** with zero visual degradation
-  (Pass 1 pre-pass `0.564 -> 0.344 ms`, Pass 1 color `1.319 -> 0.996 ms`).
-- **What shipped:** single-pass `Less` rendering for pure-solid interior L1+ batches (`SolidDepthPrepass = false`,
-  `.dlprepass solid on|off`, `-0.175 ms`); dead water-code strip, lean varyings (`34 -> 19` floats on L1+), and 3D
-  shadow-matrix fade guard (`-0.170 ms` on L1+); lean `VH_NO_SEAM` Outer-L0 shader tier (`lodterrainpackedouter*`,
-  `.dlprepass outer on|off`) with exact per-cell `VanillaReadinessMask` + `VanillaSeamDistanceField` classification,
-  depth-prepass water-warp strip, and seam breakup noise skip (`-0.084 ms`); `64x64x64` `R8` 3D hardware value-noise
-  LUT on reserved unit `27` (`.dlprepass noiselut on|off`, `-0.084 ms`); Pass 1 TAA 1px HZB pad (`.dlhzb taapad`);
-  and in-game chat completion notice when `.dlframe` finishes saving.
-- **Reverted / skipped:** zero-discard L0 `GL_EQUAL` color (`nodiscard`, `dev.103`) caused coplanar vanilla/LOD seam
-  Z-fighting (`Z_vanilla` passes `GL_EQUAL`) and was reverted in `dev.104` (G411); daytime tall-mountain cloud-shadow
-  fallback measured `0.011 ms` and was skipped.
-- **Cross-GPU note:** runs on the owner's NVIDIA RTX 3060 Ti with flickering shadow issues noted for a separate
-  follow-up.
+- **Root cause:** moving packed climate/seasonal tinting into `lodsurfacecolor.fsh` (`dev.57`) introduced unsnapped
+  `floor(terrainPos)` and `floor(yLevel)`. On NVIDIA (G300), flat integer block tops interpolate slightly low, flipping
+  ~45–50% of flat meadow grass blocks pixel-by-pixel between adjacent `grasstint.png` seasonal rows (green vs rust-brown
+  in autumn), producing a two-tone shimmer confirmed via `.dltint leaves off`.
+- **Fix:** added `vhSnapPlane()` (`1/32` slack on horizontal faces so slabs stay intact) in `lodfragmentinputs.fsh`,
+  snapped rainfall height and face-aware seasonal coordinates in `lodsurfacecolor.fsh` (nearest-integer
+  `floor(coord + 0.5)` on vertical X/Z walls where float32 ULP at 512k+ exceeds `1/32`, G414), snapped `cellY` to
+  32-block chunk planes in `lodownershiptest.fsh`, and pinned all three in `TerrainSamplerChecks`.
 
-[Session 141](dev/sessions/SESSION_141.md) records the per-checkpoint measurements and verification;
-[PLAN_OPAQUE_TERRAIN_OPTIMIZATION](dev/plans/PLAN_OPAQUE_TERRAIN_OPTIMIZATION.md) records the Wave 2 item outcomes.
+[Session 142](dev/sessions/SESSION_142.md) records the investigation, offline simulation, and verification.
 
 ## Previous checkpoints
+
+**0.5.3-dev.107: Wave 2 opaque LOD terrain GPU optimization (`-26.5%` opaque GPU time on top of Wave 1, 2026-11-24).** Six
+checkpoints in Session 141 (`dev.102`–`dev.107`, `45e1e85`, `28,856` assertions, 0 failures on both games, copy-installed
+in both profiles; owner-tested across every checkpoint on RX 9070 XT, decisions 118–119, G411–G413). Overlook scene
+(`1920x1080`): `vh:lod opaque` `1.992 -> 1.465 ms` (`-0.527 ms` / `-26.5%`), whole frame `4.625 -> 3.940 ms`
+(`216.2 -> 253.8 FPS`, `+37.6 FPS`) via single-pass pure-solid L1+ (`SolidDepthPrepass = false`), dead water-code and
+varying stripping, lean `VH_NO_SEAM` Outer-L0 tier with exact per-cell mask/seam classification, `64x64x64` 3D hardware
+value-noise LUT on reserved unit `27`, and `.dlframe` chat completion notice. Reverted `nodiscard` L0 color after
+catching coplanar seam Z-fighting (G411). See [Session 141](dev/sessions/SESSION_141.md) and
+[PLAN_OPAQUE_TERRAIN_OPTIMIZATION](dev/plans/PLAN_OPAQUE_TERRAIN_OPTIMIZATION.md).
 
 **0.5.3-dev.101: General in three columns, with Clouds, Rain and Shadows (2026-11-23).** Session 140 (`5763cb4`, `28,745` assertions, 0 failures on both games, copy-installed in both profiles; decision 117, G410). Three columns of five switches under short names with new Clouds, Rain (needs Clouds, greyed while off) and Shadows (off builds no shadow maps) switches; one-line L1-L6 boxes ("L1 928") and 44-unit shorter distance bar; presets set clouds, rain and shadows across the window, first-run prompt and `.dlset`. See [Session 140](dev/sessions/SESSION_140.md).
 

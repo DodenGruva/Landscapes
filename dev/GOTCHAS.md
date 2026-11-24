@@ -7206,3 +7206,13 @@ out of `Bindings`, resolve its location once per compiled `ProgramId` via `GL.Ge
 while saving and restoring `ActiveTexture` (decision 119).
 
 **Found:** 2026-11-24, 0.5.3-dev.107, Session 141.
+
+### G414 - Moving `floor(terrainPos)` / `floor(yLevel)` into packed fragment tinting reintroduces NVIDIA grass flicker, and `1/32` slack fails on walls at 512k+
+
+**Trigger:** moving vertex-stage climate/seasonal tinting into `lodsurfacecolor.fsh` (`0.5.3-dev.57`) and flooring raw interpolated `terrainPos` / `yLevel`, producing an NVIDIA-only two-tone "z-fighting" shimmer exclusively on flat cached grass blocks (stopped by `.dltint leaves off`).
+
+**Trap:** G300 applies to every fragment-stage `floor()` on a face-constant coordinate, not just seam speckle. On flat grass tops at integer `y`, NVIDIA's sub-ULP low interpolation flips `floor(terrainPos).y` between `y - 1` and `y`, causing ~45–50% of meadow grass blocks to flip between discrete `grasstint.png` seasonal rows pixel-by-pixel (green vs rust-brown in autumn) and shifting `vhRainY` near sea level. Meanwhile, on vertical X/Z walls at typical `512,000+` world coordinates, 1 ULP of float32 (`0.0625`–`0.125`) exceeds `MASK_PLANE_SLACK` (`0.03125`), so `1/32` slack cannot snap summed `terrainPos.x/z`.
+
+**Safer action:** snap horizontal `y` with `vhSnapPlane()` (`0.03125` slack so half-block slabs and quarter-block mats stay in their own block), snap vertical wall normal axes (`vhFaceAxis == 2` / `3`, or `abs(normal.x/z) > 0.5` on `VH_PURE_SOLID`) with `floor(coord + 0.5)`, and snap `sectionLocal.y` onto 32-block planes in `lodownershiptest.fsh`. Keep `TerrainSamplerChecks` rejecting unsnapped `floor(yLevel)` / `floor(terrainPos)` in `lodsurfacecolor.fsh`.
+
+**Found:** 2026-11-24, 0.5.3-dev.107 (fixed in dev.108), Session 142.

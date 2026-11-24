@@ -2,6 +2,17 @@
 
 > Tier 3: append-only completion history moved out of `dev/TODO.md`. Released player-visible behavior also belongs in `CHANGELOG.md`.
 
+## 2026-11-24 — NVIDIA cached grass seasonal-row flicker fix (0.5.3-dev.108)
+
+- Fixed an NVIDIA-only two-tone "z-fighting" shimmer on cached grass blocks (confirmed in-game via `.dltint leaves off`),
+  caused by unsnapped `floor(terrainPos)` and `floor(yLevel)` in `lodsurfacecolor.fsh` after packed tinting moved to the
+  fragment stage in `dev.57` (regression of G300).
+- Added `vhSnapPlane()` (`1/32` slack on horizontal faces so slabs stay intact) in `lodfragmentinputs.fsh`, snapped
+  rainfall height and face-aware seasonal coordinates in `lodsurfacecolor.fsh` (nearest-integer `floor(coord + 0.5)` on
+  vertical walls where float32 ULP at 512k+ exceeds `1/32`, G414), snapped `cellY` onto 32-block planes in
+  `lodownershiptest.fsh`, and added regression guards in `TerrainSamplerChecks`. Owner-verified on NVIDIA RTX 3060 Ti
+  ("Excellent. That fixed it."). See [Session 142](../sessions/SESSION_142.md).
+
 ## 2026-11-23 — Two-pass temporal HZB occlusion culling, pure-solid L1+ shaders, and water-murk junction fix (0.5.3-dev.93–dev.95)
 
 - Solved Session 136's ~1 ms opaque LOD jump in mountain-occlusion views. Replaced the fixed 512-block two-pyramid split
