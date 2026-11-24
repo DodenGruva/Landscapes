@@ -7216,3 +7216,23 @@ while saving and restoring `ActiveTexture` (decision 119).
 **Safer action:** snap horizontal `y` with `vhSnapPlane()` (`0.03125` slack so half-block slabs and quarter-block mats stay in their own block), snap vertical wall normal axes (`vhFaceAxis == 2` / `3`, or `abs(normal.x/z) > 0.5` on `VH_PURE_SOLID`) with `floor(coord + 0.5)`, and snap `sectionLocal.y` onto 32-block planes in `lodownershiptest.fsh`. Keep `TerrainSamplerChecks` rejecting unsnapped `floor(yLevel)` / `floor(terrainPos)` in `lodsurfacecolor.fsh`.
 
 **Found:** 2026-11-24, 0.5.3-dev.107 (fixed in dev.108), Session 142.
+
+### G415 - Terrain-shadow early-out must include shadow face contrast or away-facing walls brighten in shadow
+
+**Trigger:** multiplying terrain shadow brightness `(1.0 - vhHillDark)` by a per-face sky-dome contrast factor `vhFaceFactor` (`< 1.0` on vertical walls) while keeping the pre-trace early-out as `1.0 - vhDirect * vhShadowFade < shade`.
+
+**Trap:** an away-facing side wall already starts at `shade = 0.45`. With `vhDirect = 0.50`, `1.0 - 0.50 = 0.50` fails `< 0.45`, so the wall skips terrain shadow raymarching and stays at `0.45` while a top face in the same mountain shadow clamps to `0.50` (or darker when `vhDirect = 0.60` gives `0.40` on tops vs `0.45` on walls!).
+
+**Safer action:** multiply the early-out bound by `vhFaceFactor` in both `lodsurfacefinish.fsh` and `VanillaShadowShaderPatcher.cs`: `(1.0 - vhDirect * vhShadowFade) * vhFaceFactor < shade`. Keep the away-wall early-out pixel test in `scripts/vanilla-shadow-check.py`.
+
+**Found:** 2026-11-24, 0.5.3-dev.109, Session 143.
+
+### G416 - `api.Gui.LoadSvg` / `LoadSvgWithPadding` with `color: null` swaps red and blue channels
+
+**Trigger:** loading a colored SVG icon (such as `threshold-rain.svg` with `fill="#63c4f2"`) via `api.Gui.LoadSvgWithPadding(..., color: null)`.
+
+**Trap:** Vintage Story's `SvgLoader.rasterizeSvg` swaps R and B bytes when `color` is `null` so `DrawSvg` can composite into Cairo's BGRA surfaces, and `LoadSvg` then uploads that same BGRA buffer with `GL_RGBA`. Blue `#63c4f2` therefore renders as yellow/gold `#f2c463` on screen.
+
+**Safer action:** always pass an explicit `ColorUtil.ToRgba(a, r, g, b)` tint to `LoadSvg` / `LoadSvgWithPadding` for colored icons; the `color.HasValue` branch writes `[R, G, B, A]` directly from `ColorUtil.ToRGBABytes` without swapping channels.
+
+**Found:** 2026-11-24, 0.5.3-dev.110, Session 143.

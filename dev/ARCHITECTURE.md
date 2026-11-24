@@ -1157,6 +1157,16 @@ live until the exact replacement persistence revision is acknowledged.
     before adding `d + 0.5` for exact float32 precision at 512k+ blocks, and issues one hardware trilinear lookup in
     place of four `cmod289` permutations across surface breakup, frost, weather edge, and seasonal row noise
     (`.dlprepass noiselut on|off`).
+120. **Overhead sky-dome shadow face contrast and dedicated `Developer > Shadows` tab** (owner-verified, 2026-11-24;
+    `0.5.3-dev.109`–`dev.110`, `0.5.3`, [Session 143](sessions/SESSION_143.md)). Inside cloud and terrain/mountain
+    shadows, `min(faceShade, shadowLight)` otherwise clamps tops (`0.95`) and sides (`0.45..0.85`) to the same floor.
+    Both `lodsurfacefinish.fsh` (excluding water `band == 1` and crossed foliage `vhFaceAxis >= 4`) and
+    `VanillaShadowShaderPatcher.cs` (`vhApplyWorldShadows`) apply the identical normal-derived sky-dome factor
+    `vhFaceFactor = 1.0 - vhShadowContrast * clamp((1.0 - clamp(n.y, -1.0, 1.0)) * 0.27 + n.x*n.x*0.15 + n.z*n.z*0.03, 0.0, 0.55)`,
+    weighted smoothly by shadow darkness (`mix(1.0, vhFaceFactor, clamp(dark * 2.0, 0.0, 1.0))`) so sunlit surfaces are
+    untouched and the vanilla/LOD seam stays exact (with the terrain-shadow early-out multiplied by `vhFaceFactor`,
+    G415). Default `0.65`, live dial on the new `Developer > Shadows` sub-tab (holding all cloud/terrain shadow switches
+    and dials, separated from `Developer > Clouds`) and `.dlclouds shadowcontrast`.
 
 ## Concurrency invariants
 

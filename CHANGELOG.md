@@ -8,99 +8,111 @@ first.
 
 ## [Unreleased]
 
-- Fixed an NVIDIA-only two-tone flickering shimmer on distant cached grass blocks (regression when seasonal/climate
-  tinting moved to the per-pixel shader): flat block tops and walls now snap to their exact block plane before seasonal
-  and rainfall lookups, and chunk-Y ownership snaps to 32-block boundaries.
-- **Faster opaque distant terrain rendering (Wave 2).** Skipped the redundant depth pre-pass on pure-solid distant L1+
-  terrain (`.dlprepass solid on|off`), stripped unreachable water-shader math and unused vertex varyings from packed
-  opaque shaders, added a dedicated lean Outer-L0 shader tier beyond the vanilla seam band with exact per-cell
-  mask/seam-band classification (`.dlprepass outer on|off`), and moved fragment 3D value noise (surface breakup, frost,
-  weather edges, and seasonal rows) onto a precomputed 64x64x64 hardware-filtered 3D noise texture
-  (`.dlprepass noiselut on|off`), cutting opaque LOD GPU time by another ~26% with zero visual compromise.
-- `.dlframe` now posts a completion message directly in in-game chat when a frame capture finishes saving.
-- **Faster distant terrain behind mountains and hills.** Replaced the fixed 512-block occlusion split with single-pyramid
-  two-pass temporal HZB occlusion culling (default on, `.dlhzb twopass on|off` to compare), so mountains and ridges at any
-  distance hide terrain behind them while Pass 2 rescues newly revealed hills on the same frame with zero pop-in.
-- Split interior distant LOD batches (L1+) onto dedicated pure-solid depth and color shaders with zero `discard`
-  instructions, switched water-murk, climate, and wet-ground fragment lookups to 1-tap hardware bilinear filtering with a
-  dry-pixel murk early-out, skipped unused legacy shader uploads on packed frames, and added `.dlframe` sub-pass timings
-  for opaque culling, pre-pass, HZB build, and color passes.
-- Fixed exact water-depth murk binding on packed terrain and smoothed the vanilla-to-LOD water junction so underwater
-  lakebeds stay seamless across the chunk edge while distant cached shorelines keep sharp full-resolution depth.
-- **Distant lightning.** Thunderstorms now flash out to the horizon wherever the game would have one: warm, heavy rain.
-  A flash lights its whole cloud from inside, brightest where it starts and fading through the cloud, so it glows from
-  the side as well as below, and the rain under it catches the light. Every player sees the same lightning.
-- Beyond the game's own weather, some strokes end in a jagged, branching bolt to the ground, wide enough to see
-  kilometres away and hidden by nearer hills. Nearby storms keep the game's own bolts, which now light their
-  surroundings too.
-- Thunder for distant strokes arrives about three seconds a kilometre after the flash, quieter and deeper the further
-  away, in several voices from the game's own recordings. Nearby storms keep the game's own thunder.
-- In the dark, lightning lights the land, sky and clouds faintly even from kilometres away. The ground under a flash or
-  bolt glows, on vanilla terrain as well as distant terrain; slopes facing the strike light more than those turned
-  away, and hills and forests shade a bolt's light.
-- A bolt now leaves its cloud from the cloud's brightest part: a bright ball of light where it enters the underside,
-  spreading up through the cloud, for the game's own bolts as well. The cloud stays lit for as long as its bolt shows,
-  and cloud in front of a distant bolt, or around its top, hides it as the cloud would.
-- The seam fog now sits behind clouds: seen from above them, cloud hides the fog as it hides the land.
-- The seam fog is lit like the land under it: an overcast sky, a passing cloud's shadow or a mountain's shadow darkens it
-  as it darkens the ground, so it no longer glows under a storm. **Terrain shade** on the Developer tab's Seam fog page
-  sets how much of the ground's shade it takes (100% by default, 0 for the old look).
-- Settings > General has room for the new features: the switches are three columns under shorter names, with new
-  **Clouds**, **Rain** and **Shadows** switches, and the distance bar's level boxes are one line. Rain needs Clouds;
-  Shadows off builds no shadow maps. Far clouds are on in a fresh install.
-- The presets now set clouds, rain and shadows: Performance has none, Balanced clouds and the shadows of hills and
-  mountains, Quality and Max everything. `.dlset clouds|rain|shadows on|off` switches each.
-- All on the Developer tab's new **Lightning** page: a switch, Lightning rate, Flash brightness, Flash size, Ground
-  bolts, Ground glow, Flash glow area, Bolt glow area, Thunder volume and Sky glow. Needs Far Clouds. `.dlclouds
-  lightning on|off|test`, `lightningtest 1` (a test stroke in the cloud only), `lightningtest 2` (with a bolt) and a
-  `.dlclouds` command for each dial.
-- The seam fog no longer shimmers along the edges of distant trees and ridges: it now remembers its last frames, which
-  also brings back far detail that the half-resolution march used to lose.
-- Fixed: looking up a steep slope along the seam, the fog no longer shows horizontal stripes and see-through patches.
-- The seam fog costs about a third less on the graphics card: it marches half its rays each frame and only works where
-  there is fog to show. `.dlfog memory`, `.dlfog sparse`, `.dlfog probe` and `.dlfog steps` compare or time it for a
-  session; `.dlframe` now times each of its passes. `.dlfog` answers in one line and writes its full report to the log.
-- Distant volumetric rain curtains now lean downwind with sky wind instead of falling vertically, wear organic,
-  feathered edges instead of straight column walls, and no longer scroll downward in unison.
-- Optimized the Far Clouds volumetric weather pass with a hardware-filtered precipitation field, a pre-baked mipmapped
-  3D rain curtain volume, and a dedicated lightweight depth-aware half-resolution resolve shader.
-- Distant ground at the edge of vanilla terrain now wears the game's own textures exactly as the game draws them: the
-  same sharpness, the same alternate pictures, sand and gravel turned the same way and grass tops mirrored the same way,
-  so the handoff is hard to find. `.dltexture ground <n>` makes that ground sharper if wanted. The faint per-block speckle
-  there is now off by default.
-- Lakebeds and sea floors at the handoff keep their textures under water, and are lit as the game lights them: dimmed
-  the way the game dims any face that looks into water, and darkening with depth one level at a time. Water clarity now
-  is 0, which matches the game; a value saved by an earlier version is reset to 0 once, since it was tuned against the
-  old, too-bright lakebeds (`.dlwater clarity` sets it again).
-- Far Clouds now uses one ordered volume for moving rain, snow, hail and cloud layers. Precipitation amount affects
-  falling density and storm-cloud coverage, thickness and darkening. Nearby vanilla particles take over as you approach.
-- The Thresholds scale has separate cloud and water-drop reach handles. Clouds can extend over Farseer, where the
-  renderer suppresses falling precipitation. The terrain import notice has a saved **Don't Show Again** option.
-- Distant cloud shadows follow the sun through the cloud layers that can cast them. Terrain and water share a shadow
-  map built once per frame, lowering the cost of rendering shadows across large areas.
-- The weather pass skips empty space and reuses ground coverage checks. Dry views use a lighter cloud-only pass that
-  skips falling weather outside its reach and clips rays that cannot touch clouds.
-- `.dlclouds here` compares the live vanilla precipitation sample with the published far-weather cell. `.dlclouds columns on`
-  shows opaque rain cells for diagnosis. `.dlframe` records per-frame CPU and GPU timings.
-- Distant ground under far weather shows where it falls: darker under rain, lighter under snow, lighter and a little blue
-  under hail. Three dials on Developer > Haze and `.dlclouds wetground|snowground|hailground`. Needs Far Clouds.
-- Fixed: under rain, cached water no longer disappears a chunk at a time at the vanilla handoff, and no longer streaks
-  when seen through thin cloud.
-- Distant hills, projected cloud shadows, and outer 3D shadows now run directly inside the game's own world shaders
-  (ground, topsoil, glass, water, entities, and block objects) using the same `min()` shadow rule as cached terrain before
-  face shading, torches, and fog, eliminating double-darkening and seam steps across the vanilla/LOD handoff.
-  `.dlclouds vanillashadows on|off` and `.dlclouds shadowsplit on|off` compare and diagnose it.
-- Cached terrain and outer vanilla terrain now use a cached, world-texel-snapped 2048x2048 3D sun-space shadow map
-  rendered directly from the packed GPU terrain geometry, replacing the inaccurate 2-block tree-blob height map in normal
-  play with real 3D tree, cliff, and building shadows.
-- Dense-forest LOD performance improved substantially with a packed opaque Z-prepass, post-Early-Z climate/tint shading,
-  and outer-L0 foliage thinning.
-- Distant mountain shadows now use a pre-baked 1-tap 1024x1024 bare-earth peak Horizon Mountain Shadow Map (out to 2.56 km)
-  plus near-vanilla 3D depth-skip, keeping sharp alpine peaks and long mountain shadows seamless from the player's feet to
-  the horizon while keeping trees and bushes strictly in the near shadow passes.
-- When Far Clouds per-pixel cloud shadows are active, stepping into a localized vanilla rain shower no longer darkens
-  neighboring sunlit valleys or washes out mountain and tree shadows across the vanilla/LOD handoff: cloud shadows darken
-  only the ground actually under clouds and fade direct sun shadows per pixel beneath them.
+## [0.5.3] - 2026-11-24
+
+**Distant clouds, rain, snow, hail, lightning, unified mountain and cloud shadows, seamless ground and
+lakebed textures, and major opaque terrain GPU speedups.** 0.5.3 is the owner-played `0.5.3-dev.110`
+renumbered, played on AMD (RX 9070 XT) and NVIDIA (RTX 3060 Ti); only the two version stamps differ.
+The fast checks pass with 0 failures on game 1.22.0 and 1.22.7 (28,869 assertions). The development
+entries below record the detail of each step.
+
+**Game versions.** Declares Vintage Story 1.22.0, compiled against 1.22.7, briefly tested on 1.22.0, and
+intended for 1.22.5 and later.
+
+**New: Far Clouds and distant weather (rain, snow and hail).**
+- Volumetric clouds now extend past vanilla's sky out to the **Clouds** handle on the Thresholds scale (up
+  to 5,000 blocks), following each distant region's climate and rain fronts (with optional server-assisted
+  far climate).
+- One distance-ordered volumetric weather pass draws moving rain, snow and hail beneath storm clouds,
+  leaning downwind with sky wind, with organic feathered edges and a smooth handoff to vanilla's nearby
+  particles. Precipitation strengthens storm-cloud coverage, thickness and darkening.
+- Distant ground reacts to far weather: darkening under rain and lightening under snow and hail
+  (**Developer > Haze**, `.dlclouds wetground|snowground|hailground`).
+- Separate **Clouds** and **Rain** reach handles sit on the Thresholds scale; clouds can extend over
+  Farseer while falling precipitation stays masked over silhouettes.
+
+**New: Distant lightning and thunder.**
+- Thunderstorms flash out to the horizon wherever the game has warm, heavy rain, synchronized across
+  players. Flashes illuminate their cloud from inside and light the rain below.
+- Beyond vanilla's weather range, some strokes strike the ground as jagged branching bolts hidden behind
+  nearer hills and clouds, with a bright sphere where each bolt enters its cloud underside (for vanilla's
+  own bolts as well).
+- Delayed, distance-attenuated thunder plays using the game's own recordings; in the dark, lightning casts
+  faint sky glow and slope-facing, hill-shadowed ground glow across both vanilla and distant terrain.
+- Full switch and dial suite under **Developer > Lightning** (`.dlclouds lightning on|off|test`).
+
+**New: Unified cloud and mountain/terrain shadows.**
+- Projected cloud shadows, a cached 2048x2048 3D sun-space LOD shadow map (real 3D trees, cliffs and
+  buildings), and a pre-baked 1-tap 1024x1024 bare-earth Horizon Mountain Shadow Map (out to 2.56 km) now
+  run directly inside both cached LOD shaders and all seven vanilla world shaders (ground, topsoil, glass,
+  water, entities and block objects) using the same `min()` shadow rule — eliminating double-darkening and
+  seam steps.
+- When per-pixel cloud shadows are active, stepping into a localized vanilla rain shower no longer darkens
+  neighboring sunlit valleys or washes out distant mountain shadows.
+- **Shadow face contrast:** Inside both cloud shadows and mountain/terrain shadows, block tops stay brighter
+  than vertical walls with subtle north/south vs east/west separation so blocks keep their depth instead of
+  blending into a flat sheet. Sunlit surfaces are untouched, and vanilla and cached terrain use the exact
+  same formula across the seam (**Shadow face contrast** dial, 65% default, `.dlclouds shadowcontrast`).
+- **Distance haze** softens far valleys toward the horizon air colour from vanilla's edge outward, thinner
+  at high altitude (**Developer > Haze**).
+
+**Seamlessly matched ground textures, lakebeds and seam fog.**
+- Distant ground at the vanilla edge now wears the game's own textures at vanilla sharpness with matching
+  per-position alternates, sand/gravel rotations and mirrored grass tops; per-block speckle defaults off.
+- Submerged lakebeds and sea floors keep their textures and match vanilla's underwater light and depth
+  darkening (water clarity now defaults to 0, with a one-time reset of saved clarity).
+- Fixed cached water vanishing chunk-by-chunk at the handoff under rain or streaking through thin cloud,
+  and healed the vanilla-to-LOD water-murk junction.
+- **Seam fog** now sits behind clouds (hidden by clouds when viewed from above), takes the ground's cloud
+  and mountain shade (**Terrain shade** dial, 100% default), keeps temporal reprojection memory to stop
+  edge shimmer and slope striations, and costs roughly a third less via sparse half-ray tile marching.
+
+**Major rendering performance and GPU fixes.**
+- **Two-pass temporal HZB occlusion culling** replaces the fixed 512-block split so mountains and hills at
+  any distance cull hidden terrain behind them with same-frame disocclusion rescue and zero pop-in.
+- **Opaque LOD GPU optimizations (Waves 1 & 2):** packed opaque Z-prepass with post-Early-Z climate/tint
+  shading, outer-L0 foliage thinning, single-pass pure-solid L1+ shaders (`SolidDepthPrepass = false`) with
+  dead water code and unused varyings stripped, lean `VH_NO_SEAM` Outer-L0 tier with exact per-cell
+  mask/seam classification, 1-tap hardware bilinear lookups for water/climate/weather, a 64x64x64 3D
+  hardware value-noise LUT, and a dedicated lightweight `lodweatherresolve` upsampler with baked 3D rain
+  curtain volume.
+- **Fixed NVIDIA cached grass flicker:** snapped flat-face plane coordinates before fragment seasonal and
+  rainfall lookups (and 32-block chunk-Y ownership) to stop NVIDIA-only two-tone autumn grass shimmering.
+
+**Settings window and Developer tabs.**
+- **General** now arranges its 15 switches in three columns under short names, adding **Clouds**, **Rain**
+  and **Shadows** switches; presets (Performance, Balanced, Quality, Max) configure all three and Far Clouds
+  defaults on in a fresh install.
+- Refined the **Thresholds** distance bar with uniform font, box height and comma-formatted distances across
+  all handles, wider breathing room above and below the bar, and a true blue rain-drop icon.
+- Added a dedicated **Developer > Shadows** tab (`.dlconfig shadows`) for cloud and terrain shadow switches
+  and dials (including **Shadow face contrast**), removed the bottom status text dump from **Developer >
+  Clouds**, and shortened **Farseer look** to **Farseer**.
+- The terrain import notice now has a saved **Don't Show Again** option, and `.dlframe` posts a chat
+  completion notice when a capture finishes saving.
+
+## [0.5.3-dev.110] - 2026-11-24
+
+Private test checkpoints adding overhead sky-dome shadow face contrast across cloud and terrain shadows on
+both vanilla and cached terrain (`dev.109`, `4c9c387`, with a dedicated `Developer > Shadows` tab) and
+polishing the settings window (`dev.110`, `9901c7c`: wider threshold-bar spacing, uniform handle text and
+comma formatting, blue rain-drop icon bypassing Vintage Story's `SvgLoader` R/B swap, `Farseer` tab rename,
+and removal of the `Clouds` bottom status text dump). Owner-played and promoted to `0.5.3`.
+[Session 143](dev/sessions/SESSION_143.md)
+
+## [0.5.3-dev.108] - 2026-11-24
+
+Private test checkpoint fixing NVIDIA-only two-tone flickering shimmer on cached grass blocks (`ae5030b`):
+snapped flat-face plane coordinates before fragment seasonal/rainfall lookups and 32-block chunk-Y
+ownership. Owner-verified on NVIDIA RTX 3060 Ti. [Session 142](dev/sessions/SESSION_142.md)
+
+## [0.5.3-dev.107] - 2026-11-24
+
+Private test checkpoints (`dev.102`–`dev.107`, `45e1e85`) delivering Wave 2 opaque LOD GPU optimizations
+(`-26.5%` opaque LOD GPU time on top of Wave 1 on RX 9070 XT): single-pass pure-solid L1+, dead
+water/varying stripping, lean `VH_NO_SEAM` Outer-L0 tier with exact per-cell mask/seam classification,
+64x64x64 3D hardware value-noise LUT, and `.dlframe` chat completion notice.
+[Session 141](dev/sessions/SESSION_141.md)
 
 ## [0.5.3-dev.101] - 2026-11-23
 

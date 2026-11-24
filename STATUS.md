@@ -4,7 +4,7 @@
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
 **Status date:** `2026-11-24`
-**Mod version:** `0.5.3-dev.108` (`ae5030b`, [Session 142](dev/sessions/SESSION_142.md)), the latest private test build, verified and copy-installed in both profiles; owner-verified on NVIDIA RTX 3060 Ti. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
+**Mod version:** `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)), promoted from owner-played `0.5.3-dev.110` (`9901c7c`) with version stamps only, verified and copy-installed in both profiles, and pushed to `origin/main`.
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
@@ -15,23 +15,35 @@
 
 ## Current result
 
-**0.5.3-dev.108: NVIDIA cached grass seasonal-row flicker fix.** Single checkpoint in Session 142 (`ae5030b`),
-verified with 0 failures on `1.22.0` and `1.22.7` (`28,858` assertions), all 10 non-OIT terrain/water shaders compiled
-and linked cleanly in real headless OpenGL, copy-installed in both profiles, and owner-verified on NVIDIA RTX 3060 Ti
-("Excellent. That fixed it.", G414).
+**Release 0.5.3 (`v0.5.3`, promoted from owner-played `0.5.3-dev.110` `9901c7c`).** Verified with 0 failures on both
+`1.22.0` and `1.22.7` (`28,869` assertions), all 16 patched vanilla world shaders and 12 LOD terrain/water shaders
+compiled and linked cleanly in real OpenGL with 26 GPU shadow pixel checks passing, packaged on `1.22.7`
+(`dist/dodenslandscapes_0.5.3.zip`, 89 entries, no `.pdb`), copy-installed with SHA-256 verification in both local
+Mods profiles, tagged `v0.5.3`, and pushed to `origin`.
 
-- **Root cause:** moving packed climate/seasonal tinting into `lodsurfacecolor.fsh` (`dev.57`) introduced unsnapped
-  `floor(terrainPos)` and `floor(yLevel)`. On NVIDIA (G300), flat integer block tops interpolate slightly low, flipping
-  ~45–50% of flat meadow grass blocks pixel-by-pixel between adjacent `grasstint.png` seasonal rows (green vs rust-brown
-  in autumn), producing a two-tone shimmer confirmed via `.dltint leaves off`.
-- **Fix:** added `vhSnapPlane()` (`1/32` slack on horizontal faces so slabs stay intact) in `lodfragmentinputs.fsh`,
-  snapped rainfall height and face-aware seasonal coordinates in `lodsurfacecolor.fsh` (nearest-integer
-  `floor(coord + 0.5)` on vertical X/Z walls where float32 ULP at 512k+ exceeds `1/32`, G414), snapped `cellY` to
-  32-block chunk planes in `lodownershiptest.fsh`, and pinned all three in `TerrainSamplerChecks`.
+- **Shadow face contrast & `Developer > Shadows` (`dev.109`, `4c9c387`, decision 120, G415):** Added overhead
+  sky-dome top-vs-side and subtle N/S-vs-E/W face contrast inside cloud and mountain/terrain shadows identically across
+  cached LOD (`lodsurfacefinish.fsh`) and all patched vanilla world shaders (`VanillaShadowShaderPatcher.cs`), weighted
+  by shadow darkness so sunlit surfaces stay untouched, with a live **Shadow face contrast** dial (default `65%`,
+  `.dlclouds shadowcontrast`) on a dedicated **`Developer > Shadows`** sub-tab (`.dlconfig shadows`). Owner-verified
+  ("I just tested this new build and it looks great.").
+- **Settings scale spacing, blue rain icon, uniform text, and Developer tab cleanup (`dev.110`, `9901c7c`, G416):**
+  Expanded `ScaleHeight` (`170 -> 202` inside the 640-tall window) for 10-unit stems clear of the threshold bar and
+  4-unit lane gaps, fixed the yellow/gold rain drop icon by passing explicit RGBA color to `LoadSvgWithPadding`
+  (bypassing `SvgLoader`'s `color == null` R/B swap), normalized all threshold handle text to uniform 14pt / 20-tall
+  comma-formatted labels, shortened `Farseer look` to `Farseer`, and removed the bottom diagnostic status dump from
+  `Developer > Clouds`. Owner-verified ("Excellent. Looks great.").
 
-[Session 142](dev/sessions/SESSION_142.md) records the investigation, offline simulation, and verification.
+[Session 143](dev/sessions/SESSION_143.md) records `dev.109`, `dev.110`, and the `0.5.3` promotion.
 
 ## Previous checkpoints
+
+**0.5.3-dev.108: NVIDIA cached grass seasonal-row flicker fix (2026-11-24).** Single checkpoint in Session 142
+(`ae5030b`, `28,858` assertions, 0 failures on both games, copy-installed in both profiles; owner-verified on NVIDIA
+RTX 3060 Ti: "Excellent. That fixed it.", G414). Added `vhSnapPlane()` (`1/32` slack on horizontal faces) in
+`lodfragmentinputs.fsh`, snapped rainfall height and face-aware seasonal coordinates in `lodsurfacecolor.fsh`
+(`floor(coord + 0.5)` on vertical walls where float32 ULP at 512k+ exceeds `1/32`), and snapped `cellY` to 32-block
+planes in `lodownershiptest.fsh`. See [Session 142](dev/sessions/SESSION_142.md).
 
 **0.5.3-dev.107: Wave 2 opaque LOD terrain GPU optimization (`-26.5%` opaque GPU time on top of Wave 1, 2026-11-24).** Six
 checkpoints in Session 141 (`dev.102`–`dev.107`, `45e1e85`, `28,856` assertions, 0 failures on both games, copy-installed

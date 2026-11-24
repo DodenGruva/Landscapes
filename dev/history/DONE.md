@@ -2,6 +2,23 @@
 
 > Tier 3: append-only completion history moved out of `dev/TODO.md`. Released player-visible behavior also belongs in `CHANGELOG.md`.
 
+## 2026-11-24 — Shadow face contrast, Developer > Shadows tab, settings scale polish, and 0.5.3 release (0.5.3-dev.109–0.5.3)
+
+- Added overhead sky-dome shadow face contrast inside cloud and mountain/terrain shadows identically in cached LOD and
+  all patched vanilla world shaders (keeping block tops brighter than walls and subtly separating N/S from E/W walls,
+  sunlit surfaces untouched, terrain-shadow early-out guarded per G415, decision 120), with a live **Shadow face
+  contrast** dial (default `65%`, `.dlclouds shadowcontrast`) on a new **`Developer > Shadows`** sub-tab (`.dlconfig
+  shadows`) that separates shadow switches and dials from `Developer > Clouds` (`0.5.3-dev.109`, `4c9c387`; owner:
+  "it looks great").
+- Polished the settings window (`0.5.3-dev.110`, `9901c7c`; owner: "Excellent. Looks great."): expanded the General
+  threshold scale (`ScaleHeight` `170 -> 202` inside the 640-tall window) for 10-unit stems clear of the bar and 4-unit
+  lane gaps, fixed the yellow/gold rain drop icon by passing explicit RGBA color to `LoadSvgWithPadding` (G416),
+  normalized every threshold handle to uniform 14pt / 20-tall comma-formatted labels, shortened `Farseer look` to
+  `Farseer`, and removed the bottom diagnostic text wall from `Developer > Clouds`.
+- Promoted the owner-played `0.5.3-dev.110` to release **`0.5.3`** (version stamps only), verified on 1.22.0 and 1.22.7
+  (`28,869` assertions, 0 failures), packaged and copy-installed to both local Mods profiles, tagged `v0.5.3`, and
+  pushed. See [Session 143](../sessions/SESSION_143.md).
+
 ## 2026-11-24 — NVIDIA cached grass seasonal-row flicker fix (0.5.3-dev.108)
 
 - Fixed an NVIDIA-only two-tone "z-fighting" shimmer on cached grass blocks (confirmed in-game via `.dltint leaves off`),

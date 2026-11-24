@@ -4,7 +4,15 @@
 
 ## Start here
 
-Read [Session 141](sessions/SESSION_141.md) for **0.5.3-dev.107** (`45e1e85`), the latest local test build: Wave 2
+Read [Session 143](sessions/SESSION_143.md) for **Release 0.5.3** (promoted from owner-played **0.5.3-dev.110**
+`9901c7c`, tagged `v0.5.3` and pushed on 2026-11-24; fast checks `28,869` assertions, 0 failures on 1.22.0 and 1.22.7):
+adds overhead sky-dome shadow face contrast inside cloud and mountain/terrain shadows on both vanilla and cached
+terrain with a live dial on the new `Developer > Shadows` tab (`dev.109`, `4c9c387`, decision 120, G415) plus
+threshold-bar spacing, blue rain-drop icon (`LoadSvgWithPadding` explicit tint, G416), uniform handle text, shortened
+`Farseer` sub-tab, and removed `Clouds` status text (`dev.110`, `9901c7c`).
+Read [Session 142](sessions/SESSION_142.md) for **0.5.3-dev.108** (`ae5030b`): NVIDIA-only cached grass seasonal-row
+flicker fix (G414; owner-verified on RTX 3060 Ti: "Excellent. That fixed it.").
+Read [Session 141](sessions/SESSION_141.md) for **0.5.3-dev.107** (`45e1e85`): Wave 2
 opaque LOD GPU optimization (decisions 118–119, G411–G413). Skipped L1+ solid Z-prepass, stripped dead water code and
 unused varyings (`34 -> 19` floats on L1+), added the lean `VH_NO_SEAM` Outer-L0 tier with exact per-cell mask/seam
 classification, added a 64^3 `R8` 3D hardware value-noise LUT, and added a `.dlframe` chat completion notice. Cut
