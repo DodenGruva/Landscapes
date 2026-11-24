@@ -84,8 +84,10 @@ internal static class StormLightning
     internal readonly record struct Stroke(double Start, double X, double Z, double DirX, double DirZ,
         int Pulses, float Gap, float Step, float Radius, float Strength, ulong Seed, bool Bolt = false);
 
-    /// <summary>A lit spot in the cloud: world X and Z, how far it reaches and how bright it is.</summary>
-    internal readonly record struct Flash(double X, double Z, float Radius, float Light);
+    /// <summary>A lit spot in the cloud: world X and Z, how far it reaches and how bright it is.
+    /// <paramref name="Core"/> 1: a bolt leaves the cloud here, so our cloud pass adds a small hot core
+    /// at the cloud base over it (dev.97).</summary>
+    internal readonly record struct Flash(double X, double Z, float Radius, float Light, float Core = 0f);
 
     /// <summary>A bolt lit now: where it comes down, how bright, and the seed of its shape;
     /// <paramref name="GroundY"/> where it strikes when known (the game's own bolts), NaN otherwise.</summary>
@@ -577,7 +579,8 @@ internal static class StormLightning
             float light = CloudLight(stroke, now, k) * lightScale;
             if (light <= 0.002f) continue;
             (double x, double z) = PulseAt(stroke, k);
-            count = Keep(into, count, new Flash(x, z, stroke.Radius, light));
+            float core = stroke.Bolt && k == stroke.Pulses - 1 ? 1f : 0f;
+            count = Keep(into, count, new Flash(x, z, stroke.Radius, light, core));
         }
         return count;
     }

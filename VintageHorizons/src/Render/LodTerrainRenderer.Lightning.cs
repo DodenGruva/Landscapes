@@ -121,8 +121,9 @@ public partial class LodTerrainRenderer
     // Our own cloud pass (the ordered weather volume) lights flashes per pixel; while it draws, the
     // game's tile colour pass, which can only light whole 50-block tiles, is given none (dev.84).
     long orderedLightningMs = long.MinValue;
-    readonly Dictionary<int, (int Count, int Flashes, int Colour)> orderedFlashLocations = new();
+    readonly Dictionary<int, (int Count, int Flashes, int Colour, int Core)> orderedFlashLocations = new();
     readonly float[] orderedFlashes = new float[StormLightning.MaxFlashes * 4];
+    readonly float[] orderedFlashCores = new float[StormLightning.MaxFlashes];
 
     bool OrderedLightningDrawing => capi.ElapsedMilliseconds - orderedLightningMs < 250;
 
@@ -157,7 +158,8 @@ public partial class LodTerrainRenderer
         {
             at = (OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhFlashCount"),
                 OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhFlashes"),
-                OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhFlashColour"));
+                OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhFlashColour"),
+                OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhFlashCore"));
             orderedFlashLocations[id] = at;
         }
         orderedLightningMs = capi.ElapsedMilliseconds;
@@ -171,8 +173,10 @@ public partial class LodTerrainRenderer
             orderedFlashes[4 * i + 1] = (float)(flash.Z - camera.Z);
             orderedFlashes[4 * i + 2] = flash.Radius;
             orderedFlashes[4 * i + 3] = flash.Light;
+            orderedFlashCores[i] = flash.Core;
         }
         if (at.Flashes >= 0) OpenTK.Graphics.OpenGL4.GL.Uniform4(at.Flashes, count, orderedFlashes);
+        if (at.Core >= 0) OpenTK.Graphics.OpenGL4.GL.Uniform1(at.Core, count, orderedFlashCores);
         var colour = CloudLightningShaderPatcher.FlashColour;
         if (at.Colour >= 0) OpenTK.Graphics.OpenGL4.GL.Uniform3(at.Colour, colour.R, colour.G, colour.B);
     }

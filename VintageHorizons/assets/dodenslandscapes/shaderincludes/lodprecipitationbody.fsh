@@ -20,6 +20,17 @@ uniform vec3 vhFlashColour;
 // sits a little below that level and whose top can rise 500 blocks above it (dev.89).
 const float vhFlashHeight = 120.0;
 
+// A bolt's flash (dev.97; owner: the bolt should leave the cloud from its brightest part, "a very
+// bright immediate circle of light on the underside of the cloud that radiates out from the origin of
+// the bolt"; "more of a sphere too, in order to spread voluminously through the cloud"): 1 adds a
+// bright ball of light centred where the bolt enters the cloud, at the cloud level over its top,
+// fading outward in every direction and lit past the glow's cap. Its lower half is the bright circle
+// on the underside; the rest spreads up through the cloud. The wide glow alone peaked wherever the
+// lit cloud was thickest, a little to one side of the bolt.
+uniform float vhFlashCore[8];
+const float vhBoltCoreRadius = 0.5;   // in flash radii
+const float vhBoltCoreBright = 1.5;
+
 // One flash's light at a distance, r2 the squared distance in flash radii: a bright core, and a
 // glow that fades gently through the whole cloud the flash is in: about a ninth of the centre's light
 // three radii away, a twentieth at five, gone by eight (dev.89; owner: "the entire cloud in which the lightning
@@ -38,14 +49,22 @@ float flashShape(float r2)
 vec3 flashLight(vec3 point)
 {
     float lit = 0.0;
+    float core = 0.0;
     float above = point.y + cameraY - (cloudLevel + vhFlashHeight);
+    float overTop = point.y + cameraY - cloudLevel;
     for (int i = 0; i < vhFlashCount; i++)
     {
         vec4 f = vhFlashes[i];
         vec3 d = vec3(point.x - f.x, above / 1.4, point.z - f.y) / max(f.z, 1.0);
         lit += f.w * flashShape(dot(d, d));
+        if (vhFlashCore[i] > 0.0)
+        {
+            vec3 e = vec3(point.x - f.x, overTop, point.z - f.y) / max(f.z * vhBoltCoreRadius, 1.0);
+            float q = max(0.0, 1.0 - dot(e, e));
+            core += f.w * vhFlashCore[i] * q * q;
+        }
     }
-    return vhFlashColour * min(lit, 2.0);
+    return vhFlashColour * (min(lit, 2.0) + min(core * vhBoltCoreBright, 2.0));
 }
 
 // Under the cloud, rain catches the flash by how far it is across from it.

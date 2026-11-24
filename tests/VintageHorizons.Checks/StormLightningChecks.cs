@@ -411,6 +411,33 @@ public static class StormLightningChecks
         c.Eq(StormLightning.PulseLight(stroke, stroke.Start + 0.02, 0), StormLightning.CloudLight(stroke, stroke.Start + 0.02, 0),
             "earlier pulses are unchanged");
 
+        // dev.97: the bolt leaves the cloud from its brightest part, a hot core over the bolt's top.
+        var lit = new StormLightning.Flash[StormLightning.MaxFlashes];
+        var litBolts = new StormLightning.BoltFlash[StormLightning.MaxBolts];
+        var bolting = new StormLightning.Stroke(10, 0, 0, 1, 0, 4, 0.05f, 50, 100, 1f, 7, Bolt: true);
+        double dropped = bolting.Start + 3 * bolting.Gap + 0.1;
+        int litCount = StormLightning.Collect([], [bolting], dropped, 1, 512, StormLightning.Look.Default, 1f,
+            (_, _, _) => false, lit, litBolts, out int litBoltCount);
+        (double topX, double topZ) = StormLightning.BoltAt(bolting);
+        var cores = lit.Take(litCount).Where(f => f.Core > 0f).ToList();
+        c.True(litBoltCount == 1 && cores.Count == 1 && cores[0].X == topX && cores[0].Z == topZ,
+            "only the flash the bolt hangs from carries the hot core, right over the bolt's top");
+        litCount = StormLightning.Collect([], [bolting with { Bolt = false }], dropped - 0.08, 1, 512,
+            StormLightning.Look.Default, 1f, (_, _, _) => false, lit, litBolts, out _);
+        c.True(litCount > 0 && lit.Take(litCount).All(f => f.Core == 0f), "a stroke without a bolt has no core");
+        string cloudBody = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets",
+            "dodenslandscapes", "shaderincludes", "lodprecipitationbody.fsh"));
+        c.True(cloudBody.Contains($"uniform float vhFlashCore[{StormLightning.MaxFlashes}];", StringComparison.Ordinal)
+                && cloudBody.Contains("vec3 e = vec3(point.x - f.x, overTop, point.z - f.y) / max(f.z * vhBoltCoreRadius, 1.0);",
+                    StringComparison.Ordinal)
+                && cloudBody.Contains("float overTop = point.y + cameraY - cloudLevel;", StringComparison.Ordinal)
+                && cloudBody.Contains("(min(lit, 2.0) + min(core * vhBoltCoreBright, 2.0))", StringComparison.Ordinal),
+            "the cloud pass adds a bright ball of light where the bolt enters the cloud, past the glow's cap (owner)");
+        string lightningSource = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
+            "LodTerrainRenderer.Lightning.cs"));
+        c.True(lightningSource.Contains("GL.Uniform1(at.Core, count, orderedFlashCores);", StringComparison.Ordinal),
+            "and is given which flashes carry it");
+
         var path = new List<StormLightning.BoltSegment>();
         StormLightning.BoltPath(stroke.Seed, 1000, 2000, 192, 110, path);
         var again = new List<StormLightning.BoltSegment>();
