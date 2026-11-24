@@ -7518,6 +7518,11 @@ public partial class LodTerrainRenderer : IRenderer
         target.Uniform("bandSinkBlocks", Math.Max(0, BandSinkVoxels) / 16f);
     }
 
+    int lastOpaqueCutoutBatches;
+    int lastOpaqueSolidBatches;
+    int lastOpaqueCutoutCommands;
+    int lastOpaqueSolidCommands;
+
     bool IssuePackedPrepassAndColor(
         LodGpuIndirectDrawer drawer,
         LodGpuIndirectBuilder builder,
@@ -7527,7 +7532,12 @@ public partial class LodTerrainRenderer : IRenderer
         bool applyCutoutUniforms,
         bool applySolidUniforms,
         string prepassSpanName,
-        string colorSpanName)
+        string colorSpanName,
+        string? prepassCutoutSpanName = null,
+        string? prepassSolidSpanName = null,
+        string? colorCutoutSpanName = null,
+        string? colorSolidSpanName = null,
+        bool recordBatchSplit = false)
     {
         bool useSolid = builder.Packed && packedSolidShaderOk && packedSolidProg != null
             && !MaskDebugPaint && !BandDebugPaint;
@@ -7535,11 +7545,32 @@ public partial class LodTerrainRenderer : IRenderer
 
         bool hasCutout = false;
         bool hasSolid = false;
+        int cutoutBatches = 0;
+        int solidBatches = 0;
+        int cutoutCommands = 0;
+        int solidCommands = 0;
         var batches = builder.Batches;
         for (int i = 0; i < batches.Count; i++)
         {
-            if (useSolid && batches[i].PureSolid) hasSolid = true;
-            else hasCutout = true;
+            if (useSolid && batches[i].PureSolid)
+            {
+                hasSolid = true;
+                solidBatches++;
+                solidCommands += batches[i].CommandCount;
+            }
+            else
+            {
+                hasCutout = true;
+                cutoutBatches++;
+                cutoutCommands += batches[i].CommandCount;
+            }
+        }
+        if (recordBatchSplit)
+        {
+            lastOpaqueCutoutBatches = cutoutBatches;
+            lastOpaqueSolidBatches = solidBatches;
+            lastOpaqueCutoutCommands = cutoutCommands;
+            lastOpaqueSolidCommands = solidCommands;
         }
 
         int prevDepthFunc = 0;
@@ -7565,34 +7596,48 @@ public partial class LodTerrainRenderer : IRenderer
 
                     if (hasCutout || !useSolidDepth)
                     {
-                        packedDepthProg!.Use();
-                        activeProg = packedDepthProg;
-                        ApplyPackedDepthUniforms(packedDepthProg, viewDistance);
-                        for (int i = 0; i < batches.Count; i++)
+                        var cutoutPreSpan = prepassCutoutSpanName != null
+                            ? LodFrameCapture.BeginGpu(prepassCutoutSpanName)
+                            : default;
+                        try
                         {
-                            LodGpuDrawBatch batch = batches[i];
-                            if (useSolidDepth && batch.PureSolid) continue;
-                            if (!drawer.IssueBatch(batch, "a depth pre-pass multi-draw was refused"))
-                                return false;
+                            packedDepthProg!.Use();
+                            activeProg = packedDepthProg;
+                            ApplyPackedDepthUniforms(packedDepthProg, viewDistance);
+                            for (int i = 0; i < batches.Count; i++)
+                            {
+                                LodGpuDrawBatch batch = batches[i];
+                                if (useSolidDepth && batch.PureSolid) continue;
+                                if (!drawer.IssueBatch(batch, "a depth pre-pass multi-draw was refused"))
+                                    return false;
+                            }
+                            packedDepthProg.Stop();
+                            activeProg = null;
                         }
-                        packedDepthProg.Stop();
-                        activeProg = null;
+                        finally { cutoutPreSpan.End(); }
                     }
 
                     if (hasSolid && useSolidDepth)
                     {
-                        packedSolidDepthProg!.Use();
-                        activeProg = packedSolidDepthProg;
-                        ApplyPackedSolidDepthUniforms(packedSolidDepthProg);
-                        for (int i = 0; i < batches.Count; i++)
+                        var solidPreSpan = prepassSolidSpanName != null
+                            ? LodFrameCapture.BeginGpu(prepassSolidSpanName)
+                            : default;
+                        try
                         {
-                            LodGpuDrawBatch batch = batches[i];
-                            if (!batch.PureSolid) continue;
-                            if (!drawer.IssueBatch(batch, "a pure-solid depth pre-pass multi-draw was refused"))
-                                return false;
+                            packedSolidDepthProg!.Use();
+                            activeProg = packedSolidDepthProg;
+                            ApplyPackedSolidDepthUniforms(packedSolidDepthProg);
+                            for (int i = 0; i < batches.Count; i++)
+                            {
+                                LodGpuDrawBatch batch = batches[i];
+                                if (!batch.PureSolid) continue;
+                                if (!drawer.IssueBatch(batch, "a pure-solid depth pre-pass multi-draw was refused"))
+                                    return false;
+                            }
+                            packedSolidDepthProg.Stop();
+                            activeProg = null;
                         }
-                        packedSolidDepthProg.Stop();
-                        activeProg = null;
+                        finally { solidPreSpan.End(); }
                     }
                 }
                 finally { preSpan.End(); }
@@ -7608,53 +7653,67 @@ public partial class LodTerrainRenderer : IRenderer
             {
                 if (hasCutout)
                 {
-                    drawProgram.Use();
-                    activeProg = drawProgram;
-                    if (applyCutoutUniforms)
+                    var cutoutColorSpan = colorCutoutSpanName != null
+                        ? LodFrameCapture.BeginGpu(colorCutoutSpanName)
+                        : default;
+                    try
                     {
-                        ApplyFrameUniforms(drawProgram, viewDistance);
+                        drawProgram.Use();
+                        activeProg = drawProgram;
+                        if (applyCutoutUniforms)
+                        {
+                            ApplyFrameUniforms(drawProgram, viewDistance);
+                        }
+                        else
+                        {
+                            RebindOwnSamplers(drawProgram);
+                            RestoreUseOverwrittenUniforms(drawProgram, viewDistance);
+                            if (ReferenceEquals(drawProgram, packedProg))
+                                drawProgram.Uniform("vhClimateLinear", linearBound ? 1 : 0);
+                        }
+                        for (int i = 0; i < batches.Count; i++)
+                        {
+                            LodGpuDrawBatch batch = batches[i];
+                            if (useSolid && batch.PureSolid) continue;
+                            if (!drawer.IssueBatch(batch, "a multi-draw was refused"))
+                                return false;
+                        }
+                        drawProgram.Stop();
+                        activeProg = null;
                     }
-                    else
-                    {
-                        RebindOwnSamplers(drawProgram);
-                        RestoreUseOverwrittenUniforms(drawProgram, viewDistance);
-                        if (ReferenceEquals(drawProgram, packedProg))
-                            drawProgram.Uniform("vhClimateLinear", linearBound ? 1 : 0);
-                    }
-                    for (int i = 0; i < batches.Count; i++)
-                    {
-                        LodGpuDrawBatch batch = batches[i];
-                        if (useSolid && batch.PureSolid) continue;
-                        if (!drawer.IssueBatch(batch, "a multi-draw was refused"))
-                            return false;
-                    }
-                    drawProgram.Stop();
-                    activeProg = null;
+                    finally { cutoutColorSpan.End(); }
                 }
 
                 if (hasSolid)
                 {
-                    packedSolidProg!.Use();
-                    activeProg = packedSolidProg;
-                    if (applySolidUniforms)
+                    var solidColorSpan = colorSolidSpanName != null
+                        ? LodFrameCapture.BeginGpu(colorSolidSpanName)
+                        : default;
+                    try
                     {
-                        ApplyFrameUniforms(packedSolidProg, viewDistance);
+                        packedSolidProg!.Use();
+                        activeProg = packedSolidProg;
+                        if (applySolidUniforms)
+                        {
+                            ApplyFrameUniforms(packedSolidProg, viewDistance);
+                        }
+                        else
+                        {
+                            RebindOwnSamplers(packedSolidProg);
+                            RestoreUseOverwrittenUniforms(packedSolidProg, viewDistance);
+                            packedSolidProg.Uniform("vhClimateLinear", linearBound ? 1 : 0);
+                        }
+                        for (int i = 0; i < batches.Count; i++)
+                        {
+                            LodGpuDrawBatch batch = batches[i];
+                            if (!batch.PureSolid) continue;
+                            if (!drawer.IssueBatch(batch, "a pure-solid multi-draw was refused"))
+                                return false;
+                        }
+                        packedSolidProg.Stop();
+                        activeProg = null;
                     }
-                    else
-                    {
-                        RebindOwnSamplers(packedSolidProg);
-                        RestoreUseOverwrittenUniforms(packedSolidProg, viewDistance);
-                        packedSolidProg.Uniform("vhClimateLinear", linearBound ? 1 : 0);
-                    }
-                    for (int i = 0; i < batches.Count; i++)
-                    {
-                        LodGpuDrawBatch batch = batches[i];
-                        if (!batch.PureSolid) continue;
-                        if (!drawer.IssueBatch(batch, "a pure-solid multi-draw was refused"))
-                            return false;
-                    }
-                    packedSolidProg.Stop();
-                    activeProg = null;
+                    finally { solidColorSpan.End(); }
                 }
             }
             finally
@@ -7756,7 +7815,12 @@ public partial class LodTerrainRenderer : IRenderer
                     applyCutoutUniforms: true,
                     applySolidUniforms: true,
                     prepassSpanName: "vh:opaque pass1 prepass",
-                    colorSpanName: "vh:opaque pass1 color"),
+                    colorSpanName: "vh:opaque pass1 color",
+                    prepassCutoutSpanName: "vh:opaque pass1 prepass cutout",
+                    prepassSolidSpanName: "vh:opaque pass1 prepass solid",
+                    colorCutoutSpanName: "vh:opaque pass1 color cutout",
+                    colorSolidSpanName: "vh:opaque pass1 color solid",
+                    recordBatchSplit: true),
                 buildDepthPyramid: () =>
                 {
                     var span = LodFrameCapture.BeginGpu("vh:opaque hzb build");
@@ -7774,7 +7838,9 @@ public partial class LodTerrainRenderer : IRenderer
                     applyCutoutUniforms: false,
                     applySolidUniforms: false,
                     prepassSpanName: "vh:opaque pass2 prepass",
-                    colorSpanName: "vh:opaque pass2 color"));
+                    colorSpanName: "vh:opaque pass2 color",
+                    colorCutoutSpanName: "vh:opaque pass2 color cutout",
+                    colorSolidSpanName: "vh:opaque pass2 color solid"));
         }
         catch (Exception e)
         {
@@ -7974,11 +8040,31 @@ public partial class LodTerrainRenderer : IRenderer
                 : cullBucket == LodGpuCullBucket.SplitNear
                     ? "vh:opaque near prepass"
                     : "vh:opaque prepass";
+            string prepassCutoutSpan = cullBucket == LodGpuCullBucket.SplitFar
+                ? "vh:opaque far prepass cutout"
+                : cullBucket == LodGpuCullBucket.SplitNear
+                    ? "vh:opaque near prepass cutout"
+                    : "vh:opaque prepass cutout";
+            string prepassSolidSpan = cullBucket == LodGpuCullBucket.SplitFar
+                ? "vh:opaque far prepass solid"
+                : cullBucket == LodGpuCullBucket.SplitNear
+                    ? "vh:opaque near prepass solid"
+                    : "vh:opaque prepass solid";
             string colorSpan = cullBucket == LodGpuCullBucket.SplitFar
                 ? "vh:opaque far color"
                 : cullBucket == LodGpuCullBucket.SplitNear
                     ? "vh:opaque near color"
                     : "vh:opaque color";
+            string colorCutoutSpan = cullBucket == LodGpuCullBucket.SplitFar
+                ? "vh:opaque far color cutout"
+                : cullBucket == LodGpuCullBucket.SplitNear
+                    ? "vh:opaque near color cutout"
+                    : "vh:opaque color cutout";
+            string colorSolidSpan = cullBucket == LodGpuCullBucket.SplitFar
+                ? "vh:opaque far color solid"
+                : cullBucket == LodGpuCullBucket.SplitNear
+                    ? "vh:opaque near color solid"
+                    : "vh:opaque color solid";
             drew = drawer.DrawCustom(
                 builder,
                 BuildCullRequest(cullBucket),
@@ -7988,7 +8074,12 @@ public partial class LodTerrainRenderer : IRenderer
                     applyCutoutUniforms: applyFrameUniforms,
                     applySolidUniforms: applyFrameUniforms,
                     prepassSpanName: prepassSpan,
-                    colorSpanName: colorSpan));
+                    colorSpanName: colorSpan,
+                    prepassCutoutSpanName: prepassCutoutSpan,
+                    prepassSolidSpanName: prepassSolidSpan,
+                    colorCutoutSpanName: colorCutoutSpan,
+                    colorSolidSpanName: colorSolidSpan,
+                    recordBatchSplit: cullBucket != LodGpuCullBucket.SplitFar));
         }
         catch (Exception e)
         {
@@ -9869,10 +9960,16 @@ public partial class LodTerrainRenderer : IRenderer
 
         report.AppendLine();
         report.Append("picture: ").Append(DescribeLateDepthPyramid());
+        if (lastOpaqueCutoutBatches > 0 || lastOpaqueSolidBatches > 0)
+        {
+            report.AppendLine();
+            report.Append($"opaque batches (last frame): {lastOpaqueCutoutBatches} cutout ({lastOpaqueCutoutCommands} cmds), "
+                + $"{lastOpaqueSolidBatches} solid ({lastOpaqueSolidCommands} cmds)");
+        }
 
         report.AppendLine();
         report.Append("actual live commands: ")
-            .Append(cullPass?.DescribeLiveTelemetry()
+            .Append(cullPass?.DescribeLiveTelemetry(TwoPassHzbEnabled && cullPass.TwoPassAvailable)
                 ?? "the live cull pass has not been created");
 
         string byDistance = DescribeDepthPyramidByDistance();

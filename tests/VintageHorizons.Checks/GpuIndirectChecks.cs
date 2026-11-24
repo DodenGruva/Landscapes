@@ -174,6 +174,9 @@ public static class GpuIndirectChecks
             "the ridge result remains attributable by distance");
         c.True(report.Contains("30.0% background", StringComparison.Ordinal),
             "each distance band exposes how often sky overlap defeated rejection");
+        string rescueReport = statistics.Describe("pass 2 rescue cull", includeSurviving: true);
+        c.True(rescueReport.Contains("rescued 4/10 commands (40.0%), 250/1000 indices", StringComparison.Ordinal),
+            "two-pass rescue telemetry explicitly reports surviving Pass 2 commands and indices");
         statistics.Reset();
         c.Eq(0L, statistics.Samples,
             "a preset change starts a clean live-command interval");

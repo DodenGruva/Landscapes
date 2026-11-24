@@ -125,7 +125,7 @@ internal sealed class LodGpuCullStatistics
         Array.Clear(bandUndecided);
     }
 
-    public string Describe(string label)
+    public string Describe(string label, bool includeSurviving = false)
     {
         if (Samples == 0) return label + ": awaiting an asynchronous live-command sample";
 
@@ -135,6 +135,14 @@ internal sealed class LodGpuCullStatistics
             .Append(" commands zeroed (").Append(Percent(CulledCommands, TestedCommands)).Append("), ");
         report.Append(CulledIndices).Append('/').Append(TestedIndices)
             .Append(" triangle indices removed (").Append(Percent(CulledIndices, TestedIndices)).Append(')');
+        if (includeSurviving)
+        {
+            ulong rescuedCommands = TestedCommands >= CulledCommands ? TestedCommands - CulledCommands : 0;
+            ulong rescuedIndices = TestedIndices >= CulledIndices ? TestedIndices - CulledIndices : 0;
+            report.Append(", rescued ").Append(rescuedCommands).Append('/').Append(TestedCommands)
+                .Append(" commands (").Append(Percent(rescuedCommands, TestedCommands)).Append("), ")
+                .Append(rescuedIndices).Append('/').Append(TestedIndices).Append(" indices");
+        }
         report.Append("; verdicts background ").Append(Percent(BackgroundVerdicts, TestedCommands));
         ulong undecided = FailedOpenVerdicts + NearPlaneVerdicts
             + OffScreenVerdicts + DegenerateVerdicts;

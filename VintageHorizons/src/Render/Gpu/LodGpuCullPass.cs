@@ -537,7 +537,7 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
         foreach (LodGpuCullStatistics statistics in telemetryStatistics) statistics.Reset();
     }
 
-    public string DescribeLiveTelemetry()
+    public string DescribeLiveTelemetry(bool twoPass = false)
     {
         if (telemetryDisabled) return "live command counters unavailable";
         var reports = new List<string>();
@@ -546,10 +546,11 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
                 .Describe("ordinary live cull"));
         if (telemetryStatistics[(int)LodGpuCullBucket.SplitNear].Samples > 0)
             reports.Add(telemetryStatistics[(int)LodGpuCullBucket.SplitNear]
-                .Describe("split near live cull"));
+                .Describe(twoPass ? "pass 1 temporal cull" : "split near live cull"));
         if (telemetryStatistics[(int)LodGpuCullBucket.SplitFar].Samples > 0)
             reports.Add(telemetryStatistics[(int)LodGpuCullBucket.SplitFar]
-                .Describe("split far live cull"));
+                .Describe(twoPass ? "pass 2 rescue cull" : "split far live cull",
+                    includeSurviving: twoPass));
         return reports.Count > 0
             ? string.Join(Environment.NewLine, reports)
             : "live command counters awaiting their first asynchronous sample";
