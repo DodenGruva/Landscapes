@@ -392,6 +392,25 @@ public static class StormLightningChecks
             "a bolt ends inside the stroke's look-back window");
         c.Eq(0f, StormLightning.BoltLight(stroke with { Bolt = false }, fall + 0.025), "a stroke without a bolt has none");
 
+        // dev.96: the cloud the bolt hangs from stays lit while the bolt shows, and goes with it.
+        int last = stroke.Pulses - 1;
+        double pulseEnd = fall + StormLightning.PulseSeconds(stroke, last);
+        bool litThroughout = true;
+        for (double t = fall + 0.02; t < fall + StormLightning.BoltSeconds - 0.02; t += 0.01)
+            if (StormLightning.BoltLight(stroke, t) > 0f && StormLightning.CloudLight(stroke, t, last) <= 0f)
+                litThroughout = false;
+        c.True(litThroughout, "the cloud stays lit for as long as its bolt shows");
+        c.True(StormLightning.CloudLight(stroke, pulseEnd + 0.05, last) > 0.1f * stroke.Strength,
+            "and well past the end of the last pulse");
+        c.Eq(0f, StormLightning.CloudLight(stroke, fall + StormLightning.BoltSeconds + 0.01, last),
+            "dark once the bolt is gone");
+        c.Eq(0f, StormLightning.CloudLight(stroke with { Bolt = false }, pulseEnd + 0.05, last),
+            "a stroke without a bolt still goes dark with its last pulse");
+        c.True(Enumerable.Range(0, 40).All(i => StormLightning.CloudLight(stroke, fall + i * 0.01, last)
+            <= stroke.Strength + 1e-5f), "never brighter than a pulse at its peak");
+        c.Eq(StormLightning.PulseLight(stroke, stroke.Start + 0.02, 0), StormLightning.CloudLight(stroke, stroke.Start + 0.02, 0),
+            "earlier pulses are unchanged");
+
         var path = new List<StormLightning.BoltSegment>();
         StormLightning.BoltPath(stroke.Seed, 1000, 2000, 192, 110, path);
         var again = new List<StormLightning.BoltSegment>();

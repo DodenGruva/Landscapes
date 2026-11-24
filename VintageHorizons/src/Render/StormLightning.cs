@@ -556,11 +556,25 @@ internal static class StormLightning
         }
     }
 
+    /// <summary>
+    /// The light a stroke's last pulse gives the cloud (dev.96; owner: the cloud went black while its
+    /// bolt still showed). With a bolt, the pulse's 0.06-0.16 s flicker ends long before the bolt's
+    /// 0.38 s, so the cloud the bolt hangs from is lit by the bolt itself until it goes, following its
+    /// return strokes. The square root keeps the cloud visible as long as the bolt is; it never
+    /// lights the cloud more than the pulse does at its peak.
+    /// </summary>
+    internal static float CloudLight(in Stroke stroke, double now, int k)
+    {
+        float light = PulseLight(stroke, now, k);
+        if (!stroke.Bolt || k != stroke.Pulses - 1) return light;
+        return Math.Max(light, stroke.Strength * MathF.Sqrt(BoltLight(stroke, now)));
+    }
+
     static int AddPulses(in Stroke stroke, double now, float lightScale, Span<Flash> into, int count)
     {
         for (int k = 0; k < stroke.Pulses; k++)
         {
-            float light = PulseLight(stroke, now, k) * lightScale;
+            float light = CloudLight(stroke, now, k) * lightScale;
             if (light <= 0.002f) continue;
             (double x, double z) = PulseAt(stroke, k);
             count = Keep(into, count, new Flash(x, z, stroke.Radius, light));
