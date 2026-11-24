@@ -58,6 +58,11 @@ void main()
 #ifdef VH_PURE_SOLID
     int ownershipBand = 0;
     float bandWeight = 0.0;
+#elif defined(VH_PREPASSED)
+    // Ownership, near/far handoff, and stand-in quarters were already enforced by
+    // lodterrainpackeddepth under GL_LESS; omitting every discard here unlocks hardware
+    // Early-Z under GL_EQUAL while keeping bandWeight computation intact below.
+    int ownershipBand = int(vertexColor.a * 255.0 + 0.5) / TINT_SLOTS;
 #else
 #include lodownershiptest.fsh
 #endif
@@ -87,6 +92,7 @@ void main()
     {
         shade = vhFaceAxis >= 5 ? 0.82 : 1.0;
         vec2 vhSheetUv = vhFaceAxis >= 5 ? fract(vhPlaneUv) : vhPlaneUv;
+#ifndef VH_PREPASSED
         // Nearly edge-on a flat top's cut-outs blur into a solid bar across the tree. How much of
         // the sheet faces the camera is the ratio of its two footprints on screen, and the top
         // dissolves between 30 and 14 degrees, in a pattern the anti-aliasing smooths over.
@@ -116,6 +122,7 @@ void main()
                 if (vhCornerSq > 1.0 - 0.6 * vhRagged * min(vhCorner.x, vhCorner.y)) discard;
             }
         }
+#endif
         vec4 vhSheet = vhBlockSlot >= 0
             ? texelFetch(blockTable, ivec2(vhBlockSlot, 0), 0)
             : vec4(0.0);
@@ -141,10 +148,12 @@ void main()
                 }
             }
 
+#ifndef VH_PREPASSED
             // Mips average thin stems with the clear pixels around them, so a fixed test would
             // lose the plant with distance. The test falls with them to keep it standing.
             float vhCoverage = max(vhFoliage.a, vhCob.a);
             if (vhCoverage < mix(0.5, 0.12, vhSheetLod / 3.0)) discard;
+#endif
 
             if (vhFaceAxis >= 5) vhMeanRow = texelFetch(blockTable, ivec2(vhBlockSlot, 2), 0);
 

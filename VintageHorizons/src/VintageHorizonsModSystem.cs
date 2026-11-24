@@ -5703,19 +5703,61 @@ public partial class VintageHorizonsModSystem : ModSystem
             });
 
         capi.ChatCommands.Create("dlprepass")
-            .WithDescription("Run the depth-only pre-pass before packed opaque LOD terrain shading so dense foliage shades at 1x overdraw. On by default and not saved.")
-            .WithArgs(capi.ChatCommands.Parsers.OptionalBool("on"))
+            .WithDescription("Opaque depth pre-pass controls (session-only): `.dlprepass [on|off]`, `.dlprepass solid [on|off]` (L1+ solid pre-pass), `.dlprepass nodiscard [on|off]` (zero-discard L0 GL_EQUAL pass).")
+            .WithArgs(
+                capi.ChatCommands.Parsers.OptionalWord("mode"),
+                capi.ChatCommands.Parsers.OptionalWord("value"))
             .HandleWith(args =>
             {
                 if (renderer == null)
                     return TextCommandResult.Success("[Landscapes] the distant-terrain renderer did not start; the client log says why.");
-                if (args.Parsers[0].IsMissing)
-                    return TextCommandResult.Success(
-                        $"[Landscapes] opaque depth pre-pass {(renderer.OpaqueDepthPrepass ? "on" : "off")} (on by default, not saved).");
 
-                renderer.OpaqueDepthPrepass = (bool)args[0];
-                return TextCommandResult.Success(
-                    $"[Landscapes] opaque depth pre-pass {(renderer.OpaqueDepthPrepass ? "on" : "off")} (on by default, not saved). Applies on the next frame.");
+                string Status() =>
+                    $"[Landscapes] opaque depth pre-pass {(renderer.OpaqueDepthPrepass ? "on" : "off")}, "
+                    + $"solid {(renderer.SolidDepthPrepass ? "on" : "off")}, "
+                    + $"nodiscard {(renderer.PrepassedNoDiscard ? "on" : "off")} (session-only).";
+
+                if (args.Parsers[0].IsMissing)
+                    return TextCommandResult.Success(Status());
+
+                static bool TryParseToggle(string word, out bool enabled)
+                {
+                    switch (word)
+                    {
+                        case "on":
+                        case "true":
+                        case "1":
+                            enabled = true;
+                            return true;
+                        case "off":
+                        case "false":
+                        case "0":
+                            enabled = false;
+                            return true;
+                        default:
+                            enabled = false;
+                            return false;
+                    }
+                }
+
+                string word = ((string)args[0]).ToLowerInvariant();
+                if (word == "solid" || word == "nodiscard")
+                {
+                    if (args.Parsers[1].IsMissing)
+                        return TextCommandResult.Success(Status());
+                    string val = ((string)args[1]).ToLowerInvariant();
+                    if (!TryParseToggle(val, out bool flag))
+                        return TextCommandResult.Error($"[Landscapes] use: .dlprepass {word} on | off");
+                    if (word == "solid") renderer.SolidDepthPrepass = flag;
+                    else renderer.PrepassedNoDiscard = flag;
+                    return TextCommandResult.Success(Status() + " Applies on the next frame.");
+                }
+
+                if (!TryParseToggle(word, out bool master))
+                    return TextCommandResult.Error("[Landscapes] use: .dlprepass [on|off] | solid [on|off] | nodiscard [on|off]");
+
+                renderer.OpaqueDepthPrepass = master;
+                return TextCommandResult.Success(Status() + " Applies on the next frame.");
             });
 
         // The one switch that makes this phase's gate answerable by looking: with it off,
