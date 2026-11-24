@@ -241,6 +241,8 @@ public partial class LodTerrainRenderer
     internal float SilhouetteFogBillowSizeBlocks = LodSilhouetteFogVolume.DefaultBillowSizeBlocks;
     internal float SilhouetteFogDriftSpeed = LodSilhouetteFogVolume.DefaultDriftSpeed;
     internal float SilhouetteFogLayerDetail = LodSilhouetteFogVolume.DefaultLayerDetail;
+    /// <summary>The Terrain shade dial (dev.100): how much of the ground's cloud and mountain shade the fog takes.</summary>
+    internal float SilhouetteFogTerrainShade = LodSilhouetteFogVolume.DefaultTerrainShade;
     internal float SilhouetteFogEdgeSoftness = LodSilhouetteFogVolume.DefaultEdgeSoftness;
     internal float SilhouetteFogStripHeightBlocks = LodSilhouetteFogVolume.DefaultStripHeightBlocks;
     internal float SilhouetteFogFadeSeconds = LodSilhouetteFogVolume.DefaultFadeSeconds;
@@ -258,6 +260,50 @@ public partial class LodTerrainRenderer
 
     /// <summary>The colour the seam fog was last drawn in, for `.dlfog stats`.</summary>
     internal Vec4f SilhouetteFogColour => silhouetteFogColour;
+
+    /// <summary>
+    /// The seam fog's share of the ground's shade (dev.100; owner: "naturally lit and shaded like
+    /// normal terrain"): the same cloud shadow projection, cloud shadow depth, local weather, horizon
+    /// mountain shadow map and steady ramp cached terrain is given in its frame values, on units 5-7.
+    /// Each part is read only when terrain itself would read it.
+    /// </summary>
+    void ApplyFogTerrainShade(IShaderProgram p, Vec3d cam)
+    {
+        float dial = Math.Clamp(SilhouetteFogTerrainShade, 0f, 1f);
+        p.Uniform("fogTerrainShade", dial);
+        bool clouds = dial > 0f && cloudShadow.On && CloudShadowProjectionReady;
+        p.Uniform("vhCloudShadeReady", clouds ? 1 : 0);
+        p.Uniform("vhCloudShadowBoundsReady", clouds && CloudShadowBoundsReady ? 1 : 0);
+        if (clouds)
+        {
+            p.BindTexture2D("vhCloudShadowProjection", cloudShadowProjectionTexture, 5);
+            if (CloudShadowBoundsReady)
+                p.BindTexture2D("vhCloudShadowBounds", weatherBoundsTexture, 6);
+            p.Uniform("vhCloudProjection", projectedCloudSlopeX, projectedCloudSlopeZ,
+                2f / cloudShadowProjectionSize, (float)CloudShadowProjectionPadding);
+            // The shadow frame was placed against the terrain's camera; the same frame's, but say it exactly.
+            p.Uniform("vhCloudOrigin", (float)(cloudShadow.OriginX + (camPos.X - cam.X)),
+                (float)(cloudShadow.OriginZ + (camPos.Z - cam.Z)));
+            p.Uniform("vhCloudLevel", cloudShadow.CloudLevel);
+            p.Uniform("vhCloudTileSize", cloudShadow.TileSize);
+            p.Uniform("vhCloudShadowDepth", Render.FarCloudShadows.Depth);
+            p.Uniform("vhLocalWeatherDim", effectiveLocalWeatherDim);
+        }
+        bool mountains = dial > 0f && TerrainShadowsDrawable && HorizonShadowMapReady;
+        p.Uniform("vhHorizonShadowReady", mountains ? 1 : 0);
+        p.Uniform("vhTerrainShadowStrength", mountains ? TerrainShadowStrength : 0f);
+        if (mountains)
+        {
+            LodShadowHeightField.Shape coarse = LodShadowHeightField.Coarse;
+            p.BindTexture2D("vhHorizonShadowMap", horizonShadowTexture, 7);
+            p.Uniform("vhShadowWrap", (float)RainWrap(cam.X, coarse.SpanBlocks), (float)RainWrap(cam.Z, coarse.SpanBlocks));
+            p.Uniform("vhShadowSpan", (float)coarse.SpanBlocks);
+            p.Uniform("vhShadowReach", coarse.ReachBlocks);
+            p.Uniform("vhSeamTerrainShadow", SeamTerrainShadow(capi.World.Calendar.SunPositionNormalized));
+        }
+        p.Uniform("vhSteadyFrom", ApprovedViewDistance());
+        p.Uniform("vhSteadySpan", SteadyLightBlendBlocks);
+    }
 
     void RegisterSilhouetteFogStage()
     {
@@ -764,6 +810,13 @@ public partial class LodTerrainRenderer
         // The upsample reads the tile mask on unit 4.
         GL.ActiveTexture(TextureUnit.Texture4);
         int textureUnit4 = GL.GetInteger(GetPName.TextureBinding2D);
+        // The march's terrain shade reads units 5-7 (dev.100).
+        GL.ActiveTexture(TextureUnit.Texture5);
+        int textureUnit5 = GL.GetInteger(GetPName.TextureBinding2D);
+        GL.ActiveTexture(TextureUnit.Texture6);
+        int textureUnit6 = GL.GetInteger(GetPName.TextureBinding2D);
+        GL.ActiveTexture(TextureUnit.Texture7);
+        int textureUnit7 = GL.GetInteger(GetPName.TextureBinding2D);
         GL.ActiveTexture((TextureUnit)activeTexture);
         IShaderProgram? incoming = ShaderProgramBase.CurrentShaderProgram;
         bool depthTest = GL.IsEnabled(EnableCap.DepthTest);
@@ -896,6 +949,7 @@ public partial class LodTerrainRenderer
                 p.Uniform("cloudLevel", fogCloudFrame.CloudLevel);
                 p.BindTexture2D("cloudMap", fogCloudFrame.TextureId, 4);
             }
+            ApplyFogTerrainShade(p, cam);
             // The engine's uniform collector has no sampler3D, so this unit is bound directly.
             if (silhouetteFogNoiseProgram != p.ProgramId)
             {
@@ -1090,6 +1144,12 @@ public partial class LodTerrainRenderer
             GL.BindTexture(TextureTarget.Texture2D, textureUnit3);
             GL.ActiveTexture(TextureUnit.Texture4);
             GL.BindTexture(TextureTarget.Texture2D, textureUnit4);
+            GL.ActiveTexture(TextureUnit.Texture5);
+            GL.BindTexture(TextureTarget.Texture2D, textureUnit5);
+            GL.ActiveTexture(TextureUnit.Texture6);
+            GL.BindTexture(TextureTarget.Texture2D, textureUnit6);
+            GL.ActiveTexture(TextureUnit.Texture7);
+            GL.BindTexture(TextureTarget.Texture2D, textureUnit7);
             GL.ActiveTexture((TextureUnit)state.ActiveTexture);
             if (!LodGlStateGuard.TryRestore(silhouetteFogStateApi, state, out string restoreFailure))
                 failure ??= new InvalidOperationException(

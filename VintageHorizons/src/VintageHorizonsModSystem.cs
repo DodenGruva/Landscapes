@@ -226,6 +226,9 @@ public class VintageHorizonsConfig
     public float SilhouetteFogEdgeSoftness = LodSilhouetteFogVolume.DefaultEdgeSoftness;
     public float SilhouetteFogLayerDetail = LodSilhouetteFogVolume.DefaultLayerDetail;
 
+    /// <summary>How much of the ground's cloud and mountain shade the seam fog takes, 0-1 (0.5.3-dev.100).</summary>
+    public float SilhouetteFogTerrainShade = LodSilhouetteFogVolume.DefaultTerrainShade;
+
     /// <summary>Depth of the fog strip lying on the seam (0.4.125).</summary>
     public float SilhouetteFogStripHeightBlocks = LodSilhouetteFogVolume.DefaultStripHeightBlocks;
 

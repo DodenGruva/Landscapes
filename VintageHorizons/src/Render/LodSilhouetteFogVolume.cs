@@ -374,6 +374,14 @@ internal static class LodSilhouetteFogVolume
     public const float MinLayerDetail = 0f;
     public const float MaxLayerDetail = 1f;
     public const float DefaultLayerDetail = 0.52f;
+    /// <summary>
+    /// How much of the shade the ground under the fog gets, from cloud shadows and mountain shadows,
+    /// the fog takes (0.5.3-dev.100; owner: the fog stayed "supernaturally bright" under overcast
+    /// clouds and shadows, "naturally lit and shaded like normal terrain"). 0 skips the work.
+    /// </summary>
+    public const float MinTerrainShade = 0f;
+    public const float MaxTerrainShade = 1f;
+    public const float DefaultTerrainShade = 1f;
 
     /// <summary>
     /// Seconds after the player enters a world before the seam fog shows, then the seconds it

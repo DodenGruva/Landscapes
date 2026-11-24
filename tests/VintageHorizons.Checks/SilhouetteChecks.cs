@@ -19,6 +19,7 @@ public static class SilhouetteChecks
 
     public static void Run(Check c)
     {
+        FogTakesTerrainShade(c);
         TileCellMapping(c);
         SilhouetteRequestsAreBounded(c);
         TileSourceOrder(c);
@@ -1910,6 +1911,26 @@ public static class SilhouetteChecks
         c.False((defaults with { FogEnabled = false }).Normalize().FogEnabled,
             "normalization keeps the seam fog switch off when it was saved off");
         c.True(defaults.FogEnabled, "the seam fog is on by default");
+    }
+
+    // 0.5.3-dev.100 (owner's 19:50 shot: the seam fog stayed "supernaturally bright" under overcast and
+    // shadows): the fog takes the ground's shade through the Terrain shade dial, default all of it.
+    static void FogTakesTerrainShade(Check c)
+    {
+        LodSilhouetteSettings defaults = LodSilhouetteSettings.Default;
+        c.Eq(1f, defaults.FogTerrainShade, "the fog takes all of the ground's shade by default");
+        c.Eq(0f, (defaults with { FogTerrainShade = -2f }).Normalize().FogTerrainShade, "the dial stays in 0-1");
+        c.Eq(1f, (defaults with { FogTerrainShade = float.NaN }).Normalize().FogTerrainShade,
+            "a broken saved value falls back to the default");
+        c.True(VintageHorizonsConfigDialog.SilhouetteRows.Any(r => r.Key == "sil-fog-terrain-shade"),
+            "Terrain shade is a dial on the Seam fog page");
+        string fragment = Source("assets", "dodenslandscapes", "shaders", "lodsilhouettefogvolume.fsh");
+        string draw = Source("src", "Render", "LodTerrainRenderer.SilhouetteFog.cs");
+        c.True(fragment.Contains("outFog.rgb *= vhFogTerrainShade(rayDirection * (fogDepthSum / fogWeightSum));", StringComparison.Ordinal)
+                && fragment.Contains("shade = min(shade, 1.0 - direct * shadowed * fade);", StringComparison.Ordinal)
+                && draw.Contains("ApplyFogTerrainShade(p, cam);", StringComparison.Ordinal)
+                && draw.Contains("GL.BindTexture(TextureTarget.Texture2D, textureUnit7);", StringComparison.Ordinal),
+            "the march shades its fog as terrain is shaded there, and gives units 5-7 back");
     }
 
     static string Source(params string[] parts) => File.ReadAllText(

@@ -330,6 +330,74 @@ float vhCloudDepthBefore(vec3 direction, float until)
     return depth;
 }
 
+// The ground's shade where the fog is (0.5.3-dev.100; owner's 19:50 shot: the fog stayed
+// "supernaturally bright" under an overcast sky while the land under it was shaded; "naturally lit
+// and shaded like normal terrain"). The same two terms cached terrain takes in lodsurfacefinish.fsh:
+// Far Clouds' shadow from the projected cloud shadow map, at the cloud shadow depth less the local
+// weather already in the game's light near the seam, and the mountain shadow from the horizon
+// shadow map; the darker wins, as terrain's shade. Read once per pixel, at the fog's average depth
+// along the ray. fogTerrainShade is the Terrain shade dial; 0 does none of it.
+uniform float fogTerrainShade;
+uniform int vhCloudShadeReady;
+uniform sampler2D vhCloudShadowProjection;
+uniform sampler2D vhCloudShadowBounds;
+uniform int vhCloudShadowBoundsReady;
+uniform vec4 vhCloudProjection;
+uniform vec2 vhCloudOrigin;
+uniform float vhCloudLevel;
+uniform float vhCloudTileSize;
+uniform float vhCloudShadowDepth;
+uniform float vhLocalWeatherDim;
+uniform int vhHorizonShadowReady;
+uniform sampler2D vhHorizonShadowMap;
+uniform vec2 vhShadowWrap;
+uniform float vhShadowSpan;
+uniform float vhShadowReach;
+uniform float vhTerrainShadowStrength;
+uniform float vhSeamTerrainShadow;
+uniform float vhSteadyFrom;
+uniform float vhSteadySpan;
+
+float vhFogTerrainShade(vec3 point)
+{
+    float worldY = cameraInField.y + point.y;
+    float steady = smoothstep(vhSteadyFrom, vhSteadyFrom + vhSteadySpan, length(point.xz));
+    float shade = 1.0;
+    float blocked = 0.0;
+    if (vhCloudShadeReady == 1 && vhCloudShadowDepth > 0.0)
+    {
+        float localDim = vhLocalWeatherDim * (1.0 - steady);
+        float depthHere = vhCloudShadowDepth > localDim
+            ? clamp((vhCloudShadowDepth - localDim) / max(1.0 - localDim, 0.01), 0.0, 1.0) : 0.0;
+        float cloudSun = smoothstep(0.0, 0.15, sunPosition.y) * smoothstep(0.15, 0.5, dayLight);
+        vec2 heights = vhCloudShadowBoundsReady == 1
+            ? texelFetch(vhCloudShadowBounds, ivec2(0), 0).xy : vec2(-1.25, 11.0);
+        float receiver = (worldY - vhCloudLevel) / vhCloudTileSize;
+        if (cloudSun > 0.0 && heights.x < heights.y && receiver <= heights.x)
+        {
+            vec2 position = (point.xz - vhCloudOrigin) / vhCloudTileSize;
+            vec2 uv = (position + (min(-1.25, heights.x) - receiver) * vhCloudProjection.xy
+                + vhCloudProjection.w) * vhCloudProjection.z;
+            if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0))))
+            {
+                blocked = textureLod(vhCloudShadowProjection, uv, 0.0).r;
+                shade = 1.0 - depthHere * cloudSun * blocked;
+            }
+        }
+    }
+    vec3 sun = normalize(sunPosition);
+    if (vhHorizonShadowReady == 1 && vhTerrainShadowStrength > 0.0 && sun.y > 0.003)
+    {
+        float fade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, length(point.xz));
+        float direct = mix(vhSeamTerrainShadow, vhTerrainShadowStrength * smoothstep(0.003, 0.05, sun.y), steady)
+            * (1.0 - blocked);
+        float ceiling = textureLod(vhHorizonShadowMap, (point.xz + vhShadowWrap) / vhShadowSpan, 0.0).r * 4096.0;
+        float shadowed = clamp((ceiling - (worldY + 1.0)) / 4.0, 0.0, 1.0);
+        shade = min(shade, 1.0 - direct * shadowed * fade);
+    }
+    return mix(1.0, shade, clamp(fogTerrainShade, 0.0, 1.0));
+}
+
 // Mip level at which one noise texel covers a pixel, for a lookup scaled by cellsPerBlock.
 float vhFogNoiseLod(float pixelBlocks, float cellsPerBlock)
 {
@@ -750,6 +818,9 @@ void main()
     // copied it). Any error left now lies in smooth bands that move with the view.
     float rayDistance = max(0.0, marchStart) + 0.5 * baseStep;
     float transmittance = 1.0;
+    // Where along the ray the fog's light comes from, weighted by each step's share (dev.100).
+    float fogDepthSum = 0.0;
+    float fogWeightSum = 0.0;
     vec3 scattered = vec3(0.0);
     // The strip's widest sideways reach: its band, its wander and its cut-off fringe.
     float stripReach = fogStripHalfBlocks + 2.0 * StripWanderBlocks + 3.5 * StripFalloffBlocks;
@@ -1090,6 +1161,8 @@ void main()
                     litColour = rgbaFogIn.rgb * mix(0.64, 0.93, light) * tint;
                 }
                 scattered += litColour * contribution;
+                fogDepthSum += rayDistance * contribution;
+                fogWeightSum += contribution;
             }
         }
         rayDistance += max(0.25, stepBlocks);
@@ -1100,6 +1173,9 @@ void main()
     float alpha = min(opacity, 0.99);
     if (alpha < 0.002) return;
     outFog = vec4(scattered * (alpha / max(opacity, 0.0001)), alpha);
+    // Shaded as the ground there is: cloud shadows, overcast and mountain shadows (dev.100).
+    if (fogTerrainShade > 0.0 && fogWeightSum > 0.0)
+        outFog.rgb *= vhFogTerrainShade(rayDirection * (fogDepthSum / fogWeightSum));
     // Cloud between the camera and the fog's box stands in front of the fog (dev.99).
     if (cloudHides != 0) outFog *= exp(-vhCloudDepthBefore(rayDirection, max(0.0, marchStart)));
 }

@@ -341,7 +341,8 @@ public partial class VintageHorizonsModSystem
         config.SilhouetteFogLayerDetail,
         config.SilhouetteFogEdgeSoftness,
         config.SilhouetteFogStripHeightBlocks,
-        config.SilhouetteFogFadeSeconds).Normalize();
+        config.SilhouetteFogFadeSeconds,
+        config.SilhouetteFogTerrainShade).Normalize();
 
     LodSilhouetteSettings CurrentSilhouetteSettings()
     {
@@ -373,7 +374,8 @@ public partial class VintageHorizonsModSystem
             renderer.SilhouetteFogLayerDetail,
             renderer.SilhouetteFogEdgeSoftness,
             renderer.SilhouetteFogStripHeightBlocks,
-            renderer.SilhouetteFogFadeSeconds).Normalize();
+            renderer.SilhouetteFogFadeSeconds,
+            renderer.SilhouetteFogTerrainShade).Normalize();
     }
 
     void PreviewSilhouetteSettings(LodSilhouetteSettings value)
@@ -399,6 +401,7 @@ public partial class VintageHorizonsModSystem
             value.FogHeightBlocks, value.FogFloorDepthBlocks,
             value.FogBillowSizeBlocks, value.FogDriftSpeed, value.FogLayerDetail,
             value.FogEdgeSoftness, value.FogStripHeightBlocks, value.FogFadeSeconds);
+        renderer.SilhouetteFogTerrainShade = value.FogTerrainShade;
         silhouettes.SetReachBlocks(value.ReachBlocks);
         silhouettes.SetHillSoftness(value.HillSoftness);
         silhouettes.SetEnabled(value.Enabled);
@@ -437,5 +440,6 @@ public partial class VintageHorizonsModSystem
         config.SilhouetteFogEdgeSoftness = value.FogEdgeSoftness;
         config.SilhouetteFogStripHeightBlocks = value.FogStripHeightBlocks;
         config.SilhouetteFogFadeSeconds = value.FogFadeSeconds;
+        config.SilhouetteFogTerrainShade = value.FogTerrainShade;
     }
 }

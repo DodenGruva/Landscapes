@@ -33,7 +33,8 @@ internal readonly record struct LodSilhouetteSettings(
     float FogLayerDetail,
     float FogEdgeSoftness,
     float FogStripHeightBlocks,
-    float FogFadeSeconds)
+    float FogFadeSeconds,
+    float FogTerrainShade = LodSilhouetteFogVolume.DefaultTerrainShade)
 {
     public const int MinReachBlocks = 1024;
     public const int MaxReachBlocks = 32768;
@@ -67,7 +68,8 @@ internal readonly record struct LodSilhouetteSettings(
         FogLayerDetail: LodSilhouetteFogVolume.DefaultLayerDetail,
         FogEdgeSoftness: LodSilhouetteFogVolume.DefaultEdgeSoftness,
         FogStripHeightBlocks: LodSilhouetteFogVolume.DefaultStripHeightBlocks,
-        FogFadeSeconds: LodSilhouetteFogVolume.DefaultFadeSeconds);
+        FogFadeSeconds: LodSilhouetteFogVolume.DefaultFadeSeconds,
+        FogTerrainShade: LodSilhouetteFogVolume.DefaultTerrainShade);
 
     public static int ClampReach(int blocks)
     {
@@ -121,7 +123,9 @@ internal readonly record struct LodSilhouetteSettings(
             LodSilhouetteFogVolume.MinStripHeightBlocks,
             LodSilhouetteFogVolume.MaxStripHeightBlocks),
         Dial(FogFadeSeconds, Default.FogFadeSeconds,
-            LodSilhouetteFogVolume.MinFadeSeconds, LodSilhouetteFogVolume.MaxFadeSeconds));
+            LodSilhouetteFogVolume.MinFadeSeconds, LodSilhouetteFogVolume.MaxFadeSeconds),
+        Dial(FogTerrainShade, Default.FogTerrainShade,
+            LodSilhouetteFogVolume.MinTerrainShade, LodSilhouetteFogVolume.MaxTerrainShade));
 
     static float Dial(float value, float fallback, float min, float max) =>
         Math.Clamp(float.IsFinite(value) ? value : fallback, min, max);

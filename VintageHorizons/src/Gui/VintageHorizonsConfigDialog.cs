@@ -749,6 +749,9 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         new("sil-fog-detail", "Fog quality", "Raymarch precision through the fog. Higher keeps finer detail and smoother gradients but costs more GPU time; the Seam fog switch shows its whole cost.",
             0, 100, 1, s => (int)MathF.Round(s.FogLayerDetail * 100),
             (s, v) => s with { FogLayerDetail = v / 100f }, FogQualityLabel),
+        new("sil-fog-terrain-shade", "Terrain shade", "How much of the ground's shade the fog takes: cloud shadows, overcast skies and mountain shadows darken it as they darken the land under it. Zero keeps the fog lit as if the sky were clear, and skips the work.",
+            0, 100, 5, s => (int)MathF.Round(s.FogTerrainShade * 100),
+            (s, v) => s with { FogTerrainShade = v / 100f }, v => $"{v}%"),
     };
 
     static string OutlineDetailLabel(int value) => $"{value}% " + (value switch
