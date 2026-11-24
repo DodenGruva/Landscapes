@@ -1142,21 +1142,30 @@ public static class GpuIndirectChecks
         using var mirror = new LodGpuGeometryMirror(arenaBackend, 64L * 1024 * 1024);
         var builder = new LodGpuIndirectBuilder(packed: true);
         long kCutout = LodWorld.SectionKey(1, 0, 0);
-        long kSolid = LodWorld.SectionKey(1, 1, 0);
+        long kOuter = LodWorld.SectionKey(1, 1, 0);
+        long kSolid = LodWorld.SectionKey(1, 2, 0);
         mirror.Mirror(Publication(kCutout));
+        mirror.Mirror(Publication(kOuter));
         mirror.Mirror(Publication(kSolid));
 
         builder.Begin();
         mirror.TryGet(kCutout, out LodGpuGeometryMirror.MirroredSection s1);
-        mirror.TryGet(kSolid, out LodGpuGeometryMirror.MirroredSection s2);
-        c.Eq(s1.GroupId, s2.GroupId, "adjacent L1 sections share one arena page group");
-        builder.Add(s1, Facts(kCutout), pureSolid: false);
-        builder.Add(s2, Facts(kSolid), pureSolid: true);
+        mirror.TryGet(kOuter, out LodGpuGeometryMirror.MirroredSection s2);
+        mirror.TryGet(kSolid, out LodGpuGeometryMirror.MirroredSection s3);
+        c.Eq(s1.GroupId, s2.GroupId, "adjacent sections share one arena page group");
+        c.Eq(s1.GroupId, s3.GroupId, "third section shares the same arena page group");
+        builder.Add(s1, Facts(kCutout), batchKind: LodGpuBatchKind.Cutout);
+        builder.Add(s2, Facts(kOuter), batchKind: LodGpuBatchKind.OuterCutout);
+        builder.Add(s3, Facts(kSolid), pureSolid: true);
         builder.End(mirror);
 
-        c.Eq(2, builder.Batches.Count, "cutout and pure-solid sections split into separate batches");
-        c.False(builder.Batches[0].PureSolid, "first batch preserves cutout flag");
-        c.True(builder.Batches[1].PureSolid, "second batch preserves pure-solid flag");
+        c.Eq(3, builder.Batches.Count, "cutout, outer-L0, and pure-solid sections split into separate batches");
+        c.Eq(LodGpuBatchKind.Cutout, builder.Batches[0].Kind, "first batch preserves cutout kind");
+        c.False(builder.Batches[0].PureSolid, "first batch is not pure-solid");
+        c.Eq(LodGpuBatchKind.OuterCutout, builder.Batches[1].Kind, "second batch preserves outer-L0 kind");
+        c.True(builder.Batches[1].OuterCutout, "second batch exposes OuterCutout flag");
+        c.Eq(LodGpuBatchKind.PureSolid, builder.Batches[2].Kind, "third batch preserves pure-solid kind");
+        c.True(builder.Batches[2].PureSolid, "third batch exposes PureSolid flag");
     }
 
     static void TwoPassTemporalHzbOrderAndFallback(Check c)

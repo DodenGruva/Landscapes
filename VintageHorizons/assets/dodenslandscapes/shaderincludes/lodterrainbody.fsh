@@ -1,9 +1,12 @@
 #include lodfragmentinputs.fsh
+#ifndef VH_NO_SEAM
 #include lodownership.fsh
+#endif
 #ifndef VH_WATER_DEPTH
 #define VH_BLOCK_LIGHT 1
 in vec2 vhLightTexel;
 flat in vec2 vhLightTile;
+#ifndef VH_NO_SEAM
 
 // The engine's own per-position choices, bit for bit (GameMath, decompiled 1.22.7), so a block
 // in the band wears the same picture, turned the same way, as vanilla gives the block beside it
@@ -53,9 +56,10 @@ vec4 vhPoolPicture(int run, uint index)
     return texelFetch(blockTable, ivec2(at % width, 12 + at / width), 0);
 }
 #endif
+#endif
 void main()
 {
-#ifdef VH_PURE_SOLID
+#ifdef VH_NO_SEAM
     int ownershipBand = 0;
     float bandWeight = 0.0;
 #else
@@ -72,7 +76,7 @@ void main()
     if (ownershipBand != 1) discard;
     outColor = vec4(1.0);
 #else
-#ifndef VH_PURE_SOLID
+#ifndef VH_NO_SEAM
 #include lodbanddebug.fsh
 #endif
 #include lodsurfacecolor.fsh
@@ -159,7 +163,9 @@ void main()
             albedo = mix(albedo, vhCob.rgb, vhCob.a * vhSheetDetail);
         }
     }
+#endif
 
+#ifndef VH_NO_SEAM
     // Real vanilla texels, where the band asks for them.
     //
     // The table rows are read HERE rather than in the vertex stage. They are wanted only by a
@@ -394,13 +400,13 @@ void main()
     // Water is a smooth surface; only break up land. The noise stands in for texture where there
     // is none, so it gives way where the real texture shows: at the seam vanilla's ground has no
     // such noise, and the band's copy of it should not either.
-    if (!translucent) {
+    if (!translucent && vhTextureShown < 0.999) {
         float period = max(4.0, columnBlocks * 6.0);
         float n = valuenoise(terrainPos / period);
         albedo *= 1.0 + 0.10 * (n - 0.5) * (1.0 - vhTextureShown);
     }
 
-#ifndef VH_PURE_SOLID
+#ifndef VH_NO_SEAM
     // Wear vanilla's colouring at the seam and relax outward. Land only: the owner reports
     // cached water surrounded by cached water already looks right, and the water defect at
     // the transition is depth fighting on the bed rather than the surface's colour.

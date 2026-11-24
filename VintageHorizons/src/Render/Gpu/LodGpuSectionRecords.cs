@@ -184,6 +184,19 @@ internal static class LodGpuCullBox
 }
 
 /// <summary>
+/// Shader specialization bucket for packed opaque multi-draw batches.
+/// </summary>
+internal enum LodGpuBatchKind : byte
+{
+    /// <summary>Full seam/ownership + foliage cutout path (inner L0, stand-ins, far edge).</summary>
+    Cutout = 0,
+    /// <summary>Outer L0 beyond vanilla readiness mask and seam band: foliage cutouts, no seam/ownership.</summary>
+    OuterCutout = 1,
+    /// <summary>Interior L1+ pure-solid cube faces: no cutouts, no seam/ownership, single-pass Less.</summary>
+    PureSolid = 2,
+}
+
+/// <summary>
 /// One multi-draw: the page pair to bind and the run of consecutive commands that read
 /// from it.
 /// </summary>
@@ -193,7 +206,11 @@ internal readonly record struct LodGpuDrawBatch(
     int IndexPage,
     int FirstCommand,
     int CommandCount,
-    bool PureSolid = false);
+    LodGpuBatchKind Kind = LodGpuBatchKind.Cutout)
+{
+    public bool PureSolid => Kind == LodGpuBatchKind.PureSolid;
+    public bool OuterCutout => Kind == LodGpuBatchKind.OuterCutout;
+}
 
 /// <summary>
 /// The measured Phase 6 boundary. Offline runs found no meaningful difference between
@@ -316,11 +333,11 @@ internal sealed class LodGpuIndirectBuilder
         int PackedQuadCount,
         int ClusterCell,
         bool Visible,
-        bool PureSolid);
+        LodGpuBatchKind Kind);
 
     readonly List<List<Entry>> buckets = new();
     readonly List<LodGpuDrawBatch> batches = new();
-    readonly Dictionary<(long GroupId, bool PureSolid), int> bucketOfGroup = new();
+    readonly Dictionary<(long GroupId, LodGpuBatchKind Kind), int> bucketOfGroup = new();
     byte[] commands = [];
     byte[] records = [];
     byte[] boxes = [];
@@ -418,8 +435,10 @@ internal sealed class LodGpuIndirectBuilder
         in LodGpuSectionFacts facts,
         bool visible = true,
         int quarters = 0,
-        bool pureSolid = false)
+        bool pureSolid = false,
+        LodGpuBatchKind batchKind = LodGpuBatchKind.Cutout)
     {
+        LodGpuBatchKind kind = pureSolid ? LodGpuBatchKind.PureSolid : batchKind;
         bool geometryReady = Clustered
             ? section.ClusteredPackedQuads.IsLive && section.PackedClusters.Length > 0
             : Packed
@@ -449,7 +468,7 @@ internal sealed class LodGpuIndirectBuilder
                 return true;
             }
 
-            int clusterBucket = BucketFor(section.GroupId, pureSolid);
+            int clusterBucket = BucketFor(section.GroupId, kind);
             foreach (LodPackedCluster cluster in section.PackedClusters)
             {
                 if (!LodStandInPolicy.DrawsCluster(quarters, cluster.Cell)) continue;
@@ -462,12 +481,12 @@ internal sealed class LodGpuIndirectBuilder
                     cluster.QuadCount,
                     cluster.Cell,
                     visible,
-                    pureSolid));
+                    kind));
             }
         }
         else
         {
-            int bucket = BucketFor(section.GroupId, pureSolid);
+            int bucket = BucketFor(section.GroupId, kind);
             buckets[bucket].Add(new Entry(
                 section,
                 facts,
@@ -477,16 +496,16 @@ internal sealed class LodGpuIndirectBuilder
                 section.PackedQuadCount,
                 -1,
                 visible,
-                pureSolid));
+                kind));
         }
 
         AddedSections++;
         return true;
     }
 
-    int BucketFor(long groupId, bool pureSolid)
+    int BucketFor(long groupId, LodGpuBatchKind kind)
     {
-        var key = (groupId, pureSolid);
+        var key = (groupId, kind);
         if (bucketOfGroup.TryGetValue(key, out int bucket)) return bucket;
         bucket = bucketCount++;
         if (buckets.Count < bucketCount) buckets.Add(new List<Entry>());
@@ -572,7 +591,7 @@ internal sealed class LodGpuIndirectBuilder
 
             batches.Add(new LodGpuDrawBatch(
                 bucket[0].Section.GroupId, vertexPage, indexPage, first, CommandCount - first,
-                bucket[0].PureSolid));
+                bucket[0].Kind));
         }
     }
 

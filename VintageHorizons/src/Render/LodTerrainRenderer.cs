@@ -965,6 +965,13 @@ public partial class LodTerrainRenderer : IRenderer
     public bool SolidDepthPrepass { get; set; }
 
     /// <summary>
+    /// Whether outer L0 sections outside the vanilla readiness mask and seam band use the lean
+    /// outer-L0 shader pair (no ownership test, no seam-band block texture decoder, fewer varyings).
+    /// On by default (Wave 2). Toggle with `.dlprepass outer on|off`.
+    /// </summary>
+    public bool OuterL0FastPath { get; set; } = true;
+
+    /// <summary>
     /// Cull each section with the vertical extent of its own mesh rather than a
     /// bedrock-to-sky box. Sections never recorded how tall the terrain inside them was,
     /// so looking up or down kept every section the side planes did not reject. The gate
@@ -1811,12 +1818,16 @@ public partial class LodTerrainRenderer : IRenderer
     IShaderProgram? indirectProg;
     IShaderProgram? packedProg;
     IShaderProgram? packedDepthProg;
+    IShaderProgram? packedOuterProg;
+    IShaderProgram? packedOuterDepthProg;
     IShaderProgram? packedSolidProg;
     IShaderProgram? packedSolidDepthProg;
     bool shaderOk;
     bool indirectShaderOk;
     bool packedShaderOk;
     bool packedDepthShaderOk;
+    bool packedOuterShaderOk;
+    bool packedOuterDepthShaderOk;
     bool packedSolidShaderOk;
     bool packedSolidDepthShaderOk;
     // Reusable hardware GL_LINEAR sampler objects for packed opaque draws so vanillaWaterDepth,
@@ -2511,6 +2522,22 @@ public partial class LodTerrainRenderer : IRenderer
         capi.Shader.RegisterFileShaderProgram("lodterrainpackeddepth", packedDepthProg);
         WarnIfIncludeMissing(packedDepthProg, "lodterrainpackeddepth");
 
+        // Lean outer-L0 shading and depth variants for L0 sections outside the vanilla readiness
+        // mask and seam band (0.5.3-dev.105): keeps foliage cutouts and block-table albedo while
+        // compiling out ownership tests and the seam-band texture decoder.
+        packedOuterProg = capi.Shader.NewShaderProgram();
+        packedOuterProg.AssetDomain = "dodenslandscapes";
+        packedOuterProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
+        packedOuterProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
+        capi.Shader.RegisterFileShaderProgram("lodterrainpackedouter", packedOuterProg);
+        WarnIfIncludeMissing(packedOuterProg, "lodterrainpackedouter");
+
+        packedOuterDepthProg = capi.Shader.NewShaderProgram();
+        packedOuterDepthProg.AssetDomain = "dodenslandscapes";
+        packedOuterDepthProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
+        packedOuterDepthProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
+        capi.Shader.RegisterFileShaderProgram("lodterrainpackedouterdepth", packedOuterDepthProg);
+
         // Pure-solid shading and depth variants for interior L1+ packed batches (0.5.3-dev.93).
         // Zero discard statements unlock full-rate Z-only rasterization and hardware Early-Z.
         packedSolidProg = capi.Shader.NewShaderProgram();
@@ -2555,6 +2582,18 @@ public partial class LodTerrainRenderer : IRenderer
             capi.Logger.Warning(
                 "[Landscapes] the packed depth pre-pass shader failed to compile; "
                 + "opaque LOD terrain will draw in a single pass");
+        packedOuterShaderOk = packedOuterProg.Compile();
+        if (packedOuterShaderOk) LodTerrainSamplerLayout.Configure(packedOuterProg);
+        if (!packedOuterShaderOk)
+            capi.Logger.Warning(
+                "[Landscapes] the outer-L0 packed shader failed to compile; "
+                + "outer L0 batches will use the standard packed shader");
+        packedOuterDepthShaderOk = packedOuterDepthProg.Compile();
+        if (packedOuterDepthShaderOk) LodTerrainSamplerLayout.Configure(packedOuterDepthProg);
+        if (!packedOuterDepthShaderOk)
+            capi.Logger.Warning(
+                "[Landscapes] the outer-L0 depth pre-pass shader failed to compile; "
+                + "outer L0 batches will use the standard depth pre-pass shader");
         packedSolidShaderOk = packedSolidProg.Compile();
         if (packedSolidShaderOk) LodTerrainSamplerLayout.Configure(packedSolidProg);
         if (!packedSolidShaderOk)
@@ -6858,7 +6897,9 @@ public partial class LodTerrainRenderer : IRenderer
         }
         prog.Uniform("snowLineY", snowLineY);
         prog.Uniform("seasonTemperature", capi.Render.ShaderUniforms.SeasonTemperature);
-        if (ReferenceEquals(prog, packedProg) || ReferenceEquals(prog, packedSolidProg))
+        if (ReferenceEquals(prog, packedProg)
+            || ReferenceEquals(prog, packedOuterProg)
+            || ReferenceEquals(prog, packedSolidProg))
             prog.Uniform("vhClimateLinear", linearSamplersBound ? 1 : 0);
         // Every terrain/water shader except the water-depth pass itself reads exact water depth
         // on units 10 and 17. VanillaShadowShaderPatcher binds vhCloudShadowBounds to unit 10
@@ -7532,9 +7573,46 @@ public partial class LodTerrainRenderer : IRenderer
         target.Uniform("bandSinkBlocks", Math.Max(0, BandSinkVoxels) / 16f);
     }
 
+    void ApplyPackedOuterDepthUniforms(IShaderProgram target)
+    {
+        var rapi = capi.Render;
+        target.UniformMatrix("viewMatrix", rapi.CameraMatrixOriginf);
+        target.UniformMatrix("projectionMatrix", rapi.CurrentProjectionMatrix);
+        target.Uniform("packedBackfaceCull", OpaqueBackfaceCulling ? 1 : 0);
+        target.Uniform("vhTaaBlockScale", taaActiveThisFrame ? taaBlockScale : 0f);
+        target.Uniform("vhTaaJitterX", taaJitterX);
+        target.Uniform("vhTaaJitterY", taaJitterY);
+        target.Uniform("vhTaaStartPixels", LodTaaMath.NudgeStartPixels(taaReachNow));
+        target.Uniform("vhTaaFullPixels", LodTaaMath.FullPixels(taaReachNow));
+        DefaultShaderUniforms engineUniforms = rapi.ShaderUniforms;
+        prepassPlayerPos.Set(
+            (float)engineUniforms.playerReferencePos.X,
+            (float)engineUniforms.playerReferencePos.Y,
+            (float)engineUniforms.playerReferencePos.Z);
+        target.Uniform("playerpos", prepassPlayerPos);
+        target.Uniform("bandSinkBlocks", Math.Max(0, BandSinkVoxels) / 16f);
+
+        if (blockTexturesLive && blockTableTexture != 0)
+            target.BindTexture2D("blockTable", blockTableTexture, BlockTableUnit);
+
+        bool plantTexturesOn = PlantTexturesEnabled && blockTexturesLive && blockTextures != null
+            && blockTextures.AtlasTextureId > 0;
+        target.Uniform("plantTextureEnabled", plantTexturesOn ? 1 : 0);
+        target.Uniform("markerMinimum", MarkerMinimumEnabled ? 1 : 0);
+        if (plantTexturesOn)
+        {
+            target.Uniform("blockAtlasSize",
+                (float)capi.BlockTextureAtlas.Size.Width, (float)capi.BlockTextureAtlas.Size.Height);
+            target.BindTexture2D("blockAtlas", blockTextures!.AtlasTextureId, BlockAtlasUnit);
+            target.Uniform("blockTextureDetail", Math.Max(0f, BlockTextureDetail));
+        }
+    }
+
     int lastOpaqueCutoutBatches;
+    int lastOpaqueOuterBatches;
     int lastOpaqueSolidBatches;
     int lastOpaqueCutoutCommands;
+    int lastOpaqueOuterCommands;
     int lastOpaqueSolidCommands;
 
     bool IssuePackedPrepassAndColor(
@@ -7548,30 +7626,46 @@ public partial class LodTerrainRenderer : IRenderer
         string prepassSpanName,
         string colorSpanName,
         string? prepassCutoutSpanName = null,
+        string? prepassOuterSpanName = null,
         string? prepassSolidSpanName = null,
         string? colorCutoutSpanName = null,
+        string? colorOuterSpanName = null,
         string? colorSolidSpanName = null,
         bool recordBatchSplit = false)
     {
+        bool useOuter = builder.Packed && OuterL0FastPath
+            && packedOuterShaderOk && packedOuterProg != null
+            && !MaskDebugPaint && !BandDebugPaint;
+        bool useOuterDepth = useOuter && packedOuterDepthShaderOk && packedOuterDepthProg != null;
         bool useSolid = builder.Packed && packedSolidShaderOk && packedSolidProg != null
             && !MaskDebugPaint && !BandDebugPaint;
         bool useSolidDepth = useSolid && packedSolidDepthShaderOk && packedSolidDepthProg != null;
         bool prepassSolid = useDepthPrepass && useSolid && SolidDepthPrepass;
 
         bool hasCutout = false;
+        bool hasOuter = false;
         bool hasSolid = false;
         int cutoutBatches = 0;
+        int outerBatches = 0;
         int solidBatches = 0;
         int cutoutCommands = 0;
+        int outerCommands = 0;
         int solidCommands = 0;
         var batches = builder.Batches;
         for (int i = 0; i < batches.Count; i++)
         {
-            if (useSolid && batches[i].PureSolid)
+            LodGpuBatchKind kind = batches[i].Kind;
+            if (useSolid && kind == LodGpuBatchKind.PureSolid)
             {
                 hasSolid = true;
                 solidBatches++;
                 solidCommands += batches[i].CommandCount;
+            }
+            else if (useOuter && kind == LodGpuBatchKind.OuterCutout)
+            {
+                hasOuter = true;
+                outerBatches++;
+                outerCommands += batches[i].CommandCount;
             }
             else
             {
@@ -7583,14 +7677,18 @@ public partial class LodTerrainRenderer : IRenderer
         if (recordBatchSplit)
         {
             lastOpaqueCutoutBatches = cutoutBatches;
+            lastOpaqueOuterBatches = outerBatches;
             lastOpaqueSolidBatches = solidBatches;
             lastOpaqueCutoutCommands = cutoutCommands;
+            lastOpaqueOuterCommands = outerCommands;
             lastOpaqueSolidCommands = solidCommands;
         }
 
-        bool runCutoutPrepass = useDepthPrepass && (hasCutout || (hasSolid && prepassSolid && !useSolidDepth));
+        bool runCutoutPrepass = useDepthPrepass
+            && (hasCutout || (hasOuter && !useOuterDepth) || (hasSolid && prepassSolid && !useSolidDepth));
+        bool runOuterPrepass = useDepthPrepass && hasOuter && useOuterDepth;
         bool runSolidPrepass = prepassSolid && hasSolid && useSolidDepth;
-        bool anyPrepass = runCutoutPrepass || runSolidPrepass;
+        bool anyPrepass = runCutoutPrepass || runOuterPrepass || runSolidPrepass;
 
         int prevDepthFunc = 0;
         bool prevDepthWrite = true;
@@ -7623,11 +7721,13 @@ public partial class LodTerrainRenderer : IRenderer
                             packedDepthProg!.Use();
                             activeProg = packedDepthProg;
                             ApplyPackedDepthUniforms(packedDepthProg, viewDistance);
+                            bool skipOuterInCutoutPrepass = useOuterDepth;
                             bool skipPureSolidInCutoutPrepass = useSolid && (useSolidDepth || !SolidDepthPrepass);
                             for (int i = 0; i < batches.Count; i++)
                             {
                                 LodGpuDrawBatch batch = batches[i];
                                 if (skipPureSolidInCutoutPrepass && batch.PureSolid) continue;
+                                if (skipOuterInCutoutPrepass && batch.OuterCutout) continue;
                                 if (!drawer.IssueBatch(batch, "a depth pre-pass multi-draw was refused"))
                                     return false;
                             }
@@ -7635,6 +7735,29 @@ public partial class LodTerrainRenderer : IRenderer
                             activeProg = null;
                         }
                         finally { cutoutPreSpan.End(); }
+                    }
+
+                    if (runOuterPrepass)
+                    {
+                        var outerPreSpan = prepassOuterSpanName != null
+                            ? LodFrameCapture.BeginGpu(prepassOuterSpanName)
+                            : default;
+                        try
+                        {
+                            packedOuterDepthProg!.Use();
+                            activeProg = packedOuterDepthProg;
+                            ApplyPackedOuterDepthUniforms(packedOuterDepthProg);
+                            for (int i = 0; i < batches.Count; i++)
+                            {
+                                LodGpuDrawBatch batch = batches[i];
+                                if (!batch.OuterCutout) continue;
+                                if (!drawer.IssueBatch(batch, "an outer-L0 depth pre-pass multi-draw was refused"))
+                                    return false;
+                            }
+                            packedOuterDepthProg.Stop();
+                            activeProg = null;
+                        }
+                        finally { outerPreSpan.End(); }
                     }
 
                     if (runSolidPrepass)
@@ -7695,6 +7818,7 @@ public partial class LodTerrainRenderer : IRenderer
                         {
                             LodGpuDrawBatch batch = batches[i];
                             if (useSolid && batch.PureSolid) continue;
+                            if (useOuter && batch.OuterCutout) continue;
                             if (!drawer.IssueBatch(batch, "a multi-draw was refused"))
                                 return false;
                         }
@@ -7702,6 +7826,38 @@ public partial class LodTerrainRenderer : IRenderer
                         activeProg = null;
                     }
                     finally { cutoutColorSpan.End(); }
+                }
+
+                if (hasOuter)
+                {
+                    var outerColorSpan = colorOuterSpanName != null
+                        ? LodFrameCapture.BeginGpu(colorOuterSpanName)
+                        : default;
+                    try
+                    {
+                        packedOuterProg!.Use();
+                        activeProg = packedOuterProg;
+                        if (applyCutoutUniforms)
+                        {
+                            ApplyFrameUniforms(packedOuterProg, viewDistance);
+                        }
+                        else
+                        {
+                            RebindOwnSamplers(packedOuterProg);
+                            RestoreUseOverwrittenUniforms(packedOuterProg, viewDistance);
+                            packedOuterProg.Uniform("vhClimateLinear", linearBound ? 1 : 0);
+                        }
+                        for (int i = 0; i < batches.Count; i++)
+                        {
+                            LodGpuDrawBatch batch = batches[i];
+                            if (!batch.OuterCutout) continue;
+                            if (!drawer.IssueBatch(batch, "an outer-L0 multi-draw was refused"))
+                                return false;
+                        }
+                        packedOuterProg.Stop();
+                        activeProg = null;
+                    }
+                    finally { outerColorSpan.End(); }
                 }
 
                 if (hasSolid)
@@ -7846,8 +8002,10 @@ public partial class LodTerrainRenderer : IRenderer
                     prepassSpanName: "vh:opaque pass1 prepass",
                     colorSpanName: "vh:opaque pass1 color",
                     prepassCutoutSpanName: "vh:opaque pass1 prepass cutout",
+                    prepassOuterSpanName: "vh:opaque pass1 prepass outer",
                     prepassSolidSpanName: "vh:opaque pass1 prepass solid",
                     colorCutoutSpanName: "vh:opaque pass1 color cutout",
+                    colorOuterSpanName: "vh:opaque pass1 color outer",
                     colorSolidSpanName: "vh:opaque pass1 color solid",
                     recordBatchSplit: true),
                 buildDepthPyramid: () =>
@@ -7869,6 +8027,7 @@ public partial class LodTerrainRenderer : IRenderer
                     prepassSpanName: "vh:opaque pass2 prepass",
                     colorSpanName: "vh:opaque pass2 color",
                     colorCutoutSpanName: "vh:opaque pass2 color cutout",
+                    colorOuterSpanName: "vh:opaque pass2 color outer",
                     colorSolidSpanName: "vh:opaque pass2 color solid"));
         }
         catch (Exception e)
@@ -8003,12 +8162,6 @@ public partial class LodTerrainRenderer : IRenderer
             (float)engineUniforms.playerReferencePos.Y,
             (float)engineUniforms.playerReferencePos.Z);
         target.Uniform("playerpos", prepassPlayerPos);
-        target.Uniform("waterWaveCounter", engineUniforms.WaterWaveCounter);
-        target.Uniform("windWaveCounter", engineUniforms.WindWaveCounter);
-        target.Uniform("waterWaveIntensity", engineUniforms.WaterWaveIntensity);
-        target.Uniform("windWaveIntensity", engineUniforms.WindWaveIntensity);
-        target.Uniform("windSpeed", engineUniforms.WindSpeed);
-        target.Uniform("vhWaveReach", WaterSeamStripBlocks > 0 ? WaterWaveReachBlocks : 0f);
         target.Uniform("bandSinkBlocks", Math.Max(0, BandSinkVoxels) / 16f);
 
         if (maskOwnsPixels && readiness != null && readinessMaskTexture != null)
@@ -8074,6 +8227,11 @@ public partial class LodTerrainRenderer : IRenderer
                 : cullBucket == LodGpuCullBucket.SplitNear
                     ? "vh:opaque near prepass cutout"
                     : "vh:opaque prepass cutout";
+            string prepassOuterSpan = cullBucket == LodGpuCullBucket.SplitFar
+                ? "vh:opaque far prepass outer"
+                : cullBucket == LodGpuCullBucket.SplitNear
+                    ? "vh:opaque near prepass outer"
+                    : "vh:opaque prepass outer";
             string prepassSolidSpan = cullBucket == LodGpuCullBucket.SplitFar
                 ? "vh:opaque far prepass solid"
                 : cullBucket == LodGpuCullBucket.SplitNear
@@ -8089,6 +8247,11 @@ public partial class LodTerrainRenderer : IRenderer
                 : cullBucket == LodGpuCullBucket.SplitNear
                     ? "vh:opaque near color cutout"
                     : "vh:opaque color cutout";
+            string colorOuterSpan = cullBucket == LodGpuCullBucket.SplitFar
+                ? "vh:opaque far color outer"
+                : cullBucket == LodGpuCullBucket.SplitNear
+                    ? "vh:opaque near color outer"
+                    : "vh:opaque color outer";
             string colorSolidSpan = cullBucket == LodGpuCullBucket.SplitFar
                 ? "vh:opaque far color solid"
                 : cullBucket == LodGpuCullBucket.SplitNear
@@ -8105,8 +8268,10 @@ public partial class LodTerrainRenderer : IRenderer
                     prepassSpanName: prepassSpan,
                     colorSpanName: colorSpan,
                     prepassCutoutSpanName: prepassCutoutSpan,
+                    prepassOuterSpanName: prepassOuterSpan,
                     prepassSolidSpanName: prepassSolidSpan,
                     colorCutoutSpanName: colorCutoutSpan,
+                    colorOuterSpanName: colorOuterSpan,
                     colorSolidSpanName: colorSolidSpan,
                     recordBatchSplit: cullBucket != LodGpuCullBucket.SplitFar));
         }
@@ -9221,17 +9386,21 @@ public partial class LodTerrainRenderer : IRenderer
         //
         // A stand-in covering only some quarters submits only their clusters. Clusters are cut
         // exactly at quarter edges, so this is that quarter's geometry and nothing else.
-        bool pureSolid = StandInQuartersFor(key) == 0 && IsPureSolidSection(key, ApprovedViewDistance());
-        return builder.Add(section, lastSectionFacts, quarters: StandInQuartersFor(key), pureSolid: pureSolid);
+        LodGpuBatchKind batchKind = StandInQuartersFor(key) == 0
+            ? ClassifyPackedSection(key, ApprovedViewDistance())
+            : LodGpuBatchKind.Cutout;
+        return builder.Add(section, lastSectionFacts, quarters: StandInQuartersFor(key), batchKind: batchKind);
     }
 
-    bool IsPureSolidSection(long key, float viewDistance)
+    LodGpuBatchKind ClassifyPackedSection(long key, float viewDistance)
     {
-        if (!packedDrawingThisFrame || !packedSolidShaderOk || packedSolidProg == null) return false;
-        if (MaskDebugPaint || BandDebugPaint) return false;
-        // L0 carries foliage cutouts, crossed plants, bush sheets, vines and markers (vhFace >= 6).
-        // L1+ sections only ever emit axis-aligned solid cube faces (vhFace 0..5).
-        if (LodWorld.KeyLevel(key) < 1) return false;
+        if (!packedDrawingThisFrame) return LodGpuBatchKind.Cutout;
+        if (MaskDebugPaint || BandDebugPaint) return LodGpuBatchKind.Cutout;
+
+        int level = LodWorld.KeyLevel(key);
+        bool canSolid = level >= 1 && packedSolidShaderOk && packedSolidProg != null;
+        bool canOuter = level == 0 && OuterL0FastPath && packedOuterShaderOk && packedOuterProg != null;
+        if (!canSolid && !canOuter) return LodGpuBatchKind.Cutout;
 
         int footprint = LodWorld.KeyFootprintBlocks(key);
         double originX = LodWorld.KeySx(key) * (double)footprint;
@@ -9251,11 +9420,11 @@ public partial class LodTerrainRenderer : IRenderer
             : readinessOwnsHandoff
                 ? readinessHandoffDistance
                 : LodNearHandoff.InnerDiscardRadius(viewDistance);
-        if (nearestDist <= handoff + 4.0) return false;
+        if (nearestDist <= handoff + 4.0) return LodGpuBatchKind.Cutout;
 
         float distStart = viewDistance * 0.785f;
         float farLimit = TerrainFadeDistance - 512f - 32f;
-        if (farLimit <= distStart || farthestDist >= farLimit) return false;
+        if (farLimit <= distStart || farthestDist >= farLimit) return LodGpuBatchKind.Cutout;
 
         int edgeChunks = footprint / VanillaReadinessMask.ChunkBlocks;
         int secMinChunkX = LodWorld.KeySx(key) * edgeChunks;
@@ -9269,7 +9438,7 @@ public partial class LodTerrainRenderer : IRenderer
                 && secMinChunkX - 1 < readiness.ActiveMinChunkX + readiness.ActiveWidth;
             bool overlapZ = secMaxChunkZ >= readiness.ActiveMinChunkZ
                 && secMinChunkZ - 1 < readiness.ActiveMinChunkZ + readiness.ActiveDepth;
-            if (overlapX && overlapZ) return false;
+            if (overlapX && overlapZ) return LodGpuBatchKind.Cutout;
         }
 
         if (BandEnabled && seamFieldActive && seamField != null)
@@ -9282,10 +9451,10 @@ public partial class LodTerrainRenderer : IRenderer
                 && secMinCellX < seamField.MinCellX + seamField.WidthCells;
             bool overlapZ = secMaxCellZ >= seamField.MinCellZ
                 && secMinCellZ < seamField.MinCellZ + seamField.DepthCells;
-            if (overlapX && overlapZ) return false;
+            if (overlapX && overlapZ) return LodGpuBatchKind.Cutout;
         }
 
-        return true;
+        return canSolid ? LodGpuBatchKind.PureSolid : LodGpuBatchKind.OuterCutout;
     }
 
     int culledThisFrame;
@@ -9989,10 +10158,11 @@ public partial class LodTerrainRenderer : IRenderer
 
         report.AppendLine();
         report.Append("picture: ").Append(DescribeLateDepthPyramid());
-        if (lastOpaqueCutoutBatches > 0 || lastOpaqueSolidBatches > 0)
+        if (lastOpaqueCutoutBatches > 0 || lastOpaqueOuterBatches > 0 || lastOpaqueSolidBatches > 0)
         {
             report.AppendLine();
-            report.Append($"opaque batches (last frame): {lastOpaqueCutoutBatches} cutout ({lastOpaqueCutoutCommands} cmds), "
+            report.Append($"opaque batches (last frame): {lastOpaqueCutoutBatches} inner cutout ({lastOpaqueCutoutCommands} cmds), "
+                + $"{lastOpaqueOuterBatches} outer L0 ({lastOpaqueOuterCommands} cmds), "
                 + $"{lastOpaqueSolidBatches} solid ({lastOpaqueSolidCommands} cmds)");
         }
 

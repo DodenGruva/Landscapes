@@ -15,7 +15,7 @@ in float yLevel;
 in vec4 rgbaFog;
 #endif
 in float dist;
-#ifndef VH_PURE_SOLID
+#ifndef VH_NO_SEAM
 in float radialDistance;
 #endif
 in float fogAmount;
@@ -27,7 +27,7 @@ in float snowLineAtVertex;
 in float frostAtVertex;
 #endif
 in vec3 terrainPos;
-#ifndef VH_PURE_SOLID
+#ifndef VH_NO_SEAM
 in vec3 sectionLocal;
 #endif
 
@@ -490,7 +490,7 @@ uniform int silhouetteSeaLevel;
 // variants. See the matching block in lodterrainbody.vsh.
 #ifdef VH_INDIRECT
 flat in float vhColumnBlocks;
-#ifndef VH_PURE_SOLID
+#ifndef VH_NO_SEAM
 flat in ivec2 vhMaskSectionOrigin;
 #define maskSectionOriginX vhMaskSectionOrigin.x
 #define maskSectionOriginZ vhMaskSectionOrigin.y

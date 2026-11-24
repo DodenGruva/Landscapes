@@ -33,9 +33,6 @@ uniform int markerMinimum;
 uniform float bandSinkBlocks;
 uniform sampler2D blockTable;
 
-uniform float vhOceanity;
-uniform float vhWaveReach;
-
 const int TINT_SLOTS = 64;
 
 flat out int vhBlockSlot;
@@ -70,7 +67,7 @@ void main()
     float vhY0 = float(vhHeights & 65535u) * 0.25;
     float vhY1 = float(vhHeights >> 16u) * 0.25;
 
-    float vhSinkY = int(vhColor >> 24u) / TINT_SLOTS != 1 ? bandSinkBlocks : 0.0;
+    float vhSinkY = bandSinkBlocks;
     float vhPlaneY = vhRecordOrigin.y + vhY0 - vhSinkY;
     bool vhNoWarpY = glitchWaviness <= 0.1 && (perceptionEffectId != 2 || perceptionEffectIntensity <= 0.0);
     bool vhBackface = packedBackfaceCull != 0
@@ -234,26 +231,14 @@ void main()
         vhBlockSlot = -1;
     }
 
-    int slotRaw = int(vhColorAlpha * 255.0 + 0.5);
     sectionLocal = vertexPositionIn;
 
     vec4 worldPos = modelMatrix * vec4(vertexPositionIn, 1.0);
-    if (slotRaw / TINT_SLOTS != 1) worldPos.y -= bandSinkBlocks;
+    worldPos.y -= bandSinkBlocks;
     worldPos = applyGlobalWarping(worldPos);
 
     float distStart = viewDistance * 0.785;
     float radial = length(worldPos.xz);
-    if (slotRaw / TINT_SLOTS == 1 && vhWaveReach > 0.0)
-    {
-        float waveFade = clamp(
-            1.0 - max(0.0, radial - viewDistance) / vhWaveReach, 0.0, 1.0);
-        if (waveFade > 0.0)
-        {
-            float div = 5.0 * max(0.2, 1.0 - clamp(vhOceanity, 0.0, 1.0));
-            vec4 warped = applyLiquidWarping(true, worldPos, div);
-            worldPos.y += (warped.y - worldPos.y) * waveFade;
-        }
-    }
     radialDistance = radial;
     dist = (radial - distStart) / (farViewDistance - distStart - 512.0);
 

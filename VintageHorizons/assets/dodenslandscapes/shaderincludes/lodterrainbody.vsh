@@ -293,7 +293,7 @@ void main()
 
 #ifdef VH_INDIRECT
     vhColumnBlocks = vhRecordNoise.z;
-#ifndef VH_PURE_SOLID
+#ifndef VH_NO_SEAM
     vhMaskSectionOrigin = vhRecordMask.xy;
 #endif
 #endif

@@ -151,7 +151,7 @@ layout(location = 5) in vec4 vhRecordOpenEdges;  // -X, +X, -Z, +Z, 1 = open
 // own. Flat, because both are constant across the section: interpolating an integer
 // chunk origin would be meaningless, and interpolating the column size would shimmer.
 flat out float vhColumnBlocks;
-#ifndef VH_PURE_SOLID
+#ifndef VH_NO_SEAM
 flat out ivec2 vhMaskSectionOrigin;
 #endif
 
@@ -424,13 +424,13 @@ out float yLevel;
 out vec4 rgbaFog;
 #endif
 out float dist;
-#ifndef VH_PURE_SOLID
+#ifndef VH_NO_SEAM
 out float radialDistance;
 #endif
 out float fogAmount;
 out float edgeFade;
 out vec3 terrainPos;
-#ifndef VH_PURE_SOLID
+#ifndef VH_NO_SEAM
 // Section-local block position. Ownership must not be derived from a summed world
 // coordinate: at 512k blocks a float32 rounds a fragment 0.03 blocks below a chunk edge
 // onto the next chunk and it would take that chunk's ownership.

@@ -165,7 +165,7 @@
     }
 #endif
 
-#ifndef VH_PURE_SOLID
+#ifndef VH_NO_SEAM
     sectionLocal = vertexPositionIn;
 #endif
 
@@ -204,7 +204,7 @@
         }
     }
 #endif
-#ifndef VH_PURE_SOLID
+#ifndef VH_NO_SEAM
     radialDistance = radial;
 #endif
     dist = (radial - distStart) / (farViewDistance - distStart - 512.0);

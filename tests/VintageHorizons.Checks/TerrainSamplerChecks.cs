@@ -28,7 +28,7 @@ public static class TerrainSamplerChecks
         try
         {
             includes.SetValue(null, sources);
-            foreach (string variant in new[] { "lodterrain", "lodterrainindirect", "lodterrainpacked", "lodterrainpackedsolid", "lodwaterdepth", "lodwater", "lodwateroit" })
+            foreach (string variant in new[] { "lodterrain", "lodterrainindirect", "lodterrainpacked", "lodterrainpackedouter", "lodterrainpackedsolid", "lodwaterdepth", "lodwater", "lodwateroit" })
             {
                 var program = new ShaderProgram();
                 var names = new HashSet<string>();
@@ -112,12 +112,15 @@ public static class TerrainSamplerChecks
                     && surfFsh.Contains("seasonAt(vhSeasonPage, floor(terrainPos)", StringComparison.Ordinal),
                     "packed terrain resolves climate/season/solid albedo in the post-Early-Z fragment pass");
 
-                // Dev.93 pure-solid shaders and dev.104 opaque-only dead-code strip:
-                // pure ASCII, zero discard statements on pure-solid, VH_OPAQUE_ONLY on packed shaders.
+                // Dev.93 pure-solid shaders, dev.104 opaque-only dead-code strip, and dev.105 outer-L0 split:
+                // pure ASCII, zero discard on pure-solid, VH_NO_SEAM on outer-L0 and pure-solid,
+                // no unreachable applyLiquidWarping in packed depth pre-pass.
                 foreach (string file in new[]
                 {
                     "lodterrainpackedsoliddepth.vsh", "lodterrainpackedsoliddepth.fsh",
                     "lodterrainpackedsolid.vsh", "lodterrainpackedsolid.fsh",
+                    "lodterrainpackedouterdepth.vsh", "lodterrainpackedouterdepth.fsh",
+                    "lodterrainpackedouter.vsh", "lodterrainpackedouter.fsh",
                     "lodterrainpacked.vsh", "lodterrainpacked.fsh"
                 })
                 {
@@ -125,6 +128,50 @@ public static class TerrainSamplerChecks
                         "assets", "dodenslandscapes", "shaders", file));
                     c.True(raw.All(ch => ch < 128), file + " is pure ASCII (G10)");
                 }
+                c.False(depthVsh.Contains("applyLiquidWarping", StringComparison.Ordinal),
+                    "lodterrainpackeddepth.vsh omits unreachable liquid wave warping");
+
+                var outerDepthProg = new ShaderProgram();
+                var outerDepthNames = new HashSet<string>();
+                foreach (string stage in new[] { "vsh", "fsh" })
+                {
+                    string path = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets",
+                        "dodenslandscapes", "shaders", "lodterrainpackedouterdepth." + stage);
+                    string code = (string)expand.Invoke(null, [outerDepthProg, File.ReadAllText(path), null])!;
+                    collect.Invoke(outerDepthProg, [code, outerDepthNames]);
+                }
+                LodTerrainSamplerLayout.Configure(outerDepthProg);
+                c.Eq(outerDepthProg.textureLocations.Count, outerDepthProg.textureLocations.Values.Distinct().Count(),
+                    "lodterrainpackedouterdepth has no sampler aliases after layout configuration");
+                foreach (var name in new[] { "blockTable", "blockAtlas" })
+                {
+                    int expectedUnit = LodTerrainSamplerLayout.Bindings.First(b => b.Name == name).Unit;
+                    c.Eq(expectedUnit, outerDepthProg.textureLocations[name],
+                        "lodterrainpackedouterdepth assigns " + name + " to shared layout unit");
+                }
+                c.False(outerDepthProg.textureLocations.ContainsKey("readinessMask"),
+                    "lodterrainpackedouterdepth omits readinessMask");
+
+                string outerDepthVsh = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+                    "assets", "dodenslandscapes", "shaders", "lodterrainpackedouterdepth.vsh"));
+                string outerDepthFsh = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+                    "assets", "dodenslandscapes", "shaders", "lodterrainpackedouterdepth.fsh"));
+                c.True(outerDepthVsh.Contains("abs(vhFlatRel.y) < 0.16 * vhFlatDist", StringComparison.Ordinal)
+                    && outerDepthVsh.Contains("vhPreferFace7", StringComparison.Ordinal),
+                    "outer-L0 depth pre-pass matches packed colour early foliage rejections");
+                c.False(outerDepthFsh.Contains("lodownershiptest", StringComparison.Ordinal),
+                    "outer-L0 depth pre-pass skips ownership test");
+
+                string outerColorRaw = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+                    "assets", "dodenslandscapes", "shaders", "lodterrainpackedouter.fsh"));
+                string outerVertRaw = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+                    "assets", "dodenslandscapes", "shaders", "lodterrainpackedouter.vsh"));
+                c.True(outerColorRaw.Contains("#define VH_NO_SEAM 1", StringComparison.Ordinal)
+                    && outerVertRaw.Contains("#define VH_NO_SEAM 1", StringComparison.Ordinal)
+                    && !outerColorRaw.Contains("VH_PURE_SOLID", StringComparison.Ordinal)
+                    && !outerVertRaw.Contains("VH_PURE_SOLID", StringComparison.Ordinal),
+                    "lodterrainpackedouter enables VH_NO_SEAM (without VH_PURE_SOLID) in both stages");
+
                 string solidDepthFsh = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
                     "assets", "dodenslandscapes", "shaders", "lodterrainpackedsoliddepth.fsh"));
                 c.False(solidDepthFsh.Contains("discard", StringComparison.Ordinal),
@@ -134,8 +181,10 @@ public static class TerrainSamplerChecks
                 string solidVertRaw = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
                     "assets", "dodenslandscapes", "shaders", "lodterrainpackedsolid.vsh"));
                 c.True(solidColorRaw.Contains("#define VH_PURE_SOLID 1", StringComparison.Ordinal)
-                    && solidVertRaw.Contains("#define VH_PURE_SOLID 1", StringComparison.Ordinal),
-                    "lodterrainpackedsolid enables VH_PURE_SOLID in both stages");
+                    && solidVertRaw.Contains("#define VH_PURE_SOLID 1", StringComparison.Ordinal)
+                    && solidColorRaw.Contains("#define VH_NO_SEAM 1", StringComparison.Ordinal)
+                    && solidVertRaw.Contains("#define VH_NO_SEAM 1", StringComparison.Ordinal),
+                    "lodterrainpackedsolid enables VH_PURE_SOLID and VH_NO_SEAM in both stages");
                 string finishFsh = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
                     "assets", "dodenslandscapes", "shaderincludes", "lodsurfacefinish.fsh"));
                 c.True(finishFsh.Contains("vhBoxDist < vhLodShadowFade.y", StringComparison.Ordinal),
@@ -153,6 +202,7 @@ public static class TerrainSamplerChecks
         {
             ("prog", "shaderOk"), ("indirectProg", "indirectShaderOk"),
             ("packedProg", "packedShaderOk"), ("packedDepthProg", "packedDepthShaderOk"),
+            ("packedOuterProg", "packedOuterShaderOk"), ("packedOuterDepthProg", "packedOuterDepthShaderOk"),
             ("packedSolidProg", "packedSolidShaderOk"), ("packedSolidDepthProg", "packedSolidDepthShaderOk")
         })
         {
