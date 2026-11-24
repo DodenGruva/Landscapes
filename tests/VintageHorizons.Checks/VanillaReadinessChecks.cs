@@ -28,6 +28,7 @@ public static class VanillaReadinessChecks
         MaskExcludedCellsOwnGroundWithoutATexel(c);
         OwnershipStopsAtTheEnginesDrawRange(c);
         RecordedSpheresDriveTheLossSweep(c);
+        RangeEntryQueuesCellsAtFrontWithoutWeakeningGain(c);
         BandOwnershipIgnoresTheCellsNoMeshOccupies(c);
         FreshChunksAreRecheckedUntilHandedOver(c);
         FreshChunkWatchesEndCleanly(c);
@@ -1401,5 +1402,105 @@ public static class VanillaReadinessChecks
             "the denial never reaches more than the in-chunk sphere-centre slack inside the view distance");
         c.True(worstOverlapBlocks > 0,
             "the accepted overlap is real: cells the engine may still draw are demoted at the seam");
+    }
+
+    /// <summary>
+    /// Regression check for the vanilla-entry vertical-face Z-fighting flicker (0.5.4-dev.1):
+    /// a chunk whose draw sphere leaves vanilla range and later re-enters it (or a column whose
+    /// near edge crosses into the widest draw bound) must be queued at the front of the probe
+    /// queue on the block crossing instead of waiting for QueueMaintenanceCells, and second-look
+    /// confirmations must also jump ahead of background sweeps.
+    /// </summary>
+    static void RangeEntryQueuesCellsAtFrontWithoutWeakeningGain(Check c)
+    {
+        var model = new VanillaRenderReadiness(16, 4);
+        model.SetWindow(0, 0, 16, 16);
+        DrainQueue(model);
+
+        var cell = new VanillaChunkCell(8, 2, 0); // x in [256..288), z in [0..32)
+        CommitReady(model, cell, frame: 10);
+        // Sphere sits at x=260, z=16. At vd=256 (ViewDistanceSq = 65936, r ~= 256.78):
+        // from player x=3 (dx=257, dz=16 -> dSq=66305 >= 65936) it is out of range;
+        // from player x=5 (dx=255, dz=16 -> dSq=65281 < 65936) it is in range.
+        model.SetDrawSphere(cell, 260f, 16f, VanillaDrawRangeState.EverywhereLod);
+
+        var outOfRange = new VanillaDrawRangeState(3, 0, 256 * 256 + 400, lod0BiasSq: 0f, lod2BiasSq: 0.45);
+        var backInRange = new VanillaDrawRangeState(5, 0, 256 * 256 + 400, lod0BiasSq: 0f, lod2BiasSq: 0.45);
+
+        // Loss sweep collects it and demotes it to Pending, keeping its recorded sphere.
+        var losses = new List<VanillaChunkCell>();
+        c.Eq(1, model.CollectRangeLosses(outOfRange, losses), "stepping back collects the range loss");
+        c.True(model.Observe(cell, rendered: false, 20, out VanillaReadinessPublication drop),
+            "loss proposes cache ownership");
+        c.True(model.ResolvePublication(drop, accepted: true), "loss commits");
+        c.Eq(VanillaReadinessState.Pending, model.State(cell), "cell is Pending after range loss");
+        c.True(model.TryGetDrawSphere(cell, out _, out _, out _), "sphere stays recorded for range re-entry");
+        c.Eq(0, model.CellsWithDrawSphere(), "non-ready cells are excluded from committed-sphere telemetry");
+        c.Eq(0, model.CollectRangeLosses(outOfRange, losses), "non-ready cell is never re-collected as a loss");
+
+        // While still out of range, moving further away does not queue it.
+        var furtherOut = new VanillaDrawRangeState(1, 0, 256 * 256 + 400, lod0BiasSq: 0f, lod2BiasSq: 0.45);
+        c.Eq(0, model.QueueRangeGains(outOfRange, furtherOut, 0f, 21),
+            "moving further away queues no range-entry probe for the out-of-range sphere");
+
+        // Put background sweep work in the queue first, then step back into range.
+        var background = new VanillaChunkCell(1, 0, 1);
+        model.EnqueueCandidate(background, 22);
+        int queued = model.QueueRangeGains(outOfRange, backInRange, 0f, 22);
+        c.True(queued >= 1, "stepping back into range queues the re-entering cell");
+        c.True(model.TryDequeueCandidate(out VanillaChunkCell first), "re-entering cell dequeues immediately");
+        c.Eq(cell, first, "ahead of background sweep work");
+        c.Eq(VanillaReadinessState.Pending, model.State(cell),
+            "QueueRangeGains never grants ownership directly; two observations are still required");
+
+        // First observation defers it; on the next frame PromoteObserved also puts it ahead of background work.
+        DrainQueue(model);
+        c.False(model.Observe(cell, rendered: true, 22, out _), "first observation defers");
+        model.EnqueueCandidate(background, 23);
+        c.Eq(1, model.PromoteObserved(23, 8), "second-look confirmation promotes on the next frame");
+        c.True(model.TryDequeueCandidate(out VanillaChunkCell secondLook), "promoted cell dequeues");
+        c.Eq(cell, secondLook, "second-look confirmation also jumps ahead of background sweep work");
+        c.True(model.Observe(secondLook, rendered: true, 23, out VanillaReadinessPublication ready),
+            "second observation commits ownership");
+        c.True(model.ResolvePublication(ready, accepted: true), "handshake completes");
+
+        // A column with no stored spheres crossing ColumnCertainlyNotDrawn also queues at the front.
+        DrainQueue(model);
+        var farColRange0 = new VanillaDrawRangeState(0, 0, 64 * 64 + 400, lod0BiasSq: 0f, lod2BiasSq: 0.45);
+        var farColRange1 = new VanillaDrawRangeState(30, 0, 64 * 64 + 400, lod0BiasSq: 0f, lod2BiasSq: 0.45);
+        // Column x=3 (blocks 96..128) is certainly not drawn from x=0 (nearest=96 > 67.1),
+        // and enters widest bound from x=30 (nearest=66 <= 67.1).
+        c.True(farColRange0.ColumnCertainlyNotDrawn(3, 0, 0f), "precondition: column starts outside widest bound");
+        c.False(farColRange1.ColumnCertainlyNotDrawn(3, 0, 0f), "precondition: column crosses into widest bound");
+        int entered = model.QueueRangeGains(farColRange0, farColRange1, 0f, 30);
+        c.True(entered >= 4, "all vertical cells of the newly entering column are queued");
+        bool sawEnteredCol = false;
+        while (model.TryDequeueCandidate(out VanillaChunkCell q))
+        {
+            if (q.X == 3 && q.Z == 0) sawEnteredCol = true;
+        }
+        c.True(sawEnteredCol, "the newly entering column's cells were actually queued");
+
+        // Zero allocations in steady state.
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 1000; i++)
+        {
+            model.QueueRangeGains(outOfRange, furtherOut, 0f, 40 + i);
+            DrainQueue(model);
+        }
+        c.Eq(0L, GC.GetAllocatedBytesForCurrentThread() - before,
+            "QueueRangeGains allocates nothing");
+
+        // Wiring check: LodTerrainRenderer calls QueueRangeGains, keeps spheres on range denial,
+        // and pairs PolygonOffsetFill with restoration in finally on seam-tier opaque batches.
+        string renderer = File.ReadAllText(Path.Combine(
+            GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render", "LodTerrainRenderer.cs"));
+        c.True(renderer.Contains("readiness.QueueRangeGains(", StringComparison.Ordinal),
+            "renderer schedules range-entry probes on player block crossings");
+        c.True(renderer.Contains("lastGainSweptDrawRange = drawRange;", StringComparison.Ordinal),
+            "range-entry tracking is decoupled from RunLateRangeCheck's lastSweptDrawRange");
+        c.True(renderer.Contains("GL.PolygonOffset(1.0f, 2.0f);", StringComparison.Ordinal)
+            && renderer.Contains("GL.PolygonOffset(0f, 0f);", StringComparison.Ordinal),
+            "seam-tier opaque batches apply and restore PolygonOffsetFill to stop coplanar vertical-face Z-fighting");
     }
 }

@@ -303,6 +303,7 @@ public partial class LodTerrainRenderer : IRenderer
     /// </summary>
     public long ReadinessRangeSweepLosses { get; private set; }
     public long ReadinessRangeSweeps { get; private set; }
+    public long ReadinessRangeGainProbes { get; private set; }
 
     /// <summary>Worst observed cost of one range sweep, in milliseconds.</summary>
     public double ReadinessRangeSweepPeakMs { get; private set; }
@@ -1605,6 +1606,7 @@ public partial class LodTerrainRenderer : IRenderer
         ReadinessBoundedRangeDecisions = 0;
         ReadinessRangeSweeps = 0;
         ReadinessRangeSweepLosses = 0;
+        ReadinessRangeGainProbes = 0;
         ReadinessRangeSweepPeakMs = 0;
         ReadinessMaskResyncs = 0;
         ReadinessOwnedWithoutGeometryNearest = -1;
@@ -1806,6 +1808,7 @@ public partial class LodTerrainRenderer : IRenderer
     /// </summary>
     VanillaDrawRangeState drawRange;
     VanillaDrawRangeState lastSweptDrawRange;
+    VanillaDrawRangeState lastGainSweptDrawRange;
     bool rangeSweepNow = true;
     readonly List<VanillaChunkCell> rangeLosses = new();
 
@@ -3858,7 +3861,10 @@ public partial class LodTerrainRenderer : IRenderer
                 out VanillaReadinessPublication publication)) continue;
             if (!readiness.ResolvePublication(publication, accepted: true)) continue;
 
-            readiness.ClearDrawSphere(cell);
+            // Keep the cell's recorded draw sphere on range-loss so QueueRangeGains can detect
+            // the exact player block that brings this still-loaded chunk back into vanilla's
+            // draw range. CollectRangeLosses and CellsWithDrawSphere ignore non-ready cells,
+            // ClearSlot wipes the sphere on window eviction, and probes clear it if the mesh goes.
             readinessMask?.Set(publication.Cell, false);
             readinessHandoffStale = true;
             ReadinessLostTransitions++;
@@ -3887,6 +3893,7 @@ public partial class LodTerrainRenderer : IRenderer
             // Another dimension's spheres decide nothing here, and the sweep must not compare
             // this world's player position against them.
             lastSweptDrawRange = default;
+            lastGainSweptDrawRange = default;
             rangeSweepNow = true;
             // Ownership belongs to the world it was measured in. Leaving the default
             // dimension must return every cell to the cache rather than keep suppressing
@@ -3915,6 +3922,7 @@ public partial class LodTerrainRenderer : IRenderer
                 readiness.ColumnEvicted = (chunkX, chunkZ) => readinessMask?.ClearColumn(chunkX, chunkZ);
                 readinessSeedCursor = readinessBoundaryCursor = readinessInteriorCursor = 0;
                 readinessHandoffStale = true;
+                lastGainSweptDrawRange = default;
                 rangeSweepNow = true;
                 ReadinessResizes++;
                 if (chunkMaskRequested && !readinessMaskFailed)
@@ -3997,6 +4005,16 @@ public partial class LodTerrainRenderer : IRenderer
                             + "Please report this with the surrounding log.", repaired);
                     }
                 }
+            }
+            // When the player moves closer or view distance widens, prioritize probing chunks
+            // that just entered vanilla's draw range instead of waiting hundreds of frames for
+            // QueueMaintenanceCells while both vanilla and LOD draw the same terrain.
+            if (ExactDrawRange && ChunkMaskEnabled && drawRange.Available
+                && drawRange.DiffersFrom(lastGainSweptDrawRange))
+            {
+                ReadinessRangeGainProbes += readiness.QueueRangeGains(
+                    lastGainSweptDrawRange, drawRange, OverlapMarginBlocks, frameCounter);
+                lastGainSweptDrawRange = drawRange;
             }
             // Freshly announced chunks go to the front of this frame's probes, ahead of the
             // sweeps, and ahead of the observations promoted just below so a watched cell's
@@ -4158,12 +4176,10 @@ public partial class LodTerrainRenderer : IRenderer
                     {
                         denied = !drawRange.DrawsWithMargin(
                             centreX, centreZ, lodMask, OverlapMarginBlocks);
-                        // Recorded whether or not this cell is granted, because the sweep has
-                        // to be able to re-decide it later without the chunk. Cleared when it
-                        // is denied, so a demoted cell cannot be re-tested from a sphere that
-                        // no longer decides anything.
-                        if (denied) readiness.ClearDrawSphere(cell);
-                        else readiness.SetDrawSphere(cell, centreX, centreZ, lodMask);
+                        // Record the exact sphere even when denied by range so QueueRangeGains can
+                        // re-probe this cell on the exact player block that brings it into range
+                        // without waiting for the interior maintenance sweep.
+                        readiness.SetDrawSphere(cell, centreX, centreZ, lodMask);
                         ReadinessExactRangeDecisions++;
                     }
                     else
@@ -4288,6 +4304,7 @@ public partial class LodTerrainRenderer : IRenderer
             // footprint with it - while nothing is measuring anything any more.
             drawRange = default;
             lastSweptDrawRange = default;
+            lastGainSweptDrawRange = default;
             DisableReadinessMask();
             if (!readinessFailureReported)
             {
@@ -7797,6 +7814,17 @@ public partial class LodTerrainRenderer : IRenderer
             GL.GetBoolean(GetPName.ColorWritemask, prepassColorMask);
         }
 
+        // Push seam-tier LOD fragments slightly back in depth so coplanar vertical walls do not
+        // Z-fight against vanilla terrain during the brief overlap while a chunk enters vanilla
+        // draw range (bandSinkBlocks only separates horizontal tops, not vertical faces).
+        // Any outer/solid batch that rode in runCutoutPrepass keeps the exact same offset during
+        // its GL_EQUAL color pass so depth equality matches bit-for-bit.
+        bool offsetCutout = runCutoutPrepass || hasCutout;
+        bool offsetOuter = hasOuter && anyPrepass && !useOuterDepth;
+        bool offsetSolid = hasSolid && prepassSolid && !useSolidDepth;
+        bool prevPolyOffset = offsetCutout && GL.IsEnabled(EnableCap.PolygonOffsetFill);
+        bool polyOffsetActive = false;
+
         IShaderProgram? activeProg = null;
         try
         {
@@ -7816,6 +7844,9 @@ public partial class LodTerrainRenderer : IRenderer
                             : default;
                         try
                         {
+                            GL.Enable(EnableCap.PolygonOffsetFill);
+                            GL.PolygonOffset(1.0f, 2.0f);
+                            polyOffsetActive = true;
                             packedDepthProg!.Use();
                             activeProg = packedDepthProg;
                             ApplyPackedDepthUniforms(packedDepthProg, viewDistance);
@@ -7837,6 +7868,12 @@ public partial class LodTerrainRenderer : IRenderer
 
                     if (runOuterPrepass)
                     {
+                        if (polyOffsetActive)
+                        {
+                            GL.PolygonOffset(0f, 0f);
+                            GL.Disable(EnableCap.PolygonOffsetFill);
+                            polyOffsetActive = false;
+                        }
                         var outerPreSpan = prepassOuterSpanName != null
                             ? LodFrameCapture.BeginGpu(prepassOuterSpanName)
                             : default;
@@ -7860,6 +7897,12 @@ public partial class LodTerrainRenderer : IRenderer
 
                     if (runSolidPrepass)
                     {
+                        if (polyOffsetActive)
+                        {
+                            GL.PolygonOffset(0f, 0f);
+                            GL.Disable(EnableCap.PolygonOffsetFill);
+                            polyOffsetActive = false;
+                        }
                         var solidPreSpan = prepassSolidSpanName != null
                             ? LodFrameCapture.BeginGpu(prepassSolidSpanName)
                             : default;
@@ -7894,6 +7937,12 @@ public partial class LodTerrainRenderer : IRenderer
             {
                 if (hasCutout)
                 {
+                    if (!polyOffsetActive)
+                    {
+                        GL.Enable(EnableCap.PolygonOffsetFill);
+                        GL.PolygonOffset(1.0f, 2.0f);
+                        polyOffsetActive = true;
+                    }
                     var cutoutColorSpan = colorCutoutSpanName != null
                         ? LodFrameCapture.BeginGpu(colorCutoutSpanName)
                         : default;
@@ -7928,6 +7977,20 @@ public partial class LodTerrainRenderer : IRenderer
 
                 if (hasOuter)
                 {
+                    if (offsetOuter != polyOffsetActive)
+                    {
+                        if (offsetOuter)
+                        {
+                            GL.Enable(EnableCap.PolygonOffsetFill);
+                            GL.PolygonOffset(1.0f, 2.0f);
+                        }
+                        else
+                        {
+                            GL.PolygonOffset(0f, 0f);
+                            GL.Disable(EnableCap.PolygonOffsetFill);
+                        }
+                        polyOffsetActive = offsetOuter;
+                    }
                     var outerColorSpan = colorOuterSpanName != null
                         ? LodFrameCapture.BeginGpu(colorOuterSpanName)
                         : default;
@@ -7960,6 +8023,20 @@ public partial class LodTerrainRenderer : IRenderer
 
                 if (hasSolid)
                 {
+                    if (offsetSolid != polyOffsetActive)
+                    {
+                        if (offsetSolid)
+                        {
+                            GL.Enable(EnableCap.PolygonOffsetFill);
+                            GL.PolygonOffset(1.0f, 2.0f);
+                        }
+                        else
+                        {
+                            GL.PolygonOffset(0f, 0f);
+                            GL.Disable(EnableCap.PolygonOffsetFill);
+                        }
+                        polyOffsetActive = offsetSolid;
+                    }
                     if (anyPrepass && !prepassSolid)
                     {
                         // Solid batches skipped the pre-pass: draw them in a single pass with
@@ -8009,6 +8086,12 @@ public partial class LodTerrainRenderer : IRenderer
         finally
         {
             if (activeProg != null) activeProg.Stop();
+            if (offsetCutout)
+            {
+                GL.PolygonOffset(0f, 0f);
+                if (prevPolyOffset) GL.Enable(EnableCap.PolygonOffsetFill);
+                else GL.Disable(EnableCap.PolygonOffsetFill);
+            }
             if (anyPrepass)
             {
                 GL.ColorMask(prepassColorMask[0], prepassColorMask[1], prepassColorMask[2], prepassColorMask[3]);

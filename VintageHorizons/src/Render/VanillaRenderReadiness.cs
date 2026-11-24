@@ -454,7 +454,9 @@ internal sealed class VanillaRenderReadiness
 
             PopObservation();
             flags[index] &= unchecked((byte)~ObservationQueuedFlag);
-            if (EnqueueCandidate(cell, renderFrame)) promoted++;
+            // Put second-look confirmations at the front so a chunk entering vanilla range does not
+            // wait behind a 1-second full-revalidation burst before switching the mask over.
+            if (EnqueueCandidateFront(cell, renderFrame)) promoted++;
         }
         return promoted;
     }
@@ -580,9 +582,9 @@ internal sealed class VanillaRenderReadiness
     /// Admits a cell at the head of the probe queue so it is probed this frame, ahead of sweep
     /// and revalidation work. A cell already queued keeps its place rather than appearing twice.
     /// </summary>
-    bool EnqueueCandidateFront(VanillaChunkCell cell, long renderFrame)
+    bool EnqueueCandidateFront(VanillaChunkCell cell, long renderFrame, bool prepareColumn = false)
     {
-        if (!TryGetCellIndex(cell, prepareColumn: false, out int index)) return false;
+        if (!TryGetCellIndex(cell, prepareColumn: prepareColumn, out int index)) return false;
         if ((flags[index] & QueuedFlag) != 0) return false;
         if (candidateCount == candidates.Length) return false;
 
@@ -811,6 +813,74 @@ internal sealed class VanillaRenderReadiness
             }
         }
         return into.Count;
+    }
+
+    /// <summary>
+    /// Queues non-committed cells whose draw range just opened up as the player moved or view
+    /// settings widened, putting them at the front of this frame's probes.
+    ///
+    /// <para>
+    /// Symmetric counterpart to <see cref="CollectRangeLosses"/>, without weakening the
+    /// two-observation gain rule: this never grants ownership from stored state, it only
+    /// schedules immediate probing instead of leaving range-entering chunks to wait hundreds of
+    /// frames for <see cref="QueueMaintenanceCells"/> while vanilla and LOD both draw them.
+    /// </para>
+    /// </summary>
+    public int QueueRangeGains(in VanillaDrawRangeState previousRange,
+        in VanillaDrawRangeState currentRange, float marginBlocks, long renderFrame)
+    {
+        if (!currentRange.Available || width == 0 || depth == 0) return 0;
+
+        int queued = 0;
+        for (int z = minChunkZ; z < minChunkZ + depth; z++)
+        {
+            for (int x = minChunkX; x < minChunkX + width; x++)
+            {
+                int slot = ColumnSlot(x, z);
+                bool tracked = columnTags[slot] == PackColumn(x, z);
+                if (tracked && columnReady[slot] == verticalChunks) continue;
+                if (currentRange.ColumnCertainlyNotDrawn(x, z, marginBlocks)) continue;
+
+                bool columnEnteredWidest = !previousRange.Available
+                    || previousRange.ColumnCertainlyNotDrawn(x, z, marginBlocks);
+                if (!tracked)
+                {
+                    if (!columnEnteredWidest) continue;
+                    for (int y = 0; y < verticalChunks; y++)
+                    {
+                        if (EnqueueCandidateFront(new VanillaChunkCell(x, y, z), renderFrame,
+                            prepareColumn: true))
+                            queued++;
+                    }
+                    continue;
+                }
+
+                int baseIndex = slot * verticalChunks;
+                for (int y = 0; y < verticalChunks; y++)
+                {
+                    int index = baseIndex + y;
+                    if ((VanillaReadinessState)states[index] == VanillaReadinessState.VanillaReady)
+                        continue;
+                    if ((flags[index] & PublicationPendingFlag) != 0) continue;
+
+                    bool hasSphere = !float.IsNaN(sphereCentreX[index]) && lodMasks[index] != 0;
+                    if (hasSphere)
+                    {
+                        if (!currentRange.DrawsWithMargin(sphereCentreX[index], sphereCentreZ[index],
+                            lodMasks[index], marginBlocks))
+                            continue;
+                    }
+                    else if (!columnEnteredWidest)
+                    {
+                        continue;
+                    }
+
+                    if (EnqueueCandidateFront(new VanillaChunkCell(x, y, z), renderFrame))
+                        queued++;
+                }
+            }
+        }
+        return queued;
     }
 
     /// <summary>
