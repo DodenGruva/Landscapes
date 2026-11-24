@@ -286,9 +286,11 @@ public class VintageHorizonsConfig
 
     /// <summary>
     /// Far Clouds: the game builds its volumetric cloud grid out to this many blocks each way
-    /// (<see cref="Render.FarClouds"/>). Off by default: its cost is unmeasured. `.dlclouds` writes both.
+    /// (<see cref="Render.FarClouds"/>). The Clouds switch on General since 0.5.3-dev.101, and on by
+    /// default then, as Quality (what a fresh install draws) has it (owner, 2026-11-23); off until
+    /// then. `.dlclouds` writes both.
     /// </summary>
-    public bool FarClouds;
+    public bool FarClouds = true;
     public int FarCloudsReachBlocks = Render.FarClouds.DefaultReachBlocks;
 
     /// <summary>
@@ -338,6 +340,9 @@ public class VintageHorizonsConfig
     public float FarCloudsStormThickness = Render.CloudLook.Default.StormThickness;
     public float FarCloudsStormDarkening = Render.CloudLook.Default.StormDarkening;
     public float TerrainShadows = Render.CloudLook.Default.TerrainShadows;
+
+    /// <summary>The Shadows switch on General (0.5.3-dev.101): off, no terrain shadows and no shadow maps; the dials keep their values.</summary>
+    public bool TerrainShadowsOn = true;
     public float SmallTerrainShadows = Render.CloudLook.Default.SmallShadows;
     public float HazeStrength = Render.CloudLook.Default.HazeStrength;
     public float HazeDistanceKm = Render.CloudLook.Default.HazeDistanceKm;
@@ -903,6 +908,7 @@ public partial class VintageHorizonsModSystem : ModSystem
             renderer?.ContinueLoadingWhilePaused ?? config.LoadWhilePaused, preset.Visuals,
             renderer?.TaaDials ?? ConfiguredTaaDials(), preset.ApplyTo(CurrentSilhouetteSettings()),
             preset.TargetPixels);
+        ApplyPresetWeather(preset);
         Mod.Logger.Notification("[Landscapes] First-run preset: {0}.", preset.Name);
         capi.ShowChatMessage("[Landscapes] " + preset.Name
             + " preset chosen. Change it any time in Settings > Landscapes or with .dlconfig.");
@@ -4182,6 +4188,23 @@ public partial class VintageHorizonsModSystem : ModSystem
         SaveConfig();
     }
 
+    /// <summary>Whether far clouds are on now: the game's grid where the hook is in, the saved switch otherwise.</summary>
+    bool CloudsOn => FarClouds.Installed ? FarClouds.Enabled : config.FarClouds;
+
+    /// <summary>
+    /// A preset's clouds, rain and shadows (0.5.3-dev.101), applied and saved as the settings window's
+    /// Save does; the reaches, far weather, cloud shadows and every other dial stay as they are. Rain
+    /// turned on with no reach left gets the default one.
+    /// </summary>
+    void ApplyPresetWeather(LodPreset preset)
+    {
+        int rainReach = preset.Rain && config.FarCloudsRainReachBlocks == 0
+            ? FarRainTable.DefaultReachBlocks : config.FarCloudsRainReachBlocks;
+        SaveCloudSettings(preset.Clouds, FarCloudFill.Installed ? FarCloudFill.On : config.FarCloudsFill,
+            config.FarCloudsShadows, preset.Rain, config.FarCloudsReachBlocks, rainReach);
+        SaveCloudLook(preset.ApplyTo(ConfiguredCloudLook()));
+    }
+
     CloudLook ConfiguredCloudLook() => new CloudLook(config.FarCloudsShadowDepth, config.FarCloudsShadowSeamFade,
         config.FarCloudsRainTone, config.FarCloudsRainDensity, config.FarCloudsRainClouds, config.TerrainShadows,
         config.SmallTerrainShadows, config.HazeStrength, config.HazeDistanceKm,
@@ -4189,7 +4212,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         config.WetGround, config.SnowGround, config.HailGround,
         config.DistantLightning, config.LightningRate, config.LightningBrightness, config.LightningSize,
         config.LightningBolts, config.LightningGroundGlow, config.ThunderVolume, config.LightningSkyGlow,
-        config.LightningGroundGlowArea, config.LightningBoltGlowArea).Normalize();
+        config.LightningGroundGlowArea, config.LightningBoltGlowArea, config.TerrainShadowsOn).Normalize();
 
     /// <summary>Puts a cloud look in force at once, without saving it: the dials preview with this.</summary>
     void ApplyCloudLook(CloudLook look)
@@ -4201,7 +4224,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         if (renderer == null) return;
         renderer.OrderedRainTone = look.RainTone;
         renderer.OrderedPrecipitationDensity = look.RainDensity;
-        renderer.TerrainShadowStrength = look.TerrainShadows;
+        renderer.TerrainShadowStrength = look.TerrainShadowsInForce;
         renderer.SmallShadowShare = look.SmallShadows;
         renderer.HazeStrength = look.HazeStrength;
         renderer.HazeDistanceBlocks = look.HazeDistanceKm * 1000f;
@@ -4225,6 +4248,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         config.FarCloudsStormThickness = look.StormThickness;
         config.FarCloudsStormDarkening = look.StormDarkening;
         config.TerrainShadows = look.TerrainShadows;
+        config.TerrainShadowsOn = look.Shadows;
         config.SmallTerrainShadows = look.SmallShadows;
         config.HazeStrength = look.HazeStrength;
         config.HazeDistanceKm = look.HazeDistanceKm;

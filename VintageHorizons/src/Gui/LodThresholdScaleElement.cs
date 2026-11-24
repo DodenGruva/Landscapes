@@ -142,13 +142,17 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
     const int CloudMarker = LodWorld.MaxLevel + 3;
     const int RainMarker = LodWorld.MaxLevel + 4;
     // Each weather handle has its own row so the handles stay usable at identical distances.
-    const double BandOffsetY = 112;
-    const double TopDistanceLabelOffsetY = -104;
-    const double CloudLabelOffsetY = -79;
-    const double RainLabelOffsetY = -60;
-    const double UpperLodLabelOffsetY = -40;
+    // 0.5.3-dev.101 (owner, 2026-11-23): the L1-L6 boxes are one line ("L1 928"), so every lane
+    // moved in toward the bar and the whole map is 44 units shorter, room for the switches below.
+    internal const double BandOffsetY = 85;
+    const double TopDistanceLabelOffsetY = -85;
+    const double CloudLabelOffsetY = -60;
+    const double RainLabelOffsetY = -41;
+    const double UpperLodLabelOffsetY = -22;
     const double LowerLodLabelOffsetY = 37;
-    const double BottomDistanceLabelOffsetY = 79;
+    const double BottomDistanceLabelOffsetY = 61;
+    const int MarkerLabelWidth = 80;
+    const int MarkerLabelHeight = 20;
     const int WeatherLabelWidth = 110;
     const int WeatherLabelHeight = 16;
 
@@ -188,8 +192,8 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
         SetValues(initialValues);
         MouseOverCursor = "move";
 
-        int markerWidth = scaledi(64);
-        int markerHeight = scaledi(38);
+        int markerWidth = scaledi(MarkerLabelWidth);
+        int markerHeight = scaledi(MarkerLabelHeight);
         for (int i = 0; i < markerLabels.Length; i++)
         {
             markerLabels[i] = api.Gui.TextTexture.GenTextTexture(
@@ -254,6 +258,23 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
         drawLabel.Dispose();
         drawLabel = NewDistanceLabel("Cache", drawDistance);
         SetSilhouette(silhouetteReach, silhouettesEnabled);
+    }
+
+    /// <summary>The Clouds and Rain handles' reaches, 0 for off (hidden), as the General switches set them.</summary>
+    public void SetWeather(int clouds, int rain)
+    {
+        if (clouds != cloudReach)
+        {
+            cloudReach = clouds;
+            cloudLabel.Dispose();
+            cloudLabel = NewWeatherLabel("Clouds", cloudReach, "Vanilla");
+        }
+        if (rain != rainReach)
+        {
+            rainReach = rain;
+            rainLabel.Dispose();
+            rainLabel = NewWeatherLabel("Rain", rainReach, "Off");
+        }
     }
 
     public void SetSilhouette(int reach, bool enabled)
@@ -397,10 +418,14 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
         if (silhouettesEnabled)
             RenderDistanceMarker(silhouetteReach, silhouetteLabel, BottomDistanceLabelOffsetY,
                 ColorUtil.ToRgba(255, 126, 177, 242), left, width, bandY, bandHeight, z);
-        RenderDistanceMarker(cloudReach, cloudLabel, CloudLabelOffsetY,
-            ColorUtil.ToRgba(255, 218, 227, 242), left, width, bandY, bandHeight, z, cloudIcon);
-        RenderDistanceMarker(rainReach, rainLabel, RainLabelOffsetY,
-            ColorUtil.ToRgba(255, 99, 196, 242), left, width, bandY, bandHeight, z, rainIcon);
+        // Off (0), a weather handle is hidden, as the General switches turn it off (dev.101); one
+        // dragged to off stays in sight until it is let go.
+        if (cloudReach > 0 || dragging == CloudMarker)
+            RenderDistanceMarker(cloudReach, cloudLabel, CloudLabelOffsetY,
+                ColorUtil.ToRgba(255, 218, 227, 242), left, width, bandY, bandHeight, z, cloudIcon);
+        if (rainReach > 0 || dragging == RainMarker)
+            RenderDistanceMarker(rainReach, rainLabel, RainLabelOffsetY,
+                ColorUtil.ToRgba(255, 99, 196, 242), left, width, bandY, bandHeight, z, rainIcon);
     }
 
     public override void OnMouseDownOnElement(ICoreClientAPI api, MouseEvent args)
@@ -454,8 +479,9 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
         double width = Math.Max(1, Bounds.InnerWidth - scaled(24));
         double bandY = Bounds.renderY + scaled(BandOffsetY);
         double relativeY = (mouseY - bandY) / scaled(1);
-        if (relativeY >= CloudLabelOffsetY && relativeY < RainLabelOffsetY) return CloudMarker;
-        if (relativeY >= RainLabelOffsetY && relativeY < RainLabelOffsetY + WeatherLabelHeight + 2) return RainMarker;
+        if (cloudReach > 0 && relativeY >= CloudLabelOffsetY && relativeY < RainLabelOffsetY) return CloudMarker;
+        if (rainReach > 0 && relativeY >= RainLabelOffsetY && relativeY < RainLabelOffsetY + WeatherLabelHeight + 2)
+            return RainMarker;
         int nearest = VanillaMarker;
         double nearestDistance = double.MaxValue;
 
@@ -597,13 +623,16 @@ internal sealed class LodThresholdScaleElement : GuiElementControl
         name + " " + (value > 0 ? value.ToString("N0") : off), CairoFont.WhiteDetailText().WithFontSize(12),
         scaledi(WeatherLabelWidth), scaledi(WeatherLabelHeight), null!, EnumTextOrientation.Center, true);
 
-    string MarkerText(int index) => $"L{index + 1}\n({values[index]})";
+    internal string MarkerText(int index) => MarkerTextFor(index, values[index]);
+
+    /// <summary>One line, the level and its distance (owner, 2026-11-23; two lines until dev.100).</summary>
+    internal static string MarkerTextFor(int index, int blocks) => $"L{index + 1} {blocks}";
 
     void RefreshMarkerLabel(int index)
     {
         markerLabels[index]?.Dispose();
         markerLabels[index] = api.Gui.TextTexture.GenTextTexture(
-            MarkerText(index), CairoFont.WhiteDetailText(), scaledi(64), scaledi(38),
+            MarkerText(index), CairoFont.WhiteDetailText(), scaledi(MarkerLabelWidth), scaledi(MarkerLabelHeight),
             null!, EnumTextOrientation.Center, true);
     }
 

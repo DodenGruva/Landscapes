@@ -2612,7 +2612,7 @@ public static class SilhouetteChecks
 
         // Farseer's tab went in 0.4.166 (owner, 2026-10-19): its two switches are on General and
         // every dial is in the Developer tab's Farseer look and Seam fog groups.
-        c.True(dialog.Contains("const string FarseerTitle = \"Farseer horizon terrain\";", StringComparison.Ordinal)
+        c.True(dialog.Contains("const string FarseerTitle = \"Farseer Horizon\";", StringComparison.Ordinal)
                 && dialog.Contains("\"silhouette-enabled\", FarseerTitle, FarseerCost,", StringComparison.Ordinal)
                 && dialog.Contains("\"silhouette-enabled\"", StringComparison.Ordinal)
                 && dialog.Contains("ComposeSilhouetteDials", StringComparison.Ordinal)
@@ -2628,8 +2628,8 @@ public static class SilhouetteChecks
                 && scale.Contains("silhouettesEnabled", StringComparison.Ordinal)
                 && scale.Contains("MarkerText(index)", StringComparison.Ordinal)
                 && scale.Contains("MarkerText(index), CairoFont.WhiteDetailText()", StringComparison.Ordinal)
-                && scale.Contains("$\"L{index + 1}\\n({values[index]})\"", StringComparison.Ordinal),
-            "General's taller distance scale uses the Vanilla label font and stacks each LOD distance below its short name");
+                && scale.Contains("$\"L{index + 1} {blocks}\"", StringComparison.Ordinal),
+            "General's distance scale uses the Vanilla label font and puts each LOD distance on one line beside its name (owner, 2026-11-23)");
         c.True(dialog.Contains("int reach = LodSilhouetteSettings.ClampReach(blocks);",
                     StringComparison.Ordinal)
                 && dialog.Contains("silhouettes.Preview(pendingSilhouettes);", StringComparison.Ordinal),

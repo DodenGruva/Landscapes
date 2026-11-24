@@ -2657,10 +2657,11 @@ public static class StaticAssetChecks
         c.True(scale.Contains("values[dragging - 1] + LodWorld.ThresholdStepBlocks", StringComparison.Ordinal)
             && scale.Contains("values[dragging + 1] - LodWorld.ThresholdStepBlocks", StringComparison.Ordinal),
             "each LOD marker remains constrained by both neighbours");
-        c.True(scale.Contains("$\"L{index + 1}\\n({values[index]})\"", StringComparison.Ordinal)
+        c.True(scale.Contains("$\"L{index + 1} {blocks}\"", StringComparison.Ordinal)
+            && LodThresholdScaleElement.MarkerTextFor(0, 928) == "L1 928"
             && scale.Contains("MarkerText(index), CairoFont.WhiteDetailText()", StringComparison.Ordinal)
             && scale.Contains("Render2DLoadedTexture(label, labelX", StringComparison.Ordinal),
-            "the moving LOD handles use the Vanilla font and stack each distance under L1-L6");
+            "the moving LOD handles use the Vanilla font, each a single line \"L1 928\" (owner, 2026-11-23)");
         c.True(scale.Contains("const int MaxDrawDistance = 32768", StringComparison.Ordinal)
             && scale.Contains("const int DrawDistanceStep = 128", StringComparison.Ordinal)
             && dialog.Contains("MaxDrawDistance = LodThresholdScaleLayout.MaxDrawDistance", StringComparison.Ordinal),
@@ -2719,8 +2720,8 @@ public static class StaticAssetChecks
             c.True(dialog.Contains($"\"{key}\"", StringComparison.Ordinal),
                 $"the settings window has a row for {key}");
         }
-        c.True(dialog.Contains("AddToggle(composer, left ? 0 : 1, y, row.Key, row.Title, row.Cost, row.Tip,", StringComparison.Ordinal)
-                && dialog.Contains("on => OnVisualChanged(row, on));", StringComparison.Ordinal),
+        c.True(dialog.Contains("AddGridToggle(composer, column, line, row.Key, row.Title, row.Cost, row.Tip, on => OnVisualChanged(row, on));",
+                StringComparison.Ordinal),
             "each visual row is a switch bound to its own row rather than a hand-written pair");
         c.True(dialog.Contains("LodPreset.All.Select(preset => preset.Name).Append(\"Custom\")", StringComparison.Ordinal)
             && LodPreset.All.Select(preset => preset.Name).SequenceEqual(new[] { "Performance", "Balanced", "Quality", "Max" }),
@@ -2733,13 +2734,36 @@ public static class StaticAssetChecks
                 && LodVisualSettings.Balanced.BandReach == LodVisualSettings.BalancedBandReach,
             "Balanced keeps biome and tree colours and blends the seam over a third of level 0 (owner, 2026-11-03)");
         LodSilhouetteSettings farseer = LodSilhouetteSettings.Default;
+        VintageHorizons.Render.CloudLook look = VintageHorizons.Render.CloudLook.Default;
         c.True(LodPreset.All.All(preset => LodPreset.Matching(preset.Visuals, preset.DrawDistance,
-                    preset.ApplyTo(farseer), true, preset.TargetPixels) == preset)
+                    preset.ApplyTo(farseer), true, preset.TargetPixels, preset.Clouds, preset.Rain,
+                    preset.ApplyTo(look)) == preset)
                 && LodPreset.Matching(LodPreset.Quality.Visuals, 4096, LodPreset.Quality.ApplyTo(farseer),
-                    true, LodPreset.Quality.TargetPixels) == null
+                    true, LodPreset.Quality.TargetPixels, true, true, look) == null
                 && LodPreset.Matching(LodPreset.Quality.Visuals, 8192, LodPreset.Quality.ApplyTo(farseer),
-                    false, LodPreset.Quality.TargetPixels) == null,
+                    false, LodPreset.Quality.TargetPixels, true, true, look) == null,
             "a preset reads back as itself; a dragged draw distance or Automatic off reads as Custom");
+        // Owner, 2026-11-23 (0.5.3-dev.101): presets set clouds, rain and shadows.
+        c.True(!LodPreset.Performance.Clouds && !LodPreset.Performance.Rain && !LodPreset.Performance.Shadows
+                && LodPreset.Balanced.Clouds && !LodPreset.Balanced.Rain && LodPreset.Balanced.Shadows
+                && LodPreset.Balanced.SmallShadows == 0f
+                && LodPreset.Quality is { Clouds: true, Rain: true, Shadows: true }
+                && LodPreset.Max is { Clouds: true, Rain: true, Shadows: true }
+                && LodPreset.Quality.SmallShadows == look.SmallShadows && LodPreset.Max.SmallShadows == look.SmallShadows,
+            "Performance has no clouds, rain or shadows; Balanced clouds and large shadows only; Quality and Max all");
+        c.True(LodPreset.Matching(LodPreset.Quality.Visuals, 8192, LodPreset.Quality.ApplyTo(farseer), true,
+                    LodPreset.Quality.TargetPixels, true, false, look) == null
+                && LodPreset.Matching(LodPreset.Quality.Visuals, 8192, LodPreset.Quality.ApplyTo(farseer), true,
+                    LodPreset.Quality.TargetPixels, true, true, look with { Shadows = false }) == null
+                && LodPreset.Matching(LodPreset.Balanced.Visuals, 8192, LodPreset.Balanced.ApplyTo(farseer), true,
+                    LodPreset.Balanced.TargetPixels, true, true, LodPreset.Balanced.ApplyTo(look)) == null
+                && LodPreset.Matching(LodPreset.Performance.Visuals, 2048, LodPreset.Performance.ApplyTo(farseer), true,
+                    LodPreset.Performance.TargetPixels, false, true, LodPreset.Performance.ApplyTo(look)) == LodPreset.Performance,
+            "rain or shadows off Quality reads as Custom, Balanced with rain too; rain left on with clouds off still is Performance");
+        c.True(LodPreset.Performance.ApplyTo(look with { SmallShadows = 0.3f }).SmallShadows == 0.3f
+                && LodPreset.Balanced.ApplyTo(look).SmallShadows == 0f && !LodPreset.Performance.ApplyTo(look).Shadows
+                && (look with { Shadows = false }).TerrainShadowsInForce == 0f && look.TerrainShadowsInForce == look.TerrainShadows,
+            "a preset sets the shadow switch and small shadows' share; Shadows off draws none and keeps the dial");
         c.True(LodPreset.Quality.TargetPixels == LodAutoThresholds.DefaultTargetPixels
                 && LodPreset.Balanced.TargetPixels == 2f && LodPreset.Performance.TargetPixels == 3f,
             "presets hand LOD levels over at 1.5, 2 and 3 px on screen (owner, 2026-10-19)");
@@ -2786,15 +2810,12 @@ public static class StaticAssetChecks
             "the presets are a row of buttons, the current combination lit (owner, 2026-11-03)");
         c.True(dialog.Contains("composer.AddStaticText(\"Cost\", CairoFont.WhiteDetailText()",
                 StringComparison.Ordinal)
-            && dialog.Contains("ElementBounds.Fixed(VintageHorizonsConfigLayout.ColumnCostX(column),", StringComparison.Ordinal)
-            && dialog.Contains("VintageHorizonsConfigLayout.VisualRowsY - 16",
+            && dialog.Contains("ElementBounds.Fixed(VintageHorizonsConfigLayout.GridCostX(column),", StringComparison.Ordinal)
+            && dialog.Contains("VintageHorizonsConfigLayout.VisualRowsY - 18",
                 StringComparison.Ordinal),
             "the per-row cost words carry a column heading over the same box they use");
 
-        double featureBottom = VintageHorizonsConfigLayout.VisualRowsY
-            + (VintageHorizonsConfigLayout.VisualLineCount - 1)
-                * VintageHorizonsConfigLayout.VisualRowHeight
-            + 32;
+        double featureBottom = VintageHorizonsConfigLayout.GridRowY(VintageHorizonsConfigLayout.GridRows - 1) + 32;
         c.True(featureBottom < VintageHorizonsConfigLayout.ButtonY,
             "all visual rows finish above the action buttons");
         c.True(VintageHorizonsConfigLayout.ShowTaaY + 32
@@ -2804,10 +2825,10 @@ public static class StaticAssetChecks
                 - VintageHorizonsConfigLayout.Margin - 12 >= 280
             && dialog.Contains("row.Title, CairoFont.WhiteSmallishText()", StringComparison.Ordinal),
             "long anti-aliasing labels get a wide single-line smallish-text column");
-        c.True(VintageHorizonsConfigLayout.ScaleHeight >= 200
+        c.True(VintageHorizonsConfigLayout.ScaleHeight >= LodThresholdScaleElement.BandOffsetY + 61 + 24
                 && VintageHorizonsConfigLayout.ScaleY + VintageHorizonsConfigLayout.ScaleHeight
                     <= VintageHorizonsConfigLayout.RuleY,
-            "the distance map has four clear marker lanes and finishes above the rule");
+            "the distance map holds its lanes down to the Farseer box and finishes above the rule");
 
         c.True(settings.Contains(
                 "internal const string HarmonyId = \"dodenslandscapes.settingstab\"",

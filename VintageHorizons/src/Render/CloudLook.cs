@@ -36,8 +36,14 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
     float LightningBrightness = CloudLook.DefaultLightningBrightness, float LightningSize = CloudLook.DefaultLightningSize,
     float LightningBolts = StormLightning.DefaultBolts, float GroundGlow = CloudLook.DefaultGroundGlow,
     float ThunderVolume = 1f, float SkyGlow = CloudLook.DefaultSkyGlow, float GroundGlowArea = CloudLook.DefaultGroundGlowArea,
-    float BoltGlowArea = CloudLook.DefaultBoltGlowArea)
+    float BoltGlowArea = CloudLook.DefaultBoltGlowArea, bool Shadows = true)
 {
+    /// <summary>
+    /// The Shadows switch on General (0.5.3-dev.101, owner): off, terrain shadows are not drawn and no
+    /// shadow map is built; the TerrainShadows and SmallShadows dials keep their values for when it is on.
+    /// </summary>
+    internal float TerrainShadowsInForce => Shadows ? TerrainShadows : 0f;
+
     /// <summary>The lightning switch and dials as the renderer takes them (dev.82). <c>Lightning</c>:
     /// distant lightning in storm clouds, off computes and lights nothing; <c>LightningRate</c>: how often
     /// strokes come, 0-4; <c>LightningBrightness</c>: how bright a flash is, 0-3; <c>LightningSize</c>: how
@@ -66,7 +72,7 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
         Lightning, Math.Clamp(LightningRate, 0f, 4f), Math.Clamp(LightningBrightness, 0f, 3f),
         Math.Clamp(LightningSize, 0.25f, 3f), Math.Clamp(LightningBolts, 0f, 1f), Math.Clamp(GroundGlow, 0f, 6f),
         Math.Clamp(ThunderVolume, 0f, 2f), Math.Clamp(SkyGlow, 0f, 3f), Math.Clamp(GroundGlowArea, 0.25f, 10f),
-        Math.Clamp(BoltGlowArea, 0.25f, 10f));
+        Math.Clamp(BoltGlowArea, 0.25f, 10f), Shadows);
 
     /// <summary>The cloud and shadow dials back to their defaults; haze and the ground under weather,
     /// which share Developer > Haze, and lightning, on Developer > Lightning, left as they are.</summary>

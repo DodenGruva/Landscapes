@@ -83,14 +83,14 @@ public static class SettingsWindowChecks
     static void FarseerRowOnGeneral(Check c)
     {
         string dialog = Source("Gui", "VintageHorizonsConfigDialog.cs");
-        c.True(dialog.Contains("const string FarseerTitle = \"Farseer horizon terrain\";", StringComparison.Ordinal)
+        c.True(dialog.Contains("const string FarseerTitle = \"Farseer Horizon\";", StringComparison.Ordinal)
                 && dialog.Contains("\"silhouette-enabled\", FarseerTitle, FarseerCost,", StringComparison.Ordinal)
                 && dialog.Contains("\"silhouette-enabled\"", StringComparison.Ordinal)
                 && dialog.Contains("\"silhouette-fog\"", StringComparison.Ordinal),
             "Farseer and the seam fog have their switches on General");
         c.True(dialog.Contains("bool noSampler = silhouettes.NoSampler();", StringComparison.Ordinal)
                 && dialog.Contains("noSampler ? FarseerTip + \"\\n\\n\" + NoSamplerWarning : FarseerTip", StringComparison.Ordinal)
-                && dialog.Contains("ElementBounds.Fixed(noteX, Y(VisualLine(0) + 5), noteWidth, 22)", StringComparison.Ordinal),
+                && dialog.Contains("ElementBounds.Fixed(noteX, Y(VintageHorizonsConfigLayout.GridRowY(0) + 5), noteWidth, 22)", StringComparison.Ordinal),
             "with no sampler mod Farseer's row shows a short red note beside its title, and its hover explains (owner, 2026-11-03)");
         c.True(VintageHorizonsConfigDialog.NoSamplerNote == "NO SAMPLER",
             "the note fits between Farseer's title and its cost word");
@@ -247,10 +247,20 @@ public static class SettingsWindowChecks
                 && VintageHorizonsConfigLayout.RuleY + VintageHorizonsConfigLayout.RuleHeight
                     <= VintageHorizonsConfigLayout.VisualHeadingY - 2,
             "a rule sits between the bar and the visual features heading");
-        c.True(VintageHorizonsConfigLayout.VisualRowsPerColumn + 1 == VintageHorizonsConfigLayout.VisualLineCount
-                && VintageHorizonsConfigLayout.VisualRowCount - VintageHorizonsConfigLayout.VisualRowsPerColumn + 2
-                    <= VintageHorizonsConfigLayout.VisualLineCount,
-            "Farseer and five features fill the left column; the fog, all-cores and three features the right");
+        // Owner, 2026-11-23 (0.5.3-dev.101): three columns of five, Clouds, Rain and Shadows added.
+        var places = VintageHorizonsConfigDialog.Rows.Select(row => VintageHorizonsConfigDialog.GridPlace(row.Key))
+            .Concat(new[] { (0, 0), (1, 0), (2, 0), (2, 1), (2, 2), (2, 3), (2, 4) }).ToList();
+        c.True(places.Count == VintageHorizonsConfigLayout.GridColumns * VintageHorizonsConfigLayout.GridRows
+                && places.Distinct().Count() == places.Count
+                && places.All(p => p.Item1 < VintageHorizonsConfigLayout.GridColumns && p.Item2 < VintageHorizonsConfigLayout.GridRows),
+            "fifteen switches fill the three-by-five grid, one to a cell");
+        c.True(VintageHorizonsConfigLayout.GridCostX(0) - VintageHorizonsConfigLayout.GridColumnX(0) - 4 >= 150
+                && VintageHorizonsConfigLayout.GridColumnX(2) + VintageHorizonsConfigLayout.GridColumnWidth
+                    <= VintageHorizonsConfigLayout.SwitchX + 32 + 0.01,
+            "each grid title has 150 units before its cost word, and the third column ends under the Automatic switch");
+        c.True(VintageHorizonsConfigDialog.Rows.All(row => row.Title.Length <= 18) && dialog.Contains("\"All-Cores GC\"", StringComparison.Ordinal)
+                && dialog.Contains("const string FarseerTitle = \"Farseer Horizon\";", StringComparison.Ordinal),
+            "the feature names are the owner's short ones");
         c.True(LodPreset.All.All(preset => preset.Visuals.PlantTextures),
             "Plant Textures is on in every preset");
         c.True(VintageHorizonsConfigLayout.ColumnX(1) + VintageHorizonsConfigLayout.ColumnWidth
@@ -274,9 +284,9 @@ public static class SettingsWindowChecks
             "the visual features heading finishes before the first feature row");
         c.True(VintageHorizonsConfigLayout.RowSwitchSize <= VintageHorizonsConfigLayout.VisualRowHeight - 2,
             "a row's switch fits its pitch");
-        c.True(VintageHorizonsConfigLayout.VisualRowsY
-                    + VintageHorizonsConfigLayout.VisualLineCount * VintageHorizonsConfigLayout.VisualRowHeight
-                    <= VintageHorizonsConfigLayout.ButtonY - 10,
+        c.True(VintageHorizonsConfigLayout.GridRowY(VintageHorizonsConfigLayout.GridRows)
+                    <= VintageHorizonsConfigLayout.ButtonY - 10
+                && VintageHorizonsConfigLayout.RowSwitchSize <= VintageHorizonsConfigLayout.GridRowHeight - 2,
             "the features end above the action row, with room to breathe");
         c.True(VintageHorizonsConfigLayout.VersionTopX
                     >= VintageHorizonsConfigLayout.PresetButtonX(LodPreset.All.Length)
@@ -285,7 +295,7 @@ public static class SettingsWindowChecks
                     <= VintageHorizonsConfigLayout.Width - VintageHorizonsConfigLayout.Margin
                 && dialog.Contains("Y(VintageHorizonsConfigLayout.VersionTopY)", StringComparison.Ordinal),
             "on General the version sits after Custom at the end of the preset row (owner, 2026-11-03)");
-        c.True(VintageHorizonsConfigLayout.VisualHeadingY + 22 <= VintageHorizonsConfigLayout.VisualRowsY - 16
+        c.True(VintageHorizonsConfigLayout.VisualHeadingY + 22 <= VintageHorizonsConfigLayout.VisualRowsY - 18
                 && dialog.Contains("HeadingFont().WithOrientation(EnumTextOrientation.Center)", StringComparison.Ordinal),
             "Visual features is centred, and the Cost captions sit just over their rows, clear of it");
         // Lora Bold runs about 6.2 units a point for \"Performance\", the longest name (2026-11-03 review).

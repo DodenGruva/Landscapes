@@ -114,17 +114,18 @@ internal static class VintageHorizonsConfigLayout
     internal const double ScaleY = 138;
 
     /// <summary>
-    /// 214 so each lane of marker boxes has a gap to the next: at 200 the Farseer box sat on the
-    /// lower LOD boxes (L4 over Farseer in the owner's 0.4.166 screenshot). The lanes themselves are
-    /// in <see cref="LodThresholdScaleElement"/>; the lowest box ends at 213.
+    /// 170 since the L1-L6 boxes became one line (owner, 2026-11-23; 0.5.3-dev.101); 214 until then,
+    /// so each lane of two-line marker boxes had a gap to the next (at 200 the Farseer box sat on the
+    /// lower LOD boxes, owner's 0.4.166 screenshot). The lanes themselves are in
+    /// <see cref="LodThresholdScaleElement"/>; the lowest box ends at 169.
     /// </summary>
-    internal const double ScaleHeight = 214;
+    internal const double ScaleHeight = 170;
 
     /// <summary>
     /// A horizontal rule under the bar parts the distances from the switches (owner, 2026-10-19),
     /// where the draw distance heading used to be.
     /// </summary>
-    internal const double RuleY = 354;
+    internal const double RuleY = 310;
     internal const double RuleHeight = 4;
 
     /// <summary>
@@ -132,16 +133,32 @@ internal static class VintageHorizonsConfigLayout
     /// columns, Farseer beside its seam fog first and all-cores collection under the fog, at a
     /// roomier 30-unit pitch now that the page has the space.
     /// </summary>
-    internal const double VisualHeadingY = 364;
-    internal const double VisualRowsY = 412;
+    internal const double VisualHeadingY = 320;
+    internal const double VisualRowsY = 370;
 
     /// <summary>
     /// Both section titles, LOD Thresholds and Visual features, at one size between the row labels
     /// and the old large heading (2026-11-03 window review), in a 28-unit box.
     /// </summary>
     internal const float HeadingFontSize = 22;
-    internal const int VisualLineCount = 6;
+
+    /// <summary>The Developer pages' switch rows (General's grid has its own, below).</summary>
     internal const double VisualRowHeight = 28;
+
+    /// <summary>
+    /// The feature switches as a grid of three columns and five rows (owner, 2026-11-23; 0.5.3-dev.101):
+    /// fifteen switches, Clouds, Rain and Shadows with the twelve before them, under shorter names.
+    /// Two columns of six until then. The rows are roomier than the Developer pages' 28.
+    /// </summary>
+    internal const int GridColumns = 3;
+    internal const int GridRows = 5;
+    internal const double GridRowHeight = 36;
+    internal const double GridColumnWidth = (SwitchX + 32 - Margin - (GridColumns - 1) * ColumnGap) / GridColumns;
+    internal const double GridCostWidth = 62;
+    internal static double GridColumnX(int column) => Margin + column * (GridColumnWidth + ColumnGap);
+    internal static double GridSwitchX(int column) => GridColumnX(column) + GridColumnWidth - RowSwitchSize - 3;
+    internal static double GridCostX(int column) => GridSwitchX(column) - 6 - GridCostWidth;
+    internal static double GridRowY(int row) => VisualRowsY + row * GridRowHeight;
 
 
     /// <summary>
@@ -155,13 +172,6 @@ internal static class VintageHorizonsConfigLayout
 
     /// <summary>The rows' switches, sized to their 28-unit pitch.</summary>
     internal const double RowSwitchSize = 26;
-    internal const int VisualRowCount = 8;
-
-    /// <summary>
-    /// The feature rows run down the left column under Farseer first, then the right column under
-    /// the seam fog and all-cores collection (owner: two columns, 2026-10-19).
-    /// </summary>
-    internal const int VisualRowsPerColumn = 5;
 
     /// <summary>
     /// The two columns span the window from the margin to the right edge of the Automatic
@@ -466,7 +476,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
 
     internal static readonly VisualRow[] Rows =
     {
-        new("seam-blending", "Vanilla and LOD Seam Blending",
+        new("seam-blending", "Seam Blending",
             "Blends the vanilla terrain with LOD terrain using vanilla textures and speckle "
             + "effects.",
             "Low",
@@ -525,7 +535,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             v => v.WaterEffects,
             (v, on) => v with { WaterEffects = on }),
 
-        new("distant-aa", "Distant Anti-Aliasing",
+        new("distant-aa", "Anti-Aliasing",
             "Stops distant terrain shimmering as you move by blending it over several frames.",
             "Low",
             v => v.DistantAntiAliasing,
@@ -848,6 +858,9 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         string version = capi.ModLoader.GetMod("dodenslandscapes")?.Info?.Version ?? "";
         CairoFont versionFont = CairoFont.WhiteDetailText().WithColor(new[] { 1.0, 1.0, 1.0, 0.4 })
             .WithOrientation(EnumTextOrientation.Right);
+        // Shrunk to its box on General, where "0.5.3-dev.100" broke onto a second line (dev.101).
+        if (shownTab == GeneralTab)
+            versionFont = FittedFont(version, Width - Margin - VintageHorizonsConfigLayout.VersionTopX, versionFont);
         composer.AddStaticText(version, versionFont, shownTab == GeneralTab
             ? ElementBounds.Fixed(VintageHorizonsConfigLayout.VersionTopX, Y(VintageHorizonsConfigLayout.VersionTopY),
                 Width - Margin - VintageHorizonsConfigLayout.VersionTopX, 18)
@@ -977,17 +990,21 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         scale = new LodThresholdScaleElement(capi, DisplayedThresholds(),
             vanillaViewDistance, pendingFarCap, pendingSilhouettes.ReachBlocks,
             pendingSilhouettes.Enabled, pendingFarClouds ? pendingCloudReach : 0,
-            pendingRainShafts ? pendingRainReach : 0, OnThresholdChanged, OnVanillaDistanceChanged,
+            pendingFarClouds && pendingRainShafts ? pendingRainReach : 0, OnThresholdChanged, OnVanillaDistanceChanged,
             blocks => OnDrawDistanceChanged(blocks), OnSilhouetteReachChanged,
             blocks =>
             {
                 pendingFarClouds = blocks > 0;
                 if (pendingFarClouds) pendingCloudReach = blocks;
+                RefreshWeatherSwitches();
+                if (activeComposer != null) SetPresetButtons(activeComposer);
             },
             blocks =>
             {
                 pendingRainReach = blocks;
                 pendingRainShafts = blocks > 0;
+                RefreshWeatherSwitches();
+                if (activeComposer != null) SetPresetButtons(activeComposer);
             },
             ElementBounds.Fixed(Margin, Y(VintageHorizonsConfigLayout.ScaleY),
                 Width - 2 * Margin, VintageHorizonsConfigLayout.ScaleHeight))
@@ -999,19 +1016,19 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
 
         AddRule(composer, VintageHorizonsConfigLayout.RuleY);
 
-        // Centred over both columns (owner, 2026-11-03).
+        // Centred over the columns (owner, 2026-11-03).
         composer.AddStaticText("Visual features", HeadingFont().WithOrientation(EnumTextOrientation.Center),
             ElementBounds.Fixed(Margin, Y(VintageHorizonsConfigLayout.VisualHeadingY), Width - 2 * Margin, 28));
-        // The cost words are a column in each half, so each gets a column heading. It sits over
+        // The cost words are a column in each third, so each gets a column heading. It sits over
         // the same box the words themselves use and shares their right edge, because a
         // right-aligned word under a left-aligned heading does not read as one column.
-        for (int column = 0; column < 2; column++)
+        for (int column = 0; column < VintageHorizonsConfigLayout.GridColumns; column++)
         {
             composer.AddStaticText("Cost", CairoFont.WhiteDetailText().WithColor(new[] { 1.0, 1.0, 1.0, 0.6 }),
                 EnumTextOrientation.Right,
-                ElementBounds.Fixed(VintageHorizonsConfigLayout.ColumnCostX(column),
-                    Y(VintageHorizonsConfigLayout.VisualRowsY - 16),
-                    VintageHorizonsConfigLayout.CostWidth, 22));
+                ElementBounds.Fixed(VintageHorizonsConfigLayout.GridCostX(column),
+                    Y(VintageHorizonsConfigLayout.VisualRowsY - 18),
+                    VintageHorizonsConfigLayout.GridCostWidth, 22));
         }
 
         // Farseer and its seam fog lead the list. The fog is its own switch, not Farseer's: it is
@@ -1019,42 +1036,119 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         // Without a sampler mod Farseer builds slowly. A short red note beside its title says so and
         // the row's hover carries the whole warning (owner, 2026-11-03; a line under the features
         // until then).
+        // Three columns of five (owner, 2026-11-23; 0.5.3-dev.101): Farseer beside its seam fog and
+        // Clouds across the top, the terrain looks down the left, the effects down the middle, and
+        // the sky's own switches, then Plant Detail and the all-cores collector, down the right.
         bool noSampler = silhouettes.NoSampler();
-        AddToggle(composer, 0, VisualLine(0), "silhouette-enabled", FarseerTitle, FarseerCost,
+        AddGridToggle(composer, 0, 0, "silhouette-enabled", FarseerTitle, FarseerCost,
             noSampler ? FarseerTip + "\n\n" + NoSamplerWarning : FarseerTip, OnSilhouetteEnabledChanged);
         if (noSampler)
         {
-            double titleEnd = VintageHorizonsConfigLayout.ColumnX(0)
+            double titleEnd = VintageHorizonsConfigLayout.GridColumnX(0)
                 + CairoFont.WhiteSmallishText().GetTextExtents(FarseerTitle).Width / GuiElement.scaled(1);
-            double noteX = titleEnd + 10;
+            double noteX = titleEnd + 8;
             // Up to the cost word, which is right-aligned at the end of its box.
-            double noteWidth = VintageHorizonsConfigLayout.ColumnCostX(0) + VintageHorizonsConfigLayout.CostWidth
-                - 32 - noteX;
+            double noteWidth = Math.Max(20, VintageHorizonsConfigLayout.GridCostX(0)
+                + VintageHorizonsConfigLayout.GridCostWidth - 30 - noteX);
             composer.AddStaticText(NoSamplerNote, FittedFont(NoSamplerNote, noteWidth, NoSamplerFont()),
-                ElementBounds.Fixed(noteX, Y(VisualLine(0) + 5), noteWidth, 22));
+                ElementBounds.Fixed(noteX, Y(VintageHorizonsConfigLayout.GridRowY(0) + 5), noteWidth, 22));
         }
-        AddToggle(composer, 1, VisualLine(0), "silhouette-fog",
-            "Seam fog", SeamFogCost, SeamFogTip, OnSilhouetteFogChanged);
-        // It applies only from the next start, which the hover says along with what this session
-        // runs; Save says so in chat too.
-        AddToggle(composer, 1, VisualLine(1), "all-cores-gc",
-            "All-Cores Garbage Collection", "More RAM", AllCoresTipText(), OnAllCoresChanged);
+        AddGridToggle(composer, 1, 0, "silhouette-fog", "Seam fog", SeamFogCost, SeamFogTip, OnSilhouetteFogChanged);
 
-        // The feature rows: the left column's under Farseer, the rest under all-cores collection.
-        for (int i = 0; i < Rows.Length; i++)
+        foreach (VisualRow row in Rows)
         {
-            VisualRow row = Rows[i];
-            bool left = i < VintageHorizonsConfigLayout.VisualRowsPerColumn;
-            double y = left ? VisualLine(1 + i) : VisualLine(2 + i - VintageHorizonsConfigLayout.VisualRowsPerColumn);
-            AddToggle(composer, left ? 0 : 1, y, row.Key, row.Title, row.Cost, row.Tip,
-                on => OnVisualChanged(row, on));
+            (int column, int line) = GridPlace(row.Key);
+            AddGridToggle(composer, column, line, row.Key, row.Title, row.Cost, row.Tip, on => OnVisualChanged(row, on));
         }
 
-        // Plant Detail over every plant feature, last in the right column (owner, 2026-11-03); the
-        // features themselves are under Developer > Plants. Low: all plants off saved 0.10-0.11 ms
-        // in Session 124's presets, most of it leaf shapes.
-        AddToggle(composer, 1, VisualLine(VintageHorizonsConfigLayout.VisualLineCount - 1), "plant-detail",
-            "Plant Detail", "Low", PlantDetailTip, OnPlantDetailChanged);
+        AddGridToggle(composer, 2, 0, "general-clouds", "Clouds", CloudsCost, CloudsTip, OnCloudsSwitch);
+        AddGridToggle(composer, 2, 1, "general-rain", "Rain", RainCost, RainTip, OnRainSwitch);
+        AddGridToggle(composer, 2, 2, "general-shadows", "Shadows", ShadowsCost, ShadowsTip, OnShadowsSwitch);
+        // Plant Detail over every plant feature (owner, 2026-11-03); the features themselves are
+        // under Developer > Plants. Low: all plants off saved 0.10-0.11 ms in Session 124's presets,
+        // most of it leaf shapes.
+        AddGridToggle(composer, 2, 3, "plant-detail", "Plant Detail", "Low", PlantDetailTip, OnPlantDetailChanged);
+        // It applies only from the next start, which the hover says along with what this session
+        // runs; Save says so in chat too. Last: it is how the game runs, not what it draws.
+        AddGridToggle(composer, 2, 4, "all-cores-gc", "All-Cores GC", "More RAM", AllCoresTipText(), OnAllCoresChanged);
+    }
+
+    /// <summary>Where each of <see cref="Rows"/> sits in General's grid: column, then row.</summary>
+    internal static (int Column, int Row) GridPlace(string key) => key switch
+    {
+        "seam-blending" => (0, 1),
+        "climate-tint" => (0, 2),
+        "climate-range" => (0, 3),
+        "leaf-season" => (0, 4),
+        "water-effects" => (1, 1),
+        "distant-aa" => (1, 2),
+        "distant-lights" => (1, 3),
+        "half-blocks" => (1, 4),
+        _ => throw new ArgumentOutOfRangeException(nameof(key), key, "no place on General's grid"),
+    };
+
+    /// <summary>
+    /// Clouds, Rain and Shadows' cost words (dev.101), provisional: none has been priced alone. Far
+    /// Clouds with its shadows read about 0.07 ms on one ridge view (Session 129), distant rain about
+    /// 0.3 ms in a heavy storm at 1440p (Session 134), terrain shadows' maps a fraction of a
+    /// millisecond to build and nothing between builds (Session 132).
+    /// </summary>
+    const string CloudsCost = "Minimal";
+    const string RainCost = "Low";
+    const string ShadowsCost = "Low";
+
+    const string CloudsTip =
+        "Clouds past vanilla's, out to the Clouds handle on the bar, following the weather of the land "
+        + "under them, with their shadows on distant land. Rain and distant lightning need them. Off, the "
+        + "sky past vanilla's clouds is clear.";
+
+    const string RainTip =
+        "Rain, snow and hail falling from distant clouds, out to the Rain handle on the bar. Needs Clouds.";
+
+    const string ShadowsTip =
+        "Hills, mountains and forests cast shadows across distant land, and the seam fog in them. "
+        + "Developer > Clouds sets how dark they are and how much small hills and trees add. Off, no "
+        + "shadow maps are built.";
+
+    /// <summary>Clouds on General: Far Clouds itself, the same setting as Developer > Clouds' switch.</summary>
+    void OnCloudsSwitch(bool on)
+    {
+        pendingFarClouds = on;
+        if (on && pendingCloudReach <= 0) pendingCloudReach = FarClouds.DefaultReachBlocks;
+        RefreshWeatherSwitches();
+        RefreshVisuals();
+    }
+
+    /// <summary>Rain on General: the falling precipitation switch. It needs clouds, so it waits greyed while they are off.</summary>
+    void OnRainSwitch(bool on)
+    {
+        pendingRainShafts = on;
+        if (on && pendingRainReach == 0) pendingRainReach = FarRainTable.DefaultReachBlocks;
+        RefreshWeatherSwitches();
+        RefreshVisuals();
+    }
+
+    void OnShadowsSwitch(bool on)
+    {
+        pendingCloudLook = pendingCloudLook with { Shadows = on };
+        clouds.PreviewLook(pendingCloudLook);
+        RefreshVisuals();
+    }
+
+    /// <summary>The bar's weather handles and the Rain switch after Clouds or Rain changes.</summary>
+    void RefreshWeatherSwitches()
+    {
+        scale?.SetWeather(pendingFarClouds ? pendingCloudReach : 0,
+            pendingFarClouds && pendingRainShafts ? pendingRainReach : 0);
+        if (activeComposer?.Composed != true || shownTab != GeneralTab) return;
+        GuiElementSwitch rain = activeComposer.GetSwitch("general-rain");
+        rain.Enabled = pendingFarClouds;
+        bool rainShown = pendingFarClouds && pendingRainShafts;
+        if (rain.On != rainShown) rain.On = rainShown;
+        GuiElementSwitch cloudsSwitch = activeComposer.GetSwitch("general-clouds");
+        if (cloudsSwitch.On != pendingFarClouds) cloudsSwitch.On = pendingFarClouds;
+        GuiElementSwitch shadows = activeComposer.GetSwitch("general-shadows");
+        if (shadows.On != pendingCloudLook.Shadows) shadows.On = pendingCloudLook.Shadows;
     }
 
     /// <summary>
@@ -1475,7 +1569,6 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         activeComposer.GetSwitch("developer-options").On = showDeveloper;
     }
 
-    static double VisualLine(int line) => VintageHorizonsConfigLayout.VisualRowsY + line * RowHeight;
 
     /// <summary>
     /// Farseer: nothing measurable on the bench since 0.5.2-dev.31 remembers its coverage, but it
@@ -1499,24 +1592,35 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     /// swallow the click that lands on the switch underneath it.
     /// </summary>
     void AddToggle(GuiComposer composer, int column, double y, string key, string title,
-        string cost, string tip, Action<bool> onToggle)
+        string cost, string tip, Action<bool> onToggle) =>
+        AddToggleAt(composer, VintageHorizonsConfigLayout.ColumnX(column), VintageHorizonsConfigLayout.ColumnCostX(column),
+            VintageHorizonsConfigLayout.CostWidth, VintageHorizonsConfigLayout.ColumnSwitchX(column), y, RowHeight,
+            key, title, cost, tip, onToggle);
+
+    /// <summary>One switch in General's three-column grid (dev.101): its column and row there.</summary>
+    void AddGridToggle(GuiComposer composer, int column, int row, string key, string title,
+        string cost, string tip, Action<bool> onToggle) =>
+        AddToggleAt(composer, VintageHorizonsConfigLayout.GridColumnX(column), VintageHorizonsConfigLayout.GridCostX(column),
+            VintageHorizonsConfigLayout.GridCostWidth, VintageHorizonsConfigLayout.GridSwitchX(column),
+            VintageHorizonsConfigLayout.GridRowY(row), VintageHorizonsConfigLayout.GridRowHeight,
+            key, title, cost, tip, onToggle);
+
+    void AddToggleAt(GuiComposer composer, double x, double costX, double costWidth, double switchX, double y,
+        double rowHeight, string key, string title, string cost, string tip, Action<bool> onToggle)
     {
-        double x = VintageHorizonsConfigLayout.ColumnX(column);
-        double switchX = VintageHorizonsConfigLayout.ColumnSwitchX(column);
-        double costX = VintageHorizonsConfigLayout.ColumnCostX(column);
         const double size = VintageHorizonsConfigLayout.RowSwitchSize;
         composer.AddStaticText(title, FittedFont(title, costX - 4 - x, CairoFont.WhiteSmallishText()),
             ElementBounds.Fixed(x, Y(y + 2), costX - 4 - x, 26));
         if (cost.Length > 0)
         {
             composer.AddStaticText(cost,
-                FittedFont(cost, VintageHorizonsConfigLayout.CostWidth, CairoFont.WhiteDetailText()),
+                FittedFont(cost, costWidth, CairoFont.WhiteDetailText()),
                 EnumTextOrientation.Right,
-                ElementBounds.Fixed(costX, Y(y + 5), VintageHorizonsConfigLayout.CostWidth, 22));
+                ElementBounds.Fixed(costX, Y(y + 5), costWidth, 22));
         }
         composer.AddSwitch(onToggle, ElementBounds.Fixed(switchX, Y(y + 1), size, size), key, size);
         AddTip(composer, tip, CairoFont.WhiteSmallText(), 380,
-            ElementBounds.Fixed(x, Y(y), switchX + size - x, RowHeight - 2), $"tip-{key}");
+            ElementBounds.Fixed(x, Y(y), switchX + size - x, rowHeight - 2), $"tip-{key}");
     }
 
     /// <summary>A rule across the page: a dark line over a faint light one, the groove look of the game's own insets.</summary>
@@ -1548,6 +1652,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         {
             activeComposer.GetSwitch(row.Key).On = row.Read(pendingVisuals);
         }
+        RefreshWeatherSwitches();
     }
 
     const string DeveloperOptionsTip =
@@ -1699,7 +1804,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     /// <summary>What fits beside Farseer's title; the row's hover adds <see cref="NoSamplerWarning"/>.</summary>
     internal const string NoSamplerNote = "NO SAMPLER";
 
-    const string FarseerTitle = "Farseer horizon terrain";
+    const string FarseerTitle = "Farseer Horizon";
 
     static CairoFont NoSamplerFont() => CairoFont.WhiteDetailText().WithColor(GuiStyle.ErrorTextColor);
 
@@ -2479,7 +2584,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
 
     /// <summary>Which preset the current combination is, or the trailing "Custom" entry.</summary>
     int PresetIndex() => LodPreset.Matching(pendingVisuals, pendingFarCap, pendingSilhouettes,
-            pendingAutomatic, pendingTargetPixels) is { } preset
+            pendingAutomatic, pendingTargetPixels, pendingFarClouds, pendingRainShafts, pendingCloudLook) is { } preset
         ? Array.IndexOf(LodPreset.All, preset)
         : LodPreset.All.Length;
 
@@ -2546,7 +2651,20 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         silhouettes.Preview(pendingSilhouettes);
         pendingFarCap = preset.DrawDistance;
         scale?.SetDrawDistance(pendingFarCap);
+        ApplyPresetWeather(preset);
         RefreshVisuals();
+    }
+
+    /// <summary>A preset's clouds, rain and shadows (dev.101); the reaches and the other dials stay.</summary>
+    void ApplyPresetWeather(LodPreset preset)
+    {
+        pendingFarClouds = preset.Clouds;
+        if (preset.Clouds && pendingCloudReach <= 0) pendingCloudReach = FarClouds.DefaultReachBlocks;
+        pendingRainShafts = preset.Rain;
+        if (preset.Rain && pendingRainReach == 0) pendingRainReach = FarRainTable.DefaultReachBlocks;
+        pendingCloudLook = preset.ApplyTo(pendingCloudLook);
+        clouds.PreviewLook(pendingCloudLook);
+        RefreshWeatherSwitches();
     }
 
     void OnVisualChanged(VisualRow row, bool on)
@@ -2576,6 +2694,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         if (farseer.On != pendingSilhouettes.Enabled) farseer.On = pendingSilhouettes.Enabled;
         GuiElementSwitch fog = activeComposer.GetSwitch("silhouette-fog");
         if (fog.On != pendingSilhouettes.FogEnabled) fog.On = pendingSilhouettes.FogEnabled;
+        RefreshWeatherSwitches();
         SetPresetButtons(activeComposer);
         scale?.SetSilhouette(pendingSilhouettes.ReachBlocks, pendingSilhouettes.Enabled);
     }
@@ -2658,8 +2777,8 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     {
         if (shownTab == DeveloperTab && developerGroup == CloudsGroup)
         {
-            // What a fresh install has: Far Clouds off, its fill and shadows on for when it is on.
-            pendingFarClouds = false;
+            // What a fresh install has: Far Clouds on (since dev.101, as Quality), its fill and shadows on.
+            pendingFarClouds = true;
             pendingCloudFill = true;
             pendingCloudShadows = true;
             pendingRainShafts = true;
@@ -2775,6 +2894,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         // alone for the same kind of reason.
         pendingSilhouettes = LodPreset.Quality.ApplyTo(pendingSilhouettes);
         silhouettes.Preview(pendingSilhouettes);
+        ApplyPresetWeather(LodPreset.Quality);
 
         RefreshThresholds();
         if (activeComposer?.Composed != true) return true;

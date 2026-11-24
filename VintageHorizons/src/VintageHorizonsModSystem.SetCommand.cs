@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using Vintagestory.API.Common;
+using VintageHorizons.Render;
 
 namespace VintageHorizons;
 
@@ -141,19 +142,58 @@ public partial class VintageHorizonsModSystem
         var rows = new List<SettingRow>();
 
         // General: the preset, the distances and Farseer.
-        rows.Add(WindowRow("preset", "Preset", "performance, balanced, quality or max",
-            s => LodPreset.Matching(s.Visuals, s.FarCap, s.Silhouettes, s.Automatic, s.TargetPixels)?.Code ?? "custom",
-            (s, v) => Array.Find(LodPreset.All, p => p.Code == v.ToLowerInvariant()) is { } preset
-                // As the window's drop-down does: Automatic on, so the target sets the distances.
-                ? s with
+        // Not a plain window row: a preset also sets clouds, rain and shadows (dev.101).
+        rows.Add(new SettingRow("preset", "Preset", "performance, balanced, quality or max", true,
+            () =>
+            {
+                WindowState s = CurrentWindowState();
+                return LodPreset.Matching(s.Visuals, s.FarCap, s.Silhouettes, s.Automatic, s.TargetPixels,
+                    CloudsOn, config.FarCloudsRainShafts, ConfiguredCloudLook())?.Code ?? "custom";
+            },
+            value =>
+            {
+                if (Array.Find(LodPreset.All, p => p.Code == value.ToLowerInvariant()) is not { } preset)
+                    return $"'{value}' is not one of those";
+                WindowState s = CurrentWindowState();
+                // As the window's buttons do: Automatic on, so the target sets the distances.
+                ApplyWindowState(s with
                 {
                     Automatic = true,
                     TargetPixels = preset.TargetPixels,
                     Visuals = preset.Visuals,
                     Silhouettes = preset.ApplyTo(s.Silhouettes),
                     FarCap = preset.DrawDistance,
-                }
-                : null));
+                });
+                ApplyPresetWeather(preset);
+                return null;
+            }));
+        // General's Clouds, Rain and Shadows switches (dev.101).
+        rows.Add(new SettingRow("clouds", "Clouds", "on or off", true, () => OnOff(CloudsOn), value =>
+        {
+            if (ParseSwitch(value) is not bool on) return $"'{value}' is not on or off";
+            SaveCloudSettings(on, FarCloudFill.Installed ? FarCloudFill.On : config.FarCloudsFill,
+                config.FarCloudsShadows, config.FarCloudsRainShafts, config.FarCloudsReachBlocks,
+                config.FarCloudsRainReachBlocks);
+            return null;
+        }));
+        rows.Add(new SettingRow("rain", "Rain", "on or off (needs clouds)", true,
+            () => OnOff(CloudsOn && config.FarCloudsRainShafts), value =>
+            {
+                if (ParseSwitch(value) is not bool on) return $"'{value}' is not on or off";
+                int rainReach = on && config.FarCloudsRainReachBlocks == 0
+                    ? FarRainTable.DefaultReachBlocks : config.FarCloudsRainReachBlocks;
+                // Rain needs clouds: turning it on turns them on too.
+                SaveCloudSettings(on || CloudsOn, FarCloudFill.Installed ? FarCloudFill.On : config.FarCloudsFill,
+                    config.FarCloudsShadows, on, config.FarCloudsReachBlocks, rainReach);
+                return null;
+            }));
+        rows.Add(new SettingRow("shadows", "Shadows", "on or off", true,
+            () => OnOff(config.TerrainShadowsOn), value =>
+            {
+                if (ParseSwitch(value) is not bool on) return $"'{value}' is not on or off";
+                SaveCloudLook(ConfiguredCloudLook() with { Shadows = on });
+                return null;
+            }));
         rows.Add(WindowRow("draw-distance", "Cache distance",
             $"blocks, {LodThresholdScaleLayout.MinDrawDistance} to {LodThresholdScaleLayout.MaxDrawDistance}",
             s => s.FarCap <= 0 ? "unlimited" : s.FarCap.ToString(CultureInfo.InvariantCulture),

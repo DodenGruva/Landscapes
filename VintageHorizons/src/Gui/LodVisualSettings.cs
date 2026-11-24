@@ -1,3 +1,5 @@
+using VintageHorizons.Render;
+
 namespace VintageHorizons;
 
 /// <summary>
@@ -205,25 +207,34 @@ internal readonly record struct LodVisualSettings(
 /// </summary>
 internal sealed record LodPreset(string Code, string Name, LodVisualSettings Visuals,
     int DrawDistance, bool Farseer, int FarseerReach, bool SeamFog, float TargetPixels,
-    string Summary)
+    string Summary, bool Clouds, bool Rain, bool Shadows, float SmallShadows)
 {
+    // Clouds, rain and shadows (owner, 2026-11-23; 0.5.3-dev.101): Performance has none of them,
+    // Balanced clouds and the large terrain shadows without rain or small shadows, Quality and Max
+    // all of them. Rain needs clouds. The reaches and every shadow dial but small shadows' share
+    // stay the player's.
+
     public static readonly LodPreset Performance = new("performance", "Performance",
         LodVisualSettings.Performance, 2048, true, 8192, false, 3f,
-        "Cached terrain to 2,048 blocks with coarser detail, and a Farseer outline to 8,192. Only the effects that cost nothing.");
+        "Cached terrain to 2,048 blocks with coarser detail, and a Farseer outline to 8,192. Only the effects that cost nothing: no far clouds, rain or terrain shadows.",
+        Clouds: false, Rain: false, Shadows: false, SmallShadows: CloudLook.Default.SmallShadows);
 
     public static readonly LodPreset Balanced = new("balanced", "Balanced",
         LodVisualSettings.Balanced, 8192, true, 8192, true, 2f,
-        "Cached terrain and Farseer to 8,192 blocks, with every effect and a narrow seam blend.");
+        "Cached terrain and Farseer to 8,192 blocks, a narrow seam blend, far clouds and the shadows of hills and mountains; no far rain or small shadows.",
+        Clouds: true, Rain: false, Shadows: true, SmallShadows: 0f);
 
     /// <summary>What a fresh install draws (owner: players should see what the mod can do).</summary>
     public static readonly LodPreset Quality = new("quality", "Quality",
         LodVisualSettings.Quality, 8192, true, 8192, true, LodAutoThresholds.DefaultTargetPixels,
-        "Cached terrain and Farseer to 8,192 blocks, full detail carried further out, with every effect.");
+        "Cached terrain and Farseer to 8,192 blocks, full detail carried further out, with every effect: far clouds, rain and all terrain shadows.",
+        Clouds: true, Rain: true, Shadows: true, SmallShadows: CloudLook.Default.SmallShadows);
 
     /// <summary>Everything on, at the finest detail target there is, which also carries level 0 further out.</summary>
     public static readonly LodPreset Max = new("max", "Max",
         LodVisualSettings.Max, 8192, true, 8192, true, LodAutoThresholds.MinTargetPixels,
-        "Everything at the finest detail, with the seam blend over all of level 0, to 8,192 blocks.");
+        "Everything at the finest detail, with the seam blend over all of level 0, to 8,192 blocks, with far clouds, rain and all terrain shadows.",
+        Clouds: true, Rain: true, Shadows: true, SmallShadows: CloudLook.Default.SmallShadows);
 
     public static readonly LodPreset[] All = { Performance, Balanced, Quality, Max };
 
@@ -235,14 +246,30 @@ internal sealed record LodPreset(string Code, string Name, LodVisualSettings Vis
 
     /// <summary>The preset these values are, or null for a hand-made combination.</summary>
     public static LodPreset? Matching(LodVisualSettings visuals, int drawDistance,
-        LodSilhouetteSettings farseer, bool automatic, float targetPixels) => Array.Find(All, preset =>
+        LodSilhouetteSettings farseer, bool automatic, float targetPixels,
+        bool clouds, bool rain, CloudLook look) => Array.Find(All, preset =>
             preset.Visuals == visuals
             && preset.DrawDistance == drawDistance
             && preset.Farseer == farseer.Enabled
             && preset.SeamFog == farseer.FogEnabled
             && preset.FarseerReach == farseer.ReachBlocks
             && automatic
-            && Math.Abs(preset.TargetPixels - targetPixels) < 0.01f);
+            && Math.Abs(preset.TargetPixels - targetPixels) < 0.01f
+            && preset.MatchesWeather(clouds, rain, look));
+
+    /// <summary>Clouds, rain (which needs clouds) and shadows as this preset sets them; small shadows' share only while shadows are on.</summary>
+    public bool MatchesWeather(bool clouds, bool rain, CloudLook look) =>
+        Clouds == clouds
+        && Rain == (clouds && rain)
+        && Shadows == look.Shadows
+        && (!Shadows || Math.Abs(SmallShadows - look.SmallShadows) < 0.01f);
+
+    /// <summary>The shadow switch and, with shadows on, small shadows' share; every other dial left alone.</summary>
+    public CloudLook ApplyTo(CloudLook look) => look with
+    {
+        Shadows = Shadows,
+        SmallShadows = Shadows ? SmallShadows : look.SmallShadows,
+    };
 
     /// <summary>Farseer's switches and reach set to this preset's; every dial left alone.</summary>
     public LodSilhouetteSettings ApplyTo(LodSilhouetteSettings farseer) => farseer with
