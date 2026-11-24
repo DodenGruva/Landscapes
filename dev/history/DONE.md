@@ -2,6 +2,22 @@
 
 > Tier 3: append-only completion history moved out of `dev/TODO.md`. Released player-visible behavior also belongs in `CHANGELOG.md`.
 
+## 2026-11-23 — Two-pass temporal HZB occlusion culling, pure-solid L1+ shaders, and water-murk junction fix (0.5.3-dev.93–dev.95)
+
+- Solved Session 136's ~1 ms opaque LOD jump in mountain-occlusion views. Replaced the fixed 512-block two-pyramid split
+  with single-pyramid two-pass temporal HZB culling (default on, `.dlhzb twopass on|off`, zero CPU readbacks, same-frame
+  Pass 2 disocclusion rescue), split interior L1+ packed batches onto zero-`discard` pure-solid depth and color shaders
+  (`lodterrainpackedsoliddepth`, `lodterrainpackedsolid`), switched water/climate/weather bilinear lookups to 1-tap
+  hardware filtering via reusable OpenGL sampler objects plus dry-pixel murk early-out and L1+ frost-noise skip, skipped
+  unused legacy shader uploads on packed frames, and added `.dlframe` opaque sub-pass spans (dev.93, decision 113).
+- Fixed dev.93's all-murk terrain bug where Pass 1 omitted `BindExactWaterDepth` while `VanillaShadowShaderPatcher` bound
+  `vhCloudShadowBounds` on unit 10 (dev.94, G402), and healed the braided vanilla-to-LOD water-junction murk seam by
+  sampling combined repaired `liquidDepth` whenever the 2x2 vanilla water footprint is `< 1.0` (dev.95, decision 114, G403;
+  owner: "Excellent. That's all fixed.").
+- Paired three-scene `.dlframe 10 gpu` captures on RX 9070 XT (`1920x1080`) showed `vh:lod opaque` dropping `-14.2%`
+  (`2.082 -> 1.787 ms`, `+18 FPS`), `-15.1%` (`2.380 -> 2.020 ms`, `+23 FPS`), and `-27.0%` (`2.417 -> 1.764 ms`,
+  `+63 FPS`) on the mountain view. See [Session 137](../sessions/SESSION_137.md).
+
 ## 2026-11-23 — Seam fog memory, slope striations and a third off its cost (0.5.3-dev.70–dev.81)
 
 - The fog's edge shimmer was distant anti-aliasing's nudge read through depth (G385); a reprojected memory with turning

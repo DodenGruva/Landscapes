@@ -1091,6 +1091,25 @@ live until the exact replacement persistence revision is acknowledged.
     0.15, 1.3)` with derivative normals, and for bolts ten samples of the coarse land height map hold the light back
     behind hills and forests (G396). Rejected: a shadow map per bolt (an extra scene render per strike, engine hooking,
     a hitch each time). The defaults are the owner's.
+113. **Two-pass temporal HZB occlusion culling, pure-solid L1+ shaders, and hardware-linear fragment lookups** (owner,
+    2026-11-23; `0.5.3-dev.93`-`dev.95`, [Session 137](sessions/SESSION_137.md)). Replaced the fixed 512-block two-pyramid
+    split with single-pyramid two-pass temporal HZB culling as the default opaque occlusion path (`.dlhzb twopass on|off`
+    for A/B): Pass 1 reprojects all cluster boxes against frame `N-1`'s pyramid (`2x` depth bias) and writes skipped commands
+    to `pass2CommandBuffer` with zero CPU readbacks; a single depth pyramid is then built from vanilla + Pass 1 depth;
+    Pass 2 re-tests only skipped commands against frame `N`'s fresh pyramid to rescue disoccluded clusters on the same frame.
+    Interior non-stand-in L1+ packed batches outside the handoff, readiness-mask, seam-band, and far-fade windows split onto
+    zero-`discard` pure-solid depth and color shaders (`lodterrainpackedsoliddepth`, `lodterrainpackedsolid`). Reusable
+    OpenGL sampler objects (`linearClampSampler`, `linearRepeatSampler`) switch `vanillaWaterDepth`, `climateField`, and
+    `climateMaps` from 4-tap `texelFetch` to 1-tap hardware bilinear, `vhWeatherCells` reads `rainLinearTexture`, dry pixels
+    exit `vhUnderwaterMurkiness()` on `d0 >= 1.0`, and L1+ skips sub-pixel 3D frost noise. Rejected: adding a second fixed
+    distance split (still blind behind mountains at arbitrary distances and adds a third pyramid build).
+114. **Exact water depth binds in `ApplyFrameUniforms` and heals the vanilla-to-LOD water junction via combined
+    `liquidDepth`** (2026-11-23; `0.5.3-dev.94`-`dev.95`, [Session 137](sessions/SESSION_137.md)). Every terrain shader
+    reading `lodwatermurk.fsh` binds units 10 and 17 in `ApplyFrameUniforms` so `VanillaShadowShaderPatcher`'s unit-10
+    cloud-bounds bind at `0.37` cannot clobber `vanillaWaterDepth` on Pass 1 (G402). In `vhVanillaWaterDepthAt()`, whenever
+    any texel in the 2x2 `vanillaWaterDepth` footprint holds water (`d < 1.0`), the shader samples the combined, hole-repaired
+    `liquidDepth` so the vanilla-to-LOD water boundary filters continuously without exposing a braided un-murked seabed seam
+    (G403), while dry land and distant cached shores (`d == 1.0`) skip that fetch and keep exact full-resolution cached depth.
 
 ## Concurrency invariants
 

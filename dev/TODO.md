@@ -4,12 +4,17 @@
 
 ## Start here
 
-Read [Session 136](sessions/SESSION_136.md) for **0.5.3-dev.92** (`a02b8be`), the latest local test build: distant
+Read [Session 137](sessions/SESSION_137.md) for **0.5.3-dev.95** (`ce160fd`), the latest local test build: single-pyramid
+two-pass temporal HZB occlusion culling (default on, `.dlhzb twopass on|off`), zero-`discard` pure-solid L1+ depth and color
+shaders, 1-tap hardware-linear fragment lookups (water/climate/weather) with dry-pixel murk early-out, skipped legacy shader
+uploads, and `.dlframe` opaque sub-pass spans (decisions 113-114, G402-G403). Paired three-scene `.dlframe 10 gpu` captures
+on RX 9070 XT cut `vh:lod opaque` by `14.2%-27.0%` (`+18` to `+63 FPS`, mountain view `2.417 -> 1.764 ms`). Owner tested
+`dev.95` and confirmed the vanilla-to-LOD water seam fix ("Excellent. That's all fixed."). Lighting every face (below) stays
+planned.
+Read [Session 136](sessions/SESSION_136.md) for **0.5.3-dev.92** (`a02b8be`): distant
 lightning (decisions 108-112, G392-G401). Flashes light their whole cloud, bolts fall beyond the game's own weather, thunder
 arrives late and quieter with distance, and the dark land, sky and clouds light faintly, by facing, with hills shading bolts.
-Owner on dev.91: "Everything looks good." dev.92 sets his settings as defaults. **Next planned work (owner, 2026-11-23):**
-why cached terrain costs about 1 ms more in views full of distant land; see "Cached terrain cost in views full of distant
-land" under "What Session 136 left open" below, with the frame report. Lighting every face (below) stays planned.
+Owner on dev.91: "Everything looks good." dev.92 sets his settings as defaults.
 Read [Session 135](sessions/SESSION_135.md) for **0.5.3-dev.81** (`b68f846`): the seam fog's
 memory (dev.71, decision 106; owner: "substantially better"), the slope striation fix (dev.73, G386; owner: "Acceptable"),
 and the fog's cost cut from 0.395 to 0.249 ms at the owner's spot (dev.74-dev.78, decision 107, G387-G389). dev.81 is the
@@ -206,25 +211,19 @@ in the git-ignored `notes/`). Distance haze and terrain shadows are done (Sessio
   image, as they do for vanilla's own water.
 
 
+### What Session 137 left open
+
+- **NVIDIA verification for dev.93–dev.95:** Confirm two-pass temporal HZB, pure-solid L1+ shaders (`lodterrainpackedsolid*`),
+  and OpenGL sampler objects (`linearClampSampler` / `linearRepeatSampler`) on an NVIDIA GPU.
+- **Further opaque LOD optimization candidates (optional, not yet started):**
+  - `vh:opaque pass2 color` took `0.066-0.126 ms` on stationary frames in the 3-scene captures; check whether that is empty
+    multi-draw batch overhead (issuing Pass 2 draws with `MultiDrawElementsIndirectCount` or skipping empty batches) or
+    clusters oscillating under TAA jitter / `2x` vs `1x` HZB bias.
+  - Further fragment/prepass cuts if desired: split L1+ solid lighting/shadow work by distance, or test skipping the
+    depth prepass on pure-solid batches when two-pass temporal HZB already draws front-to-back.
+
 ### What Session 136 left open
 
-- **Cached terrain cost in views full of distant land (planned, owner 2026-11-23).** At his spot on dev.91 he saw about
-  300 FPS one way and about 220 toward a mountain with a storm behind it. Four `.dlframe 10 gpu` captures
-  (`%APPDATA%\VintagestoryData\Doden's Landscapes\frame-captures\frames-20261123-2158*` to `-2201*`, RX 9070 XT), medians:
-
-  | | Open view (`220050`, 2,996 frames) | Mountain + storm (`215855`, `220010`, `220125`) |
-  |---|---|---|
-  | Frame | 3.24 ms (308 fps) | 4.26-4.43 ms (226-235 fps) |
-  | GPU total | 3.00 ms | 4.17-4.35 ms |
-  | `vh:lod opaque` | 1.30 ms | 2.25-2.40 ms |
-  | `dl:ordered-weather` | 0.54 ms | 0.51-0.67 ms |
-  | `vh:silhouettefog` | 0.09 ms | 0.07-0.17 ms |
-  | `vh:lightningbolts` | 0 | 0 (no bolt fell) |
-
-  GPU-bound both ways; about 1 ms of the 1.3 ms difference is drawing cached terrain, the storm about 0.1 ms, and the
-  slowest 1% of frames are within about 0.3 ms of the median. Find out why the mountain view's terrain costs that much
-  (how many sections and triangles it draws, overdraw on the mountain face behind nearer land, the depth prepass, the
-  per-pixel shading of far levels) and what would make it cheaper; measure before and after at the same spot.
 - **Not seen yet:** a bolt hidden behind a hill (he found it hard to frame); hill shadows from a bolt in a natural storm
   (dev.91); dev.92's defaults (version and defaults only).
 - **Not built:** rain or cloud between the camera and a bolt does not dim it; the game's fallback cloud pass (with the

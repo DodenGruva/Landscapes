@@ -4,7 +4,7 @@
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
 **Status date:** `2026-11-23`
-**Mod version:** `0.5.3-dev.92` (`a02b8be`, [Session 136](dev/sessions/SESSION_136.md)), the latest private test build, verified and copy-installed in both profiles; dev.82-dev.91 owner-played, dev.92 is dev.91 with his settings as defaults. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
+**Mod version:** `0.5.3-dev.95` (`ce160fd`, [Session 137](dev/sessions/SESSION_137.md)), the latest private test build, verified and copy-installed in both profiles; owner-played dev.93-dev.95 ("Excellent. That's all fixed."). **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
@@ -15,31 +15,34 @@
 
 ## Current result
 
-**0.5.3-dev.92: distant lightning.** Eleven checkpoints in Session 136 (`dev.82`-`dev.92`), each verified with 0 failures
-on 1.22.0 and 1.22.7 (`28,630` assertions for dev.92) and copy-installed in both profiles; dev.82-dev.91 owner-played.
+**0.5.3-dev.95: two-pass temporal HZB occlusion culling, pure-solid L1+ shaders, and water-murk junction fix.** Three
+checkpoints in Session 137 (`dev.93`-`dev.95`), each verified with 0 failures on 1.22.0 and 1.22.7 (`28,719` assertions
+for dev.95, `1.22.7` Release compiled last with 0 warnings) and copy-installed in both profiles; owner-played dev.93-dev.95.
 
-- **Where (decision 108):** the game's own thunderstorms: its event where it runs the region (trusting its temperature,
-  G392), its weights with the rain falling now elsewhere. Strokes are hashed from the clock, so every player sees the same.
-- **Flashes (decision 109):** lit per sample in our cloud pass as a ball of light inside the cloud, fading through the
-  whole cloud (G394-G395); rain under a flash catches it. Owner: **"Excellent."**
-- **Bolts (decision 110):** beyond the game's own weather, 35% of strokes end in a branching bolt drawn wide enough to see
-  kilometres away and hidden by nearer land; the game's own bolts light the area at 0.6.
-- **Thunder (decision 111):** the game's recordings, about three seconds a kilometre late, quieter and deeper with
-  distance, four treatments and second rolls, no slower than 0.72 (G393). Owner: **"The sound works great."**
-- **Light on the land (decision 112):** sky glow lifts the dark scene (own ambient modifier, G399); the ground under flashes
-  and bolts glows on distant and vanilla terrain (G397), by facing, with land and forests shading bolts (G396). Owner on
-  dev.91: **"Everything looks good."**
-- **Settings:** Developer > Lightning (switch and nine dials, the owner's values as defaults); `.dlclouds lightning on|off|
-  test`, `lightningtest 1|2`.
-- **Frame cost at the close:** looking toward a mountain the GPU frame is 4.2-4.4 ms against 3.0 ms the other way; about
-  1 ms of that is cached terrain, the storm about 0.1 ms (frame report in [TODO](dev/TODO.md)). **Next planned:** that
-  terrain cost (owner).
-- **Shader checks:** in OpenGL on both games, the seven patched vanilla world shaders, the weather pass and the new
-  terrain glow block (`scripts/lightning-glow-check.py`) compile and pass their pixel tests.
+- **Two-pass temporal HZB occlusion culling (decision 113):** replaces the fixed 512-block two-pyramid split as the default
+  opaque occlusion path (`.dlhzb twopass on|off` for A/B). Pass 1 reprojects all cluster boxes against frame `N-1`'s pyramid
+  and writes skipped commands to a second GPU command buffer with zero CPU readbacks; a single depth pyramid is built from
+  vanilla + Pass 1 depth; Pass 2 re-tests only skipped commands against frame `N`'s fresh pyramid to rescue disoccluded
+  clusters on the same frame.
+- **Pure-solid interior L1+ shaders and fragment trims (decision 113):** interior non-stand-in L1+ packed batches split onto
+  zero-`discard` depth pre-pass and color shaders (`lodterrainpackedsoliddepth`, `lodterrainpackedsolid`). Reusable OpenGL
+  sampler objects switch `vanillaWaterDepth`, `climateField`, and `climateMaps` to 1-tap hardware bilinear, `vhWeatherCells`
+  reads `rainLinearTexture`, dry pixels exit `vhUnderwaterMurkiness()` on `d0 >= 1.0`, L1+ skips sub-pixel 3D frost noise,
+  unused legacy `prog` uploads are skipped on packed frames, and `.dlframe` records per-sub-pass opaque GPU timings.
+- **Exact water depth & junction fix (decision 114, G402-G403):** `ApplyFrameUniforms` now always binds exact water depth on
+  units 10 and 17 so vanilla shadow patching at `0.37` cannot clobber unit 10 on Pass 1 (dev.94), and
+  `vhVanillaWaterDepthAt()` reads combined repaired `liquidDepth` whenever the 2x2 vanilla water footprint is `< 1.0`,
+  healing the braided vanilla-to-LOD water seam while keeping distant cached shorelines at exact full resolution (dev.95;
+  owner: **"Excellent. That's all fixed."**).
+- **Measured GPU gains (paired `.dlframe 10 gpu`, RX 9070 XT, `1920x1080`):** Two-Pass ON beat Two-Pass OFF on all three
+  tested scenes — Scene 1 `vh:lod opaque` `2.082 -> 1.787 ms` (`-14.2%`, `+18 FPS`), Scene 2 `2.380 -> 2.020 ms` (`-15.1%`,
+  `+23 FPS`), Scene 3 (mountain with land behind it) `2.417 -> 1.764 ms` (`-27.0%`, `+63 FPS`).
 
-[Session 136](dev/sessions/SESSION_136.md) records every build, the owner's replays and the captures.
+[Session 137](dev/sessions/SESSION_137.md) records every build, the three-scene A/B table, and the bug diagnoses.
 
 ## Previous checkpoints
+
+**0.5.3-dev.92: distant lightning (2026-11-23).** Eleven checkpoints in Session 136 (`dev.82`-`dev.92`), each verified with 0 failures on 1.22.0 and 1.22.7 (`28,630` assertions for dev.92) and copy-installed in both profiles; dev.82-dev.91 owner-played. Flashes inside clouds (decision 109; owner: "Excellent"), distant bolts beyond the game's weather (decision 110), delayed thunder from the game's recordings (decision 111, G393; owner: "The sound works great"), sky and ground glow with facing and land-shadowed bolts (decision 112, G396-G397, G399; owner on dev.91: "Everything looks good"), and Developer > Lightning dials defaulted to the owner's values. See [Session 136](dev/sessions/SESSION_136.md).
 
 **0.5.3-dev.81, the seam fog stops shimmering and costs a third less (2026-11-23).** Session 135 (`dev.70`-`dev.81`, `28,419` / `28,431` assertions, 0 failures on both games, copy-installed in both profiles). The fog keeps a reprojected memory without depth rejection (decision 106, G385; owner: "substantially better"), its strip step uses the closing rate on slopes (G386; owner: "Acceptable"), and it marches half its tiles a frame and draws only foggy tiles (decision 107, G387-G389): 0.395 -> 0.249 ms at the owner's spot. See [Session 135](dev/sessions/SESSION_135.md).
 **0.5.3-dev.69, wind-slanted organic rain curtains and a cheaper volumetric weather pass (2026-11-22).** Session 134 (`dev.67`-`dev.69`, `28,406` assertions, 0 failures on both games, copy-installed in both profiles). Wind-slanted organic rain curtains (decision 104; owner: "Excellent! This looks fantastic!") and a dedicated lightweight weather resolve with a baked 3D curtain volume (decision 105, G383-G384; interleaved 1440p benchmark `0.584 -> 0.332 ms`). See [Session 134](dev/sessions/SESSION_134.md).

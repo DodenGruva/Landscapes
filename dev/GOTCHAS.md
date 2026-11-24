@@ -7019,3 +7019,38 @@ parts joined by `+`; it fails to extract them. A `const string` cannot take an i
 constant with a check. When the patcher gains a line, mirror it in the script.
 
 **Found:** 2026-11-23, 0.5.3-dev.90, Session 136.
+
+### G402 - Omitting a sampler from `ApplyFrameUniforms` lets vanilla world shaders clobber Pass 1
+
+**Trigger:** binding a terrain sampler only in `RebindOwnSamplers` while Pass 1 draws after `ApplyFrameUniforms` alone.
+
+**Trap:** `VanillaShadowShaderPatcher` binds its injected samplers onto texture units `10..15` during vanilla opaque
+rendering (`0.37`), putting `vhCloudShadowBounds` (`weatherBoundsTexture`, `.r <= 0.0`) on unit `10`
+(`LodTerrainSamplerLayout.VanillaWaterDepth`). From `0.5.2-dev.26` through `dev.92`, `packedProg` never called
+`RebindOwnSamplers`, so `vhExactWaterDepth` stayed `0`. In `dev.93`, Pass 2 called `RebindOwnSamplers` and latched
+`vhExactWaterDepth = 1` on both packed shaders; Pass 1's `ApplyFrameUniforms` did not call `BindExactWaterDepth`, so
+every subsequent frame read `<= 0.0` from unit 10 and painted all dry opaque LOD terrain flat `waterMurkColor * 0.4` with
+fog stripped.
+
+**Safer action:** bind every sampler a terrain shader can read inside `ApplyFrameUniforms` as well as `RebindOwnSamplers`,
+and restore `viewDistance` and `playerpos` after `ShaderProgramBase.Use()` on Pass 2 paths that skip `ApplyFrameUniforms`.
+Pinned in `WaterDepthPassChecks`.
+
+**Found:** 2026-11-23, 0.5.3-dev.93-dev.94, Session 137.
+
+### G403 - Filtering a vanilla-only water depth snapshot across the vanilla-to-LOD water edge opens a braided murk seam
+
+**Trigger:** enabling `vhExactWaterDepth` on packed terrain while `vhVanillaWaterDepthAt()` bilinearly filters the
+vanilla-only quarter snapshot `vanillaWaterDepth`.
+
+**Trap:** at the vanilla-to-LOD water chunk boundary, `vanillaWaterDepth` drops sharply from water depth to `1.0` on the
+cached side while `vhCachedWaterDepth` is `1.0` on the vanilla side. Bilinearly filtering `vanillaWaterDepth` alone blends
+real water depth with `1.0` across the outer half of each boundary quarter texel, pushing `linearDepth` behind the LOD
+lakebed. Combined with `vhUnderwaterMurkiness()`'s `max(d0, d(y+3))`, that strips underwater murk in a bright braided
+4x4-stepped double line right along the water seam (owner screenshot on `dev.94`).
+
+**Safer action:** whenever any texel in the 2x2 `vanillaWaterDepth` footprint holds water (`d < 1.0`), sample the engine's
+combined, hole-repaired `liquidDepth` instead so both sides of the water boundary filter continuously. Dry land and distant
+cached shores (`d == 1.0`) skip that read and keep exact full-resolution cached water depth. Pinned in `WaterDepthPassChecks`.
+
+**Found:** 2026-11-23, 0.5.3-dev.94-dev.95, Session 137.

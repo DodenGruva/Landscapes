@@ -8,6 +8,15 @@ first.
 
 ## [Unreleased]
 
+- **Faster distant terrain behind mountains and hills.** Replaced the fixed 512-block occlusion split with single-pyramid
+  two-pass temporal HZB occlusion culling (default on, `.dlhzb twopass on|off` to compare), so mountains and ridges at any
+  distance hide terrain behind them while Pass 2 rescues newly revealed hills on the same frame with zero pop-in.
+- Split interior distant LOD batches (L1+) onto dedicated pure-solid depth and color shaders with zero `discard`
+  instructions, switched water-murk, climate, and wet-ground fragment lookups to 1-tap hardware bilinear filtering with a
+  dry-pixel murk early-out, skipped unused legacy shader uploads on packed frames, and added `.dlframe` sub-pass timings
+  for opaque culling, pre-pass, HZB build, and color passes.
+- Fixed exact water-depth murk binding on packed terrain and smoothed the vanilla-to-LOD water junction so underwater
+  lakebeds stay seamless across the chunk edge while distant cached shorelines keep sharp full-resolution depth.
 - **Distant lightning.** Thunderstorms now flash out to the horizon wherever the game would have one: warm, heavy rain.
   A flash lights its whole cloud from inside, brightest where it starts and fading through the cloud, so it glows from
   the side as well as below, and the rain under it catches the light. Every player sees the same lightning.
@@ -70,6 +79,16 @@ first.
 - When Far Clouds per-pixel cloud shadows are active, stepping into a localized vanilla rain shower no longer darkens
   neighboring sunlit valleys or washes out mountain and tree shadows across the vanilla/LOD handoff: cloud shadows darken
   only the ground actually under clouds and fade direct sun shadows per pixel beneath them.
+
+## [0.5.3-dev.95] - 2026-11-23
+
+Private test checkpoint optimizing distant opaque terrain rendering (dev.93-dev.95): single-pyramid two-pass temporal HZB
+occlusion culling (`.dlhzb twopass on|off`, zero CPU readbacks, same-frame Pass 2 rescue), pure-solid zero-`discard` L1+
+depth and color shaders, 1-tap hardware-linear fragment lookups for water/climate/weather plus dry-pixel murk early-out,
+skipped unused legacy shader uploads, and `.dlframe` opaque sub-pass spans. Fixed dev.93's Pass 1 exact-water-depth unit 10
+collision (dev.94) and healed the braided vanilla-to-LOD water-junction murk seam (dev.95; owner: "Excellent. That's all
+fixed."). Paired three-scene `.dlframe 10 gpu` captures on RX 9070 XT cut `vh:lod opaque` by 14.2%-27.0% (`+18` to `+63 FPS`).
+[Session 137](dev/sessions/SESSION_137.md)
 
 ## [0.5.3-dev.81] - 2026-11-23
 
