@@ -259,9 +259,9 @@ public static class TerrainShadowChecks
             "lodhorizonshadow shaders are pure ASCII and sweep the bare-earth peak height field at 1024x1024 via texelFetch");
 
         c.True(finish.Contains("float vhDirectShadow = mix(vhSeamTerrainShadow, vhFarDirectShadow, vhSteady)", StringComparison.Ordinal)
-                && finish.Contains("shade = min(shade, 1.0 - vhDirectShadow * vhShadowed * vhShadowFade);", StringComparison.Ordinal)
-                && patcherSrc.Contains("b = min(b, 1.0 - vhHillDark);", StringComparison.Ordinal)
-                && patcherSrc.Contains("b = min(b, 1.0 - vhCloudDark);", StringComparison.Ordinal)
+                && finish.Contains("shade = min(shade, (1.0 - vhHillDark) * vhHillFace);", StringComparison.Ordinal)
+                && patcherSrc.Contains("b = min(b, (1.0 - vhHillDark) * vhHillFace);", StringComparison.Ordinal)
+                && patcherSrc.Contains("b = min(b, (1.0 - vhCloudDark) * vhCloudFace);", StringComparison.Ordinal)
                 && patcherSrc.Contains("float vhFineShare = vhSmallShadowShare * (1.0 - vhVanillaCov);", StringComparison.Ordinal),
             "both sides combine shadows with min(), suppress fine blobs inside vanilla's shadow range, and match at the seam");
 
@@ -298,11 +298,30 @@ public static class TerrainShadowChecks
         string renderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render", "LodTerrainRenderer.cs"));
         foreach (string uniform in uniforms)
             c.True(renderer.Contains($"prog.Uniform(\"{uniform}\"", StringComparison.Ordinal), $"the frame uniforms hand over {uniform}");
-        CloudLook look = new CloudLook(0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.9f, 9f, 0.2f, 0.3f, 0.4f);
-        CloudLook cloudsReset = look.WithCloudDefaults(), hazeReset = look.WithHazeDefaults();
-        c.True(cloudsReset.HazeStrength == 0.9f && cloudsReset.ShadowDepth == CloudLook.Default.ShadowDepth
+        CloudLook look = new CloudLook(0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.9f, 9f, 0.2f, 0.3f, 0.4f, ShadowContrast: 0.2f);
+        CloudLook cloudsReset = look.WithCloudDefaults(), shadowsReset = look.WithShadowDefaults(), hazeReset = look.WithHazeDefaults();
+        c.True(cloudsReset.HazeStrength == 0.9f && cloudsReset.RainDensity == CloudLook.Default.RainDensity
+                && cloudsReset.ShadowDepth == 0.1f && cloudsReset.ShadowContrast == 0.2f
+                && shadowsReset.ShadowDepth == CloudLook.Default.ShadowDepth
+                && shadowsReset.ShadowContrast == CloudLook.Default.ShadowContrast
+                && shadowsReset.RainDensity == 0.1f && shadowsReset.HazeStrength == 0.9f
                 && hazeReset.HazeStrength == CloudLook.Default.HazeStrength && hazeReset.ShadowDepth == 0.1f,
-            "Defaults on Clouds leaves the haze alone, and Defaults on Haze leaves the clouds alone");
+            "Defaults on Clouds, Shadows and Haze each reset only their own group");
+        c.Eq(1f, (look with { ShadowContrast = 2.5f }).Normalize().ShadowContrast, "shadow contrast clamps to 1");
+        c.Eq(0f, (look with { ShadowContrast = -0.5f }).Normalize().ShadowContrast, "shadow contrast clamps to 0");
+        var legacy = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>("{}")!;
+        c.Eq(CloudLook.DefaultShadowContrast, legacy.ShadowFaceContrast, "existing configs receive the default shadow face contrast");
+        foreach ((string variant, HashSet<string> names) in FarCloudShadowChecks.UniformsByProgram())
+            c.True(names.Contains("vhShadowContrast"), $"{variant} declares vhShadowContrast");
+        string vanillaShadows = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
+            "LodTerrainRenderer.VanillaShadows.cs"));
+        string patcher = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
+            "VanillaShadowShaderPatcher.cs"));
+        c.True(renderer.Contains("prog.Uniform(\"vhShadowContrast\"", StringComparison.Ordinal)
+                && vanillaShadows.Contains("SetUniform(program, \"vhShadowContrast\"", StringComparison.Ordinal)
+                && finish.Contains("vhFaceFactor", StringComparison.Ordinal)
+                && patcher.Contains("vhFaceFactor", StringComparison.Ordinal),
+            "shadow face contrast is uploaded to both LOD and patched vanilla shaders and applied to cloud and terrain shadows");
         c.True(look with { HazeDistanceKm = 0f } is { } tooShort && tooShort.Normalize().HazeDistanceKm == 0.5f,
             "the haze distance never falls below half a kilometre");
     }

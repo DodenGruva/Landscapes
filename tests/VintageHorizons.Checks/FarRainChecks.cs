@@ -287,14 +287,16 @@ public static class FarRainChecks
             && columns.Contains("GL.PixelStore(PixelStoreParameter.UnpackAlignment, incomingUnpack);", StringComparison.Ordinal),
             "the ground shares the weather pass's upload, which puts unit 0 and the unpack alignment back");
 
-        CloudLook look = CloudLook.Default with { WetGround = 0.1f, SnowGround = 0.2f, HailGround = 0.3f, ShadowDepth = 0.1f };
-        CloudLook clouds = look.WithCloudDefaults(), haze = look.WithHazeDefaults();
+        CloudLook look = CloudLook.Default with { WetGround = 0.1f, SnowGround = 0.2f, HailGround = 0.3f, RainDensity = 0.1f, ShadowDepth = 0.1f };
+        CloudLook clouds = look.WithCloudDefaults(), shadows = look.WithShadowDefaults(), haze = look.WithHazeDefaults();
         c.True(CloudLook.Default.WetGround > 0f && CloudLook.Default.SnowGround > 0f && CloudLook.Default.HailGround > 0f,
             "the ground under weather is on by default");
-        c.True(clouds.WetGround == 0.1f && clouds.HailGround == 0.3f && clouds.ShadowDepth == CloudLook.Default.ShadowDepth
+        c.True(clouds.WetGround == 0.1f && clouds.HailGround == 0.3f && clouds.RainDensity == CloudLook.Default.RainDensity
+                && clouds.ShadowDepth == 0.1f
+                && shadows.ShadowDepth == CloudLook.Default.ShadowDepth && shadows.RainDensity == 0.1f
                 && haze.WetGround == CloudLook.Default.WetGround && haze.SnowGround == CloudLook.Default.SnowGround
                 && haze.ShadowDepth == 0.1f,
-            "the ground's dials reset with Developer > Haze, where they are, and not with Clouds");
+            "the ground's dials reset with Developer > Haze, clouds with Clouds, and shadows with Shadows");
         c.Eq(1f, (look with { WetGround = 3f }).Normalize().WetGround, "the dials are clamped to 0-1");
         var legacy = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>("{}")!;
         c.True(legacy.WetGround == CloudLook.DefaultWetGround && legacy.SnowGround == CloudLook.DefaultSnowGround

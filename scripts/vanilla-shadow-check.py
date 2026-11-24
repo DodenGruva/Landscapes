@@ -89,6 +89,8 @@ def inject_debug(source, anchor):
 def patch_fragment(source):
     fn_start = source.index(FRAG_SHADOW_ANCHOR)
     fn_end = source.index(FRAG_NORMAL_ANCHOR, fn_start)
+    head = source[:fn_start]
+    normal_arg = "normal" if ("in vec3 normal;" in head or "in vec3 normal " in head) else "vec3(0.0, 1.0, 0.0)"
     eff_shadow = "(vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity)"
     body = (
         source[fn_start:fn_end]
@@ -99,13 +101,13 @@ def patch_fragment(source):
         FRAG_BLOCK_ANCHOR,
         "#if SHADOWQUALITY > 1\n\tfloat vhVanillaCov = clamp(shadowCoordsFar.w + shadowCoordsNear.w, 0.0, 1.0);\n"
         "\t#else\n\tfloat vhVanillaCov = clamp(shadowCoordsFar.w, 0.0, 1.0);\n\t#endif\n"
-        "\tb = vhApplyWorldShadows(b, vhVanillaCov);\n\t" + FRAG_BLOCK_ANCHOR,
+        f"\tb = vhApplyWorldShadows(b, vhVanillaCov, {normal_arg});\n\t" + FRAG_BLOCK_ANCHOR,
         1,
     )
     last_ret = body.rindex(FRAG_RET_ANCHOR)
     body = (
         body[:last_ret]
-        + "#if SHADOWQUALITY == 0\n\treturn clamp(vhApplyWorldShadows(1.0, 0.0) + vhBlockBright, 0.0, 1.0);\n\t#else\n\treturn 1.0;\n\t#endif"
+        + f"#if SHADOWQUALITY == 0\n\treturn clamp(vhApplyWorldShadows(1.0, 0.0, {normal_arg}) + vhBlockBright, 0.0, 1.0);\n\t#else\n\treturn 1.0;\n\t#endif"
         + body[last_ret + len(FRAG_RET_ANCHOR):]
     )
     tail = (
@@ -223,9 +225,10 @@ void main() {
         + """
 uniform float testVanillaB;
 uniform float testVanillaCov;
+uniform vec3 testNormal;
 layout(location = 0) out vec4 outColor;
 void main() {
-    float b = vhApplyWorldShadows(testVanillaB, testVanillaCov);
+    float b = vhApplyWorldShadows(testVanillaB, testVanillaCov, testNormal);
     outColor = vec4(b, vhDbgHill, vhDbgCloud, 1.0);
 }
 """
@@ -255,6 +258,8 @@ void main() {
         horizon_ready=0,
         horizon_ceil=0.,
         steady_weather=0,
+        contrast=0.0,
+        normal=(0., 1., 0.),
     ):
         gl.fn("UseProgram", None, C.c_uint)(prog)
         for k, v in {
@@ -262,9 +267,11 @@ void main() {
             "testSkyLight": sky,
             "testVanillaB": vanilla_b,
             "testVanillaCov": vanilla_cov,
+            "testNormal": normal,
             "vhCameraY": 100.,
             "vhSunPos": (0.9, 0.3, 0.0),
             "vhDirectShadow": direct,
+            "vhShadowContrast": contrast,
             "vhCloudShadowStrength": cloud_strength,
             "vhCloudProjection": (0., 0., 1. / 64., 0.),
             "vhCloudOrigin": (-1000., -1000.),
@@ -329,6 +336,14 @@ void main() {
     check("steady weather keeps sunlit vanilla shadow", eval_shadow(wall=90., vanilla_b=0.5, cloud=0.0, cloud_strength=0.35, steady_weather=1), 0.50)
     check("cave / indoor pixel untouched", eval_shadow(sky=0.0, cloud=1.0, cloud_strength=0.55), 1.0)
     check("master switch off", eval_shadow(on=0, cloud=1.0, cloud_strength=0.55), 1.0)
+    check("cloud shadow contrast: top face", eval_shadow(wall=90., cloud=1.0, cloud_strength=0.55, contrast=0.65, normal=(0., 1., 0.)), 0.450)
+    check("cloud shadow contrast: N/S wall", eval_shadow(wall=90., cloud=1.0, cloud_strength=0.55, contrast=0.65, normal=(0., 0., 1.)), 0.36225)
+    check("cloud shadow contrast: E/W wall", eval_shadow(wall=90., cloud=1.0, cloud_strength=0.55, contrast=0.65, normal=(1., 0., 0.)), 0.32715)
+    check("hill shadow contrast: top face", eval_shadow(contrast=0.65, normal=(0., 1., 0.)), 0.500)
+    check("hill shadow contrast: N/S wall", eval_shadow(contrast=0.65, normal=(0., 0., 1.)), 0.4025)
+    check("hill shadow contrast: E/W wall", eval_shadow(contrast=0.65, normal=(1., 0., 0.)), 0.3635)
+    check("hill shadow contrast: away wall beats early-out", eval_shadow(vanilla_b=0.45, contrast=0.65, normal=(1., 0., 0.)), 0.3635)
+    check("sunlit wall untouched by shadow contrast", eval_shadow(wall=90., cloud=0.0, contrast=0.65, normal=(1., 0., 0.)), 1.0)
     print("all unified vanilla shadow checks passed")
 finally:
     gl.close()

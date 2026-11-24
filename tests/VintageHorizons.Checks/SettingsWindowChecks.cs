@@ -198,20 +198,25 @@ public static class SettingsWindowChecks
             "Farseer stays Low and the seam fog says Varies, its cost following how much fog is on screen (owner)");
         c.True(dialog.Contains("\"Plant Detail\", \"Low\", PlantDetailTip, OnPlantDetailChanged", StringComparison.Ordinal)
                 && dialog.Contains("else if (developerGroup == PlantsGroup) ComposePlantDials(composer);", StringComparison.Ordinal)
-                && dialog.Contains("\"Seam band\", \"Plants\", \"Clouds\", \"Haze\", \"Lightning\" }", StringComparison.Ordinal),
+                && dialog.Contains("\"Seam band\", \"Plants\", \"Clouds\", \"Shadows\", \"Haze\", \"Lightning\" }", StringComparison.Ordinal),
             "Plant Detail is on General and each plant feature under Developer > Plants (owner, 2026-11-03)");
 
-        // Owner, 2026-11-17: Far Clouds, its far weather and its shadows are switches under Developer > Clouds,
-        // and the shadows do not follow the game's own shadow setting.
+        // Owner, 2026-11-17 / 2026-11-24: Far Clouds, far weather and rain shafts live under Developer > Clouds,
+        // and cloud/terrain shadow switches and dials (including shadow face contrast) live under Developer > Shadows.
         c.True(dialog.Contains("else if (developerGroup == CloudsGroup) ComposeCloudSwitches(composer);", StringComparison.Ordinal)
+                && dialog.Contains("else if (developerGroup == ShadowsGroup) ComposeShadowDials(composer);", StringComparison.Ordinal)
                 && dialog.Contains("\"far-clouds\"", StringComparison.Ordinal)
                 && dialog.Contains("\"far-weather\"", StringComparison.Ordinal)
                 && dialog.Contains("\"cloud-shadows\"", StringComparison.Ordinal)
+                && dialog.Contains("\"terrain-shadows-on\"", StringComparison.Ordinal)
+                && dialog.Contains("\"shadow-contrast\"", StringComparison.Ordinal)
                 && dialog.Contains("\"rain-shafts\"", StringComparison.Ordinal)
                 && dialog.Contains("clouds.Save(pendingFarClouds, pendingCloudFill, pendingCloudShadows, pendingRainShafts,", StringComparison.Ordinal)
                 && VintageHorizonsConfigDialog.DeveloperGroupNamed("Clouds") == 5
-                && VintageHorizonsConfigDialog.TabNamed("clouds") == VintageHorizonsConfigDialog.TabNamed("developer"),
-            "Developer > Clouds holds the Far Clouds switches and rain shafts, saved together; .dlconfig clouds opens it");
+                && VintageHorizonsConfigDialog.DeveloperGroupNamed("Shadows") == 6
+                && VintageHorizonsConfigDialog.TabNamed("clouds") == VintageHorizonsConfigDialog.TabNamed("developer")
+                && VintageHorizonsConfigDialog.TabNamed("shadows") == VintageHorizonsConfigDialog.TabNamed("developer"),
+            "Developer > Clouds holds Far Clouds/weather/rain and Developer > Shadows holds shadow switches and dials; .dlconfig clouds/shadows open them");
         c.True(dialog.Contains("if (shownTab == DeveloperTab && developerGroup != PlantsGroup)", StringComparison.Ordinal),
             "Defaults on Developer > Plants resets the plants, not the Farseer look dials");
 

@@ -680,6 +680,9 @@ public partial class LodTerrainRenderer : IRenderer
     /// </summary>
     public float TerrainShadowStrength { get; set; } = Render.CloudLook.Default.TerrainShadows;
 
+    /// <summary>Overhead sky-dome face contrast under cloud and terrain shadows (0-1).</summary>
+    public float ShadowFaceContrast { get; set; } = Render.CloudLook.DefaultShadowContrast;
+
     /// <summary>What `.dlclouds` says about terrain shadows.</summary>
     internal string TerrainShadowStatus => TerrainShadowStrength <= 0f
         ? "terrain shadows off"
@@ -6762,6 +6765,7 @@ public partial class LodTerrainRenderer : IRenderer
         prog.Uniform("vhTerrainShadowStrength", terrainShadows ? TerrainShadowStrength : 0f);
         prog.Uniform("vhSeamTerrainShadow", terrainShadows
             ? SeamTerrainShadow(capi.World.Calendar.SunPositionNormalized) : 0f);
+        prog.Uniform("vhShadowContrast", Math.Clamp(ShadowFaceContrast, 0f, 1f));
         if (terrainShadows)
         {
             LodShadowHeightField.Shape coarse = LodShadowHeightField.Coarse;

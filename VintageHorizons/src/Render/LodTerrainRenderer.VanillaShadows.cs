@@ -218,6 +218,7 @@ public partial class LodTerrainRenderer
         SetUniform(program, "vhCameraY", (float)camPos.Y);
         SetUniform(program, "vhSunPos", vanillaShadowSun);
         SetUniform(program, "vhDirectShadow", terrainOn ? direct : 0f);
+        SetUniform(program, "vhShadowContrast", Math.Clamp(ShadowFaceContrast, 0f, 1f));
         SetUniform(program, "vhShadowSplitDebug", ShadowSplitDebug ? 1 : 0);
 
         // Cloud shadow projection (shared with cached LOD terrain).

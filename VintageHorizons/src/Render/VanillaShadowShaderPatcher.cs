@@ -347,6 +347,7 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "uniform float vhCameraY;\n"
         + "uniform vec3 vhSunPos;\n"
         + "uniform float vhDirectShadow;\n"
+        + "uniform float vhShadowContrast;\n"
         + "uniform int vhCloudFadeOn;\n"
         + "uniform float vhCloudShadowStrength;\n"
         + "uniform sampler2D vhCloudShadowBounds;\n"
@@ -379,11 +380,19 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "float vhDbgHill = 0.0;\n"
         + "float vhDbgCloud = 0.0;\n"
         + "\n"
-        + "float vhApplyWorldShadows(float b, float vhVanillaCov) {\n"
+        + "float vhApplyWorldShadows(float b, float vhVanillaCov, vec3 vhNormal) {\n"
         + "    if (vhVanillaShadowsOn == 0) return b;\n"
         + "    if (vhShadowSplitDebug == 1) vhDbgVanilla = clamp((1.0 - b) * 2.0, 0.0, 1.0);\n"
         + "    float vhOpenSky = smoothstep(0.05, 0.25, vhSkyLight);\n"
         + "    if (vhOpenSky <= 0.0) return b;\n"
+        + "    float vhFaceFactor = 1.0;\n"
+        + "    if (vhShadowContrast > 0.0) {\n"
+        + "        float vhNLen = length(vhNormal);\n"
+        + "        vec3 vhN = vhNLen > 0.001 ? vhNormal / vhNLen : vec3(0.0, 1.0, 0.0);\n"
+        + "        float vhUpDrop = (1.0 - clamp(vhN.y, -1.0, 1.0)) * 0.27;\n"
+        + "        float vhAxisDrop = vhN.x * vhN.x * 0.15 + vhN.z * vhN.z * 0.03;\n"
+        + "        vhFaceFactor = 1.0 - vhShadowContrast * clamp(vhUpDrop + vhAxisDrop, 0.0, 0.55);\n"
+        + "    }\n"
         + "    float vhYLevel = vhCameraY + vhWorldPos.y;\n"
         + "    float vhSunCloudBlocked = 0.0;\n"
         + "    if (vhCloudFadeOn == 1) {\n"
@@ -405,7 +414,8 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "        }\n"
         + "        if (vhCloudShadowStrength > 0.0 && vhSunCloudBlocked > 0.0) {\n"
         + "            float vhCloudDark = vhCloudShadowStrength * vhSunCloudBlocked * vhOpenSky;\n"
-        + "            b = min(b, 1.0 - vhCloudDark);\n"
+        + "            float vhCloudFace = mix(1.0, vhFaceFactor, clamp(vhCloudDark * 2.0, 0.0, 1.0));\n"
+        + "            b = min(b, (1.0 - vhCloudDark) * vhCloudFace);\n"
         + "            if (vhShadowSplitDebug == 1) vhDbgCloud = clamp(vhCloudDark * 2.0, 0.0, 1.0);\n"
         + "        }\n"
         + "    }\n"
@@ -415,7 +425,7 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "        float vhShadowFade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, vhFromCamera);\n"
         + "        float vhDirect = vhDirectShadow * (1.0 - vhSunCloudBlocked) * vhOpenSky;\n"
         + "        if (vhSunFlat > 0.001 && vhFromCamera < vhShadowReach && vhDirect * vhShadowFade > 0.0\n"
-        + "            && (vhShadowSplitDebug == 1 || 1.0 - vhDirect * vhShadowFade < b)) {\n"
+        + "            && (vhShadowSplitDebug == 1 || (1.0 - vhDirect * vhShadowFade) * vhFaceFactor < b)) {\n"
         + "            vec2 vhSunDir = vhSunPos.xz / vhSunFlat;\n"
         + "            float vhSunRise = vhSunPos.y / vhSunFlat;\n"
         + "            float vhReachSq = vhShadowReach * vhShadowReach;\n"
@@ -491,7 +501,8 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "                    * (1.0 - smoothstep(0.85 * vhFineShadowReach, vhFineShadowReach, vhFromCamera)));\n"
         + "            }\n"
         + "            float vhHillDark = vhDirect * vhShadowed * vhShadowFade;\n"
-        + "            b = min(b, 1.0 - vhHillDark);\n"
+        + "            float vhHillFace = mix(1.0, vhFaceFactor, clamp(vhHillDark * 2.0, 0.0, 1.0));\n"
+        + "            b = min(b, (1.0 - vhHillDark) * vhHillFace);\n"
         + "            if (vhShadowSplitDebug == 1) vhDbgHill = clamp(vhHillDark * 2.0, 0.0, 1.0);\n"
         + "        }\n"
         + "    }\n"
@@ -605,6 +616,12 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
             return false;
         }
 
+        string head = source[..fnStart];
+        string normalArg = head.Contains("in vec3 normal;", StringComparison.Ordinal)
+            || head.Contains("in vec3 normal ", StringComparison.Ordinal)
+            ? "normal"
+            : "vec3(0.0, 1.0, 0.0)";
+
         const string effShadow = "(vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity)";
         string patchedFnBody = fnBody
             .Replace(ShadowFarTerm, effShadow + " * totalFar", StringComparison.Ordinal)
@@ -615,12 +632,12 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
             + "\t#else\n"
             + "\tfloat vhVanillaCov = clamp(shadowCoordsFar.w, 0.0, 1.0);\n"
             + "\t#endif\n"
-            + "\tb = vhApplyWorldShadows(b, vhVanillaCov);\n"
+            + $"\tb = vhApplyWorldShadows(b, vhVanillaCov, {normalArg});\n"
             + "\t" + FragmentBlockBrightAnchor);
 
         int lastReturn = patchedFnBody.LastIndexOf(FragmentNoShadowReturnAnchor, StringComparison.Ordinal);
         patchedFnBody = patchedFnBody[..lastReturn]
-            + "#if SHADOWQUALITY == 0\n\treturn clamp(vhApplyWorldShadows(1.0, 0.0) + vhBlockBright, 0.0, 1.0);\n\t#else\n\treturn 1.0;\n\t#endif"
+            + $"#if SHADOWQUALITY == 0\n\treturn clamp(vhApplyWorldShadows(1.0, 0.0, {normalArg}) + vhBlockBright, 0.0, 1.0);\n\t#else\n\treturn 1.0;\n\t#endif"
             + patchedFnBody[(lastReturn + FragmentNoShadowReturnAnchor.Length)..];
 
         string tail = source[fnEnd..]

@@ -344,6 +344,7 @@ public class VintageHorizonsConfig
     /// <summary>The Shadows switch on General (0.5.3-dev.101): off, no terrain shadows and no shadow maps; the dials keep their values.</summary>
     public bool TerrainShadowsOn = true;
     public float SmallTerrainShadows = Render.CloudLook.Default.SmallShadows;
+    public float ShadowFaceContrast = Render.CloudLook.DefaultShadowContrast;
     public float HazeStrength = Render.CloudLook.Default.HazeStrength;
     public float HazeDistanceKm = Render.CloudLook.Default.HazeDistanceKm;
 
@@ -4212,7 +4213,8 @@ public partial class VintageHorizonsModSystem : ModSystem
         config.WetGround, config.SnowGround, config.HailGround,
         config.DistantLightning, config.LightningRate, config.LightningBrightness, config.LightningSize,
         config.LightningBolts, config.LightningGroundGlow, config.ThunderVolume, config.LightningSkyGlow,
-        config.LightningGroundGlowArea, config.LightningBoltGlowArea, config.TerrainShadowsOn).Normalize();
+        config.LightningGroundGlowArea, config.LightningBoltGlowArea, config.TerrainShadowsOn,
+        config.ShadowFaceContrast).Normalize();
 
     /// <summary>Puts a cloud look in force at once, without saving it: the dials preview with this.</summary>
     void ApplyCloudLook(CloudLook look)
@@ -4226,6 +4228,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         renderer.OrderedPrecipitationDensity = look.RainDensity;
         renderer.TerrainShadowStrength = look.TerrainShadowsInForce;
         renderer.SmallShadowShare = look.SmallShadows;
+        renderer.ShadowFaceContrast = look.ShadowContrast;
         renderer.HazeStrength = look.HazeStrength;
         renderer.HazeDistanceBlocks = look.HazeDistanceKm * 1000f;
         renderer.WetGroundDarkening = look.WetGround;
@@ -4250,6 +4253,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         config.TerrainShadows = look.TerrainShadows;
         config.TerrainShadowsOn = look.Shadows;
         config.SmallTerrainShadows = look.SmallShadows;
+        config.ShadowFaceContrast = look.ShadowContrast;
         config.HazeStrength = look.HazeStrength;
         config.HazeDistanceKm = look.HazeDistanceKm;
         config.WetGround = look.WetGround;
@@ -4271,11 +4275,11 @@ public partial class VintageHorizonsModSystem : ModSystem
     static string CloudLookText(CloudLook look) => string.Format(System.Globalization.CultureInfo.InvariantCulture,
         "cloud shadow depth {0:0.00}, shadow fade at the seam {1:0.00}, rain tone {2:0.00}, rain density {3:0.00}, "
             + "storm clouds {4:0.00}, coverage {5:0.00}, thickness {6:0.00}, darkening {7:0.00}, "
-            + "terrain shadows {8:0.00}, small terrain shadows {9:0.00}, haze {10:0.00} reaching two thirds at {11:0.0} km, "
+            + "terrain shadows {8:0.00}, small terrain shadows {9:0.00}, shadow face contrast {15:0.00}, haze {10:0.00} reaching two thirds at {11:0.0} km, "
             + "wet ground {12:0.00}, snow on ground {13:0.00}, hail on ground {14:0.00}",
         look.ShadowDepth, look.ShadowSeamFade, look.RainTone, look.RainDensity, look.RainClouds,
         look.StormCoverage, look.StormThickness, look.StormDarkening, look.TerrainShadows, look.SmallShadows,
-        look.HazeStrength, look.HazeDistanceKm, look.WetGround, look.SnowGround, look.HailGround);
+        look.HazeStrength, look.HazeDistanceKm, look.WetGround, look.SnowGround, look.HailGround, look.ShadowContrast);
 
     LodWorldGenPreferences ConfiguredWorldGenPreferences()
     {
@@ -5187,7 +5191,8 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "shadowdepth 0-1 | seamfade 0-1 | raintone 0-1.5 | raindensity 0-4 | rainclouds 0-1 (storm cloud strength) "
                 + "| stormcoverage 0-1 | stormthickness 0-1 | stormdarkening 0-1 | terrainshadows 0-1 "
                 + "(land and forests shading distant ground; 0 off) | smallshadows 0-1 (small hills and trees within level 0, "
-                + "as a share of that; 0 off) | vanillashadows on|off (terrain and cloud shadows inside the game's world shaders; "
+                + "as a share of that; 0 off) | shadowcontrast 0-1 (top-vs-side face contrast under cloud and terrain shadows; "
+                + "0 off) | vanillashadows on|off (terrain and cloud shadows inside the game's world shaders; "
                 + "session only) | shadowsplit on|off (tints vanilla shadow map blue, distant hills red, clouds green; session "
                 + "only) | haze 0-1 (distance haze at the horizon; 0 off) "
                 + "| hazedistance 0.5-16 (kilometres past vanilla to two thirds of it) | wetground 0-1 (rain darkens "
@@ -5202,13 +5207,13 @@ public partial class VintageHorizonsModSystem : ModSystem
                 string value = args.Parsers[0].IsMissing ? "" : ((string)args[0]).ToLowerInvariant();
                 // Not installed, nothing is changed or saved: the reply says why.
                 if (value == "" || (!FarClouds.Installed && value != "climate" && value != "terrainshadows" && value != "smallshadows"
-                    && value != "vanillashadows" && value != "shadowsplit"
+                    && value != "shadowcontrast" && value != "vanillashadows" && value != "shadowsplit"
                     && value != "haze" && value != "hazedistance"))
                     return TextCommandResult.Success("[Landscapes] " + CloudsStatus());
 
                 if (value is "shadowdepth" or "seamfade" or "raintone" or "raindensity" or "rainclouds"
                     or "stormcoverage" or "stormthickness" or "stormdarkening"
-                    or "terrainshadows" or "smallshadows" or "haze" or "hazedistance"
+                    or "terrainshadows" or "smallshadows" or "shadowcontrast" or "haze" or "hazedistance"
                     or "wetground" or "snowground" or "hailground")
                 {
                     string number = args.Parsers[1].IsMissing ? "" : (string)args[1];
@@ -5228,6 +5233,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                         "stormdarkening" => look with { StormDarkening = dial },
                         "terrainshadows" => look with { TerrainShadows = dial },
                         "smallshadows" => look with { SmallShadows = dial },
+                        "shadowcontrast" => look with { ShadowContrast = dial },
                         "haze" => look with { HazeStrength = dial },
                         "wetground" => look with { WetGround = dial },
                         "snowground" => look with { SnowGround = dial },

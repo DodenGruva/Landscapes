@@ -278,9 +278,10 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     const int SeamBandGroup = 3;
     const int PlantsGroup = 4;
     const int CloudsGroup = 5;
-    const int HazeGroup = 6;
-    const int LightningGroup = 7;
-    static readonly string[] DeveloperGroupNames = { "Anti-aliasing", "Farseer look", "Seam fog", "Seam band", "Plants", "Clouds", "Haze", "Lightning" };
+    const int ShadowsGroup = 6;
+    const int HazeGroup = 7;
+    const int LightningGroup = 8;
+    static readonly string[] DeveloperGroupNames = { "Anti-aliasing", "Farseer look", "Seam fog", "Seam band", "Plants", "Clouds", "Shadows", "Haze", "Lightning" };
 
     // The anti-aliasing rows: where each slider starts, how wide it is, and the row pitch.
     const double DialSliderX = VintageHorizonsConfigLayout.DialSliderX;
@@ -899,6 +900,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         "general" or "farseer" or "performance" => GeneralTab,
         "plants" or "plant" or "leaves" => DeveloperTab,
         "clouds" or "cloud" => DeveloperTab,
+        "shadows" or "shadow" => DeveloperTab,
         "haze" => DeveloperTab,
         "lightning" => DeveloperTab,
         "generate" => GenerateTab,
@@ -911,6 +913,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     {
         "plants" or "plant" or "leaves" => PlantsGroup,
         "clouds" or "cloud" => CloudsGroup,
+        "shadows" or "shadow" => ShadowsGroup,
         "haze" => HazeGroup,
         "lightning" => LightningGroup,
         "antialiasing" or "anti-aliasing" or "aa" => AntiAliasingGroup,
@@ -1107,8 +1110,8 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
 
     const string ShadowsTip =
         "Hills, mountains and forests cast shadows across distant land, and the seam fog in them. "
-        + "Developer > Clouds sets how dark they are and how much small hills and trees add. Off, no "
-        + "shadow maps are built.";
+        + "Developer > Shadows sets how dark they are, how much small hills and trees add, and how much "
+        + "top-to-side block contrast stays visible inside shadows. Off, no shadow maps are built.";
 
     /// <summary>Clouds on General: Far Clouds itself, the same setting as Developer > Clouds' switch.</summary>
     void OnCloudsSwitch(bool on)
@@ -1382,27 +1385,35 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
 
     /// <summary>
     /// Developer > Clouds' dials (owner, 2026-11-17: "any settings, put them on a dial"). Percent of
-    /// each number, so 55% is a depth of 0.55 and 100% a density of 1.
+    /// each number, so 100% is a density of 1. Shadow controls live on Developer > Shadows.
     /// </summary>
     static readonly CloudDial[] CloudDials =
     {
-        new("cloud-shadow-depth", "Cloud shadow depth",
-            "How much light a cloud that fully covers the sky takes from distant ground while the sun is up. "
-            + "Your own 55% is the default. (.dlclouds shadowdepth)",
-            100, look => look.ShadowDepth, (look, v) => look with { ShadowDepth = v }),
-        new("cloud-shadow-seam", "Shadow fade at seam",
-            "How much of a cloud's shadow fades out across the seam band toward vanilla terrain, which has "
-            + "no cloud shadows. 0% keeps it to the seam, so shaded ground does not brighten as you come "
-            + "near; raise it if a hard edge shows at the seam. (.dlclouds seamfade)",
-            100, look => look.ShadowSeamFade, (look, v) => look with { ShadowSeamFade = v }),
         new("rain-tone", "Rain tone",
             "Brightness of liquid rain with the ordered volume enabled. (.dlclouds raintone)",
             150, look => look.RainTone, (look, v) => look with { RainTone = v }),
         new("rain-density", "Rain density",
             "Density of rain, snow and hail with the ordered volume enabled. (.dlclouds raindensity)",
             400, look => look.RainDensity, (look, v) => look with { RainDensity = v }),
+    };
+
+    /// <summary>
+    /// Developer > Shadows: cloud shadows, terrain/mountain shadows, and sky-dome top-vs-side face
+    /// contrast inside shadows.
+    /// </summary>
+    static readonly CloudDial[] ShadowDials =
+    {
+        new("cloud-shadow-depth", "Cloud shadow depth",
+            "How much light a cloud that fully covers the sky takes from ground while the sun is up. "
+            + "55% is the default. (.dlclouds shadowdepth)",
+            100, look => look.ShadowDepth, (look, v) => look with { ShadowDepth = v }),
+        new("cloud-shadow-seam", "Shadow fade at seam",
+            "How much of a cloud's shadow fades out across the seam band toward vanilla terrain. "
+            + "0% keeps it to the seam, so shaded ground does not brighten as you come near; raise it "
+            + "if a hard edge shows at the seam. (.dlclouds seamfade)",
+            100, look => look.ShadowSeamFade, (look, v) => look with { ShadowSeamFade = v }),
         new("terrain-shadows", "Terrain shadows",
-            "How dark distant ground gets where hills, mountains or forests stand between it and the sun. "
+            "How dark ground gets where hills, mountains or forests stand between it and the sun. "
             + "They stay until the sun is nearly down, longest at sunrise and sunset, and fade under a cloud "
             + "that hides the sun there. 0% is off. Works without Far Clouds. (.dlclouds terrainshadows)",
             100, look => look.TerrainShadows, (look, v) => look with { TerrainShadows = v }),
@@ -1411,7 +1422,45 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             + "kilometre past vanilla), as a share of Terrain shadows. Trees cast canopy-sized blobs. "
             + "0% is off and saves their extra work. (.dlclouds smallshadows)",
             100, look => look.SmallShadows, (look, v) => look with { SmallShadows = v }),
+        new("shadow-contrast", "Shadow face contrast",
+            "Keeps block tops brighter than side walls, and subtly separates north/south walls from "
+            + "east/west walls, inside cloud and terrain shadows so blocks do not blend into a flat sheet. "
+            + "Sunlit surfaces are untouched. 0% is off. (.dlclouds shadowcontrast)",
+            100, look => look.ShadowContrast, (look, v) => look with { ShadowContrast = v }),
     };
+
+    void ComposeShadowDials(GuiComposer composer)
+    {
+        double y = VintageHorizonsConfigLayout.DialRowsY;
+        AddToggle(composer, 0, y, "cloud-shadows", "Cloud shadows", "", CloudShadowsTip,
+            on => pendingCloudShadows = on);
+        AddToggle(composer, 1, y, "terrain-shadows-on", "Terrain shadows", "", ShadowsTip, on =>
+        {
+            pendingCloudLook = pendingCloudLook with { Shadows = on };
+            clouds.PreviewLook(pendingCloudLook);
+        });
+        y += RowHeight + 18;
+        foreach (CloudDial dial in ShadowDials)
+        {
+            composer.AddStaticText(dial.Title, CairoFont.WhiteSmallishText(),
+                ElementBounds.Fixed(Margin, Y(y + 3), DialSliderX - Margin - 12, 26));
+            AddTip(composer, dial.Tip, CairoFont.WhiteSmallText(), 380,
+                ElementBounds.Fixed(Margin, Y(y - 2), DialSliderX - Margin - 12, 34), $"tip-{dial.Key}");
+            composer.AddSlider(value => OnCloudDialChanged(dial, value),
+                ElementBounds.Fixed(DialSliderX, Y(y), DialSliderWidth, 30), dial.Key);
+            composer.AddDynamicText(CloudDialLabel(dial), CairoFont.WhiteSmallText(),
+                ElementBounds.Fixed(DialSliderX + DialSliderWidth + 15, Y(y + 4), 110, 22), $"{dial.Key}-label");
+            y += DialRowHeight;
+        }
+    }
+
+    void SetShadowValues()
+    {
+        if (!ShowingGroup(ShadowsGroup)) return;
+        activeComposer!.GetSwitch("cloud-shadows").On = pendingCloudShadows;
+        activeComposer.GetSwitch("terrain-shadows-on").On = pendingCloudLook.Shadows;
+        SetDialValues(ShadowDials);
+    }
 
     static readonly CloudDial[] StormCloudDials =
     {
@@ -1444,9 +1493,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             on => pendingFarClouds = on);
         AddToggle(composer, 1, y, "far-weather", "Far weather", "", FarWeatherTip,
             on => pendingCloudFill = on);
-        AddToggle(composer, 0, y + RowHeight, "cloud-shadows", "Cloud shadows", "", CloudShadowsTip,
-            on => pendingCloudShadows = on);
-        AddToggle(composer, 1, y + RowHeight, "rain-shafts", "Falling precipitation", "", RainShaftsTip,
+        AddToggle(composer, 0, y + RowHeight, "rain-shafts", "Falling precipitation", "", RainShaftsTip,
             on =>
             {
                 pendingRainShafts = on;
@@ -1497,7 +1544,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     {
         pendingCloudLook = dial.Write(pendingCloudLook, Math.Clamp(percent, dial.Min, dial.Max) / 100f).Normalize();
         clouds.PreviewLook(pendingCloudLook);
-        if (ShowingGroup(CloudsGroup) || ShowingGroup(HazeGroup) || ShowingGroup(LightningGroup))
+        if (ShowingGroup(CloudsGroup) || ShowingGroup(ShadowsGroup) || ShowingGroup(HazeGroup) || ShowingGroup(LightningGroup))
             activeComposer!.GetDynamicText($"{dial.Key}-label").SetNewText(CloudDialLabel(dial), false, true, false);
         return true;
     }
@@ -1507,7 +1554,6 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         if (!ShowingGroup(CloudsGroup)) return;
         activeComposer!.GetSwitch("far-clouds").On = pendingFarClouds;
         activeComposer.GetSwitch("far-weather").On = pendingCloudFill;
-        activeComposer.GetSwitch("cloud-shadows").On = pendingCloudShadows;
         activeComposer.GetSwitch("rain-shafts").On = pendingRainShafts;
         SetDialValues(CloudDials);
         SetDialValues(StormCloudDials);
@@ -1824,7 +1870,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             "developer-groups");
         composer.AddStaticText(developerGroup == PlantsGroup
                 ? "Each plant feature on its own, under Plant Detail on General. Save applies them, Defaults resets this group."
-                : developerGroup == CloudsGroup
+                : developerGroup == CloudsGroup || developerGroup == ShadowsGroup
                 ? "Switches apply on Save. Dials show at once: Save keeps them, Cancel puts them back, Defaults resets this group."
                 : "Tuning dials. Changes show at once: Save keeps them, Cancel puts them back, Defaults resets this group.",
             CairoFont.WhiteSmallText(), ElementBounds.Fixed(Margin, Y(78), Width - 2 * Margin, 22));
@@ -1833,6 +1879,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         else if (developerGroup == SeamBandGroup) ComposeSeamBandDials(composer);
         else if (developerGroup == PlantsGroup) ComposePlantDials(composer);
         else if (developerGroup == CloudsGroup) ComposeCloudSwitches(composer);
+        else if (developerGroup == ShadowsGroup) ComposeShadowDials(composer);
         else if (developerGroup == HazeGroup) ComposeHazeDials(composer);
         else if (developerGroup == LightningGroup) ComposeLightningDials(composer);
         else ComposeSilhouetteDials(composer, developerGroup == SeamFogGroup);
@@ -2012,6 +2059,11 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         if (developerGroup == CloudsGroup)
         {
             SetCloudValues();
+            return;
+        }
+        if (developerGroup == ShadowsGroup)
+        {
+            SetShadowValues();
             return;
         }
         if (developerGroup == HazeGroup)
@@ -2777,16 +2829,24 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     {
         if (shownTab == DeveloperTab && developerGroup == CloudsGroup)
         {
-            // What a fresh install has: Far Clouds on (since dev.101, as Quality), its fill and shadows on.
+            // What a fresh install has: Far Clouds on (since dev.101, as Quality), its fill and rain on.
             pendingFarClouds = true;
             pendingCloudFill = true;
-            pendingCloudShadows = true;
             pendingRainShafts = true;
             pendingCloudReach = FarClouds.DefaultReachBlocks;
             pendingRainReach = FarRainTable.DefaultReachBlocks;
             pendingCloudLook = pendingCloudLook.WithCloudDefaults();
             clouds.PreviewLook(pendingCloudLook);
             SetCloudValues();
+            return true;
+        }
+
+        if (shownTab == DeveloperTab && developerGroup == ShadowsGroup)
+        {
+            pendingCloudShadows = true;
+            pendingCloudLook = pendingCloudLook.WithShadowDefaults();
+            clouds.PreviewLook(pendingCloudLook);
+            SetShadowValues();
             return true;
         }
 

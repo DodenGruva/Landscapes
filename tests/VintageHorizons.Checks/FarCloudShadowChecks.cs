@@ -167,7 +167,8 @@ public static class FarCloudShadowChecks
             "shaderincludes", "lodsurfacefinish.fsh"));
         c.True(finish.Contains("float vhLocalDim = vhLocalWeatherDim * (1.0 - vhSteady);", StringComparison.Ordinal)
                 && finish.Contains("float vhCloudKeep = 1.0 - vhCloudShadowSeamFade * bandWeight;", StringComparison.Ordinal)
-                && finish.Contains("vhCloudBright = 1.0 - vhCloudStrength * vhCloudBlocked * vhCloudKeep;", StringComparison.Ordinal)
+                && finish.Contains("float vhCloudDark = vhCloudStrength * vhCloudBlocked * vhCloudKeep;", StringComparison.Ordinal)
+                && finish.Contains("vhCloudBright = 1.0 - vhCloudDark;", StringComparison.Ordinal)
                 && !finish.Contains("0.5 * shadowIntensity * vhCloudBlocked", StringComparison.Ordinal),
             "the shader's darkness matches vanilla's local weather dimming at the seam and uses full steady depth beyond it");
     }

@@ -42,6 +42,17 @@
     }
 #endif
 
+    // Overhead sky-dome facing contrast inside cloud and terrain shadows (0-1).
+    // Keeps block tops brighter than side walls and subtly separates N/S from E/W walls
+    // when shadow clamping would otherwise flatten every face to the same brightness.
+    float vhFaceFactor = 1.0;
+    if (vhShadowContrast > 0.0 && band != 1 && vhFaceAxis < 4)
+    {
+        float vhUpDrop = (1.0 - clamp(normal.y, -1.0, 1.0)) * 0.27;
+        float vhAxisDrop = normal.x * normal.x * 0.15 + normal.z * normal.z * 0.03;
+        vhFaceFactor = 1.0 - vhShadowContrast * clamp(vhUpDrop + vhAxisDrop, 0.0, 0.55);
+    }
+
     // Far Clouds' shadow. Follow the sun ray through the same cloud slabs the sky renderer draws.
     // At full cover
     // it takes vhCloudShadowDepth of the light while the sun is up, taken as the darker of that and
@@ -91,8 +102,10 @@
                     vhCloudMap, vhCloudWidth, vhCloudHeights);
             }
         }
-        vhCloudBright = 1.0 - vhCloudStrength * vhCloudBlocked * vhCloudKeep;
-        shade = min(shade, vhCloudBright);
+        float vhCloudDark = vhCloudStrength * vhCloudBlocked * vhCloudKeep;
+        vhCloudBright = 1.0 - vhCloudDark;
+        float vhCloudFace = mix(1.0, vhFaceFactor, clamp(vhCloudDark * 2.0, 0.0, 1.0));
+        shade = min(shade, vhCloudBright * vhCloudFace);
         vhSunCloudBlocked = vhCloudBlocked;
     }
 
@@ -116,7 +129,8 @@
             * (1.0 - vhSunCloudBlocked);
         // Both height maps can block at most all the remaining direct sun. If the
         // ground is already that dark, tracing either height map cannot change shade.
-        if (vhSunFlat > 0.001 && vhFromCamera < vhShadowReach && 1.0 - vhDirectShadow * vhShadowFade < shade)
+        if (vhSunFlat > 0.001 && vhFromCamera < vhShadowReach
+            && (1.0 - vhDirectShadow * vhShadowFade) * vhFaceFactor < shade)
         {
             vec2 vhSunDir = vhSun.xz / vhSunFlat;
             float vhSunRise = vhSun.y / vhSunFlat;
@@ -204,7 +218,9 @@
                 vhShadowed = max(vhShadowed, vhSmall * vhSmallShadowShare
                     * (1.0 - smoothstep(0.85 * vhFineShadowReach, vhFineShadowReach, vhFromCamera)));
             }
-            shade = min(shade, 1.0 - vhDirectShadow * vhShadowed * vhShadowFade);
+            float vhHillDark = vhDirectShadow * vhShadowed * vhShadowFade;
+            float vhHillFace = mix(1.0, vhFaceFactor, clamp(vhHillDark * 2.0, 0.0, 1.0));
+            shade = min(shade, (1.0 - vhHillDark) * vhHillFace);
         }
     }
 
