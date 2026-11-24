@@ -4,7 +4,10 @@
 
 ## Start here
 
-Read [Session 138](sessions/SESSION_138.md) for **0.5.3-dev.98** (`0f7f671`), the latest local test build: a lightning
+Read [Session 139](sessions/SESSION_139.md) for **0.5.3-dev.100** (`f8abc6e`), the latest local test build: the seam fog
+stands behind clouds and takes the ground's cloud and mountain shade, with a Terrain shade dial (decision 116, G407-G409).
+Owner-played: no performance hit (292 FPS on and off), "It looks great". Open items under "What Session 139 left open".
+Read [Session 138](sessions/SESSION_138.md) for **0.5.3-dev.98** (`0f7f671`): a lightning
 bolt and its cloud agree (decision 115, G404-G406). The cloud stays lit for the bolt's life (dev.96; owner: "Much better"),
 a bright ball of light sits where the bolt enters the cloud's underside, for the game's bolts too, and cloud in front of or
 around our bolt hides it as the cloud pass draws it. dev.98 is unplayed; open items under "What Session 138 left open".
@@ -226,10 +229,16 @@ in the git-ignored `notes/`). Distance haze and terrain shadows are done (Sessio
   - Further fragment/prepass cuts if desired: split L1+ solid lighting/shadow work by distance, or test skipping the
     depth prepass on pure-solid batches when two-pass temporal HZB already draws front-to-back.
 
+### What Session 139 left open
+
+- **Not built:** cloud inside the seam fog's box (high mountains raise it into the cloud layer) does not hide the fog; the
+  fog's shade is one value per pixel at its average depth.
+- **Unmeasured:** the fog's cost above the clouds with its cloud march running; NVIDIA.
+
 ### What Session 138 left open
 
-- **Not seen yet:** dev.98 in game: the bolt entering the cloud at the bright ball from high and low angles, a distant bolt
-  behind nearer cloud, the game's bolts with the ball.
+- **Seen:** from above the clouds, cloud hides our bolts (owner, Session 139: "They do. Perfect.").
+- **Not seen yet:** the bolt entering the cloud at the bright ball from a low angle, the game's bolts with the ball.
 - **Not built:** rain between the camera and a bolt does not dim it; the game's own bolt line is not hidden by cloud; the
   game's fallback per-tile cloud pass has no ball; where a cloud's underside undulates above the cloud level, our bolt
   stops short of it.

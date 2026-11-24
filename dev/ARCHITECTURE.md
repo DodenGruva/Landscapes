@@ -1121,6 +1121,15 @@ live until the exact replacement persistence revision is acknowledged.
     tiles), so the bolt enters the cloud at its real underside and nearer cloud stands in front of it (G404). Rejected:
     hiding only above the bolt's own tile; starting the bolt at a CPU estimate of the underside (its undulation exists only
     on the graphics card); a disc on the underside (owner chose a ball).
+116. **The seam fog stands behind clouds and in their shade, as the ground does** (owner, 2026-11-23;
+    `0.5.3-dev.99`-`dev.100`, [Session 139](sessions/SESSION_139.md)). Laid over the scene after the clouds, the fog march
+    measures the cloud between the camera and where its ray enters the fog's box from the cloud map the cloud pass drew
+    this frame, as that pass measures it, and multiplies its result by `exp(-depth)` (G407); a camera under the clouds does
+    no work. Once per pixel, at the fog's contribution-weighted depth, it takes the shade cached terrain gets there: the
+    projected cloud shadow at the cloud shadow depth less the local weather near the seam, and the horizon mountain shadow,
+    the darker winning (G408), scaled by the Terrain shade dial (default 100%, 0 skips it). The fog's own sun shading and
+    colour, with decision 59's 30% share of the player's weather, are unchanged. Rejected: the fog before the clouds
+    composite (cloud behind a bank against the sky would cover it); a fog front distance in the memory; per-step shading.
 
 ## Concurrency invariants
 

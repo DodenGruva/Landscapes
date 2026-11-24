@@ -7101,3 +7101,47 @@ until 12.62 s).
 (G398) instead of judging timing from a still.
 
 **Found:** 2026-11-23, 0.5.3-dev.96, Session 138.
+
+### G407 - A pass laid over the scene after the clouds shows through them
+
+**Trigger:** any pass composited after the ordered cloud pass (`AfterOIT`) and depth-tested against the scene only: the
+seam fog, lightning bolts, rain shafts.
+
+**Trap:** clouds write no depth, so nothing tells the pass a cloud stands in front of it. From the ground it rarely shows,
+since no cloud lies between a camera under the clouds and things near the ground; from above the clouds the seam fog's band
+was drawn over the cloud tops (owner's 19:30-19:32 shots, dev.98), as our bolts were through their cloud (G404).
+
+**Safer action:** measure the cloud between the camera and the pass's own point from the cloud map the cloud pass drew this
+frame (`CloudMapThisFrame`), as the cloud pass measures it, and multiply by `exp(-depth)`; clip the ray to the slab heights
+first so a camera under the clouds does no work. Check with `scripts/seam-fog-cloud-check.py` or
+`scripts/lightning-bolt-cloud-check.py`.
+
+**Found:** 2026-11-23, 0.5.3-dev.99, Session 139.
+
+### G408 - A medium lit from its own inputs glows beside ground lit from the scene's
+
+**Trigger:** lighting a volume (fog, mist, a curtain) with its own sun and sky terms while cached terrain takes cloud
+shadows, the cloud shadow depth and mountain shadows.
+
+**Trap:** under an overcast sky the land loses most of its direct light and the volume does not, so it reads as glowing
+("supernaturally bright", owner's 19:50 shot, dev.99). The seam fog shaded itself toward the sun through its own density
+but never asked whether cloud or rock stood in the way.
+
+**Safer action:** give the volume the ground's shade from the same inputs terrain reads (`vhFogTerrainShade`: projected
+cloud shadow, horizon mountain shadow, the darker winning), once per pixel at the medium's weighted depth, behind a dial
+whose 0 skips it. A fog shader's texture reads must name their level (G387).
+
+**Found:** 2026-11-23, 0.5.3-dev.100, Session 139.
+
+### G409 - A stepped march that counts whole samples steps as a slab's edge crosses them
+
+**Trigger:** integrating cloud (or any layer) along a ray at a fixed step and adding a whole step whenever the sample's
+midpoint is inside the layer.
+
+**Trap:** a 75-block layer at 16-block steps counts four or five steps by where its edges fall: 0.287 against an exact 0.223,
+and the answer jumps as the camera moves up or down.
+
+**Safer action:** add each step's exact share inside the layer in height (`clamp((min(high, top) - max(low, base)) /
+(high - low), 0, 1)`), as both cloud marches do since dev.99; check against an exact `exp(-cover * path / tile)`.
+
+**Found:** 2026-11-23, 0.5.3-dev.99, Session 139.

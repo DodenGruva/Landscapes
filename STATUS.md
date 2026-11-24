@@ -4,7 +4,7 @@
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
 **Status date:** `2026-11-23`
-**Mod version:** `0.5.3-dev.98` (`0f7f671`, [Session 138](dev/sessions/SESSION_138.md)), the latest private test build, verified and copy-installed in both profiles; dev.96 owner-played ("Much better"), dev.98 unplayed. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
+**Mod version:** `0.5.3-dev.100` (`f8abc6e`, [Session 139](dev/sessions/SESSION_139.md)), the latest private test build, verified and copy-installed in both profiles; owner-played dev.99-dev.100 ("It looks great"). **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
@@ -15,27 +15,27 @@
 
 ## Current result
 
-**0.5.3-dev.98: a lightning bolt and its cloud agree.** Three checkpoints in Session 138 (`dev.96`-`dev.98`), each
-verified with 0 failures on 1.22.0 and 1.22.7 (`28,734` assertions for dev.98) and copy-installed in both profiles. From
-the owner's night tests with `.dlclouds lightningtest 2` (decision 115):
+**0.5.3-dev.100: the seam fog behind clouds and in their shade.** Two checkpoints in Session 139 (`dev.99`-`dev.100`),
+each verified with 0 failures on 1.22.0 and 1.22.7 and copy-installed in both profiles; owner-played (decision 116).
 
-- **The cloud stays lit for the bolt's life (dev.96, G406):** the last pulse lit the cloud 0.06-0.16 s while the bolt showed
-  0.38 s; the cloud now takes the bolt's light and fades with it. Owner: **"Excellent. Much better."**
-- **A bright ball where the bolt enters the cloud (dev.97, G405):** a wide glow peaks where the lit cloud is thickest, so
-  the brightest spot sat beside the bolt; the bolt's flash now carries a ball half its size, past the glow's cap (owner:
-  a bright circle on the underside, "more of a sphere").
-- **Cloud hides the bolt (dev.98, G404):** the game's cloud underside lies 12-60 blocks below the cloud level and nothing hid
-  our additive bolt, so its top showed through the cloud and, from low down, it stood in front of the cloud's near face.
-  The bolt shader now dims each pixel by the cloud between it and the camera, measured as the cloud pass measures it; the
-  ball sits on each tile's own underside; the game's bolts get the ball at the top of their own line.
-- **Evidence:** built and harness-tested. `scripts/lightning-bolt-cloud-check.py` compiles the bolt shader in OpenGL on both
-  games and matches exact optical depths (under the cloud 1.000, 25 blocks in 0.558, behind a cloud wall 0.404 against an
-  exact 0.366); the cloud pass and ground glow compile on both. dev.98 is not yet human-tested; its cost while a bolt is lit
-  is unmeasured.
+- **Clouds hide the fog (dev.99, G407):** seen from above, the fog was drawn over the clouds, being laid over the scene
+  after them. Its march now measures the cloud between the camera and the fog as the cloud pass does and lets that much
+  show; a camera under the clouds does no work. Both cloud marches take each step's exact share of a slab (G409). Owner:
+  **"Excellent."**
+- **The fog takes the ground's shade (dev.100, G408):** under overcast it stayed bright while the land was shaded. It now
+  takes, at its average depth, the shade cached terrain gets there: cloud shadow at the cloud shadow depth and the
+  mountain shadow, the darker winning. Developer > Seam fog > **Terrain shade** (default 100%, 0 skips it). Owner: no
+  performance hit (**292 FPS** on and off at his fog test scene), **"It looks great. The fog feels like its a natural
+  part of the world now and feels like it has more depth now."**
+- **Evidence:** human-tested (look and FPS) and harness-tested: `scripts/seam-fog-cloud-check.py` compiles the fog march
+  in OpenGL on both games and matches exact values (cloud in front 0.223 and 0.120; shade under solid cloud 0.450 as
+  terrain, behind a ridge 0.400, dial off 1.000).
 
-[Session 138](dev/sessions/SESSION_138.md) records each build and the measurements from the owner's replay and screenshots.
+[Session 139](dev/sessions/SESSION_139.md) records both builds and the checks.
 
 ## Previous checkpoints
+
+**0.5.3-dev.98: a lightning bolt and its cloud agree (2026-11-23).** Session 138 (`dev.96`-`dev.98`, `28,734` assertions, 0 failures on both games, copy-installed in both profiles). The cloud stays lit for the bolt's life (G406; owner: "Much better"), a bright ball sits where the bolt enters the cloud's underside, for the game's bolts too (G405), and cloud in front of or around our bolt hides it (G404, decision 115; owner confirmed from above the clouds). See [Session 138](dev/sessions/SESSION_138.md).
 
 **0.5.3-dev.95: faster distant terrain behind mountains (2026-11-23).** Session 137 (`dev.93`-`dev.95`, `28,719` assertions, 0 failures on both games, copy-installed in both profiles; owner-played dev.93-dev.95). Two-pass temporal HZB occlusion culling, pure-solid L1+ shaders and 1-tap hardware-linear lookups (decision 113) cut `vh:lod opaque` by 14.2%-27.0% on three paired `.dlframe 10 gpu` scenes (RX 9070 XT, mountain view `2.417 -> 1.764 ms`); exact water depth binds on Pass 1 and the vanilla-to-LOD water junction reads combined `liquidDepth` (decision 114, G402-G403; owner: "Excellent. That's all fixed."). The Wave 2 plan is [PLAN_OPAQUE_TERRAIN_OPTIMIZATION](dev/plans/PLAN_OPAQUE_TERRAIN_OPTIMIZATION.md). See [Session 137](dev/sessions/SESSION_137.md).
 
@@ -1410,7 +1410,7 @@ It covers:
 ## Next work
 
 Begin with [Session 128](dev/sessions/SESSION_128.md) and the weather acceptance section of [TODO](dev/TODO.md).
-The latest private build is 0.5.3-dev.98 ([Session 138](dev/sessions/SESSION_138.md)), awaiting the owner's night check of bolts entering the cloud. Planned, on the owner's order: the opaque terrain Wave 2 ([plan](dev/plans/PLAN_OPAQUE_TERRAIN_OPTIMIZATION.md)) and Distant Lights on every face ([plan](dev/plans/PLAN_DISTANT_LIGHT_EVERY_FACE.md)). Visual acceptance on a natural storm route and paired `.dlframe` measurements
+The latest private build is 0.5.3-dev.100 ([Session 139](dev/sessions/SESSION_139.md)), owner-played. Planned, on the owner's order: the opaque terrain Wave 2 ([plan](dev/plans/PLAN_OPAQUE_TERRAIN_OPTIMIZATION.md)) and Distant Lights on every face ([plan](dev/plans/PLAN_DISTANT_LIGHT_EVERY_FACE.md)). Visual acceptance on a natural storm route and paired `.dlframe` measurements
 are the next weather checks. Distance haze and the earlier non-weather verification debt remain listed in TODO.
 
 1. **Publishing, on the owner's calls:** 0.5.2 is the latest release, tagged `v0.5.2` and pushed to the public

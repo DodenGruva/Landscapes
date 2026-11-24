@@ -31,6 +31,10 @@ first.
 - A bolt now leaves its cloud from the cloud's brightest part: a bright ball of light where it enters the underside,
   spreading up through the cloud, for the game's own bolts as well. The cloud stays lit for as long as its bolt shows,
   and cloud in front of a distant bolt, or around its top, hides it as the cloud would.
+- The seam fog now sits behind clouds: seen from above them, cloud hides the fog as it hides the land.
+- The seam fog is lit like the land under it: an overcast sky, a passing cloud's shadow or a mountain's shadow darkens it
+  as it darkens the ground, so it no longer glows under a storm. **Terrain shade** on the Developer tab's Seam fog page
+  sets how much of the ground's shade it takes (100% by default, 0 for the old look).
 - All on the Developer tab's new **Lightning** page: a switch, Lightning rate, Flash brightness, Flash size, Ground
   bolts, Ground glow, Flash glow area, Bolt glow area, Thunder volume and Sky glow. Needs Far Clouds. `.dlclouds
   lightning on|off|test`, `lightningtest 1` (a test stroke in the cloud only), `lightningtest 2` (with a bolt) and a
@@ -82,6 +86,13 @@ first.
 - When Far Clouds per-pixel cloud shadows are active, stepping into a localized vanilla rain shower no longer darkens
   neighboring sunlit valleys or washes out mountain and tree shadows across the vanilla/LOD handoff: cloud shadows darken
   only the ground actually under clouds and fade direct sun shadows per pixel beneath them.
+
+## [0.5.3-dev.100] - 2026-11-23
+
+Private test checkpoint putting the seam fog behind clouds and in their shade (dev.99-dev.100): cloud between the camera and
+the fog hides it, measured as the cloud pass measures it (dev.99; owner: "Excellent"), and the fog takes the ground's cloud
+and mountain shade at its average depth, with a Terrain shade dial (dev.100; owner: no performance hit, "It looks great").
+[Session 139](dev/sessions/SESSION_139.md)
 
 ## [0.5.3-dev.98] - 2026-11-23
 
