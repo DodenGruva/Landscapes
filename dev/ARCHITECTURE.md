@@ -1075,8 +1075,8 @@ live until the exact replacement persistence revision is acknowledged.
     0.5.3-dev.84, dev.87, dev.89). Ground bolts (35% of distant strokes by default) are CPU-built ribbons at least a few
     pixels wide with branches, drawn after the transparent pass with additive blending and hidden by the scene's depth.
     Regions the game runs keep its bolts, read from `simLightning.lightningFlashes` and lit at 0.6 of ours over a smaller
-    spot (owner: proportionally off for its thin bolt); we never draw them again. Rain or cloud in front of a bolt does
-    not dim it.
+    spot (owner: proportionally off for its thin bolt); we never draw them again. Cloud in front of our bolt dims it
+    (decision 115); rain does not.
 111. **Thunder is the game's recordings, late and quieter with distance, never doubling the game's** (owner, 2026-11-23;
     0.5.3-dev.85-dev.87). Strokes beyond the game's own weather (and test strokes) queue thunder at 343 blocks a second,
     volume `0.9 * exp(-d / 4000)` times the dial (a bolt 1.35x, none past 12 km), deeper with distance, as weather sound,
@@ -1110,6 +1110,17 @@ live until the exact replacement persistence revision is acknowledged.
     any texel in the 2x2 `vanillaWaterDepth` footprint holds water (`d < 1.0`), the shader samples the combined, hole-repaired
     `liquidDepth` so the vanilla-to-LOD water boundary filters continuously without exposing a braided un-murked seabed seam
     (G403), while dry land and distant cached shores (`d == 1.0`) skip that fetch and keep exact full-resolution cached depth.
+115. **A bolt and its cloud agree: lit while it shows, brightest where it enters, hidden by the cloud** (owner,
+    2026-11-23; `0.5.3-dev.96`-`dev.98`, [Session 138](sessions/SESSION_138.md)). The last pulse of a bolting stroke takes
+    `Strength * sqrt(BoltLight)` while that is brighter (`StormLightning.CloudLight`), so the cloud follows the bolt's
+    return strokes and goes dark with it (G406). The flash a bolt hangs from, ours or the game's, carries a core
+    (`Flash.Core`, `vhFlashCore[8]`): a ball half the flash's radius centred on its cloud tile's own underside over the
+    bolt's top, at 1.5 times the flash's light, added after the glow's 2.0 cap (G405); the game's bolt is lit at the top of
+    its own line (`LightningFlash.points[0]`). Our bolt shader marches the game's cloud map from the camera to each pixel
+    and dims it by `exp(-depth)`, depth being the cloud pass's own measure (cover times path through each tile's slab, in
+    tiles), so the bolt enters the cloud at its real underside and nearer cloud stands in front of it (G404). Rejected:
+    hiding only above the bolt's own tile; starting the bolt at a CPU estimate of the underside (its undulation exists only
+    on the graphics card); a disc on the underside (owner chose a ball).
 
 ## Concurrency invariants
 

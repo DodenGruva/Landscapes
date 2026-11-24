@@ -7054,3 +7054,50 @@ combined, hole-repaired `liquidDepth` instead so both sides of the water boundar
 cached shores (`d == 1.0`) skip that read and keep exact full-resolution cached water depth. Pinned in `WaterDepthPassChecks`.
 
 **Found:** 2026-11-23, 0.5.3-dev.94-dev.95, Session 137.
+
+### G404 - A bolt drawn from the cloud level, after the transparent pass, shows through its own cloud
+
+**Trigger:** drawing a lightning bolt (or any additive light) from the game's cloud level down, after the transparent
+pass, depth-tested against the scene only.
+
+**Trap:** clouds write no depth, so nothing of the cloud ever hides it, and the game draws each cloud tile's underside
+`(-12.5 - 0.05 * height - 25 * undulate)` blocks from the cloud level (`cloudmap.fsh`, `lo`), 12-60 blocks below it. The
+bolt's top end showed inside the cloud body, about 10 pixels above the lit underside at 1.5 km, and from a low angle the
+whole bolt stood in front of the cloud's near face, beside the lit patch (owner's 18:53 and 18:58 shots, dev.97).
+
+**Safer action:** dim the bolt by the cloud between the camera and each pixel, measured as the cloud pass measures it
+(`lodlightningbolt.fsh` `cloudDepthTo`: cover times path through each tile's slab, in tiles, `exp(-depth)`), from the
+cloud map the cloud pass drew this frame. Check with `scripts/lightning-bolt-cloud-check.py` on both games. Never place
+light at "the cloud level" and expect it on the underside: read the tile's own `b`.
+
+**Found:** 2026-11-23, 0.5.3-dev.97-dev.98, Session 138.
+
+### G405 - A wide glow centred on a source peaks where the lit cloud is thickest, not at the source
+
+**Trigger:** lighting a cloud from a point with a soft glow that reaches hundreds of blocks, and expecting the brightest
+spot on screen to be over the point.
+
+**Trap:** every cloud sample is lit by its distance alone, and what the eye sees is light times cloud. Over a flat top the
+peak follows the cloud's thickness: in the owner's 18:42 shot it sat about 60 pixels beside the bolt although the glow's
+centre was uploaded at exactly the bolt's x and z. At the moment of the strike the glow is also flattened by its 2.0 cap,
+so nothing inside it can stand out.
+
+**Safer action:** give the spot that must read as the source a small, bright core of its own, added after the glow's cap
+(`vhFlashCore`, a ball half the flash's radius at 1.5 times its light). Before blaming placement, check the uploaded centre
+against the source; it was right here.
+
+**Found:** 2026-11-23, 0.5.3-dev.96-dev.97, Session 138.
+
+### G406 - A light tied to a flicker ends before the thing that casts it
+
+**Trigger:** lighting a cloud (or ground, or sky) from a short pulse while something drawn from the same event lasts longer.
+
+**Trap:** a stroke's last pulse lights the cloud for 0.06-0.16 s while its bolt shows for 0.38 s, so the cloud was black for
+about a quarter of a second under a still-visible bolt (owner's 18:12 replay: sky back to 1.3 of 255 at 12.52 s, bolt pixels
+until 12.62 s).
+
+**Safer action:** light from the longest-lived visible part: the last pulse of a bolting stroke takes the bolt's light
+(`StormLightning.CloudLight`), checked over the bolt's whole life in `StormLightningChecks`. Measure a replay frame by frame
+(G398) instead of judging timing from a still.
+
+**Found:** 2026-11-23, 0.5.3-dev.96, Session 138.

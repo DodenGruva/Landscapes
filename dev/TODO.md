@@ -4,7 +4,11 @@
 
 ## Start here
 
-Read [Session 137](sessions/SESSION_137.md) for **0.5.3-dev.95** (`ce160fd`), the latest local test build: single-pyramid
+Read [Session 138](sessions/SESSION_138.md) for **0.5.3-dev.98** (`0f7f671`), the latest local test build: a lightning
+bolt and its cloud agree (decision 115, G404-G406). The cloud stays lit for the bolt's life (dev.96; owner: "Much better"),
+a bright ball of light sits where the bolt enters the cloud's underside, for the game's bolts too, and cloud in front of or
+around our bolt hides it as the cloud pass draws it. dev.98 is unplayed; open items under "What Session 138 left open".
+Read [Session 137](sessions/SESSION_137.md) for **0.5.3-dev.95** (`ce160fd`): single-pyramid
 two-pass temporal HZB occlusion culling (default on, `.dlhzb twopass on|off`), zero-`discard` pure-solid L1+ depth and color
 shaders, 1-tap hardware-linear fragment lookups (water/climate/weather) with dry-pixel murk early-out, skipped legacy shader
 uploads, and `.dlframe` opaque sub-pass spans (decisions 113-114, G402-G403). Paired three-scene `.dlframe 10 gpu` captures
@@ -222,11 +226,20 @@ in the git-ignored `notes/`). Distance haze and terrain shadows are done (Sessio
   - Further fragment/prepass cuts if desired: split L1+ solid lighting/shadow work by distance, or test skipping the
     depth prepass on pure-solid batches when two-pass temporal HZB already draws front-to-back.
 
+### What Session 138 left open
+
+- **Not seen yet:** dev.98 in game: the bolt entering the cloud at the bright ball from high and low angles, a distant bolt
+  behind nearer cloud, the game's bolts with the ball.
+- **Not built:** rain between the camera and a bolt does not dim it; the game's own bolt line is not hidden by cloud; the
+  game's fallback per-tile cloud pass has no ball; where a cloud's underside undulates above the cloud level, our bolt
+  stops short of it.
+- **Unmeasured:** the bolt shader's cloud march (up to 160 cloud-map reads per bolt pixel) while a bolt is lit; NVIDIA.
+
 ### What Session 136 left open
 
 - **Not seen yet:** a bolt hidden behind a hill (he found it hard to frame); hill shadows from a bolt in a natural storm
   (dev.91); dev.92's defaults (version and defaults only).
-- **Not built:** rain or cloud between the camera and a bolt does not dim it; the game's fallback cloud pass (with the
+- **Not built:** rain between the camera and a bolt does not dim it (cloud does since dev.98); the game's fallback cloud pass (with the
   ordered volume off) still lights whole tiles; thunder is not directional; vanilla ground under torches or lamps catches
   less glow than it should; individual objects cast no lightning shadows (only land and forests, from the height map).
 - **Unmeasured:** NVIDIA for dev.82-dev.92; GPU time while a bolt is lit.

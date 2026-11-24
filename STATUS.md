@@ -4,7 +4,7 @@
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
 **Status date:** `2026-11-23`
-**Mod version:** `0.5.3-dev.95` (`ce160fd`, [Session 137](dev/sessions/SESSION_137.md)), the latest private test build, verified and copy-installed in both profiles; owner-played dev.93-dev.95 ("Excellent. That's all fixed."). **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
+**Mod version:** `0.5.3-dev.98` (`0f7f671`, [Session 138](dev/sessions/SESSION_138.md)), the latest private test build, verified and copy-installed in both profiles; dev.96 owner-played ("Much better"), dev.98 unplayed. **0.5.2** (`f8043b9`, tag `v0.5.2`) is the latest release. The owner played its dev.52 source checkpoint `6395851` before promotion.
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
@@ -15,32 +15,29 @@
 
 ## Current result
 
-**0.5.3-dev.95: two-pass temporal HZB occlusion culling, pure-solid L1+ shaders, and water-murk junction fix.** Three
-checkpoints in Session 137 (`dev.93`-`dev.95`), each verified with 0 failures on 1.22.0 and 1.22.7 (`28,719` assertions
-for dev.95, `1.22.7` Release compiled last with 0 warnings) and copy-installed in both profiles; owner-played dev.93-dev.95.
+**0.5.3-dev.98: a lightning bolt and its cloud agree.** Three checkpoints in Session 138 (`dev.96`-`dev.98`), each
+verified with 0 failures on 1.22.0 and 1.22.7 (`28,734` assertions for dev.98) and copy-installed in both profiles. From
+the owner's night tests with `.dlclouds lightningtest 2` (decision 115):
 
-- **Two-pass temporal HZB occlusion culling (decision 113):** replaces the fixed 512-block two-pyramid split as the default
-  opaque occlusion path (`.dlhzb twopass on|off` for A/B). Pass 1 reprojects all cluster boxes against frame `N-1`'s pyramid
-  and writes skipped commands to a second GPU command buffer with zero CPU readbacks; a single depth pyramid is built from
-  vanilla + Pass 1 depth; Pass 2 re-tests only skipped commands against frame `N`'s fresh pyramid to rescue disoccluded
-  clusters on the same frame.
-- **Pure-solid interior L1+ shaders and fragment trims (decision 113):** interior non-stand-in L1+ packed batches split onto
-  zero-`discard` depth pre-pass and color shaders (`lodterrainpackedsoliddepth`, `lodterrainpackedsolid`). Reusable OpenGL
-  sampler objects switch `vanillaWaterDepth`, `climateField`, and `climateMaps` to 1-tap hardware bilinear, `vhWeatherCells`
-  reads `rainLinearTexture`, dry pixels exit `vhUnderwaterMurkiness()` on `d0 >= 1.0`, L1+ skips sub-pixel 3D frost noise,
-  unused legacy `prog` uploads are skipped on packed frames, and `.dlframe` records per-sub-pass opaque GPU timings.
-- **Exact water depth & junction fix (decision 114, G402-G403):** `ApplyFrameUniforms` now always binds exact water depth on
-  units 10 and 17 so vanilla shadow patching at `0.37` cannot clobber unit 10 on Pass 1 (dev.94), and
-  `vhVanillaWaterDepthAt()` reads combined repaired `liquidDepth` whenever the 2x2 vanilla water footprint is `< 1.0`,
-  healing the braided vanilla-to-LOD water seam while keeping distant cached shorelines at exact full resolution (dev.95;
-  owner: **"Excellent. That's all fixed."**).
-- **Measured GPU gains (paired `.dlframe 10 gpu`, RX 9070 XT, `1920x1080`):** Two-Pass ON beat Two-Pass OFF on all three
-  tested scenes — Scene 1 `vh:lod opaque` `2.082 -> 1.787 ms` (`-14.2%`, `+18 FPS`), Scene 2 `2.380 -> 2.020 ms` (`-15.1%`,
-  `+23 FPS`), Scene 3 (mountain with land behind it) `2.417 -> 1.764 ms` (`-27.0%`, `+63 FPS`).
+- **The cloud stays lit for the bolt's life (dev.96, G406):** the last pulse lit the cloud 0.06-0.16 s while the bolt showed
+  0.38 s; the cloud now takes the bolt's light and fades with it. Owner: **"Excellent. Much better."**
+- **A bright ball where the bolt enters the cloud (dev.97, G405):** a wide glow peaks where the lit cloud is thickest, so
+  the brightest spot sat beside the bolt; the bolt's flash now carries a ball half its size, past the glow's cap (owner:
+  a bright circle on the underside, "more of a sphere").
+- **Cloud hides the bolt (dev.98, G404):** the game's cloud underside lies 12-60 blocks below the cloud level and nothing hid
+  our additive bolt, so its top showed through the cloud and, from low down, it stood in front of the cloud's near face.
+  The bolt shader now dims each pixel by the cloud between it and the camera, measured as the cloud pass measures it; the
+  ball sits on each tile's own underside; the game's bolts get the ball at the top of their own line.
+- **Evidence:** built and harness-tested. `scripts/lightning-bolt-cloud-check.py` compiles the bolt shader in OpenGL on both
+  games and matches exact optical depths (under the cloud 1.000, 25 blocks in 0.558, behind a cloud wall 0.404 against an
+  exact 0.366); the cloud pass and ground glow compile on both. dev.98 is not yet human-tested; its cost while a bolt is lit
+  is unmeasured.
 
-[Session 137](dev/sessions/SESSION_137.md) records every build, the three-scene A/B table, and the bug diagnoses.
+[Session 138](dev/sessions/SESSION_138.md) records each build and the measurements from the owner's replay and screenshots.
 
 ## Previous checkpoints
+
+**0.5.3-dev.95: faster distant terrain behind mountains (2026-11-23).** Session 137 (`dev.93`-`dev.95`, `28,719` assertions, 0 failures on both games, copy-installed in both profiles; owner-played dev.93-dev.95). Two-pass temporal HZB occlusion culling, pure-solid L1+ shaders and 1-tap hardware-linear lookups (decision 113) cut `vh:lod opaque` by 14.2%-27.0% on three paired `.dlframe 10 gpu` scenes (RX 9070 XT, mountain view `2.417 -> 1.764 ms`); exact water depth binds on Pass 1 and the vanilla-to-LOD water junction reads combined `liquidDepth` (decision 114, G402-G403; owner: "Excellent. That's all fixed."). The Wave 2 plan is [PLAN_OPAQUE_TERRAIN_OPTIMIZATION](dev/plans/PLAN_OPAQUE_TERRAIN_OPTIMIZATION.md). See [Session 137](dev/sessions/SESSION_137.md).
 
 **0.5.3-dev.92: distant lightning (2026-11-23).** Eleven checkpoints in Session 136 (`dev.82`-`dev.92`), each verified with 0 failures on 1.22.0 and 1.22.7 (`28,630` assertions for dev.92) and copy-installed in both profiles; dev.82-dev.91 owner-played. Flashes inside clouds (decision 109; owner: "Excellent"), distant bolts beyond the game's weather (decision 110), delayed thunder from the game's recordings (decision 111, G393; owner: "The sound works great"), sky and ground glow with facing and land-shadowed bolts (decision 112, G396-G397, G399; owner on dev.91: "Everything looks good"), and Developer > Lightning dials defaulted to the owner's values. See [Session 136](dev/sessions/SESSION_136.md).
 
@@ -1413,7 +1410,7 @@ It covers:
 ## Next work
 
 Begin with [Session 128](dev/sessions/SESSION_128.md) and the weather acceptance section of [TODO](dev/TODO.md).
-The latest private build is 0.5.3-dev.92 ([Session 136](dev/sessions/SESSION_136.md)); the next planned work is the cached terrain cost in views full of distant land (TODO). Visual acceptance on a natural storm route and paired `.dlframe` measurements
+The latest private build is 0.5.3-dev.98 ([Session 138](dev/sessions/SESSION_138.md)), awaiting the owner's night check of bolts entering the cloud. Planned, on the owner's order: the opaque terrain Wave 2 ([plan](dev/plans/PLAN_OPAQUE_TERRAIN_OPTIMIZATION.md)) and Distant Lights on every face ([plan](dev/plans/PLAN_DISTANT_LIGHT_EVERY_FACE.md)). Visual acceptance on a natural storm route and paired `.dlframe` measurements
 are the next weather checks. Distance haze and the earlier non-weather verification debt remain listed in TODO.
 
 1. **Publishing, on the owner's calls:** 0.5.2 is the latest release, tagged `v0.5.2` and pushed to the public

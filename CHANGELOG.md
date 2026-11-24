@@ -28,6 +28,9 @@ first.
 - In the dark, lightning lights the land, sky and clouds faintly even from kilometres away. The ground under a flash or
   bolt glows, on vanilla terrain as well as distant terrain; slopes facing the strike light more than those turned
   away, and hills and forests shade a bolt's light.
+- A bolt now leaves its cloud from the cloud's brightest part: a bright ball of light where it enters the underside,
+  spreading up through the cloud, for the game's own bolts as well. The cloud stays lit for as long as its bolt shows,
+  and cloud in front of a distant bolt, or around its top, hides it as the cloud would.
 - All on the Developer tab's new **Lightning** page: a switch, Lightning rate, Flash brightness, Flash size, Ground
   bolts, Ground glow, Flash glow area, Bolt glow area, Thunder volume and Sky glow. Needs Far Clouds. `.dlclouds
   lightning on|off|test`, `lightningtest 1` (a test stroke in the cloud only), `lightningtest 2` (with a bolt) and a
@@ -79,6 +82,14 @@ first.
 - When Far Clouds per-pixel cloud shadows are active, stepping into a localized vanilla rain shower no longer darkens
   neighboring sunlit valleys or washes out mountain and tree shadows across the vanilla/LOD handoff: cloud shadows darken
   only the ground actually under clouds and fade direct sun shadows per pixel beneath them.
+
+## [0.5.3-dev.98] - 2026-11-23
+
+Private test checkpoint bringing distant lightning's bolts and clouds into agreement (dev.96-dev.98): the cloud a bolt
+hangs from stays lit for the bolt's life (dev.96; owner: "Much better"), a bright ball of light where the bolt enters the
+cloud, past the glow's cap (dev.97), and the bolt hidden by the cloud between the camera and each pixel as the cloud pass
+draws that cloud, with the ball on each cloud tile's own underside and on the game's bolts too (dev.98).
+[Session 138](dev/sessions/SESSION_138.md)
 
 ## [0.5.3-dev.95] - 2026-11-23
 
