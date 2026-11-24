@@ -86,8 +86,8 @@ public static class StormLightningChecks
     {
         string body = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes",
             "shaderincludes", "lodprecipitationbody.fsh"));
-        c.True(body.Contains("vec3 flashLight(vec3 point)", StringComparison.Ordinal)
-                && body.Contains("cloudFlash = flashLight(ray * layer.y);", StringComparison.Ordinal)
+        c.True(body.Contains("vec3 flashLight(vec3 point, float base)", StringComparison.Ordinal)
+                && body.Contains("cloudFlash = flashLight(ray * layer.y, base);", StringComparison.Ordinal)
                 && body.Contains("vec3 d = vec3(point.x - f.x, above / 1.4, point.z - f.y) / max(f.z, 1.0);", StringComparison.Ordinal),
             "each flash is a ball of light inside the cloud, not a slab at its base (owner's dev.88 video)");
         c.False(body.Contains("aboveBase", StringComparison.Ordinal), "the upper cloud is no longer dimmed");
@@ -430,13 +430,39 @@ public static class StormLightningChecks
         c.True(cloudBody.Contains($"uniform float vhFlashCore[{StormLightning.MaxFlashes}];", StringComparison.Ordinal)
                 && cloudBody.Contains("vec3 e = vec3(point.x - f.x, overTop, point.z - f.y) / max(f.z * vhBoltCoreRadius, 1.0);",
                     StringComparison.Ordinal)
-                && cloudBody.Contains("float overTop = point.y + cameraY - cloudLevel;", StringComparison.Ordinal)
+                && cloudBody.Contains("float overTop = point.y + cameraY - base;", StringComparison.Ordinal)
                 && cloudBody.Contains("(min(lit, 2.0) + min(core * vhBoltCoreBright, 2.0))", StringComparison.Ordinal),
             "the cloud pass adds a bright ball of light where the bolt enters the cloud, past the glow's cap (owner)");
         string lightningSource = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
             "LodTerrainRenderer.Lightning.cs"));
         c.True(lightningSource.Contains("GL.Uniform1(at.Core, count, orderedFlashCores);", StringComparison.Ordinal),
             "and is given which flashes carry it");
+
+        // dev.98 (owner's 18:53 shot: the bolt's top sat above the brightest band): the ball sits on each
+        // cloud tile's own underside, and the bolt goes into the cloud there instead of showing through it.
+        string boltFragment = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets",
+            "dodenslandscapes", "shaders", "lodlightningbolt.fsh"));
+        c.True(boltFragment.Contains("depth += cloud.r * dt / cloudTileBlocks;", StringComparison.Ordinal)
+                && boltFragment.Contains("worldY >= cloudLevel + cloud.b * cloudTileBlocks", StringComparison.Ordinal)
+                && boltFragment.Contains("float shown = exp(-cloudDepthTo(boltPosition));", StringComparison.Ordinal)
+                && boltFragment.Contains("* air * shown)", StringComparison.Ordinal)
+                && Count(boltFragment, "{") == Count(boltFragment, "}"),
+            "cloud between the camera and the bolt hides it as the cloud pass makes that cloud opaque (owner's 18:58 shot)");
+        string boltRenderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
+            "LodTerrainRenderer.LightningBolts.cs"));
+        string volume = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
+            "LodTerrainRenderer.PrecipitationVolume.cs"));
+        c.True(volume.Contains("RememberBoltCloudFrame(frame, camera);", StringComparison.Ordinal)
+                && boltRenderer.Contains("p.BindTexture2D(\"cloudMap\", cloudFrame.TextureId, 1);", StringComparison.Ordinal)
+                && boltRenderer.Contains("p.Uniform(\"cloudHides\", clouds ? 1 : 0);", StringComparison.Ordinal)
+                && boltRenderer.Contains("GL.BindTexture(TextureTarget.Texture2D, unit1Texture);", StringComparison.Ordinal),
+            "the bolt reads the cloud map our cloud pass drew this frame, and gives unit 1 back");
+        c.Eq((105.0, 196.0), StormLightning.GameBoltTop(100, 200, new Vec3d(5, 90, -4)),
+            "the game's bolt is lit over the top of its own line");
+        c.Eq((100.0, 200.0), StormLightning.GameBoltTop(100, 200, null), "or over where it strikes");
+        c.True(lightningSource.Contains("new StormLightning.Flash(topX, topZ, 150f * size, 1.2f * light * lightScale, Core: 1f)",
+                StringComparison.Ordinal),
+            "and carries the bright ball too (owner)");
 
         var path = new List<StormLightning.BoltSegment>();
         StormLightning.BoltPath(stroke.Seed, 1000, 2000, 192, 110, path);
@@ -468,7 +494,7 @@ public static class StormLightningChecks
         string assets = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes");
         string body = File.ReadAllText(Path.Combine(assets, "shaderincludes", "lodprecipitationbody.fsh"));
         c.True(body.Contains($"uniform vec4 vhFlashes[{StormLightning.MaxFlashes}];", StringComparison.Ordinal)
-                && body.Contains("vec3 flashLight(vec3 point)", StringComparison.Ordinal),
+                && body.Contains("vec3 flashLight(vec3 point, float base)", StringComparison.Ordinal),
             "our cloud pass declares the flashes and lights them per sample");
         c.Eq(2, Count(body, "+ cloudFlash"), "both cloud composites take the flash, clouds-only and with rain");
         c.True(body.Contains("composite(result, colourSum / extinction + rainFlash,", StringComparison.Ordinal),

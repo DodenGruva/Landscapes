@@ -600,6 +600,11 @@ internal static class StormLightning
     /// </summary>
     internal const float GameBoltShare = 0.6f;
 
+    /// <summary>Where one of the game's bolts meets the cloud: its first point, relative to where it
+    /// strikes, or straight above the strike when it has none (dev.98).</summary>
+    internal static (double X, double Z) GameBoltTop(double originX, double originZ, Vintagestory.API.MathTools.Vec3d? top) =>
+        top == null ? (originX, originZ) : (originX + top.X, originZ + top.Z);
+
     internal static float GameBoltLight(float secondsAlive)
     {
         if (secondsAlive < 0f || secondsAlive > 0.7f) return 0f;

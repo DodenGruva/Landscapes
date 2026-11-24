@@ -175,6 +175,7 @@ public partial class LodTerrainRenderer
                 orderedWeatherStatus = frame.On ? "waiting for cloud colours" : reason ?? "waiting for the cloud map";
                 return false;
             }
+            RememberBoltCloudFrame(frame, camera);
             if (GL.GetInteger(GetPName.DrawFramebufferBinding) != target.FboId
                 || !GL.IsEnabled(EnableCap.Blend) || ShaderProgramBase.CurrentShaderProgram != null)
             {

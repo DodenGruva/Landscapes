@@ -332,8 +332,13 @@ public partial class LodTerrainRenderer
             if (gameBoltCount < gameBolts.Length)
                 gameBolts[gameBoltCount++] = new StormLightning.BoltFlash(bolt.origin.X, bolt.origin.Z, light, 0,
                     bolt.origin.Y);
+            // dev.98 (owner: the ball for the game's bolts too): lit over the top of the game's own line,
+            // which wanders a few blocks from where it strikes on its way up to the cloud level
+            // (LightningFlash.genPoints: points relative to the origin, the top first).
+            (double topX, double topZ) = StormLightning.GameBoltTop(bolt.origin.X, bolt.origin.Z,
+                bolt.points is { Count: > 0 } points ? points[0] : null);
             count = StormLightning.AddFlash(lightningLit, count,
-                new StormLightning.Flash(bolt.origin.X, bolt.origin.Z, 150f * size, 1.2f * light * lightScale));
+                new StormLightning.Flash(topX, topZ, 150f * size, 1.2f * light * lightScale, Core: 1f));
         }
         gameBoltsCounted.RemoveWhere(b => !b.Alive);
         return count;

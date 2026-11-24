@@ -23,10 +23,12 @@ const float vhFlashHeight = 120.0;
 // A bolt's flash (dev.97; owner: the bolt should leave the cloud from its brightest part, "a very
 // bright immediate circle of light on the underside of the cloud that radiates out from the origin of
 // the bolt"; "more of a sphere too, in order to spread voluminously through the cloud"): 1 adds a
-// bright ball of light centred where the bolt enters the cloud, at the cloud level over its top,
-// fading outward in every direction and lit past the glow's cap. Its lower half is the bright circle
-// on the underside; the rest spreads up through the cloud. The wide glow alone peaked wherever the
-// lit cloud was thickest, a little to one side of the bolt.
+// bright ball of light centred where the bolt enters the cloud, on the cloud's underside over its
+// top, fading outward in every direction and lit past the glow's cap. Its lower half is the bright
+// circle on the underside; the rest spreads up through the cloud. The wide glow alone peaked wherever
+// the lit cloud was thickest, a little to one side of the bolt. dev.98: centred on each cloud tile's
+// own underside, which the game sets 12-60 blocks under the cloud level (owner's 18:53 shot: the
+// bolt's top sat above the brightest band).
 uniform float vhFlashCore[8];
 const float vhBoltCoreRadius = 0.5;   // in flash radii
 const float vhBoltCoreBright = 1.5;
@@ -46,12 +48,13 @@ float flashShape(float r2)
 // video: each flash was a thin bright slab along the cloud's underside, the cloud above it dark,
 // so from the side it read as a flat strip). Each flash is a ball of light inside the cloud, a
 // little taller than wide, so the whole billow around it glows: its base, its sides and its top.
-vec3 flashLight(vec3 point)
+// base: the world height of this cloud tile's underside.
+vec3 flashLight(vec3 point, float base)
 {
     float lit = 0.0;
     float core = 0.0;
     float above = point.y + cameraY - (cloudLevel + vhFlashHeight);
-    float overTop = point.y + cameraY - cloudLevel;
+    float overTop = point.y + cameraY - base;
     for (int i = 0; i < vhFlashCount; i++)
     {
         vec4 f = vhFlashes[i];
@@ -461,7 +464,7 @@ void traceVolume(vec4 viewEnd)
             vec3 cloudFlash = vec3(0.0);
             if (vhFlashCount > 0 && layer.x > 0.0)
             {
-                cloudFlash = flashLight(ray * layer.y);
+                cloudFlash = flashLight(ray * layer.y, base);
             }
 #if VH_CLOUDS_ONLY > 0
             if (layer.x > 0.0) composite(outVolume, texelFetch(cloudColour, clouds.cell, 0).rgb + cloudFlash, layer.x, layer.y);

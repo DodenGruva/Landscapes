@@ -40,6 +40,32 @@ public partial class LodTerrainRenderer
     readonly bool[] boltColorMask = new bool[4];
     readonly Vec3f boltColour = new(0.85f, 0.9f, 1f);
 
+    // dev.98: the cloud map our cloud pass drew from this frame, so a bolt goes into the cloud at its
+    // underside (owner's 18:53 shot: its top showed through the cloud up to the cloud level).
+    FarCloudShadows.Frame boltCloudFrame;
+    double boltCloudCameraX, boltCloudCameraZ;
+    long boltCloudFrameMs = long.MinValue;
+    readonly Vec2f boltCloudOrigin = new();
+
+    void RememberBoltCloudFrame(FarCloudShadows.Frame frame, Vec3d camera)
+    {
+        boltCloudFrame = frame;
+        boltCloudCameraX = camera.X;
+        boltCloudCameraZ = camera.Z;
+        boltCloudFrameMs = capi.ElapsedMilliseconds;
+    }
+
+    /// <summary>The cloud map for the bolt shader, or false when our cloud pass has not drawn lately.</summary>
+    bool BoltCloudMap(Vec3d cam, out FarCloudShadows.Frame frame)
+    {
+        frame = boltCloudFrame;
+        if (!frame.On || frame.TextureId == 0 || capi.ElapsedMilliseconds - boltCloudFrameMs > 250) return false;
+        // The map's origin was taken against the cloud pass's camera; the same frame's, but say it exactly.
+        boltCloudOrigin.X = (float)(frame.OriginX + (boltCloudCameraX - cam.X));
+        boltCloudOrigin.Y = (float)(frame.OriginZ + (boltCloudCameraZ - cam.Z));
+        return true;
+    }
+
     void LoadLightningBoltShader()
     {
         (boltProgram as IDisposable)?.Dispose();
@@ -100,6 +126,11 @@ public partial class LodTerrainRenderer
         int arrayBuffer = GL.GetInteger(GetPName.ArrayBufferBinding);
         GL.GetInteger(GetPName.Viewport, boltViewport);
         GL.GetBoolean(GetPName.ColorWritemask, boltColorMask);
+        // The cloud map goes on unit 1, which the state guard does not keep (dev.98).
+        int activeUnit = GL.GetInteger(GetPName.ActiveTexture);
+        GL.ActiveTexture(TextureUnit.Texture1);
+        int unit1Texture = GL.GetInteger(GetPName.TextureBinding2D);
+        GL.ActiveTexture((TextureUnit)activeUnit);
         Exception? failure = null;
         try
         {
@@ -142,6 +173,16 @@ public partial class LodTerrainRenderer
             p.UniformMatrix("invView", boltInvView);
             p.Uniform("boltColour", boltColour);
             p.BindTexture2D("sceneDepth", primary.DepthTextureId, 0);
+            bool clouds = BoltCloudMap(cam, out FarCloudShadows.Frame cloudFrame);
+            p.Uniform("cloudHides", clouds ? 1 : 0);
+            if (clouds)
+            {
+                p.Uniform("cloudOrigin", boltCloudOrigin);
+                p.Uniform("cloudTileBlocks", cloudFrame.TileSize);
+                p.Uniform("cloudLevel", cloudFrame.CloudLevel);
+                p.Uniform("cameraY", (float)cam.Y);
+                p.BindTexture2D("cloudMap", cloudFrame.TextureId, 1);
+            }
             GL.DrawArrays(PrimitiveType.Triangles, 0, vertices);
             p.Stop();
         }
@@ -152,6 +193,9 @@ public partial class LodTerrainRenderer
         finally
         {
             if (ShaderProgramBase.CurrentShaderProgram == boltProgram) boltProgram!.Stop();
+            GL.ActiveTexture(TextureUnit.Texture1);
+            GL.BindTexture(TextureTarget.Texture2D, unit1Texture);
+            GL.ActiveTexture((TextureUnit)activeUnit);
             GL.BindBuffer(BufferTarget.ArrayBuffer, arrayBuffer);
             GL.BlendEquationSeparate((BlendEquationMode)eqRgb, (BlendEquationMode)eqAlpha);
             GL.BlendFuncSeparate((BlendingFactorSrc)srcRgb, (BlendingFactorDest)dstRgb,
