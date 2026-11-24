@@ -1082,18 +1082,20 @@ public static class GpuIndirectChecks
         public bool TwoPassAvailable { get; init; } = true;
         public int TwoPassDispatches;
         public float LastDeltaX, LastDeltaY, LastDeltaZ;
+        public float LastTaaPixelPad;
 
         public bool DispatchTwoPass(
             float[] prevViewProjection,
             float cameraDeltaX, float cameraDeltaY, float cameraDeltaZ,
             int prevHzbTexture, int screenWidth, int screenHeight, int levels, int count,
-            float occlusionDepthBias, LodGpuCullBucket bucket,
+            float occlusionDepthBias, float taaPixelPad, LodGpuCullBucket bucket,
             ReadOnlySpan<LodGpuCullIdentity> identities)
         {
             TwoPassDispatches++;
             LastCount = count;
             LastIdentityCount = identities.Length;
             LastDepthBias = occlusionDepthBias;
+            LastTaaPixelPad = taaPixelPad;
             LastBucket = bucket;
             LastDeltaX = cameraDeltaX;
             LastDeltaY = cameraDeltaY;
@@ -1162,9 +1164,11 @@ public static class GpuIndirectChecks
         c.True(LodHzbClassifier.TwoPassPrimaryCullSource.All(ch => ch < 128),
             "TwoPassPrimaryCullSource is pure ASCII");
         c.True(LodHzbClassifier.TwoPassPrimaryCullSource.Contains("uniform vec3 cameraDelta;", StringComparison.Ordinal)
+            && LodHzbClassifier.TwoPassPrimaryCullSource.Contains("VH_HZB_PIXEL_PAD", StringComparison.Ordinal)
+            && LodHzbClassifier.TwoPassPrimaryCullSource.Contains("uniform float taaPixelPad;", StringComparison.Ordinal)
             && LodHzbClassifier.TwoPassPrimaryCullSource.Contains("binding = 3", StringComparison.Ordinal)
             && LodHzbClassifier.TwoPassPrimaryCullSource.Contains("TestBoxDetailed(lo + cameraDelta, hi + cameraDelta", StringComparison.Ordinal),
-            "TwoPassPrimaryCullSource shifts boxes by cameraDelta and populates pass2Commands at binding 3");
+            "TwoPassPrimaryCullSource shifts boxes by cameraDelta, supports TAA 1px padding, and populates pass2Commands at binding 3");
 
         // Full two-pass frame: 1 upload -> p1 cull -> p1 draw -> 1 hzb build -> p2 cull -> p2 draw.
         var backend = new FakeTwoPassDrawBackend();

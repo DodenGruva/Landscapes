@@ -965,14 +965,6 @@ public partial class LodTerrainRenderer : IRenderer
     public bool SolidDepthPrepass { get; set; }
 
     /// <summary>
-    /// Use the zero-discard `lodterrainpackedprepassed` color shader on Pass 1 L0/cutout draws
-    /// under GL_EQUAL once `lodterrainpackeddepth` has already decided ownership and foliage cutouts,
-    /// unlocking hardware Early-Z. Pass 2 (DepthFunc Less) and debug views always keep full discards.
-    /// Toggle with `.dlprepass nodiscard on|off`.
-    /// </summary>
-    public bool PrepassedNoDiscard { get; set; } = true;
-
-    /// <summary>
     /// Cull each section with the vertical extent of its own mesh rather than a
     /// bedrock-to-sky box. Sections never recorded how tall the terrain inside them was,
     /// so looking up or down kept every section the side planes did not reject. The gate
@@ -1818,14 +1810,12 @@ public partial class LodTerrainRenderer : IRenderer
     /// </summary>
     IShaderProgram? indirectProg;
     IShaderProgram? packedProg;
-    IShaderProgram? packedPrepassedProg;
     IShaderProgram? packedDepthProg;
     IShaderProgram? packedSolidProg;
     IShaderProgram? packedSolidDepthProg;
     bool shaderOk;
     bool indirectShaderOk;
     bool packedShaderOk;
-    bool packedPrepassedShaderOk;
     bool packedDepthShaderOk;
     bool packedSolidShaderOk;
     bool packedSolidDepthShaderOk;
@@ -1895,6 +1885,12 @@ public partial class LodTerrainRenderer : IRenderer
 
     bool twoPassHzbEnabled =
         Environment.GetEnvironmentVariable("VINTAGEHORIZONS_GPU_TWOPASS") != "0";
+    /// <summary>
+    /// Pad Pass 1 temporal HZB screen-space boxes outward by 1 pixel when distant TAA jitter is
+    /// active so silhouette clusters do not oscillate into Pass 2 on a stationary camera.
+    /// Toggle with `.dlhzb taapad on|off`.
+    /// </summary>
+    public bool TwoPassTaaPad { get; set; } = true;
     bool twoPassThisFrame;
     bool prevHzbValid;
     long prevHzbWorldEpoch = -1;
@@ -2506,15 +2502,6 @@ public partial class LodTerrainRenderer : IRenderer
         capi.Shader.RegisterFileShaderProgram("lodterrainpacked", packedProg);
         WarnIfIncludeMissing(packedProg, "lodterrainpacked");
 
-        // Zero-discard GL_EQUAL shading variant for pre-passed L0/cutout batches (0.5.3-dev.103).
-        // Unlocks hardware Early-Z on Pass 1 once lodterrainpackeddepth has decided ownership and cutouts.
-        packedPrepassedProg = capi.Shader.NewShaderProgram();
-        packedPrepassedProg.AssetDomain = "dodenslandscapes";
-        packedPrepassedProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
-        packedPrepassedProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodterrainpackedprepassed", packedPrepassedProg);
-        WarnIfIncludeMissing(packedPrepassedProg, "lodterrainpackedprepassed");
-
         // Lean depth-only pre-pass for packed opaque terrain (0.5.3-dev.56). Uses invariant
         // gl_Position matching lodterrainpacked so dense forest foliage shades at 1x overdraw.
         packedDepthProg = capi.Shader.NewShaderProgram();
@@ -2562,12 +2549,6 @@ public partial class LodTerrainRenderer : IRenderer
 
         packedShaderOk = packedProg.Compile();
         if (packedShaderOk) LodTerrainSamplerLayout.Configure(packedProg);
-        packedPrepassedShaderOk = packedPrepassedProg.Compile();
-        if (packedPrepassedShaderOk) LodTerrainSamplerLayout.Configure(packedPrepassedProg);
-        if (!packedPrepassedShaderOk)
-            capi.Logger.Warning(
-                "[Landscapes] the pre-passed packed shader failed to compile; "
-                + "Pass 1 L0 terrain will use the full packed shader");
         packedDepthShaderOk = packedDepthProg.Compile();
         if (packedDepthShaderOk) LodTerrainSamplerLayout.Configure(packedDepthProg);
         if (!packedDepthShaderOk)
@@ -6877,9 +6858,7 @@ public partial class LodTerrainRenderer : IRenderer
         }
         prog.Uniform("snowLineY", snowLineY);
         prog.Uniform("seasonTemperature", capi.Render.ShaderUniforms.SeasonTemperature);
-        if (ReferenceEquals(prog, packedProg)
-            || ReferenceEquals(prog, packedPrepassedProg)
-            || ReferenceEquals(prog, packedSolidProg))
+        if (ReferenceEquals(prog, packedProg) || ReferenceEquals(prog, packedSolidProg))
             prog.Uniform("vhClimateLinear", linearSamplersBound ? 1 : 0);
         // Every terrain/water shader except the water-depth pass itself reads exact water depth
         // on units 10 and 17. VanillaShadowShaderPatcher binds vhCloudShadowBounds to unit 10
@@ -7578,10 +7557,6 @@ public partial class LodTerrainRenderer : IRenderer
             && !MaskDebugPaint && !BandDebugPaint;
         bool useSolidDepth = useSolid && packedSolidDepthShaderOk && packedSolidDepthProg != null;
         bool prepassSolid = useDepthPrepass && useSolid && SolidDepthPrepass;
-        bool usePrepassedCutout = useDepthPrepass && builder.Packed && PrepassedNoDiscard
-            && packedPrepassedShaderOk && packedPrepassedProg != null
-            && !MaskDebugPaint && !BandDebugPaint
-            && ReferenceEquals(drawProgram, packedProg);
 
         bool hasCutout = false;
         bool hasSolid = false;
@@ -7698,7 +7673,6 @@ public partial class LodTerrainRenderer : IRenderer
             {
                 if (hasCutout)
                 {
-                    if (usePrepassedCutout) drawProgram = packedPrepassedProg!;
                     var cutoutColorSpan = colorCutoutSpanName != null
                         ? LodFrameCapture.BeginGpu(colorCutoutSpanName)
                         : default;
@@ -7714,8 +7688,7 @@ public partial class LodTerrainRenderer : IRenderer
                         {
                             RebindOwnSamplers(drawProgram);
                             RestoreUseOverwrittenUniforms(drawProgram, viewDistance);
-                            if (ReferenceEquals(drawProgram, packedProg)
-                                || ReferenceEquals(drawProgram, packedPrepassedProg))
+                            if (ReferenceEquals(drawProgram, packedProg))
                                 drawProgram.Uniform("vhClimateLinear", linearBound ? 1 : 0);
                         }
                         for (int i = 0; i < batches.Count; i++)
@@ -7816,7 +7789,8 @@ public partial class LodTerrainRenderer : IRenderer
             depthPyramid.TextureName,
             prevHzbWidth, prevHzbHeight, prevHzbLevels,
             LodHzbProjection.OcclusionDepthBias * 2f,
-            LodGpuCullBucket.SplitNear);
+            LodGpuCullBucket.SplitNear,
+            TaaPixelPad: TwoPassTaaPad && taaActiveThisFrame ? 1f : 0f);
     }
 
     void SnapshotPrevHzb()
@@ -7856,14 +7830,6 @@ public partial class LodTerrainRenderer : IRenderer
             && packedDepthShaderOk
             && packedDepthProg != null
             && !MaskDebugPaint;
-        // When Pass 1 routes cutout draws through packedPrepassedProg, packedProg has not received
-        // this frame's uniforms yet, so Pass 2 (DepthFunc Less, full discards) must upload them.
-        bool pass1UsedPrepassedCutout = useDepthPrepass
-            && PrepassedNoDiscard
-            && packedPrepassedShaderOk
-            && packedPrepassedProg != null
-            && !MaskDebugPaint
-            && !BandDebugPaint;
 
         bool drew = false;
         try
@@ -7898,7 +7864,7 @@ public partial class LodTerrainRenderer : IRenderer
                 drawPass2: () => IssuePackedPrepassAndColor(
                     drawer, builder, drawProgram, viewDistance,
                     useDepthPrepass: false,
-                    applyCutoutUniforms: pass1UsedPrepassedCutout,
+                    applyCutoutUniforms: false,
                     applySolidUniforms: false,
                     prepassSpanName: "vh:opaque pass2 prepass",
                     colorSpanName: "vh:opaque pass2 color",

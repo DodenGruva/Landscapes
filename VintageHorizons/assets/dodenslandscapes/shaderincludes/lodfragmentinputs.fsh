@@ -5,10 +5,19 @@
 
 in vec4 worldPos;
 in vec4 vertexColor;
+#ifdef VH_PACKED
+uniform vec4 rgbaFogIn;
+#define rgbaFog rgbaFogIn
+#define yLevel terrainPos.y
+#endif
+#ifndef VH_PACKED
 in float yLevel;
 in vec4 rgbaFog;
+#endif
 in float dist;
+#ifndef VH_PURE_SOLID
 in float radialDistance;
+#endif
 in float fogAmount;
 in float edgeFade;
 #ifndef VH_PACKED
@@ -18,7 +27,9 @@ in float snowLineAtVertex;
 in float frostAtVertex;
 #endif
 in vec3 terrainPos;
+#ifndef VH_PURE_SOLID
 in vec3 sectionLocal;
+#endif
 
 uniform float fogDensityIn;
 uniform float fogMinIn;
@@ -364,11 +375,17 @@ uniform float groundTextureDetail;
 // the blend band, and the band is a ring of the screen against millions of vertices, so the
 // fetches belong on the side that actually asks. -1 in the slot means the quad carries a
 // plain colour and there is nothing to read.
+#ifdef VH_PURE_SOLID
+#define vhBlockSlot (-1)
+#define vhFaceAxis 1
+#endif
+#ifndef VH_PURE_SOLID
 flat in int vhBlockSlot;
 // The quad's plane where the vertex stage knows it (see lodvertexinputs.vsh), 0 where it does not.
 flat in int vhFaceAxis;
 // Where this fragment sits on a plant's sheet. Read only when vhFaceAxis is 4, or 5 and 6 for leaves.
 in vec2 vhPlaneUv;
+#endif
 // ------------------------------------------------------------------------------
 
 // 1 applies vanilla's own rule that an up-facing surface never darkens with the sun.
@@ -473,11 +490,13 @@ uniform int silhouetteSeaLevel;
 // variants. See the matching block in lodterrainbody.vsh.
 #ifdef VH_INDIRECT
 flat in float vhColumnBlocks;
+#ifndef VH_PURE_SOLID
 flat in ivec2 vhMaskSectionOrigin;
-
-#define columnBlocks vhColumnBlocks
 #define maskSectionOriginX vhMaskSectionOrigin.x
 #define maskSectionOriginZ vhMaskSectionOrigin.y
+#endif
+
+#define columnBlocks vhColumnBlocks
 #else
 // This section's origin in whole vanilla chunks. Section origins are multiples of the
 // chunk size, so this is exact, and adding a small local offset to it cannot round.

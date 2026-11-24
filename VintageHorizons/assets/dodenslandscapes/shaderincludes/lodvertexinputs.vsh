@@ -98,6 +98,7 @@ uniform sampler2D blockTable;
 // One integer travels instead, and the band fetches its own rows where it actually needs
 // them. The averaged colour stays here because it is this vertex's albedo and every fragment
 // of the quad needs it, band or no band.
+#ifndef VH_PURE_SOLID
 flat out int vhBlockSlot;
 
 // Which plane the quad lies in, where the vertex stage knows it exactly: 1 a top or bottom,
@@ -110,6 +111,7 @@ flat out int vhFaceAxis;
 
 // Where a fragment sits on a reed's sheet, 0 to 1 across and top to bottom. Zero elsewhere.
 out vec2 vhPlaneUv;
+#endif
 
 // Where a fragment sits in its section's block light tile, in texels, and where that tile sits in
 // the tile texture, negative with none. noiseOrigin.w holds the tile's number plus one.
@@ -149,7 +151,9 @@ layout(location = 5) in vec4 vhRecordOpenEdges;  // -X, +X, -Z, +Z, 1 = open
 // own. Flat, because both are constant across the section: interpolating an integer
 // chunk origin would be meaningless, and interpolating the column size would shimmer.
 flat out float vhColumnBlocks;
+#ifndef VH_PURE_SOLID
 flat out ivec2 vhMaskSectionOrigin;
+#endif
 
 #define columnBlocks vhRecordNoise.z
 #else
@@ -415,17 +419,23 @@ uniform float vhWaveReach;
 #endif
 out vec4 worldPos;
 out vec4 vertexColor;
+#ifndef VH_PACKED
 out float yLevel;
 out vec4 rgbaFog;
+#endif
 out float dist;
+#ifndef VH_PURE_SOLID
 out float radialDistance;
+#endif
 out float fogAmount;
 out float edgeFade;
 out vec3 terrainPos;
+#ifndef VH_PURE_SOLID
 // Section-local block position. Ownership must not be derived from a summed world
 // coordinate: at 512k blocks a float32 rounds a fragment 0.03 blocks below a chunk edge
 // onto the next chunk and it would take that chunk's ownership.
 out vec3 sectionLocal;
+#endif
 
 #include vertexflagbits.ash
 #include colorutil.ash

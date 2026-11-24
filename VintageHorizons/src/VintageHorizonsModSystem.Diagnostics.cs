@@ -201,7 +201,6 @@ public partial class VintageHorizonsModSystem
         Entry(lines, ".dlbackface", renderer.OpaqueBackfaceCulling);
         Entry(lines, ".dlprepass", renderer.OpaqueDepthPrepass);
         Entry(lines, ".dlprepass solid", renderer.SolidDepthPrepass);
-        Entry(lines, ".dlprepass nodiscard", renderer.PrepassedNoDiscard);
         Entry(lines, "section height cull", renderer.SectionHeightCulling);
         Entry(lines, ".dlsubtree", renderer.SubtreeHeightCulling);
         Entry(lines, ".dlcavecull", renderer.CaveCulling);
@@ -259,6 +258,7 @@ public partial class VintageHorizonsModSystem
         Entry(lines, ".dlhzb measuring", renderer.DepthPyramidClassifying);
         Entry(lines, "GPU late depth", renderer.LateDepthPyramid);
         Entry(lines, ".dlhzb twopass", renderer.TwoPassHzbEnabled);
+        Entry(lines, ".dlhzb taapad", renderer.TwoPassTaaPad);
         Entry(lines, ".dltaa", renderer.DistantAntiAliasing);
         Entry(lines, ".dltaa show", renderer.TaaShowWeight);
         Entry(lines, ".dltaa reach", Number(renderer.TaaReachPixels, "0.#") + " px");

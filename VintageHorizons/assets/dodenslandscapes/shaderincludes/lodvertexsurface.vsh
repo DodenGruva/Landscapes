@@ -1,4 +1,6 @@
+#ifndef VH_PACKED
     yLevel = vertexPositionIn.y;
+#endif
     vertexColor = vhSurfaceColor;
 
     // The stable world position, set before the tint because the tint reads it. Geometry stays
@@ -163,7 +165,9 @@
     }
 #endif
 
+#ifndef VH_PURE_SOLID
     sectionLocal = vertexPositionIn;
+#endif
 
     worldPos = modelMatrix * vec4(vertexPositionIn, 1.0);
 
@@ -182,6 +186,7 @@
     float distStart = viewDistance * 0.785;
     float radial = length(worldPos.xz);
 
+#ifndef VH_PACKED
     // Water takes vanilla's wave, faded out past the handoff ring. Applied to worldPos.y
     // alone and AFTER the radial distance is taken, so the fade cannot move with the wave
     // and neither can ownership addressing, which reads sectionLocal rather than this.
@@ -198,7 +203,10 @@
             worldPos.y += (warped.y - worldPos.y) * waveFade;
         }
     }
+#endif
+#ifndef VH_PURE_SOLID
     radialDistance = radial;
+#endif
     dist = (radial - distStart) / (farViewDistance - distStart - 512.0);
 
     // Distance into the section from each open side, as a 0..1 ramp over the outer
@@ -217,7 +225,9 @@
     edgeFade *= clamp(dist * 4.0, 0.0, 1.0);
 
     fogAmount = getFogLevel(worldPos, fogMinIn, fogDensityIn);
+#ifndef VH_PACKED
     rgbaFog = rgbaFogIn;
+#endif
 
     vec4 camPos = viewMatrix * worldPos;
     gl_Position = projectionMatrix * camPos;

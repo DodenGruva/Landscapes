@@ -28,7 +28,7 @@ public static class TerrainSamplerChecks
         try
         {
             includes.SetValue(null, sources);
-            foreach (string variant in new[] { "lodterrain", "lodterrainindirect", "lodterrainpacked", "lodterrainpackedprepassed", "lodterrainpackedsolid", "lodwaterdepth", "lodwater", "lodwateroit" })
+            foreach (string variant in new[] { "lodterrain", "lodterrainindirect", "lodterrainpacked", "lodterrainpackedsolid", "lodwaterdepth", "lodwater", "lodwateroit" })
             {
                 var program = new ShaderProgram();
                 var names = new HashSet<string>();
@@ -112,13 +112,13 @@ public static class TerrainSamplerChecks
                     && surfFsh.Contains("seasonAt(vhSeasonPage, floor(terrainPos)", StringComparison.Ordinal),
                     "packed terrain resolves climate/season/solid albedo in the post-Early-Z fragment pass");
 
-                // Dev.93 pure-solid shaders and dev.103 pre-passed L0 zero-discard shaders:
-                // pure ASCII, zero discard statements for full Early-Z/Hi-Z.
+                // Dev.93 pure-solid shaders and dev.104 opaque-only dead-code strip:
+                // pure ASCII, zero discard statements on pure-solid, VH_OPAQUE_ONLY on packed shaders.
                 foreach (string file in new[]
                 {
                     "lodterrainpackedsoliddepth.vsh", "lodterrainpackedsoliddepth.fsh",
                     "lodterrainpackedsolid.vsh", "lodterrainpackedsolid.fsh",
-                    "lodterrainpackedprepassed.vsh", "lodterrainpackedprepassed.fsh"
+                    "lodterrainpacked.vsh", "lodterrainpacked.fsh"
                 })
                 {
                     string raw = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
@@ -131,24 +131,15 @@ public static class TerrainSamplerChecks
                     "lodterrainpackedsoliddepth.fsh contains no discard");
                 string solidColorRaw = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
                     "assets", "dodenslandscapes", "shaders", "lodterrainpackedsolid.fsh"));
-                c.True(solidColorRaw.Contains("#define VH_PURE_SOLID 1", StringComparison.Ordinal),
-                    "lodterrainpackedsolid.fsh enables VH_PURE_SOLID");
-                string prepassedColorRaw = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
-                    "assets", "dodenslandscapes", "shaders", "lodterrainpackedprepassed.fsh"));
-                c.True(prepassedColorRaw.Contains("#define VH_PREPASSED 1", StringComparison.Ordinal),
-                    "lodterrainpackedprepassed.fsh enables VH_PREPASSED");
-                string bodyFsh = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
-                    "assets", "dodenslandscapes", "shaderincludes", "lodterrainbody.fsh"));
-                c.True(bodyFsh.Contains("#elif defined(VH_PREPASSED)", StringComparison.Ordinal)
-                    && bodyFsh.Contains("#ifndef VH_PREPASSED", StringComparison.Ordinal),
-                    "lodterrainbody.fsh guards ownership and foliage discards behind VH_PREPASSED");
-                // Parity check: every discard condition omitted by VH_PREPASSED must exist in lodterrainpackeddepth.fsh.
-                c.True(depthFsh.Contains("#include lodownershiptest.fsh", StringComparison.Ordinal)
-                    && depthFsh.Contains("if (vhFacing < mix(0.25, 0.5, vhDither)) discard;", StringComparison.Ordinal)
-                    && depthFsh.Contains("if (vhCornerSq > 1.0) discard;", StringComparison.Ordinal)
-                    && depthFsh.Contains("if (vhCornerSq > 1.0 - 0.6 * vhRagged * min(vhCorner.x, vhCorner.y)) discard;", StringComparison.Ordinal)
-                    && depthFsh.Contains("if (vhCoverage < mix(0.5, 0.12, vhSheetLod / 3.0)) discard;", StringComparison.Ordinal),
-                    "lodterrainpackeddepth.fsh enforces every discard omitted by VH_PREPASSED");
+                string solidVertRaw = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+                    "assets", "dodenslandscapes", "shaders", "lodterrainpackedsolid.vsh"));
+                c.True(solidColorRaw.Contains("#define VH_PURE_SOLID 1", StringComparison.Ordinal)
+                    && solidVertRaw.Contains("#define VH_PURE_SOLID 1", StringComparison.Ordinal),
+                    "lodterrainpackedsolid enables VH_PURE_SOLID in both stages");
+                string finishFsh = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+                    "assets", "dodenslandscapes", "shaderincludes", "lodsurfacefinish.fsh"));
+                c.True(finishFsh.Contains("vhBoxDist < vhLodShadowFade.y", StringComparison.Ordinal),
+                    "lodsurfacefinish.fsh skips the 3D shadow matrix multiply outside vhLodShadowFade.y");
             }
         }
         finally
@@ -161,8 +152,7 @@ public static class TerrainSamplerChecks
         foreach (var (variable, success) in new[]
         {
             ("prog", "shaderOk"), ("indirectProg", "indirectShaderOk"),
-            ("packedProg", "packedShaderOk"), ("packedPrepassedProg", "packedPrepassedShaderOk"),
-            ("packedDepthProg", "packedDepthShaderOk"),
+            ("packedProg", "packedShaderOk"), ("packedDepthProg", "packedDepthShaderOk"),
             ("packedSolidProg", "packedSolidShaderOk"), ("packedSolidDepthProg", "packedSolidDepthShaderOk")
         })
         {
@@ -170,7 +160,5 @@ public static class TerrainSamplerChecks
             c.True(code.Contains($"{success} = {variable}.Compile();\n        if ({success}) LodTerrainSamplerLayout.Configure({variable});"),
                 variable + " configures every successfully compiled replacement before first use");
         }
-        c.True(renderer.Contains("applyCutoutUniforms: pass1UsedPrepassedCutout", StringComparison.Ordinal),
-            "Pass 2 uploads frame uniforms to packedProg whenever Pass 1 used packedPrepassedProg");
     }
 }

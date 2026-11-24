@@ -33,7 +33,12 @@
     // Decode the tint slot, then snow line on up-facing terrain.
     int vhSlotRaw = int(vertexColor.a * 255.0 + 0.5);
     int band = vhSlotRaw / TINT_SLOTS;  // 0 opaque, 1 water, 2 thin, 3 observed snow
+#ifdef VH_PACKED
+    const bool translucent = false;
+#endif
+#ifndef VH_PACKED
     bool translucent = band == 1 || band == 2;
+#endif
 
 #ifdef VH_PACKED
     // Post-Early-Z climate, seasonal leaf variation and frost resolution (0.5.3-dev.57).
@@ -152,7 +157,9 @@
     // Measured off an owner screenshot at a chunk edge, a 20-pixel band went from luma 29 to
     // 49 and back - a 70% step across three rows, where the geometry either side is the same
     // water at the same depth.
+#ifndef VH_PACKED
     if (band == 1) shade = 1.0;
+#endif
 
 #ifdef VH_PACKED
     vec3 vhBaseRgb = vertexColor.rgb;
@@ -166,6 +173,10 @@
 #else
     vec3 albedo = vertexColor.rgb * tint;
 #endif
+#ifdef VH_PACKED
+    const float outAlpha = 1.0;
+#endif
+#ifndef VH_PACKED
     float outAlpha = band == 2 ? THIN_ALPHA : (band == 1 ? WATER_ALPHA : 1.0);
 
     // A cached water surface faces up unless it is a wall; the derivative normal's SIGN is
@@ -193,6 +204,7 @@
             if (!waterTop) outAlpha *= 0.3333333;
         }
     }
+#endif
 
 #ifdef VH_WATER_SURFACE
     // Vanilla water is the terrain-atlas tile as well as the view-angle opacity above. The

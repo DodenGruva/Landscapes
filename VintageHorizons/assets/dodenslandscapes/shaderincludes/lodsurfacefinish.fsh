@@ -160,7 +160,7 @@
             // roofs, cliffs and small hills. Near solid surfaces keep 4-tap rotated hardware PCF;
             // overlapping leaf sheets (vhFaceAxis >= 4) and distant terrain use 1-tap hardware
             // bilinear PCF to cut forest foliage texture bandwidth by 4x.
-            if (vhUse3dMap && vhSmallShadowShare > vhShadowed)
+            if (vhUse3dMap && vhSmallShadowShare > vhShadowed && vhBoxDist < vhLodShadowFade.y)
             {
                 vec3 vhLs = (vhLodShadowMatrix * vec4(worldPos.xyz + vhLodShadowOffset, 1.0)).xyz;
                 if (vhLs.x > 0.01 && vhLs.x < 0.99 && vhLs.y > 0.01 && vhLs.y < 0.99
@@ -265,6 +265,7 @@
     // drawn, out to its own horizon, so cached water carrying the same terms everywhere is
     // MORE faithful than fading them, not less - and a term that ends nowhere cannot draw an
     // edge anywhere. waterGlint and waterFoam are the strengths; zero turns each off.
+#ifndef VH_PACKED
     float waterAmount = band == 1 ? 1.0 : 0.0;
     if (waterAmount > 0.0 && (waterFoam > 0.0 || waterGlint > 0.0))
     {
@@ -352,6 +353,7 @@
 
         terraColor.a = clamp(terraColor.a, 0.0, 1.0);
     }
+#endif
 
     // Vanilla removes atmospheric fog from submerged ground, then mixes it toward
     // waterMurkColor. Sunlight absorption alone cannot reproduce either operation.
@@ -372,7 +374,9 @@
     // Leaving that second step out made vanilla's last visible water surge toward opaque
     // while cached water started again at its Fresnel/texture alpha, drawing the broad
     // handoff band even though the ground colour and liquid depth were continuous.
+#ifndef VH_PACKED
     if (band == 1) terraColor.a = clamp(terraColor.a + fogAmount, 0.0, 1.0);
+#endif
     terraColor = applySpheresFog(terraColor, groundFog, worldPos.xyz);
     if (!translucent && waterGroundMurk == 1)
         terraColor.rgb = applyUnderwaterEffects(terraColor.rgb, groundMurk);

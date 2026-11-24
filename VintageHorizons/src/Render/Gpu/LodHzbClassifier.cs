@@ -110,6 +110,9 @@ uniform int levelCount;
 uniform int sectionCount;
 uniform sampler2D hzb;
 uniform float occlusionDepthBias;
+#ifdef VH_HZB_PIXEL_PAD
+uniform float taaPixelPad;
+#endif
 
 const uint VERDICT_VISIBLE = 0u;
 const uint VERDICT_OCCLUDED = 1u;
@@ -227,8 +230,13 @@ uint TestBoxDetailed(
     // Round the level UP. A coarser level pools more pixels into one texel, and pooling with
     // max can only push the farthest depth farther away, which makes the box harder to
     // declare hidden. Rounding down would do the opposite.
-    float widthPixels = (maxU - minU) * float(screenWidth);
-    float heightPixels = (maxV - minV) * float(screenHeight);
+#ifdef VH_HZB_PIXEL_PAD
+    float pixelPad = max(0.0, taaPixelPad);
+#else
+    const float pixelPad = 0.0;
+#endif
+    float widthPixels = (maxU - minU) * float(screenWidth) + 2.0 * pixelPad;
+    float heightPixels = (maxV - minV) * float(screenHeight) + 2.0 * pixelPad;
     float longest = max(widthPixels, heightPixels);
     float perAxis = float(max(2, texelsPerAxis));
     int level = 0;
@@ -264,10 +272,10 @@ uint TestBoxDetailed(
     //
     // Outward on both edges is kept: a rectangle covering a sliver of a texel must include
     // it, or the box could be called hidden on the strength of pixels it does not sit behind.
-    int pixelMinX = clamp(int(floor(minU * float(screenWidth))), 0, screenWidth - 1);
-    int pixelMinY = clamp(int(floor(minV * float(screenHeight))), 0, screenHeight - 1);
-    int pixelMaxX = clamp(int(ceil(maxU * float(screenWidth))) - 1, 0, screenWidth - 1);
-    int pixelMaxY = clamp(int(ceil(maxV * float(screenHeight))) - 1, 0, screenHeight - 1);
+    int pixelMinX = clamp(int(floor(minU * float(screenWidth) - pixelPad)), 0, screenWidth - 1);
+    int pixelMinY = clamp(int(floor(minV * float(screenHeight) - pixelPad)), 0, screenHeight - 1);
+    int pixelMaxX = clamp(int(ceil(maxU * float(screenWidth) + pixelPad)) - 1, 0, screenWidth - 1);
+    int pixelMaxY = clamp(int(ceil(maxV * float(screenHeight) + pixelPad)) - 1, 0, screenHeight - 1);
 
     int x0 = pixelMinX >> level;
     int y0 = pixelMinY >> level;
@@ -536,6 +544,7 @@ void main()
     ///   Pass 2 skips it immediately on line 1.
     /// </summary>
     internal const string TwoPassPrimaryCullSource = @"#version 430
+#define VH_HZB_PIXEL_PAD 1
 
 layout(local_size_x = 64) in;
 

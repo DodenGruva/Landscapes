@@ -14,8 +14,10 @@ void main()
     float vhZ0 = float((vhGeometry >> 14u) & 127u) * vhRecordNoise.z;
     float vhZ1 = float((vhGeometry >> 21u) & 127u) * vhRecordNoise.z;
     uint vhFace = (vhGeometry >> 28u) & 7u;
+#ifndef VH_PURE_SOLID
     vhFaceAxis = vhFace < 2u ? 1 : (vhFace < 4u ? 2 : (vhFace < 6u ? 3 : 4));
     vhPlaneUv = vec2(0.0);
+#endif
     float vhY0 = float(vhHeights & 65535u) * 0.25;
     float vhY1 = float(vhHeights >> 16u) * 0.25;
 
@@ -23,8 +25,8 @@ void main()
     // normals point toward negative X/Z; East/South normals point positive. A camera on the
     // opposite side of that plane is exactly the face the fixed-function culler rejects later.
     // Put every corner outside the same clip plane and return before the block-table fetches
-    // and shared shader body.
-    float vhSinkY = int(vhColor >> 24u) / TINT_SLOTS != 1 ? bandSinkBlocks : 0.0;
+    // and shared shader body. Packed quads are opaque-only, so bandSinkBlocks always applies.
+    float vhSinkY = bandSinkBlocks;
     float vhPlaneY = vhRecordOrigin.y + vhY0 - vhSinkY;
     bool vhNoWarpY = glitchWaviness <= 0.1 && (perceptionEffectId != 2 || perceptionEffectIntensity <= 0.0);
     bool vhBackface = packedBackfaceCull != 0
@@ -39,6 +41,7 @@ void main()
         return;
     }
 
+#ifndef VH_PURE_SOLID
     // Early foliage vertex rejections (dev.57), matched identically in lodterrainpackeddepth.vsh:
     // 1. Flat-top leaf planes viewed below ~9.2 deg (well under the 14.5 deg fragment dither cutoff)
     //    always discard every pixel, so skip triangle setup and rasterization completely.
@@ -73,6 +76,7 @@ void main()
             }
         }
     }
+#endif
 
     vec3 vertexPositionIn;
     if (vhFace == 0u)
@@ -110,6 +114,7 @@ void main()
             : vhLogicalCorner == 2u ? vec3(vhX1, vhY1, vhZ0)
             : vec3(vhX1, vhY0, vhZ0);
     }
+#ifndef VH_PURE_SOLID
     else if (vhFace >= 6u && vhX0 == vhX1 && vhZ0 == vhZ1)
     {
         // A marker (LodMesher.AddMarker): a square at the middle of its column, facing the camera,
@@ -174,6 +179,7 @@ void main()
         // The second plane mirrors the sheet, so two planes do not show the same plant twice.
         vhPlaneUv = vec2(vhPlaneFarEnd != (vhFace == 7u) ? 1.0 : 0.0, vhLogicalCorner < 2u ? 1.0 : 0.0);
     }
+#endif
     else
     {
         vertexPositionIn = vhLogicalCorner == 0u ? vec3(vhX0, vhY0, vhZ1)
@@ -183,7 +189,16 @@ void main()
     }
 
     // Word 0's top bit: set means word 2 is a block texture slot, not a colour.
+    // L1+ pure-solid sections never emit block texture slots (LodMesher.TextureSlotFor checks step == 1).
     vec4 vertexColorIn;
+#ifdef VH_PURE_SOLID
+    vertexColorIn = vec4(
+        float(vhColor & 255u),
+        float((vhColor >> 8u) & 255u),
+        float((vhColor >> 16u) & 255u),
+        float(vhColor >> 24u)) / 255.0;
+#endif
+#ifndef VH_PURE_SOLID
     if ((vhGeometry & 0x80000000u) != 0u)
     {
         vhBlockSlot = int(vhColor & 0x00000FFFu);
@@ -236,6 +251,7 @@ void main()
     if (vhFaceAxis == 4 && vhLogicalCorner < 2u && !(vhFace == 7u && vhX0 == vhX1 && vhZ0 == vhZ1))
         vertexColorIn.rgb *= 0.55;
 #endif
+#endif
 
     // The established expanded mesh has no spare vertex attribute, so an opaque textured
     // L0 vertex uses the otherwise-unused fourth alpha band: 192..255 means RGB is the
@@ -277,6 +293,8 @@ void main()
 
 #ifdef VH_INDIRECT
     vhColumnBlocks = vhRecordNoise.z;
+#ifndef VH_PURE_SOLID
     vhMaskSectionOrigin = vhRecordMask.xy;
+#endif
 #endif
 }

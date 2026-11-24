@@ -34,6 +34,7 @@ internal interface ILodGpuCullDispatch
         int levels,
         int count,
         float occlusionDepthBias,
+        float taaPixelPad,
         LodGpuCullBucket bucket,
         ReadOnlySpan<LodGpuCullIdentity> identities) => false;
 }
@@ -87,6 +88,7 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
     int twoPassUniformSectionCount = -1;
     int twoPassUniformHzb = -1;
     int twoPassUniformOcclusionDepthBias = -1;
+    int twoPassUniformTaaPixelPad = -1;
     int twoPassUniformTelemetryEnabled = -1;
     bool twoPassAttempted;
     bool disabled;
@@ -215,6 +217,7 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
             twoPassUniformSectionCount = GL.GetUniformLocation(twoPassProgram, "sectionCount");
             twoPassUniformHzb = GL.GetUniformLocation(twoPassProgram, "hzb");
             twoPassUniformOcclusionDepthBias = GL.GetUniformLocation(twoPassProgram, "occlusionDepthBias");
+            twoPassUniformTaaPixelPad = GL.GetUniformLocation(twoPassProgram, "taaPixelPad");
             twoPassUniformTelemetryEnabled = GL.GetUniformLocation(twoPassProgram, "telemetryEnabled");
         }
         catch (Exception e)
@@ -328,6 +331,7 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
         int levels,
         int count,
         float occlusionDepthBias,
+        float taaPixelPad,
         LodGpuCullBucket bucket,
         ReadOnlySpan<LodGpuCullIdentity> identities)
     {
@@ -336,6 +340,7 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
         if (prevViewProjection == null || prevViewProjection.Length < 16) return false;
         if (levels <= 0 || screenWidth <= 0 || screenHeight <= 0) return false;
         if (!float.IsFinite(occlusionDepthBias) || occlusionDepthBias < 0f) return false;
+        if (!float.IsFinite(taaPixelPad) || taaPixelPad < 0f) return false;
         if (!float.IsFinite(cameraDeltaX) || !float.IsFinite(cameraDeltaY) || !float.IsFinite(cameraDeltaZ))
             return false;
 
@@ -361,6 +366,7 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
             GL.Uniform1(twoPassUniformSectionCount, count);
             GL.Uniform1(twoPassUniformHzb, 0);
             GL.Uniform1(twoPassUniformOcclusionDepthBias, occlusionDepthBias);
+            GL.Uniform1(twoPassUniformTaaPixelPad, taaPixelPad);
             GL.Uniform1(twoPassUniformTelemetryEnabled, telemetrySlot >= 0 ? 1 : 0);
 
             bool timing = gpuTelemetry?.BeginCull(bucket) ?? false;

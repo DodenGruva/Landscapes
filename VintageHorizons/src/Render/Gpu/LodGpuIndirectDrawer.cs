@@ -67,7 +67,8 @@ internal readonly record struct LodGpuTwoPassCullRequest(
     int ScreenHeight,
     int Levels,
     float OcclusionDepthBias,
-    LodGpuCullBucket Bucket)
+    LodGpuCullBucket Bucket,
+    float TaaPixelPad = 0f)
 {
     public bool Wanted =>
         Pass is { Available: true, TwoPassAvailable: true }
@@ -473,6 +474,7 @@ internal sealed class LodGpuIndirectDrawer : IDisposable
                     cull.PrevHzbTexture,
                     cull.ScreenWidth, cull.ScreenHeight, cull.Levels,
                     builder.CommandCount, cull.OcclusionDepthBias,
+                    cull.TaaPixelPad,
                     cull.Bucket,
                     builder.Identities);
             }

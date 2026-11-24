@@ -5703,7 +5703,7 @@ public partial class VintageHorizonsModSystem : ModSystem
             });
 
         capi.ChatCommands.Create("dlprepass")
-            .WithDescription("Opaque depth pre-pass controls (session-only): `.dlprepass [on|off]`, `.dlprepass solid [on|off]` (L1+ solid pre-pass), `.dlprepass nodiscard [on|off]` (zero-discard L0 GL_EQUAL pass).")
+            .WithDescription("Opaque depth pre-pass controls (session-only): `.dlprepass [on|off]`, `.dlprepass solid [on|off]` (L1+ solid pre-pass, off by default).")
             .WithArgs(
                 capi.ChatCommands.Parsers.OptionalWord("mode"),
                 capi.ChatCommands.Parsers.OptionalWord("value"))
@@ -5714,8 +5714,7 @@ public partial class VintageHorizonsModSystem : ModSystem
 
                 string Status() =>
                     $"[Landscapes] opaque depth pre-pass {(renderer.OpaqueDepthPrepass ? "on" : "off")}, "
-                    + $"solid {(renderer.SolidDepthPrepass ? "on" : "off")}, "
-                    + $"nodiscard {(renderer.PrepassedNoDiscard ? "on" : "off")} (session-only).";
+                    + $"solid {(renderer.SolidDepthPrepass ? "on" : "off")} (session-only).";
 
                 if (args.Parsers[0].IsMissing)
                     return TextCommandResult.Success(Status());
@@ -5741,20 +5740,19 @@ public partial class VintageHorizonsModSystem : ModSystem
                 }
 
                 string word = ((string)args[0]).ToLowerInvariant();
-                if (word == "solid" || word == "nodiscard")
+                if (word == "solid")
                 {
                     if (args.Parsers[1].IsMissing)
                         return TextCommandResult.Success(Status());
                     string val = ((string)args[1]).ToLowerInvariant();
                     if (!TryParseToggle(val, out bool flag))
-                        return TextCommandResult.Error($"[Landscapes] use: .dlprepass {word} on | off");
-                    if (word == "solid") renderer.SolidDepthPrepass = flag;
-                    else renderer.PrepassedNoDiscard = flag;
+                        return TextCommandResult.Error("[Landscapes] use: .dlprepass solid on | off");
+                    renderer.SolidDepthPrepass = flag;
                     return TextCommandResult.Success(Status() + " Applies on the next frame.");
                 }
 
                 if (!TryParseToggle(word, out bool master))
-                    return TextCommandResult.Error("[Landscapes] use: .dlprepass [on|off] | solid [on|off] | nodiscard [on|off]");
+                    return TextCommandResult.Error("[Landscapes] use: .dlprepass [on|off] | solid [on|off]");
 
                 renderer.OpaqueDepthPrepass = master;
                 return TextCommandResult.Success(Status() + " Applies on the next frame.");
@@ -5806,6 +5804,22 @@ public partial class VintageHorizonsModSystem : ModSystem
                         + "(session-only). " + renderer.DescribeLateDepthPyramid());
                 }
 
+                if (word == "taapad")
+                {
+                    if (args.Parsers[1].IsMissing)
+                    {
+                        return TextCommandResult.Success(
+                            $"[Landscapes] Pass 1 HZB TAA 1px silhouette pad is {(renderer.TwoPassTaaPad ? "on" : "off")} "
+                            + "(on by default, session-only). Use `.dlhzb taapad on|off` to compare Pass 2 rescue counts.");
+                    }
+                    string mode = ((string)args[1]).ToLowerInvariant();
+                    if (mode != "on" && mode != "off")
+                        return TextCommandResult.Error("[Landscapes] use: .dlhzb taapad on | off");
+                    renderer.TwoPassTaaPad = mode == "on";
+                    return TextCommandResult.Success(
+                        $"[Landscapes] Pass 1 HZB TAA 1px silhouette pad {(renderer.TwoPassTaaPad ? "on" : "off")} (session-only).");
+                }
+
                 // Look at a piece of far terrain and ask about that one. A counter says how
                 // often something happens; only this can be checked against what is on the
                 // screen in front of the person running it.
@@ -5821,7 +5835,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 }
 
                 if (word != "on" && word != "off")
-                    return TextCommandResult.Error("[Landscapes] use: .dlhzb on | off | why | twopass [on|off]");
+                    return TextCommandResult.Error("[Landscapes] use: .dlhzb on | off | why | twopass [on|off] | taapad [on|off]");
 
                 renderer.DepthPyramidEnabled = word == "on";
                 // Asking for the pyramid by name is asking for its measurement: the start-up

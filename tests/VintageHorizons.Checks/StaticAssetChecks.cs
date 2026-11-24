@@ -1194,12 +1194,12 @@ public static class StaticAssetChecks
             "the vertex body branches on the variant exactly twice");
         c.Eq(1, Occurrences(fragment, "#ifdef VH_INDIRECT"),
             "the fragment body branches on the variant exactly once");
-        c.Eq(4, Occurrences(vertex, "#ifndef VH_PACKED"),
-            "vertex inputs, expanded texture payloads, and non-packed climate/tint work are the only non-packed vertex branches");
+        c.Eq(8, Occurrences(vertex, "#ifndef VH_PACKED"),
+            "non-packed vertex branches cover inputs, expanded texture payloads, climate/tint, water waves, and redundant varyings");
         c.Eq(1, Occurrences(vertex, "#ifdef VH_PACKED"),
             "the vertex body branches once to decode pulled packed quads");
-        c.Eq(3, Occurrences(fragment, "#ifdef VH_PACKED"),
-            "packed fragment branches move climate/season tint and solid block-table albedo post-Early-Z");
+        c.Eq(6, Occurrences(fragment, "#ifdef VH_PACKED"),
+            "packed fragment branches move climate/season/albedo post-Early-Z and specialize opaque-only varyings and water bypass");
         c.True(vertex.Contains("uint vhQuad = uint(gl_VertexID) / 4u;", StringComparison.Ordinal)
             && vertex.Contains("uint vhLogicalCorner = uint(gl_VertexID) % 4u;", StringComparison.Ordinal)
             && vertex.Contains("uint vhBase = vhQuad * 3u;", StringComparison.Ordinal)
