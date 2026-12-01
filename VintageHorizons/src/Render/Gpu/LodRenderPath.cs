@@ -187,7 +187,48 @@ internal readonly record struct LodRenderGeometry(
     uint[]? PackedQuads = null,
     int PackedQuadCount = 0,
     uint[]? ClusteredPackedQuads = null,
-    LodPackedCluster[]? PackedClusters = null);
+    LodPackedCluster[]? PackedClusters = null,
+    int ClusteredPackedQuadCount = -1,
+    bool TransferClusterOwnership = false)
+{
+    /// <summary>
+    /// True when the caller supplied non-empty clustered packed quads (or a non-empty
+    /// legacy exact array without an explicit quad count, so malformed lengths still
+    /// reach format validation rather than looking empty).
+    /// </summary>
+    public bool HasClusteredInput =>
+        ClusteredPackedQuadCount > 0
+        || ClusteredPackedQuadCount < -1
+        || (ClusteredPackedQuadCount == -1 && ClusteredPackedQuads is { Length: > 0 })
+        || (PackedClusters is { Length: > 0 });
+
+    /// <summary>
+    /// Validated live clustered quad count: respects <see cref="ClusteredPackedQuadCount"/>
+    /// when explicitly supplied (required for pooled arrays whose backing length is not
+    /// divisible by <see cref="LodPackedQuadFormat.WordsPerQuad"/>), reserves length
+    /// inference strictly for the -1 sentinel, and returns -1 for any malformed input.
+    /// </summary>
+    public int LiveClusteredPackedQuadCount
+    {
+        get
+        {
+            if (ClusteredPackedQuadCount < -1) return -1;
+            if (ClusteredPackedQuadCount >= 0)
+            {
+                if (ClusteredPackedQuadCount == 0) return 0;
+                if (ClusteredPackedQuads == null) return -1;
+                long wordsNeeded = (long)ClusteredPackedQuadCount * LodPackedQuadFormat.WordsPerQuad;
+                return wordsNeeded <= ClusteredPackedQuads.Length
+                    ? ClusteredPackedQuadCount
+                    : -1;
+            }
+            if (ClusteredPackedQuads == null) return 0;
+            return ClusteredPackedQuads.Length % LodPackedQuadFormat.WordsPerQuad == 0
+                ? ClusteredPackedQuads.Length / LodPackedQuadFormat.WordsPerQuad
+                : -1;
+        }
+    }
+}
 
 internal readonly record struct LodRenderPublication(
     LodRenderResourceIdentity Identity,
@@ -579,7 +620,7 @@ internal sealed class LodRenderPathCoordinator : IDisposable
         bool hasOpaqueInput = opaque != null
             || opaqueIndices > 0
             || opaqueGeometry.PackedQuadCount > 0
-            || (opaqueGeometry.ClusteredPackedQuads is { Length: > 0 });
+            || opaqueGeometry.HasClusteredInput;
 
         if (ShadowEnabled && shadow is LodGpuShadowRenderPath gpuShadow && gpuShadow.Mirror != null)
         {

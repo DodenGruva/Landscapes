@@ -412,6 +412,10 @@ public static class PackedClusterChecks
         c.Eq(lean.HasTextureSlots, pooled.HasTextureSlots, "pooled clustered-only mesh keeps HasTextureSlots");
         c.Eq(lean.WaterVertexCount, pooled.WaterVertexCount, "pooled clustered-only mesh keeps water vertex count");
         c.Eq(lean.WaterIndexCount, pooled.WaterIndexCount, "pooled clustered-only mesh keeps water index count");
+        c.Eq(lean.ClusteredPackedOpaqueQuadCount, pooled.ClusteredPackedOpaqueQuadCount,
+            "pooled clustered-only mesh preserves live clustered quad count");
+        c.Eq(lean.EstimatedClusteredPackedOpaqueBytes, pooled.EstimatedClusteredPackedOpaqueBytes,
+            "pooled clustered-only byte estimate matches exact output");
         c.True(lean.WaterXyz.AsSpan(0, lean.WaterVertexCount * 3)
             .SequenceEqual(pooled.WaterXyz.AsSpan(0, pooled.WaterVertexCount * 3)),
             "pooled water position prefix matches exact output");
@@ -421,8 +425,10 @@ public static class PackedClusterChecks
         c.True(lean.WaterIndices.AsSpan(0, lean.WaterIndexCount)
             .SequenceEqual(pooled.WaterIndices.AsSpan(0, pooled.WaterIndexCount)),
             "pooled water index prefix matches exact output");
-        c.True(lean.ClusteredPackedOpaqueQuads.SequenceEqual(pooled.ClusteredPackedOpaqueQuads),
-            "pooled clustered-only quads match exact clustered-only quads");
+        int clusteredWords = pooled.ClusteredPackedOpaqueQuadCount * LodPackedQuadFormat.WordsPerQuad;
+        c.True(lean.ClusteredPackedOpaqueQuads.AsSpan()
+            .SequenceEqual(pooled.ClusteredPackedOpaqueQuads.AsSpan(0, clusteredWords)),
+            "pooled clustered-only quad prefix matches exact clustered-only quads");
         pooled.ReturnPooledArrays();
 
         var backend = new FakeBackend();

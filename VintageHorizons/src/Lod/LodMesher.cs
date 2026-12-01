@@ -593,12 +593,15 @@ public static class LodMesher
         EmitVerticalMerged(vf, self, opaque, water, step, job.EmitTextureSlots,
             job.WaterAbsorption);
         uint[] clusteredPackedQuads = Array.Empty<uint>();
+        int clusteredPackedQuadCount = 0;
         LodPackedCluster[] packedClusters = Array.Empty<LodPackedCluster>();
         if (opaque.EmitClusteredPacked)
         {
             opaque.ClusteredPacked!.Finish(
                 out clusteredPackedQuads,
-                out packedClusters);
+                out clusteredPackedQuadCount,
+                out packedClusters,
+                pooledOutput);
         }
 
         if (AuditEnabled && job.CaveCullReach > 0)
@@ -639,6 +642,7 @@ public static class LodMesher
             HasTextureSlots = opaque.HasTextureSlots,
             TextureModeRevision = job.TextureModeRevision,
             ClusteredPackedOpaqueQuads = clusteredPackedQuads,
+            ClusteredPackedOpaqueQuadCount = clusteredPackedQuadCount,
             PackedOpaqueClusters = packedClusters,
             WaterXyz = water.Xyz.Count > 0 ? Output(water.Xyz, pooledOutput) : null,
             WaterRgba = water.Xyz.Count > 0 ? Output(water.Rgba, pooledOutput) : null,

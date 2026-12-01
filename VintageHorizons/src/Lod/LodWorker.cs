@@ -475,6 +475,9 @@ public class MeshResult
     // contiguously per populated cell; the accepted whole-section stream above remains
     // the control and same-frame fallback.
     public uint[] ClusteredPackedOpaqueQuads = Array.Empty<uint>();
+    public int ClusteredPackedOpaqueQuadCount;
+    // Exact-sized (<=16 entries), never rented from ArrayPool: ownership transfers directly
+    // into LodGpuGeometryMirror.MirroredSection without cloning.
     public LodPackedCluster[] PackedOpaqueClusters = Array.Empty<LodPackedCluster>();
 
     // Water/translucent geometry, drawn in a second blended pass.
@@ -521,6 +524,7 @@ public class MeshResult
         LodMeshArrays.Return(Rgba);
         LodMeshArrays.Return(Indices);
         LodMeshArrays.Return(PackedOpaqueQuads);
+        LodMeshArrays.Return(ClusteredPackedOpaqueQuads);
         LodMeshArrays.Return(WaterXyz);
         LodMeshArrays.Return(WaterRgba);
         LodMeshArrays.Return(WaterIndices);
@@ -528,6 +532,8 @@ public class MeshResult
         Rgba = Array.Empty<byte>();
         Indices = Array.Empty<int>();
         PackedOpaqueQuads = Array.Empty<uint>();
+        ClusteredPackedOpaqueQuads = Array.Empty<uint>();
+        PackedOpaqueClusters = Array.Empty<LodPackedCluster>();
         WaterXyz = null;
         WaterRgba = null;
         WaterIndices = null;
@@ -557,8 +563,7 @@ public class MeshResult
         LodPackedQuadFormat.Bytes(PackedOpaqueQuadCount);
 
     public long EstimatedClusteredPackedOpaqueBytes =>
-        LodPackedQuadFormat.Bytes(
-            ClusteredPackedOpaqueQuads.Length / LodPackedQuadFormat.WordsPerQuad);
+        LodPackedQuadFormat.Bytes(ClusteredPackedOpaqueQuadCount);
 
     static long UploadBytes(int vertexCount, int indexCount)
     {
@@ -602,6 +607,8 @@ public class LodWorker : IDisposable
     readonly Thread captureThread;
     readonly Thread mipThread;
     readonly Thread[] meshThreads;
+    readonly object meshPublishLock = new();
+    bool meshOutputClosed;
     volatile bool running = true;
 
     /// <summary>
@@ -717,7 +724,8 @@ public class LodWorker : IDisposable
     public void ClearMeshWork()
     {
         meshJobs.Clear();
-        MeshResults.Clear();
+        while (MeshResults.TryDequeue(out MeshResult? dropped))
+            dropped.ReturnPooledArrays();
     }
 
     /// <summary>
@@ -774,7 +782,7 @@ public class LodWorker : IDisposable
 
             try
             {
-                MeshResults.Enqueue(LodMesher.BuildMesh(job, pooledOutput: true));
+                PublishMeshResult(LodMesher.BuildMesh(job, pooledOutput: true));
             }
             catch (Exception e)
             {
@@ -783,6 +791,22 @@ public class LodWorker : IDisposable
                 Interlocked.CompareExchange(ref FirstMeshError, e.ToString(), null);
             }
         }
+    }
+
+    /// <summary>
+    /// Enqueues a finished mesh result unless shutdown has closed the queue, in which case
+    /// any rented arrays are returned immediately so an in-flight build finishing after
+    /// <see cref="Dispose"/> never strands pooled buffers.
+    /// </summary>
+    internal void PublishMeshResult(MeshResult result)
+    {
+        bool accepted;
+        lock (meshPublishLock)
+        {
+            accepted = !meshOutputClosed;
+            if (accepted) MeshResults.Enqueue(result);
+        }
+        if (!accepted) result.ReturnPooledArrays();
     }
 
     void MipLoop()
@@ -1021,6 +1045,10 @@ public class LodWorker : IDisposable
     public void Dispose()
     {
         running = false;
+        lock (meshPublishLock)
+        {
+            meshOutputClosed = true;
+        }
         captureSignal.Set();
         mipSignal.Set();
         meshSignal.Release(meshThreads.Length);
@@ -1028,6 +1056,8 @@ public class LodWorker : IDisposable
         captureThread.Join(2000);
         mipThread.Join(2000);
         foreach (Thread t in meshThreads) t.Join(2000);
+
+        ClearMeshWork();
 
         captureSignal.Dispose();
         mipSignal.Dispose();

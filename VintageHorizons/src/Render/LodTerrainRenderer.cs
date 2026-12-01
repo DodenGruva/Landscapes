@@ -3632,12 +3632,15 @@ public partial class LodTerrainRenderer : IRenderer
                         result.AssumedCoveredSides,
                         out _,
                         out opaqueUploadBytes,
-                        // Borrowed for the call only. The regional arenas copy what they need
-                        // before this returns; nothing may retain the mesher's arrays.
+                        // Borrowed for the call only. Packed quads upload directly from the
+                        // pooled array without retaining it; cluster metadata ownership
+                        // transfers cleanly to the mirror without cloning.
                         new LodRenderGeometry(
                             result.Xyz, result.Rgba, result.Indices,
                             result.PackedOpaqueQuads, result.PackedOpaqueQuadCount,
-                            result.ClusteredPackedOpaqueQuads, result.PackedOpaqueClusters),
+                            result.ClusteredPackedOpaqueQuads, result.PackedOpaqueClusters,
+                            result.ClusteredPackedOpaqueQuadCount,
+                            TransferClusterOwnership: true),
                         result.Heights,
                         result.HasTextureSlots,
                         result.OpaqueGroundCoverage);

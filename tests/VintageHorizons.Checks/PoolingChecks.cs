@@ -15,6 +15,7 @@ public static class PoolingChecks
     {
         FogBuildsMatchFreshStorage(c);
         PooledMeshesMatchExactOnes(c);
+        PooledClusteredDirectUploadAndOwnership(c);
         BorrowedCaveFillMatchesTheCopy(c);
         ColumnBatchesComeBackClean(c);
     }
@@ -146,6 +147,7 @@ public static class PoolingChecks
                 && exact.WaterVertexCount == pooled.WaterVertexCount
                 && exact.WaterIndexCount == pooled.WaterIndexCount
                 && exact.PackedOpaqueQuadCount == pooled.PackedOpaqueQuadCount
+                && exact.ClusteredPackedOpaqueQuadCount == pooled.ClusteredPackedOpaqueQuadCount
                 && Prefix(exact.Xyz, pooled.Xyz, exact.VertexCount * 3)
                 && Prefix(exact.Rgba, pooled.Rgba, exact.VertexCount * 4)
                 && Prefix(exact.Indices, pooled.Indices, exact.IndexCount)
@@ -154,17 +156,210 @@ public static class PoolingChecks
                 && Prefix(exact.WaterXyz, pooled.WaterXyz, exact.WaterVertexCount * 3)
                 && Prefix(exact.WaterRgba, pooled.WaterRgba, exact.WaterVertexCount * 4)
                 && Prefix(exact.WaterIndices, pooled.WaterIndices, exact.WaterIndexCount)
-                && exact.ClusteredPackedOpaqueQuads.AsSpan().SequenceEqual(pooled.ClusteredPackedOpaqueQuads)
+                && Prefix(exact.ClusteredPackedOpaqueQuads, pooled.ClusteredPackedOpaqueQuads,
+                    exact.ClusteredPackedOpaqueQuadCount * LodPackedQuadFormat.WordsPerQuad)
+                && exact.PackedOpaqueClusters.AsSpan().SequenceEqual(pooled.PackedOpaqueClusters)
+                && exact.EstimatedClusteredPackedOpaqueBytes == pooled.EstimatedClusteredPackedOpaqueBytes
                 && exact.EstimatedUploadBytes == pooled.EstimatedUploadBytes;
             // Handed back before the next build, so that build reuses them dirty.
             pooled.ReturnPooledArrays();
-            allSame &= !pooled.ArraysPooled && pooled.Xyz.Length == 0 && pooled.WaterXyz == null;
+            allSame &= !pooled.ArraysPooled
+                && pooled.Xyz.Length == 0
+                && pooled.ClusteredPackedOpaqueQuads.Length == 0
+                && pooled.PackedOpaqueClusters.Length == 0
+                && pooled.WaterXyz == null;
             pooled.ReturnPooledArrays();
             c.False(exact.ArraysPooled, "an ordinary build keeps exact arrays a caller may hold");
         }
         c.True(anyWater, "the fixture really emits water");
         c.True(allSame,
             "pooled meshes match exact ones across sizes, water included, and hand back cleanly");
+    }
+
+    static void PooledClusteredDirectUploadAndOwnership(Check c)
+    {
+        long key = LodWorld.SectionKey(0, 3, -2);
+        LodSection section = Terrain(7);
+        MeshJob exactJob = Fixtures.Job(section, key);
+        exactJob.OpaqueOutput = LodGpuGeometryRetention.ClusteredPacked;
+        MeshJob pooledJob = Fixtures.Job(section, key);
+        pooledJob.OpaqueOutput = LodGpuGeometryRetention.ClusteredPacked;
+
+        MeshResult exact = LodMesher.BuildMesh(exactJob, pooledOutput: false);
+
+        // Dirty the exact ArrayPool<uint> bucket that pooledJob will rent from (so rented
+        // buffers are guaranteed to carry trailing 0xDEAD_BEEF junk and a power-of-two length
+        // not divisible by WordsPerQuad == 3).
+        uint[] dirty = System.Buffers.ArrayPool<uint>.Shared.Rent(exact.ClusteredPackedOpaqueQuads.Length);
+        Array.Fill(dirty, 0xDEAD_BEEFu);
+        System.Buffers.ArrayPool<uint>.Shared.Return(dirty);
+
+        MeshResult pooled = LodMesher.BuildMesh(pooledJob, pooledOutput: true);
+        c.True(pooled.ArraysPooled, "pooled clustered build marks ArraysPooled");
+        c.Eq(exact.ClusteredPackedOpaqueQuadCount, pooled.ClusteredPackedOpaqueQuadCount,
+            "pooled clustered quad count matches exact build");
+        c.True(pooled.ClusteredPackedOpaqueQuads.Length
+            > pooled.ClusteredPackedOpaqueQuadCount * LodPackedQuadFormat.WordsPerQuad,
+            "pooled clustered buffer really has trailing dirty slack past the live quad words");
+        c.Eq(exact.EstimatedUploadBytes, pooled.EstimatedUploadBytes,
+            "pooled clustered EstimatedUploadBytes ignores trailing pool slack");
+
+        LodPackedCluster[] originalClusters = pooled.PackedOpaqueClusters;
+        var backend = new Step1BFakeArenaBackend();
+        LodGpuArenaLimits limits = new(256 * 1024, 4 * 1024 * 1024, 16);
+        using var mirror = new LodGpuGeometryMirror(
+            backend, 4 * 1024 * 1024, verify: true,
+            vertexLimits: limits, indexLimits: limits,
+            packedLimits: limits, clusteredPackedLimits: limits,
+            retention: LodGpuGeometryRetention.ClusteredPacked);
+
+        var pub = new LodRenderPublication(
+            new LodRenderResourceIdentity(1, key, 1, 1, 0),
+            null, null,
+            pooled.VertexCount, pooled.IndexCount, 0, 0, 0,
+            new LodRenderGeometry(
+                null, null, null, null, 0,
+                pooled.ClusteredPackedOpaqueQuads,
+                pooled.PackedOpaqueClusters,
+                pooled.ClusteredPackedOpaqueQuadCount,
+                TransferClusterOwnership: true));
+        LodGpuMirrorOutcome outcome = mirror.TryMirror(pub, retainPreviousOnFailure: true, out long uploaded);
+        c.Eq(LodGpuMirrorOutcome.Mirrored, outcome,
+            "pooled clustered buffer with power-of-two length mirrors and verifies cleanly");
+        c.Eq(exact.EstimatedClusteredPackedOpaqueBytes, uploaded,
+            "uploaded byte count matches exact clustered quad bytes, excluding pooled slack");
+        if (BitConverter.IsLittleEndian)
+        {
+            c.Eq(0, mirror.ScratchBytes,
+                "little-endian packed upload uses zero-copy byte view with zero scratch allocation");
+        }
+        c.True(mirror.TryGet(key, out LodGpuGeometryMirror.MirroredSection mirrored),
+            "mirrored section is resident after pooled upload");
+        c.True(ReferenceEquals(originalClusters, mirrored.PackedClusters),
+            "TransferClusterOwnership adopts cluster metadata directly without cloning");
+
+        // Returning pooled arrays clears result references while leaving mirrored metadata intact.
+        pooled.ReturnPooledArrays();
+        c.Eq(0, pooled.ClusteredPackedOpaqueQuads.Length, "ReturnPooledArrays releases clustered words");
+        c.Eq(0, pooled.PackedOpaqueClusters.Length, "ReturnPooledArrays clears result cluster reference");
+        c.True(exact.PackedOpaqueClusters.AsSpan().SequenceEqual(mirrored.PackedClusters),
+            "adopted cluster metadata remains intact after result ReturnPooledArrays");
+
+        // Verify uploaded bytes match explicit EncodeBytes word-for-word.
+        byte[] expectedBytes = new byte[exact.EstimatedClusteredPackedOpaqueBytes];
+        LodPackedQuadFormat.EncodeBytes(
+            exact.ClusteredPackedOpaqueQuads, exact.ClusteredPackedOpaqueQuadCount, expectedBytes);
+        byte[] storedBytes = new byte[expectedBytes.Length];
+        c.True(mirror.ClusteredPackedArena.TryRead(mirrored.ClusteredPackedQuads, storedBytes),
+            "stored arena bytes read back cleanly");
+        c.True(expectedBytes.AsSpan().SequenceEqual(storedBytes),
+            "zero-copy direct upload produces bytes identical to explicit EncodeBytes");
+
+        // Malformed clustered inputs must fail as InvalidFormat and retain the resident mesh
+        // rather than clearing it as ClearedEmpty.
+        (string label, LodRenderGeometry geom)[] malformed =
+        {
+            ("out-of-range explicit quad count", new LodRenderGeometry(
+                null, null, null, null, 0,
+                exact.ClusteredPackedOpaqueQuads, exact.PackedOpaqueClusters,
+                ClusteredPackedQuadCount: exact.ClusteredPackedOpaqueQuadCount + 1)),
+            ("positive count with null storage", new LodRenderGeometry(
+                null, null, null, null, 0,
+                ClusteredPackedQuads: null, PackedClusters: exact.PackedOpaqueClusters,
+                ClusteredPackedQuadCount: 4)),
+            ("zero count with non-empty descriptors", new LodRenderGeometry(
+                null, null, null, null, 0,
+                ClusteredPackedQuads: new uint[64], PackedClusters: exact.PackedOpaqueClusters,
+                ClusteredPackedQuadCount: 0)),
+            ("negative count below -1 sentinel", new LodRenderGeometry(
+                null, null, null, null, 0,
+                ClusteredPackedQuads: exact.ClusteredPackedOpaqueQuads,
+                PackedClusters: exact.PackedOpaqueClusters,
+                ClusteredPackedQuadCount: -2)),
+        };
+        foreach ((string label, LodRenderGeometry badGeom) in malformed)
+        {
+            var badPub = new LodRenderPublication(
+                new LodRenderResourceIdentity(1, key, 2, 2, 0),
+                null, null, 0, 0, 0, 0, 0, badGeom);
+            LodGpuGeometryMirror.StagedMirror badStage = mirror.StageMirror(badPub);
+            c.Eq(LodGpuMirrorOutcome.Failed, badStage.Outcome, $"{label} fails cleanly");
+            c.Eq(LodGpuMirrorFailureReason.InvalidFormat, badStage.FailureReason,
+                $"{label} reports InvalidFormat");
+            c.True(mirror.TryGet(key, out LodGpuGeometryMirror.MirroredSection stillLive)
+                && stillLive.ClusteredPackedQuads == mirrored.ClusteredPackedQuads,
+                $"{label} retains the previous resident section");
+        }
+
+        // A valid empty pooled buffer (count == 0, empty descriptors, unused pooled slack)
+        // clears cleanly as ClearedEmpty.
+        var emptyPooledPub = new LodRenderPublication(
+            new LodRenderResourceIdentity(1, key, 3, 0, 0),
+            null, null, 0, 0, 0, 0, 0,
+            new LodRenderGeometry(
+                null, null, null, null, 0,
+                ClusteredPackedQuads: new uint[64],
+                PackedClusters: Array.Empty<LodPackedCluster>(),
+                ClusteredPackedQuadCount: 0));
+        c.Eq(LodGpuMirrorOutcome.ClearedEmpty,
+            mirror.TryMirror(emptyPooledPub, retainPreviousOnFailure: true, out _),
+            "zero-count pooled buffer with empty descriptors clears as ClearedEmpty");
+        c.False(mirror.TryGet(key, out _), "valid empty pooled replacement retires prior section");
+
+        // ClearMeshWork, Dispose, and late post-Dispose completions all return pooled arrays.
+        var worker = new LodWorker();
+        MeshResult queuedForClear = LodMesher.BuildMesh(pooledJob, pooledOutput: true);
+        c.True(queuedForClear.ArraysPooled, "queued result starts with pooled arrays");
+        worker.PublishMeshResult(queuedForClear);
+        worker.ClearMeshWork();
+        c.False(queuedForClear.ArraysPooled, "ClearMeshWork returns pooled arrays from dropped results");
+        c.Eq(0, queuedForClear.ClusteredPackedOpaqueQuads.Length,
+            "ClearMeshWork clears clustered quad array references on dropped results");
+
+        MeshResult queuedForDispose = LodMesher.BuildMesh(pooledJob, pooledOutput: true);
+        worker.PublishMeshResult(queuedForDispose);
+        worker.Dispose();
+        c.False(queuedForDispose.ArraysPooled, "Dispose drains and returns queued pooled results");
+
+        MeshResult lateAfterDispose = LodMesher.BuildMesh(pooledJob, pooledOutput: true);
+        worker.PublishMeshResult(lateAfterDispose);
+        c.False(lateAfterDispose.ArraysPooled,
+            "an in-flight build finishing after Dispose returns its own pooled arrays immediately");
+        c.Eq(0, worker.MeshResults.Count,
+            "a late build finishing after Dispose cannot enqueue onto a closed queue");
+    }
+
+    sealed class Step1BFakeArenaBackend : ILodGpuArenaBackend
+    {
+        int nextPage = 1;
+        long nextFence = 1;
+        readonly Dictionary<(LodGpuArenaKind, int), byte[]> pages = new();
+
+        public int CreatePage(LodGpuArenaKind kind, long bytes)
+        {
+            int id = nextPage++;
+            pages[(kind, id)] = new byte[bytes];
+            return id;
+        }
+
+        public bool Upload(LodGpuArenaKind kind, int page, long offset, ReadOnlySpan<byte> data)
+        {
+            if (!pages.TryGetValue((kind, page), out byte[]? buffer)) return false;
+            data.CopyTo(buffer.AsSpan((int)offset, data.Length));
+            return true;
+        }
+
+        public bool TryRead(LodGpuArenaKind kind, int page, long offset, Span<byte> destination)
+        {
+            if (!pages.TryGetValue((kind, page), out byte[]? buffer)) return false;
+            buffer.AsSpan((int)offset, destination.Length).CopyTo(destination);
+            return true;
+        }
+
+        public void DeletePage(LodGpuArenaKind kind, int page) => pages.Remove((kind, page));
+        public long CreateFence() => nextFence++;
+        public bool FenceSignaled(long fence) => true;
+        public void DeleteFence(long fence) { }
     }
 
     static bool Prefix<T>(T[]? expected, T[]? actual, int count) where T : IEquatable<T>

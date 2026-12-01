@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 
 namespace VintageHorizons;
 
@@ -235,6 +236,9 @@ internal sealed class LodGpuGeometryMirror : IDisposable
     /// </summary>
     public long CapacityReclaimedGeneration { get; private set; }
 
+    /// <summary>Current size of the CPU encoding scratch buffer (zero on little-endian packed paths).</summary>
+    internal int ScratchBytes => scratch.Length;
+
     public LodGpuGeometryMirror(
         ILodGpuArenaBackend backend,
         long ceilingBytes,
@@ -349,7 +353,7 @@ internal sealed class LodGpuGeometryMirror : IDisposable
 
         bool hasOpaque = indexCount > 0
             || geometry.PackedQuadCount > 0
-            || (geometry.ClusteredPackedQuads is { Length: > 0 });
+            || geometry.HasClusteredInput;
         if (!hasOpaque)
         {
             return new StagedMirror(
@@ -367,7 +371,10 @@ internal sealed class LodGpuGeometryMirror : IDisposable
         LodGpuArenaRange packedRange = LodGpuArenaRange.None;
         int packedCount = 0;
         uint[]? packedWords = geometry.PackedQuads;
-        bool packedAvailable = packedWords != null && geometry.PackedQuadCount > 0;
+        bool packedAvailable = packedWords != null
+            && geometry.PackedQuadCount > 0
+            && (long)geometry.PackedQuadCount * LodPackedQuadFormat.WordsPerQuad <= packedWords.Length
+            && LodPackedQuadFormat.Bytes(geometry.PackedQuadCount) <= int.MaxValue;
         long packedBytes = packedAvailable
             ? LodPackedQuadFormat.Bytes(geometry.PackedQuadCount)
             : 0;
@@ -376,10 +383,11 @@ internal sealed class LodGpuGeometryMirror : IDisposable
         LodPackedCluster[] packedClusters = Array.Empty<LodPackedCluster>();
         uint[]? clusteredWords = geometry.ClusteredPackedQuads;
         LodPackedCluster[]? publishedClusters = geometry.PackedClusters;
-        int clusteredQuadCount = clusteredWords?.Length / LodPackedQuadFormat.WordsPerQuad ?? 0;
+        int clusteredQuadCount = geometry.LiveClusteredPackedQuadCount;
         bool clustersAvailable = clusteredWords != null
             && publishedClusters is { Length: > 0 }
-            && clusteredWords.Length % LodPackedQuadFormat.WordsPerQuad == 0
+            && clusteredQuadCount > 0
+            && LodPackedQuadFormat.Bytes(clusteredQuadCount) <= int.MaxValue
             && ClustersDescribe(publishedClusters, clusteredQuadCount);
         long clusteredBytes = clustersAvailable
             ? LodPackedQuadFormat.Bytes(clusteredQuadCount)
@@ -425,7 +433,7 @@ internal sealed class LodGpuGeometryMirror : IDisposable
             {
                 failure = LodGpuMirrorFailureReason.UploadRejected;
             }
-            else if (!Matches(vertices, vertexRange, vertexBytes))
+            else if (!Matches(vertices, vertexRange, scratch.AsSpan(0, (int)vertexBytes)))
             {
                 failure = LodGpuMirrorFailureReason.VerificationMismatch;
             }
@@ -438,7 +446,7 @@ internal sealed class LodGpuGeometryMirror : IDisposable
                     transferredBytes = SectionSnapshot.SaturatingAdd(transferredBytes, indexBytes);
                 if (!indicesUploaded)
                     failure = LodGpuMirrorFailureReason.UploadRejected;
-                else if (!Matches(indices, indexRange, indexBytes))
+                else if (!Matches(indices, indexRange, scratch.AsSpan(0, (int)indexBytes)))
                     failure = LodGpuMirrorFailureReason.VerificationMismatch;
             }
 
@@ -478,16 +486,14 @@ internal sealed class LodGpuGeometryMirror : IDisposable
                     key, LodGpuMirrorOutcome.Failed, default, hadPrevious, previous, 0, 0, reason);
             }
 
-            EnsureScratch(clusteredBytes);
-            LodPackedQuadFormat.EncodeBytes(clusteredWords!, clusteredQuadCount, scratch);
-            bool uploaded = clusteredPacked.Upload(
-                clusteredPackedRange, scratch.AsSpan(0, (int)clusteredBytes));
+            ReadOnlySpan<byte> clusteredSpan = PackedQuadBytes(clusteredWords!, clusteredQuadCount);
+            bool uploaded = clusteredPacked.Upload(clusteredPackedRange, clusteredSpan);
             if (uploaded)
                 transferredBytes = SectionSnapshot.SaturatingAdd(transferredBytes, clusteredBytes);
 
             LodGpuMirrorFailureReason failure = !uploaded
                 ? LodGpuMirrorFailureReason.UploadRejected
-                : !Matches(clusteredPacked, clusteredPackedRange, clusteredBytes)
+                : !Matches(clusteredPacked, clusteredPackedRange, clusteredSpan)
                     ? LodGpuMirrorFailureReason.VerificationMismatch
                     : LodGpuMirrorFailureReason.None;
             if (failure != LodGpuMirrorFailureReason.None)
@@ -500,7 +506,9 @@ internal sealed class LodGpuGeometryMirror : IDisposable
                     liveBytes: 0, transferredBytes, failure);
             }
 
-            packedClusters = (LodPackedCluster[])publishedClusters!.Clone();
+            packedClusters = geometry.TransferClusterOwnership
+                ? publishedClusters!
+                : (LodPackedCluster[])publishedClusters!.Clone();
             liveBytes = clusteredBytes;
         }
         else
@@ -527,17 +535,14 @@ internal sealed class LodGpuGeometryMirror : IDisposable
                     key, LodGpuMirrorOutcome.Failed, default, hadPrevious, previous, 0, 0, reason);
             }
 
-            EnsureScratch(packedBytes);
-            LodPackedQuadFormat.EncodeBytes(
-                packedWords!, geometry.PackedQuadCount, scratch);
-            bool uploaded = packed.Upload(
-                packedRange, scratch.AsSpan(0, (int)packedBytes));
+            ReadOnlySpan<byte> packedSpan = PackedQuadBytes(packedWords!, geometry.PackedQuadCount);
+            bool uploaded = packed.Upload(packedRange, packedSpan);
             if (uploaded)
                 transferredBytes = SectionSnapshot.SaturatingAdd(transferredBytes, packedBytes);
 
             LodGpuMirrorFailureReason failure = !uploaded
                 ? LodGpuMirrorFailureReason.UploadRejected
-                : !Matches(packed, packedRange, packedBytes)
+                : !Matches(packed, packedRange, packedSpan)
                     ? LodGpuMirrorFailureReason.VerificationMismatch
                     : LodGpuMirrorFailureReason.None;
             if (failure != LodGpuMirrorFailureReason.None)
@@ -561,14 +566,12 @@ internal sealed class LodGpuGeometryMirror : IDisposable
         {
             if (packed.TryAllocate(group, packedBytes, out packedRange))
             {
-                EnsureScratch(packedBytes);
-                LodPackedQuadFormat.EncodeBytes(
-                    packedWords!, geometry.PackedQuadCount, scratch);
-                bool uploaded = packed.Upload(
-                    packedRange, scratch.AsSpan(0, (int)packedBytes));
+                ReadOnlySpan<byte> packedSpan = PackedQuadBytes(
+                    packedWords!, geometry.PackedQuadCount);
+                bool uploaded = packed.Upload(packedRange, packedSpan);
                 if (uploaded)
                     transferredBytes = SectionSnapshot.SaturatingAdd(transferredBytes, packedBytes);
-                if (uploaded && Matches(packed, packedRange, packedBytes))
+                if (uploaded && Matches(packed, packedRange, packedSpan))
                 {
                     packedCount = geometry.PackedQuadCount;
                 }
@@ -589,15 +592,16 @@ internal sealed class LodGpuGeometryMirror : IDisposable
         {
             if (clusteredPacked.TryAllocate(group, clusteredBytes, out clusteredPackedRange))
             {
-                EnsureScratch(clusteredBytes);
-                LodPackedQuadFormat.EncodeBytes(clusteredWords!, clusteredQuadCount, scratch);
-                bool uploaded = clusteredPacked.Upload(
-                    clusteredPackedRange, scratch.AsSpan(0, (int)clusteredBytes));
+                ReadOnlySpan<byte> clusteredSpan = PackedQuadBytes(
+                    clusteredWords!, clusteredQuadCount);
+                bool uploaded = clusteredPacked.Upload(clusteredPackedRange, clusteredSpan);
                 if (uploaded)
                     transferredBytes = SectionSnapshot.SaturatingAdd(transferredBytes, clusteredBytes);
-                if (uploaded && Matches(clusteredPacked, clusteredPackedRange, clusteredBytes))
+                if (uploaded && Matches(clusteredPacked, clusteredPackedRange, clusteredSpan))
                 {
-                    packedClusters = (LodPackedCluster[])publishedClusters!.Clone();
+                    packedClusters = geometry.TransferClusterOwnership
+                        ? publishedClusters!
+                        : (LodPackedCluster[])publishedClusters!.Clone();
                 }
                 else
                 {
@@ -612,7 +616,7 @@ internal sealed class LodGpuGeometryMirror : IDisposable
             }
         }
         else if (RetainsClusteredPacked && !clusteredPackedRange.IsLive
-            && (clusteredWords != null || publishedClusters != null))
+            && (geometry.HasClusteredInput || publishedClusters is { Length: > 0 }))
         {
             ClusteredPackedSkippedSections++;
         }
@@ -831,17 +835,35 @@ internal sealed class LodGpuGeometryMirror : IDisposable
     }
 
     /// <summary>
-    /// Reads one stored span back and compares it with the encoding still held in scratch.
+    /// Returns the packed-quad stream in the little-endian byte order GL reads. On little-endian
+    /// hosts this views the pooled uint[] directly with zero copy and zero scratch allocation;
+    /// big-endian hosts fall back to explicit little-endian encoding in scratch.
+    /// </summary>
+    ReadOnlySpan<byte> PackedQuadBytes(uint[] words, int quadCount)
+    {
+        int wordCount = checked(quadCount * LodPackedQuadFormat.WordsPerQuad);
+        if (BitConverter.IsLittleEndian)
+            return MemoryMarshal.AsBytes(words.AsSpan(0, wordCount));
+
+        long bytes = LodPackedQuadFormat.Bytes(quadCount);
+        EnsureScratch(bytes);
+        LodPackedQuadFormat.EncodeBytes(words, quadCount, scratch);
+        return scratch.AsSpan(0, (int)bytes);
+    }
+
+    /// <summary>
+    /// Reads one stored span back and compares it with the exact bytes just uploaded.
     /// Opt-in: this is the Phase 2 content gate, and a readback is far too expensive to run
     /// as ordinary mirroring work.
     /// </summary>
-    bool Matches(LodGpuArena arena, in LodGpuArenaRange range, long bytes)
+    bool Matches(LodGpuArena arena, in LodGpuArenaRange range, ReadOnlySpan<byte> expected)
     {
         if (!verify) return true;
+        int bytes = expected.Length;
         if (readback.Length < bytes) readback = new byte[bytes];
 
-        bool matched = arena.TryRead(range, readback.AsSpan(0, (int)bytes))
-            && readback.AsSpan(0, (int)bytes).SequenceEqual(scratch.AsSpan(0, (int)bytes));
+        bool matched = arena.TryRead(range, readback.AsSpan(0, bytes))
+            && readback.AsSpan(0, bytes).SequenceEqual(expected);
         if (!matched) VerificationFailures++;
         return matched;
     }

@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace VintageHorizons;
 
 /// <summary>
@@ -122,7 +124,23 @@ internal sealed class LodPackedClusterBuilder
         }
     }
 
-    public void Finish(out uint[] words, out LodPackedCluster[] clusters)
+    public void Finish(out uint[] words, out LodPackedCluster[] clusters) =>
+        Finish(out words, out _, out clusters, pooled: false);
+
+    /// <summary>
+    /// Compacts populated 4x4 cells into one contiguous packed-quad stream and its cluster
+    /// table. When <paramref name="pooled"/> is true, <paramref name="words"/> is rented from
+    /// <see cref="ArrayPool{T}.Shared"/> (so callers must go by <paramref name="quadCount"/>
+    /// rather than array length and hand the buffer back through
+    /// <see cref="MeshResult.ReturnPooledArrays"/>). The small cluster descriptor array
+    /// (at most 16 entries) stays exact-sized so ownership can transfer directly to
+    /// <see cref="LodGpuGeometryMirror"/> without cloning.
+    /// </summary>
+    public void Finish(
+        out uint[] words,
+        out int quadCount,
+        out LodPackedCluster[] clusters,
+        bool pooled)
     {
         int wordCount = 0;
         int populated = 0;
@@ -132,7 +150,15 @@ internal sealed class LodPackedClusterBuilder
             if (cells[i].Count > 0) populated++;
         }
 
-        words = new uint[wordCount];
+        quadCount = wordCount / LodPackedQuadFormat.WordsPerQuad;
+        if (wordCount == 0)
+        {
+            words = Array.Empty<uint>();
+            clusters = Array.Empty<LodPackedCluster>();
+            return;
+        }
+
+        words = pooled ? ArrayPool<uint>.Shared.Rent(wordCount) : new uint[wordCount];
         clusters = new LodPackedCluster[populated];
         int wordOffset = 0;
         int clusterIndex = 0;
