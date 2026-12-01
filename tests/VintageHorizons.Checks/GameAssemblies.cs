@@ -52,7 +52,7 @@ public static class GameAssemblies
         {
             foreach (string dir in new[] { lib, game })
             {
-                foreach (string candidate in new[] { name, "lib" + name + ".so", name + ".so" })
+                foreach (string candidate in new[] { name, "lib" + name + ".so", name + ".so", name + ".dll", "lib" + name + ".dll" })
                 {
                     string path = Path.Combine(dir, candidate);
                     if (File.Exists(path) && NativeLibrary.TryLoad(path, out IntPtr handle)) return handle;

@@ -231,6 +231,7 @@ public class LodAssistServerSystem : ModSystem
         // Recorded even when the cache was empty just now: that is the case that most
         // needs the follow-up offers.
         ledger.Greet(player.PlayerUID, keys);
+        maxBlobFormatByPlayer[player.PlayerUID] = EffectiveMaxBlobFormat(hello.MaxBlobFormat);
 
         // After the full manifest, so the client has every key the server holds before it
         // hears which of them changed. The span arrives a tick or two later from the reader.
@@ -591,6 +592,7 @@ public class LodAssistServerSystem : ModSystem
         pendingByPlayer.Remove(player.PlayerUID);
         serveAllowanceByPlayer.Remove(player.PlayerUID);
         sessionByPlayer.Remove(player.PlayerUID);
+        maxBlobFormatByPlayer.Remove(player.PlayerUID);
         readInFlightByPlayer.Remove(player.PlayerUID);
         importStatusPlayers.Remove(player.PlayerUID);
     }
@@ -646,7 +648,17 @@ public class LodAssistServerSystem : ModSystem
     readonly Dictionary<string, Queue<PendingSection>> pendingByPlayer = new();
     readonly Dictionary<string, LodTickAllowance> serveAllowanceByPlayer = new();
     readonly Dictionary<string, long> sessionByPlayer = new();
+    readonly Dictionary<string, int> maxBlobFormatByPlayer = new();
     readonly Dictionary<string, InFlightReadBatch> readInFlightByPlayer = new();
+
+    /// <summary>
+    /// Normalize a peer's advertised <see cref="AssistHello.MaxBlobFormat"/>: older clients
+    /// send 0 and only understand format 4.
+    /// </summary>
+    internal static int EffectiveMaxBlobFormat(int advertised) =>
+        advertised >= LodStore.CurrentBlobFormatVersion
+            ? LodStore.CurrentBlobFormatVersion
+            : LodStore.LegacyBlobFormatVersion;
     readonly LodTickAllowance globalServeAllowance = new();
     const double ServeWorkBudgetMs = 2.0;
     long nextSession;
@@ -936,8 +948,11 @@ public class LodAssistServerSystem : ModSystem
                     continue;
                 }
 
+                int maxBlobFormat = maxBlobFormatByPlayer.TryGetValue(uid, out int negotiatedFormat)
+                    ? negotiatedFormat
+                    : LodStore.LegacyBlobFormatVersion;
                 if (!reader!.TryEnqueue(new LodAssistBlobReadRequest(
-                    uid, session, key, Environment.TickCount64))) break;
+                    uid, session, key, Environment.TickCount64, maxBlobFormat))) break;
 
                 queue.Dequeue();
                 readsQueued++;
@@ -1034,8 +1049,9 @@ public class LodAssistServerSystem : ModSystem
             {
                 Key = result.Key,
                 Blob = blob,
-                Retryable = result.ReadFailed
-                    || (blob.Length == 0 && capture?.ExpectsToHave(result.Key) == true),
+                Retryable = !result.TerminalRefusal
+                    && (result.ReadFailed
+                        || (blob.Length == 0 && capture?.ExpectsToHave(result.Key) == true)),
                 Version = result.Version,
             });
             sectionsServed++;

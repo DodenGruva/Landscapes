@@ -15,7 +15,28 @@ namespace VintageHorizons;
 /// </summary>
 public class LodStore : SQLiteDBConnection
 {
-    const byte BlobFormatVersion = 4;
+    internal const byte LegacyBlobFormatVersion = 4;
+    internal const byte CurrentBlobFormatVersion = 5;
+    internal const int V5HeaderBytes = 1 + sizeof(uint);
+    const int MaxRunHeight = 0x3FFF;
+    internal const int MaxToleratedTrailingBytes = 4096;
+    const long MaxDecompressionRatio = 2048;
+    const long DecompressionRatioAllowanceBytes = 512 * 1024;
+
+    static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    static readonly bool ForceV4FromEnv =
+        string.Equals(Environment.GetEnvironmentVariable("VINTAGEHORIZONS_BLOB_FORMAT"), "4",
+            StringComparison.Ordinal);
+
+    /// <summary>Optional test override to force format-4 writes without mutating process env.</summary>
+    internal static bool ForceV4ForTest;
+
+    /// <summary>Highest blob format this runtime can decode (5 when native Zstd is available, else 4).</summary>
+    internal static int SupportedMaxBlobFormat =>
+        LodZstdCodec.Available ? CurrentBlobFormatVersion : LegacyBlobFormatVersion;
+
+    static bool ShouldWriteV4() => ForceV4FromEnv || ForceV4ForTest || !LodZstdCodec.Available;
 
     /// <summary>Bump when stored data SEMANTICS change; old rows are purged.</summary>
     const string SchemaVersion = "6"; // v6: palette colors are now UNTINTED + tint-class flags (v5: 1-block leaves)
@@ -585,23 +606,53 @@ public class LodStore : SQLiteDBConnection
     }
 
     /// <summary>
-    /// Serialize a checkpoint outside the database lock, then commit every row in one
-    /// SQLite transaction. The cache is reconstructible and checkpoints are deliberately
-    /// coarse; paying one durable transaction per section only multiplies filesystem
-    /// synchronization without making the checkpoint meaningfully safer.
+    /// Serialize a checkpoint outside the database lock, then commit every valid row in one
+    /// SQLite transaction. Returns per-index skip/error strings (null means that row committed
+    /// durably) so the storage worker only acknowledges rows that were actually persisted.
     /// </summary>
-    public void SaveBatch(IReadOnlyList<LodSaveSnapshot> snapshots)
+    public string?[] SaveBatch(IReadOnlyList<LodSaveSnapshot> snapshots)
     {
-        if (snapshots.Count == 0) return;
+        if (snapshots.Count == 0) return Array.Empty<string?>();
         if (Volatile.Read(ref closed)) throw new ObjectDisposedException(nameof(LodStore));
 
         var blobs = new byte[snapshots.Count][];
-        for (int i = 0; i < snapshots.Count; i++) blobs[i] = Serialize(snapshots[i]);
+        var errors = new string?[snapshots.Count];
+        bool hasAnyValid = false;
+        for (int i = 0; i < snapshots.Count; i++)
+        {
+            LodSaveSnapshot snap = snapshots[i];
+            if (!TryValidateReadableLimits(snap, out string? reason))
+            {
+                errors[i] = reason ?? "invalid snapshot";
+                logger?.Warning(
+                    "[Landscapes] Skipping save of unreadable section L{0} {1},{2} ({3}); keeping previous cached row.",
+                    snap.Level, snap.SX, snap.SZ, errors[i]);
+                continue;
+            }
+            try
+            {
+                blobs[i] = Serialize(snap);
+                hasAnyValid = true;
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                errors[i] = e.Message;
+                logger?.Warning(
+                    "[Landscapes] Failed to serialize section L{0} {1},{2}: {3}; keeping previous cached row.",
+                    snap.Level, snap.SX, snap.SZ, e.Message);
+            }
+        }
+
+        if (!hasAnyValid) return errors;
 
         lock (transactionLock)
         {
             if (closed) throw new ObjectDisposedException(nameof(LodStore));
-            if (upsertCmd == null) return;
+            if (upsertCmd == null)
+            {
+                for (int i = 0; i < errors.Length; i++) errors[i] ??= "store not open";
+                return errors;
+            }
             using SqliteTransaction transaction = sqliteConn.BeginTransaction();
             upsertCmd.Transaction = transaction;
             if (sectionVersionCmd != null) sectionVersionCmd.Transaction = transaction;
@@ -612,6 +663,7 @@ public class LodStore : SQLiteDBConnection
                 long version = versionSections ? NextSectionVersion() : 0;
                 for (int i = 0; i < snapshots.Count; i++)
                 {
+                    if (blobs[i] == null) continue;
                     LodSaveSnapshot snapshot = snapshots[i];
                     ExecuteUpsert(snapshot.Level, snapshot.SX, snapshot.SZ, blobs[i],
                         snapshot.ApplyToParent, version);
@@ -626,6 +678,8 @@ public class LodStore : SQLiteDBConnection
                 if (sectionVersionCmd != null) sectionVersionCmd.Transaction = null;
             }
         }
+
+        return errors;
     }
 
     void ExecuteUpsert(int level, int sx, int sz, byte[] data, bool applyToParent, long version)
@@ -648,6 +702,7 @@ public class LodStore : SQLiteDBConnection
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> blockIdByCode = new();
 
     SqliteCommand? loadOneCmd;
+    int loggedZstdUnavailable;
 
     /// <summary>Test hook invoked after releasing the DB lock and before deserializing a loaded blob.</summary>
     internal Action? BeforeLoadDeserialize;
@@ -691,8 +746,31 @@ public class LodStore : SQLiteDBConnection
 
         BeforeLoadDeserialize?.Invoke();
 
-        // Decompress off-lock so concurrent checkpoint writes and reads never stall behind Deflate.
-        LodSection? section = Deserialize(bytes, resolveBlockIds ? world : null);
+        // Decompress off-lock so concurrent checkpoint writes and reads never stall behind compression.
+        if (bytes.Length > 0 && bytes[0] == CurrentBlobFormatVersion && !LodZstdCodec.Available)
+        {
+            // Never treat codec unavailability as row corruption: preserve the cached v5 row.
+            if (Interlocked.Exchange(ref loggedZstdUnavailable, 1) == 0)
+            {
+                logger?.Warning(
+                    "[Landscapes] Native Zstd codec is unavailable; skipping cached format-5 sections without deleting them.");
+            }
+            return null;
+        }
+
+        LodSection? section;
+        try
+        {
+            section = Deserialize(bytes, resolveBlockIds ? world : null);
+        }
+        catch (OutOfMemoryException e)
+        {
+            // Never treat transient managed or native allocation failure as row corruption.
+            logger?.Warning(
+                "[Landscapes] Skipping cached section L{0} {1},{2} after allocation failure ({3}); keeping row on disk.",
+                level, sx, sz, e.Message);
+            return null;
+        }
         if (section != null)
             return Volatile.Read(ref openGeneration) == generation ? section : null;
 
@@ -1084,11 +1162,26 @@ public class LodStore : SQLiteDBConnection
         return count;
     }
 
-    /// <summary>Thread-safe: reads only the snapshot's private arrays, never live world state.</summary>
+    /// <summary>
+    /// Thread-safe: reads only the snapshot's private arrays, never live world state.
+    /// Writes self-contained SoA delta + native Zstd (format 5) by default, falling back to
+    /// format 4 when <c>VINTAGEHORIZONS_BLOB_FORMAT=4</c> is set, when native Zstd is
+    /// unavailable, or when a section cannot be represented losslessly in format 5.
+    /// </summary>
     public static byte[] Serialize(LodSaveSnapshot snap)
     {
+        if (!ShouldWriteV4() && SerializeV5(snap) is { } v5)
+            return v5;
+        return SerializeV4(snap);
+    }
+
+    /// <summary>Legacy Deflate format-4 serializer, retained for fallback, transcoding, and compatibility tests.</summary>
+    internal static byte[] SerializeV4(LodSaveSnapshot snap)
+    {
+        if (snap.PaletteCodes.Length > ushort.MaxValue)
+            throw new InvalidOperationException($"Section palette count {snap.PaletteCodes.Length} exceeds format-4 limit {ushort.MaxValue}.");
         using var ms = new MemoryStream();
-        ms.WriteByte(BlobFormatVersion);
+        ms.WriteByte(LegacyBlobFormatVersion);
 
         using (var deflate = new DeflateStream(ms, CompressionLevel.Fastest, leaveOpen: true))
         using (var w = new BinaryWriter(deflate, Encoding.UTF8))
@@ -1185,6 +1278,472 @@ public class LodStore : SQLiteDBConnection
     }
 
     /// <summary>
+    /// Encode a snapshot in self-contained format 5 (SoA column counts, width-adaptive palette
+    /// ids, zigzag delta-coded top heights and thicknesses, native Zstd level 3). Returns null
+    /// if the snapshot is ineligible for lossless v5 encoding or exceeds the 64 MiB v4/v5 cap,
+    /// in which case callers fall back to <see cref="SerializeV4"/>.
+    /// </summary>
+    internal static byte[]? SerializeV5(LodSaveSnapshot snap)
+    {
+        if (!LodZstdCodec.Available) return null;
+
+        int total = LodSection.GridSize * LodSection.GridSize;
+        int paletteCount = snap.PaletteCodes.Length;
+        if (paletteCount > ushort.MaxValue
+            || snap.PaletteColors.Length < paletteCount
+            || snap.PaletteFlags.Length < paletteCount
+            || snap.ColumnStart.Length < total + 1
+            || snap.Captured.Length < total)
+        {
+            return null;
+        }
+
+        int runTotal = 0;
+        int colCountBytes = 0;
+        for (int col = 0; col < total; col++)
+        {
+            if (snap.ColumnStart[col] != runTotal) return null;
+            int count = snap.RunCount(col);
+            if (count < 0 || count > MaxRunsPerColumn) return null;
+            runTotal += count;
+            colCountBytes += count < 255 ? 1 : 3;
+        }
+        if (snap.ColumnStart[total] != runTotal || snap.Runs.Length != runTotal) return null;
+        if (runTotal > 0 && paletteCount == 0) return null;
+
+        for (int i = 0; i < runTotal; i++)
+        {
+            if ((snap.Runs[i] >> 28) >= (ulong)(uint)paletteCount) return null;
+        }
+
+        long paletteBytes = sizeof(ushort);
+        for (int i = 0; i < paletteCount; i++)
+        {
+            int utf8Len = Encoding.UTF8.GetByteCount(snap.PaletteCodes[i]);
+            if (utf8Len > MaxBlockCodeBytes) return null;
+            paletteBytes += VarintByteLength((uint)utf8Len) + utf8Len + sizeof(int) + 1;
+        }
+
+        int variantCount = 0;
+        long variantBytes = sizeof(ushort);
+        for (int i = 0; i < snap.PaletteVariants.Length; i++)
+        {
+            if (snap.PaletteVariants[i] is not { } variant) continue;
+            if (i >= paletteCount) return null;
+            int utf8Len = Encoding.UTF8.GetByteCount(variant);
+            if (utf8Len <= 0 || utf8Len > MaxVariantBytes) return null;
+            variantCount++;
+            variantBytes += sizeof(ushort) + VarintByteLength((uint)utf8Len) + utf8Len;
+        }
+
+        int litCount = 0;
+        if (snap.BlockLight is { } light)
+        {
+            int lightLen = Math.Min(light.Length, total);
+            for (int col = 0; col < lightLen; col++)
+                if (light[col] != 0) litCount++;
+        }
+        long litBytes = sizeof(ushort) + litCount * 4L;
+
+        int capturedBytes = total / 8;
+        long bitmaskBytes = capturedBytes + 2L * LodSection.SnowStateObservedByteCount;
+
+        // Guarantee every written v5 section also fits inside a 0.5.3 client's 64 MiB v4 cap.
+        long projectedV4 = paletteBytes
+            + total * (long)sizeof(ushort)
+            + (long)runTotal * sizeof(ulong)
+            + bitmaskBytes
+            + variantBytes
+            + litBytes;
+        if (projectedV4 > MaxUnpackedSectionBytes) return null;
+
+        int paletteWidth = paletteCount <= 256 ? 1 : 2;
+        long topDeltaBytes = 0;
+        long thicknessBytes = 0;
+        int prevFirstTop = 0;
+        for (int col = 0; col < total; col++)
+        {
+            int start = snap.ColumnStart[col];
+            int end = snap.ColumnStart[col + 1];
+            int prevBottom = 0;
+            for (int r = start; r < end; r++)
+            {
+                ulong run = snap.Runs[r];
+                int yTop = LodSection.RunYTop(run);
+                int yBottom = LodSection.RunYBottom(run);
+                int deltaTop = r == start ? yTop - prevFirstTop : yTop - prevBottom;
+                if (r == start) prevFirstTop = yTop;
+                prevBottom = yBottom;
+                topDeltaBytes += VarintByteLength(ZigZagEncode(deltaTop));
+                thicknessBytes += VarintByteLength(ZigZagEncode(yTop - yBottom));
+            }
+        }
+
+        long v5Unpacked = paletteBytes
+            + colCountBytes
+            + (long)runTotal * paletteWidth
+            + sizeof(uint)
+            + topDeltaBytes
+            + thicknessBytes
+            + bitmaskBytes
+            + variantBytes
+            + litBytes;
+        if (v5Unpacked <= 0 || v5Unpacked > MaxUnpackedSectionBytes) return null;
+
+        int payloadLen = (int)v5Unpacked;
+        byte[] scratch = LodZstdCodec.RentEncodeScratch(payloadLen);
+        Span<byte> buf = scratch.AsSpan(0, payloadLen);
+        int pos = 0;
+
+        // 1. Palette
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.Slice(pos, sizeof(ushort)), (ushort)paletteCount);
+        pos += sizeof(ushort);
+        for (int i = 0; i < paletteCount; i++)
+        {
+            string code = snap.PaletteCodes[i];
+            int utf8Len = Encoding.UTF8.GetByteCount(code);
+            WriteVarint(buf, ref pos, (uint)utf8Len);
+            if (utf8Len > 0)
+            {
+                Encoding.UTF8.GetBytes(code, buf.Slice(pos, utf8Len));
+                pos += utf8Len;
+            }
+            BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(pos, sizeof(int)), snap.PaletteColors[i]);
+            pos += sizeof(int);
+            buf[pos++] = snap.PaletteFlags[i];
+        }
+
+        // 2. Column run counts (1 byte for 0..254, 0xFF + uint16 LE for 255..4096)
+        for (int col = 0; col < total; col++)
+        {
+            int count = snap.RunCount(col);
+            if (count < 255)
+            {
+                buf[pos++] = (byte)count;
+            }
+            else
+            {
+                buf[pos++] = 255;
+                BinaryPrimitives.WriteUInt16LittleEndian(buf.Slice(pos, sizeof(ushort)), (ushort)count);
+                pos += sizeof(ushort);
+            }
+        }
+
+        // 3. SoA run streams: paletteIds | uint32 topDeltaBytes | topDelta | thickness
+        int palOff = pos;
+        int topLenOff = palOff + runTotal * paletteWidth;
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.Slice(topLenOff, sizeof(uint)), (uint)topDeltaBytes);
+        int topOff = topLenOff + sizeof(uint);
+        int thickOff = topOff + (int)topDeltaBytes;
+
+        prevFirstTop = 0;
+        for (int col = 0; col < total; col++)
+        {
+            int start = snap.ColumnStart[col];
+            int end = snap.ColumnStart[col + 1];
+            int prevBottom = 0;
+            for (int r = start; r < end; r++)
+            {
+                ulong run = snap.Runs[r];
+                int palId = (int)(run >> 28);
+                if (paletteWidth == 1)
+                {
+                    buf[palOff++] = (byte)palId;
+                }
+                else
+                {
+                    BinaryPrimitives.WriteUInt16LittleEndian(buf.Slice(palOff, sizeof(ushort)), (ushort)palId);
+                    palOff += sizeof(ushort);
+                }
+
+                int yTop = LodSection.RunYTop(run);
+                int yBottom = LodSection.RunYBottom(run);
+                int deltaTop = r == start ? yTop - prevFirstTop : yTop - prevBottom;
+                if (r == start) prevFirstTop = yTop;
+                prevBottom = yBottom;
+
+                WriteVarint(buf, ref topOff, ZigZagEncode(deltaTop));
+                WriteVarint(buf, ref thickOff, ZigZagEncode(yTop - yBottom));
+            }
+        }
+        pos = thickOff;
+
+        // 4. Bitmasks (captured, snowStateObserved, snowCovered)
+        Span<byte> capturedSpan = buf.Slice(pos, capturedBytes);
+        capturedSpan.Clear();
+        for (int i = 0; i < total; i++)
+        {
+            if (snap.Captured[i]) capturedSpan[i >> 3] |= (byte)(1 << (i & 7));
+        }
+        pos += capturedBytes;
+
+        Span<byte> snowObservedSpan = buf.Slice(pos, LodSection.SnowStateObservedByteCount);
+        snowObservedSpan.Clear();
+        int obsWords = Math.Min(snap.SnowStateObservedBits.Length, LodSection.SnowStateObservedWordCount);
+        for (int i = 0; i < obsWords; i++)
+        {
+            BinaryPrimitives.WriteUInt64LittleEndian(
+                snowObservedSpan.Slice(i * sizeof(ulong), sizeof(ulong)),
+                snap.SnowStateObservedBits[i]);
+        }
+        pos += LodSection.SnowStateObservedByteCount;
+
+        Span<byte> snowCoveredSpan = buf.Slice(pos, LodSection.SnowStateObservedByteCount);
+        snowCoveredSpan.Clear();
+        int covWords = Math.Min(snap.SnowCoveredBits.Length, LodSection.SnowStateObservedWordCount);
+        for (int i = 0; i < covWords; i++)
+        {
+            BinaryPrimitives.WriteUInt64LittleEndian(
+                snowCoveredSpan.Slice(i * sizeof(ulong), sizeof(ulong)),
+                snap.SnowCoveredBits[i]);
+        }
+        pos += LodSection.SnowStateObservedByteCount;
+
+        // 5. Palette variants
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.Slice(pos, sizeof(ushort)), (ushort)variantCount);
+        pos += sizeof(ushort);
+        for (int i = 0; i < snap.PaletteVariants.Length; i++)
+        {
+            if (snap.PaletteVariants[i] is not { } variant) continue;
+            BinaryPrimitives.WriteUInt16LittleEndian(buf.Slice(pos, sizeof(ushort)), (ushort)i);
+            pos += sizeof(ushort);
+            int utf8Len = Encoding.UTF8.GetByteCount(variant);
+            WriteVarint(buf, ref pos, (uint)utf8Len);
+            if (utf8Len > 0)
+            {
+                Encoding.UTF8.GetBytes(variant, buf.Slice(pos, utf8Len));
+                pos += utf8Len;
+            }
+        }
+
+        // 6. Block light
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.Slice(pos, sizeof(ushort)), (ushort)litCount);
+        pos += sizeof(ushort);
+        if (litCount > 0 && snap.BlockLight is { } blockLight)
+        {
+            int lightLen = Math.Min(blockLight.Length, total);
+            for (int col = 0; col < lightLen; col++)
+            {
+                ushort value = blockLight[col];
+                if (value == 0) continue;
+                BinaryPrimitives.WriteUInt16LittleEndian(buf.Slice(pos, sizeof(ushort)), (ushort)col);
+                pos += sizeof(ushort);
+                BinaryPrimitives.WriteUInt16LittleEndian(buf.Slice(pos, sizeof(ushort)), value);
+                pos += sizeof(ushort);
+            }
+        }
+
+        if (pos != payloadLen) return null;
+        byte[]? v5 = LodZstdCodec.TryCompressV5Blob(buf);
+        // Enforce the exact same decompression-ratio limit on write that DeserializeV5Core
+        // enforces on read, so a highly repetitive section never writes a row its own reader refuses.
+        if (v5 == null || ExceedsDecompressionRatio(payloadLen, v5.Length - V5HeaderBytes))
+            return null;
+        return v5;
+    }
+
+    static bool ExceedsDecompressionRatio(long unpackedBytes, int compressedFrameBytes) =>
+        unpackedBytes > (long)compressedFrameBytes * MaxDecompressionRatio + DecompressionRatioAllowanceBytes;
+
+    /// <summary>
+    /// Validate limits shared by both the format-4 and format-5 readers before committing a row
+    /// in <see cref="SaveBatch"/>, so an invalid snapshot can neither overwrite a readable row
+    /// nor abort the rest of a checkpoint batch.
+    /// </summary>
+    internal static bool TryValidateReadableLimits(LodSaveSnapshot snap, out string? reason)
+    {
+        reason = null;
+        int total = LodSection.GridSize * LodSection.GridSize;
+        int paletteCount = snap.PaletteCodes.Length;
+        if (paletteCount > ushort.MaxValue)
+        {
+            reason = $"palette count {paletteCount} exceeds {ushort.MaxValue}";
+            return false;
+        }
+        if (snap.PaletteColors.Length < paletteCount
+            || snap.PaletteFlags.Length < paletteCount
+            || snap.ColumnStart.Length < total + 1
+            || snap.Captured.Length < total)
+        {
+            reason = "snapshot arrays are truncated";
+            return false;
+        }
+
+        long paletteBytes = sizeof(ushort);
+        for (int i = 0; i < paletteCount; i++)
+        {
+            int utf8Len = Encoding.UTF8.GetByteCount(snap.PaletteCodes[i]);
+            if (utf8Len > MaxBlockCodeBytes)
+            {
+                reason = $"palette code {i} ({utf8Len} bytes) exceeds {MaxBlockCodeBytes}";
+                return false;
+            }
+            paletteBytes += VarintByteLength((uint)utf8Len) + utf8Len + sizeof(int) + 1;
+        }
+
+        int runTotal = 0;
+        for (int col = 0; col < total; col++)
+        {
+            int count = snap.RunCount(col);
+            if (count < 0 || count > MaxRunsPerColumn)
+            {
+                reason = $"column {col} run count {count} outside 0..{MaxRunsPerColumn}";
+                return false;
+            }
+            runTotal += count;
+        }
+        if (snap.Runs.Length != runTotal)
+        {
+            reason = "run array length disagrees with column counts";
+            return false;
+        }
+
+        long variantBytes = sizeof(ushort);
+        for (int i = 0; i < snap.PaletteVariants.Length; i++)
+        {
+            if (snap.PaletteVariants[i] is not { } variant) continue;
+            if (i >= paletteCount)
+            {
+                reason = $"variant index {i} outside palette size {paletteCount}";
+                return false;
+            }
+            int utf8Len = Encoding.UTF8.GetByteCount(variant);
+            if (utf8Len <= 0 || utf8Len > MaxVariantBytes)
+            {
+                reason = $"variant {i} ({utf8Len} bytes) outside 1..{MaxVariantBytes}";
+                return false;
+            }
+            variantBytes += sizeof(ushort) + VarintByteLength((uint)utf8Len) + utf8Len;
+        }
+
+        int litCount = 0;
+        if (snap.BlockLight is { } light)
+        {
+            int lightLen = Math.Min(light.Length, total);
+            for (int col = 0; col < lightLen; col++)
+                if (light[col] != 0) litCount++;
+        }
+        long litBytes = sizeof(ushort) + litCount * 4L;
+        long bitmaskBytes = (total / 8) + 2L * LodSection.SnowStateObservedByteCount;
+        long projectedV4 = paletteBytes
+            + total * (long)sizeof(ushort)
+            + (long)runTotal * sizeof(ulong)
+            + bitmaskBytes
+            + variantBytes
+            + litBytes;
+        if (projectedV4 > MaxUnpackedSectionBytes)
+        {
+            reason = $"unpacked section size {projectedV4} exceeds {MaxUnpackedSectionBytes}";
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Transcode a format-5 blob into a format-4 blob without touching the block registry.
+    /// Used by the server-assist reader thread when serving 0.5.3 clients that only understand
+    /// format 4. Returns null if the input is not a valid format-5 blob.
+    /// </summary>
+    public static byte[]? TranscodeV5ToV4(byte[] v5Blob)
+    {
+        if (v5Blob == null || v5Blob.Length < V5HeaderBytes || v5Blob[0] != CurrentBlobFormatVersion)
+            return null;
+
+        LodSection? section = DeserializeV5Core(v5Blob, world: null, store: null);
+        if (section == null) return null;
+
+        int count = section.Palette.Count;
+        string[] codes = section.PendingPaletteCodes ?? Array.Empty<string>();
+        if (codes.Length != count) return null;
+
+        var colors = new int[count];
+        var flags = new byte[count];
+        string?[] variants = Array.Empty<string?>();
+        for (int i = 0; i < count; i++)
+        {
+            LodPaletteEntry e = section.Palette[i];
+            colors[i] = e.Color;
+            flags[i] = e.Flags;
+            if (e.Variant != null)
+            {
+                if (variants.Length == 0) variants = new string?[count];
+                variants[i] = e.Variant;
+            }
+        }
+
+        var snap = new LodSaveSnapshot
+        {
+            PaletteCodes = codes,
+            PaletteColors = colors,
+            PaletteFlags = flags,
+            PaletteVariants = variants,
+            Runs = section.Runs,
+            ColumnStart = section.ColumnStart,
+            Captured = section.Captured,
+            SnowStateObservedBits = section.SnowStateObservedBits,
+            SnowCoveredBits = section.SnowCoveredBits,
+            BlockLight = section.BlockLight,
+        };
+        return SerializeV4(snap);
+    }
+
+    static uint ZigZagEncode(int value) => (uint)((value << 1) ^ (value >> 31));
+
+    static int ZigZagDecode(uint value) => (int)(value >> 1) ^ -(int)(value & 1u);
+
+    static int VarintByteLength(uint value)
+    {
+        int len = 1;
+        while (value >= 0x80u)
+        {
+            value >>= 7;
+            len++;
+        }
+        return len;
+    }
+
+    static void WriteVarint(Span<byte> dst, ref int pos, uint value)
+    {
+        while (value >= 0x80u)
+        {
+            dst[pos++] = (byte)(value | 0x80u);
+            value >>= 7;
+        }
+        dst[pos++] = (byte)value;
+    }
+
+    static bool TryReadCanonicalVarint(ReadOnlySpan<byte> src, ref int pos, int maxBytes, out uint value)
+    {
+        value = 0;
+        int shift = 0;
+        for (int i = 0; i < maxBytes; i++)
+        {
+            if (pos >= src.Length) return false;
+            byte b = src[pos++];
+            if (i == 4 && (b & 0xF0) != 0) return false;
+            value |= (uint)(b & 0x7F) << shift;
+            if ((b & 0x80) == 0)
+            {
+                return i == 0 || b != 0;
+            }
+            shift += 7;
+        }
+        return false;
+    }
+
+    static bool TryReadCanonicalZigZag3(ReadOnlySpan<byte> src, ref int pos, out int value)
+    {
+        if (!TryReadCanonicalVarint(src, ref pos, maxBytes: 3, out uint raw))
+        {
+            value = 0;
+            return false;
+        }
+        value = ZigZagDecode(raw);
+        return true;
+    }
+
+    /// <summary>
     /// What one section may unpack to. Real sections come to a few MB at most (a busy level-0
     /// section holds well under a million runs); these bounds only refuse a blob that claims
     /// more, as one crafted by a hostile server would (pre-release review S4). Before them the
@@ -1205,7 +1764,276 @@ public class LodStore : SQLiteDBConnection
     /// <param name="world">Null to defer block-id resolution to the main thread.</param>
     LodSection? Deserialize(byte[] blob, IWorldAccessor? world)
     {
-        if (blob.Length < 2 || blob[0] != BlobFormatVersion) return null;
+        if (blob == null || blob.Length < 2) return null;
+        return blob[0] switch
+        {
+            LegacyBlobFormatVersion => DeserializeV4(blob, world),
+            CurrentBlobFormatVersion => DeserializeV5Core(blob, world, this),
+            _ => null,
+        };
+    }
+
+    static LodSection? DeserializeV5Core(byte[] blob, IWorldAccessor? world, LodStore? store)
+    {
+        if (blob.Length < V5HeaderBytes || blob[0] != CurrentBlobFormatVersion) return null;
+
+        uint uncompressedLenU = BinaryPrimitives.ReadUInt32LittleEndian(blob.AsSpan(1, sizeof(uint)));
+        if (uncompressedLenU == 0 || uncompressedLenU > MaxUnpackedSectionBytes) return null;
+
+        ReadOnlySpan<byte> frame = blob.AsSpan(V5HeaderBytes);
+        if (ExceedsDecompressionRatio(uncompressedLenU, frame.Length)) return null;
+        if (!LodZstdCodec.TryPeekFrameContentSize(frame, out ulong frameSize)
+            || frameSize != uncompressedLenU)
+            return null;
+
+        int payloadLen = (int)uncompressedLenU;
+        byte[] scratch = LodZstdCodec.RentDecodeScratch(payloadLen);
+        Span<byte> payloadBuf = scratch.AsSpan(0, payloadLen);
+        if (!LodZstdCodec.TryDecompressExact(frame, payloadBuf)) return null;
+
+        try
+        {
+            ReadOnlySpan<byte> payload = payloadBuf;
+            int pos = 0;
+
+            if (pos + sizeof(ushort) > payload.Length) return null;
+            int paletteCount = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, sizeof(ushort)));
+            pos += sizeof(ushort);
+
+            var section = new LodSection();
+            string[]? deferredCodes = world == null ? new string[paletteCount] : null;
+            long projectedV4 = sizeof(ushort);
+
+            for (int i = 0; i < paletteCount; i++)
+            {
+                if (!TryReadCanonicalVarint(payload, ref pos, maxBytes: 5, out uint codeBytesU)
+                    || codeBytesU > MaxBlockCodeBytes)
+                    return null;
+
+                int codeBytes = (int)codeBytesU;
+                if (codeBytes > payload.Length - pos - (sizeof(int) + 1)) return null;
+
+                string code = codeBytes == 0
+                    ? ""
+                    : StrictUtf8.GetString(payload.Slice(pos, codeBytes));
+                pos += codeBytes;
+
+                int color = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(pos, sizeof(int)));
+                pos += sizeof(int);
+                byte flags = payload[pos++];
+                projectedV4 += VarintByteLength(codeBytesU) + codeBytes + sizeof(int) + 1;
+
+                int blockId = 0;
+                if (deferredCodes != null)
+                {
+                    deferredCodes[i] = code;
+                }
+                else if (code.Length > 0 && store != null && !store.blockIdByCode.TryGetValue(code, out blockId))
+                {
+                    blockId = store.LookUpBlockId(code, RegistryLookup(world!));
+                }
+
+                section.Palette.Add(new LodPaletteEntry { BlockId = blockId, Color = color, Flags = flags });
+                if (deferredCodes == null) store?.Reclassify(section, section.Palette.Count - 1, blockId);
+            }
+
+            section.PendingPaletteCodes = deferredCodes;
+
+            int total = LodSection.GridSize * LodSection.GridSize;
+            int runTotal = 0;
+            for (int col = 0; col < total; col++)
+            {
+                if (pos >= payload.Length) return null;
+                int count = payload[pos++];
+                if (count == 255)
+                {
+                    if (pos + sizeof(ushort) > payload.Length) return null;
+                    count = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, sizeof(ushort)));
+                    pos += sizeof(ushort);
+                    if (count < 255 || count > MaxRunsPerColumn) return null;
+                }
+                else if (count > MaxRunsPerColumn)
+                {
+                    return null;
+                }
+
+                section.ColumnStart[col] = runTotal;
+                runTotal += count;
+            }
+            section.ColumnStart[total] = runTotal;
+
+            if (runTotal > 0 && paletteCount == 0) return null;
+
+            int paletteWidth = paletteCount <= 256 ? 1 : 2;
+            int capturedByteCount = total / 8;
+            long fixedTailMin = sizeof(uint)
+                + capturedByteCount
+                + 2L * LodSection.SnowStateObservedByteCount
+                + 2L * sizeof(ushort);
+            long minRunBytes = (long)runTotal * (paletteWidth + 2L);
+            if (minRunBytes + fixedTailMin > payload.Length - pos) return null;
+
+            projectedV4 += total * (long)sizeof(ushort)
+                + (long)runTotal * sizeof(ulong)
+                + capturedByteCount
+                + 2L * LodSection.SnowStateObservedByteCount
+                + 2L * sizeof(ushort);
+            if ((long)runTotal * sizeof(ulong) > MaxUnpackedSectionBytes
+                || projectedV4 > MaxUnpackedSectionBytes)
+                return null;
+
+            int paletteStreamBytes = runTotal * paletteWidth;
+            ReadOnlySpan<byte> paletteSpan = payload.Slice(pos, paletteStreamBytes);
+            pos += paletteStreamBytes;
+
+            uint topDeltaBytesU = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(pos, sizeof(uint)));
+            pos += sizeof(uint);
+            long minAfterTopDelta = (long)runTotal
+                + capturedByteCount
+                + 2L * LodSection.SnowStateObservedByteCount
+                + 2L * sizeof(ushort);
+            if (topDeltaBytesU < (uint)runTotal
+                || (long)topDeltaBytesU + minAfterTopDelta > payload.Length - pos)
+                return null;
+
+            ReadOnlySpan<byte> topDeltaSpan = payload.Slice(pos, (int)topDeltaBytesU);
+            pos += (int)topDeltaBytesU;
+
+            ulong[] runs = runTotal == 0 ? Array.Empty<ulong>() : new ulong[runTotal];
+            int topPos = 0;
+            int prevFirstTop = 0;
+            for (int col = 0; col < total; col++)
+            {
+                int start = section.ColumnStart[col];
+                int end = section.ColumnStart[col + 1];
+                int prevBottom = 0;
+                for (int r = start; r < end; r++)
+                {
+                    int palId = paletteWidth == 1
+                        ? paletteSpan[r]
+                        : BinaryPrimitives.ReadUInt16LittleEndian(paletteSpan.Slice(r * sizeof(ushort), sizeof(ushort)));
+                    if (palId >= paletteCount) return null;
+
+                    if (!TryReadCanonicalZigZag3(topDeltaSpan, ref topPos, out int deltaTop)) return null;
+                    if (!TryReadCanonicalZigZag3(payload, ref pos, out int thickness)) return null;
+
+                    int yTop = r == start ? prevFirstTop + deltaTop : prevBottom + deltaTop;
+                    if ((uint)yTop > MaxRunHeight) return null;
+                    int yBottom = yTop - thickness;
+                    if ((uint)yBottom > MaxRunHeight) return null;
+
+                    if (r == start) prevFirstTop = yTop;
+                    prevBottom = yBottom;
+                    runs[r] = LodSection.PackRun(palId, yTop, yBottom);
+                }
+            }
+            if (topPos != topDeltaSpan.Length) return null;
+            section.Runs = runs;
+
+            if (pos + capturedByteCount + 2 * LodSection.SnowStateObservedByteCount + 2 * sizeof(ushort) > payload.Length)
+                return null;
+
+            ReadOnlySpan<byte> capturedBits = payload.Slice(pos, capturedByteCount);
+            pos += capturedByteCount;
+            for (int i = 0; i < total; i++)
+            {
+                if ((capturedBits[i >> 3] & (1 << (i & 7))) != 0)
+                {
+                    section.Captured[i] = true;
+                    section.CapturedColumns++;
+                }
+            }
+
+            ReadOnlySpan<byte> snowObservedBits = payload.Slice(pos, LodSection.SnowStateObservedByteCount);
+            pos += LodSection.SnowStateObservedByteCount;
+            for (int i = 0; i < LodSection.SnowStateObservedWordCount; i++)
+            {
+                section.SnowStateObservedBits[i] = BinaryPrimitives.ReadUInt64LittleEndian(
+                    snowObservedBits.Slice(i * sizeof(ulong), sizeof(ulong)));
+            }
+
+            ReadOnlySpan<byte> snowCoveredBits = payload.Slice(pos, LodSection.SnowStateObservedByteCount);
+            pos += LodSection.SnowStateObservedByteCount;
+            for (int i = 0; i < LodSection.SnowStateObservedWordCount; i++)
+            {
+                section.SnowCoveredBits[i] = BinaryPrimitives.ReadUInt64LittleEndian(
+                    snowCoveredBits.Slice(i * sizeof(ulong), sizeof(ulong)));
+            }
+
+            int variants = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, sizeof(ushort)));
+            pos += sizeof(ushort);
+            if (variants > paletteCount) return null;
+            if (variants > 0)
+            {
+                var seenVariants = new HashSet<int>(variants);
+                for (int i = 0; i < variants; i++)
+                {
+                    if (pos + sizeof(ushort) > payload.Length) return null;
+                    int index = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, sizeof(ushort)));
+                    pos += sizeof(ushort);
+                    if (index >= paletteCount || !seenVariants.Add(index)) return null;
+
+                    if (!TryReadCanonicalVarint(payload, ref pos, maxBytes: 5, out uint variantBytesU)
+                        || variantBytesU == 0 || variantBytesU > MaxVariantBytes)
+                        return null;
+
+                    int variantBytes = (int)variantBytesU;
+                    if (variantBytes > payload.Length - pos) return null;
+                    string variant = StrictUtf8.GetString(payload.Slice(pos, variantBytes));
+                    pos += variantBytes;
+                    projectedV4 += sizeof(ushort) + VarintByteLength(variantBytesU) + variantBytes;
+
+                    LodPaletteEntry e = section.Palette[index];
+                    e.Variant = variant;
+                    section.Palette[index] = e;
+                    if (deferredCodes == null) store?.Reclassify(section, index, e.BlockId);
+                }
+            }
+
+            if (pos + sizeof(ushort) > payload.Length) return null;
+            int lit = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, sizeof(ushort)));
+            pos += sizeof(ushort);
+            if (lit > total || (long)lit * 4 > payload.Length - pos) return null;
+            projectedV4 += lit * 4L;
+            if (projectedV4 > MaxUnpackedSectionBytes) return null;
+
+            if (lit > 0)
+            {
+                Span<ulong> seenCols = stackalloc ulong[total / 64];
+                seenCols.Clear();
+                var light = new ushort[total];
+                for (int i = 0; i < lit; i++)
+                {
+                    int col = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, sizeof(ushort)));
+                    pos += sizeof(ushort);
+                    ushort value = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, sizeof(ushort)));
+                    pos += sizeof(ushort);
+                    if (col >= total) return null;
+                    ulong bit = 1UL << (col & 63);
+                    if ((seenCols[col >> 6] & bit) != 0) return null;
+                    seenCols[col >> 6] |= bit;
+                    light[col] = value;
+                }
+                section.BlockLight = light;
+            }
+
+            // Optional trailing bytes within uncompressedLen are tolerated up to a bounded ceiling
+            // for forward-compatible tails while rejecting zero-padded decompression bombs.
+            if (payload.Length - pos > MaxToleratedTrailingBytes) return null;
+            return section;
+        }
+        catch (DecoderFallbackException)
+        {
+            // StrictUtf8 throws on malformed UTF-8 in palette codes or variants.
+            // Let runtime resource failures (such as OutOfMemoryException) propagate so
+            // callers never mistake allocation failure for on-disk corruption.
+            return null;
+        }
+    }
+
+    LodSection? DeserializeV4(byte[] blob, IWorldAccessor? world)
+    {
+        if (blob.Length < 2 || blob[0] != LegacyBlobFormatVersion) return null;
 
         try
         {

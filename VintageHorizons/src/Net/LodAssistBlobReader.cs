@@ -6,11 +6,13 @@ using Vintagestory.API.Common;
 namespace VintageHorizons.Net;
 
 internal readonly record struct LodAssistBlobReadRequest(
-    string PlayerUid, long Session, long Key, long RequestedAtMilliseconds);
+    string PlayerUid, long Session, long Key, long RequestedAtMilliseconds,
+    int MaxBlobFormat = LodStore.CurrentBlobFormatVersion);
 
 internal readonly record struct LodAssistBlobReadResult(
     string PlayerUid, long Session, long Key, byte[] Blob, bool ReadFailed,
-    long ElapsedTicks, long AllocatedBytes, long RequestedAtMilliseconds, long Version = 0);
+    long ElapsedTicks, long AllocatedBytes, long RequestedAtMilliseconds,
+    long Version = 0, bool TerminalRefusal = false);
 
 /// <summary>
 /// A request for a versioned span of level-0 sections (see <see cref="LodSectionSyncLedger"/>).
@@ -58,6 +60,7 @@ internal sealed class LodAssistBlobReader : IDisposable
     int disposed;
     long resultBytes;
     long activeRequestedAtMilliseconds;
+    int loggedZstdUnavailable;
 
     public LodAssistBlobReader(string path, ILogger logger, bool trackAllocations)
     {
@@ -179,6 +182,7 @@ internal sealed class LodAssistBlobReader : IDisposable
         byte[] blob = Array.Empty<byte>();
         long version = 0;
         bool failed = false;
+        bool terminalRefusal = false;
 
         try
         {
@@ -186,11 +190,13 @@ internal sealed class LodAssistBlobReader : IDisposable
             read.Parameters["@detail"].Value = LodWorld.KeyLevel(request.Key);
             read.Parameters["@sx"].Value = LodWorld.KeySx(request.Key);
             read.Parameters["@sz"].Value = LodWorld.KeySz(request.Key);
-            using SqliteDataReader row = read.ExecuteReader();
-            if (row.Read())
+            using (SqliteDataReader row = read.ExecuteReader())
             {
-                blob = row.GetValue(0) as byte[] ?? Array.Empty<byte>();
-                if (versioned) version = row.GetInt64(1);
+                if (row.Read())
+                {
+                    blob = row.GetValue(0) as byte[] ?? Array.Empty<byte>();
+                    if (versioned) version = row.GetInt64(1);
+                }
             }
         }
         catch (Exception e)
@@ -214,6 +220,60 @@ internal sealed class LodAssistBlobReader : IDisposable
             connection = null;
         }
 
+        // Transcode after closing the SQLite reader and before accounting resultBytes so
+        // older 0.5.3 clients receive format-4 blobs without holding a read transaction.
+        if (!failed && blob.Length > 0
+            && blob[0] == LodStore.CurrentBlobFormatVersion
+            && request.MaxBlobFormat < LodStore.CurrentBlobFormatVersion)
+        {
+            if (!LodZstdCodec.Available)
+            {
+                // Distinct from confirmed row corruption: the codec is unavailable on this server.
+                blob = Array.Empty<byte>();
+                failed = true;
+                Interlocked.Increment(ref ReadErrors);
+                if (Interlocked.Exchange(ref loggedZstdUnavailable, 1) == 0)
+                {
+                    try
+                    {
+                        logger.Warning("Could not transcode a format-5 LOD section for a legacy client: native Zstd is unavailable.");
+                    }
+                    catch { }
+                }
+            }
+            else
+            {
+                try
+                {
+                    byte[]? transcoded = LodStore.TranscodeV5ToV4(blob);
+                    if (transcoded != null)
+                    {
+                        blob = transcoded;
+                    }
+                    else
+                    {
+                        blob = Array.Empty<byte>();
+                        terminalRefusal = true;
+                    }
+                }
+                catch (Exception e)
+                {
+                    // Unexpected runtime error (e.g. allocation failure): settle the request
+                    // without killing the background reader thread.
+                    blob = Array.Empty<byte>();
+                    failed = true;
+                    int errors = Interlocked.Increment(ref ReadErrors);
+                    try
+                    {
+                        FirstReadError ??= e.ToString();
+                        if (errors == 1)
+                            logger.Warning("Could not transcode a format-5 LOD section: {0}", e.Message);
+                    }
+                    catch { }
+                }
+            }
+        }
+
         long elapsed = Stopwatch.GetTimestamp() - started;
         long allocated = allocationStart < 0
             ? -1
@@ -221,7 +281,7 @@ internal sealed class LodAssistBlobReader : IDisposable
         Interlocked.Add(ref resultBytes, blob.LongLength);
         results.Enqueue(new LodAssistBlobReadResult(
             request.PlayerUid, request.Session, request.Key, blob, failed,
-            elapsed, allocated, request.RequestedAtMilliseconds, version));
+            elapsed, allocated, request.RequestedAtMilliseconds, version, terminalRefusal));
     }
 
     /// <summary>

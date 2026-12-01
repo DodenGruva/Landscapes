@@ -44,10 +44,12 @@ public static class WireFormatChecks
         // Section sync (terrain-change plan Phase B) appended 3-5 here, 9 on the welcome, 5-7 on
         // the manifest and 4 on the section. An older peer reads none of them.
         // 0.5.1 appended 6, the import-status generation; an older server ignores it.
+        // 0.5.4 appended 7, the max section blob format the client understands; older clients send 0 (format 4).
         c.SeqEq(new[]
         {
             "1:Protocol:Int32", "2:ModVersion:String", "3:SectionSync:Int32",
             "4:SyncGeneration:String", "5:SyncVersion:Int64", "6:ImportStatus:Int32",
+            "7:MaxBlobFormat:Int32",
         }, Layout(typeof(AssistHello)), "AssistHello field numbers");
         c.SeqEq(new[]
         {
@@ -404,6 +406,22 @@ public static class WireFormatChecks
             "import status flags, pace and totals survive");
         c.True(import.PendingByBand.SequenceEqual(new[] { 5, 0, 1200, 7 }),
             "the per-band counts survive in order, zero bands included");
+
+        // 0.5.4's max blob format negotiation: older clients send 0 (treated as format 4).
+        c.Eq(0, Roundtrip(new AssistHello { Protocol = 1 }).MaxBlobFormat,
+            "an older client's hello advertises 0 for MaxBlobFormat");
+        c.Eq(0, Reshape<PreSyncHello, AssistHello>(new PreSyncHello { Protocol = 1, ModVersion = "0.5.3" }).MaxBlobFormat,
+            "a 0.5.3-shaped hello decodes MaxBlobFormat as 0");
+        c.Eq(LodStore.CurrentBlobFormatVersion,
+            Roundtrip(new AssistHello { MaxBlobFormat = LodStore.CurrentBlobFormatVersion }).MaxBlobFormat,
+            "a 0.5.4 client's MaxBlobFormat survives the wire");
+        c.Eq((int)LodStore.LegacyBlobFormatVersion, LodAssistServerSystem.EffectiveMaxBlobFormat(0),
+            "server normalizes missing MaxBlobFormat (0) to format 4");
+        c.Eq((int)LodStore.LegacyBlobFormatVersion, LodAssistServerSystem.EffectiveMaxBlobFormat(4),
+            "server keeps explicit format 4 as format 4");
+        c.Eq((int)LodStore.CurrentBlobFormatVersion,
+            LodAssistServerSystem.EffectiveMaxBlobFormat(LodStore.CurrentBlobFormatVersion),
+            "server honors format 5 from 0.5.4+ clients");
     }
 
     static T Roundtrip<T>(T value)

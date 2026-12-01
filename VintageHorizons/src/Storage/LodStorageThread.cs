@@ -522,28 +522,42 @@ public class LodStorageThread : IDisposable
             return;
         }
 
-        bool succeeded = false;
-        string? error = null;
+        string?[]? rowErrors = null;
+        bool batchCommitted = false;
+        string? batchError = null;
         try
         {
-            store.SaveBatch(batch);
-            Interlocked.Add(ref SectionsWritten, batch.Count);
-            succeeded = true;
+            rowErrors = store.SaveBatch(batch);
+            batchCommitted = true;
 
-            foreach (LodSaveSnapshot snapshot in batch) PublishMipInterruptionMarker(snapshot);
+            for (int i = 0; i < batch.Count; i++)
+            {
+                if (rowErrors[i] == null)
+                {
+                    Interlocked.Increment(ref SectionsWritten);
+                    PublishMipInterruptionMarker(batch[i]);
+                }
+                else
+                {
+                    Interlocked.Increment(ref SaveErrors);
+                    try { FirstSaveError ??= rowErrors[i]; } catch { /* never let diagnostics kill the thread */ }
+                }
+            }
         }
         catch (Exception e)
         {
-            error = e.ToString();
+            batchError = e.ToString();
             Interlocked.Add(ref SaveErrors, batch.Count);
-            try { FirstSaveError ??= error; } catch { /* never let diagnostics kill the thread */ }
+            try { FirstSaveError ??= batchError; } catch { /* never let diagnostics kill the thread */ }
         }
         finally
         {
-            foreach (LodSaveSnapshot snapshot in batch)
+            for (int i = 0; i < batch.Count; i++)
             {
+                bool itemSucceeded = batchCommitted && rowErrors != null && rowErrors[i] == null;
+                string? itemError = itemSucceeded ? null : (batchError ?? rowErrors?[i] ?? "save failed");
                 saveCompletions.Enqueue(new LodSaveCompletion(
-                    snapshot.Key, snapshot.Revision, succeeded, error));
+                    batch[i].Key, batch[i].Revision, itemSucceeded, itemError));
             }
             Interlocked.Add(ref saveOutstanding, -batch.Count);
         }

@@ -166,6 +166,13 @@ public class AssistHello
 
     /// <summary><see cref="LodAssist.ImportStatusVersion"/>, or 0 from a client that shows no import status.</summary>
     [ProtoMember(6)] public int ImportStatus;
+
+    /// <summary>
+    /// Highest <see cref="LodStore"/> section blob format this client understands, or 0 (meaning 4)
+    /// from clients before 0.5.4. When lower than a stored row's format, the server reader transcodes
+    /// on its background thread so older clients keep receiving readable format-4 blobs.
+    /// </summary>
+    [ProtoMember(7)] public int MaxBlobFormat;
 }
 
 /// <summary>

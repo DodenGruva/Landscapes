@@ -638,8 +638,9 @@ public static class PlantDetailChecks
         c.True(new LodStore(null!).DeserializeForeign(without, null) != null,
             "a section with no fruit tree reads back");
 
-        // A row from before variants ends after its snow tails: this one, less its two-byte count.
-        LodSection? older = new LodStore(null!).DeserializeForeign(WithoutLastTwoBytes(without), null);
+        // A row from before variants ends after its snow tails: this format-4 row, less its two-byte count.
+        byte[] withoutV4 = LodStore.SerializeV4(snapshot);
+        LodSection? older = new LodStore(null!).DeserializeForeign(WithoutLastTwoBytes(withoutV4), null);
         c.True(older != null && older.Palette.All(e => e.Variant == null),
             "a row written before variants reads back as a section with none");
 

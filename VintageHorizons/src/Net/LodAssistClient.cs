@@ -219,6 +219,7 @@ public sealed class LodAssistClient
                 SyncGeneration = sync?.Generation ?? "",
                 SyncVersion = sync?.Version ?? LodAssistSync.NoRecord,
                 ImportStatus = LodAssist.ImportStatusVersion,
+                MaxBlobFormat = LodStore.SupportedMaxBlobFormat,
             });
         }
         catch (Exception e)

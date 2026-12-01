@@ -32,6 +32,11 @@ public static class StoreChecks
         LoadSectionUnlocksDuringDeserializeAndGuardsCorruptDelete(c);
         PurgeKeepsMatchingData(c);
         ColumnFingerprintsSurviveAReopen(c);
+        FormatV5RoundTripAndEdgeCases(c);
+        FormatV5HostileBlobsAreRejected(c);
+        AssistBlobReaderTranscodesV5ForLegacyClients(c);
+        CodecUnavailablePreservesRowsAndFallsBackToV4(c);
+        ZstdScratchReuseIsBoundedOnOutliers(c);
     }
 
     /// <summary>
@@ -203,7 +208,7 @@ public static class StoreChecks
     {
         LodSection section = Fixtures.SolidSection();
         section.SetSnowStateObserved(0, observed: true);
-        byte[] current = LodStore.Serialize(Fixtures.Snapshot(section));
+        byte[] current = LodStore.SerializeV4(Fixtures.Snapshot(section));
 
         byte[] payload;
         using (var input = new MemoryStream(current, 1, current.Length - 1))
@@ -1232,5 +1237,852 @@ public static class StoreChecks
         LodSection? back = new LodStore(null!).DeserializeForeign(blob, null);
         c.True(back != null, "the blob deserializes");
         return back!;
+    }
+
+    static void FormatV5RoundTripAndEdgeCases(Check c)
+    {
+        c.True(LodZstdCodec.Available, "Vintage Story's bundled native libzstd loads and passes self-test");
+
+        // Default Serialize emits v5; ForceV4ForTest falls back to v4.
+        LodSection basic = Fixtures.SolidSection();
+        byte[] v5Basic = LodStore.Serialize(Fixtures.Snapshot(basic));
+        c.Eq(LodStore.CurrentBlobFormatVersion, v5Basic[0], "default Serialize emits format 5");
+
+        try
+        {
+            LodStore.ForceV4ForTest = true;
+            byte[] forcedV4 = LodStore.Serialize(Fixtures.Snapshot(basic));
+            c.Eq(LodStore.LegacyBlobFormatVersion, forcedV4[0], "v4 override emits format 4");
+        }
+        finally
+        {
+            LodStore.ForceV4ForTest = false;
+        }
+
+        var store = new LodStore(null!);
+
+        // 1. Empty section (0 palette, 0 runs, 0 captured).
+        var empty = new LodSection();
+        byte[] emptyBlob = LodStore.Serialize(Fixtures.Snapshot(empty, codes: Array.Empty<string>()));
+        c.Eq(LodStore.CurrentBlobFormatVersion, emptyBlob[0], "empty section serializes as format 5");
+        LodSection? emptyBack = store.DeserializeForeign(emptyBlob, null);
+        c.True(emptyBack != null && emptyBack.Palette.Count == 0 && emptyBack.Runs.Length == 0
+            && emptyBack.CapturedColumns == 0, "empty section round-trips cleanly in format 5");
+
+        // 2. Boundary palette sizes: 256 (1-byte palette ids) and 257 (2-byte palette ids),
+        //    plus sparse empty columns, extreme heights, inverted run (yBottom > yTop),
+        //    254 / 255 / 256 / 4096 runs in a column, variants, snow masks, and block light.
+        foreach (int palSize in new[] { 256, 257 })
+        {
+            var sec = new LodSection();
+            var codes = new string[palSize];
+            for (int i = 0; i < palSize; i++)
+            {
+                sec.FindOrAddPaletteEntry(blockId: i + 1, color: unchecked((int)(0xFF000000u | (uint)(i * 997))),
+                    flags: (byte)(i & 0x7F));
+                codes[i] = i == 0 ? "" : $"game:block-{i}";
+            }
+
+            // Col 0: single run with max height 16383..0
+            sec.SetColumn(0, new[] { LodSection.PackRun(palSize - 1, 16383, 0) });
+            // Col 1: left empty to test prevFirstTop predictor across empty columns
+            // Col 2: inverted run (yBottom > yTop) + zero-height run
+            sec.SetColumn(2, new[]
+            {
+                LodSection.PackRun(0, 5, 16380),
+                LodSection.PackRun(palSize - 1, 0, 0),
+            });
+            // Col 3: 254 runs (1-byte count boundary)
+            sec.SetColumn(3, MakeColumnRuns(254, palSize));
+            // Col 4: 255 runs (escape byte 255 + uint16 255 boundary)
+            sec.SetColumn(4, MakeColumnRuns(255, palSize));
+            // Col 5: 4096 runs (MaxRunsPerColumn)
+            sec.SetColumn(5, MakeColumnRuns(LodStore.MaxRunsPerColumn, palSize));
+            // Last col: normal run
+            sec.SetColumn(Fixtures.Total - 1, new[] { LodSection.PackRun(palSize / 2, 120, 64) });
+
+            sec.SetSnowStateObserved(0, true);
+            sec.SetSnowCovered(0, true);
+            sec.SetSnowStateObserved(Fixtures.Total - 1, true);
+            sec.SetSnowCovered(Fixtures.Total - 1, false);
+
+            var light = new ushort[Fixtures.Total];
+            light[0] = 0x1234;
+            light[42] = 0xBEEF;
+            light[Fixtures.Total - 1] = 0xFFFF;
+            sec.BlockLight = light;
+
+            LodSaveSnapshot snap = Fixtures.Snapshot(sec, codes: codes);
+            snap.PaletteVariants = new string?[palSize];
+            snap.PaletteVariants[1] = "pinkapple:flowering";
+            snap.PaletteVariants[palSize - 1] = "cherry:ripe";
+
+            byte[] v5 = LodStore.Serialize(snap);
+            c.Eq(LodStore.CurrentBlobFormatVersion, v5[0], $"palSize={palSize} serializes as v5");
+
+            LodSection? back = store.DeserializeForeign(v5, null);
+            AssertSectionMatchesSnapshot(c, snap, back, $"v5 round-trip palSize={palSize}");
+
+            // TranscodeV5ToV4 must yield a valid v4 blob with identical decoded content.
+            byte[]? v4 = LodStore.TranscodeV5ToV4(v5);
+            c.True(v4 != null && v4.Length > 2 && v4[0] == LodStore.LegacyBlobFormatVersion,
+                $"TranscodeV5ToV4 produces format-4 blob for palSize={palSize}");
+            if (v4 != null)
+            {
+                LodSection? backFromV4 = store.DeserializeForeign(v4, null);
+                AssertSectionMatchesSnapshot(c, snap, backFromV4, $"transcoded v4 palSize={palSize}");
+            }
+        }
+
+        // 3. Out-of-range paletteId in a run falls back to v4 so nothing is lost.
+        var badPalSec = new LodSection();
+        badPalSec.FindOrAddPaletteEntry(blockId: 1, color: 0x00112233, flags: 0);
+        badPalSec.SetColumn(0, new[] { LodSection.PackRun(5, 80, 60) });
+        LodSaveSnapshot badPalSnap = Fixtures.Snapshot(badPalSec, codes: new[] { "game:rock-granite" });
+        c.Eq(null, LodStore.SerializeV5(badPalSnap),
+            "SerializeV5 declines a snapshot whose run references paletteId >= paletteCount");
+        byte[] fallbackBlob = LodStore.Serialize(badPalSnap);
+        c.Eq(LodStore.LegacyBlobFormatVersion, fallbackBlob[0],
+            "Serialize falls back to format 4 when a run has an out-of-range paletteId");
+        LodSection? fallbackBack = store.DeserializeForeign(fallbackBlob, null);
+        c.True(fallbackBack != null && fallbackBack.Runs.Length == 1
+            && LodSection.RunPaletteId(fallbackBack.Runs[0]) == 5,
+            "the format-4 fallback preserves the out-of-range paletteId losslessly");
+
+        // 4. TranscodeV5ToV4 rejects non-v5 inputs.
+        c.Eq(null, LodStore.TranscodeV5ToV4(Array.Empty<byte>()), "TranscodeV5ToV4 rejects empty input");
+        c.Eq(null, LodStore.TranscodeV5ToV4(LodStore.SerializeV4(Fixtures.Snapshot(basic))),
+            "TranscodeV5ToV4 rejects format-4 input");
+
+        // 5. Forward-compatible trailing bytes inside uncompressedLength are tolerated.
+        byte[] v5WithTail = AppendBytesToV5Payload(v5Basic, new byte[] { 0x01, 0x02, 0x03, 0x04 });
+        LodSection? backTail = store.DeserializeForeign(v5WithTail, null);
+        c.True(backTail != null && backTail.CapturedColumns == Fixtures.Total,
+            "v5 tolerates optional append-compatible trailing bytes inside uncompressedLength");
+
+        // 6. Mixed v4 and v5 rows coexist in the same SQLite database, and a highly repetitive
+        //    4096x128 section that exceeds v5's decompression-ratio limit falls back to v4 and
+        //    reloads cleanly through LoadSection instead of being deleted on read.
+        var rep = new LodSection();
+        rep.FindOrAddPaletteEntry(blockId: 1, color: 0x00112233, flags: 0);
+        rep.FindOrAddPaletteEntry(blockId: 2, color: 0x00445566, flags: 0);
+        var repCol = new ulong[128];
+        for (int i = 0; i < 128; i++)
+            repCol[i] = LodSection.PackRun(i & 1, 256 - i * 2, 255 - i * 2);
+        for (int col = 0; col < Fixtures.Total; col++)
+            rep.SetColumn(col, repCol);
+        LodSaveSnapshot repSnap = Fixtures.Snapshot(rep, codes: new[] { "game:rock-granite", "game:rock-basalt" });
+        c.Eq(null, LodStore.SerializeV5(repSnap),
+            "SerializeV5 declines a hyper-repetitive 4096x128 section whose ratio exceeds the reader limit");
+        byte[] repBlob = LodStore.Serialize(repSnap);
+        c.Eq(LodStore.LegacyBlobFormatVersion, repBlob[0],
+            "Serialize falls back to format 4 when a section exceeds the v5 decompression-ratio limit");
+
+        string dir = Path.Combine(Path.GetTempPath(), "vh-mixed-v4v5-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string dbPath = Path.Combine(dir, "mixed.db");
+            using var db = new LodStore(new CaptureLogger());
+            c.True(db.Open(dbPath), "mixed v4/v5 store opens");
+            LodSaveSnapshot snapA = Fixtures.Snapshot(basic, codes: new[] { "game:rock-granite" });
+            db.SaveBlob(0, 0, 0, LodStore.SerializeV4(snapA), applyToParent: false);
+            db.SaveBlob(0, 1, 0, LodStore.Serialize(snapA), applyToParent: false);
+            db.SaveBlob(0, 2, 0, repBlob, applyToParent: false);
+
+            LodSection? loadedV4 = db.LoadSection(0, 0, 0, null!, resolveBlockIds: false);
+            LodSection? loadedV5 = db.LoadSection(0, 1, 0, null!, resolveBlockIds: false);
+            LodSection? loadedRep = db.LoadSection(0, 2, 0, null!, resolveBlockIds: false);
+            c.True(loadedV4 != null && loadedV5 != null, "both v4 and v5 rows load from the same SQLite DB");
+            c.SeqEq(loadedV4!.Runs, loadedV5!.Runs, "v4 and v5 rows decode to identical runs");
+            c.True(loadedRep != null && loadedRep.Runs.SequenceEqual(rep.Runs),
+                "hyper-repetitive 4096x128 fallback row reloads cleanly through LoadSection without deletion");
+
+            // 7. SaveBatch and LodStorageThread validate shared reader limits per section:
+            //    unreadable snapshots neither overwrite a readable row nor abort valid siblings,
+            //    and the storage worker only reports Succeeded=true for rows that actually committed.
+            LodSaveSnapshot goodPrev = Fixtures.Snapshot(basic, codes: new[] { "game:rock-granite" });
+            goodPrev.SX = 10;
+            db.SaveBatch(new[] { goodPrev });
+
+            LodSaveSnapshot badCode = Fixtures.Snapshot(basic, codes: new[] { new string('a', LodStore.MaxBlockCodeBytes + 1) });
+            badCode.SX = 10; badCode.Revision = 101;
+            LodSaveSnapshot badEmptyVar = Fixtures.Snapshot(basic, codes: new[] { "game:rock-granite" });
+            badEmptyVar.SX = 11; badEmptyVar.Revision = 102;
+            badEmptyVar.PaletteVariants = new string?[] { "" };
+            LodSaveSnapshot badLongVar = Fixtures.Snapshot(basic, codes: new[] { "game:rock-granite" });
+            badLongVar.SX = 12; badLongVar.Revision = 103;
+            badLongVar.PaletteVariants = new string?[] { new string('v', LodStore.MaxVariantBytes + 1) };
+            LodSaveSnapshot goodSibling = Fixtures.Snapshot(basic, codes: new[] { "game:rock-granite" });
+            goodSibling.SX = 13; goodSibling.Revision = 104;
+
+            using (var worker = new LodStorageThread(db))
+            {
+                c.True(worker.Enqueue(badCode), "badCode enqueues on storage worker");
+                c.True(worker.Enqueue(badEmptyVar), "badEmptyVar enqueues on storage worker");
+                c.True(worker.Enqueue(badLongVar), "badLongVar enqueues on storage worker");
+                c.True(worker.Enqueue(goodSibling), "goodSibling enqueues on storage worker");
+                worker.CommitPendingSaves();
+
+                var acks = new Dictionary<long, LodSaveCompletion>();
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                while (acks.Count < 4 && sw.ElapsedMilliseconds < 5000)
+                {
+                    while (worker.TryTakeSaveCompletion(out LodSaveCompletion comp))
+                        acks[comp.Key] = comp;
+                    if (acks.Count < 4) Thread.Sleep(1);
+                }
+                c.Eq(4, acks.Count, "storage worker publishes one completion per snapshot in the mixed batch");
+                c.True(acks.TryGetValue(badCode.Key, out var ackBadCode) && !ackBadCode.Succeeded && !string.IsNullOrEmpty(ackBadCode.Error),
+                    "skipped oversized-code snapshot is acknowledged as failed so its dirty revision is retained");
+                c.True(acks.TryGetValue(badEmptyVar.Key, out var ackEmptyVar) && !ackEmptyVar.Succeeded && !string.IsNullOrEmpty(ackEmptyVar.Error),
+                    "skipped empty-variant snapshot is acknowledged as failed");
+                c.True(acks.TryGetValue(badLongVar.Key, out var ackLongVar) && !ackLongVar.Succeeded && !string.IsNullOrEmpty(ackLongVar.Error),
+                    "skipped oversized-variant snapshot is acknowledged as failed");
+                c.True(acks.TryGetValue(goodSibling.Key, out var ackGood) && ackGood.Succeeded && ackGood.Error == null && ackGood.Revision == 104,
+                    "valid sibling in the mixed batch is acknowledged as durably saved");
+                c.Eq(1, worker.SectionsWritten, "SectionsWritten counts only the committed sibling");
+                c.Eq(3, worker.SaveErrors, "SaveErrors counts the three skipped unreadable snapshots");
+            }
+
+            LodSection? keptPrev = db.LoadSection(0, 10, 0, null!, resolveBlockIds: false);
+            c.True(keptPrev != null && keptPrev.Runs.SequenceEqual(basic.Runs),
+                "an invalid snapshot in SaveBatch does not overwrite a readable row on disk");
+            c.Eq(null, db.LoadSection(0, 11, 0, null!, resolveBlockIds: false),
+                "empty-variant snapshot is skipped rather than written unreadable");
+            c.Eq(null, db.LoadSection(0, 12, 0, null!, resolveBlockIds: false),
+                "oversized-variant snapshot is skipped rather than written unreadable");
+            LodSection? savedSibling = db.LoadSection(0, 13, 0, null!, resolveBlockIds: false);
+            c.True(savedSibling != null && savedSibling.Runs.SequenceEqual(basic.Runs),
+                "valid siblings in the same SaveBatch still commit cleanly");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { /* temp dir */ }
+        }
+    }
+
+    static ulong[] MakeColumnRuns(int count, int palSize)
+    {
+        var runs = new ulong[count];
+        for (int i = 0; i < count; i++)
+        {
+            int yTop = Math.Min(16383, (count - i) * 3);
+            int yBottom = Math.Max(0, yTop - 2);
+            runs[i] = LodSection.PackRun(i % palSize, yTop, yBottom);
+        }
+        return runs;
+    }
+
+    static void AssertSectionMatchesSnapshot(Check c, LodSaveSnapshot expected, LodSection? actual, string label)
+    {
+        c.True(actual != null, $"{label}: deserialized non-null");
+        if (actual == null) return;
+        c.Eq(expected.PaletteCodes.Length, actual.Palette.Count, $"{label}: palette count");
+        c.SeqEq(expected.PaletteCodes, actual.PendingPaletteCodes ?? Array.Empty<string>(), $"{label}: palette codes");
+        for (int i = 0; i < expected.PaletteCodes.Length; i++)
+        {
+            c.Eq(expected.PaletteColors[i], actual.Palette[i].Color, $"{label}: color {i}");
+            c.Eq(expected.PaletteFlags[i], actual.Palette[i].Flags, $"{label}: flags {i}");
+            string? expectedVar = i < expected.PaletteVariants.Length ? expected.PaletteVariants[i] : null;
+            c.Eq(expectedVar, actual.Palette[i].Variant, $"{label}: variant {i}");
+        }
+        c.SeqEq(expected.ColumnStart, actual.ColumnStart, $"{label}: column offsets");
+        c.SeqEq(expected.Runs, actual.Runs, $"{label}: exact 64-bit runs");
+        c.SeqEq(expected.Captured, actual.Captured, $"{label}: captured mask");
+        c.SeqEq(expected.SnowStateObservedBits, actual.SnowStateObservedBits, $"{label}: snow observed");
+        c.SeqEq(expected.SnowCoveredBits, actual.SnowCoveredBits, $"{label}: snow covered");
+        if (expected.BlockLight == null)
+            c.True(actual.BlockLight == null, $"{label}: null block light");
+        else
+            c.SeqEq(expected.BlockLight, actual.BlockLight ?? Array.Empty<ushort>(), $"{label}: block light");
+    }
+
+    static byte[] AppendBytesToV5Payload(byte[] v5Blob, byte[] extra)
+    {
+        uint origLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(v5Blob.AsSpan(1, 4));
+        var combined = new byte[origLen + extra.Length];
+        bool ok = LodZstdCodec.TryDecompressExact(v5Blob.AsSpan(5), combined.AsSpan(0, (int)origLen));
+        if (!ok) throw new InvalidOperationException("failed to decompress v5 blob in test helper");
+        extra.CopyTo(combined, (int)origLen);
+        return LodZstdCodec.TryCompressV5Blob(combined)!;
+    }
+
+    static byte[] WrapV5Payload(byte[] payload, uint? headerLengthOverride = null)
+    {
+        byte[]? frame = LodZstdCodec.TryCompressRaw(payload);
+        if (frame == null) throw new InvalidOperationException("TryCompressRaw failed in test helper");
+        var blob = new byte[5 + frame.Length];
+        blob[0] = LodStore.CurrentBlobFormatVersion;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(
+            blob.AsSpan(1, 4), headerLengthOverride ?? (uint)payload.Length);
+        frame.CopyTo(blob, 5);
+        return blob;
+    }
+
+    static byte[] BuildMinimalV5Payload(Action<MemoryStream> writeAfterColumnCounts,
+        int paletteCount = 1, Action<MemoryStream>? writeColumnCounts = null)
+    {
+        using var ms = new MemoryStream();
+        using var w = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true);
+        w.Write((ushort)paletteCount);
+        for (int i = 0; i < paletteCount; i++)
+        {
+            w.Write($"game:p{i}");
+            w.Write(0x00112233);
+            w.Write((byte)0);
+        }
+        w.Flush();
+        if (writeColumnCounts != null)
+        {
+            writeColumnCounts(ms);
+        }
+        else
+        {
+            ms.Write(new byte[Fixtures.Total]);
+        }
+        writeAfterColumnCounts(ms);
+        return ms.ToArray();
+    }
+
+    static void FormatV5HostileBlobsAreRejected(Check c)
+    {
+        var store = new LodStore(null!);
+        LodSection basic = Fixtures.SolidSection();
+        byte[] validV5 = LodStore.Serialize(Fixtures.Snapshot(basic));
+
+        // 1. Header / frame-level hostility
+        c.Eq(null, store.DeserializeForeign(new byte[] { 5, 1, 0, 0 }, null), "v5 header < 5 bytes rejected");
+        c.Eq(null, store.DeserializeForeign(new byte[] { 5, 0, 0, 0, 0, 0x28, 0xB5, 0x2F, 0xFD }, null),
+            "v5 header claiming 0 bytes rejected");
+
+        byte[] overCap = (byte[])validV5.Clone();
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(
+            overCap.AsSpan(1, 4), (uint)(LodStore.MaxUnpackedSectionBytes + 1));
+        c.Eq(null, store.DeserializeForeign(overCap, null), "v5 header > 64 MiB rejected");
+
+        // Forged 64 MiB header over a tiny frame must reject BEFORE allocating a 64 MiB buffer.
+        byte[] forged64M = WrapV5Payload(new byte[32], headerLengthOverride: (uint)LodStore.MaxUnpackedSectionBytes);
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        c.Eq(null, store.DeserializeForeign(forged64M, null), "v5 header != Zstd frame size rejected");
+        c.True(GC.GetAllocatedBytesForCurrentThread() - allocBefore < 64 * 1024,
+            "forged 64 MiB header allocates nothing before rejecting on frame content size mismatch");
+
+        // Skippable frame (magic 0x184D2A50, size 4, 4 payload bytes)
+        byte[] skippable = new byte[] { 5, 4, 0, 0, 0, 0x50, 0x2A, 0x4D, 0x18, 4, 0, 0, 0, 1, 2, 3, 4 };
+        c.Eq(null, store.DeserializeForeign(skippable, null), "v5 skippable Zstd frame rejected");
+
+        // Multi-frame Zstd blob (two frames concatenated summing to header length)
+        byte[] frameA = LodZstdCodec.TryCompressRaw(new byte[32])!;
+        byte[] frameB = LodZstdCodec.TryCompressRaw(new byte[32])!;
+        byte[] multiSum = new byte[5 + frameA.Length + frameB.Length];
+        multiSum[0] = 5;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(multiSum.AsSpan(1, 4), 64u);
+        frameA.CopyTo(multiSum, 5);
+        frameB.CopyTo(multiSum, 5 + frameA.Length);
+        c.Eq(null, store.DeserializeForeign(multiSum, null), "v5 multi-frame (sum == header) rejected");
+
+        // Multi-frame Zstd blob (frame 1 == header, extra non-empty frame 2 appended)
+        byte[] multiExtra = new byte[validV5.Length + frameB.Length];
+        validV5.CopyTo(multiExtra, 0);
+        frameB.CopyTo(multiExtra, validV5.Length);
+        c.Eq(null, store.DeserializeForeign(multiExtra, null), "v5 multi-frame with trailing frame rejected");
+
+        // Appended skippable frame after a valid Zstd frame (ChatGPT Round-1 catch)
+        byte[] skippableTail = new byte[] { 0x50, 0x2A, 0x4D, 0x18, 4, 0, 0, 0, 1, 2, 3, 4 };
+        byte[] withSkippableTail = new byte[validV5.Length + skippableTail.Length];
+        validV5.CopyTo(withSkippableTail, 0);
+        skippableTail.CopyTo(withSkippableTail, validV5.Length);
+        c.Eq(null, store.DeserializeForeign(withSkippableTail, null),
+            "v5 valid frame with appended skippable frame rejected");
+
+        // Appended empty 0-byte Zstd frame after a valid Zstd frame
+        byte[] emptyFrame = LodZstdCodec.TryCompressRaw(ReadOnlySpan<byte>.Empty)!;
+        byte[] withEmptyFrameTail = new byte[validV5.Length + emptyFrame.Length];
+        validV5.CopyTo(withEmptyFrameTail, 0);
+        emptyFrame.CopyTo(withEmptyFrameTail, validV5.Length);
+        c.Eq(null, store.DeserializeForeign(withEmptyFrameTail, null),
+            "v5 valid frame with appended empty Zstd frame rejected");
+
+        // Single trailing garbage byte after a valid Zstd frame
+        byte[] withGarbageTail = new byte[validV5.Length + 1];
+        validV5.CopyTo(withGarbageTail, 0);
+        withGarbageTail[^1] = 0x42;
+        c.Eq(null, store.DeserializeForeign(withGarbageTail, null),
+            "v5 valid frame with trailing garbage byte rejected");
+
+        // Real Zstd zero-bomb (tiny compressed frame declaring 64 MiB of zeros) must reject BEFORE allocating.
+        byte[] zeroBombPayload = new byte[LodStore.MaxUnpackedSectionBytes];
+        byte[] zeroBombBlob = WrapV5Payload(zeroBombPayload);
+        allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        c.Eq(null, store.DeserializeForeign(zeroBombBlob, null),
+            "v5 real Zstd 64 MiB zero-bomb rejected");
+        c.True(GC.GetAllocatedBytesForCurrentThread() - allocBefore < 64 * 1024,
+            "v5 real Zstd 64 MiB zero-bomb allocates nothing before rejecting on ratio ceiling");
+
+        // Trailing forward-compatible padding past MaxToleratedTrailingBytes (4 KiB) is rejected
+        byte[] overPadded = AppendBytesToV5Payload(validV5, new byte[LodStore.MaxToleratedTrailingBytes + 1]);
+        c.Eq(null, store.DeserializeForeign(overPadded, null),
+            "v5 payload with > 4 KiB trailing padding rejected");
+
+        // Truncated Zstd frame
+        c.Eq(null, store.DeserializeForeign(validV5[..^4], null), "v5 truncated Zstd frame rejected");
+
+        // 2. Payload-level hostility: 16.7M claimed runs must reject before allocating ulong[16.7M]
+        byte[] bomb16M = WrapV5Payload(BuildMinimalV5Payload(
+            writeColumnCounts: ms =>
+            {
+                using var w = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true);
+                for (int i = 0; i < Fixtures.Total; i++)
+                {
+                    w.Write((byte)255);
+                    w.Write((ushort)LodStore.MaxRunsPerColumn);
+                }
+            },
+            writeAfterColumnCounts: ms => ms.Write(new byte[32])));
+        allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        c.Eq(null, store.DeserializeForeign(bomb16M, null), "v5 16.7M run-count bomb rejected");
+        c.True(GC.GetAllocatedBytesForCurrentThread() - allocBefore < 4L * 1024 * 1024,
+            "v5 16.7M run-count bomb rejected without allocating run array");
+
+        // Non-canonical column count escape (255 followed by 10 < 255)
+        byte[] nonCanonCount = WrapV5Payload(BuildMinimalV5Payload(
+            writeColumnCounts: ms =>
+            {
+                ms.WriteByte(255);
+                ms.WriteByte(10);
+                ms.WriteByte(0);
+                ms.Write(new byte[Fixtures.Total - 1]);
+            },
+            writeAfterColumnCounts: ms => ms.Write(new byte[4 + 512 * 3 + 4])));
+        c.Eq(null, store.DeserializeForeign(nonCanonCount, null), "v5 non-canonical column count escape rejected");
+
+        // runTotal > 0 with paletteCount == 0
+        byte[] noPalette = WrapV5Payload(BuildMinimalV5Payload(
+            paletteCount: 0,
+            writeColumnCounts: ms =>
+            {
+                ms.WriteByte(1);
+                ms.Write(new byte[Fixtures.Total - 1]);
+            },
+            writeAfterColumnCounts: ms =>
+            {
+                ms.WriteByte(0); // palId
+                ms.Write(new byte[] { 1, 0, 0, 0 }); // topDeltaBytes=1
+                ms.WriteByte(0); // topDelta
+                ms.WriteByte(0); // thickness
+                ms.Write(new byte[512 * 3 + 4]);
+            }));
+        c.Eq(null, store.DeserializeForeign(noPalette, null), "v5 runs with empty palette rejected");
+
+        // Helper for 1-run payloads with custom palId, topDelta bytes, thickness bytes, and tail
+        byte[] OneRunV5(byte palId, byte[] topBytes, byte[] thickBytes, Action<MemoryStream>? writeTail = null) =>
+            WrapV5Payload(BuildMinimalV5Payload(
+                paletteCount: 1,
+                writeColumnCounts: ms =>
+                {
+                    ms.WriteByte(1);
+                    ms.Write(new byte[Fixtures.Total - 1]);
+                },
+                writeAfterColumnCounts: ms =>
+                {
+                    ms.WriteByte(palId);
+                    Span<byte> len4 = stackalloc byte[4];
+                    System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(len4, (uint)topBytes.Length);
+                    ms.Write(len4);
+                    ms.Write(topBytes);
+                    ms.Write(thickBytes);
+                    ms.Write(new byte[512 * 3]); // bitmasks
+                    if (writeTail != null) writeTail(ms);
+                    else ms.Write(new byte[4]); // 0 variants, 0 lit
+                }));
+
+        // Sanity check that the helper produces a valid v5 blob when given clean values
+        c.True(store.DeserializeForeign(OneRunV5(0, new byte[] { 20 }, new byte[] { 10 }), null) != null,
+            "OneRunV5 helper produces a valid baseline v5 blob");
+
+        // Out-of-range paletteId (1 when paletteCount == 1)
+        c.Eq(null, store.DeserializeForeign(OneRunV5(1, new byte[] { 20 }, new byte[] { 10 }), null),
+            "v5 out-of-range paletteId rejected");
+
+        // 4-byte varint in topDelta and thickness
+        c.Eq(null, store.DeserializeForeign(OneRunV5(0, new byte[] { 0x80, 0x80, 0x80, 0x01 }, new byte[] { 10 }), null),
+            "v5 4-byte varint in topDelta rejected");
+        c.Eq(null, store.DeserializeForeign(OneRunV5(0, new byte[] { 20 }, new byte[] { 0x80, 0x80, 0x80, 0x01 }), null),
+            "v5 4-byte varint in thickness rejected");
+
+        // Non-canonical overlong varint (0x80, 0x00) in topDelta and thickness
+        c.Eq(null, store.DeserializeForeign(OneRunV5(0, new byte[] { 0x80, 0x00 }, new byte[] { 10 }), null),
+            "v5 non-canonical overlong varint in topDelta rejected");
+        c.Eq(null, store.DeserializeForeign(OneRunV5(0, new byte[] { 20 }, new byte[] { 0x80, 0x00 }), null),
+            "v5 non-canonical overlong varint in thickness rejected");
+
+        // Extra unconsumed byte inside topDeltaSpan
+        c.Eq(null, store.DeserializeForeign(OneRunV5(0, new byte[] { 20, 0 }, new byte[] { 10 }), null),
+            "v5 unconsumed bytes in topDelta stream rejected");
+
+        // Height out of range: yTop = -1 (zigzag 1) and yTop = 16384 (zigzag 32768 = 0x80, 0x80, 0x02)
+        c.Eq(null, store.DeserializeForeign(OneRunV5(0, new byte[] { 1 }, new byte[] { 0 }), null),
+            "v5 negative yTop rejected");
+        c.Eq(null, store.DeserializeForeign(OneRunV5(0, new byte[] { 0x80, 0x80, 0x02 }, new byte[] { 0 }), null),
+            "v5 yTop > 16383 rejected");
+
+        // yBottom out of range: yTop = 0, thickness = 1 (zigzag 2) => yBottom = -1
+        c.Eq(null, store.DeserializeForeign(OneRunV5(0, new byte[] { 0 }, new byte[] { 2 }), null),
+            "v5 negative yBottom rejected");
+
+        // Duplicate variant index and out-of-range variant index
+        byte[] dupVariant = WrapV5Payload(BuildMinimalV5Payload(
+            paletteCount: 2,
+            writeAfterColumnCounts: ms =>
+            {
+                using var w = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true);
+                w.Write(0u); // topDeltaBytes = 0
+                w.Write(new byte[512 * 3]);
+                w.Write((ushort)2); // 2 variants, both on index 0
+                w.Write((ushort)0); w.Write("a:b");
+                w.Write((ushort)0); w.Write("c:d");
+                w.Write((ushort)0); // 0 lit
+            }));
+        c.Eq(null, store.DeserializeForeign(dupVariant, null), "v5 duplicate variant index rejected");
+
+        byte[] badVariantIndex = WrapV5Payload(BuildMinimalV5Payload(
+            paletteCount: 1,
+            writeAfterColumnCounts: ms =>
+            {
+                using var w = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true);
+                w.Write(0u);
+                w.Write(new byte[512 * 3]);
+                w.Write((ushort)1);
+                w.Write((ushort)1); w.Write("a:b"); // index 1 >= paletteCount 1
+                w.Write((ushort)0);
+            }));
+        c.Eq(null, store.DeserializeForeign(badVariantIndex, null), "v5 out-of-range variant index rejected");
+
+        // Duplicate block-light column and out-of-range block-light column
+        byte[] dupLit = WrapV5Payload(BuildMinimalV5Payload(
+            paletteCount: 1,
+            writeAfterColumnCounts: ms =>
+            {
+                using var w = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true);
+                w.Write(0u);
+                w.Write(new byte[512 * 3]);
+                w.Write((ushort)0); // 0 variants
+                w.Write((ushort)2);
+                w.Write((ushort)5); w.Write((ushort)100);
+                w.Write((ushort)5); w.Write((ushort)200);
+            }));
+        c.Eq(null, store.DeserializeForeign(dupLit, null), "v5 duplicate block-light column rejected");
+
+        byte[] badLitCol = WrapV5Payload(BuildMinimalV5Payload(
+            paletteCount: 1,
+            writeAfterColumnCounts: ms =>
+            {
+                using var w = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true);
+                w.Write(0u);
+                w.Write(new byte[512 * 3]);
+                w.Write((ushort)0);
+                w.Write((ushort)1);
+                w.Write((ushort)Fixtures.Total); w.Write((ushort)100);
+            }));
+        c.Eq(null, store.DeserializeForeign(badLitCol, null), "v5 out-of-range block-light column rejected");
+
+        // Declared topDeltaBytes leaving insufficient bytes for thickness + fixed tail rejects before run alloc
+        byte[] oversizedTopLen = WrapV5Payload(BuildMinimalV5Payload(
+            paletteCount: 1,
+            writeColumnCounts: ms =>
+            {
+                ms.WriteByte(10);
+                ms.Write(new byte[Fixtures.Total - 1]);
+            },
+            writeAfterColumnCounts: ms =>
+            {
+                ms.Write(new byte[10]); // paletteIds
+                Span<byte> len4 = stackalloc byte[4];
+                // Claim topDeltaBytes consumes almost everything, leaving fewer bytes than thickness + fixed tail
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(len4, 1540u);
+                ms.Write(len4);
+                ms.Write(new byte[1550]);
+            }));
+        c.Eq(null, store.DeserializeForeign(oversizedTopLen, null),
+            "v5 topDeltaBytes leaving insufficient bytes for thickness and tail rejected");
+
+        // Malformed UTF-8 in palette code and variant must be rejected (never expanded into U+FFFD)
+        byte[] badUtf8Code = WrapV5Payload(new Func<byte[]>(() =>
+        {
+            using var ms = new MemoryStream();
+            ms.Write(new byte[] { 1, 0 }); // paletteCount = 1
+            ms.WriteByte(2); // codeBytes = 2
+            ms.Write(new byte[] { 0xFF, 0xFE }); // invalid UTF-8
+            ms.Write(new byte[5]); // color + flags
+            ms.Write(new byte[Fixtures.Total]);
+            ms.Write(new byte[4 + 512 * 3 + 4]);
+            return ms.ToArray();
+        })());
+        c.Eq(null, store.DeserializeForeign(badUtf8Code, null), "v5 invalid UTF-8 in palette code rejected");
+
+        byte[] badUtf8Variant = WrapV5Payload(BuildMinimalV5Payload(
+            paletteCount: 1,
+            writeAfterColumnCounts: ms =>
+            {
+                ms.Write(new byte[4 + 512 * 3]); // topDeltaBytes=0 + bitmasks
+                ms.Write(new byte[] { 1, 0 }); // variantCount = 1
+                ms.Write(new byte[] { 0, 0 }); // index = 0
+                ms.WriteByte(2); // len = 2
+                ms.Write(new byte[] { 0xFF, 0xFE }); // invalid UTF-8
+                ms.Write(new byte[] { 0, 0 }); // litCount = 0
+            }));
+        c.Eq(null, store.DeserializeForeign(badUtf8Variant, null), "v5 invalid UTF-8 in palette variant rejected");
+
+        // SerializeV4 refuses > ushort.MaxValue palette entries rather than silently wrapping to 0
+        var hugePalSnap = new LodSaveSnapshot
+        {
+            PaletteCodes = new string[ushort.MaxValue + 1],
+            PaletteColors = new int[ushort.MaxValue + 1],
+            PaletteFlags = new byte[ushort.MaxValue + 1],
+        };
+        c.Throws<InvalidOperationException>(() => LodStore.SerializeV4(hugePalSnap),
+            "SerializeV4 refuses > 65535 palette entries instead of truncating count to 0");
+    }
+
+    static void CodecUnavailablePreservesRowsAndFallsBackToV4(Check c)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "vh-zstd-unavail-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string dbPath = Path.Combine(dir, "cache.db");
+            var logger = new CaptureLogger();
+            LodSection sec = Fixtures.SolidSection();
+            LodSaveSnapshot snap = Fixtures.Snapshot(sec, codes: new[] { "game:rock-granite" });
+            byte[] v5Blob = LodStore.Serialize(snap);
+            c.Eq(LodStore.CurrentBlobFormatVersion, v5Blob[0], "baseline row is format 5");
+
+            using (var store = new LodStore(logger))
+            {
+                c.True(store.Open(dbPath), "store opens for unavailable-codec test");
+                store.SaveBlob(0, 0, 0, v5Blob, applyToParent: false);
+            }
+
+            try
+            {
+                LodZstdCodec.ForceUnavailableForTest = true;
+
+                c.False(LodZstdCodec.Available, "ForceUnavailableForTest disables native Zstd");
+                c.Eq((int)LodStore.LegacyBlobFormatVersion, LodStore.SupportedMaxBlobFormat,
+                    "SupportedMaxBlobFormat advertises 4 when native Zstd is unavailable");
+
+                byte[] fallbackWrite = LodStore.Serialize(snap);
+                c.Eq(LodStore.LegacyBlobFormatVersion, fallbackWrite[0],
+                    "Serialize falls back cleanly to format 4 when native Zstd is unavailable");
+
+                // LoadSection must skip v5 rows WITHOUT deleting them from SQLite.
+                using (var store = new LodStore(logger))
+                {
+                    c.True(store.Open(dbPath), "store reopens with codec unavailable");
+                    c.Eq(null, store.LoadSection(0, 0, 0, null!, resolveBlockIds: false),
+                        "LoadSection returns null for v5 row when codec is unavailable");
+                }
+
+                // Server reader attempting to transcode v5 for a legacy client marks ReadFailed (not TerminalRefusal).
+                using (var reader = new LodAssistBlobReader(dbPath, logger, trackAllocations: false))
+                {
+                    long key = LodWorld.SectionKey(0, 0, 0);
+                    c.True(reader.TryEnqueue(new LodAssistBlobReadRequest(
+                        "legacy-player", 1, key, 100, LodStore.LegacyBlobFormatVersion)),
+                        "legacy read enqueues while codec is unavailable");
+                    LodAssistBlobReadResult res = WaitForAssistReadResults(reader, 1)[0];
+                    c.Eq(0, res.Blob.Length, "unavailable codec returns empty blob");
+                    c.True(res.ReadFailed, "unavailable codec sets ReadFailed rather than pretending corruption");
+                    c.False(res.TerminalRefusal, "unavailable codec does not set TerminalRefusal");
+                }
+            }
+            finally
+            {
+                LodZstdCodec.ForceUnavailableForTest = false;
+            }
+
+            // Re-enabling the codec proves the cached v5 row was preserved intact in SQLite.
+            using (var verifyStore = new LodStore(logger))
+            {
+                c.True(verifyStore.Open(dbPath), "store reopens after codec recovery");
+                LodSection? recovered = verifyStore.LoadSection(0, 0, 0, null!, resolveBlockIds: false);
+                c.True(recovered != null && recovered.Runs.SequenceEqual(sec.Runs),
+                    "existing v5 row survived codec unavailability without being deleted");
+
+                // Post-probe native context allocation failure (ZSTD_createDCtx returning null)
+                // must also preserve the valid v5 row and produce a retryable assist reply.
+                try
+                {
+                    LodZstdCodec.ForceNativeContextAllocFailureForTest = true;
+                    c.True(LodZstdCodec.Available, "post-probe native alloc fault leaves Available=true");
+                    c.Eq(null, verifyStore.LoadSection(0, 0, 0, null!, resolveBlockIds: false),
+                        "LoadSection returns null on post-probe native context alloc failure");
+
+                    using var faultReader = new LodAssistBlobReader(dbPath, logger, trackAllocations: false);
+                    long key = LodWorld.SectionKey(0, 0, 0);
+                    c.True(faultReader.TryEnqueue(new LodAssistBlobReadRequest(
+                        "legacy-player", 2, key, 200, LodStore.LegacyBlobFormatVersion)),
+                        "legacy read enqueues under post-probe native context alloc fault");
+                    LodAssistBlobReadResult faultRes = WaitForAssistReadResults(faultReader, 1)[0];
+                    c.Eq(0, faultRes.Blob.Length, "native context alloc fault returns empty blob");
+                    c.True(faultRes.ReadFailed, "native context alloc fault sets ReadFailed (retryable)");
+                    c.False(faultRes.TerminalRefusal, "native context alloc fault never sets TerminalRefusal");
+                }
+                finally
+                {
+                    LodZstdCodec.ForceNativeContextAllocFailureForTest = false;
+                }
+
+                LodSection? stillIntact = verifyStore.LoadSection(0, 0, 0, null!, resolveBlockIds: false);
+                c.True(stillIntact != null && stillIntact.Runs.SequenceEqual(sec.Runs),
+                    "valid v5 row survived post-probe native context allocation failure without deletion");
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { /* temp dir */ }
+        }
+    }
+
+    static void AssistBlobReaderTranscodesV5ForLegacyClients(Check c)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "vh-assist-transcode-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string path = Path.Combine(dir, "server.db");
+            var logger = new CaptureLogger();
+
+            LodSection sec = Fixtures.SolidSection();
+            sec.SetSnowStateObserved(3, true);
+            sec.SetSnowCovered(3, true);
+            var light = new ushort[Fixtures.Total];
+            light[7] = 0x0505;
+            sec.BlockLight = light;
+            LodSaveSnapshot snap = Fixtures.Snapshot(sec, codes: new[] { "game:rock-granite" });
+            snap.PaletteVariants = new string?[] { "pinkapple:flowering" };
+
+            byte[] v5Blob = LodStore.Serialize(snap);
+            byte[] v4Blob = LodStore.SerializeV4(snap);
+            byte[] corruptV5 = new byte[] { LodStore.CurrentBlobFormatVersion, 16, 0, 0, 0, 0xDE, 0xAD, 0xBE, 0xEF };
+            c.Eq(LodStore.CurrentBlobFormatVersion, v5Blob[0], "stored server row is format 5");
+
+            long keyV5 = LodWorld.SectionKey(0, 1, 2);
+            long keyV4 = LodWorld.SectionKey(0, 2, 2);
+            long keyCorrupt = LodWorld.SectionKey(0, 3, 2);
+            long savedVersion;
+
+            using (var store = new LodStore(logger, versionSections: true))
+            {
+                c.True(store.Open(path), "versioned server store opens");
+                store.SaveBlob(0, 1, 2, v5Blob, applyToParent: false);
+                savedVersion = store.SectionVersion;
+                store.SaveBlob(0, 2, 2, v4Blob, applyToParent: false);
+                store.SaveBlob(0, 3, 2, corruptV5, applyToParent: false);
+            }
+
+            using var reader = new LodAssistBlobReader(path, logger, trackAllocations: true);
+
+            // 1. Legacy 0.5.3 client (MaxBlobFormat = 4) receives transcoded v4 blob with version & byte accounting.
+            c.True(reader.TryEnqueue(new LodAssistBlobReadRequest(
+                "legacy-player", 1, keyV5, 100, LodStore.LegacyBlobFormatVersion)),
+                "legacy read enqueues");
+            WaitUntilResults(reader, 1, c);
+            long pendingBeforeTake = reader.PendingResultBytes;
+            c.True(reader.TryTakeResult(out LodAssistBlobReadResult legacyRes), "legacy result dequeues");
+            c.Eq((long)legacyRes.Blob.Length, pendingBeforeTake,
+                "PendingResultBytes accounts for the transcoded v4 byte length, not raw v5 length");
+            c.Eq(0L, reader.PendingResultBytes, "PendingResultBytes returns to 0 after take");
+            c.False(legacyRes.ReadFailed, "transcoded read does not set ReadFailed");
+            c.False(legacyRes.TerminalRefusal, "valid transcode does not set TerminalRefusal");
+            c.Eq(savedVersion, legacyRes.Version, "section version survives v5->v4 transcoding");
+            c.True(legacyRes.Blob.Length > 2 && legacyRes.Blob[0] == LodStore.LegacyBlobFormatVersion,
+                "legacy client receives a format-4 blob");
+            AssertSectionMatchesSnapshot(c, snap, new LodStore(null!).DeserializeForeign(legacyRes.Blob, null),
+                "legacy transcoded blob");
+
+            // 2. Modern 0.5.4+ client (MaxBlobFormat = 5) receives raw v5 blob verbatim.
+            c.True(reader.TryEnqueue(new LodAssistBlobReadRequest(
+                "modern-player", 2, keyV5, 101, LodStore.CurrentBlobFormatVersion)),
+                "modern read enqueues");
+            LodAssistBlobReadResult modernRes = WaitForAssistReadResults(reader, 1)[0];
+            c.Eq(savedVersion, modernRes.Version, "modern client receives matching section version");
+            c.SeqEq(v5Blob, modernRes.Blob, "modern client receives raw v5 blob verbatim without transcoding");
+
+            // 3. Legacy client reading an existing v4 row receives it verbatim.
+            c.True(reader.TryEnqueue(new LodAssistBlobReadRequest(
+                "legacy-player", 1, keyV4, 102, LodStore.LegacyBlobFormatVersion)),
+                "legacy read of v4 row enqueues");
+            LodAssistBlobReadResult v4Res = WaitForAssistReadResults(reader, 1)[0];
+            c.SeqEq(v4Blob, v4Res.Blob, "existing v4 row passes through untouched");
+
+            // 4. Legacy client hitting a corrupt v5 row gets a non-retryable terminal refusal (not an infinite retry loop).
+            c.True(reader.TryEnqueue(new LodAssistBlobReadRequest(
+                "legacy-player", 1, keyCorrupt, 103, LodStore.LegacyBlobFormatVersion)),
+                "corrupt v5 read enqueues");
+            LodAssistBlobReadResult corruptRes = WaitForAssistReadResults(reader, 1)[0];
+            c.Eq(0, corruptRes.Blob.Length, "corrupt v5 row transcode fails to empty refusal blob");
+            c.False(corruptRes.ReadFailed, "corrupt v5 row does not set ReadFailed");
+            c.True(corruptRes.TerminalRefusal, "corrupt v5 row sets TerminalRefusal so client stops retrying");
+            c.Eq(0L, reader.PendingResultBytes, "PendingResultBytes stays balanced after refusal");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { /* temp dir */ }
+        }
+    }
+
+    static void WaitUntilResults(LodAssistBlobReader reader, int count, Check c)
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (clock.ElapsedMilliseconds < 5000 && reader.PendingResults < count)
+            Thread.Sleep(1);
+        c.True(reader.PendingResults >= count, $"reader publishes {count} result(s) within 5 seconds");
+    }
+
+    static void ZstdScratchReuseIsBoundedOnOutliers(Check c)
+    {
+        LodZstdCodec.ClearThreadScratch();
+        var store = new LodStore(null!);
+
+        // Warm steady-state path with a normal section.
+        LodSection normal = Fixtures.SolidSection();
+        LodSaveSnapshot normalSnap = Fixtures.Snapshot(normal);
+        byte[] v5Normal = LodStore.Serialize(normalSnap);
+        c.True(store.DeserializeForeign(v5Normal, null) != null, "normal v5 section decodes");
+
+        int steadyEncode = LodZstdCodec.EncodeScratchCapacityForCurrentThread;
+        int steadyDecode = LodZstdCodec.DecodeScratchCapacityForCurrentThread;
+        c.True(steadyEncode > 0 && steadyEncode <= LodZstdCodec.RetainScratchMaxBytes,
+            $"steady-state encode scratch ({steadyEncode} B) stays within 256 KiB cap");
+        c.True(steadyDecode > 0 && steadyDecode <= LodZstdCodec.RetainScratchMaxBytes,
+            $"steady-state decode scratch ({steadyDecode} B) stays within 256 KiB cap");
+
+        // Build an outlier section whose unpacked v5 payload exceeds RetainScratchMaxBytes (256 KiB):
+        // 4096 columns * 32 runs = 131,072 runs => > 390 KiB unpacked payload.
+        var big = new LodSection();
+        for (int i = 0; i < 16; i++)
+            big.FindOrAddPaletteEntry(blockId: i + 1, color: 0x00112233 + i, flags: 0);
+        ulong[] colRuns = MakeColumnRuns(32, 16);
+        for (int col = 0; col < Fixtures.Total; col++)
+            big.SetColumn(col, colRuns);
+
+        string[] bigCodes = Enumerable.Range(0, 16).Select(i => $"game:rock-{i}").ToArray();
+        LodSaveSnapshot bigSnap = Fixtures.Snapshot(big, codes: bigCodes);
+        byte[] v5Big = LodStore.Serialize(bigSnap);
+        uint bigUnpacked = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(v5Big.AsSpan(1, 4));
+        c.True(bigUnpacked > LodZstdCodec.RetainScratchMaxBytes,
+            $"outlier section unpacked size ({bigUnpacked} B) exceeds 256 KiB retention ceiling");
+        LodSection? bigBack = store.DeserializeForeign(v5Big, null);
+        c.True(bigBack != null && bigBack.Runs.Length == Fixtures.Total * 32,
+            "outlier v5 section round-trips cleanly");
+
+        c.True(LodZstdCodec.EncodeScratchCapacityForCurrentThread <= LodZstdCodec.RetainScratchMaxBytes,
+            "outlier encode never pins > 256 KiB in thread scratch");
+        c.True(LodZstdCodec.CompressScratchCapacityForCurrentThread <= LodZstdCodec.RetainScratchMaxBytes,
+            "outlier compress never pins > 256 KiB in thread scratch");
+        c.True(LodZstdCodec.DecodeScratchCapacityForCurrentThread <= LodZstdCodec.RetainScratchMaxBytes,
+            "outlier decode never pins > 256 KiB in thread scratch");
     }
 }
