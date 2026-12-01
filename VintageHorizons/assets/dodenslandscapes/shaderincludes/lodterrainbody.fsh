@@ -178,42 +178,22 @@ void main()
     if (!translucent && blockTextureEnabled == 1 && bandWeight > 0.0 && vhBlockSlot >= 0
         && vhFaceAxis < 4)
     {
-        // Row 0 is the atlas rectangle. An empty one means the slot describes no texture,
-        // which is the same "nothing to draw here" the vertex stage used to answer with a
-        // zeroed rectangle. Row 1 is the averaged colour and was consumed as this quad's
-        // albedo already.
-        vec4 vhBlockRect = texelFetch(blockTable, ivec2(vhBlockSlot, 0), 0);
-        int vhMeanRowIndex = 2;
         // Which face this is: the vertex stage's exact answer for packed quads, the derivative
         // normal's guess otherwise. A wrong guess here puts the side texture on a top, laid
         // along the block, which is what NVIDIA showed on grass (2026-10-21).
         bool vhWall = vhFaceAxis != 0 ? vhFaceAxis != 1 : abs(normal.y) <= 0.5;
         bool vhAlongX = vhFaceAxis != 0 ? vhFaceAxis == 2 : abs(normal.x) > 0.5;
-        // Walls read their own rectangle and mean: rows 4 and 5 for faces along X, rows 6 and
-        // 7 for faces along Z. The engine draws a cube's sides from the textures named for
-        // them - bark on a standing log, whose top and bottom are the cut end - and one
-        // texture for every face put rings up the side of every trunk. A block that names
-        // nothing different for its sides has the top's rows copied there.
-        if (vhWall)
-        {
-            int vhWallRow = vhAlongX ? 4 : 6;
-            vhBlockRect = texelFetch(blockTable, ivec2(vhBlockSlot, vhWallRow), 0);
-            vhMeanRowIndex = vhWallRow + 1;
-        }
+        // Row 0 is the top atlas rectangle; walls read their own rectangle and mean (rows 4 and 5
+        // for faces along X, rows 6 and 7 for faces along Z). Selecting the row before fetching
+        // avoids a wasted row-0 fetch on every wall fragment. An empty rectangle means the slot
+        // describes no texture. Row 1 is the averaged colour and was consumed as this quad's
+        // albedo already.
+        int vhWallRow = vhAlongX ? 4 : 6;
+        int vhRectRow = vhWall ? vhWallRow : 0;
+        vec4 vhBlockRect = texelFetch(blockTable, ivec2(vhBlockSlot, vhRectRow), 0);
+        int vhMeanRowIndex = vhWall ? vhWallRow + 1 : 2;
         if (vhBlockRect.z > vhBlockRect.x)
         {
-            // Row 2, or the wall's mean row, is the sampled texture's own mean, with alpha
-            // flagging whether a grass-style overlay exists; row 3 is that overlay's
-            // rectangle. The fragment stage divides by the mean so the texture becomes
-            // variation AROUND the block's colour rather than the colour itself - grass-covered
-            // ground has a brown soil texture under a green overlay, so taking the texture at
-            // face value drew a brown band across the world.
-            vec4 vhMeanRow = texelFetch(blockTable, ivec2(vhBlockSlot, vhMeanRowIndex), 0);
-            vec3 vhBlockMean = vhMeanRow.rgb;
-            vec4 vhBlockOverlay = vhMeanRow.a > 0.5
-                ? texelFetch(blockTable, ivec2(vhBlockSlot, 3), 0)
-                : vec4(0.0);
-
             // Which block this is and where on its face, from the integer section origin plus
             // the section-local position, as ownership and the speckle address it. The world
             // position this used to take is a float of hundreds of thousands of blocks, which
@@ -330,6 +310,16 @@ void main()
             vhTextureShown = textureAmount;
             if (textureAmount > 0.0)
             {
+                // Row 2, or the wall's mean row, is the sampled texture's own mean, with alpha
+                // flagging whether a grass-style overlay exists; row 3 is that overlay's
+                // rectangle. Deferred inside textureAmount > 0 so minified far-band fragments
+                // skip both table fetches cleanly.
+                vec4 vhMeanRow = texelFetch(blockTable, ivec2(vhBlockSlot, vhMeanRowIndex), 0);
+                vec3 vhBlockMean = vhMeanRow.rgb;
+                vec4 vhBlockOverlay = vhMeanRow.a > 0.5
+                    ? texelFetch(blockTable, ivec2(vhBlockSlot, 3), 0)
+                    : vec4(0.0);
+
                 // Variation around the block's colour, never the colour itself. Dividing the
                 // texel by its own texture's mean leaves a number that is 1 where the texture
                 // is average and swings either side of it where it has detail, so the ground
@@ -424,14 +414,16 @@ void main()
         // position, with the face's own plane snapped (see snapToPlane): the same block as
         // floor(terrainPos) everywhere, except that a top or wall can no longer flicker
         // between the block it belongs to and its neighbour.
-        ivec3 speckleBlock = ivec3(
-            maskSectionOriginX * 32 + int(floor(snapToPlane(sectionLocal.x, 1.0))),
-            int(floor(snapToPlane(sectionLocal.y, 1.0))),
-            maskSectionOriginZ * 32 + int(floor(snapToPlane(sectionLocal.z, 1.0))));
-        vec3 speckleCell = vec3(speckleBlock & ivec3(255));
-        float speckle = fract(
-            sin(dot(speckleCell, vec3(127.1, 311.7, 74.7))) * 43758.5453);
-        albedo *= 1.0 + bandSpeckle * (speckle - 0.5) * 2.0 * bandAmount;
+        if (bandSpeckle != 0.0) {
+            ivec3 speckleBlock = ivec3(
+                maskSectionOriginX * 32 + int(floor(snapToPlane(sectionLocal.x, 1.0))),
+                int(floor(snapToPlane(sectionLocal.y, 1.0))),
+                maskSectionOriginZ * 32 + int(floor(snapToPlane(sectionLocal.z, 1.0))));
+            vec3 speckleCell = vec3(speckleBlock & ivec3(255));
+            float speckle = fract(
+                sin(dot(speckleCell, vec3(127.1, 311.7, 74.7))) * 43758.5453);
+            albedo *= 1.0 + bandSpeckle * (speckle - 0.5) * 2.0 * bandAmount;
+        }
 
         // Rec. 709 luminance, so the split into "how bright" and "how far from grey" matches
         // what the eye weights rather than a flat channel average.

@@ -291,7 +291,8 @@ public static class TerrainShadowChecks
         int fade = finish.IndexOf("float fade = max(smoothstep(0.75, 1.0, dist), edgeFade);", StringComparison.Ordinal);
         c.True(haze > 0 && fade > haze,
             "distance haze is laid on before the far edge fades into Farseer's colour, so that join is unchanged");
-        c.True(finish.Contains("float vhBeyond = length(worldPos.xz) - vhHazeFrom;", StringComparison.Ordinal)
+        c.True(finish.Contains("float vhHorizDist = length(worldPos.xz);", StringComparison.Ordinal)
+                && finish.Contains("float vhBeyond = vhHorizDist - vhHazeFrom;", StringComparison.Ordinal)
                 && finish.Contains("if (vhBeyond > 0.0)", StringComparison.Ordinal),
             "and it starts at nothing at the vanilla edge");
         string[] uniforms = ["vhHazeStrength", "vhHazeDistance", "vhHazeFrom", "vhHazeColour"];
@@ -606,9 +607,10 @@ public static class TerrainShadowChecks
         int gate = finish.IndexOf("if (vhTerrainShadowStrength > 0.0", StringComparison.Ordinal);
         int read = finish.IndexOf("texture(vhShadowHeights", StringComparison.Ordinal);
         c.True(gate >= 0 && read > gate, "the shader reads the coarse map only behind its strength");
-        int fineGate = finish.IndexOf("if (vhSmallShadowShare > vhShadowed", StringComparison.Ordinal);
+        int fineGate = finish.IndexOf("else if (!vhUse3dMap && vhSmallShadowShare > vhShadowed", StringComparison.Ordinal);
         int fineRead = finish.IndexOf("texture(vhFineShadowHeights", StringComparison.Ordinal);
-        c.True(fineGate > gate && fineRead > fineGate, "and the fine map only behind both strengths");
+        c.True(fineGate > gate && fineRead > fineGate,
+            "and the fine height-map raymarch runs only behind both strengths and !vhUse3dMap");
         c.True(CloudLook.Default.TerrainShadows > 0f && CloudLook.Default.SmallShadows > 0f,
             "terrain shadows and small ones are on by default");
     }

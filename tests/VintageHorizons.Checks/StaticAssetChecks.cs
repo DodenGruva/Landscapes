@@ -1647,12 +1647,15 @@ public static class StaticAssetChecks
         // Walls have rows of their own. The engine draws a cube's sides from the textures
         // named for them, so a standing log is bark on its sides and the cut end on its top;
         // one texture for every face put rings up the side of every distant trunk.
+        int texGate = fragment.IndexOf("if (textureAmount > 0.0)", StringComparison.Ordinal);
+        int meanRead = fragment.IndexOf("texelFetch(blockTable, ivec2(vhBlockSlot, vhMeanRowIndex), 0)",
+            StringComparison.Ordinal);
         c.True(fragment.Contains("int vhWallRow = vhAlongX ? 4 : 6;", StringComparison.Ordinal)
-            && fragment.Contains("texelFetch(blockTable, ivec2(vhBlockSlot, vhWallRow), 0)",
+            && fragment.Contains("int vhRectRow = vhWall ? vhWallRow : 0;", StringComparison.Ordinal)
+            && fragment.Contains("texelFetch(blockTable, ivec2(vhBlockSlot, vhRectRow), 0)",
                 StringComparison.Ordinal)
-            && fragment.Contains("texelFetch(blockTable, ivec2(vhBlockSlot, vhMeanRowIndex), 0)",
-                StringComparison.Ordinal),
-            "walls read their own rectangle and mean from the block table");
+            && texGate > 0 && meanRead > texGate,
+            "walls select a single face rectangle row and defer mean/overlay fetches behind textureAmount > 0");
         c.True(renderer.Contains(
                 "LodBlockTextureRegistry.MaxSlots, LodBlockTextureRegistry.TableRows, 0,",
                 StringComparison.Ordinal),

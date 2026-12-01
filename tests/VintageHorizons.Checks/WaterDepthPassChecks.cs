@@ -118,6 +118,10 @@ public static class WaterDepthPassChecks
         c.True(murk.Contains("return min(vhVanillaWaterDepthAt(pixel), cached);")
             && murk.Contains("texelFetch(vhCachedWaterDepth,"),
             "exact readers take cached water from the full-resolution image and vanilla's from its own snapshot");
+        c.True(murk.Contains("uniform int vhCachedWaterHasCoverage;")
+            && murk.Contains("if (vhCachedWaterHasCoverage == 0) return vhVanillaWaterDepthAt(pixel);")
+            && full.Contains("target.Uniform(\"vhCachedWaterHasCoverage\", exact && WaterDepthDraws > 0 ? 1 : 0);"),
+            "dry frames with zero cached water draws skip the full-res vhCachedWaterDepth texelFetch cleanly");
         c.True(murk.Contains("if (d < 1.0)") && murk.Contains("textureLod(liquidDepth, pixel / frameSize.xy, 0.0).r"),
             "vanilla-side water junction pixels read combined repaired liquidDepth so filtering never blends with 1.0 across the chunk edge");
         c.True(murk.Contains("if (vhExactWaterDepth == 0) return getUnderwaterMurkiness();")

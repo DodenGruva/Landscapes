@@ -18,6 +18,8 @@ uniform sampler2D vhCachedWaterDepth;
 uniform int vhExactWaterDepth;
 // 1 when a hardware GL_LINEAR sampler object is bound on vanillaWaterDepth.
 uniform int vhVanillaWaterLinear;
+// 1 when cached water drew into vhCachedWaterDepth this frame; 0 means every texel is 1.0.
+uniform int vhCachedWaterHasCoverage;
 
 // The quarter snapshot at this full-resolution pixel, bilinear as the engine reads liquidDepth.
 // Uses hardware bilinear when a linear sampler object overrides the nearest texture filter;
@@ -57,6 +59,7 @@ float vhVanillaWaterDepthAt(vec2 pixel)
 
 float vhLiquidDepthAt(vec2 pixel)
 {
+    if (vhCachedWaterHasCoverage == 0) return vhVanillaWaterDepthAt(pixel);
     ivec2 last = textureSize(vhCachedWaterDepth, 0) - ivec2(1);
     float cached = texelFetch(vhCachedWaterDepth, clamp(ivec2(pixel), ivec2(0), last), 0).r;
     return min(vhVanillaWaterDepthAt(pixel), cached);

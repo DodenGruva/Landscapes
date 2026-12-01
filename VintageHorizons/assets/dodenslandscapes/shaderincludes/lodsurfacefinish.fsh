@@ -10,7 +10,8 @@
     // stands, so a storm overhead dimmed every mountain to the horizon (owner). At the vanilla edge
     // ground takes them as vanilla's does; over vhSteadySpan blocks beyond it, the steady values
     // without that weather, and the clouds over far ground darken it instead (cloud shadows).
-    float vhSteady = smoothstep(vhSteadyFrom, vhSteadyFrom + vhSteadySpan, length(worldPos.xz));
+    float vhHorizDist = length(worldPos.xz);
+    float vhSteady = smoothstep(vhSteadyFrom, vhSteadyFrom + vhSteadySpan, vhHorizDist);
     vec3 vhAmbient = mix(rgbaAmbientIn, vhSteadyAmbient, vhSteady);
     vec3 light = lightAmbientColor == 1
         ? 1.05 * sunLightLevel * vhAmbient * brightnessFloorScale
@@ -122,7 +123,7 @@
     if (vhTerrainShadowStrength > 0.0 && vhSun.y > 0.003)
     {
         float vhSunFlat = length(vhSun.xz);
-        float vhFromCamera = length(worldPos.xz);
+        float vhFromCamera = vhHorizDist;
         float vhShadowFade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, vhFromCamera);
         float vhFarDirectShadow = vhTerrainShadowStrength * smoothstep(0.003, 0.05, vhSun.y);
         float vhDirectShadow = mix(vhSeamTerrainShadow, vhFarDirectShadow, vhSteady)
@@ -200,7 +201,7 @@
                     vhShadowed = max(vhShadowed, (1.0 - vhLit) * vhMapWeight * vhSmallShadowShare);
                 }
             }
-            else if (vhSmallShadowShare > vhShadowed && vhFromCamera < vhFineShadowReach)
+            else if (!vhUse3dMap && vhSmallShadowShare > vhShadowed && vhFromCamera < vhFineShadowReach)
             {
                 float vhFineReachSq = vhFineShadowReach * vhFineShadowReach;
                 float vhSmall = 0.0;
@@ -407,7 +408,7 @@
     // the far edge's fade below, which still ends in Farseer's colour, so there is no line there.
     if (vhHazeStrength > 0.0)
     {
-        float vhBeyond = length(worldPos.xz) - vhHazeFrom;
+        float vhBeyond = vhHorizDist - vhHazeFrom;
         if (vhBeyond > 0.0)
         {
             float vhCameraY = yLevel - worldPos.y;
