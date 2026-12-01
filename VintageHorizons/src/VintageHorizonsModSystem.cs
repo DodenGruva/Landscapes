@@ -5882,8 +5882,9 @@ public partial class VintageHorizonsModSystem : ModSystem
             });
 
         capi.ChatCommands.Create("dlcavecull")
-            .WithDescription("Stop building cavities outside the surface-light and straight-sight envelope. On by default. Changing it rebuilds distant terrain, which takes a few seconds.")
-            .WithArgs(capi.ChatCommands.Parsers.OptionalWord("on"))
+            .WithDescription("Stop building cavities outside the surface-light and straight-sight envelope. On by default. Changing it rebuilds distant terrain, which takes a few seconds. Use '.dlcavecull stats on|off' to toggle retention telemetry.")
+            .WithArgs(capi.ChatCommands.Parsers.OptionalWord("on"),
+                      capi.ChatCommands.Parsers.OptionalWord("value"))
             .HandleWith(args =>
             {
                 if (renderer == null)
@@ -5923,8 +5924,28 @@ public partial class VintageHorizonsModSystem : ModSystem
 
                 string word = ((string)args[0]).ToLowerInvariant();
 
+                if (word.Equals("stats", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (args.Parsers[1].IsMissing)
+                    {
+                        return TextCommandResult.Success(
+                            $"[Landscapes] cave-cull retention telemetry is {(LodCaveCull.RetentionTelemetryEnabled ? "on" : "off")} "
+                            + "(off by default). Use '.dlcavecull stats on|off'.");
+                    }
+                    string mode = ((string)args[1]).ToLowerInvariant();
+                    if (mode != "on" && mode != "off")
+                        return TextCommandResult.Error("[Landscapes] use: .dlcavecull stats on | off");
+                    bool enableStats = mode == "on";
+                    if (enableStats) LodCaveCull.EnableFreshRetention();
+                    else LodCaveCull.RetentionTelemetryEnabled = false;
+                    return TextCommandResult.Success(
+                        enableStats
+                            ? "[Landscapes] cave-cull retention telemetry on (fresh counters; fills as sections rebuild — run .dlcavecull off then on for a full rebuild)."
+                            : "[Landscapes] cave-cull retention telemetry off.");
+                }
+
                 if (word != "on" && word != "off")
-                    return TextCommandResult.Error("[Landscapes] use: .dlcavecull on | off");
+                    return TextCommandResult.Error("[Landscapes] use: .dlcavecull on | off | stats on | off");
 
                 bool wanted = word == "on";
                 if (wanted == renderer.CaveCulling)

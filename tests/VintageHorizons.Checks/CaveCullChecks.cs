@@ -476,77 +476,114 @@ public static class CaveCullChecks
     /// </summary>
     static void RetentionTelemetryNamesTheReasonEachCellSurvived(Check c)
     {
-        // A sealed bubble: eight cells, dark, filled, and nothing else in the section.
-        LodCaveCull.ResetRetention();
-        LodCaveCull.FillUnseen(Ground((32, 32, 40, 48)), SolidNeighbours(),
-            level: 0, reach: LodCaveCull.DefaultReach);
-        LodCaveCull.Retention bubble = LodCaveCull.CurrentRetention();
-        c.Eq(1L, bubble.Sections, "one completed section is accounted once");
-        c.Eq(8L, bubble.Removed.Cells, "and its eight removed cells are counted exactly");
-        c.Eq(8L, bubble.SubterraneanCells, "with nothing else underground in the section");
-        c.True(bubble.Removed.Faces > 0, "removed cells carry a face-area estimate");
+        bool previousTelemetry = LodCaveCull.RetentionTelemetryEnabled;
+        try
+        {
+            // Default production behavior: diagnostic Account sweep is skipped unless opted in,
+            // while cave culling itself still removes sealed cavities identically.
+            if (!string.Equals(Environment.GetEnvironmentVariable("VINTAGEHORIZONS_CAVE_TELEMETRY"),
+                    "1", StringComparison.Ordinal))
+            {
+                c.False(previousTelemetry,
+                    "cave-cull retention telemetry defaults to off so steady meshing skips Account");
+            }
+            LodCaveCull.RetentionTelemetryEnabled = false;
+            LodCaveCull.ResetRetention();
+            SectionSnapshot culledWithStatsOff = LodCaveCull.FillUnseen(
+                Ground((32, 32, 40, 48)), SolidNeighbours(),
+                level: 0, reach: LodCaveCull.DefaultReach);
+            c.False(HasCavity(culledWithStatsOff, 32, 32),
+                "cave culling still removes sealed cavities when retention telemetry is off");
+            c.Eq(0L, LodCaveCull.CurrentRetention().Sections,
+                "Account sweep does not run while retention telemetry is off");
+            c.True(LodCaveCull.DescribeRetention().Contains(".dlcavecull stats on", StringComparison.Ordinal),
+                "DescribeRetention tells the user how to enable telemetry when off");
 
-        // A bent through-passage: only its lit ends survive; connectivity cannot turn sight.
-        var tunnel = new List<(int, int, int, int)>();
-        for (int x = 10; x < 50; x++) tunnel.Add((x, 30, 40, 48));
-        tunnel.Add((10, 29, 40, Surface));
-        tunnel.Add((49, 29, 40, Surface));
+            // Dead Visited buffer and legacy KeepPassageBackbones stay removed.
+            string caveCullSource = File.ReadAllText(Path.Combine(
+                GameAssemblies.RepoRoot, "VintageHorizons", "src", "Lod", "LodCaveCull.cs"));
+            c.False(caveCullSource.Contains("bool[] Visited", StringComparison.Ordinal)
+                    || caveCullSource.Contains("void KeepPassageBackbones(", StringComparison.Ordinal),
+                "dead Visited buffer and KeepPassageBackbones declaration stay retired");
 
-        LodCaveCull.ResetRetention();
-        LodCaveCull.FillUnseen(Ground(tunnel.ToArray()), SolidNeighbours(), level: 0, reach: 8);
-        LodCaveCull.Retention through = LodCaveCull.CurrentRetention();
-        c.Eq(0L, through.Route.Cells, "surface-only retains no dark route between real mouths");
-        c.Eq(0L, through.Unknown.Cells,
-            "and retains no dark unknown route either");
-        c.True(through.Removed.Cells > 0, "the dark middle is counted as removed");
-        c.True(through.Lit.Cells > 0, "the lit mouths are counted separately from the dark route");
+            LodCaveCull.EnableFreshRetention();
 
-        var visible = new List<(int, int, int, int)> { (10, 30, 40, Surface) };
-        for (int x = 11; x < 50; x++) visible.Add((x, 30, 40, 48));
-        LodCaveCull.ResetRetention();
-        LodCaveCull.FillUnseen(Ground(visible.ToArray()), SolidNeighbours(), level: 0, reach: 8);
-        LodCaveCull.Retention sight = LodCaveCull.CurrentRetention();
-        c.True(sight.Sight.Cells > 0,
-            "straight dark air preserved from the surface is attributed to sight, not a route");
-        c.Eq(0L, sight.Route.Cells, "surface sight does not revive legacy route retention");
+            // A sealed bubble: eight cells, dark, filled, and nothing else in the section.
+            LodCaveCull.ResetRetention();
+            LodCaveCull.FillUnseen(Ground((32, 32, 40, 48)), SolidNeighbours(),
+                level: 0, reach: LodCaveCull.DefaultReach);
+            LodCaveCull.Retention bubble = LodCaveCull.CurrentRetention();
+            c.Eq(1L, bubble.Sections, "one completed section is accounted once");
+            c.Eq(8L, bubble.Removed.Cells, "and its eight removed cells are counted exactly");
+            c.Eq(8L, bubble.SubterraneanCells, "with nothing else underground in the section");
+            c.True(bubble.Removed.Faces > 0, "removed cells carry a face-area estimate");
 
-        // The same straight passage with its east end running into a neighbour nobody captured.
-        // It is not retained as a network route, but its unobstructed line from real exterior air
-        // remains visible and therefore fails open through the unknown edge.
-        var toNowhere = new List<(int, int, int, int)>();
-        for (int x = 20; x < Grid; x++) toNowhere.Add((x, 30, 40, 48));
-        toNowhere.Add((20, 29, 40, Surface));
+            // A bent through-passage: only its lit ends survive; connectivity cannot turn sight.
+            var tunnel = new List<(int, int, int, int)>();
+            for (int x = 10; x < 50; x++) tunnel.Add((x, 30, 40, 48));
+            tunnel.Add((10, 29, 40, Surface));
+            tunnel.Add((49, 29, 40, Surface));
 
-        SectionSnapshot?[] open = SolidNeighbours();
-        open[1] = null;                                   // east: absent, therefore unknown
+            LodCaveCull.ResetRetention();
+            LodCaveCull.FillUnseen(Ground(tunnel.ToArray()), SolidNeighbours(), level: 0, reach: 8);
+            LodCaveCull.Retention through = LodCaveCull.CurrentRetention();
+            c.Eq(0L, through.Route.Cells, "surface-only retains no dark route between real mouths");
+            c.Eq(0L, through.Unknown.Cells,
+                "and retains no dark unknown route either");
+            c.True(through.Removed.Cells > 0, "the dark middle is counted as removed");
+            c.True(through.Lit.Cells > 0, "the lit mouths are counted separately from the dark route");
 
-        // A short reach on purpose, for the same reason the through-passage above uses
-        // one: at the shipping reach the shaft's light and the invented light pouring out
-        // of the absent neighbour meet in the middle and there is no dark stretch left to
-        // attribute to anything.
-        LodCaveCull.ResetRetention();
-        LodCaveCull.FillUnseen(Ground(toNowhere.ToArray()), open, level: 0, reach: 8);
-        LodCaveCull.Retention frontier = LodCaveCull.CurrentRetention();
-        c.Eq(0L, frontier.Unknown.Cells,
-            "an uncaptured neighbour does not revive legacy unknown-route retention");
-        c.Eq(0L, frontier.Route.Cells,
-            "and no network route is retained");
-        c.True(frontier.Sight.Cells > 0,
-            "but a straight surface sightline remains open through the unknown edge");
+            var visible = new List<(int, int, int, int)> { (10, 30, 40, Surface) };
+            for (int x = 11; x < 50; x++) visible.Add((x, 30, 40, 48));
+            LodCaveCull.ResetRetention();
+            LodCaveCull.FillUnseen(Ground(visible.ToArray()), SolidNeighbours(), level: 0, reach: 8);
+            LodCaveCull.Retention sight = LodCaveCull.CurrentRetention();
+            c.True(sight.Sight.Cells > 0,
+                "straight dark air preserved from the surface is attributed to sight, not a route");
+            c.Eq(0L, sight.Route.Cells, "surface sight does not revive legacy route retention");
 
-        // A column whose only material is water has no honest rock to fill a gap with.
-        SectionSnapshot waterOnly = Ground((32, 32, 40, 48));
-        waterOnly.PaletteFlags[Rock] = LodPaletteEntry.FlagWater;
+            // The same straight passage with its east end running into a neighbour nobody captured.
+            // It is not retained as a network route, but its unobstructed line from real exterior air
+            // remains visible and therefore fails open through the unknown edge.
+            var toNowhere = new List<(int, int, int, int)>();
+            for (int x = 20; x < Grid; x++) toNowhere.Add((x, 30, 40, 48));
+            toNowhere.Add((20, 29, 40, Surface));
 
-        LodCaveCull.ResetRetention();
-        LodCaveCull.FillUnseen(waterOnly, SolidNeighbours(), level: 0, reach: LodCaveCull.DefaultReach);
-        LodCaveCull.Retention noRock = LodCaveCull.CurrentRetention();
-        c.Eq(8L, noRock.NoFill.Cells, "a refused fill is counted as refused, not as removed");
-        c.Eq(0L, noRock.Removed.Cells, "and nothing is claimed removed in that section");
-        c.True(noRock.Water.Cells > 0, "fluid runs are counted as never classified at all");
+            SectionSnapshot?[] open = SolidNeighbours();
+            open[1] = null;                                   // east: absent, therefore unknown
 
-        LodCaveCull.ResetRetention();
-        c.Eq(0L, LodCaveCull.CurrentRetention().Sections, "toggling resets the whole tally");
+            // A short reach on purpose, for the same reason the through-passage above uses
+            // one: at the shipping reach the shaft's light and the invented light pouring out
+            // of the absent neighbour meet in the middle and there is no dark stretch left to
+            // attribute to anything.
+            LodCaveCull.ResetRetention();
+            LodCaveCull.FillUnseen(Ground(toNowhere.ToArray()), open, level: 0, reach: 8);
+            LodCaveCull.Retention frontier = LodCaveCull.CurrentRetention();
+            c.Eq(0L, frontier.Unknown.Cells,
+                "an uncaptured neighbour does not revive legacy unknown-route retention");
+            c.Eq(0L, frontier.Route.Cells,
+                "and no network route is retained");
+            c.True(frontier.Sight.Cells > 0,
+                "but a straight surface sightline remains open through the unknown edge");
+
+            // A column whose only material is water has no honest rock to fill a gap with.
+            SectionSnapshot waterOnly = Ground((32, 32, 40, 48));
+            waterOnly.PaletteFlags[Rock] = LodPaletteEntry.FlagWater;
+
+            LodCaveCull.ResetRetention();
+            LodCaveCull.FillUnseen(waterOnly, SolidNeighbours(), level: 0, reach: LodCaveCull.DefaultReach);
+            LodCaveCull.Retention noRock = LodCaveCull.CurrentRetention();
+            c.Eq(8L, noRock.NoFill.Cells, "a refused fill is counted as refused, not as removed");
+            c.Eq(0L, noRock.Removed.Cells, "and nothing is claimed removed in that section");
+            c.True(noRock.Water.Cells > 0, "fluid runs are counted as never classified at all");
+
+            LodCaveCull.ResetRetention();
+            c.Eq(0L, LodCaveCull.CurrentRetention().Sections, "toggling resets the whole tally");
+        }
+        finally
+        {
+            LodCaveCull.RetentionTelemetryEnabled = previousTelemetry;
+        }
     }
 
     static MeshResult Mesh(SectionSnapshot self, SectionSnapshot?[] neighbours, int reach) =>

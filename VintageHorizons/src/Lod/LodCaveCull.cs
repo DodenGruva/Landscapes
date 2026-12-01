@@ -76,13 +76,10 @@ public static class LodCaveCull
     sealed class Workspace
     {
         public byte[] Cells = Array.Empty<byte>();
-        public bool[] Visited = Array.Empty<bool>();
-        // Why this exists at all: see the telemetry block below. One byte per cell carries
-        // both "the light here came from somewhere we do not actually know about" and
-        // "this cell was retained by a component that had such a terminal". Two separate
-        // arrays would double the per-thread window cost for no extra information.
+        // Target-region surface-sight halo marks: (GridSize + 2) x (GridSize + 2) x worldHeight,
+        // allocated and cleared only when surface sightlines are enabled (~8.5x smaller than the
+        // full 3x3 window).
         public byte[] Marks = Array.Empty<byte>();
-        public bool[] UnknownColumn = Array.Empty<bool>();
         public int[] SurfaceTop = Array.Empty<int>();
         public ulong[] SightSolid = Array.Empty<ulong>();
         public ulong[] SightVisible = Array.Empty<ulong>();
@@ -92,7 +89,6 @@ public static class LodCaveCull
         public int[] SightColumns = Array.Empty<int>();
         public List<int>[] Buckets = Array.Empty<List<int>>();
         public readonly List<int> Pocket = new();
-        public readonly List<int> Frontier = new();
         public readonly List<ulong> Runs = new();
 
         // The rebuilt section's arrays when the mesher borrows the result (0.4.131): the
@@ -100,26 +96,18 @@ public static class LodCaveCull
         public int[] Starts = Array.Empty<int>();
         public ulong[] RebuiltRuns = Array.Empty<ulong>();
 
-        public void Ensure(int cells, int buckets, int columns, int worldHeight,
+        public void Ensure(int cells, int targetCells, int buckets, int columns, int worldHeight,
             int horizontalSpan, bool prepareSurfaceSight)
         {
             if (Cells.Length < cells)
-            {
                 Cells = new byte[cells];
-                Visited = new bool[cells];
-                Marks = new byte[cells];
-            }
             else
-            {
                 Array.Clear(Cells, 0, cells);
-                Array.Clear(Visited, 0, cells);
-                Array.Clear(Marks, 0, cells);
-            }
 
-            if (UnknownColumn.Length < columns) UnknownColumn = new bool[columns];
-            else Array.Clear(UnknownColumn, 0, columns);
             if (prepareSurfaceSight)
             {
+                if (Marks.Length < targetCells) Marks = new byte[targetCells];
+                else Array.Clear(Marks, 0, targetCells);
                 if (SurfaceTop.Length < columns) SurfaceTop = new int[columns];
                 else Array.Clear(SurfaceTop, 0, columns);
                 int words = (worldHeight + 63) >> 6;
@@ -147,17 +135,56 @@ public static class LodCaveCull
         }
     }
 
-    readonly record struct PassageEdge(int A, int B);
-
     const byte Solid = 255;
-    const byte Kept = 254;      // dark, but on a retained entrance-to-entrance backbone
+    const byte Kept = 254;      // dark, but kept by an unobstructed straight surface sightline
     const byte Dark = 0;
 
-    // Marks, one byte per cell, kept beside the light values rather than inside them:
-    // 1..253 are light levels and 254/255 are taken, so there is no spare value.
-    const byte MarkUnknownLight = 1;   // this lit cell's light came from unknown territory
-    const byte MarkUnknownKeep = 2;    // this dark cell was kept by a component with such a terminal
-    const byte MarkSurfaceSight = 4;   // this dark cell lies on a straight line from exterior air
+    // Surface-sight halo visit bit, kept in target-region Marks beside the 1..253 light levels.
+    const byte MarkSurfaceSight = 4;
+
+    sealed class RetentionCounters
+    {
+        public long SectionsAccounted;
+        public long UncapturedColumns;
+        public long LitCells, LitFaces;                 // daylight reached it within the budget
+        public long SightCells, SightFaces;             // straight surface sight reached it
+        public long RouteCells, RouteFaces;             // dark, kept as backbone between known terminals
+        public long UnknownCells, UnknownFaces;         // dark, kept by a terminal from unknown territory
+        public long NoFillCells, NoFillFaces;           // dark and removable, but the column has no rock
+        public long WaterCells, WaterFaces;             // fluid: never classified at all
+        public long RemovedCells, RemovedFaces;         // dark, filled - the success case
+    }
+
+    static RetentionCounters? activeRetention =
+        string.Equals(Environment.GetEnvironmentVariable("VINTAGEHORIZONS_CAVE_TELEMETRY"),
+            "1", StringComparison.Ordinal)
+            ? new RetentionCounters()
+            : null;
+
+    /// <summary>
+    /// Diagnostic switch for the per-section subterranean face-counting sweep (<see cref="Account"/>).
+    /// Off by default in normal play; opt in via VINTAGEHORIZONS_CAVE_TELEMETRY=1 or `.dlcavecull stats on`.
+    /// </summary>
+    public static bool RetentionTelemetryEnabled
+    {
+        get => Volatile.Read(ref activeRetention) != null;
+        set
+        {
+            if (value)
+            {
+                if (Volatile.Read(ref activeRetention) == null)
+                    Interlocked.CompareExchange(ref activeRetention, new RetentionCounters(), null);
+            }
+            else
+            {
+                Volatile.Write(ref activeRetention, null);
+            }
+        }
+    }
+
+    /// <summary>Atomically enables telemetry on a fresh accumulator so an in-flight worker cannot split a tally.</summary>
+    public static void EnableFreshRetention() =>
+        Volatile.Write(ref activeRetention, new RetentionCounters());
 
     // ---------------------------------------------------------------------------------
     // RETENTION TELEMETRY
@@ -178,34 +205,10 @@ public static class LodCaveCull
     // cells by roughly how much geometry they are responsible for.
     // ---------------------------------------------------------------------------------
 
-    static long sectionsAccounted;
-    static long uncapturedColumns;
-    static long litCells, litFaces;                 // daylight reached it within the budget
-    static long sightCells, sightFaces;             // straight surface sight reached it
-    static long routeCells, routeFaces;             // dark, kept as backbone between known terminals
-    static long unknownCells, unknownFaces;         // dark, kept by a terminal from unknown territory
-    static long noFillCells, noFillFaces;           // dark and removable, but the column has no rock
-    static long waterCells, waterFaces;             // fluid: never classified at all
-    static long removedCells, removedFaces;         // dark, filled - the success case
-
     public static void ResetRetention()
     {
-        Interlocked.Exchange(ref sectionsAccounted, 0);
-        Interlocked.Exchange(ref uncapturedColumns, 0);
-        Interlocked.Exchange(ref litCells, 0);
-        Interlocked.Exchange(ref litFaces, 0);
-        Interlocked.Exchange(ref sightCells, 0);
-        Interlocked.Exchange(ref sightFaces, 0);
-        Interlocked.Exchange(ref routeCells, 0);
-        Interlocked.Exchange(ref routeFaces, 0);
-        Interlocked.Exchange(ref unknownCells, 0);
-        Interlocked.Exchange(ref unknownFaces, 0);
-        Interlocked.Exchange(ref noFillCells, 0);
-        Interlocked.Exchange(ref noFillFaces, 0);
-        Interlocked.Exchange(ref waterCells, 0);
-        Interlocked.Exchange(ref waterFaces, 0);
-        Interlocked.Exchange(ref removedCells, 0);
-        Interlocked.Exchange(ref removedFaces, 0);
+        if (Volatile.Read(ref activeRetention) != null)
+            Volatile.Write(ref activeRetention, new RetentionCounters());
     }
 
     /// <summary>One reason's tally: cells, and the cell-faces they are responsible for.</summary>
@@ -226,16 +229,21 @@ public static class LodCaveCull
             + Unknown.Cells + NoFill.Cells + Water.Cells;
     }
 
-    public static Retention CurrentRetention() => new(
-        Interlocked.Read(ref sectionsAccounted),
-        Interlocked.Read(ref uncapturedColumns),
-        new Reason(Interlocked.Read(ref removedCells), Interlocked.Read(ref removedFaces)),
-        new Reason(Interlocked.Read(ref litCells), Interlocked.Read(ref litFaces)),
-        new Reason(Interlocked.Read(ref sightCells), Interlocked.Read(ref sightFaces)),
-        new Reason(Interlocked.Read(ref routeCells), Interlocked.Read(ref routeFaces)),
-        new Reason(Interlocked.Read(ref unknownCells), Interlocked.Read(ref unknownFaces)),
-        new Reason(Interlocked.Read(ref noFillCells), Interlocked.Read(ref noFillFaces)),
-        new Reason(Interlocked.Read(ref waterCells), Interlocked.Read(ref waterFaces)));
+    public static Retention CurrentRetention()
+    {
+        RetentionCounters? c = Volatile.Read(ref activeRetention);
+        if (c == null) return default;
+        return new(
+            Interlocked.Read(ref c.SectionsAccounted),
+            Interlocked.Read(ref c.UncapturedColumns),
+            new Reason(Interlocked.Read(ref c.RemovedCells), Interlocked.Read(ref c.RemovedFaces)),
+            new Reason(Interlocked.Read(ref c.LitCells), Interlocked.Read(ref c.LitFaces)),
+            new Reason(Interlocked.Read(ref c.SightCells), Interlocked.Read(ref c.SightFaces)),
+            new Reason(Interlocked.Read(ref c.RouteCells), Interlocked.Read(ref c.RouteFaces)),
+            new Reason(Interlocked.Read(ref c.UnknownCells), Interlocked.Read(ref c.UnknownFaces)),
+            new Reason(Interlocked.Read(ref c.NoFillCells), Interlocked.Read(ref c.NoFillFaces)),
+            new Reason(Interlocked.Read(ref c.WaterCells), Interlocked.Read(ref c.WaterFaces)));
+    }
 
     /// <summary>
     /// One block of lines, one reason per line, for the client log. Multi-line on purpose:
@@ -244,7 +252,12 @@ public static class LodCaveCull
     public static string DescribeRetention()
     {
         Retention r = CurrentRetention();
-        if (r.Sections == 0) return "cull reasons: no completed sections";
+        if (r.Sections == 0)
+        {
+            return RetentionTelemetryEnabled
+                ? "cull reasons: no completed sections"
+                : "cull reasons: off by default (run .dlcavecull stats on to record)";
+        }
         long total = r.SubterraneanCells;
 
         string Line(string name, Reason reason) =>
@@ -369,9 +382,10 @@ public static class LodCaveCull
         int worldHeight = HighestBlock(self, neighbors) + 2;
         if (worldHeight <= 2) return new Prepared(self);
 
+        int targetSpan = grid + 2;
         Workspace work = workspace ??= new Workspace();
-        work.Ensure(span * span * worldHeight, effectiveReach, span * span,
-            worldHeight, span, preserveSurfaceSight);
+        work.Ensure(span * span * worldHeight, targetSpan * targetSpan * worldHeight,
+            effectiveReach, span * span, worldHeight, span, preserveSurfaceSight);
 
         BuildOccupancy(work, self, neighbors, span, margin, worldHeight,
             preserveSurfaceSight);
@@ -379,12 +393,17 @@ public static class LodCaveCull
         if (preserveSurfaceSight) KeepSurfaceSightlines(work, span, margin, worldHeight);
 
         SectionSnapshot filled = Rebuild(work, self, span, margin, worldHeight, borrowRebuild);
-        Account(work, self, span, margin, worldHeight);
+        RetentionCounters? counters = Volatile.Read(ref activeRetention);
+        if (counters != null)
+            Account(counters, work, self, span, margin, worldHeight, preserveSurfaceSight);
         return new Prepared(filled, work.Cells, span, margin, worldHeight);
     }
 
     static int Index(int x, int z, int y, int span, int worldHeight) =>
         (z * span + x) * worldHeight + y;
+
+    static int TargetMarkIndex(int x, int z, int y, int targetMin, int targetSpan, int worldHeight) =>
+        ((z - targetMin) * targetSpan + (x - targetMin)) * worldHeight + y;
 
     static int HighestBlock(SectionSnapshot self, SectionSnapshot?[] neighbors)
     {
@@ -445,7 +464,6 @@ public static class LodCaveCull
         int span, int margin, int worldHeight, bool prepareSurfaceSight)
     {
         byte[] cells = work.Cells;
-        bool[] unknownColumn = work.UnknownColumn;
         int[] surfaceTop = work.SurfaceTop;
         ulong[] solidBits = work.SightSolid;
         int words = (worldHeight + 63) >> 6;
@@ -455,18 +473,9 @@ public static class LodCaveCull
             for (int wx = 0; wx < span; wx++)
             {
                 if (!Locate(self, neighbors, wx, wz, margin, out SectionSnapshot section, out int col))
-                {
-                    // Absent: all air, and honestly labelled as air we invented. Light that
-                    // leaves such a column is the reason a component can look like a
-                    // through-tunnel when nobody has ever seen the far side of it.
-                    unknownColumn[wz * span + wx] = true;
-                    continue;
-                }
+                    continue; // absent: all air (fail-open)
                 if (!section.Captured[col])
-                {
-                    unknownColumn[wz * span + wx] = true;        // uncaptured: all air
-                    continue;
-                }
+                    continue; // uncaptured: all air (fail-open)
 
                 Span<ulong> columnRuns = section.ColumnRuns(col);
                 if (prepareSurfaceSight)
@@ -530,6 +539,7 @@ public static class LodCaveCull
         int grid = LodSection.GridSize;
         int targetMin = margin - 1;
         int targetMax = margin + grid;
+        int targetSpan = grid + 2;
         int words = (worldHeight + 63) >> 6;
 
         foreach ((int dx, int dz) in SurfaceSightDirections)
@@ -571,7 +581,7 @@ public static class LodCaveCull
                         if (cells[i] == Dark)
                         {
                             cells[i] = Kept;
-                            marks[i] |= MarkSurfaceSight;
+                            marks[TargetMarkIndex(x, z, y, targetMin, targetSpan, worldHeight)] |= MarkSurfaceSight;
                             halo.Add(i);
                         }
                         bits &= bits - 1;
@@ -613,8 +623,9 @@ public static class LodCaveCull
             if (x < targetMin || x > targetMax || z < targetMin || z > targetMax
                 || y < 0 || y >= worldHeight) return;
             int nearby = Index(x, z, y, span, worldHeight);
-            if (cells[nearby] == Solid || (marks[nearby] & MarkSurfaceSight) != 0) return;
-            marks[nearby] |= MarkSurfaceSight;
+            int markIndex = TargetMarkIndex(x, z, y, targetMin, targetSpan, worldHeight);
+            if (cells[nearby] == Solid || (marks[markIndex] & MarkSurfaceSight) != 0) return;
+            marks[markIndex] |= MarkSurfaceSight;
             if (cells[nearby] == Dark) cells[nearby] = Kept;
             halo.Add(nearby);
         }
@@ -772,45 +783,39 @@ public static class LodCaveCull
     static void SpreadDaylight(Workspace work, int span, int worldHeight, int reach, int step)
     {
         byte[] cells = work.Cells;
-        byte[] marks = work.Marks;
-        bool[] unknownColumn = work.UnknownColumn;
         List<int>[] buckets = work.Buckets;
 
-        void Seed(int x, int z, int y, bool unknown)
+        void Seed(int x, int z, int y)
         {
             int i = Index(x, z, y, span, worldHeight);
             if (cells[i] != Dark) return;
             cells[i] = (byte)reach;
-            if (unknown || unknownColumn[z * span + x]) marks[i] = MarkUnknownLight;
             buckets[reach].Add(i);
         }
 
-        // The four walls first, then the sky. Both seed the same cells to the same value,
-        // so the classification is unchanged; the order decides only which provenance a
-        // shared corner cell records, and "unknown" is the one worth knowing about.
+        // Seed the four window walls and the open sky above the volume.
         for (int y = 0; y < worldHeight; y++)
         {
             for (int t = 0; t < span; t++)
             {
-                Seed(0, t, y, true);
-                Seed(span - 1, t, y, true);
-                Seed(t, 0, y, true);
-                Seed(t, span - 1, y, true);
+                Seed(0, t, y);
+                Seed(span - 1, t, y);
+                Seed(t, 0, y);
+                Seed(t, span - 1, y);
             }
         }
         for (int z = 0; z < span; z++)
         {
-            for (int x = 0; x < span; x++) Seed(x, z, worldHeight - 1, false);
+            for (int x = 0; x < span; x++) Seed(x, z, worldHeight - 1);
         }
 
-        void Spread(int x, int z, int y, int value, bool unknown)
+        void Spread(int x, int z, int y, int value)
         {
             if (value <= 0) return;
             if (x < 0 || x >= span || z < 0 || z >= span || y < 0 || y >= worldHeight) return;
             int i = Index(x, z, y, span, worldHeight);
             if (cells[i] == Solid || cells[i] >= value) return;
             cells[i] = (byte)value;
-            marks[i] = unknown || unknownColumn[z * span + x] ? MarkUnknownLight : (byte)0;
             buckets[value].Add(i);
         }
 
@@ -829,373 +834,15 @@ public static class LodCaveCull
                 int column = i / worldHeight;
                 int x = column % span;
                 int z = column / span;
-                // The brightest path to a cell settles it, and its provenance travels on
-                // with it. A dimmer genuine path arriving later does not relabel it, so a
-                // cell reachable both ways stays labelled unknown - the conservative
-                // direction for a measurement whose whole purpose is to size the unknown.
-                bool unknown = (marks[i] & MarkUnknownLight) != 0;
 
-                Spread(x, z, y - 1, level == reach ? reach : level - 1, unknown);
-                Spread(x, z, y + 1, level - 1, unknown);
-                Spread(x - 1, z, y, level - step, unknown);
-                Spread(x + 1, z, y, level - step, unknown);
-                Spread(x, z - 1, y, level - step, unknown);
-                Spread(x, z + 1, y, level - step, unknown);
+                Spread(x, z, y - 1, level == reach ? reach : level - 1);
+                Spread(x, z, y + 1, level - 1);
+                Spread(x - 1, z, y, level - step);
+                Spread(x + 1, z, y, level - step);
+                Spread(x, z - 1, y, level - step);
+                Spread(x, z + 1, y, level - step);
             }
         }
-    }
-
-    /// <summary>
-    /// Promote every dark pocket with two or more separate ways in back to kept. Patches are
-    /// grouped among the frontier cells themselves rather than through open air, which is the
-    /// whole point: both mouths of a through-tunnel reach the same sky, so grouping through
-    /// the sky would call them one way in and plug the tunnel anyway.
-    /// </summary>
-    static void KeepPassageBackbones(Workspace work, int span, int worldHeight)
-    {
-        byte[] cells = work.Cells;
-        bool[] visited = work.Visited;
-        List<int> pocket = work.Pocket;
-        List<int> frontier = work.Frontier;
-
-        for (int start = 0; start < cells.Length; start++)
-        {
-            if (cells[start] != Dark || visited[start]) continue;
-
-            pocket.Clear();
-            frontier.Clear();
-            visited[start] = true;
-            pocket.Add(start);
-
-            for (int at = 0; at < pocket.Count; at++)
-            {
-                int i = pocket[at];
-                int y = i % worldHeight;
-                int column = i / worldHeight;
-                int x = column % span;
-                int z = column / span;
-
-                Visit(x, z, y - 1);
-                Visit(x, z, y + 1);
-                Visit(x - 1, z, y);
-                Visit(x + 1, z, y);
-                Visit(x, z - 1, y);
-                Visit(x, z + 1, y);
-            }
-
-            Dictionary<int, int> patchByCell = LabelPatches(
-                frontier, span, worldHeight, out int patchCount);
-            if (patchCount < 2) continue;
-
-            // Telemetry only, and it changes no decision: whether any of the terminals
-            // that saved this component is a patch of light that entered from the window
-            // wall or an uncaptured column, rather than from terrain we have actually
-            // seen. That is the difference between "a tunnel goes through here" and "we
-            // have no idea what is on the other side", and the two want different fixes.
-            bool unknownTerminal = false;
-            foreach (int cell in patchByCell.Keys)
-            {
-                if ((work.Marks[cell] & MarkUnknownLight) == 0) continue;
-                unknownTerminal = true;
-                break;
-            }
-
-            KeepTerminalBackbone(cells, visited, pocket, patchByCell,
-                patchCount, span, worldHeight);
-
-            if (unknownTerminal)
-            {
-                foreach (int i in pocket)
-                {
-                    if (cells[i] == Kept) work.Marks[i] = MarkUnknownKeep;
-                }
-            }
-
-            void Visit(int x, int z, int y)
-            {
-                if (x < 0 || x >= span || z < 0 || z >= span || y < 0 || y >= worldHeight) return;
-                int n = Index(x, z, y, span, worldHeight);
-                byte value = cells[n];
-                if (value == Solid) return;
-                if (value != Dark && value != Kept) { frontier.Add(n); return; }
-                if (visited[n]) return;
-                visited[n] = true;
-                pocket.Add(n);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Label connected groups among the frontier cells, touching on any of the 26 directions
-    /// so that a merely ragged opening is not mistaken for two of them. The labels become
-    /// distinct terminals in the passage graph below.
-    /// </summary>
-    static Dictionary<int, int> LabelPatches(List<int> frontier,
-        int span, int worldHeight, out int patchCount)
-    {
-        var members = new HashSet<int>(frontier);
-        var labels = new Dictionary<int, int>(members.Count);
-        var stack = new Stack<int>();
-        patchCount = 0;
-
-        foreach (int start in frontier)
-        {
-            if (labels.ContainsKey(start)) continue;
-            int patch = patchCount++;
-            labels[start] = patch;
-
-            stack.Push(start);
-            while (stack.Count > 0)
-            {
-                int i = stack.Pop();
-                int y = i % worldHeight;
-                int column = i / worldHeight;
-                int x = column % span;
-                int z = column / span;
-
-                for (int dy = -1; dy <= 1; dy++)
-                {
-                    for (int dz = -1; dz <= 1; dz++)
-                    {
-                        for (int dx = -1; dx <= 1; dx++)
-                        {
-                            if (dx == 0 && dy == 0 && dz == 0) continue;
-                            int nx = x + dx, nz = z + dz, ny = y + dy;
-                            if (nx < 0 || nx >= span || nz < 0 || nz >= span
-                                || ny < 0 || ny >= worldHeight) continue;
-                            int n = Index(nx, nz, ny, span, worldHeight);
-                            if (!members.Contains(n) || labels.ContainsKey(n)) continue;
-                            labels[n] = patch;
-                            stack.Push(n);
-                        }
-                    }
-                }
-            }
-        }
-        return labels;
-    }
-
-    /// <summary>
-    /// Keep only the conservative topological backbone joining distinct light-frontier
-    /// patches. Dark cells are contracted by horizontal column before analysis. That
-    /// contraction can invent connections and therefore keep too much, but it cannot erase
-    /// a real entrance-to-entrance route. A bridge whose far subtree has no entrance is the
-    /// only thing removed; rooms, loops, wide ambiguous junctions and every through-route
-    /// remain fail-open.
-    /// </summary>
-    static void KeepTerminalBackbone(byte[] cells, bool[] visited, List<int> pocket,
-        Dictionary<int, int> patchByCell, int patchCount, int span, int worldHeight)
-    {
-        var nodeByColumn = new Dictionary<int, int>();
-        foreach (int i in pocket)
-        {
-            int column = i / worldHeight;
-            if (!nodeByColumn.ContainsKey(column)) nodeByColumn[column] = nodeByColumn.Count;
-        }
-
-        int darkNodes = nodeByColumn.Count;
-        int nodeCount = darkNodes + patchCount;
-        var edgeKeys = new HashSet<ulong>();
-
-        void AddEdge(int a, int b)
-        {
-            if (a == b) return;
-            uint lo = (uint)Math.Min(a, b);
-            uint hi = (uint)Math.Max(a, b);
-            edgeKeys.Add(((ulong)hi << 32) | lo);
-        }
-
-        foreach (int i in pocket)
-        {
-            int y = i % worldHeight;
-            int column = i / worldHeight;
-            int x = column % span;
-            int z = column / span;
-            int node = nodeByColumn[column];
-
-            // One edge per neighbouring column. Contracting the vertical cross-section is
-            // deliberate: a thick corridor remains one topological route rather than a
-            // bundle of parallel voxel edges that would make every dead end look cyclic.
-            ConnectDark(x + 1, z, y);
-            ConnectDark(x, z + 1, y);
-
-            ConnectFrontier(x, z, y - 1);
-            ConnectFrontier(x, z, y + 1);
-            ConnectFrontier(x - 1, z, y);
-            ConnectFrontier(x + 1, z, y);
-            ConnectFrontier(x, z - 1, y);
-            ConnectFrontier(x, z + 1, y);
-
-            void ConnectDark(int nx, int nz, int ny)
-            {
-                if (nx < 0 || nx >= span || nz < 0 || nz >= span
-                    || ny < 0 || ny >= worldHeight) return;
-                int n = Index(nx, nz, ny, span, worldHeight);
-                if (cells[n] != Dark || !visited[n]) return;
-                int neighborColumn = n / worldHeight;
-                if (nodeByColumn.TryGetValue(neighborColumn, out int other)) AddEdge(node, other);
-            }
-
-            void ConnectFrontier(int nx, int nz, int ny)
-            {
-                if (nx < 0 || nx >= span || nz < 0 || nz >= span
-                    || ny < 0 || ny >= worldHeight) return;
-                int n = Index(nx, nz, ny, span, worldHeight);
-                if (patchByCell.TryGetValue(n, out int patch)) AddEdge(node, darkNodes + patch);
-            }
-        }
-
-        var edges = new PassageEdge[edgeKeys.Count];
-        var adjacency = new List<int>[nodeCount];
-        for (int i = 0; i < nodeCount; i++) adjacency[i] = new List<int>();
-
-        int edgeAt = 0;
-        foreach (ulong key in edgeKeys)
-        {
-            int a = (int)(key & uint.MaxValue);
-            int b = (int)(key >> 32);
-            edges[edgeAt] = new PassageEdge(a, b);
-            adjacency[a].Add(edgeAt);
-            adjacency[b].Add(edgeAt);
-            edgeAt++;
-        }
-
-        bool[] bridges = FindBridges(edges, adjacency);
-        var parent = new int[nodeCount];
-        for (int i = 0; i < nodeCount; i++) parent[i] = i;
-
-        int Root(int n)
-        {
-            while (parent[n] != n)
-            {
-                parent[n] = parent[parent[n]];
-                n = parent[n];
-            }
-            return n;
-        }
-
-        void Union(int a, int b)
-        {
-            a = Root(a);
-            b = Root(b);
-            if (a != b) parent[b] = a;
-        }
-
-        for (int e = 0; e < edges.Length; e++)
-        {
-            if (!bridges[e]) Union(edges[e].A, edges[e].B);
-        }
-
-        var componentByRoot = new Dictionary<int, int>();
-        var componentOf = new int[nodeCount];
-        for (int n = 0; n < nodeCount; n++)
-        {
-            int root = Root(n);
-            if (!componentByRoot.TryGetValue(root, out int component))
-            {
-                component = componentByRoot.Count;
-                componentByRoot[root] = component;
-            }
-            componentOf[n] = component;
-        }
-
-        int componentCount = componentByRoot.Count;
-        var tree = new List<int>[componentCount];
-        var terminals = new int[componentCount];
-        for (int i = 0; i < componentCount; i++) tree[i] = new List<int>();
-        for (int patch = 0; patch < patchCount; patch++)
-            terminals[componentOf[darkNodes + patch]]++;
-
-        for (int e = 0; e < edges.Length; e++)
-        {
-            if (!bridges[e]) continue;
-            int a = componentOf[edges[e].A];
-            int b = componentOf[edges[e].B];
-            if (a == b) continue;
-            tree[a].Add(b);
-            tree[b].Add(a);
-        }
-
-        // Repeatedly peel terminal-free leaves. What remains is exactly the bridge-tree
-        // subtree needed to connect all distinct entrance patches.
-        var degree = tree.Select(v => v.Count).ToArray();
-        var removed = new bool[componentCount];
-        var queue = new Queue<int>();
-        for (int i = 0; i < componentCount; i++)
-        {
-            if (degree[i] <= 1 && terminals[i] == 0) queue.Enqueue(i);
-        }
-        while (queue.Count > 0)
-        {
-            int leaf = queue.Dequeue();
-            if (removed[leaf] || terminals[leaf] != 0 || degree[leaf] > 1) continue;
-            removed[leaf] = true;
-            foreach (int other in tree[leaf])
-            {
-                if (removed[other]) continue;
-                degree[other]--;
-                if (degree[other] <= 1 && terminals[other] == 0) queue.Enqueue(other);
-            }
-        }
-
-        foreach (int i in pocket)
-        {
-            int node = nodeByColumn[i / worldHeight];
-            if (!removed[componentOf[node]]) cells[i] = Kept;
-        }
-    }
-
-    static bool[] FindBridges(PassageEdge[] edges, List<int>[] adjacency)
-    {
-        int nodes = adjacency.Length;
-        var discovered = new int[nodes];
-        var low = new int[nodes];
-        var parentEdge = new int[nodes];
-        var nextEdge = new int[nodes];
-        Array.Fill(parentEdge, -1);
-        var bridges = new bool[edges.Length];
-        var stack = new Stack<int>();
-        int time = 0;
-
-        for (int root = 0; root < nodes; root++)
-        {
-            if (discovered[root] != 0) continue;
-            discovered[root] = low[root] = ++time;
-            stack.Push(root);
-
-            while (stack.Count > 0)
-            {
-                int node = stack.Peek();
-                if (nextEdge[node] < adjacency[node].Count)
-                {
-                    int edgeId = adjacency[node][nextEdge[node]++];
-                    if (edgeId == parentEdge[node]) continue;
-                    PassageEdge edge = edges[edgeId];
-                    int other = edge.A == node ? edge.B : edge.A;
-                    if (discovered[other] == 0)
-                    {
-                        parentEdge[other] = edgeId;
-                        discovered[other] = low[other] = ++time;
-                        stack.Push(other);
-                    }
-                    else
-                    {
-                        low[node] = Math.Min(low[node], discovered[other]);
-                    }
-                    continue;
-                }
-
-                stack.Pop();
-                int through = parentEdge[node];
-                if (through < 0) continue;
-                PassageEdge parent = edges[through];
-                int above = parent.A == node ? parent.B : parent.A;
-                if (low[node] > discovered[above]) bridges[through] = true;
-                low[above] = Math.Min(low[above], low[node]);
-            }
-        }
-
-        return bridges;
     }
 
     /// <summary>
@@ -1409,12 +1056,14 @@ public static class LodCaveCull
     /// column's lowest stored run to the top of its highest. Above that is sky and below
     /// it is nothing at all, and neither is a cave the rule could ever have removed.
     /// </summary>
-    static void Account(Workspace work, SectionSnapshot self,
-        int span, int margin, int worldHeight)
+    static void Account(RetentionCounters counters, Workspace work, SectionSnapshot self,
+        int span, int margin, int worldHeight, bool preserveSurfaceSight)
     {
         byte[] cells = work.Cells;
         byte[] marks = work.Marks;
         int grid = LodSection.GridSize;
+        int targetMin = margin - 1;
+        int targetSpan = grid + 2;
         const byte NotFill = LodPaletteEntry.FlagWater
             | LodPaletteEntry.FlagThin | LodPaletteEntry.FlagSkip
             | LodPaletteEntry.FlagSnowLayer;
@@ -1475,8 +1124,11 @@ public static class LodCaveCull
                     }
                     else if (value == Kept)
                     {
-                        if ((marks[i] & MarkSurfaceSight) != 0) { sight++; sightF += faces; }
-                        else if ((marks[i] & MarkUnknownKeep) != 0) { unknown++; unknownF += faces; }
+                        if (preserveSurfaceSight
+                            && (marks[TargetMarkIndex(wx, wz, y, targetMin, targetSpan, worldHeight)] & MarkSurfaceSight) != 0)
+                        {
+                            sight++; sightF += faces;
+                        }
                         else { route++; routeF += faces; }
                     }
                     else { lit++; litF += faces; }
@@ -1484,22 +1136,22 @@ public static class LodCaveCull
             }
         }
 
-        Interlocked.Increment(ref sectionsAccounted);
-        Interlocked.Add(ref uncapturedColumns, uncaptured);
-        Interlocked.Add(ref litCells, lit);
-        Interlocked.Add(ref litFaces, litF);
-        Interlocked.Add(ref sightCells, sight);
-        Interlocked.Add(ref sightFaces, sightF);
-        Interlocked.Add(ref routeCells, route);
-        Interlocked.Add(ref routeFaces, routeF);
-        Interlocked.Add(ref unknownCells, unknown);
-        Interlocked.Add(ref unknownFaces, unknownF);
-        Interlocked.Add(ref noFillCells, noFill);
-        Interlocked.Add(ref noFillFaces, noFillF);
-        Interlocked.Add(ref waterCells, water);
-        Interlocked.Add(ref waterFaces, waterF);
-        Interlocked.Add(ref removedCells, removed);
-        Interlocked.Add(ref removedFaces, removedF);
+        Interlocked.Increment(ref counters.SectionsAccounted);
+        Interlocked.Add(ref counters.UncapturedColumns, uncaptured);
+        Interlocked.Add(ref counters.LitCells, lit);
+        Interlocked.Add(ref counters.LitFaces, litF);
+        Interlocked.Add(ref counters.SightCells, sight);
+        Interlocked.Add(ref counters.SightFaces, sightF);
+        Interlocked.Add(ref counters.RouteCells, route);
+        Interlocked.Add(ref counters.RouteFaces, routeF);
+        Interlocked.Add(ref counters.UnknownCells, unknown);
+        Interlocked.Add(ref counters.UnknownFaces, unknownF);
+        Interlocked.Add(ref counters.NoFillCells, noFill);
+        Interlocked.Add(ref counters.NoFillFaces, noFillF);
+        Interlocked.Add(ref counters.WaterCells, water);
+        Interlocked.Add(ref counters.WaterFaces, waterF);
+        Interlocked.Add(ref counters.RemovedCells, removed);
+        Interlocked.Add(ref counters.RemovedFaces, removedF);
     }
 
     /// <summary>
