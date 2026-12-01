@@ -29,6 +29,7 @@ public static class StoreChecks
         BackgroundForeignDecodeIsBoundedAndIsolated(c);
         InterruptionMarkerFollowsDurableMipWrite(c);
         Rejection(c);
+        LoadSectionUnlocksDuringDeserializeAndGuardsCorruptDelete(c);
         PurgeKeepsMatchingData(c);
         ColumnFingerprintsSurviveAReopen(c);
     }
@@ -1051,6 +1052,165 @@ public static class StoreChecks
             "the decoder preserves the rowid a merge record will name");
         c.Eq(42L, merge.ExpectedContentRevision,
             "the decoder preserves the revision that guards a newer-wins merge");
+    }
+
+    static void LoadSectionUnlocksDuringDeserializeAndGuardsCorruptDelete(Check c)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "vh-store-unlock-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string path = Path.Combine(dir, "cache.db");
+            var logger = new CaptureLogger();
+            byte[] good = LodStore.Serialize(Fixtures.Snapshot(Fixtures.SolidSection()));
+            byte[] bad = new byte[] { 4, 0xFF, 0xFE, 0xFD };
+
+            using (var store = new LodStore(logger))
+            {
+                c.True(store.Open(path), "the test store opens");
+
+                // 1. Lock is released before Deserialize: another thread can write while LoadSection is off-lock.
+                store.SaveBlob(0, 1, 0, good, applyToParent: false);
+                bool concurrentWriteCompleted = false;
+                store.BeforeLoadDeserialize = () =>
+                {
+                    Task writer = Task.Run(() => store.SaveBlob(0, 10, 0, good, applyToParent: false));
+                    concurrentWriteCompleted = writer.Wait(3000);
+                };
+                LodSection? loaded = store.LoadSection(0, 1, 0, null!, resolveBlockIds: false);
+                store.BeforeLoadDeserialize = null;
+                c.True(loaded != null && concurrentWriteCompleted,
+                    "LoadSection releases the database lock before decompressing so concurrent writes do not stall");
+
+                // 2. Unraced corrupt row is deleted along with its SiblingMerge record.
+                long key2 = LodWorld.SectionKey(0, 2, 0);
+                store.SaveBlob(0, 2, 0, bad, applyToParent: false);
+                store.SaveSiblingMerges(new[] { (key2, 102L) });
+                c.Eq(null, store.LoadSection(0, 2, 0, null!, resolveBlockIds: false),
+                    "an unreadable row returns null");
+                var mergesAfterUnraced = new Dictionary<long, long>();
+                store.LoadSiblingMerges((k, r) => mergesAfterUnraced[k] = r);
+                c.False(mergesAfterUnraced.ContainsKey(key2),
+                    "deleting an unraced unreadable row also deletes its SiblingMerge record");
+                {
+                    var csb = new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+                    {
+                        DataSource = path, Pooling = false,
+                    };
+                    using var verifyConn = new Microsoft.Data.Sqlite.SqliteConnection(csb.ToString());
+                    verifyConn.Open();
+                    using var countCmd = verifyConn.CreateCommand();
+                    countCmd.CommandText = "SELECT COUNT(*) FROM Section WHERE Detail=0 AND SX=2 AND SZ=0";
+                    c.Eq(0L, (long)(countCmd.ExecuteScalar() ?? -1L),
+                        "the unraced unreadable row was actually deleted from Section");
+                }
+
+                // 3. TOCTOU race (INSERT OR REPLACE): fresher row + SiblingMerge survive when replaced off-lock.
+                long key3 = LodWorld.SectionKey(0, 3, 0);
+                store.SaveBlob(0, 3, 0, bad, applyToParent: false);
+                store.SaveSiblingMerges(new[] { (key3, 103L) });
+                store.BeforeLoadDeserialize = () =>
+                {
+                    Task.Run(() =>
+                    {
+                        store.SaveBlob(0, 3, 0, good, applyToParent: false);
+                        store.SaveSiblingMerges(new[] { (key3, 203L) });
+                    }).Wait(3000);
+                };
+                c.Eq(null, store.LoadSection(0, 3, 0, null!, resolveBlockIds: false),
+                    "the stale load that read corrupt bytes still returns null");
+                store.BeforeLoadDeserialize = null;
+                LodSection? survived = store.LoadSection(0, 3, 0, null!, resolveBlockIds: false);
+                c.True(survived != null,
+                    "a fresher row written while the stale load was decompressing is NOT deleted");
+                var mergesAfterRace = new Dictionary<long, long>();
+                store.LoadSiblingMerges((k, r) => mergesAfterRace[k] = r);
+                c.True(mergesAfterRace.TryGetValue(key3, out long survivedRowid) && survivedRowid == 203L,
+                    "the fresher row's SiblingMerge record survives the stale load's guarded delete");
+
+                // 4. Same-rowid in-place UPDATE race: Data=@data guard still protects the fresher row.
+                long key4 = LodWorld.SectionKey(0, 4, 0);
+                store.SaveBlob(0, 4, 0, bad, applyToParent: false);
+                store.SaveSiblingMerges(new[] { (key4, 104L) });
+                store.BeforeLoadDeserialize = () =>
+                {
+                    var csb = new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+                    {
+                        DataSource = path, Pooling = false,
+                    };
+                    using var ext = new Microsoft.Data.Sqlite.SqliteConnection(csb.ToString());
+                    ext.Open();
+                    using var cmd = ext.CreateCommand();
+                    cmd.CommandText = "UPDATE Section SET Data=@good WHERE Detail=0 AND SX=4 AND SZ=0";
+                    cmd.Parameters.Add("@good", Microsoft.Data.Sqlite.SqliteType.Blob).Value = good;
+                    cmd.ExecuteNonQuery();
+                };
+                c.Eq(null, store.LoadSection(0, 4, 0, null!, resolveBlockIds: false),
+                    "the stale load returns null after an in-place same-rowid replacement");
+                store.BeforeLoadDeserialize = null;
+                c.True(store.LoadSection(0, 4, 0, null!, resolveBlockIds: false) != null,
+                    "the Data=@data predicate protects even a same-rowid in-place update from stale deletion");
+                var mergesAfterInPlace = new Dictionary<long, long>();
+                store.LoadSiblingMerges((k, r) => mergesAfterInPlace[k] = r);
+                c.True(mergesAfterInPlace.TryGetValue(key4, out long inPlaceRowid) && inPlaceRowid == 104L,
+                    "the in-place updated row's SiblingMerge record also survives");
+
+                // 5. Concurrent Close() + Open(secondDb) while off-lock decoding a corrupt row does not touch the reopened DB,
+                //    even when both DBs hold the EXACT same (Detail, SX, SZ, rowid=1, Data) row.
+                string pathA = Path.Combine(dir, "cacheA.db");
+                string pathB = Path.Combine(dir, "cacheB.db");
+                using (var reopenStore = new LodStore(logger))
+                {
+                    c.True(reopenStore.Open(pathA), "fresh cacheA opens for isolated generation check");
+                    reopenStore.SaveBlob(0, 5, 0, bad, applyToParent: false); // rowid 1 in cacheA
+                    reopenStore.BeforeLoadDeserialize = () =>
+                    {
+                        reopenStore.Close();
+                        reopenStore.Open(pathB);
+                        reopenStore.SaveBlob(0, 5, 0, bad, applyToParent: false); // rowid 1 in cacheB, identical key + bytes
+                    };
+                    LodSection? afterReopen = null;
+                    c.NoThrow(() => afterReopen = reopenStore.LoadSection(0, 5, 0, null!, resolveBlockIds: false),
+                        "closing and reopening the store mid-deserialize does not throw");
+                    reopenStore.BeforeLoadDeserialize = null;
+                    c.Eq(null, afterReopen, "a corrupt load across a close/reopen returns null");
+                }
+                {
+                    var csb2 = new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+                    {
+                        DataSource = pathB, Pooling = false,
+                    };
+                    using var verifyConn2 = new Microsoft.Data.Sqlite.SqliteConnection(csb2.ToString());
+                    verifyConn2.Open();
+                    using var countCmd2 = verifyConn2.CreateCommand();
+                    countCmd2.CommandText = "SELECT rowid FROM Section WHERE Detail=0 AND SX=5 AND SZ=0";
+                    c.Eq(1L, (long)(countCmd2.ExecuteScalar() ?? -1L),
+                        "openGeneration alone protects an identical rowid=1 row in a reopened database");
+                }
+
+                // 6. Concurrent Close() while off-lock decoding a VALID blob returns null.
+                store.SaveBlob(0, 6, 0, good, applyToParent: false);
+                store.BeforeLoadDeserialize = () => store.Close();
+                LodSection? validAfterClose = null;
+                c.NoThrow(() => validAfterClose = store.LoadSection(0, 6, 0, null!, resolveBlockIds: false),
+                    "closing the store while a valid row is decompressing off-lock does not throw");
+                store.BeforeLoadDeserialize = null;
+                c.Eq(null, validAfterClose,
+                    "a valid load whose store closed mid-deserialize returns null instead of publishing stale state");
+
+                // 7. Writes after Close() throw instead of silently reporting success as durable.
+                c.Throws<ObjectDisposedException>(() => store.SaveBlob(0, 7, 0, good, applyToParent: false),
+                    "SaveBlob after Close throws instead of silently dropping the write");
+                c.Throws<ObjectDisposedException>(() => store.SaveBatch(new[]
+                {
+                    Fixtures.Snapshot(Fixtures.SolidSection()),
+                }), "SaveBatch after Close throws so the storage worker never marks a skipped batch durable");
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { /* a temp directory */ }
+        }
     }
 
     static LodForeignDecodeResult WaitForForeign(LodStorageThread worker, Check c)

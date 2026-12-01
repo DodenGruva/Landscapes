@@ -34,6 +34,8 @@ public class LodStore : SQLiteDBConnection
 
     SqliteCommand? upsertCmd;
     SqliteCommand? sectionVersionCmd;
+    bool closed;
+    long openGeneration;
 
     /// <summary>
     /// Whether every row this store writes carries a section version (the terrain-change plan's
@@ -80,7 +82,15 @@ public class LodStore : SQLiteDBConnection
     {
         string error = "";
         bool ok = OpenOrCreate(filePath, ref error, true, true, false);
-        if (!ok) logger.Error("[Landscapes] Could not open LOD cache {0}: {1}", filePath, error);
+        if (ok)
+        {
+            lock (transactionLock)
+            {
+                Volatile.Write(ref closed, false);
+                Volatile.Write(ref openGeneration, openGeneration + 1);
+            }
+        }
+        else logger.Error("[Landscapes] Could not open LOD cache {0}: {1}", filePath, error);
         return ok;
     }
 
@@ -530,10 +540,10 @@ public class LodStore : SQLiteDBConnection
     /// </summary>
     public void SaveBlob(int level, int sx, int sz, byte[] data, bool applyToParent)
     {
-        if (upsertCmd == null) return;
-
         lock (transactionLock)
         {
+            if (closed) throw new ObjectDisposedException(nameof(LodStore));
+            if (upsertCmd == null) return;
             if (!versionSections)
             {
                 ExecuteUpsert(level, sx, sz, data, applyToParent, 0);
@@ -582,13 +592,16 @@ public class LodStore : SQLiteDBConnection
     /// </summary>
     public void SaveBatch(IReadOnlyList<LodSaveSnapshot> snapshots)
     {
-        if (upsertCmd == null || snapshots.Count == 0) return;
+        if (snapshots.Count == 0) return;
+        if (Volatile.Read(ref closed)) throw new ObjectDisposedException(nameof(LodStore));
 
         var blobs = new byte[snapshots.Count][];
         for (int i = 0; i < snapshots.Count; i++) blobs[i] = Serialize(snapshots[i]);
 
         lock (transactionLock)
         {
+            if (closed) throw new ObjectDisposedException(nameof(LodStore));
+            if (upsertCmd == null) return;
             using SqliteTransaction transaction = sqliteConn.BeginTransaction();
             upsertCmd.Transaction = transaction;
             if (sectionVersionCmd != null) sectionVersionCmd.Transaction = transaction;
@@ -636,6 +649,9 @@ public class LodStore : SQLiteDBConnection
 
     SqliteCommand? loadOneCmd;
 
+    /// <summary>Test hook invoked after releasing the DB lock and before deserializing a loaded blob.</summary>
+    internal Action? BeforeLoadDeserialize;
+
     /// <summary>Load a single section row, or null if absent/unreadable. Used for demand reload after RAM eviction.</summary>
     /// <param name="resolveBlockIds">
     /// False when called from the storage thread: palette codes are kept on the
@@ -644,12 +660,18 @@ public class LodStore : SQLiteDBConnection
     /// </param>
     public LodSection? LoadSection(int level, int sx, int sz, IWorldAccessor world, bool resolveBlockIds = true)
     {
+        byte[] bytes;
+        long rowid;
+        long generation;
         lock (transactionLock)
         {
+            if (closed || sqliteConn == null || sqliteConn.State != System.Data.ConnectionState.Open)
+                return null;
+            generation = openGeneration;
             if (loadOneCmd == null)
             {
                 loadOneCmd = sqliteConn.CreateCommand();
-                loadOneCmd.CommandText = "SELECT Data FROM Section WHERE Detail=@detail AND SX=@sx AND SZ=@sz";
+                loadOneCmd.CommandText = "SELECT rowid, Data FROM Section WHERE Detail=@detail AND SX=@sx AND SZ=@sz";
                 loadOneCmd.Parameters.Add("@detail", SqliteType.Integer);
                 loadOneCmd.Parameters.Add("@sx", SqliteType.Integer);
                 loadOneCmd.Parameters.Add("@sz", SqliteType.Integer);
@@ -660,19 +682,27 @@ public class LodStore : SQLiteDBConnection
             loadOneCmd.Parameters["@sx"].Value = sx;
             loadOneCmd.Parameters["@sz"].Value = sz;
 
-            object? blob = loadOneCmd.ExecuteScalar();
-            if (blob is not byte[] bytes) return null;
-
-            LodSection? section = Deserialize(bytes, resolveBlockIds ? world : null);
-            if (section == null)
-            {
-                // Unreadable data must never linger to slow down or confuse future
-                // sessions - delete on sight; the area recaptures on exploration.
-                logger.Warning("[Landscapes] Deleting unreadable cached section L{0} {1},{2}", level, sx, sz);
-                DeleteSection(level, sx, sz);
-            }
-            return section;
+            using SqliteDataReader reader = loadOneCmd.ExecuteReader();
+            if (!reader.Read() || reader.IsDBNull(1)) return null;
+            rowid = reader.GetInt64(0);
+            if (reader.GetValue(1) is not byte[] blob) return null;
+            bytes = blob;
         }
+
+        BeforeLoadDeserialize?.Invoke();
+
+        // Decompress off-lock so concurrent checkpoint writes and reads never stall behind Deflate.
+        LodSection? section = Deserialize(bytes, resolveBlockIds ? world : null);
+        if (section != null)
+            return Volatile.Read(ref openGeneration) == generation ? section : null;
+
+        if (DeleteSectionIfMatching(level, sx, sz, rowid, bytes, generation))
+        {
+            // Unreadable data must never linger to slow down or confuse future
+            // sessions - delete on sight; the area recaptures on exploration.
+            logger.Warning("[Landscapes] Deleting unreadable cached section L{0} {1},{2}", level, sx, sz);
+        }
+        return null;
     }
 
     /// <summary>
@@ -786,16 +816,47 @@ public class LodStore : SQLiteDBConnection
         section.PendingPaletteCodes = null;
     }
 
-    void DeleteSection(int level, int sx, int sz)
+    bool DeleteSectionIfMatching(int level, int sx, int sz, long expectedRowid, byte[] expectedBytes,
+        long expectedGeneration)
     {
-        // Its merge record goes with it: the record describes a copy that no longer exists.
-        using var cmd = sqliteConn.CreateCommand();
-        cmd.CommandText = "DELETE FROM Section WHERE Detail=@detail AND SX=@sx AND SZ=@sz;"
-            + "DELETE FROM SiblingMerge WHERE Detail=@detail AND SX=@sx AND SZ=@sz";
-        cmd.Parameters.AddWithValue("@detail", level);
-        cmd.Parameters.AddWithValue("@sx", sx);
-        cmd.Parameters.AddWithValue("@sz", sz);
-        cmd.ExecuteNonQuery();
+        lock (transactionLock)
+        {
+            if (closed || openGeneration != expectedGeneration
+                || sqliteConn == null || sqliteConn.State != System.Data.ConnectionState.Open)
+                return false;
+            using SqliteTransaction transaction = sqliteConn.BeginTransaction();
+            int deleted;
+            using (var cmd = sqliteConn.CreateCommand())
+            {
+                cmd.Transaction = transaction;
+                cmd.CommandText = "DELETE FROM Section WHERE Detail=@detail AND SX=@sx AND SZ=@sz"
+                    + " AND rowid=@rowid AND Data=@data";
+                cmd.Parameters.AddWithValue("@detail", level);
+                cmd.Parameters.AddWithValue("@sx", sx);
+                cmd.Parameters.AddWithValue("@sz", sz);
+                cmd.Parameters.AddWithValue("@rowid", expectedRowid);
+                cmd.Parameters.Add("@data", SqliteType.Blob).Value = expectedBytes;
+                deleted = cmd.ExecuteNonQuery();
+            }
+            if (deleted > 0)
+            {
+                // Its merge record goes with it: the record describes a copy that no longer exists.
+                using var mergeCmd = sqliteConn.CreateCommand();
+                mergeCmd.Transaction = transaction;
+                mergeCmd.CommandText = "DELETE FROM SiblingMerge WHERE Detail=@detail AND SX=@sx AND SZ=@sz";
+                mergeCmd.Parameters.AddWithValue("@detail", level);
+                mergeCmd.Parameters.AddWithValue("@sx", sx);
+                mergeCmd.Parameters.AddWithValue("@sz", sz);
+                mergeCmd.ExecuteNonQuery();
+            }
+            else
+            {
+                logger.Detail("[Landscapes] Skipped deleting unreadable cached section L{0} {1},{2}; row changed while decoding",
+                    level, sx, sz);
+            }
+            transaction.Commit();
+            return deleted > 0;
+        }
     }
 
     /// <summary>
@@ -1307,12 +1368,17 @@ public class LodStore : SQLiteDBConnection
 
     public override void Close()
     {
-        upsertCmd?.Dispose();
-        upsertCmd = null;
-        sectionVersionCmd?.Dispose();
-        sectionVersionCmd = null;
-        loadOneCmd?.Dispose();
-        loadOneCmd = null;
+        lock (transactionLock)
+        {
+            Volatile.Write(ref closed, true);
+            Volatile.Write(ref openGeneration, openGeneration + 1);
+            upsertCmd?.Dispose();
+            upsertCmd = null;
+            sectionVersionCmd?.Dispose();
+            sectionVersionCmd = null;
+            loadOneCmd?.Dispose();
+            loadOneCmd = null;
+        }
         base.Close();
     }
 }
