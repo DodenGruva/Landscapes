@@ -203,9 +203,9 @@ public static class StandInChecks
         c.True(uncovered > 0 && meshless > uncovered,
             "the waiting children are counted before a meshless node descends, as they always were");
         string flattened = System.Text.RegularExpressions.Regex.Replace(renderer, @"\s+", " ");
-        c.True(flattened.Contains("LodStandInPolicy.StandInQuarters(uncovered, StandInFix && clusterDrawingThisFrame)",
+        c.True(flattened.Contains("LodStandInPolicy.StandInQuarters(uncovered, StandInFix && (clusterDrawingThisFrame || !opaqueSections.Contains(key)))",
                 StringComparison.Ordinal),
-            "stand-ins are split only while the clustered path, the one that can honour a quarter, draws");
+            "stand-ins are split only while clustered opaque or water-only parents can honour a quarter");
         c.True(renderer.Contains("CollectChildren(key, skipQuarters: quarters);", StringComparison.Ordinal)
             && renderer.Contains("standInQuarters[key] = (byte)quarters;", StringComparison.Ordinal),
             "a partial stand-in descends into its ready quarters and covers only the waiting ones");

@@ -418,6 +418,14 @@ public class MeshJob
     /// the cave reach is: a mesh built half way through a change must not mix two.
     /// </summary>
     public LodLeafShape LeafShape;
+
+    /// <summary>
+    /// Which opaque geometry representations the mesher should build. Defaults to
+    /// <see cref="LodGpuGeometryRetention.All"/> so offline checks and diagnostic fixtures
+    /// continue receiving every format; production mesh jobs request only the active
+    /// regional format (clustered packed).
+    /// </summary>
+    internal LodGpuGeometryRetention OpaqueOutput = LodGpuGeometryRetention.All;
 }
 
 public class MeshResult
@@ -525,10 +533,25 @@ public class MeshResult
         WaterIndices = null;
     }
 
+    /// <summary>
+    /// Opaque geometry formats requested when this result was built. Used to charge accurate
+    /// upload-budget bytes when expanded arrays are omitted in production.
+    /// </summary>
+    internal LodGpuGeometryRetention OpaqueOutput = LodGpuGeometryRetention.All;
+
     /// <summary>Bytes passed to the GPU, excluding unused pooled-array capacity.</summary>
     public long EstimatedUploadBytes => SectionSnapshot.SaturatingAdd(
-        UploadBytes(VertexCount, IndexCount),
+        EstimatedOpaqueUploadBytes,
         UploadBytes(WaterVertexCount, WaterIndexCount));
+
+    long EstimatedOpaqueUploadBytes =>
+        OpaqueOutput.HasFlag(LodGpuGeometryRetention.Expanded)
+            ? UploadBytes(VertexCount, IndexCount)
+            : OpaqueOutput.HasFlag(LodGpuGeometryRetention.ClusteredPacked)
+                ? EstimatedClusteredPackedOpaqueBytes
+                : OpaqueOutput.HasFlag(LodGpuGeometryRetention.Packed)
+                    ? EstimatedPackedOpaqueBytes
+                    : 0;
 
     public long EstimatedPackedOpaqueBytes =>
         LodPackedQuadFormat.Bytes(PackedOpaqueQuadCount);

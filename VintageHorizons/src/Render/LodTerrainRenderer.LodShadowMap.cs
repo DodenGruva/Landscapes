@@ -66,6 +66,13 @@ public partial class LodTerrainRenderer
         lodShadowSectionsDirty = false;
     }
 
+    /// <summary>Immediately withdraws the cached 3D shadow map when opaque arenas change or clear.</summary>
+    void InvalidateLodShadowMap()
+    {
+        lodShadowValid = false;
+        lodShadowSectionsDirty = true;
+    }
+
     /// <summary>Flags the cached 3D shadow map for a throttled refresh when a nearby L0-L2 section changes.</summary>
     void NoteLodShadowMapSectionChanged(long key)
     {
@@ -105,7 +112,7 @@ public partial class LodTerrainRenderer
             return;
         }
         LodGpuGeometryMirror? mirror = gpuShadow.Mirror;
-        if (mirror == null || sectionMeshes.Count == 0)
+        if (mirror == null || opaqueSections.Count == 0)
         {
             lodShadowValid = false;
             return;
@@ -201,7 +208,7 @@ public partial class LodTerrainRenderer
         double l0RadSq = LodShadowMapMath.L0RadiusBlocks * LodShadowMapMath.L0RadiusBlocks;
         int added = 0;
 
-        foreach (long key in sectionMeshes.Keys)
+        foreach (long key in opaqueSections)
         {
             int level = LodWorld.KeyLevel(key);
             if (level > 2) continue;

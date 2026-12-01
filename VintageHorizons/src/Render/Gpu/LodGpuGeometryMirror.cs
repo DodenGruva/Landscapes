@@ -88,6 +88,23 @@ internal enum LodGpuGeometryRetention
     All = Expanded | Packed | ClusteredPacked,
 }
 
+internal enum LodGpuMirrorOutcome
+{
+    Mirrored,
+    ClearedEmpty,
+    Failed,
+}
+
+internal enum LodGpuMirrorFailureReason
+{
+    None,
+    InvalidFormat,
+    CapacityExhausted,
+    BackendAllocationFailed,
+    UploadRejected,
+    VerificationMismatch,
+}
+
 /// <summary>
 /// Regional geometry mirror for live opaque sections. Production retains exactly the selected
 /// expanded, packed, or clustered-packed representation; validation fixtures may request all
@@ -118,6 +135,38 @@ internal sealed class LodGpuGeometryMirror : IDisposable
 
         public long FirstClusteredPackedQuad =>
             ClusteredPackedQuads.Offset / LodPackedQuadFormat.StrideBytes;
+    }
+
+    internal readonly struct StagedMirror
+    {
+        public readonly long Key;
+        public readonly LodGpuMirrorOutcome Outcome;
+        public readonly LodGpuMirrorFailureReason FailureReason;
+        public readonly MirroredSection NewSection;
+        public readonly bool HadPrevious;
+        public readonly MirroredSection Previous;
+        public readonly long LiveBytes;
+        public readonly long TransferredBytes;
+
+        public StagedMirror(
+            long key,
+            LodGpuMirrorOutcome outcome,
+            MirroredSection newSection,
+            bool hadPrevious,
+            MirroredSection previous,
+            long liveBytes,
+            long transferredBytes,
+            LodGpuMirrorFailureReason failureReason = LodGpuMirrorFailureReason.None)
+        {
+            Key = key;
+            Outcome = outcome;
+            FailureReason = failureReason;
+            NewSection = newSection;
+            HadPrevious = hadPrevious;
+            Previous = previous;
+            LiveBytes = liveBytes;
+            TransferredBytes = transferredBytes;
+        }
     }
 
     /// <summary>
@@ -179,6 +228,13 @@ internal sealed class LodGpuGeometryMirror : IDisposable
     public long ClusteredPackedMirroredSections { get; private set; }
     public long ClusteredPackedSkippedSections { get; private set; }
 
+    /// <summary>
+    /// Monotonic counter incremented whenever reclamation or a full clear actually returns
+    /// arena capacity to the free pool. Callers deferring arena-refused sections wait for
+    /// this generation to advance instead of spinning on every frame.
+    /// </summary>
+    public long CapacityReclaimedGeneration { get; private set; }
+
     public LodGpuGeometryMirror(
         ILodGpuArenaBackend backend,
         long ceilingBytes,
@@ -236,30 +292,76 @@ internal sealed class LodGpuGeometryMirror : IDisposable
     public IReadOnlyDictionary<long, MirroredSection> Sections => sections;
 
     /// <summary>
-    /// Mirrors one publication's opaque geometry. New spans are allocated and filled before
-    /// the record is replaced, and only then is the previous pair retired, so the mirror
-    /// never holds a section whose bytes are half old and half new.
+    /// Validation-fixture helper that mirrors and immediately commits one publication's
+    /// opaque geometry, retiring any previous copy on failure. Production callers use
+    /// <see cref="StageMirror"/> / <see cref="CommitStaged"/> / <see cref="RollbackStaged"/>
+    /// through <see cref="LodRenderPathCoordinator.TryPublish"/>.
     /// </summary>
-    public bool Mirror(in LodRenderPublication publication)
+    public bool Mirror(in LodRenderPublication publication) =>
+        TryMirror(publication, retainPreviousOnFailure: false, out _) == LodGpuMirrorOutcome.Mirrored;
+
+    /// <summary>
+    /// Stages and commits one publication in a single call. Distinguishes a valid empty
+    /// opaque section (<see cref="LodGpuMirrorOutcome.ClearedEmpty"/>) from an allocation,
+    /// upload or verification failure (<see cref="LodGpuMirrorOutcome.Failed"/>). When
+    /// <paramref name="retainPreviousOnFailure"/> is true, a failed replacement discards only
+    /// its newly staged spans and leaves the previous valid section live and drawable.
+    /// </summary>
+    public LodGpuMirrorOutcome TryMirror(
+        in LodRenderPublication publication,
+        bool retainPreviousOnFailure,
+        out long uploadedBytes)
+    {
+        StagedMirror staged = StageMirror(publication);
+        uploadedBytes = staged.TransferredBytes;
+        if (staged.Outcome == LodGpuMirrorOutcome.Failed)
+        {
+            if (!retainPreviousOnFailure && staged.HadPrevious)
+            {
+                // Non-transactional validation callers already committed the replacement
+                // visibly; retire the superseded spans so the mirror stays a subset of
+                // the truth instead of holding a stale copy.
+                sections.Remove(staged.Key);
+                RetireSpans(staged.Previous);
+            }
+            return LodGpuMirrorOutcome.Failed;
+        }
+
+        CommitStaged(staged);
+        return staged.Outcome;
+    }
+
+    /// <summary>
+    /// Phase 1 of transactional mirroring: allocates, uploads and optionally verifies new
+    /// spans WITHOUT mutating <see cref="sections"/> or retiring any previous spans. Callers
+    /// must invoke either <see cref="CommitStaged"/> after visible state and identities have
+    /// succeeded, or <see cref="RollbackStaged"/> if an earlier visible step throws.
+    /// Failed newly allocated spans are abandoned immediately rather than fenced, because no
+    /// draw has ever referenced them.
+    /// </summary>
+    public StagedMirror StageMirror(in LodRenderPublication publication)
     {
         long key = publication.Identity.SectionKey;
         LodRenderGeometry geometry = publication.OpaqueGeometry;
         int vertexCount = publication.OpaqueVertices;
         int indexCount = publication.OpaqueIndices;
+        bool hadPrevious = sections.TryGetValue(key, out MirroredSection previous);
 
-        if (geometry.Xyz == null || geometry.Rgba == null || geometry.Indices == null
-            || vertexCount <= 0 || indexCount <= 0)
+        bool hasOpaque = indexCount > 0
+            || geometry.PackedQuadCount > 0
+            || (geometry.ClusteredPackedQuads is { Length: > 0 });
+        if (!hasOpaque)
         {
-            // A section that publishes no opaque geometry is not a mirror failure. It also
-            // must not keep the geometry it had before the replacement.
-            Remove(key);
-            return false;
+            return new StagedMirror(
+                key, LodGpuMirrorOutcome.ClearedEmpty, default, hadPrevious, previous,
+                liveBytes: 0, transferredBytes: 0);
         }
 
-        bool hadPrevious = sections.TryGetValue(key, out MirroredSection previous);
         long region = RegionId(key, regionShift);
-        long vertexBytes = LodGpuGeometryFormat.VertexBytes(vertexCount);
-        long indexBytes = LodGpuGeometryFormat.IndexBytes(indexCount);
+        bool expandedAvailable = geometry.Xyz != null && geometry.Rgba != null
+            && geometry.Indices != null && vertexCount > 0 && indexCount > 0;
+        long vertexBytes = expandedAvailable ? LodGpuGeometryFormat.VertexBytes(vertexCount) : 0;
+        long indexBytes = expandedAvailable ? LodGpuGeometryFormat.IndexBytes(indexCount) : 0;
         LodGpuArenaRange vertexRange = LodGpuArenaRange.None;
         LodGpuArenaRange indexRange = LodGpuArenaRange.None;
         LodGpuArenaRange packedRange = LodGpuArenaRange.None;
@@ -283,86 +385,173 @@ internal sealed class LodGpuGeometryMirror : IDisposable
             ? LodPackedQuadFormat.Bytes(clusteredQuadCount)
             : 0;
 
+        long liveBytes = 0;
+        long transferredBytes = 0;
         long group;
         if (RetainsExpanded)
         {
+            if (!expandedAvailable)
+            {
+                SkippedSections++;
+                return new StagedMirror(
+                    key, LodGpuMirrorOutcome.Failed, default, hadPrevious, previous, 0, 0,
+                    LodGpuMirrorFailureReason.InvalidFormat);
+            }
+            long prevBackendFailures = vertices.BackendFailures + indices.BackendFailures;
             if (!TryAllocatePair(region, vertexBytes, indexBytes,
                     out group, out vertexRange, out indexRange))
-                return Skip(key, hadPrevious, previous);
+            {
+                SkippedSections++;
+                LodGpuMirrorFailureReason reason =
+                    (vertices.BackendFailures + indices.BackendFailures) > prevBackendFailures
+                        ? LodGpuMirrorFailureReason.BackendAllocationFailed
+                        : LodGpuMirrorFailureReason.CapacityExhausted;
+                return new StagedMirror(
+                    key, LodGpuMirrorOutcome.Failed, default, hadPrevious, previous, 0, 0, reason);
+            }
 
             // Each half is compared while its own encoding is still in scratch, which is
             // the only point where the GPU bytes and the legacy upload input coexist.
             EnsureScratch(Math.Max(vertexBytes, indexBytes));
             LodGpuGeometryFormat.EncodeVertices(
-                geometry.Xyz, geometry.Rgba, vertexCount, scratch);
-            bool expandedStored = vertices.Upload(
-                    vertexRange, scratch.AsSpan(0, (int)vertexBytes))
-                && Matches(vertices, vertexRange, vertexBytes);
-            if (expandedStored)
+                geometry.Xyz!, geometry.Rgba!, vertexCount, scratch);
+            bool verticesUploaded = vertices.Upload(
+                vertexRange, scratch.AsSpan(0, (int)vertexBytes));
+            if (verticesUploaded)
+                transferredBytes = SectionSnapshot.SaturatingAdd(transferredBytes, vertexBytes);
+
+            LodGpuMirrorFailureReason failure = LodGpuMirrorFailureReason.None;
+            if (!verticesUploaded)
             {
-                LodGpuGeometryFormat.EncodeIndices(geometry.Indices, indexCount, scratch);
-                expandedStored = indices.Upload(
-                        indexRange, scratch.AsSpan(0, (int)indexBytes))
-                    && Matches(indices, indexRange, indexBytes);
+                failure = LodGpuMirrorFailureReason.UploadRejected;
+            }
+            else if (!Matches(vertices, vertexRange, vertexBytes))
+            {
+                failure = LodGpuMirrorFailureReason.VerificationMismatch;
+            }
+            else
+            {
+                LodGpuGeometryFormat.EncodeIndices(geometry.Indices!, indexCount, scratch);
+                bool indicesUploaded = indices.Upload(
+                    indexRange, scratch.AsSpan(0, (int)indexBytes));
+                if (indicesUploaded)
+                    transferredBytes = SectionSnapshot.SaturatingAdd(transferredBytes, indexBytes);
+                if (!indicesUploaded)
+                    failure = LodGpuMirrorFailureReason.UploadRejected;
+                else if (!Matches(indices, indexRange, indexBytes))
+                    failure = LodGpuMirrorFailureReason.VerificationMismatch;
             }
 
-            if (!expandedStored)
+            if (failure != LodGpuMirrorFailureReason.None)
             {
-                vertices.Retire(vertexRange);
-                indices.Retire(indexRange);
-                return Skip(key, hadPrevious, previous);
+                vertices.Abandon(vertexRange);
+                indices.Abandon(indexRange);
+                SkippedSections++;
+                return new StagedMirror(
+                    key, LodGpuMirrorOutcome.Failed, default, hadPrevious, previous,
+                    liveBytes: 0, transferredBytes, failure);
             }
+
+            liveBytes = SectionSnapshot.SaturatingAdd(vertexBytes, indexBytes);
         }
         else if (RetainsClusteredPacked)
         {
-            if (!clustersAvailable
-                || !TryAllocateSingle(region, clusteredPacked, clusteredBytes,
+            if (!clustersAvailable)
+            {
+                ClusteredPackedSkippedSections++;
+                SkippedSections++;
+                return new StagedMirror(
+                    key, LodGpuMirrorOutcome.Failed, default, hadPrevious, previous, 0, 0,
+                    LodGpuMirrorFailureReason.InvalidFormat);
+            }
+            long prevBackendFailures = clusteredPacked.BackendFailures;
+            if (!TryAllocateSingle(region, clusteredPacked, clusteredBytes,
                     out group, out clusteredPackedRange))
             {
                 ClusteredPackedSkippedSections++;
-                return Skip(key, hadPrevious, previous);
+                SkippedSections++;
+                LodGpuMirrorFailureReason reason =
+                    clusteredPacked.BackendFailures > prevBackendFailures
+                        ? LodGpuMirrorFailureReason.BackendAllocationFailed
+                        : LodGpuMirrorFailureReason.CapacityExhausted;
+                return new StagedMirror(
+                    key, LodGpuMirrorOutcome.Failed, default, hadPrevious, previous, 0, 0, reason);
             }
 
             EnsureScratch(clusteredBytes);
             LodPackedQuadFormat.EncodeBytes(clusteredWords!, clusteredQuadCount, scratch);
-            bool clusteredStored = clusteredPacked.Upload(
-                    clusteredPackedRange, scratch.AsSpan(0, (int)clusteredBytes))
-                && Matches(clusteredPacked, clusteredPackedRange, clusteredBytes);
-            if (!clusteredStored)
+            bool uploaded = clusteredPacked.Upload(
+                clusteredPackedRange, scratch.AsSpan(0, (int)clusteredBytes));
+            if (uploaded)
+                transferredBytes = SectionSnapshot.SaturatingAdd(transferredBytes, clusteredBytes);
+
+            LodGpuMirrorFailureReason failure = !uploaded
+                ? LodGpuMirrorFailureReason.UploadRejected
+                : !Matches(clusteredPacked, clusteredPackedRange, clusteredBytes)
+                    ? LodGpuMirrorFailureReason.VerificationMismatch
+                    : LodGpuMirrorFailureReason.None;
+            if (failure != LodGpuMirrorFailureReason.None)
             {
-                clusteredPacked.Retire(clusteredPackedRange);
+                clusteredPacked.Abandon(clusteredPackedRange);
                 ClusteredPackedSkippedSections++;
-                return Skip(key, hadPrevious, previous);
+                SkippedSections++;
+                return new StagedMirror(
+                    key, LodGpuMirrorOutcome.Failed, default, hadPrevious, previous,
+                    liveBytes: 0, transferredBytes, failure);
             }
 
             packedClusters = (LodPackedCluster[])publishedClusters!.Clone();
-            ClusteredPackedMirroredSections++;
+            liveBytes = clusteredBytes;
         }
         else
         {
-            if (!packedAvailable
-                || !TryAllocateSingle(region, packed, packedBytes,
+            if (!packedAvailable)
+            {
+                PackedSkippedSections++;
+                SkippedSections++;
+                return new StagedMirror(
+                    key, LodGpuMirrorOutcome.Failed, default, hadPrevious, previous, 0, 0,
+                    LodGpuMirrorFailureReason.InvalidFormat);
+            }
+            long prevBackendFailures = packed.BackendFailures;
+            if (!TryAllocateSingle(region, packed, packedBytes,
                     out group, out packedRange))
             {
                 PackedSkippedSections++;
-                return Skip(key, hadPrevious, previous);
+                SkippedSections++;
+                LodGpuMirrorFailureReason reason =
+                    packed.BackendFailures > prevBackendFailures
+                        ? LodGpuMirrorFailureReason.BackendAllocationFailed
+                        : LodGpuMirrorFailureReason.CapacityExhausted;
+                return new StagedMirror(
+                    key, LodGpuMirrorOutcome.Failed, default, hadPrevious, previous, 0, 0, reason);
             }
 
             EnsureScratch(packedBytes);
             LodPackedQuadFormat.EncodeBytes(
                 packedWords!, geometry.PackedQuadCount, scratch);
-            bool packedStored = packed.Upload(
-                    packedRange, scratch.AsSpan(0, (int)packedBytes))
-                && Matches(packed, packedRange, packedBytes);
-            if (!packedStored)
+            bool uploaded = packed.Upload(
+                packedRange, scratch.AsSpan(0, (int)packedBytes));
+            if (uploaded)
+                transferredBytes = SectionSnapshot.SaturatingAdd(transferredBytes, packedBytes);
+
+            LodGpuMirrorFailureReason failure = !uploaded
+                ? LodGpuMirrorFailureReason.UploadRejected
+                : !Matches(packed, packedRange, packedBytes)
+                    ? LodGpuMirrorFailureReason.VerificationMismatch
+                    : LodGpuMirrorFailureReason.None;
+            if (failure != LodGpuMirrorFailureReason.None)
             {
-                packed.Retire(packedRange);
+                packed.Abandon(packedRange);
                 PackedSkippedSections++;
-                return Skip(key, hadPrevious, previous);
+                SkippedSections++;
+                return new StagedMirror(
+                    key, LodGpuMirrorOutcome.Failed, default, hadPrevious, previous,
+                    liveBytes: 0, transferredBytes, failure);
             }
 
             packedCount = geometry.PackedQuadCount;
-            PackedMirroredSections++;
+            liveBytes = packedBytes;
         }
 
         // The all-representations mode remains available to pure validation fixtures. In
@@ -375,17 +564,17 @@ internal sealed class LodGpuGeometryMirror : IDisposable
                 EnsureScratch(packedBytes);
                 LodPackedQuadFormat.EncodeBytes(
                     packedWords!, geometry.PackedQuadCount, scratch);
-                bool packedStored = packed.Upload(
-                        packedRange, scratch.AsSpan(0, (int)packedBytes))
-                    && Matches(packed, packedRange, packedBytes);
-                if (packedStored)
+                bool uploaded = packed.Upload(
+                    packedRange, scratch.AsSpan(0, (int)packedBytes));
+                if (uploaded)
+                    transferredBytes = SectionSnapshot.SaturatingAdd(transferredBytes, packedBytes);
+                if (uploaded && Matches(packed, packedRange, packedBytes))
                 {
                     packedCount = geometry.PackedQuadCount;
-                    PackedMirroredSections++;
                 }
                 else
                 {
-                    packed.Retire(packedRange);
+                    packed.Abandon(packedRange);
                     packedRange = LodGpuArenaRange.None;
                     PackedSkippedSections++;
                 }
@@ -402,17 +591,17 @@ internal sealed class LodGpuGeometryMirror : IDisposable
             {
                 EnsureScratch(clusteredBytes);
                 LodPackedQuadFormat.EncodeBytes(clusteredWords!, clusteredQuadCount, scratch);
-                bool clusteredStored = clusteredPacked.Upload(
-                        clusteredPackedRange, scratch.AsSpan(0, (int)clusteredBytes))
-                    && Matches(clusteredPacked, clusteredPackedRange, clusteredBytes);
-                if (clusteredStored)
+                bool uploaded = clusteredPacked.Upload(
+                    clusteredPackedRange, scratch.AsSpan(0, (int)clusteredBytes));
+                if (uploaded)
+                    transferredBytes = SectionSnapshot.SaturatingAdd(transferredBytes, clusteredBytes);
+                if (uploaded && Matches(clusteredPacked, clusteredPackedRange, clusteredBytes))
                 {
                     packedClusters = (LodPackedCluster[])publishedClusters!.Clone();
-                    ClusteredPackedMirroredSections++;
                 }
                 else
                 {
-                    clusteredPacked.Retire(clusteredPackedRange);
+                    clusteredPacked.Abandon(clusteredPackedRange);
                     clusteredPackedRange = LodGpuArenaRange.None;
                     ClusteredPackedSkippedSections++;
                 }
@@ -428,38 +617,64 @@ internal sealed class LodGpuGeometryMirror : IDisposable
             ClusteredPackedSkippedSections++;
         }
 
-        sections[key] = new MirroredSection(
+        var nextSection = new MirroredSection(
             publication.Identity, region, group, vertexRange, indexRange, vertexCount, indexCount,
             packedRange, packedCount, clusteredPackedRange, packedClusters);
+        return new StagedMirror(
+            key, LodGpuMirrorOutcome.Mirrored, nextSection, hadPrevious, previous,
+            liveBytes, transferredBytes);
+    }
+
+    /// <summary>
+    /// Phase 2 of transactional mirroring: installs the staged record and retires superseded
+    /// spans (or removes the section on <see cref="LodGpuMirrorOutcome.ClearedEmpty"/>).
+    /// </summary>
+    public void CommitStaged(in StagedMirror staged)
+    {
+        if (staged.Outcome == LodGpuMirrorOutcome.ClearedEmpty)
+        {
+            Remove(staged.Key);
+            return;
+        }
+        if (staged.Outcome != LodGpuMirrorOutcome.Mirrored) return;
+
+        sections[staged.Key] = staged.NewSection;
         MirroredSections++;
+        if (staged.NewSection.PackedQuads.IsLive) PackedMirroredSections++;
+        if (staged.NewSection.ClusteredPackedQuads.IsLive) ClusteredPackedMirroredSections++;
         if (verify) VerifiedSections++;
 
-        if (hadPrevious)
+        if (staged.HadPrevious)
         {
-            if (previous.Vertices.IsLive) vertices.Retire(previous.Vertices);
-            if (previous.Indices.IsLive) indices.Retire(previous.Indices);
-            if (previous.PackedQuads.IsLive) packed.Retire(previous.PackedQuads);
-            if (previous.ClusteredPackedQuads.IsLive)
-                clusteredPacked.Retire(previous.ClusteredPackedQuads);
+            RetireSpans(staged.Previous);
             Replacements++;
         }
+    }
 
-        return true;
+    /// <summary>
+    /// Aborts a staged mirror before commit: abandons only newly allocated spans and leaves
+    /// any previous live section completely untouched.
+    /// </summary>
+    public void RollbackStaged(in StagedMirror staged)
+    {
+        if (staged.Outcome != LodGpuMirrorOutcome.Mirrored) return;
+        AbandonSpans(staged.NewSection);
     }
 
     public void Remove(long sectionKey)
     {
         if (!sections.Remove(sectionKey, out MirroredSection section)) return;
-        if (section.Vertices.IsLive) vertices.Retire(section.Vertices);
-        if (section.Indices.IsLive) indices.Retire(section.Indices);
-        if (section.PackedQuads.IsLive) packed.Retire(section.PackedQuads);
-        if (section.ClusteredPackedQuads.IsLive)
-            clusteredPacked.Retire(section.ClusteredPackedQuads);
+        RetireSpans(section);
     }
 
     /// <summary>Bounded reclamation for one frame. Never waits on a fence.</summary>
-    public int Reclaim() => vertices.Reclaim() + indices.Reclaim() + packed.Reclaim()
-        + clusteredPacked.Reclaim();
+    public int Reclaim()
+    {
+        int reclaimed = vertices.Reclaim() + indices.Reclaim() + packed.Reclaim()
+            + clusteredPacked.Reclaim();
+        if (reclaimed > 0) CapacityReclaimedGeneration++;
+        return reclaimed;
+    }
 
     /// <summary>
     /// The model, the GPU buffers and the records that make them meaningful are one unit:
@@ -474,6 +689,7 @@ internal sealed class LodGpuGeometryMirror : IDisposable
         indices.Clear();
         packed.Clear();
         clusteredPacked.Clear();
+        CapacityReclaimedGeneration++;
     }
 
     public void Dispose()
@@ -578,20 +794,22 @@ internal sealed class LodGpuGeometryMirror : IDisposable
         return false;
     }
 
-    bool Skip(long key, bool hadPrevious, in MirroredSection previous)
+    void RetireSpans(in MirroredSection section)
     {
-        SkippedSections++;
-        if (!hadPrevious) return false;
+        if (section.Vertices.IsLive) vertices.Retire(section.Vertices);
+        if (section.Indices.IsLive) indices.Retire(section.Indices);
+        if (section.PackedQuads.IsLive) packed.Retire(section.PackedQuads);
+        if (section.ClusteredPackedQuads.IsLive)
+            clusteredPacked.Retire(section.ClusteredPackedQuads);
+    }
 
-        // The previous spans describe geometry this section no longer has. Retiring them
-        // keeps the mirror a subset of the truth instead of a stale copy of it.
-        sections.Remove(key);
-        if (previous.Vertices.IsLive) vertices.Retire(previous.Vertices);
-        if (previous.Indices.IsLive) indices.Retire(previous.Indices);
-        if (previous.PackedQuads.IsLive) packed.Retire(previous.PackedQuads);
-        if (previous.ClusteredPackedQuads.IsLive)
-            clusteredPacked.Retire(previous.ClusteredPackedQuads);
-        return false;
+    void AbandonSpans(in MirroredSection section)
+    {
+        if (section.Vertices.IsLive) vertices.Abandon(section.Vertices);
+        if (section.Indices.IsLive) indices.Abandon(section.Indices);
+        if (section.PackedQuads.IsLive) packed.Abandon(section.PackedQuads);
+        if (section.ClusteredPackedQuads.IsLive)
+            clusteredPacked.Abandon(section.ClusteredPackedQuads);
     }
 
     static bool ClustersDescribe(ReadOnlySpan<LodPackedCluster> clusters, int quadCount)

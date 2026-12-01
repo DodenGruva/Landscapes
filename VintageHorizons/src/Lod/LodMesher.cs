@@ -134,22 +134,48 @@ public static class LodMesher
 
     class Buffers
     {
-        public readonly List<float> Xyz = new(16384);
-        public readonly List<byte> Rgba = new(8192);
-        public readonly List<int> Indices = new(12288);
-        public readonly List<uint> Packed = new(3072);
+        public readonly List<float> Xyz;
+        public readonly List<byte> Rgba;
+        public readonly List<int> Indices;
+        public readonly List<uint> Packed;
         public readonly LodPackedClusterBuilder? ClusteredPacked;
-        public readonly bool Pack;
+        public bool EmitExpanded;
+        public bool EmitFlatPacked;
+        public bool EmitClusteredPacked;
+        public int QuadCount;
         public bool HasTextureSlots;
 
         public Buffers(bool pack)
         {
-            Pack = pack;
-            if (pack) ClusteredPacked = new LodPackedClusterBuilder();
+            if (pack)
+            {
+                // In default production only ClusteredPacked is emitted, so avoid
+                // preallocating unused expanded/flat lists on every worker thread.
+                Xyz = new List<float>();
+                Rgba = new List<byte>();
+                Indices = new List<int>();
+                Packed = new List<uint>();
+                ClusteredPacked = new LodPackedClusterBuilder();
+            }
+            else
+            {
+                Xyz = new List<float>(16384);
+                Rgba = new List<byte>(8192);
+                Indices = new List<int>(12288);
+                Packed = new List<uint>();
+            }
+        }
+
+        public void Configure(LodGpuGeometryRetention output)
+        {
+            EmitExpanded = output.HasFlag(LodGpuGeometryRetention.Expanded);
+            EmitFlatPacked = output.HasFlag(LodGpuGeometryRetention.Packed);
+            EmitClusteredPacked = ClusteredPacked != null
+                && output.HasFlag(LodGpuGeometryRetention.ClusteredPacked);
         }
 
         // Running vertical extent of everything emitted into this pass. Free: every Y
-        // here was computed anyway, and AddVert is the single funnel every vertex passes
+        // here was computed anyway, and AddQuad is the single funnel every quad passes
         // through, so no emission path can forget to contribute.
         public float MinY = float.PositiveInfinity;
         public float MaxY = float.NegativeInfinity;
@@ -163,6 +189,7 @@ public static class LodMesher
             Indices.Clear();
             Packed.Clear();
             ClusteredPacked?.Clear();
+            QuadCount = 0;
             HasTextureSlots = false;
             MinY = float.PositiveInfinity;
             MaxY = float.NegativeInfinity;
@@ -261,9 +288,13 @@ public static class LodMesher
                 HalfBlockLevels = job.HalfBlockLevels,
                 SurfaceHalfBlocksOnly = job.SurfaceHalfBlocksOnly,
                 CutoutBlocksCover = job.CutoutBlocksCover,
+                WaterAbsorption = job.WaterAbsorption,
+                WaterSeamStripBlocks = job.WaterSeamStripBlocks,
+                SuppressUnknownWaterWalls = job.SuppressUnknownWaterWalls,
                 EmitTextureSlots = job.EmitTextureSlots,
                 TextureModeRevision = job.TextureModeRevision,
                 LeafShape = job.LeafShape,
+                OpaqueOutput = job.OpaqueOutput,
             });
             Interlocked.Add(ref AuditVerticesWithout, plain.VertexCount);
             Interlocked.Increment(ref AuditSections);
@@ -324,7 +355,9 @@ public static class LodMesher
         terrainTops.Fill(-1);
         columnTops.Fill(-1);
         opaque.Clear();
+        opaque.Configure(job.OpaqueOutput);
         water.Clear();
+        water.Configure(LodGpuGeometryRetention.Expanded);
         hf.Clear();
         vf.Clear();
         cells.Clear();
@@ -559,13 +592,18 @@ public static class LodMesher
             job.WaterAbsorption);
         EmitVerticalMerged(vf, self, opaque, water, step, job.EmitTextureSlots,
             job.WaterAbsorption);
-        opaque.ClusteredPacked!.Finish(
-            out uint[] clusteredPackedQuads,
-            out LodPackedCluster[] packedClusters);
+        uint[] clusteredPackedQuads = Array.Empty<uint>();
+        LodPackedCluster[] packedClusters = Array.Empty<LodPackedCluster>();
+        if (opaque.EmitClusteredPacked)
+        {
+            opaque.ClusteredPacked!.Finish(
+                out clusteredPackedQuads,
+                out packedClusters);
+        }
 
         if (AuditEnabled && job.CaveCullReach > 0)
         {
-            Interlocked.Add(ref AuditVerticesWithCulling, opaque.Xyz.Count / 3);
+            Interlocked.Add(ref AuditVerticesWithCulling, opaque.QuadCount * 4L);
         }
 
         int sectionTopsSide = 0;
@@ -584,19 +622,20 @@ public static class LodMesher
             Key = job.Key,
             ContentRevision = job.ContentRevision,
             RenderRevision = job.RenderRevision,
-            Xyz = Output(opaque.Xyz, pooledOutput),
-            Rgba = Output(opaque.Rgba, pooledOutput),
-            Indices = Output(opaque.Indices, pooledOutput),
+            Xyz = opaque.EmitExpanded ? Output(opaque.Xyz, pooledOutput) : Array.Empty<float>(),
+            Rgba = opaque.EmitExpanded ? Output(opaque.Rgba, pooledOutput) : Array.Empty<byte>(),
+            Indices = opaque.EmitExpanded ? Output(opaque.Indices, pooledOutput) : Array.Empty<int>(),
             ArraysPooled = pooledOutput,
-            VertexCount = opaque.Xyz.Count / 3,
-            IndexCount = opaque.Indices.Count,
+            OpaqueOutput = job.OpaqueOutput,
+            VertexCount = opaque.QuadCount * 4,
+            IndexCount = opaque.QuadCount * 6,
             OpaqueGroundCoverage = LodMeshGroundCoverage.Build(level, opaqueTopColumns),
             ShadowTops = sectionTops,
             ShadowTopsSide = sectionTopsSide,
             FineShadowTops = fineTops,
             FineShadowTopsSide = fineTopsSide,
-            PackedOpaqueQuads = Output(opaque.Packed, pooledOutput),
-            PackedOpaqueQuadCount = opaque.Packed.Count / LodPackedQuadFormat.WordsPerQuad,
+            PackedOpaqueQuads = opaque.EmitFlatPacked ? Output(opaque.Packed, pooledOutput) : Array.Empty<uint>(),
+            PackedOpaqueQuadCount = opaque.EmitFlatPacked ? opaque.Packed.Count / LodPackedQuadFormat.WordsPerQuad : 0,
             HasTextureSlots = opaque.HasTextureSlots,
             TextureModeRevision = job.TextureModeRevision,
             ClusteredPackedOpaqueQuads = clusteredPackedQuads,
@@ -1615,45 +1654,49 @@ public static class LodMesher
         float x2, float y2, float z2, float x3, float y3, float z3,
         int textureSlot = 0, int leafShade = 0)
     {
-        int baseVert = buf.Xyz.Count / 3;
-        AddVert(buf, color, alpha, textureSlot, x0, y0, z0);
-        AddVert(buf, color, alpha, textureSlot, x1, y1, z1);
-        AddVert(buf, color, alpha, textureSlot, x2, y2, z2);
-        AddVert(buf, color, alpha, textureSlot, x3, y3, z3);
-        buf.Indices.Add(baseVert);
-        buf.Indices.Add(baseVert + 1);
-        buf.Indices.Add(baseVert + 2);
-        buf.Indices.Add(baseVert);
-        buf.Indices.Add(baseVert + 2);
-        buf.Indices.Add(baseVert + 3);
+        buf.QuadCount++;
+        float minY = Math.Min(Math.Min(y0, y1), Math.Min(y2, y3));
+        float maxY = Math.Max(Math.Max(y0, y1), Math.Max(y2, y3));
+        if (minY < buf.MinY) buf.MinY = minY;
+        if (maxY > buf.MaxY) buf.MaxY = maxY;
+
+        if (buf.EmitExpanded)
+        {
+            int baseVert = buf.Xyz.Count / 3;
+            AddVert(buf, color, alpha, textureSlot, x0, y0, z0);
+            AddVert(buf, color, alpha, textureSlot, x1, y1, z1);
+            AddVert(buf, color, alpha, textureSlot, x2, y2, z2);
+            AddVert(buf, color, alpha, textureSlot, x3, y3, z3);
+            buf.Indices.Add(baseVert);
+            buf.Indices.Add(baseVert + 1);
+            buf.Indices.Add(baseVert + 2);
+            buf.Indices.Add(baseVert);
+            buf.Indices.Add(baseVert + 2);
+            buf.Indices.Add(baseVert + 3);
+        }
 
         if (textureSlot > 0) buf.HasTextureSlots = true;
-        if (buf.Pack)
+        if (buf.EmitFlatPacked || buf.EmitClusteredPacked)
         {
             float minX = Math.Min(Math.Min(x0, x1), Math.Min(x2, x3));
             float maxX = Math.Max(Math.Max(x0, x1), Math.Max(x2, x3));
-            float minY = Math.Min(Math.Min(y0, y1), Math.Min(y2, y3));
-            float maxY = Math.Max(Math.Max(y0, y1), Math.Max(y2, y3));
             float minZ = Math.Min(Math.Min(z0, z1), Math.Min(z2, z3));
             float maxZ = Math.Max(Math.Max(z0, z1), Math.Max(z2, z3));
+            int gx0 = (int)MathF.Round(minX / columnBlocks);
+            int gx1 = (int)MathF.Round(maxX / columnBlocks);
+            int gz0 = (int)MathF.Round(minZ / columnBlocks);
+            int gz1 = (int)MathF.Round(maxZ / columnBlocks);
             int packedSlot = textureSlot | leafShade << LodPackedQuadFormat.LeafShadeShift;
-            LodPackedQuadFormat.Append(
-                buf.Packed, face,
-                (int)MathF.Round(minX / columnBlocks),
-                (int)MathF.Round(maxX / columnBlocks),
-                minY, maxY,
-                (int)MathF.Round(minZ / columnBlocks),
-                (int)MathF.Round(maxZ / columnBlocks),
-                color, alpha, packedSlot);
-            buf.ClusteredPacked!.Append(
-                face,
-                (int)MathF.Round(minX / columnBlocks),
-                (int)MathF.Round(maxX / columnBlocks),
-                minY, maxY,
-                (int)MathF.Round(minZ / columnBlocks),
-                (int)MathF.Round(maxZ / columnBlocks),
-                columnBlocks,
-                color, alpha, packedSlot);
+            if (buf.EmitFlatPacked)
+            {
+                LodPackedQuadFormat.Append(
+                    buf.Packed, face, gx0, gx1, minY, maxY, gz0, gz1, color, alpha, packedSlot);
+            }
+            if (buf.EmitClusteredPacked)
+            {
+                buf.ClusteredPacked!.Append(
+                    face, gx0, gx1, minY, maxY, gz0, gz1, columnBlocks, color, alpha, packedSlot);
+            }
         }
     }
 

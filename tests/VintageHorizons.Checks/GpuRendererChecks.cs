@@ -12,6 +12,7 @@ public static class GpuRendererChecks
         ProbeRetryPolicy(c);
         RenderPathPolicy(c);
         RenderPathLifecycle(c);
+        TransactionalPackedPublication(c);
         GlStateOwnership(c);
         DelayedTimerRing(c);
         DelayedTimestampRing(c);
@@ -468,6 +469,437 @@ public static class GpuRendererChecks
         }
     }
 
+    /// <summary>
+    /// Step 1A transactional packed publication:
+    /// - stages & verifies packed upload before committing visible readiness or identity;
+    /// - valid empty opaque + water-only section clears opaque spans while preserving water;
+    /// - failed replacement allocation retains the previous valid mirrored section & identity;
+    /// - disabled shadow withholds opaque readiness while allowing water publication.
+    /// </summary>
+    static void TransactionalPackedPublication(Check c)
+    {
+        long keyA = LodWorld.SectionKey(0, 0, 0);
+        long keyB = LodWorld.SectionKey(0, 1, 0);
+        long keyC = LodWorld.SectionKey(0, 2, 0);
+        MeshJob jobA = Fixtures.Job(Fixtures.SolidSection(yTop: 64, yBottom: 4), keyA);
+        jobA.OpaqueOutput = LodGpuGeometryRetention.ClusteredPacked;
+        MeshResult meshA = LodMesher.BuildMesh(jobA);
+
+        MeshJob jobB = Fixtures.Job(Fixtures.SolidSection(yTop: 64, yBottom: 4), keyB);
+        jobB.OpaqueOutput = LodGpuGeometryRetention.ClusteredPacked;
+        MeshResult meshB = LodMesher.BuildMesh(jobB);
+
+        MeshJob expandedOnlyJob = Fixtures.Job(Fixtures.SolidSection(yTop: 64, yBottom: 4), keyA);
+        expandedOnlyJob.OpaqueOutput = LodGpuGeometryRetention.Expanded;
+        MeshResult expandedOnly = LodMesher.BuildMesh(expandedOnlyJob);
+
+        long singleSectionBytes = meshA.EstimatedClusteredPackedOpaqueBytes;
+        long pageBytes = singleSectionBytes;
+        long ceilingBytes = pageBytes * 2;
+        var backend = new TransactionalFakeArenaBackend();
+        LodGpuArenaLimits tight = new(pageBytes, ceilingBytes, 16);
+        using var mirror = new LodGpuGeometryMirror(
+            backend, ceilingBytes,
+            vertexLimits: tight, indexLimits: tight,
+            packedLimits: tight, clusteredPackedLimits: tight,
+            retention: LodGpuGeometryRetention.ClusteredPacked);
+
+        var legacy = new FakeRenderPath("legacy", ownsGlResources: true);
+        var shadow = new LodGpuShadowRenderPath();
+        shadow.AttachMirror(mirror);
+        var warnings = new List<string>();
+        using var coordinator = new LodRenderPathCoordinator(legacy, shadow, warnings.Add);
+        var allowed = new LodRenderPathSelection(
+            LodRenderPathPreference.Shadow, true, LodRenderPathSelection.LegacyPath, "validated");
+        coordinator.Configure(allowed);
+
+        // 1. Initial publish & ceiling refusal.
+        bool okA = coordinator.TryPublish(
+            worldEpoch: 1, sectionKey: keyA, opaque: null, water: null,
+            meshA.VertexCount, meshA.IndexCount, 0, 0, 0,
+            out LodRenderResourceIdentity idA, out long bytesA,
+            new LodRenderGeometry(null, null, null, null, 0,
+                meshA.ClusteredPackedOpaqueQuads, meshA.PackedOpaqueClusters),
+            meshA.Heights, meshA.HasTextureSlots, meshA.OpaqueGroundCoverage);
+        c.True(okA, "transactional packed publication succeeds without expanded arrays");
+        c.Eq(singleSectionBytes, bytesA, "transactional publish reports exact clustered upload bytes");
+        c.Eq(1, legacy.Publications, "visible path commits after packed staging succeeds");
+        c.True(legacy.LastPublication.HasOpaque, "committed publication marks opaque ready");
+        c.False(legacy.LastPublication.OpaqueWithheld, "live publication does not set OpaqueWithheld");
+        c.Eq(singleSectionBytes, legacy.LastPublication.OpaqueBytes,
+            "committed publication carries actual packed opaque byte count");
+        c.True(coordinator.Identities.IsCurrent(idA), "identity commits after upload succeeds");
+        c.True(mirror.TryGet(keyA, out LodGpuGeometryMirror.MirroredSection mirroredA),
+            "packed section is live in the regional mirror");
+
+        // 2. Wrong-format input (Expanded-only into ClusteredPacked mirror) fails and retains A.
+        bool wrongFormat = coordinator.TryPublish(
+            1, keyA, null, null, expandedOnly.VertexCount, expandedOnly.IndexCount, 0, 0, 0,
+            out _, out long wrongFormatBytes,
+            new LodRenderGeometry(expandedOnly.Xyz, expandedOnly.Rgba, expandedOnly.Indices));
+        c.False(wrongFormat, "expanded-only input into a clustered mirror fails cleanly");
+        c.Eq(LodGpuMirrorFailureReason.InvalidFormat, coordinator.LastFailureReason,
+            "wrong-format failure is classified as InvalidFormat");
+        c.Eq(0L, wrongFormatBytes, "wrong-format rejection transfers zero bytes");
+        c.Eq(1, legacy.Publications, "wrong-format rejection does not commit to visible path");
+        c.True(coordinator.Identities.IsCurrent(idA), "wrong-format rejection retains prior identity");
+        c.True(mirror.TryGet(keyA, out LodGpuGeometryMirror.MirroredSection stillAfterWrongFormat)
+            && stillAfterWrongFormat.Identity == mirroredA.Identity
+            && stillAfterWrongFormat.ClusteredPackedQuads == mirroredA.ClusteredPackedQuads,
+            "wrong-format rejection retains previous mirrored spans");
+
+        // 2b. Driver page-allocation refusal (CreatePage == 0) is classified as
+        // BackendAllocationFailed rather than CapacityExhausted so it retries without waiting
+        // on an unrelated reclaim.
+        backend.RejectCreatePage = true;
+        bool pageRefused = coordinator.TryPublish(
+            1, keyB, null, null, meshB.VertexCount, meshB.IndexCount, 0, 0, 0,
+            out _, out long pageRefusedBytes,
+            new LodRenderGeometry(null, null, null, null, 0,
+                meshB.ClusteredPackedOpaqueQuads, meshB.PackedOpaqueClusters));
+        backend.RejectCreatePage = false;
+        c.False(pageRefused, "driver CreatePage==0 refusal fails publication cleanly");
+        c.Eq(LodGpuMirrorFailureReason.BackendAllocationFailed, coordinator.LastFailureReason,
+            "driver page refusal is classified as BackendAllocationFailed, not CapacityExhausted");
+        c.Eq(0L, pageRefusedBytes, "driver page refusal transfers zero bytes");
+
+        // 3. Upload refusal abandons unpublished spans immediately (zero pending retirements).
+        backend.RejectUpload = true;
+        bool uploadRefused = coordinator.TryPublish(
+            1, keyB, null, null, meshB.VertexCount, meshB.IndexCount, 0, 0, 0,
+            out _, out long refusedBytes,
+            new LodRenderGeometry(null, null, null, null, 0,
+                meshB.ClusteredPackedOpaqueQuads, meshB.PackedOpaqueClusters));
+        backend.RejectUpload = false;
+        c.False(uploadRefused, "backend upload refusal fails publication cleanly");
+        c.Eq(LodGpuMirrorFailureReason.UploadRejected, coordinator.LastFailureReason,
+            "backend upload refusal is classified as UploadRejected");
+        c.Eq(0L, refusedBytes, "rejected upload transfers zero bytes");
+        c.Eq(0, mirror.ClusteredPackedArena.PendingRetireCount,
+            "failed unpublished upload abandons its span instead of fencing it");
+        c.Eq(singleSectionBytes, mirror.ClusteredPackedLiveBytes,
+            "failed unpublished upload leaves arena occupancy unchanged");
+
+        // 4. Visible commit throw rolls back newly staged spans and preserves prior spans & identity.
+        legacy.ThrowOnPublish = true;
+        c.Throws<InvalidOperationException>(() => coordinator.TryPublish(
+            1, keyA, null, null, meshA.VertexCount, meshA.IndexCount, 0, 0, 0,
+            out _, out _,
+            new LodRenderGeometry(null, null, null, null, 0,
+                meshA.ClusteredPackedOpaqueQuads, meshA.PackedOpaqueClusters)),
+            "visible publication exception propagates to caller for water disposal");
+        legacy.ThrowOnPublish = false;
+        c.Eq(0, mirror.ClusteredPackedArena.PendingRetireCount,
+            "rolled-back replacement abandons new span without retiring the previous span");
+        c.True(coordinator.Identities.IsCurrent(idA),
+            "visible throw leaves previous identity committed");
+        c.True(mirror.TryGet(keyA, out LodGpuGeometryMirror.MirroredSection stillAfterThrow)
+            && stillAfterThrow.Identity == mirroredA.Identity
+            && stillAfterThrow.ClusteredPackedQuads == mirroredA.ClusteredPackedQuads,
+            "visible throw preserves previous live mirrored spans untouched");
+
+        // 5. Fill ceiling, verify refusal + CapacityReclaimedGeneration gating on Remove + Reclaim.
+        bool okB = coordinator.TryPublish(
+            1, keyB, null, null, meshB.VertexCount, meshB.IndexCount, 0, 0, 0,
+            out _, out _,
+            new LodRenderGeometry(null, null, null, null, 0,
+                meshB.ClusteredPackedOpaqueQuads, meshB.PackedOpaqueClusters));
+        c.True(okB, "second section fills the tight arena ceiling");
+
+        long reclaimGenBefore = mirror.CapacityReclaimedGeneration;
+        int pubsBeforeFull = legacy.Publications;
+        bool failedReplace = coordinator.TryPublish(
+            1, keyA, null, null, meshA.VertexCount, meshA.IndexCount, 0, 0, 0,
+            out _, out long failedBytes,
+            new LodRenderGeometry(null, null, null, null, 0,
+                meshA.ClusteredPackedOpaqueQuads, meshA.PackedOpaqueClusters));
+        c.False(failedReplace, "replacement over a full arena fails cleanly");
+        c.Eq(LodGpuMirrorFailureReason.CapacityExhausted, coordinator.LastFailureReason,
+            "ceiling refusal is classified as CapacityExhausted");
+        c.Eq(0L, failedBytes, "allocation refusal reports zero transferred bytes");
+        c.Eq(reclaimGenBefore, mirror.CapacityReclaimedGeneration,
+            "failed allocation does not spuriously advance capacity-reclaimed generation");
+        c.Eq(pubsBeforeFull, legacy.Publications, "failed replacement does not commit to the visible path");
+        c.True(coordinator.Identities.IsCurrent(idA),
+            "failed replacement preserves the previous valid identity");
+        c.True(mirror.TryGet(keyA, out LodGpuGeometryMirror.MirroredSection stillA)
+            && stillA.Identity == mirroredA.Identity
+            && stillA.ClusteredPackedQuads == mirroredA.ClusteredPackedQuads,
+            "failed replacement retains the previous valid mirrored spans live");
+
+        // Remove fences B's span; until fences signal and Reclaim runs, generation stays put.
+        coordinator.Remove(1, keyB);
+        c.Eq(0, mirror.Reclaim(), "unsignaled fences reclaim nothing");
+        c.Eq(reclaimGenBefore, mirror.CapacityReclaimedGeneration,
+            "unsignaled reclaim does not advance capacity-reclaimed generation");
+        backend.SignalFences = true;
+        c.True(mirror.Reclaim() > 0, "signaled fence reclaims B's retired span");
+        c.True(mirror.CapacityReclaimedGeneration > reclaimGenBefore,
+            "reclaiming retired spans advances capacity-reclaimed generation");
+        backend.SignalFences = false;
+
+        bool okCAfterReclaim = coordinator.TryPublish(
+            1, keyC, null, null, meshB.VertexCount, meshB.IndexCount, 0, 0, 0,
+            out _, out _,
+            new LodRenderGeometry(null, null, null, null, 0,
+                meshB.ClusteredPackedOpaqueQuads, meshB.PackedOpaqueClusters));
+        c.True(okCAfterReclaim, "previously blocked upload succeeds after Remove + Reclaim frees capacity");
+
+        // 6. Valid empty opaque + water-only (both null water and real water MeshRef).
+        bool okWaterNull = coordinator.TryPublish(
+            1, keyA, opaque: null, water: null,
+            opaqueVertices: 0, opaqueIndices: 0, waterVertices: 4, waterIndices: 6, 0,
+            out LodRenderResourceIdentity idWaterNull, out long waterOnlyOpaqueBytes);
+        c.True(okWaterNull, "valid empty opaque + water-only counts publish cleanly");
+        c.Eq(0L, waterOnlyOpaqueBytes, "water-only section uploads zero opaque bytes");
+        c.Eq(0L, idWaterNull.WaterResourceGeneration,
+            "null water MeshRef explicitly records zero WaterResourceGeneration");
+        c.False(mirror.TryGet(keyA, out _), "empty opaque result retires previous opaque mirror entry");
+        c.False(legacy.LastPublication.HasOpaque, "water-only publication clears opaque readiness");
+        c.Eq(6, legacy.LastPublication.WaterIndices, "water-only publication keeps water geometry intact");
+        c.True(coordinator.Identities.IsCurrent(idWaterNull), "water-only publication commits its identity");
+
+        // 7. Off -> on -> verify lifecycle with live opaque + water + seam repair mask.
+        backend.SignalFences = true;
+        mirror.Reclaim();
+        backend.SignalFences = false;
+        var liveWaterA = new FakeMeshRef();
+        bool okMixedA = coordinator.TryPublish(
+            1, keyA, opaque: null, water: liveWaterA,
+            meshA.VertexCount, meshA.IndexCount, waterVertices: 4, waterIndices: 6,
+            assumedCoveredSides: 0b0101,
+            out LodRenderResourceIdentity idMixedA, out _,
+            new LodRenderGeometry(null, null, null, null, 0,
+                meshA.ClusteredPackedOpaqueQuads, meshA.PackedOpaqueClusters),
+            meshA.Heights, meshA.HasTextureSlots, meshA.OpaqueGroundCoverage);
+        c.True(okMixedA, "mixed opaque + water section publishes cleanly");
+        c.True(idMixedA.OpaqueResourceGeneration > 0 && idMixedA.WaterResourceGeneration > 0,
+            "mixed section allocates both opaque and water resource generations");
+        c.Eq((byte)0b0101, legacy.LastPublication.AssumedCoveredSides,
+            "mixed section preserves assumedCoveredSides seam mask");
+
+        c.True(coordinator.SetShadowEnabled(false, allowed), "shadow disables cleanly");
+        coordinator.InvalidateOpaqueIdentities();
+        c.False(coordinator.Identities.TryGet(keyC, out _),
+            "opaque-only section identity is cleared on arena teardown");
+        c.True(coordinator.Identities.TryGet(keyA, out LodRenderResourceIdentity idWaterPreserved)
+            && idWaterPreserved.OpaqueResourceGeneration == 0
+            && idWaterPreserved.WaterResourceGeneration == idMixedA.WaterResourceGeneration,
+            "mixed section clears opaque identity while preserving live water identity");
+
+        bool okWhileOff = coordinator.TryPublish(
+            1, keyA, opaque: null, water: liveWaterA,
+            meshA.VertexCount, meshA.IndexCount, waterVertices: 4, waterIndices: 6,
+            assumedCoveredSides: 0b1010,
+            out LodRenderResourceIdentity idOffWater, out long offBytes,
+            new LodRenderGeometry(null, null, null, null, 0,
+                meshA.ClusteredPackedOpaqueQuads, meshA.PackedOpaqueClusters),
+            meshA.Heights, meshA.HasTextureSlots, meshA.OpaqueGroundCoverage);
+        c.True(okWhileOff, "publication while shadow is off still admits water");
+        c.Eq(0L, offBytes, "disabled shadow uploads zero opaque bytes");
+        c.False(legacy.LastPublication.HasOpaque, "disabled shadow withholds opaque readiness");
+        c.True(legacy.LastPublication.OpaqueWithheld, "disabled shadow marks OpaqueWithheld for targeted backfill");
+        c.Eq(0, legacy.LastPublication.OpaqueIndices, "disabled shadow clears opaque index count");
+        c.Eq(default(LodMeshGroundCoverage), legacy.LastPublication.OpaqueGroundCoverage,
+            "disabled shadow claims no opaque ground coverage");
+        c.Eq(6, legacy.LastPublication.WaterIndices, "disabled shadow preserves water publication");
+        c.True(idOffWater.WaterResourceGeneration > 0, "disabled shadow preserves water resource identity");
+        c.Eq((byte)0b1010, legacy.LastPublication.AssumedCoveredSides,
+            "disabled shadow preserves water AssumedCoveredSides seam-repair mask");
+
+        // 8. Re-attach in verify mode, test verification mismatch & backend exception fault path.
+        var verifyBackend = new TransactionalFakeArenaBackend();
+        using var verifyMirror = new LodGpuGeometryMirror(
+            verifyBackend, ceilingBytes, verify: true,
+            vertexLimits: tight, indexLimits: tight,
+            packedLimits: tight, clusteredPackedLimits: tight,
+            retention: LodGpuGeometryRetention.ClusteredPacked);
+        c.True(coordinator.SetShadowEnabled(true, allowed), "shadow re-enables cleanly");
+        shadow.AttachMirror(verifyMirror);
+
+        bool okVerifyA = coordinator.TryPublish(
+            1, keyA, opaque: null, water: liveWaterA,
+            meshA.VertexCount, meshA.IndexCount, waterVertices: 4, waterIndices: 6, 0b0011,
+            out LodRenderResourceIdentity idVerifyA, out long verifyBytesA,
+            new LodRenderGeometry(null, null, null, null, 0,
+                meshA.ClusteredPackedOpaqueQuads, meshA.PackedOpaqueClusters));
+        c.True(okVerifyA, "re-enabled verify mirror publishes and verifies cleanly");
+        c.Eq(singleSectionBytes, verifyBytesA, "verified publish reports exact uploaded bytes");
+        c.Eq(1L, verifyMirror.VerifiedSections, "verify mirror increments verified section count");
+
+        verifyBackend.CorruptReadback = true;
+        long verifyReclaimGen = verifyMirror.CapacityReclaimedGeneration;
+        bool verifyMismatch = coordinator.TryPublish(
+            1, keyA, opaque: null, water: liveWaterA,
+            meshA.VertexCount, meshA.IndexCount, waterVertices: 4, waterIndices: 6, 0b0011,
+            out _, out long mismatchTransferredBytes,
+            new LodRenderGeometry(null, null, null, null, 0,
+                meshA.ClusteredPackedOpaqueQuads, meshA.PackedOpaqueClusters));
+        verifyBackend.CorruptReadback = false;
+        c.False(verifyMismatch, "corrupted readback fails verification cleanly");
+        c.Eq(LodGpuMirrorFailureReason.VerificationMismatch, coordinator.LastFailureReason,
+            "readback mismatch is classified as VerificationMismatch");
+        c.Eq(singleSectionBytes, mismatchTransferredBytes,
+            "verification-failed upload still reports transferred bytes for telemetry");
+        c.Eq(1L, verifyMirror.VerificationFailures, "verification failure counter increments");
+        c.Eq(0, verifyMirror.ClusteredPackedArena.PendingRetireCount,
+            "verification-failed span is abandoned immediately rather than fenced");
+        c.Eq(singleSectionBytes, verifyMirror.ClusteredPackedLiveBytes,
+            "verification-failed bytes are excluded from live occupancy");
+        c.True(coordinator.Identities.IsCurrent(idVerifyA),
+            "verification failure retains previous valid identity");
+
+        // Recovery on an idle mirror: without any Remove or Reclaim, a transient verification
+        // mismatch succeeds on retry because the failed span was immediately abandoned.
+        bool recoveredAfterMismatch = coordinator.TryPublish(
+            1, keyA, opaque: null, water: liveWaterA,
+            meshA.VertexCount, meshA.IndexCount, waterVertices: 4, waterIndices: 6, 0b0011,
+            out LodRenderResourceIdentity idRecoveredA, out _,
+            new LodRenderGeometry(null, null, null, null, 0,
+                meshA.ClusteredPackedOpaqueQuads, meshA.PackedOpaqueClusters));
+        c.True(recoveredAfterMismatch, "transient verification mismatch recovers on retry without reclaim");
+        c.Eq(verifyReclaimGen, verifyMirror.CapacityReclaimedGeneration,
+            "recovery succeeded without needing an unrelated reclaim");
+        c.True(coordinator.Identities.IsCurrent(idRecoveredA),
+            "recovered publication commits its new identity");
+        c.Eq(0, warnings.Count, "expected transactional lifecycle and verification mismatch emit no warnings");
+
+        int pubsBeforeFault = legacy.Publications;
+        verifyBackend.SignalFences = true;
+        verifyMirror.Reclaim();
+        verifyBackend.SignalFences = false;
+        verifyBackend.ThrowOnUpload = true;
+        bool faultResult = coordinator.TryPublish(
+            1, keyB, opaque: null, water: null,
+            meshB.VertexCount, meshB.IndexCount, 0, 0, 0,
+            out _, out _,
+            new LodRenderGeometry(null, null, null, null, 0,
+                meshB.ClusteredPackedOpaqueQuads, meshB.PackedOpaqueClusters));
+        verifyBackend.ThrowOnUpload = false;
+        c.False(faultResult, "backend Upload exception returns false cleanly");
+        c.False(coordinator.ShadowEnabled, "backend Upload exception disables ShadowEnabled");
+        c.Eq(pubsBeforeFault, legacy.Publications, "backend exception makes no visible publication");
+        c.Eq(1, warnings.Count, "backend exception logs a single warning");
+
+        bool nextAfterFault = coordinator.TryPublish(
+            1, keyB, opaque: null, water: liveWaterA,
+            meshB.VertexCount, meshB.IndexCount, waterVertices: 4, waterIndices: 6, 0b0100,
+            out _, out long afterFaultBytes,
+            new LodRenderGeometry(null, null, null, null, 0,
+                meshB.ClusteredPackedOpaqueQuads, meshB.PackedOpaqueClusters));
+        c.True(nextAfterFault, "next call after shadow fault routes through the withheld branch");
+        c.Eq(0L, afterFaultBytes, "withheld branch after fault uploads zero opaque bytes");
+        c.False(legacy.LastPublication.HasOpaque, "withheld branch after fault withholds opaque readiness");
+        c.True(legacy.LastPublication.OpaqueWithheld, "withheld branch after fault marks OpaqueWithheld");
+        c.Eq((byte)0b0100, legacy.LastPublication.AssumedCoveredSides,
+            "withheld branch after fault preserves water seam-repair mask");
+
+        // 9. Behavioral check: while the GPU path is unavailable, withheld dry sections
+        // become terminal for radial demand so they never remesh in a loop and never
+        // starve farther water waves; re-enabling shadow clears the terminal gate.
+        var planner = new LodRadialDemandPlanner(outstandingLimit: 2, requestsPerFrame: 1);
+        long nearDry = LodWorld.SectionKey(0, 0, 0);
+        long farWater = LodWorld.SectionKey(0, 2, 0);
+        var available = new HashSet<long> { nearDry, farWater };
+        var liveOpaque = new HashSet<long>();
+        var liveWater = new HashSet<long>();
+        var withheld = new HashSet<long>();
+        var requested = new List<long>();
+        var offShadow = new LodGpuShadowRenderPath();
+        var trackedLegacy = new LodLegacyRenderPath(
+            publish: pub =>
+            {
+                long k = pub.Identity.SectionKey;
+                if (pub.OpaqueWithheld) withheld.Add(k);
+                else withheld.Remove(k);
+                if (pub.HasOpaque) liveOpaque.Add(k);
+                else liveOpaque.Remove(k);
+                if (pub.Water != null) liveWater.Add(k);
+                else liveWater.Remove(k);
+            },
+            remove: (_, _) => { },
+            prepareFrame: _ => { },
+            drawOpaque: () => { },
+            drawWater: () => { },
+            clear: _ => { });
+        using var offCoord = new LodRenderPathCoordinator(trackedLegacy, offShadow, _ => { });
+        offCoord.Configure(new LodRenderPathSelection(
+            LodRenderPathPreference.Off, false, LodRenderPathSelection.LegacyPath, "off"));
+        Predicate<long> isReady = k => liveOpaque.Contains(k) || liveWater.Contains(k);
+        Predicate<long> isTerminal = k => withheld.Contains(k) && !offCoord.ShadowEnabled;
+
+        planner.Pump(available, 1, 1, 32, 32, 0, 512, isReady, _ => false, isTerminal, k =>
+        {
+            requested.Add(k);
+            offCoord.TryPublish(1, k, null, null, meshA.VertexCount, meshA.IndexCount, 0, 0, 0,
+                out _, out _, new LodRenderGeometry(null, null, null, null, 0,
+                    meshA.ClusteredPackedOpaqueQuads, meshA.PackedOpaqueClusters));
+            return true;
+        });
+        c.Eq(1, requested.Count, "first pump requests the nearest dry section once");
+        c.Eq(nearDry, requested[0], "nearest dry section is admitted first");
+        c.True(withheld.Contains(nearDry), "dry section published while shadow is off enters opaqueWithheld");
+
+        planner.Pump(available, 1, 1, 32, 32, 0, 512, isReady, _ => false, isTerminal, k =>
+        {
+            requested.Add(k);
+            offCoord.TryPublish(1, k, null, liveWaterA, 0, 0, 4, 6, 0, out _, out _);
+            return true;
+        });
+        c.Eq(2, requested.Count, "second pump advances past withheld dry section instead of looping on it");
+        c.Eq(farWater, requested[1], "farther water section is admitted once near dry section is withheld");
+        c.True(liveWater.Contains(farWater), "farther water section publishes cleanly while shadow is off");
+    }
+
+    sealed class FakeMeshRef : Vintagestory.API.Client.MeshRef
+    {
+        public override bool Initialized => true;
+        public override void Dispose() { }
+    }
+
+    sealed class TransactionalFakeArenaBackend : ILodGpuArenaBackend
+    {
+        int nextPage = 1;
+        long nextFence = 1;
+        readonly Dictionary<(LodGpuArenaKind, int), byte[]> pages = new();
+
+        public bool RejectCreatePage { get; set; }
+        public bool RejectUpload { get; set; }
+        public bool CorruptReadback { get; set; }
+        public bool ThrowOnUpload { get; set; }
+        public bool SignalFences { get; set; }
+
+        public int CreatePage(LodGpuArenaKind kind, long bytes)
+        {
+            if (RejectCreatePage) return 0;
+            int id = nextPage++;
+            pages[(kind, id)] = new byte[bytes];
+            return id;
+        }
+
+        public bool Upload(LodGpuArenaKind kind, int page, long offset, ReadOnlySpan<byte> data)
+        {
+            if (ThrowOnUpload) throw new InvalidOperationException("injected backend upload fault");
+            if (RejectUpload) return false;
+            if (!pages.TryGetValue((kind, page), out byte[]? buffer)) return false;
+            data.CopyTo(buffer.AsSpan((int)offset, data.Length));
+            return true;
+        }
+
+        public bool TryRead(LodGpuArenaKind kind, int page, long offset, Span<byte> destination)
+        {
+            if (!pages.TryGetValue((kind, page), out byte[]? buffer)) return false;
+            buffer.AsSpan((int)offset, destination.Length).CopyTo(destination);
+            if (CorruptReadback && destination.Length > 0) destination[0] ^= 0xFF;
+            return true;
+        }
+
+        public void DeletePage(LodGpuArenaKind kind, int page) => pages.Remove((kind, page));
+        public long CreateFence() => nextFence++;
+        public bool FenceSignaled(long fence) => SignalFences;
+        public void DeleteFence(long fence) { }
+    }
+
     static void GlStateOwnership(Check c)
     {
         var api = new FakeGlStateApi
@@ -761,7 +1193,8 @@ public static class GpuRendererChecks
         public bool OwnsGlResources { get; }
         public int Publications { get; private set; }
         public int DrawCalls { get; private set; }
-        public bool ThrowOnPublish { get; init; }
+        public bool ThrowOnPublish { get; set; }
+        public LodRenderPublication LastPublication { get; private set; }
 
         public FakeRenderPath(string name, bool ownsGlResources)
         {
@@ -772,6 +1205,7 @@ public static class GpuRendererChecks
         public void Publish(in LodRenderPublication publication)
         {
             Publications++;
+            LastPublication = publication;
             if (ThrowOnPublish) throw new InvalidOperationException("test shadow fault");
         }
         public void Remove(long worldEpoch, long sectionKey) { }

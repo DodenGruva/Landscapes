@@ -3151,7 +3151,7 @@ public static class StaticAssetChecks
             "the rejected proxy/conditional-render path is absent");
         c.True(mod.Contains("ChatCommands.Create(\"dltemporal\")", StringComparison.Ordinal)
             && mod.Contains("ChatCommands.Create(\"dltemporalprofile\")", StringComparison.Ordinal)
-            && renderer.Contains("RenderOpaqueMesh(key, mesh)", StringComparison.Ordinal)
+            && renderer.Contains("RenderOpaqueMesh(key)", StringComparison.Ordinal)
             && renderer.Contains("QueryTarget.AnySamplesPassed", StringComparison.Ordinal)
             && renderer.Contains("readiness.Classify(key) == VanillaSectionOwnership.Mixed", StringComparison.Ordinal),
             "the accepted delayed exact-geometry path is wired behind its own live toggle");
@@ -3168,6 +3168,45 @@ public static class StaticAssetChecks
             + "invalidate temporal results");
         c.True(renderer.Contains("query.State.Invalidate(temporalOcclusionEpoch)", StringComparison.Ordinal),
             "a replaced cached mesh invalidates its own query rather than every hidden section");
+
+        // Step 1A drain & lifecycle invariants:
+        // - .dlgpu off preserves user-requested IndirectDrawEnabled and GpuCullEnabled;
+        // - RemeshForShadowBackfill never walks world.Sections.Keys;
+        // - !published disposes newWater and defers via arenaRefused while shadow stays enabled;
+        // - ApplyGpuShadowRequest runs before UpdateLodShadowMap.
+        c.False(renderer.Contains("IndirectDrawEnabled = false;", StringComparison.Ordinal),
+            ".dlgpu off preserves IndirectDrawEnabled so re-enabling restores packed drawing");
+        c.False(renderer.Contains("GpuCullEnabled = false;", StringComparison.Ordinal),
+            ".dlgpu off preserves GpuCullEnabled so re-enabling restores GPU culling");
+        int backfillStart = renderer.IndexOf("void RemeshForShadowBackfill()", StringComparison.Ordinal);
+        int backfillEnd = renderer.IndexOf("public string DescribeGpuShadow()", backfillStart, StringComparison.Ordinal);
+        c.True(backfillStart >= 0 && backfillEnd > backfillStart, "RemeshForShadowBackfill located");
+        string backfillBody = renderer.Substring(backfillStart, backfillEnd - backfillStart);
+        c.False(backfillBody.Contains("world.Sections", StringComparison.Ordinal),
+            "RemeshForShadowBackfill never iterates world.Sections");
+        c.True(backfillBody.Contains("opaqueWithheld", StringComparison.Ordinal)
+            && backfillBody.Contains("waterMeshes.Keys", StringComparison.Ordinal),
+            "RemeshForShadowBackfill targets live opaque, withheld opaque, and water sections only");
+        int drainStart = renderer.IndexOf("void UploadFinishedMeshes()", StringComparison.Ordinal);
+        int drainEnd = renderer.IndexOf("void FlushDeferredWaterDisposals()", drainStart, StringComparison.Ordinal);
+        c.True(drainStart >= 0 && drainEnd > drainStart, "UploadFinishedMeshes located");
+        string drainBody = renderer.Substring(drainStart, drainEnd - drainStart);
+        c.True(drainBody.Contains("if (!renderPathConfigured) return;", StringComparison.Ordinal)
+            && drainBody.Contains("DisposeMeshRef(newWater);", StringComparison.Ordinal)
+            && drainBody.Contains("arenaRefused.Add(result.Key);", StringComparison.Ordinal)
+            && drainBody.Contains("FlushDeferredWaterDisposals();", StringComparison.Ordinal),
+            "UploadFinishedMeshes gates startup probe, disposes rejected water, defers arena refusal, and flushes water disposal after commit");
+        int prepStart = renderer.IndexOf("void PrepareRenderFrame(float deltaTime)", StringComparison.Ordinal);
+        int applyIdx = renderer.IndexOf("ApplyGpuShadowRequest();", prepStart, StringComparison.Ordinal);
+        int shadowMapIdx = renderer.IndexOf("UpdateLodShadowMap();", prepStart, StringComparison.Ordinal);
+        c.True(applyIdx > prepStart && shadowMapIdx > applyIdx,
+            "ApplyGpuShadowRequest runs before UpdateLodShadowMap in PrepareRenderFrame");
+        c.True(renderer.Contains("childOpaqueAwaitingBackfill = opaqueSections.Contains(key)", StringComparison.Ordinal)
+            && renderer.Contains("opaqueWithheld.Contains(key) && (!renderPaths.ShadowEnabled || gpuShadow.Mirror == null)", StringComparison.Ordinal)
+            && renderer.Contains("bool hasMarker = opaqueWithheld.Contains(key) || arenaUploadFailed.Contains(key);", StringComparison.Ordinal)
+            && renderer.Contains("ShouldEvictMarker(key)", StringComparison.Ordinal)
+            && renderer.Contains("clusterDrawingThisFrame || !opaqueSections.Contains(key)", StringComparison.Ordinal),
+            "stand-in gate, water-only quarter clipping, radial demand terminal check, and finite marker eviction all honor opaqueWithheld");
     }
 
     /// <summary>

@@ -122,6 +122,43 @@ internal sealed class LodRenderIdentityTracker
         return current.Remove(key);
     }
 
+    /// <summary>
+    /// Clears opaque resource identities across all sections while preserving live
+    /// water identities untouched (e.g. when the regional arena mirror is torn down or
+    /// replaced). Sections that carried only opaque geometry are removed entirely.
+    /// </summary>
+    public void ClearOpaqueIdentities()
+    {
+        if (current.Count == 0) return;
+        List<long>? removals = null;
+        List<LodRenderResourceIdentity>? updates = null;
+        foreach (var (key, id) in current)
+        {
+            if (id.OpaqueResourceGeneration == 0) continue;
+            if (id.WaterResourceGeneration == 0)
+            {
+                (removals ??= new()).Add(key);
+            }
+            else
+            {
+                (updates ??= new()).Add(id with
+                {
+                    SectionRenderGeneration = ++nextSectionGeneration,
+                    OpaqueResourceGeneration = 0,
+                });
+            }
+        }
+        if (removals != null)
+        {
+            foreach (long key in removals) current.Remove(key);
+        }
+        if (updates != null)
+        {
+            foreach (LodRenderResourceIdentity updated in updates)
+                current[updated.SectionKey] = updated;
+        }
+    }
+
     public void Clear(long epoch)
     {
         ValidateEpoch(epoch);
@@ -164,7 +201,13 @@ internal readonly record struct LodRenderPublication(
     LodRenderGeometry OpaqueGeometry = default,
     LodSectionHeights Heights = default,
     bool HasTextureSlots = false,
-    LodMeshGroundCoverage OpaqueGroundCoverage = default);
+    LodMeshGroundCoverage OpaqueGroundCoverage = default,
+    long OpaqueBytes = -1,
+    bool OpaqueWithheld = false)
+{
+    /// <summary>Whether this publication carries live drawable opaque geometry.</summary>
+    public bool HasOpaque => Opaque != null || Identity.OpaqueResourceGeneration != 0;
+}
 
 internal readonly record struct LodRenderFrame(
     long WorldEpoch,
@@ -253,8 +296,34 @@ internal sealed class LodGpuShadowRenderPath : ILodRenderPath
     /// Attaches the regional arenas. Deferred until path selection because the arenas are
     /// real GL resources and must not exist before capability validation has passed.
     /// </summary>
+    internal readonly struct StagedShadowPublish
+    {
+        public readonly bool Succeeded;
+        public readonly bool HasMirrorStage;
+        public readonly LodGpuGeometryMirror.StagedMirror MirrorStage;
+        public readonly LodRenderPublication Publication;
+
+        public long LiveBytes => HasMirrorStage ? MirrorStage.LiveBytes : 0;
+        public long TransferredBytes => HasMirrorStage ? MirrorStage.TransferredBytes : 0;
+        public LodGpuMirrorFailureReason FailureReason => HasMirrorStage
+            ? MirrorStage.FailureReason : LodGpuMirrorFailureReason.None;
+
+        public StagedShadowPublish(
+            bool succeeded,
+            bool hasMirrorStage,
+            LodGpuGeometryMirror.StagedMirror mirrorStage,
+            LodRenderPublication publication)
+        {
+            Succeeded = succeeded;
+            HasMirrorStage = hasMirrorStage;
+            MirrorStage = mirrorStage;
+            Publication = publication;
+        }
+    }
+
     public void AttachMirror(LodGpuGeometryMirror value)
     {
+        sections.Clear();
         mirror?.Dispose();
         mirror = value;
     }
@@ -262,6 +331,7 @@ internal sealed class LodGpuShadowRenderPath : ILodRenderPath
     /// <summary>Releases the arenas and every buffer they hold.</summary>
     public void DetachMirror()
     {
+        sections.Clear();
         mirror?.Dispose();
         mirror = null;
     }
@@ -275,6 +345,72 @@ internal sealed class LodGpuShadowRenderPath : ILodRenderPath
             publication.WaterVertices,
             publication.WaterIndices);
         mirror?.Mirror(publication);
+    }
+
+    /// <summary>
+    /// Phase 1 of transactional publication: stages and validates the regional arena
+    /// upload WITHOUT mutating shadow records or retiring previous spans.
+    /// </summary>
+    public bool StagePublish(
+        in LodRenderPublication publication,
+        out StagedShadowPublish staged)
+    {
+        if (mirror != null)
+        {
+            LodGpuGeometryMirror.StagedMirror mirrorStage = mirror.StageMirror(publication);
+            bool ok = mirrorStage.Outcome != LodGpuMirrorOutcome.Failed;
+            staged = new StagedShadowPublish(ok, hasMirrorStage: true, mirrorStage, publication);
+            return ok;
+        }
+
+        staged = new StagedShadowPublish(true, hasMirrorStage: false, default, publication);
+        return true;
+    }
+
+    /// <summary>
+    /// Phase 2 of transactional publication: installs the staged mirror record, retires
+    /// superseded spans, and updates shadow counts.
+    /// </summary>
+    public void CommitPublish(in StagedShadowPublish staged)
+    {
+        if (!staged.Succeeded) return;
+        if (staged.HasMirrorStage) mirror?.CommitStaged(staged.MirrorStage);
+        LodRenderPublication publication = staged.Publication;
+        sections[publication.Identity.SectionKey] = new ShadowSection(
+            publication.Identity,
+            publication.OpaqueVertices,
+            publication.OpaqueIndices,
+            publication.WaterVertices,
+            publication.WaterIndices);
+    }
+
+    /// <summary>
+    /// Aborts a staged publication before commit: abandons newly allocated spans and
+    /// preserves any previous live spans untouched.
+    /// </summary>
+    public void RollbackPublish(in StagedShadowPublish staged)
+    {
+        if (staged.HasMirrorStage) mirror?.RollbackStaged(staged.MirrorStage);
+    }
+
+    public bool TryPublish(
+        in LodRenderPublication publication,
+        bool retainPreviousOnFailure,
+        out long uploadedBytes)
+    {
+        if (!StagePublish(publication, out StagedShadowPublish staged))
+        {
+            uploadedBytes = staged.TransferredBytes;
+            if (!retainPreviousOnFailure && staged.HasMirrorStage && staged.MirrorStage.HadPrevious)
+            {
+                sections.Remove(publication.Identity.SectionKey);
+                mirror?.Remove(publication.Identity.SectionKey);
+            }
+            return false;
+        }
+        CommitPublish(staged);
+        uploadedBytes = staged.TransferredBytes;
+        return true;
     }
 
     public void Remove(long worldEpoch, long sectionKey)
@@ -325,6 +461,7 @@ internal sealed class LodRenderPathCoordinator : IDisposable
     bool disposed;
 
     public bool ShadowEnabled { get; private set; }
+    public LodGpuMirrorFailureReason LastFailureReason { get; private set; }
     public string VisiblePath => visible.Name;
     public LodRenderIdentityTracker Identities => identities;
 
@@ -401,6 +538,124 @@ internal sealed class LodRenderPathCoordinator : IDisposable
         identities.Commit(identity);
         TryShadow(() => shadow.Publish(publication), "publication");
         return identity;
+    }
+
+    /// <summary>
+    /// Transactional publication for the packed-only opaque path. Stages and validates the
+    /// regional arena upload BEFORE committing identity or visible readiness:
+    /// - A valid empty opaque result retires old opaque geometry and clears coverage claims.
+    /// - A failed upload discards only staged spans, leaves any previous valid publication
+    ///   intact and returns false so the caller can dispose staged water and requeue.
+    /// - When the regional shadow is disabled or unattached, opaque readiness is withheld
+    ///   while water still publishes normally.
+    /// </summary>
+    /// <summary>
+    /// Clears opaque identities while keeping water identities live when the regional
+    /// arena mirror is torn down or replaced.
+    /// </summary>
+    public void InvalidateOpaqueIdentities() => identities.ClearOpaqueIdentities();
+
+    public bool TryPublish(
+        long worldEpoch,
+        long sectionKey,
+        MeshRef? opaque,
+        MeshRef? water,
+        int opaqueVertices,
+        int opaqueIndices,
+        int waterVertices,
+        int waterIndices,
+        byte assumedCoveredSides,
+        out LodRenderResourceIdentity identity,
+        out long opaqueUploadBytes,
+        LodRenderGeometry opaqueGeometry = default,
+        LodSectionHeights heights = default,
+        bool hasTextureSlots = false,
+        LodMeshGroundCoverage opaqueGroundCoverage = default)
+    {
+        AdvanceWorld(worldEpoch);
+        opaqueUploadBytes = 0;
+        LastFailureReason = LodGpuMirrorFailureReason.None;
+
+        bool hasOpaqueInput = opaque != null
+            || opaqueIndices > 0
+            || opaqueGeometry.PackedQuadCount > 0
+            || (opaqueGeometry.ClusteredPackedQuads is { Length: > 0 });
+
+        if (ShadowEnabled && shadow is LodGpuShadowRenderPath gpuShadow && gpuShadow.Mirror != null)
+        {
+            identity = identities.PreparePublication(
+                worldEpoch, sectionKey, hasOpaqueInput, water != null);
+            var staged = new LodRenderPublication(
+                identity, opaque, water,
+                opaqueVertices, opaqueIndices, waterVertices, waterIndices,
+                assumedCoveredSides, opaqueGeometry, heights, hasTextureSlots,
+                opaqueGroundCoverage);
+
+            LodGpuShadowRenderPath.StagedShadowPublish stagedShadow;
+            bool stagedOk;
+            try
+            {
+                stagedOk = gpuShadow.StagePublish(staged, out stagedShadow);
+            }
+            catch (Exception e)
+            {
+                ShadowEnabled = false;
+                try { shadow.Clear(identities.WorldEpoch); }
+                catch { /* The failed shadow has no visible authority or GL state. */ }
+                warn("[Landscapes] GPU regional resources disabled after publication failed; "
+                    + "cached opaque terrain will be suppressed: " + e.Message);
+                identity = default;
+                return false;
+            }
+
+            // Report bytes actually transferred to the backend even when verification
+            // rejects the staged span, while excluding failed bytes from live occupancy.
+            opaqueUploadBytes = stagedShadow.TransferredBytes;
+            if (!stagedOk)
+            {
+                LastFailureReason = stagedShadow.FailureReason;
+                identity = default;
+                return false;
+            }
+
+            var committed = staged with { OpaqueBytes = stagedShadow.LiveBytes };
+            try
+            {
+                visible.Publish(committed);
+            }
+            catch
+            {
+                gpuShadow.RollbackPublish(stagedShadow);
+                identity = default;
+                throw;
+            }
+
+            identities.Commit(identity);
+            gpuShadow.CommitPublish(stagedShadow);
+            return true;
+        }
+
+        bool allowOpaque = opaque != null;
+        bool opaqueWithheld = !allowOpaque && hasOpaqueInput;
+        bool hasAnyLive = allowOpaque || water != null;
+        identity = identities.PreparePublication(
+            worldEpoch, sectionKey, allowOpaque, water != null);
+        var publication = new LodRenderPublication(
+            identity, opaque, water,
+            allowOpaque ? opaqueVertices : 0,
+            allowOpaque ? opaqueIndices : 0,
+            waterVertices, waterIndices,
+            hasAnyLive ? assumedCoveredSides : (byte)0,
+            allowOpaque ? opaqueGeometry : default,
+            allowOpaque ? heights : new LodSectionHeights(LodHeightSpan.Empty, heights.Water),
+            allowOpaque && hasTextureSlots,
+            allowOpaque ? opaqueGroundCoverage : default,
+            allowOpaque ? -1 : 0,
+            opaqueWithheld);
+
+        visible.Publish(publication);
+        identities.Commit(identity);
+        return true;
     }
 
     public void Remove(long worldEpoch, long sectionKey)

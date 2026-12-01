@@ -1416,7 +1416,7 @@ public partial class LodTerrainRenderer : IRenderer
     public int RemeshAll()
     {
         int queued = 0;
-        foreach (long key in sectionMeshes.Keys.Concat(waterMeshes.Keys).Distinct().ToArray())
+        foreach (long key in opaqueSections.Concat(waterMeshes.Keys).Distinct().ToArray())
         {
             world.RenderDirty.Add(key);
             queued++;
@@ -1636,16 +1636,33 @@ public partial class LodTerrainRenderer : IRenderer
         readinessMask?.ResetTelemetry();
     }
 
-    readonly Dictionary<long, MeshRef> sectionMeshes = new();
+    const int MaxTransientMirrorRetries = 3;
+    readonly HashSet<long> opaqueSections = new();
+    readonly HashSet<long> opaqueWithheld = new();
+    readonly HashSet<long> arenaRefused = new();
+    readonly HashSet<long> arenaUploadFailed = new();
+    readonly Dictionary<long, int> transientMirrorRetries = new();
+    readonly List<MeshRef> deferredWaterDisposals = new();
+    bool deferWaterDisposal;
+    bool shadowWasEnabled;
+    long lastObservedMirrorReclaimGen;
     readonly Dictionary<long, MeshRef> waterMeshes = new();
     readonly Dictionary<long, LodLiveMeshStats> liveMeshStats = new();
+
+    /// <summary>Sections deferred after a capacity refusal until reclamation frees space.</summary>
+    public int ArenaRefusedSections => arenaRefused.Count;
+
+    /// <summary>Sections halted after repeated non-capacity upload or verification failures.</summary>
+    public int ArenaUploadFailedSections => arenaUploadFailed.Count;
 
     readonly record struct LodLiveMeshStats(
         int OpaqueVertices, int OpaqueIndices, int WaterVertices, int WaterIndices,
         LodSectionHeights Heights, bool HasTextureSlots,
-        LodMeshGroundCoverage OpaqueGroundCoverage)
+        LodMeshGroundCoverage OpaqueGroundCoverage,
+        long OpaqueBytes = -1)
     {
-        public long Bytes => OpaqueVertices * 16L + OpaqueIndices * sizeof(int)
+        public long Bytes =>
+            (OpaqueBytes >= 0 ? OpaqueBytes : OpaqueVertices * 16L + OpaqueIndices * sizeof(int))
             + WaterVertices * 16L + WaterIndices * sizeof(int);
     }
     readonly LodSubtreeHeights subtreeHeights = new();
@@ -2097,7 +2114,7 @@ public partial class LodTerrainRenderer : IRenderer
     /// <summary>The distance handed to the terrain's fade (<see cref="LodFarDistance.TerrainFade"/>).</summary>
     public float TerrainFadeDistance { get; private set; } = 3000;
 
-    public int MeshCount => sectionMeshes.Count;
+    public int MeshCount => opaqueSections.Count;
     public int LastDrawCount { get; private set; }
 
     /// <summary>Sections selected by the walk but skipped this frame as off-screen.</summary>
@@ -2717,7 +2734,7 @@ public partial class LodTerrainRenderer : IRenderer
 
     void UpdateEffectiveFarDistance(float vanillaViewDistance)
     {
-        if (meshBounds.Dirty) meshBounds.Rebuild(sectionMeshes.Keys, waterMeshes.Keys);
+        if (meshBounds.Dirty) meshBounds.Rebuild(opaqueSections, waterMeshes.Keys);
         double farthest = meshBounds.FarthestDistanceTo(camPos.X, camPos.Z);
         EffectiveFarDistance = LodFarDistance.Effective(farthest, vanillaViewDistance, FarViewDistanceCap);
         TerrainFadeDistance = LodFarDistance.TerrainFade(
@@ -2744,7 +2761,7 @@ public partial class LodTerrainRenderer : IRenderer
     /// </summary>
     double NearestDistanceSqTo(long key) => LodWorld.NearestDistanceSqTo(key, camPos.X, camPos.Z);
 
-    bool HasAnyMesh(long key) => sectionMeshes.ContainsKey(key) || waterMeshes.ContainsKey(key);
+    bool HasAnyMesh(long key) => opaqueSections.Contains(key) || waterMeshes.ContainsKey(key);
 
     /// <summary>
     /// The quarters whose finer piece is in view but has no mesh yet, one bit per child as
@@ -2786,7 +2803,12 @@ public partial class LodTerrainRenderer : IRenderer
 
                 // Gate meshes are load-bearing even when never drawn. Residency is
                 // maintained independently by the distance-based eviction sweep.
-                if (!HasAnyMesh(ck))
+                // While a mixed child retains live water during an opaque backfill,
+                // keep the parent's opaque quarter active until the child's opaque span
+                // commits so no ground or seabed hole opens in between.
+                bool childOpaqueAwaitingBackfill = opaqueSections.Contains(key)
+                    && opaqueWithheld.Contains(ck);
+                if (!HasAnyMesh(ck) || childOpaqueAwaitingBackfill)
                 {
                     // The radial planner owns demand eligibility. The parent keeps
                     // covering until that orientation-independent wave reaches this gate.
@@ -2866,11 +2888,12 @@ public partial class LodTerrainRenderer : IRenderer
             // the quarters that are waiting. The other quarters draw their own finer terrain,
             // and a kilometre-wide section no longer puts coarse columns over all the ground
             // around the player because one new piece appeared at the edge of what is loaded.
-            // Only clustered opaque geometry can be limited to a quarter, so any other opaque path
-            // - a diagnostic override - keeps whole stand-ins rather than drawing coarse ground
-            // over the finer ground its ready quarters would then also draw.
+            // Only clustered opaque geometry can be limited to a quarter, whereas water
+            // always clips to stand-in quarters via vhStandInQuarters. Allowing quarter
+            // clipping on water-only parents ensures a withheld dry sibling under `.dlgpu off`
+            // never suppresses finer water in neighbouring quarters.
             int quarters = LodStandInPolicy.StandInQuarters(uncovered,
-                StandInFix && clusterDrawingThisFrame);
+                StandInFix && (clusterDrawingThisFrame || !opaqueSections.Contains(key)));
             if (quarters != 0)
             {
                 CollectChildren(key, skipQuarters: quarters);
@@ -3141,6 +3164,9 @@ public partial class LodTerrainRenderer : IRenderer
         || meshJobInFlight.Contains(key);
 
     bool RadialDemandTerminal(long key) => world.LoadFailed.Contains(key)
+        || arenaRefused.Contains(key)
+        || arenaUploadFailed.Contains(key)
+        || (opaqueWithheld.Contains(key) && (!renderPaths.ShadowEnabled || gpuShadow.Mirror == null))
         || (world.Sections.TryGetValue(key, out LodSection? section)
             && section.CapturedColumns == 0);
 
@@ -3194,23 +3220,45 @@ public partial class LodTerrainRenderer : IRenderer
         for (int n = 0; n < MeshEvictionChecksPerFrame && n < available; n++)
         {
             long key = meshEvictionOrder.Dequeue();
-            if (!HasAnyMesh(key))
+            bool hasMesh = HasAnyMesh(key);
+            bool hasMarker = opaqueWithheld.Contains(key) || arenaUploadFailed.Contains(key);
+            if (!hasMesh && !hasMarker)
             {
                 meshEvictionQueued.Remove(key);
                 lastResidencyMs.Remove(key);
                 continue;
             }
-            if (!ShouldEvictMesh(key))
+            bool shouldEvict = hasMesh ? ShouldEvictMesh(key) : ShouldEvictMarker(key);
+            if (!shouldEvict)
             {
                 meshEvictionOrder.Enqueue(key);
                 continue;
             }
 
             RemoveMeshes(key);
+            if (hasMesh) EvictedTotal++;
             meshEvictionQueued.Remove(key);
             lastResidencyMs.Remove(key);
-            EvictedTotal++;
         }
+    }
+
+    bool ShouldEvictMarker(long key)
+    {
+        // Marker-only keys (withheld dry sections or halted upload failures) have no live
+        // mesh. Apply a finite distance cap in addition to the residency band so L5/L6
+        // markers (where wanted < level + 2 is always true) still age out during travel.
+        double maxDist = FarViewDistanceCap > 0
+            ? FarViewDistanceCap
+            : LodRadialDemandPlanner.UnlimitedPlanningRadius;
+        if (NearestDistanceSqTo(key) <= maxDist * maxDist
+            && LodTraversalPolicy.WithinResidencyBand(key, camPos.X, camPos.Z))
+        {
+            lastResidencyMs[key] = Environment.TickCount64;
+            return false;
+        }
+
+        return !lastResidencyMs.TryGetValue(key, out long last)
+            || Environment.TickCount64 - last > EvictAfterMs;
     }
 
     bool ShouldEvictMesh(long key)
@@ -3265,6 +3313,7 @@ public partial class LodTerrainRenderer : IRenderer
 
     void ScheduleMeshJobs()
     {
+        if (!renderPathConfigured) return;
         if (world.RenderDirty.Count == 0 || worker.PendingMeshes >= maxWorkerMeshBacklog) return;
 
         bool includeTextureSlots = textureSlotsReady;
@@ -3449,6 +3498,7 @@ public partial class LodTerrainRenderer : IRenderer
                 EmitTextureSlots = includeTextureSlots,
                 TextureModeRevision = textureModeRevision,
                 LeafShape = LeafShape,
+                OpaqueOutput = DesiredOpaqueOutput(),
             });
         }
 
@@ -3457,6 +3507,10 @@ public partial class LodTerrainRenderer : IRenderer
         MeshSnapshotBytes = SectionSnapshot.SaturatingAdd(
             MeshSnapshotBytes, snapshotBudget.Bytes);
     }
+
+    LodGpuGeometryRetention DesiredOpaqueOutput() =>
+        gpuShadow.Mirror?.Retention
+        ?? LodGpuGeometryMirror.SelectRetention(PackedDrawEnabled, ClusterDrawEnabled);
 
     /// <summary>
     /// A section arrived in RAM. Any neighbour whose live mesh left the side facing it
@@ -3467,6 +3521,12 @@ public partial class LodTerrainRenderer : IRenderer
     /// </summary>
     void OnSectionBecameResident(long key)
     {
+        // Preserve explicit opaque backfill when a section that kept live water had to
+        // reload its CPU block runs from disk (HasAnyMesh stayed true via water, so the
+        // radial demand planner would otherwise skip re-requesting it).
+        if (opaqueWithheld.Contains(key) && renderPaths.ShadowEnabled && gpuShadow.Mirror != null)
+            world.RenderDirty.Add(key);
+
         if (meshedWithoutNeighbor.Count == 0) return;
 
         for (int d = 0; d < 4; d++)
@@ -3490,6 +3550,8 @@ public partial class LodTerrainRenderer : IRenderer
 
     void UploadFinishedMeshes()
     {
+        if (!renderPathConfigured) return;
+
         int itemBudget = MeshUploadsPerFrame;
         var uploadBudget = new LodDrainBudget(
             MeshUploadMaxBytesPerFrame, MeshUploadMaxMillisecondsPerFrame);
@@ -3532,16 +3594,9 @@ public partial class LodTerrainRenderer : IRenderer
                 continue;
             }
 
-            MeshRef? newOpaque = null;
             MeshRef? newWater = null;
             try
             {
-                if (result.IndexCount > 0)
-                {
-                    newOpaque = Upload(result.Xyz, result.Rgba, result.Indices,
-                        result.VertexCount, result.IndexCount);
-                }
-
                 if (result.WaterIndexCount > 0 && result.WaterXyz != null)
                 {
                     newWater = Upload(result.WaterXyz, result.WaterRgba!, result.WaterIndices!,
@@ -3552,7 +3607,6 @@ public partial class LodTerrainRenderer : IRenderer
             {
                 // A partial replacement is not a replacement. Keep the old opaque/water
                 // pair live, free anything newly created, and restore the dirty obligation.
-                DisposeMeshRef(newOpaque);
                 DisposeMeshRef(newWater);
                 world.RenderDirty.Add(result.Key);
                 result.ReturnPooledArrays();
@@ -3561,25 +3615,104 @@ public partial class LodTerrainRenderer : IRenderer
 
             try
             {
-                renderPaths.Publish(
-                    currentWorldEpoch(),
-                    result.Key,
-                    newOpaque,
-                    newWater,
-                    result.VertexCount,
-                    result.IndexCount,
-                    result.WaterVertexCount,
-                    result.WaterIndexCount,
-                    result.AssumedCoveredSides,
-                    // Borrowed for the call only. The shadow arenas copy what they need before
-                    // this returns; nothing may retain the mesher's arrays.
-                    new LodRenderGeometry(
-                        result.Xyz, result.Rgba, result.Indices,
-                        result.PackedOpaqueQuads, result.PackedOpaqueQuadCount,
-                        result.ClusteredPackedOpaqueQuads, result.PackedOpaqueClusters),
-                    result.Heights,
-                    result.HasTextureSlots,
-                    result.OpaqueGroundCoverage);
+                bool published;
+                long opaqueUploadBytes;
+                deferWaterDisposal = true;
+                try
+                {
+                    published = renderPaths.TryPublish(
+                        currentWorldEpoch(),
+                        result.Key,
+                        opaque: null,
+                        water: newWater,
+                        result.VertexCount,
+                        result.IndexCount,
+                        result.WaterVertexCount,
+                        result.WaterIndexCount,
+                        result.AssumedCoveredSides,
+                        out _,
+                        out opaqueUploadBytes,
+                        // Borrowed for the call only. The regional arenas copy what they need
+                        // before this returns; nothing may retain the mesher's arrays.
+                        new LodRenderGeometry(
+                            result.Xyz, result.Rgba, result.Indices,
+                            result.PackedOpaqueQuads, result.PackedOpaqueQuadCount,
+                            result.ClusteredPackedOpaqueQuads, result.PackedOpaqueClusters),
+                        result.Heights,
+                        result.HasTextureSlots,
+                        result.OpaqueGroundCoverage);
+                }
+                catch
+                {
+                    // Dispose newWater only if ownership did not transfer into waterMeshes,
+                    // and flush any superseded water queued before the failure.
+                    if (newWater != null
+                        && (!waterMeshes.TryGetValue(result.Key, out MeshRef? liveWater)
+                            || !ReferenceEquals(liveWater, newWater)))
+                    {
+                        DisposeMeshRef(newWater);
+                    }
+                    FlushDeferredWaterDisposals();
+                    world.RenderDirty.Add(result.Key);
+                    throw;
+                }
+                finally
+                {
+                    deferWaterDisposal = false;
+                }
+
+                // Count bytes transferred to GL even when verification rejects the upload;
+                // live occupancy only increases when published is true.
+                if (opaqueUploadBytes > 0)
+                {
+                    MeshUploadBytes = SectionSnapshot.SaturatingAdd(
+                        MeshUploadBytes, opaqueUploadBytes);
+                }
+
+                if (!published)
+                {
+                    // Staged packed upload failed: discard only the newly uploaded water and
+                    // keep the previous valid publication live.
+                    FlushDeferredWaterDisposals();
+                    DisposeMeshRef(newWater);
+                    if (!renderPaths.ShadowEnabled || gpuShadow.Mirror == null)
+                    {
+                        SyncShadowLossInvalidation();
+                        world.RenderDirty.Add(result.Key);
+                    }
+                    else if (renderPaths.LastFailureReason == LodGpuMirrorFailureReason.CapacityExhausted)
+                    {
+                        arenaRefused.Add(result.Key);
+                        lastObservedMirrorReclaimGen =
+                            gpuShadow.Mirror.CapacityReclaimedGeneration;
+                    }
+                    else
+                    {
+                        // Transient upload refusal, verification mismatch, or in-flight format
+                        // change on an otherwise idle mirror gets a bounded retry rather than
+                        // waiting indefinitely for an unrelated reclaim.
+                        transientMirrorRetries.TryGetValue(result.Key, out int attempts);
+                        if (attempts < MaxTransientMirrorRetries)
+                        {
+                            transientMirrorRetries[result.Key] = attempts + 1;
+                            world.RenderDirty.Add(result.Key);
+                        }
+                        else
+                        {
+                            transientMirrorRetries.Remove(result.Key);
+                            if (arenaUploadFailed.Add(result.Key))
+                            {
+                                lastResidencyMs[result.Key] = Environment.TickCount64;
+                                QueueMeshEvictionCheck(result.Key);
+                                capi.Logger.Warning(
+                                    "[Landscapes] GPU arena upload halted for section {0} after {1} attempts ({2}); retaining prior mesh if any.",
+                                    result.Key, attempts + 1, renderPaths.LastFailureReason);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 int footprint = LodWorld.KeyFootprintBlocks(result.Key);
                 shadowHeights.Put(result.Key, LodWorld.KeyLevel(result.Key),
                     LodWorld.KeySx(result.Key) * footprint, LodWorld.KeySz(result.Key) * footprint,
@@ -3588,16 +3721,120 @@ public partial class LodTerrainRenderer : IRenderer
                     LodWorld.KeySx(result.Key) * footprint, LodWorld.KeySz(result.Key) * footprint,
                     result.FineShadowTops, result.FineShadowTopsSide);
                 NoteLodShadowMapSectionChanged(result.Key);
+
+                // Dispose superseded water only after visible state, identities, mirror
+                // commit and shadow-height bookkeeping are all complete.
+                FlushDeferredWaterDisposals();
             }
             finally
             {
-                // Both uploads and the arena mirror have copied what they need by now, which
-                // is what lets the mesh threads rent these (0.4.131).
+                // Both water upload and the arena mirror have copied what they need by now,
+                // which is what lets the mesh threads rent these (0.4.131).
                 result.ReturnPooledArrays();
             }
         }
 
         MeshUploadItems += uploadBudget.Items;
+    }
+
+    void FlushDeferredWaterDisposals()
+    {
+        if (deferredWaterDisposals.Count == 0) return;
+        try
+        {
+            for (int i = 0; i < deferredWaterDisposals.Count; i++)
+            {
+                MeshRef? mesh = deferredWaterDisposals[i];
+                deferredWaterDisposals[i] = null!;
+                DisposeMeshRef(mesh);
+            }
+        }
+        finally
+        {
+            deferredWaterDisposals.Clear();
+        }
+    }
+
+    void ReleaseArenaRefusedIfReady()
+    {
+        if (arenaRefused.Count == 0) return;
+        LodGpuGeometryMirror? mirror = gpuShadow.Mirror;
+        if (mirror == null)
+        {
+            arenaRefused.Clear();
+            return;
+        }
+        if (mirror.CapacityReclaimedGeneration == lastObservedMirrorReclaimGen) return;
+
+        lastObservedMirrorReclaimGen = mirror.CapacityReclaimedGeneration;
+        foreach (long key in arenaRefused) world.RenderDirty.Add(key);
+        arenaRefused.Clear();
+    }
+
+    void SyncShadowLossInvalidation()
+    {
+        bool shadowNow = renderPaths.ShadowEnabled && gpuShadow.Mirror != null;
+        if (shadowWasEnabled && !shadowNow)
+            InvalidateOpaqueResources();
+        shadowWasEnabled = shadowNow;
+    }
+
+    /// <summary>
+    /// Withdraws every live opaque claim when the regional arena mirror is detached,
+    /// replaced, or disabled after a publication fault. Water refs, water stats, water
+    /// identities, water seam obligations, and vanilla readiness remain intact; withdrawn
+    /// keys are recorded in <see cref="opaqueWithheld"/> so re-enabling backfills only them.
+    /// </summary>
+    void InvalidateOpaqueResources()
+    {
+        arenaRefused.Clear();
+        arenaUploadFailed.Clear();
+        transientMirrorRetries.Clear();
+        renderPaths.InvalidateOpaqueIdentities();
+
+        if (opaqueSections.Count > 0)
+        {
+            var withdrawn = new List<long>(opaqueSections);
+            opaqueSections.Clear();
+
+            foreach (long key in withdrawn)
+            {
+                opaqueWithheld.Add(key);
+                lastResidencyMs[key] = Environment.TickCount64;
+                QueueMeshEvictionCheck(key);
+                RemoveTemporalOcclusionQuery(key);
+                bool hasWater = waterMeshes.ContainsKey(key);
+                bool hadStats = liveMeshStats.TryGetValue(key, out LodLiveMeshStats oldStats);
+                RemoveLiveMeshStats(key);
+
+                if (hasWater && hadStats && oldStats.WaterIndices > 0)
+                {
+                    var waterOnly = new LodLiveMeshStats(
+                        0, 0,
+                        oldStats.WaterVertices, oldStats.WaterIndices,
+                        new LodSectionHeights(LodHeightSpan.Empty, oldStats.Heights.Water),
+                        HasTextureSlots: false,
+                        OpaqueGroundCoverage: default,
+                        OpaqueBytes: 0);
+                    liveMeshStats[key] = waterOnly;
+                    NoteSilhouetteResidencyChanged(key);
+                    subtreeHeights.SetMesh(key, waterOnly.Heights.Either);
+                    NoteSectionHeights(waterOnly.Heights);
+                    LiveWaterVertices += waterOnly.WaterVertices;
+                    LiveWaterIndices += waterOnly.WaterIndices;
+                    LiveGpuMeshBytes += waterOnly.Bytes;
+                }
+                else if (!hasWater)
+                {
+                    meshBounds.Remove(key);
+                    meshedWithoutNeighbor.Remove(key);
+                }
+            }
+        }
+
+        ClearSilhouetteCoverageCache();
+        InvalidateLodShadowMap();
+        InvalidatePrevHzb();
     }
 
     void RemoveMeshes(long key)
@@ -3611,6 +3848,10 @@ public partial class LodTerrainRenderer : IRenderer
 
     void RemoveMeshesLegacy(long worldEpoch, long key)
     {
+        opaqueWithheld.Remove(key);
+        arenaRefused.Remove(key);
+        arenaUploadFailed.Remove(key);
+        transientMirrorRetries.Remove(key);
         meshedWithoutNeighbor.Remove(key);
         RemoveTemporalOcclusionQuery(key);
         if (!HasAnyMesh(key)) return;
@@ -3621,7 +3862,7 @@ public partial class LodTerrainRenderer : IRenderer
     void DisposeMeshRefs(long key)
     {
         RemoveLiveMeshStats(key);
-        if (sectionMeshes.Remove(key, out MeshRef? mesh)) DisposeMeshRef(mesh);
+        opaqueSections.Remove(key);
         if (waterMeshes.Remove(key, out MeshRef? water)) DisposeMeshRef(water);
     }
 
@@ -3629,8 +3870,14 @@ public partial class LodTerrainRenderer : IRenderer
     {
         long key = publication.Identity.SectionKey;
         bool hadMesh = HasAnyMesh(key);
+        bool hasMesh = publication.HasOpaque || publication.Water != null;
+        if (publication.OpaqueWithheld) opaqueWithheld.Add(key);
+        else opaqueWithheld.Remove(key);
+        arenaRefused.Remove(key);
+        arenaUploadFailed.Remove(key);
+        transientMirrorRetries.Remove(key);
+
         PublishLiveMeshStats(publication);
-        ReplaceMeshRefs(key, publication.Opaque, publication.Water);
 
         // Tracks the mesh that is actually live, so a repair can only ever be owed by
         // geometry that is on screen.
@@ -3639,16 +3886,34 @@ public partial class LodTerrainRenderer : IRenderer
         else
             meshedWithoutNeighbor.Remove(key);
 
-        bool hasMesh = HasAnyMesh(key);
         if (!hadMesh && hasMesh) meshBounds.Include(key);
         else if (hadMesh && !hasMesh) meshBounds.Remove(key);
 
-        // Fresh uploads get an age grace period. Later retention depends on distance,
-        // never on whether the current camera happens to see the mesh.
-        if (hasMesh)
+        // Fresh uploads and withheld markers both receive an age grace period and share
+        // the residency-band eviction sweep so opaqueWithheld stays bounded during travel.
+        if (hasMesh || publication.OpaqueWithheld)
         {
             lastResidencyMs[key] = Environment.TickCount64;
             QueueMeshEvictionCheck(key);
+        }
+
+        // The replaced section itself must draw until remeasured. Do not globally reset
+        // everything behind it: active exploration can publish several meshes per frame,
+        // which previously kept every query stale forever. Hidden terrain already performs
+        // periodic exact probes, so a changed occluder converges without defeating culling.
+        if (temporalOcclusionQueries.TryGetValue(key, out TemporalOcclusionQuery? query))
+            query.State.Invalidate(temporalOcclusionEpoch);
+
+        // Swap water ownership last so no subsequent state mutation can throw after
+        // newWater enters waterMeshes.
+        MeshRef? oldWater = SwapMeshRefs(key, publication.HasOpaque, publication.Water);
+
+        // Defer fallible GL disposal until after identities and mirror spans commit when
+        // running inside UploadFinishedMeshes; dispose at the end otherwise.
+        if (oldWater != null)
+        {
+            if (deferWaterDisposal) deferredWaterDisposals.Add(oldWater);
+            else DisposeMeshRef(oldWater);
         }
     }
 
@@ -3663,7 +3928,8 @@ public partial class LodTerrainRenderer : IRenderer
             Math.Max(0, publication.WaterIndices),
             publication.Heights,
             publication.HasTextureSlots,
-            publication.OpaqueGroundCoverage);
+            publication.OpaqueGroundCoverage,
+            publication.OpaqueBytes);
         if (stats.OpaqueIndices == 0 && stats.WaterIndices == 0) return;
 
         liveMeshStats[key] = stats;
@@ -3697,26 +3963,16 @@ public partial class LodTerrainRenderer : IRenderer
         MaybeReleaseBlockTextureTable();
     }
 
-    void ReplaceMeshRefs(long key, MeshRef? newOpaque, MeshRef? newWater)
+    MeshRef? SwapMeshRefs(long key, bool hasOpaque, MeshRef? newWater)
     {
-        sectionMeshes.TryGetValue(key, out MeshRef? oldOpaque);
         waterMeshes.TryGetValue(key, out MeshRef? oldWater);
 
-        if (newOpaque != null) sectionMeshes[key] = newOpaque;
-        else sectionMeshes.Remove(key);
+        if (hasOpaque) opaqueSections.Add(key);
+        else opaqueSections.Remove(key);
         if (newWater != null) waterMeshes[key] = newWater;
         else waterMeshes.Remove(key);
 
-        // Publish the complete replacement first. If an engine-side disposal ever
-        // throws, the new mesh pair is still the live pair and will not leak or vanish.
-        DisposeMeshRef(oldOpaque);
-        DisposeMeshRef(oldWater);
-        // The replaced section itself must draw until remeasured. Do not globally reset
-        // everything behind it: active exploration can publish several meshes per frame,
-        // which previously kept every query stale forever. Hidden terrain already performs
-        // periodic exact probes, so a changed occluder converges without defeating culling.
-        if (temporalOcclusionQueries.TryGetValue(key, out TemporalOcclusionQuery? query))
-            query.State.Invalidate(temporalOcclusionEpoch);
+        return oldWater;
     }
 
     void DisposeMeshRef(MeshRef? mesh)
@@ -4822,7 +5078,7 @@ public partial class LodTerrainRenderer : IRenderer
         unchecked { textureModeRevision++; }
 
         int queued = 0;
-        foreach (long key in sectionMeshes.Keys)
+        foreach (long key in opaqueSections)
         {
             if (LodWorld.KeyLevel(key) != 0) continue;
             world.RenderDirty.Add(key);
@@ -6256,14 +6512,17 @@ public partial class LodTerrainRenderer : IRenderer
             if (SmallShadowShare > 0f) fineShadowHeights.Upload();
             GL.ActiveTexture((TextureUnit)activeUnit);
         }
-        UpdateLodShadowMap();
-        UpdateHorizonShadowMap();
         frameCounter++;
         ConfigureRenderPaths();
         // Before anything reads a threshold: radial demand, residency and traversal all do.
         UpdateAutoThresholds();
+        // Apply .dlgpu toggles and detect any shadow fault BEFORE preparing the 3D shadow
+        // map so a detached or swapped mirror never keeps a stale depth image.
         ApplyGpuShadowRequest();
+        SyncShadowLossInvalidation();
         ApplyGpuDrawFailureInjection();
+        UpdateLodShadowMap();
+        UpdateHorizonShadowMap();
         float viewDistance = ApprovedViewDistance();
 
         // Fixed before anything reads it, and before the occlusion queries are resolved:
@@ -6339,6 +6598,11 @@ public partial class LodTerrainRenderer : IRenderer
         // return below, breaking the old no-mesh -> no-walk -> no-request join cycle.
         PlanRadialDemand();
 
+        // Reclaim retired spans before scheduling or uploading even when the draw list is
+        // empty (cold start or after eviction) so capacity never strands behind unsampled fences.
+        gpuShadow.Mirror?.Reclaim();
+        ReleaseArenaRefusedIfReady();
+
         // Timed apart: pruning/index refresh is normally incremental but deliberately
         // rebuilds when the camera crosses a coarse cell; scheduling then consumes a
         // bounded nearest-first queue without scanning the complete dirty set.
@@ -6352,6 +6616,7 @@ public partial class LodTerrainRenderer : IRenderer
 
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
         UploadFinishedMeshes();
+        SyncShadowLossInvalidation();
         UploadCost.Add(phaseStart);
 
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
@@ -6361,7 +6626,7 @@ public partial class LodTerrainRenderer : IRenderer
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
         RefreshSeasonalState();
         SeasonalCost.Add(phaseStart);
-        if (sectionMeshes.Count == 0 && waterMeshes.Count == 0)
+        if (opaqueSections.Count == 0 && waterMeshes.Count == 0)
         {
             // Nothing to draw, so traversal is skipped. Radial demand and scheduling have
             // already run above; this count now distinguishes a bounded warm-up from an
@@ -7123,7 +7388,16 @@ public partial class LodTerrainRenderer : IRenderer
         if (selection.ShadowEnabled)
         {
             requiredTerrainCapabilityFailure = null;
-            AttachShadowArenas();
+            if (AttachShadowArenas())
+            {
+                shadowWasEnabled = true;
+                lastObservedMirrorReclaimGen = gpuShadow.Mirror?.CapacityReclaimedGeneration ?? 0;
+            }
+            else
+            {
+                renderPaths.SetShadowEnabled(false, selection);
+                shadowWasEnabled = false;
+            }
         }
         else if (LodRenderPathPolicy.RequestsRuntimeValidation(gpuRendererPreference))
         {
@@ -7160,7 +7434,7 @@ public partial class LodTerrainRenderer : IRenderer
     /// Regional arenas for the validated GPU path. They retain only its selected geometry
     /// representation and stay bounded by a draw-distance-derived ceiling.
     /// </summary>
-    void AttachShadowArenas()
+    bool AttachShadowArenas()
     {
         LodGpuArenaMode mode = LodGpuArenaPolicy.Parse(
             Environment.GetEnvironmentVariable("VINTAGEHORIZONS_GPU_ARENA"));
@@ -7169,13 +7443,13 @@ public partial class LodTerrainRenderer : IRenderer
             capi.Logger.Error(
                 "[Landscapes] REQUIRED PACKED TERRAIN PATH FAILED: GPU regional arenas "
                 + "are off; cached opaque terrain will be suppressed.");
-            return;
+            return false;
         }
 
-        AttachShadowArenas(mode);
+        return AttachShadowArenas(mode);
     }
 
-    void AttachShadowArenas(LodGpuArenaMode mode)
+    bool AttachShadowArenas(LodGpuArenaMode mode)
     {
         LodGpuArenaPolicy.ConfigurePageBytes(
             Environment.GetEnvironmentVariable("VINTAGEHORIZONS_GPU_ARENA_PAGE_MB"));
@@ -7239,12 +7513,14 @@ public partial class LodTerrainRenderer : IRenderer
                 mode == LodGpuArenaMode.Verify ? "on" : "off",
                 sizedFor.ToString("0"),
                 LodGpuArenaPolicy.SectionsWithin(sizedFor).ToString("0"));
+            return true;
         }
         catch (Exception e)
         {
             capi.Logger.Error(
                 "[Landscapes] REQUIRED PACKED TERRAIN PATH FAILED: GPU arenas could "
                 + "not start; cached opaque terrain will be suppressed: {0}", e.Message);
+            return false;
         }
     }
 
@@ -7310,19 +7586,20 @@ public partial class LodTerrainRenderer : IRenderer
             packedFarBuilder = null;
             clusterBuilder = null;
             clusterFarBuilder = null;
-            // The drawer's buffers reference nothing the arenas own, but its whole reason
-            // to exist goes away with them, and a stale vertex array would outlive the
-            // pages its batches name.
-            IndirectDrawEnabled = false;
+            // Release attached GPU drawers/cullers while preserving the requested
+            // IndirectDrawEnabled and GpuCullEnabled settings so `.dlgpu on` / `verify`
+            // restores drawing cleanly without needing extra toggles.
             indirectDrawingThisFrame = false;
+            packedDrawingThisFrame = false;
+            clusterDrawingThisFrame = false;
             indirectDrawer?.Dispose();
             indirectDrawer = null;
             packedDrawer?.Dispose();
             packedDrawer = null;
             cullPass?.Dispose();
             cullPass = null;
-            GpuCullEnabled = false;
-            InvalidatePrevHzb();
+            InvalidateOpaqueResources();
+            shadowWasEnabled = false;
             ShadowIndirectCommands = 0;
             ShadowIndirectSections = 0;
             ShadowIndirectBatches = 0;
@@ -7347,23 +7624,43 @@ public partial class LodTerrainRenderer : IRenderer
         }
 
         requiredTerrainCapabilityFailure = null;
-        AttachShadowArenas(mode);
+        if (gpuShadow.Mirror != null || opaqueSections.Count > 0)
+            InvalidateOpaqueResources();
+
+        if (!AttachShadowArenas(mode))
+        {
+            renderPaths.SetShadowEnabled(false, selection);
+            InvalidateOpaqueResources();
+            shadowWasEnabled = false;
+            return;
+        }
+
+        shadowWasEnabled = true;
+        lastObservedMirrorReclaimGen = gpuShadow.Mirror?.CapacityReclaimedGeneration ?? 0;
         RemeshForShadowBackfill();
     }
 
     /// <summary>
-    /// The arenas only ever see geometry as it is published, so the GPU path switched on
-    /// mid-session would otherwise measure whatever happens to be remeshed afterwards.
-    /// Marking the live sections dirty replays them through the ordinary publication path,
-    /// at the ordinary budget, until the mirror matches what is actually on screen.
+    /// The arenas only ever see geometry as it is published, so switching the GPU path on
+    /// (or swapping between on and verify) mid-session replays only the sections that had
+    /// live opaque claims, withheld opaque terrain, or live water through the ordinary
+    /// publication path at the ordinary budget, without flooding the arena with unrequested
+    /// resident sections from world memory.
     /// </summary>
     void RemeshForShadowBackfill()
     {
         int queued = 0;
-        foreach (long key in sectionMeshes.Keys)
+        foreach (long key in opaqueSections)
         {
-            world.RenderDirty.Add(key);
-            queued++;
+            if (world.RenderDirty.Add(key)) queued++;
+        }
+        foreach (long key in opaqueWithheld)
+        {
+            if (world.RenderDirty.Add(key)) queued++;
+        }
+        foreach (long key in waterMeshes.Keys)
+        {
+            if (world.RenderDirty.Add(key)) queued++;
         }
         capi.Logger.Detail(
             "[Landscapes] GPU regional path on; {0} live sections queued for "
@@ -7384,11 +7681,13 @@ public partial class LodTerrainRenderer : IRenderer
         }
 
         return $"on{(mirror.Verifying ? " with content verification" : "")}. "
-            + $"{mirror.Count} sections mirrored, {mirror.LiveBytes / (1024.0 * 1024.0):0.0} MiB live. "
+            + $"{mirror.Count} sections mirrored, {mirror.TotalLiveBytes / (1024.0 * 1024.0):0.0} MiB live. "
             + $"Last frame {ShadowIndirectCommands} draw commands for {ShadowIndirectSections} "
             + $"sections would have been {ShadowIndirectBatches} multi-draw batches "
             + $"({ShadowIndirectCoverage:P0} of drawn terrain covered"
             + (ShadowIndirectDropped > 0 ? $", {ShadowIndirectDropped} spans stale" : "")
+            + (ArenaRefusedSections > 0 ? $", {ArenaRefusedSections} capacity-refused awaiting reclaim" : "")
+            + (ArenaUploadFailedSections > 0 ? $", {ArenaUploadFailedSections} upload/verify halted" : "")
             + "). Nothing is drawn from the arenas.";
     }
 
@@ -7425,20 +7724,20 @@ public partial class LodTerrainRenderer : IRenderer
                 foreach (LodOpaqueDrawEntry entry in opaqueFrontToBack)
                 {
                     long key = entry.Key;
-                    if (!sectionMeshes.TryGetValue(key, out MeshRef? mesh)) continue;
+                    if (!opaqueSections.Contains(key)) continue;
                     if (SkipVanillaOwnedSection(key)) continue;
                     if (!SetupSectionTransform(key, renderCullDistanceSquared)) continue;
-                    RenderOpaqueMesh(key, mesh);
+                    RenderOpaqueMesh(key);
                 }
             }
             else
             {
                 foreach (long key in drawList)
                 {
-                    if (!sectionMeshes.TryGetValue(key, out MeshRef? mesh)) continue;
+                    if (!opaqueSections.Contains(key)) continue;
                     if (SkipVanillaOwnedSection(key)) continue;
                     if (!SetupSectionTransform(key, renderCullDistanceSquared)) continue;
-                    RenderOpaqueMesh(key, mesh);
+                    RenderOpaqueMesh(key);
                 }
             }
 
@@ -8960,11 +9259,11 @@ public partial class LodTerrainRenderer : IRenderer
     public int LastIndirectCommands { get; private set; }
     public int LastIndirectLeftovers { get; private set; }
 
-    void RenderOpaqueMesh(long key, MeshRef mesh)
+    void RenderOpaqueMesh(long key)
     {
         if (!TemporalOcclusionActive)
         {
-            SubmitOpaqueMesh(key, mesh);
+            SubmitOpaqueMesh(key);
             return;
         }
 
@@ -8984,7 +9283,7 @@ public partial class LodTerrainRenderer : IRenderer
         {
             query.State.Invalidate(temporalOcclusionEpoch);
             LastTemporalOcclusionSeamDraws++;
-            SubmitOpaqueMesh(key, mesh);
+            SubmitOpaqueMesh(key);
             return;
         }
 
@@ -8998,7 +9297,7 @@ public partial class LodTerrainRenderer : IRenderer
         {
             query.State.Invalidate(temporalOcclusionEpoch);
             LastTemporalOcclusionEdgeDraws++;
-            SubmitOpaqueMesh(key, mesh);
+            SubmitOpaqueMesh(key);
             return;
         }
 
@@ -9018,7 +9317,7 @@ public partial class LodTerrainRenderer : IRenderer
             temporalOcclusionVisibleQueryIntervalFrames,
             hiddenProbeInterval))
         {
-            SubmitOpaqueMesh(key, mesh);
+            SubmitOpaqueMesh(key);
             return;
         }
 
@@ -9027,7 +9326,7 @@ public partial class LodTerrainRenderer : IRenderer
         // adding driver commands to the same frame.
         if (temporalOcclusionQueriesIssuedThisFrame >= TemporalOcclusionQueryIssuesPerFrame)
         {
-            SubmitOpaqueMesh(key, mesh);
+            SubmitOpaqueMesh(key);
             return;
         }
 
@@ -9036,7 +9335,7 @@ public partial class LodTerrainRenderer : IRenderer
         // the other renderer's query. Check once per frame and simply draw when occupied.
         if (!temporalOcclusionQueryTargetAvailable)
         {
-            SubmitOpaqueMesh(key, mesh);
+            SubmitOpaqueMesh(key);
             return;
         }
 
@@ -9049,7 +9348,7 @@ public partial class LodTerrainRenderer : IRenderer
         {
             DisableTemporalOcclusion(e);
             // Query failure is an optimization failure, never a reason to lose terrain.
-            SubmitOpaqueMesh(key, mesh);
+            SubmitOpaqueMesh(key);
             return;
         }
 
@@ -9062,7 +9361,7 @@ public partial class LodTerrainRenderer : IRenderer
             // This is both the ordinary visible draw and the exact visibility probe.
             // A hidden section therefore adds only two query commands, not proxy
             // geometry plus a conditional submission of the real mesh.
-            SubmitOpaqueMesh(key, mesh);
+            SubmitOpaqueMesh(key);
         }
         finally
         {
@@ -9071,7 +9370,7 @@ public partial class LodTerrainRenderer : IRenderer
         }
     }
 
-    void SubmitOpaqueMesh(long key, MeshRef _)
+    void SubmitOpaqueMesh(long key)
     {
         if (liveMeshStats.TryGetValue(key, out LodLiveMeshStats stats))
         {
@@ -10498,12 +10797,17 @@ public partial class LodTerrainRenderer : IRenderer
 
     void ClearMeshesLegacy(long worldEpoch)
     {
-        foreach (MeshRef meshRef in sectionMeshes.Values) meshRef.Dispose();
         foreach (MeshRef meshRef in waterMeshes.Values) meshRef.Dispose();
-        sectionMeshes.Clear();
+        opaqueSections.Clear();
+        opaqueWithheld.Clear();
+        arenaRefused.Clear();
+        arenaUploadFailed.Clear();
+        transientMirrorRetries.Clear();
+        FlushDeferredWaterDisposals();
         waterMeshes.Clear();
         liveMeshStats.Clear();
         ClearSilhouetteCoverageCache();
+        InvalidateLodShadowMap();
         liveTexturedMeshes = 0;
         MaybeReleaseBlockTextureTable();
         subtreeHeights.Clear();

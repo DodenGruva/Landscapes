@@ -14,6 +14,7 @@ public static class PackedClusterChecks
         LocalBoundsAcrossLevels(c);
         ClusterCommands(c);
         SelectedClusterRetention(c);
+        SelectiveClusteredMesherOutput(c);
         MissingClustersFailOpen(c);
         StandInQuartersSelectClusters(c);
     }
@@ -293,6 +294,165 @@ public static class PackedClusterChecks
         whole.Begin();
         c.False(whole.Add(section, Facts(key)),
             "an unselected whole-section copy is absent rather than silently retained");
+    }
+
+    /// <summary>
+    /// Step 1A: production jobs request ClusteredPacked only, emitting zero expanded or
+    /// flat-packed opaque arrays while keeping semantic counts, texture-slot presence,
+    /// opaque/water height spans, shadow tops, ground coverage, water arrays, cave-audit
+    /// counts, and cluster geometry byte-identical — and mirroring without Xyz.
+    /// </summary>
+    static void SelectiveClusteredMesherOutput(Check c)
+    {
+        long key = LodWorld.SectionKey(0, 2, -3);
+        // Mixed terrain + water + nonzero texture slots so greedy quads, water output,
+        // shadow tops, and texture-slot flags are all exercised together.
+        LodSection section = new();
+        int stone = section.FindOrAddPaletteEntry(
+            blockId: 1, color: unchecked((int)0xFF808080), flags: 0, textureSlot: 7);
+        int water = section.FindOrAddPaletteEntry(
+            blockId: 2, color: unchecked((int)0x80205090), flags: LodPaletteEntry.FlagWater);
+        var batch = new ulong[]?[LodSection.GridSize * LodSection.GridSize];
+        for (int cz = 0; cz < LodSection.GridSize; cz++)
+        {
+            for (int cx = 0; cx < LodSection.GridSize; cx++)
+            {
+                int top = 32 + ((cx + cz * 3) & 7);
+                if (cx < 24 && cz < 24)
+                {
+                    // Submerged riverbed with water above it.
+                    batch[LodSection.ColumnIndex(cx, cz)] =
+                    [
+                        LodSection.PackRun(stone, 28, 4),
+                        LodSection.PackRun(water, 34, 28),
+                    ];
+                }
+                else
+                {
+                    batch[LodSection.ColumnIndex(cx, cz)] = [LodSection.PackRun(stone, top, 4)];
+                }
+            }
+        }
+        section.ReplaceColumns(batch, out _);
+
+        MeshJob allJob = Fixtures.Job(section, key, emitTextureSlots: true);
+        MeshJob clusteredJob = Fixtures.Job(section, key, emitTextureSlots: true);
+        clusteredJob.OpaqueOutput = LodGpuGeometryRetention.ClusteredPacked;
+
+        MeshResult full = LodMesher.BuildMesh(allJob);
+        MeshResult lean = LodMesher.BuildMesh(clusteredJob);
+
+        c.Eq(0, lean.Xyz.Length, "clustered-only production mesh emits no expanded Xyz array");
+        c.Eq(0, lean.Rgba.Length, "clustered-only production mesh emits no expanded Rgba array");
+        c.Eq(0, lean.Indices.Length, "clustered-only production mesh emits no expanded Indices array");
+        c.Eq(0, lean.PackedOpaqueQuads.Length, "clustered-only production mesh emits no flat-packed array");
+        c.Eq(0, lean.PackedOpaqueQuadCount, "clustered-only production mesh reports zero flat-packed quads");
+        c.True(full.HasTextureSlots, "textured fixture reports opaque texture slots under full output");
+        c.Eq(full.HasTextureSlots, lean.HasTextureSlots, "HasTextureSlots is preserved without expanded arrays");
+        c.Eq(full.VertexCount, lean.VertexCount, "semantic opaque vertex count is preserved");
+        c.Eq(full.IndexCount, lean.IndexCount, "semantic opaque index count is preserved");
+        c.True(full.WaterIndexCount > 0, "mixed fixture emits live water geometry");
+        c.Eq(full.WaterVertexCount, lean.WaterVertexCount, "water vertex count is preserved");
+        c.Eq(full.WaterIndexCount, lean.WaterIndexCount, "water index count is preserved");
+        c.True(full.WaterXyz.AsSpan(0, full.WaterVertexCount * 3)
+            .SequenceEqual(lean.WaterXyz.AsSpan(0, lean.WaterVertexCount * 3)),
+            "water position array prefix is identical");
+        c.True(full.WaterRgba.AsSpan(0, full.WaterVertexCount * 4)
+            .SequenceEqual(lean.WaterRgba.AsSpan(0, lean.WaterVertexCount * 4)),
+            "water colour array prefix is identical");
+        c.True(full.WaterIndices.AsSpan(0, full.WaterIndexCount)
+            .SequenceEqual(lean.WaterIndices.AsSpan(0, lean.WaterIndexCount)),
+            "water index array prefix is identical");
+        c.Eq(full.Heights.Opaque, lean.Heights.Opaque, "opaque height span is preserved");
+        c.Eq(full.Heights.Water, lean.Heights.Water, "water height span is preserved");
+        c.Eq(full.ShadowTopsSide, lean.ShadowTopsSide, "coarse shadow-top side is preserved");
+        c.True((full.ShadowTops ?? []).AsSpan().SequenceEqual((lean.ShadowTops ?? []).AsSpan()),
+            "coarse shadow tops are preserved");
+        c.Eq(full.FineShadowTopsSide, lean.FineShadowTopsSide, "fine shadow-top side is preserved");
+        c.True((full.FineShadowTops ?? []).AsSpan().SequenceEqual((lean.FineShadowTops ?? []).AsSpan()),
+            "fine shadow tops are preserved");
+        c.Eq(full.OpaqueGroundCoverage.CellsPerEdge, lean.OpaqueGroundCoverage.CellsPerEdge,
+            "opaque ground coverage dimensions are preserved");
+        bool coverageMatches = true;
+        for (int cz = 0; cz < full.OpaqueGroundCoverage.CellsPerEdge; cz++)
+        {
+            for (int cx = 0; cx < full.OpaqueGroundCoverage.CellsPerEdge; cx++)
+            {
+                if (full.OpaqueGroundCoverage.Covered(cx, cz) != lean.OpaqueGroundCoverage.Covered(cx, cz))
+                    coverageMatches = false;
+            }
+        }
+        c.True(coverageMatches, "opaque ground coverage cells are preserved");
+        c.True(full.ClusteredPackedOpaqueQuads.SequenceEqual(lean.ClusteredPackedOpaqueQuads),
+            "clustered-only opaque quads match full-output quads word for word");
+        c.True(full.PackedOpaqueClusters.SequenceEqual(lean.PackedOpaqueClusters),
+            "clustered-only cluster descriptors match full-output descriptors");
+        long fullOpaqueExpandedBytes = full.VertexCount * 16L + full.IndexCount * sizeof(int);
+        c.True(lean.EstimatedClusteredPackedOpaqueBytes * 5L <= fullOpaqueExpandedBytes,
+            "clustered-only opaque upload byte estimate drops at least 5x relative to expanded");
+
+        // Cave-culling parity: AuditVerticesWithCulling and VertexCount must match between
+        // All and ClusteredPacked outputs.
+        allJob.CaveCullReach = 24;
+        clusteredJob.CaveCullReach = 24;
+        long auditBeforeFull = System.Threading.Interlocked.Read(ref LodMesher.AuditVerticesWithCulling);
+        MeshResult culledFull = LodMesher.BuildMesh(allJob);
+        long auditDeltaFull = System.Threading.Interlocked.Read(ref LodMesher.AuditVerticesWithCulling) - auditBeforeFull;
+        long auditBeforeLean = System.Threading.Interlocked.Read(ref LodMesher.AuditVerticesWithCulling);
+        MeshResult culledLean = LodMesher.BuildMesh(clusteredJob);
+        long auditDeltaLean = System.Threading.Interlocked.Read(ref LodMesher.AuditVerticesWithCulling) - auditBeforeLean;
+        c.Eq(culledFull.VertexCount, culledLean.VertexCount,
+            "cave-culled vertex count matches between All and ClusteredPacked");
+        c.Eq(auditDeltaFull, auditDeltaLean,
+            "AuditVerticesWithCulling advances identically without expanded arrays");
+        clusteredJob.CaveCullReach = 0;
+
+        MeshResult pooled = LodMesher.BuildMesh(clusteredJob, pooledOutput: true);
+        c.Eq(0, pooled.Xyz.Length, "pooled clustered-only mesh rents no expanded Xyz array");
+        c.Eq(lean.HasTextureSlots, pooled.HasTextureSlots, "pooled clustered-only mesh keeps HasTextureSlots");
+        c.Eq(lean.WaterVertexCount, pooled.WaterVertexCount, "pooled clustered-only mesh keeps water vertex count");
+        c.Eq(lean.WaterIndexCount, pooled.WaterIndexCount, "pooled clustered-only mesh keeps water index count");
+        c.True(lean.WaterXyz.AsSpan(0, lean.WaterVertexCount * 3)
+            .SequenceEqual(pooled.WaterXyz.AsSpan(0, pooled.WaterVertexCount * 3)),
+            "pooled water position prefix matches exact output");
+        c.True(lean.WaterRgba.AsSpan(0, lean.WaterVertexCount * 4)
+            .SequenceEqual(pooled.WaterRgba.AsSpan(0, pooled.WaterVertexCount * 4)),
+            "pooled water colour prefix matches exact output");
+        c.True(lean.WaterIndices.AsSpan(0, lean.WaterIndexCount)
+            .SequenceEqual(pooled.WaterIndices.AsSpan(0, pooled.WaterIndexCount)),
+            "pooled water index prefix matches exact output");
+        c.True(lean.ClusteredPackedOpaqueQuads.SequenceEqual(pooled.ClusteredPackedOpaqueQuads),
+            "pooled clustered-only quads match exact clustered-only quads");
+        pooled.ReturnPooledArrays();
+
+        var backend = new FakeBackend();
+        LodGpuArenaLimits small = new(256 * 1024, 8 * 1024 * 1024, 16);
+        using var mirror = new LodGpuGeometryMirror(
+            backend, 8 * 1024 * 1024,
+            vertexLimits: small, indexLimits: small,
+            packedLimits: small, clusteredPackedLimits: small,
+            retention: LodGpuGeometryRetention.ClusteredPacked);
+        var pub = new LodRenderPublication(
+            new LodRenderResourceIdentity(1, key, 1, 1, 0),
+            null, null,
+            lean.VertexCount, lean.IndexCount, 0, 0, 0,
+            new LodRenderGeometry(
+                null, null, null,
+                null, 0,
+                lean.ClusteredPackedOpaqueQuads, lean.PackedOpaqueClusters));
+        LodGpuMirrorOutcome outcome = mirror.TryMirror(pub, retainPreviousOnFailure: true, out long uploaded);
+        c.Eq(LodGpuMirrorOutcome.Mirrored, outcome,
+            "clustered-only mirror publishes when expanded Xyz/Rgba/Indices are null");
+        c.Eq(lean.EstimatedClusteredPackedOpaqueBytes, uploaded,
+            "transactional mirror reports exact clustered packed upload bytes");
+        c.True(mirror.TryGet(key, out LodGpuGeometryMirror.MirroredSection mirrored),
+            "mirrored clustered-only section is resident without expanded arrays");
+        var builder = new LodGpuIndirectBuilder(packed: true, clustered: true);
+        builder.Begin();
+        c.True(builder.Add(mirrored, Facts(key)),
+            "clustered-only section built without Xyz remains drawable");
+        builder.End(mirror);
+        c.True(builder.CommandCount > 0, "clustered-only mirror produces draw commands");
     }
 
     static Dictionary<LodPackedFace, double> Areas(uint[] words)
