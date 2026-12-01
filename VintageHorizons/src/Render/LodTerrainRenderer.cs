@@ -976,6 +976,13 @@ public partial class LodTerrainRenderer : IRenderer
     public bool OuterL0FastPath { get; set; } = true;
 
     /// <summary>
+    /// Whether pre-passed cutout and outer-L0 GL_EQUAL color passes use the explicit
+    /// <c>layout(early_fragment_tests) in;</c> shader variants while depth writes are disabled.
+    /// On by default when compiled; toggle with `.dlprepass earlyz on|off` for A/B timing.
+    /// </summary>
+    public bool PrepassColorEarlyZ { get; set; } = true;
+
+    /// <summary>
     /// Whether fragment 3D value noise (surface breakup, frost, weather edge, and seasonal leaf
     /// row) uses the precomputed 64x64x64 hardware-trilinear 3D texture instead of per-pixel
     /// cmod289 ALU permutations. On by default (Wave 2). Toggle with `.dlprepass noiselut on|off`.
@@ -1847,19 +1854,27 @@ public partial class LodTerrainRenderer : IRenderer
     /// </summary>
     IShaderProgram? indirectProg;
     IShaderProgram? packedProg;
+    IShaderProgram? packedEarlyZProg;
     IShaderProgram? packedDepthProg;
     IShaderProgram? packedOuterProg;
+    IShaderProgram? packedOuterEarlyZProg;
     IShaderProgram? packedOuterDepthProg;
     IShaderProgram? packedSolidProg;
     IShaderProgram? packedSolidDepthProg;
     bool shaderOk;
     bool indirectShaderOk;
     bool packedShaderOk;
+    bool packedEarlyZShaderOk;
     bool packedDepthShaderOk;
     bool packedOuterShaderOk;
+    bool packedOuterEarlyZShaderOk;
     bool packedOuterDepthShaderOk;
     bool packedSolidShaderOk;
     bool packedSolidDepthShaderOk;
+    long packedUniformsFrame = -1;
+    long packedEarlyZUniformsFrame = -1;
+    long packedOuterUniformsFrame = -1;
+    long packedOuterEarlyZUniformsFrame = -1;
     // Reusable hardware GL_LINEAR sampler objects for packed opaque draws so vanillaWaterDepth,
     // climateField and climateMaps can use 1-tap hardware bilinear without mutating texture state.
     int linearClampSampler;
@@ -2579,6 +2594,15 @@ public partial class LodTerrainRenderer : IRenderer
         capi.Shader.RegisterFileShaderProgram("lodterrainpacked", packedProg);
         WarnIfIncludeMissing(packedProg, "lodterrainpacked");
 
+        // Pre-passed cutout color variant with layout(early_fragment_tests) in; strictly for
+        // GL_EQUAL + DepthMask(false) color draws after a matching depth pre-pass.
+        packedEarlyZProg = capi.Shader.NewShaderProgram();
+        packedEarlyZProg.AssetDomain = "dodenslandscapes";
+        packedEarlyZProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
+        packedEarlyZProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
+        capi.Shader.RegisterFileShaderProgram("lodterrainpackedearlyz", packedEarlyZProg);
+        WarnIfIncludeMissing(packedEarlyZProg, "lodterrainpackedearlyz");
+
         // Lean depth-only pre-pass for packed opaque terrain (0.5.3-dev.56). Uses invariant
         // gl_Position matching lodterrainpacked so dense forest foliage shades at 1x overdraw.
         packedDepthProg = capi.Shader.NewShaderProgram();
@@ -2597,6 +2621,13 @@ public partial class LodTerrainRenderer : IRenderer
         packedOuterProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
         capi.Shader.RegisterFileShaderProgram("lodterrainpackedouter", packedOuterProg);
         WarnIfIncludeMissing(packedOuterProg, "lodterrainpackedouter");
+
+        packedOuterEarlyZProg = capi.Shader.NewShaderProgram();
+        packedOuterEarlyZProg.AssetDomain = "dodenslandscapes";
+        packedOuterEarlyZProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
+        packedOuterEarlyZProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
+        capi.Shader.RegisterFileShaderProgram("lodterrainpackedouterearlyz", packedOuterEarlyZProg);
+        WarnIfIncludeMissing(packedOuterEarlyZProg, "lodterrainpackedouterearlyz");
 
         packedOuterDepthProg = capi.Shader.NewShaderProgram();
         packedOuterDepthProg.AssetDomain = "dodenslandscapes";
@@ -2640,8 +2671,19 @@ public partial class LodTerrainRenderer : IRenderer
                 "[Landscapes] the indirect lodterrain variant failed to compile; "
                 + "the retired expanded diagnostic is unavailable");
 
+        packedUniformsFrame = -1;
+        packedEarlyZUniformsFrame = -1;
+        packedOuterUniformsFrame = -1;
+        packedOuterEarlyZUniformsFrame = -1;
+
         packedShaderOk = packedProg.Compile();
         if (packedShaderOk) LodTerrainSamplerLayout.Configure(packedProg);
+        packedEarlyZShaderOk = packedEarlyZProg.Compile();
+        if (packedEarlyZShaderOk) LodTerrainSamplerLayout.Configure(packedEarlyZProg);
+        if (!packedEarlyZShaderOk)
+            capi.Logger.Warning(
+                "[Landscapes] the pre-passed early-Z cutout shader failed to compile; "
+                + "cutout color pass will use the standard packed shader");
         packedDepthShaderOk = packedDepthProg.Compile();
         if (packedDepthShaderOk) LodTerrainSamplerLayout.Configure(packedDepthProg);
         if (!packedDepthShaderOk)
@@ -2654,6 +2696,12 @@ public partial class LodTerrainRenderer : IRenderer
             capi.Logger.Warning(
                 "[Landscapes] the outer-L0 packed shader failed to compile; "
                 + "outer L0 batches will use the standard packed shader");
+        packedOuterEarlyZShaderOk = packedOuterEarlyZProg.Compile();
+        if (packedOuterEarlyZShaderOk) LodTerrainSamplerLayout.Configure(packedOuterEarlyZProg);
+        if (!packedOuterEarlyZShaderOk)
+            capi.Logger.Warning(
+                "[Landscapes] the pre-passed early-Z outer-L0 shader failed to compile; "
+                + "outer L0 color pass will use the standard outer-L0 shader");
         packedOuterDepthShaderOk = packedOuterDepthProg.Compile();
         if (packedOuterDepthShaderOk) LodTerrainSamplerLayout.Configure(packedOuterDepthProg);
         if (!packedOuterDepthShaderOk)
@@ -7230,7 +7278,9 @@ public partial class LodTerrainRenderer : IRenderer
         prog.Uniform("snowLineY", snowLineY);
         prog.Uniform("seasonTemperature", capi.Render.ShaderUniforms.SeasonTemperature);
         if (ReferenceEquals(prog, packedProg)
+            || ReferenceEquals(prog, packedEarlyZProg)
             || ReferenceEquals(prog, packedOuterProg)
+            || ReferenceEquals(prog, packedOuterEarlyZProg)
             || ReferenceEquals(prog, packedSolidProg))
             prog.Uniform("vhClimateLinear", linearSamplersBound ? 1 : 0);
         // Every terrain/water shader except the water-depth pass itself reads exact water depth
@@ -8277,23 +8327,42 @@ public partial class LodTerrainRenderer : IRenderer
                         GL.PolygonOffset(1.0f, 2.0f);
                         polyOffsetActive = true;
                     }
+                    // Strictly gate forced early_fragment_tests on an active matching pre-pass
+                    // with DepthMask(false) + GL_EQUAL and both debug paint modes off (never Pass 2).
+                    bool useCutoutEarlyZ = PrepassColorEarlyZ
+                        && anyPrepass
+                        && runCutoutPrepass
+                        && ReferenceEquals(drawProgram, packedProg)
+                        && packedEarlyZShaderOk
+                        && packedEarlyZProg != null
+                        && !MaskDebugPaint
+                        && !BandDebugPaint;
+                    IShaderProgram cutoutProg = useCutoutEarlyZ ? packedEarlyZProg! : drawProgram;
+                    bool needCutoutUniforms = applyCutoutUniforms
+                        || (ReferenceEquals(cutoutProg, packedProg) && packedUniformsFrame != frameCounter)
+                        || (ReferenceEquals(cutoutProg, packedEarlyZProg) && packedEarlyZUniformsFrame != frameCounter);
                     var cutoutColorSpan = colorCutoutSpanName != null
                         ? LodFrameCapture.BeginGpu(colorCutoutSpanName)
                         : default;
                     try
                     {
-                        drawProgram.Use();
-                        activeProg = drawProgram;
-                        if (applyCutoutUniforms)
+                        cutoutProg.Use();
+                        activeProg = cutoutProg;
+                        if (needCutoutUniforms)
                         {
-                            ApplyFrameUniforms(drawProgram, viewDistance);
+                            ApplyFrameUniforms(cutoutProg, viewDistance);
+                            if (ReferenceEquals(cutoutProg, packedProg))
+                                packedUniformsFrame = frameCounter;
+                            else if (ReferenceEquals(cutoutProg, packedEarlyZProg))
+                                packedEarlyZUniformsFrame = frameCounter;
                         }
                         else
                         {
-                            RebindOwnSamplers(drawProgram);
-                            RestoreUseOverwrittenUniforms(drawProgram, viewDistance);
-                            if (ReferenceEquals(drawProgram, packedProg))
-                                drawProgram.Uniform("vhClimateLinear", linearBound ? 1 : 0);
+                            RebindOwnSamplers(cutoutProg);
+                            RestoreUseOverwrittenUniforms(cutoutProg, viewDistance);
+                            if (ReferenceEquals(cutoutProg, packedProg)
+                                || ReferenceEquals(cutoutProg, packedEarlyZProg))
+                                cutoutProg.Uniform("vhClimateLinear", linearBound ? 1 : 0);
                         }
                         for (int i = 0; i < batches.Count; i++)
                         {
@@ -8303,7 +8372,7 @@ public partial class LodTerrainRenderer : IRenderer
                             if (!drawer.IssueBatch(batch, "a multi-draw was refused"))
                                 return false;
                         }
-                        drawProgram.Stop();
+                        cutoutProg.Stop();
                         activeProg = null;
                     }
                     finally { cutoutColorSpan.End(); }
@@ -8325,22 +8394,37 @@ public partial class LodTerrainRenderer : IRenderer
                         }
                         polyOffsetActive = offsetOuter;
                     }
+                    bool useOuterEarlyZ = PrepassColorEarlyZ
+                        && anyPrepass
+                        && (runOuterPrepass || runCutoutPrepass)
+                        && packedOuterEarlyZShaderOk
+                        && packedOuterEarlyZProg != null
+                        && !MaskDebugPaint
+                        && !BandDebugPaint;
+                    IShaderProgram outerProg = useOuterEarlyZ ? packedOuterEarlyZProg! : packedOuterProg!;
+                    bool needOuterUniforms = applyCutoutUniforms
+                        || (ReferenceEquals(outerProg, packedOuterProg) && packedOuterUniformsFrame != frameCounter)
+                        || (ReferenceEquals(outerProg, packedOuterEarlyZProg) && packedOuterEarlyZUniformsFrame != frameCounter);
                     var outerColorSpan = colorOuterSpanName != null
                         ? LodFrameCapture.BeginGpu(colorOuterSpanName)
                         : default;
                     try
                     {
-                        packedOuterProg!.Use();
-                        activeProg = packedOuterProg;
-                        if (applyCutoutUniforms)
+                        outerProg.Use();
+                        activeProg = outerProg;
+                        if (needOuterUniforms)
                         {
-                            ApplyFrameUniforms(packedOuterProg, viewDistance);
+                            ApplyFrameUniforms(outerProg, viewDistance);
+                            if (ReferenceEquals(outerProg, packedOuterProg))
+                                packedOuterUniformsFrame = frameCounter;
+                            else if (ReferenceEquals(outerProg, packedOuterEarlyZProg))
+                                packedOuterEarlyZUniformsFrame = frameCounter;
                         }
                         else
                         {
-                            RebindOwnSamplers(packedOuterProg);
-                            RestoreUseOverwrittenUniforms(packedOuterProg, viewDistance);
-                            packedOuterProg.Uniform("vhClimateLinear", linearBound ? 1 : 0);
+                            RebindOwnSamplers(outerProg);
+                            RestoreUseOverwrittenUniforms(outerProg, viewDistance);
+                            outerProg.Uniform("vhClimateLinear", linearBound ? 1 : 0);
                         }
                         for (int i = 0; i < batches.Count; i++)
                         {
@@ -8349,7 +8433,7 @@ public partial class LodTerrainRenderer : IRenderer
                             if (!drawer.IssueBatch(batch, "an outer-L0 multi-draw was refused"))
                                 return false;
                         }
-                        packedOuterProg.Stop();
+                        outerProg.Stop();
                         activeProg = null;
                     }
                     finally { outerColorSpan.End(); }

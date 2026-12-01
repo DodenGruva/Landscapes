@@ -193,7 +193,7 @@ public static class FarCloudShadowChecks
         try
         {
             includes.SetValue(null, sources);
-            foreach (string variant in new[] { "lodterrain", "lodterrainindirect", "lodterrainpacked", "lodwaterdepth", "lodwater", "lodwateroit" })
+            foreach (string variant in new[] { "lodterrain", "lodterrainindirect", "lodterrainpacked", "lodterrainpackedearlyz", "lodterrainpackedouter", "lodterrainpackedouterearlyz", "lodwaterdepth", "lodwater", "lodwateroit" })
             {
                 var program = new ShaderProgram();
                 var names = new HashSet<string>();

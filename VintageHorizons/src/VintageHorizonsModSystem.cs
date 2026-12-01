@@ -5709,7 +5709,7 @@ public partial class VintageHorizonsModSystem : ModSystem
             });
 
         capi.ChatCommands.Create("dlprepass")
-            .WithDescription("Opaque depth pre-pass and shader-tier controls (session-only): `.dlprepass [on|off]`, `.dlprepass solid [on|off]`, `.dlprepass outer [on|off]`, `.dlprepass noiselut [on|off]` (3D hardware noise LUT, on by default).")
+            .WithDescription("Opaque depth pre-pass and shader-tier controls (session-only): `.dlprepass [on|off]`, `.dlprepass solid [on|off]`, `.dlprepass outer [on|off]`, `.dlprepass earlyz [on|off]`, `.dlprepass noiselut [on|off]` (3D hardware noise LUT, on by default).")
             .WithArgs(
                 capi.ChatCommands.Parsers.OptionalWord("mode"),
                 capi.ChatCommands.Parsers.OptionalWord("value"))
@@ -5722,6 +5722,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                     $"[Landscapes] opaque depth pre-pass {(renderer.OpaqueDepthPrepass ? "on" : "off")}, "
                     + $"solid {(renderer.SolidDepthPrepass ? "on" : "off")}, "
                     + $"outer L0 {(renderer.OuterL0FastPath ? "on" : "off")}, "
+                    + $"early-Z {(renderer.PrepassColorEarlyZ ? "on" : "off")}, "
                     + $"noise LUT {(renderer.NoiseLutEnabled ? "on" : "off")} (session-only).";
 
                 if (args.Parsers[0].IsMissing)
@@ -5770,6 +5771,17 @@ public partial class VintageHorizonsModSystem : ModSystem
                     return TextCommandResult.Success(Status() + " Applies on the next frame.");
                 }
 
+                if (word == "earlyz")
+                {
+                    if (args.Parsers[1].IsMissing)
+                        return TextCommandResult.Success(Status());
+                    string val = ((string)args[1]).ToLowerInvariant();
+                    if (!TryParseToggle(val, out bool flag))
+                        return TextCommandResult.Error("[Landscapes] use: .dlprepass earlyz on | off");
+                    renderer.PrepassColorEarlyZ = flag;
+                    return TextCommandResult.Success(Status() + " Applies on the next frame.");
+                }
+
                 if (word == "noiselut")
                 {
                     if (args.Parsers[1].IsMissing)
@@ -5782,7 +5794,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 }
 
                 if (!TryParseToggle(word, out bool master))
-                    return TextCommandResult.Error("[Landscapes] use: .dlprepass [on|off] | solid [on|off] | outer [on|off] | noiselut [on|off]");
+                    return TextCommandResult.Error("[Landscapes] use: .dlprepass [on|off] | solid [on|off] | outer [on|off] | earlyz [on|off] | noiselut [on|off]");
 
                 renderer.OpaqueDepthPrepass = master;
                 return TextCommandResult.Success(Status() + " Applies on the next frame.");

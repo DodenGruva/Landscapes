@@ -845,7 +845,7 @@ public static class StaticAssetChecks
             "the renderer can re-bind its own samplers independently of the frame uniforms");
         c.Eq(2, CountOccurrences(renderer, "RebindOwnSamplers(prog"),
             "and does so after a program switch and again before the water pass");
-        int bucketUse = renderer.IndexOf("drawProgram.Stop();", StringComparison.Ordinal);
+        int bucketUse = renderer.IndexOf("cutoutProg.Stop();", StringComparison.Ordinal);
         int bucketRebind = renderer.IndexOf("RebindOwnSamplers(prog);", StringComparison.Ordinal);
         c.True(bucketUse > 0 && bucketRebind > bucketUse,
             "the rebind follows the Use() that can clobber the units, never precedes it");

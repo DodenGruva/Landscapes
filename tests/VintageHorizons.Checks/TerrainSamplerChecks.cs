@@ -28,7 +28,7 @@ public static class TerrainSamplerChecks
         try
         {
             includes.SetValue(null, sources);
-            foreach (string variant in new[] { "lodterrain", "lodterrainindirect", "lodterrainpacked", "lodterrainpackedouter", "lodterrainpackedsolid", "lodwaterdepth", "lodwater", "lodwateroit" })
+            foreach (string variant in new[] { "lodterrain", "lodterrainindirect", "lodterrainpacked", "lodterrainpackedearlyz", "lodterrainpackedouter", "lodterrainpackedouterearlyz", "lodterrainpackedsolid", "lodwaterdepth", "lodwater", "lodwateroit" })
             {
                 var program = new ShaderProgram();
                 var names = new HashSet<string>();
@@ -133,13 +133,37 @@ public static class TerrainSamplerChecks
                     "lodterrainpackedsolid.vsh", "lodterrainpackedsolid.fsh",
                     "lodterrainpackedouterdepth.vsh", "lodterrainpackedouterdepth.fsh",
                     "lodterrainpackedouter.vsh", "lodterrainpackedouter.fsh",
-                    "lodterrainpacked.vsh", "lodterrainpacked.fsh"
+                    "lodterrainpackedouterearlyz.vsh", "lodterrainpackedouterearlyz.fsh",
+                    "lodterrainpacked.vsh", "lodterrainpacked.fsh",
+                    "lodterrainpackedearlyz.vsh", "lodterrainpackedearlyz.fsh"
                 })
                 {
                     string raw = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
                         "assets", "dodenslandscapes", "shaders", file));
                     c.True(raw.All(ch => ch < 128), file + " is pure ASCII (G10)");
                 }
+                string earlyZFsh = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+                    "assets", "dodenslandscapes", "shaders", "lodterrainpackedearlyz.fsh"));
+                string outerEarlyZFsh = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+                    "assets", "dodenslandscapes", "shaders", "lodterrainpackedouterearlyz.fsh"));
+                c.True(earlyZFsh.Contains("#version 330 core", StringComparison.Ordinal)
+                    && earlyZFsh.Contains("#extension GL_ARB_shader_image_load_store: require", StringComparison.Ordinal)
+                    && earlyZFsh.Contains("layout(early_fragment_tests) in;", StringComparison.Ordinal)
+                    && !earlyZFsh.Contains("VH_NO_SEAM", StringComparison.Ordinal),
+                    "lodterrainpackedearlyz.fsh stays GLSL 3.30 with required early_fragment_tests and keeps seam ownership");
+                c.True(outerEarlyZFsh.Contains("#version 330 core", StringComparison.Ordinal)
+                    && outerEarlyZFsh.Contains("#extension GL_ARB_shader_image_load_store: require", StringComparison.Ordinal)
+                    && outerEarlyZFsh.Contains("layout(early_fragment_tests) in;", StringComparison.Ordinal)
+                    && outerEarlyZFsh.Contains("#define VH_NO_SEAM 1", StringComparison.Ordinal),
+                    "lodterrainpackedouterearlyz.fsh stays GLSL 3.30 with required early_fragment_tests and VH_NO_SEAM");
+                string rendererSrc = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+                    "src", "Render", "LodTerrainRenderer.cs"));
+                c.True(rendererSrc.Contains("PrepassColorEarlyZ\n                        && anyPrepass", StringComparison.Ordinal)
+                    || rendererSrc.Contains("PrepassColorEarlyZ\r\n                        && anyPrepass", StringComparison.Ordinal),
+                    "early-Z shader variants are strictly gated on active pre-pass (DepthMask false + GL_EQUAL)");
+                c.True(rendererSrc.Contains("ReferenceEquals(prog, packedEarlyZProg)", StringComparison.Ordinal)
+                    && rendererSrc.Contains("ReferenceEquals(prog, packedOuterEarlyZProg)", StringComparison.Ordinal),
+                    "ApplyFrameUniforms wires vhClimateLinear for both early-Z shader variants");
                 c.False(depthVsh.Contains("applyLiquidWarping", StringComparison.Ordinal),
                     "lodterrainpackeddepth.vsh omits unreachable liquid wave warping");
 

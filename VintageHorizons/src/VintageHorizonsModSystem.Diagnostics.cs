@@ -202,6 +202,7 @@ public partial class VintageHorizonsModSystem
         Entry(lines, ".dlprepass", renderer.OpaqueDepthPrepass);
         Entry(lines, ".dlprepass solid", renderer.SolidDepthPrepass);
         Entry(lines, ".dlprepass outer", renderer.OuterL0FastPath);
+        Entry(lines, ".dlprepass earlyz", renderer.PrepassColorEarlyZ);
         Entry(lines, ".dlprepass noiselut", renderer.NoiseLutEnabled);
         Entry(lines, "section height cull", renderer.SectionHeightCulling);
         Entry(lines, ".dlsubtree", renderer.SubtreeHeightCulling);
