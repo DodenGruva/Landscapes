@@ -153,6 +153,13 @@ public static class LodSilhouetteField
     public const float MaxUnderlayWidthBlocks = 1024f;
     public const float DefaultUnderlayWidthBlocks = 32f;
 
+    /// <summary>
+    /// Whether the Farseer edge apron has any sink depth at all. At zero depth the vertex shader
+    /// multiplies every edge distance by zero, so coverage scans and apron-only remeshes are dead work.
+    /// </summary>
+    public static bool ApronEnabled(float underlayDepthBlocks) =>
+        float.IsFinite(underlayDepthBlocks) && underlayDepthBlocks > MinUnderlayDepthBlocks;
+
     public static bool IsLatticeChunk(int cx, int cz) =>
         Mod(cx, LatticeChunks) == LatticeOffsetChunks && Mod(cz, LatticeChunks) == LatticeOffsetChunks;
 
@@ -228,15 +235,16 @@ public static class LodSilhouetteField
     {
         ValidateCoverageNeighbourhood(coverageNeighbourhood);
         LodSilhouetteCoverage coveredCells = coverageNeighbourhood[1, 1];
+        bool anyCoverage = HasAnyCoverage(coverageNeighbourhood);
 
         float[] filled = LodSilhouetteFill.FillCentreFeathered(neighbourhood,
             FeatherRadiusFor(hillSoftness), FeatherStrengthFor(hillSoftness));
         LodSilhouetteMeshArrays? high = BuildMeshFromFilled(
-            filled, coveredCells, coverageNeighbourhood, seaLevel, HighQuadsPerEdge);
+            filled, coveredCells, coverageNeighbourhood, anyCoverage, seaLevel, HighQuadsPerEdge);
         LodSilhouetteMeshArrays? medium = BuildMeshFromFilled(
-            filled, coveredCells, coverageNeighbourhood, seaLevel, MediumQuadsPerEdge);
+            filled, coveredCells, coverageNeighbourhood, anyCoverage, seaLevel, MediumQuadsPerEdge);
         LodSilhouetteMeshArrays? low = BuildMeshFromFilled(
-            filled, coveredCells, coverageNeighbourhood, seaLevel, LowQuadsPerEdge);
+            filled, coveredCells, coverageNeighbourhood, anyCoverage, seaLevel, LowQuadsPerEdge);
         if (high == null || medium == null || low == null) return null;
         return new LodSilhouetteMeshSet
         {
@@ -255,11 +263,12 @@ public static class LodSilhouetteField
             LodSilhouetteFill.FillCentreFeathered(
                 neighbourhood, FeatherRadiusFor(hillSoftness),
                 FeatherStrengthFor(hillSoftness)),
-            coveredCells, CentreCoverageNeighbourhood(coveredCells), seaLevel, quadsPerEdge);
+            coveredCells, CentreCoverageNeighbourhood(coveredCells), !coveredCells.IsEmpty,
+            seaLevel, quadsPerEdge);
 
     static LodSilhouetteMeshArrays? BuildMeshFromFilled(float[] filled,
         LodSilhouetteCoverage coveredCells, LodSilhouetteCoverage[,] coverageNeighbourhood,
-        int seaLevel, int quadsPerEdge)
+        bool anyCoverage, int seaLevel, int quadsPerEdge)
     {
         if (quadsPerEdge < 1 || LodSilhouetteTile.CellsPerEdge % quadsPerEdge != 0)
             throw new ArgumentOutOfRangeException(nameof(quadsPerEdge));
@@ -318,8 +327,9 @@ public static class LodSilhouetteField
                 xyz[v * 3] = blockX;
                 xyz[v * 3 + 1] = y;
                 xyz[v * 3 + 2] = blockZ;
-                edgeDistanceUv[v * 2] = EdgeDistance(
-                    coverageNeighbourhood, blockX, blockZ);
+                edgeDistanceUv[v * 2] = anyCoverage
+                    ? EdgeDistance(coverageNeighbourhood, blockX, blockZ)
+                    : MaxUnderlayWidthBlocks;
                 minY = Math.Min(minY, y);
                 maxY = Math.Max(maxY, y);
             }
@@ -370,6 +380,14 @@ public static class LodSilhouetteField
     {
         if (masks.GetLength(0) != 3 || masks.GetLength(1) != 3)
             throw new ArgumentException("Coverage neighbourhood must be [3,3].", nameof(masks));
+    }
+
+    static bool HasAnyCoverage(LodSilhouetteCoverage[,] masks)
+    {
+        for (int tileZ = 0; tileZ < 3; tileZ++)
+            for (int tileX = 0; tileX < 3; tileX++)
+                if (!masks[tileZ, tileX].IsEmpty) return true;
+        return false;
     }
 
     /// <summary>

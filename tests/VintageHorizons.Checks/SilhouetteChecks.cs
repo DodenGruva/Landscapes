@@ -30,6 +30,7 @@ public static class SilhouetteChecks
         MeshMatchesAcrossTileBorders(c);
         MeshSeaAndCoverage(c);
         MeshResolutionsAndUnderlay(c);
+        ZeroApronSkipsCoverageRemeshesAndDistanceScans(c);
         StableReplacementLevelSelection(c);
         RememberedCoverageHoldsInsideItsMargins(c);
         SeamFogMaskAndVolume(c);
@@ -1808,6 +1809,124 @@ public static class SilhouetteChecks
         c.Eq(LodSilhouetteField.LowQuadsPerEdge,
             LodSilhouetteField.ResolutionFor(0, 1),
             "an unavailable screen scale fails to the cheapest mesh");
+    }
+
+    static void ZeroApronSkipsCoverageRemeshesAndDistanceScans(Check c)
+    {
+        c.False(LodSilhouetteField.ApronEnabled(0f), "zero underlay depth disables the edge apron");
+        c.False(LodSilhouetteField.ApronEnabled(-5f), "negative underlay depth disables the edge apron");
+        c.False(LodSilhouetteField.ApronEnabled(float.NaN), "non-finite underlay depth disables the edge apron");
+        c.True(LodSilhouetteField.ApronEnabled(1f), "positive underlay depth enables the edge apron");
+
+        const int sea = 110;
+        LodSilhouetteTile?[,] deep = Neighbourhood((x, z) => FullTile(x, z, sea - 20), TileX, TileZ);
+        var emptyCoverage = new LodSilhouetteCoverage[3, 3];
+        LodSilhouetteMeshSet? flat = LodSilhouetteField.BuildMeshes(deep, emptyCoverage, sea);
+        c.True(flat != null, "an empty coverage neighbourhood still builds all three silhouette meshes");
+        if (flat != null)
+        {
+            c.True(flat.CoveredCells.IsEmpty, "empty coverage produces an empty apron mask");
+            foreach (LodSilhouetteMeshArrays mesh in new[] { flat.High, flat.Medium, flat.Low })
+            {
+                bool allMax = true;
+                for (int v = 0; v < mesh.VertexCount; v++)
+                    if (mesh.EdgeDistanceUv[v * 2] != LodSilhouetteField.MaxUnderlayWidthBlocks)
+                    {
+                        allMax = false;
+                        break;
+                    }
+                c.True(allMax, $"empty coverage fast-path fills {mesh.QuadsPerEdge}-quad UV with MaxUnderlayWidthBlocks");
+            }
+        }
+
+        var logger = new CaptureLogger();
+        var world = new LodWorld();
+        int sectionsPerEdge = LodSilhouetteTile.TileBlocks / LodSection.SectionBlocks;
+        double playerX = TileX * (double)LodSilhouetteTile.TileBlocks + 16;
+        double playerZ = TileZ * (double)LodSilhouetteTile.TileBlocks + 16;
+        long keyA = LodSilhouetteTile.KeyOf(TileX, TileZ);
+
+        using var client = new LodSilhouetteClient(logger, () => true,
+            (_, _, _) => true, (_, _) => true);
+        c.False(client.ApronActive, "a new silhouette client starts with zero-apron fast-path active");
+        client.SetEnabled(true);
+        client.Pump(world, playerX, playerZ, sea);
+
+        void DeliverTile(int tx, int tz, int rev, int height)
+        {
+            var t = new LodSilhouetteTile(tx, tz);
+            t.SetChunk(tx * 16, tz * 16, HeightMap((_, _) => height), EnumSilhouetteOrigin.Captured);
+            client.OnTileArrived(new AssistSilhouetteTile
+            {
+                TileX = tx,
+                TileZ = tz,
+                Key = LodSilhouetteTile.KeyOf(tx, tz),
+                Revision = rev,
+                Payload = t.Encode(),
+                SessionId = 0,
+            });
+        }
+
+        List<LodSilhouetteClient.MeshResult> WaitUntilQuiet(int minBuilt)
+        {
+            var results = new List<LodSilhouetteClient.MeshResult>();
+            long deadline = Environment.TickCount64 + 5000;
+            while ((client.MeshesBuilt < minBuilt || client.PendingMeshes > 0 || client.TilesInFlight > 0)
+                && Environment.TickCount64 < deadline)
+            {
+                client.Pump(world, playerX, playerZ, sea);
+                while (client.TryTakeFinished(out LodSilhouetteClient.MeshResult r)) results.Add(r);
+                Thread.Sleep(2);
+            }
+            while (client.TryTakeFinished(out LodSilhouetteClient.MeshResult r)) results.Add(r);
+            return results;
+        }
+
+        DeliverTile(TileX, TileZ, rev: 1, height: 130);
+        DeliverTile(TileX + 1, TileZ, rev: 1, height: 135);
+        List<LodSilhouetteClient.MeshResult> initial = WaitUntilQuiet(minBuilt: 2);
+        int builtAfterInitial = client.MeshesBuilt;
+        c.True(builtAfterInitial >= 2 && client.PendingMeshes == 0,
+            "initial silhouette tiles mesh cleanly under zero-apron mode");
+        c.True(initial.All(r => r.Meshes != null && r.Meshes.CoveredCells.IsEmpty),
+            "zero-apron meshes skip coverage snapshots and carry an empty apron cell mask");
+
+        // Add cached L0 coverage inside TileX,TileZ: must NOT trigger apron-only remeshes at depth 0.
+        world.HasDataSet.Add(LodWorld.SectionKey(0, TileX * sectionsPerEdge, TileZ * sectionsPerEdge));
+        for (int i = 0; i < 16; i++) client.Pump(world, playerX, playerZ, sea);
+        c.Eq(0, client.PendingMeshes, "coverage changes queue no apron-only remeshes when apron depth is zero");
+        c.Eq(builtAfterInitial, client.MeshesBuilt, "no silhouette tile remeshes for coverage at zero apron depth");
+
+        // New height data must still remesh the tile and its neighbour.
+        DeliverTile(TileX, TileZ, rev: 2, height: 160);
+        WaitUntilQuiet(minBuilt: builtAfterInitial + 2);
+        int builtAfterHeight = client.MeshesBuilt;
+        c.True(builtAfterHeight >= builtAfterInitial + 2,
+            "height-driven silhouette updates still remesh the tile and its neighbour at zero apron depth");
+
+        // Enabling a positive apron depth re-arms coverage tracking and remeshes with real apron cells.
+        client.SetUnderlayDepthBlocks(32f);
+        c.True(client.ApronActive, "positive underlay depth activates apron tracking on the client");
+        List<LodSilhouetteClient.MeshResult> apronResults = WaitUntilQuiet(minBuilt: builtAfterHeight + 2);
+        int builtAfterApron = client.MeshesBuilt;
+        c.True(apronResults.Any(r => r.Key == keyA && r.Meshes != null && !r.Meshes.CoveredCells.IsEmpty),
+            "enabling apron depth remeshes tiles with live cached-terrain apron cells");
+
+        // Another coverage change while apron is active must trigger a coverage remesh.
+        world.HasDataSet.Add(LodWorld.SectionKey(0, TileX * sectionsPerEdge + 1, TileZ * sectionsPerEdge));
+        List<LodSilhouetteClient.MeshResult> coverageUpdate = WaitUntilQuiet(minBuilt: builtAfterApron + 2);
+        c.True(client.MeshesBuilt >= builtAfterApron + 2
+                && coverageUpdate.Any(r => r.Key == keyA && r.Meshes != null && r.Meshes.CoveredCells.Covered(2, 0)),
+            "with positive apron depth, coverage changes still trigger neighbour apron remeshes");
+
+        // Switching back to zero depth disables coverage remeshes again.
+        client.SetUnderlayDepthBlocks(0f);
+        c.False(client.ApronActive, "setting underlay depth back to zero disables apron tracking");
+        int builtBeforeDisableCoverage = client.MeshesBuilt;
+        world.HasDataSet.Add(LodWorld.SectionKey(0, TileX * sectionsPerEdge + 2, TileZ * sectionsPerEdge));
+        for (int i = 0; i < 16; i++) client.Pump(world, playerX, playerZ, sea);
+        c.Eq(0, client.PendingMeshes, "returning to zero depth stops coverage-driven remeshes");
+        c.Eq(builtBeforeDisableCoverage, client.MeshesBuilt, "no remesh runs after returning to zero apron depth");
     }
 
     static void FeatureGate(Check c)

@@ -29,6 +29,8 @@ internal sealed class LodSilhouetteClient : IDisposable
     const int CoverageChecksPerPump = 8;
     const long ReachRequestIntervalMs = 1000;
     const long SoftnessDebounceMs = 250;
+    static readonly LodSilhouetteCoverage[,] EmptyCoverageNeighbourhood = new LodSilhouetteCoverage[
+        LodSilhouetteFill.NeighbourhoodTiles, LodSilhouetteFill.NeighbourhoodTiles];
 
     readonly ILogger logger;
     readonly Func<bool> available;
@@ -71,6 +73,7 @@ internal sealed class LodSilhouetteClient : IDisposable
     int softnessRemeshCursor;
     long softnessChangedAtMs;
     float hillSoftness = LodSilhouetteField.DefaultHillSoftness;
+    float underlayDepthBlocks = LodSilhouetteField.DefaultUnderlayDepthBlocks;
     int seaLevel;
     double lastX, lastZ;
     long knownCells;
@@ -96,6 +99,7 @@ internal sealed class LodSilhouetteClient : IDisposable
     public bool Enabled => enabled;
     public int ReachBlocks { get; private set; } = LodSilhouetteBuilder.DefaultReachBlocks;
     public float HillSoftness => hillSoftness;
+    public bool ApronActive => LodSilhouetteField.ApronEnabled(underlayDepthBlocks);
 
     /// <summary>Changes whenever everything held is dropped, so the renderer drops its meshes too.</summary>
     public int Epoch { get; private set; }
@@ -157,6 +161,22 @@ internal sealed class LodSilhouetteClient : IDisposable
         softnessRemeshPending = true;
         softnessRemeshActive = false;
         softnessChangedAtMs = Environment.TickCount64;
+    }
+
+    public void SetUnderlayDepthBlocks(float value)
+    {
+        float clamped = float.IsFinite(value)
+            ? Math.Clamp(value, LodSilhouetteField.MinUnderlayDepthBlocks,
+                LodSilhouetteField.MaxUnderlayDepthBlocks)
+            : LodSilhouetteField.DefaultUnderlayDepthBlocks;
+        bool wasActive = ApronActive;
+        underlayDepthBlocks = clamped;
+        bool nowActive = ApronActive;
+        if (wasActive == nowActive) return;
+        coverage.Clear();
+        coverageCursor = 0;
+        if (nowActive)
+            foreach (long key in tileOrder) MarkDirty(key);
     }
 
     /// <summary>Network thread.</summary>
@@ -322,7 +342,7 @@ internal sealed class LodSilhouetteClient : IDisposable
                 softnessRemeshCursor = 0;
             }
         }
-        CheckCoverage(world);
+        if (ApronActive) CheckCoverage(world);
         Schedule(world);
     }
 
@@ -643,15 +663,17 @@ internal sealed class LodSilhouetteClient : IDisposable
     /// </summary>
     void CheckCoverage(LodWorld world)
     {
-        if (tileOrder.Count == 0) return;
+        if (!ApronActive || tileOrder.Count == 0) return;
         for (int n = 0; n < CoverageChecksPerPump && n < tileOrder.Count; n++)
         {
             if (coverageCursor >= tileOrder.Count) coverageCursor = 0;
             long key = tileOrder[coverageCursor++];
             if (!tiles.TryGetValue(key, out LodSilhouetteTile? tile)) continue;
             LodSilhouetteCoverage mask = CoverageOf(world, tile.TileX, tile.TileZ);
-            if (coverage.TryGetValue(key, out LodSilhouetteCoverage held) && held == mask) continue;
+            bool hadCoverage = coverage.TryGetValue(key, out LodSilhouetteCoverage held);
+            if (hadCoverage && held == mask) continue;
             coverage[key] = mask;
+            if (!hadCoverage && mask.IsEmpty) continue;
             // This frontier shapes a short apron in neighbouring Farseer tiles too.
             foreach ((int tx, int tz) in LodSilhouetteField.TilesReading(tile.TileX, tile.TileZ))
                 MarkDirty(LodSilhouetteTile.KeyOf(tx, tz));
@@ -718,7 +740,8 @@ internal sealed class LodSilhouetteClient : IDisposable
             if (!tiles.TryGetValue(key, out LodSilhouetteTile? tile)) continue;
             snapshots++;
 
-            if (!coverage.ContainsKey(key))
+            bool apronActive = ApronActive;
+            if (apronActive && !coverage.ContainsKey(key))
                 coverage[key] = CoverageOf(world, tile.TileX, tile.TileZ);
             int version = meshVersion.TryGetValue(key, out int v) ? v + 1 : 1;
             meshVersion[key] = version;
@@ -726,8 +749,10 @@ internal sealed class LodSilhouetteClient : IDisposable
             // References, not copies: held tiles never change (see the class summary).
             var neighbourhood = new LodSilhouetteTile?[LodSilhouetteFill.NeighbourhoodTiles,
                 LodSilhouetteFill.NeighbourhoodTiles];
-            var coverageNeighbourhood = new LodSilhouetteCoverage[
-                LodSilhouetteFill.NeighbourhoodTiles, LodSilhouetteFill.NeighbourhoodTiles];
+            LodSilhouetteCoverage[,] coverageNeighbourhood = apronActive
+                ? new LodSilhouetteCoverage[LodSilhouetteFill.NeighbourhoodTiles,
+                    LodSilhouetteFill.NeighbourhoodTiles]
+                : EmptyCoverageNeighbourhood;
             for (int dz = -radius; dz <= radius; dz++)
             {
                 for (int dx = -radius; dx <= radius; dx++)
@@ -735,6 +760,7 @@ internal sealed class LodSilhouetteClient : IDisposable
                     int neighbourX = tile.TileX + dx, neighbourZ = tile.TileZ + dz;
                     long neighbourKey = LodSilhouetteTile.KeyOf(neighbourX, neighbourZ);
                     neighbourhood[dz + radius, dx + radius] = tiles.GetValueOrDefault(neighbourKey);
+                    if (!apronActive) continue;
                     if (!coverage.TryGetValue(neighbourKey, out LodSilhouetteCoverage neighbourMask))
                     {
                         neighbourMask = CoverageOf(world, neighbourX, neighbourZ);

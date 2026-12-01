@@ -427,7 +427,8 @@ public partial class LodTerrainRenderer
             // every centre-tile hint has a live replacement; a load or eviction race therefore
             // reveals ordinary Farseer height, never a stale trench.
             p.Uniform("underlayActive",
-                !mesh.ApronCells.IsEmpty && draw.Replacements.Contains(mesh.ApronCells) ? 1 : 0);
+                LodSilhouetteField.ApronEnabled(SilhouetteUnderlayDepthBlocks)
+                    && !mesh.ApronCells.IsEmpty && draw.Replacements.Contains(mesh.ApronCells) ? 1 : 0);
             rapi.RenderMesh(mesh.At(draw.Resolution));
             SilhouetteTrianglesLastFrame += mesh.TrianglesAt(draw.Resolution);
             if (draw.Resolution == LodSilhouetteField.HighQuadsPerEdge)

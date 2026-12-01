@@ -404,6 +404,7 @@ public partial class VintageHorizonsModSystem
         renderer.SilhouetteFogTerrainShade = value.FogTerrainShade;
         silhouettes.SetReachBlocks(value.ReachBlocks);
         silhouettes.SetHillSoftness(value.HillSoftness);
+        silhouettes.SetUnderlayDepthBlocks(value.UnderlayDepthBlocks);
         silhouettes.SetEnabled(value.Enabled);
         // The seam fog does not need Farseer (owner, 2026-10-13): off, only Farseer's own tiles
         // and meshes go, and the fog carries on from the cached terrain's edge.
