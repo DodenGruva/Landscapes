@@ -210,7 +210,7 @@ internal static class LodGpuRuntimeProbe
         finally
         {
             if (stateCaptured && !LodGlStateGuard.TryRestore(
-                    stateApi, state, out string restoreFailure))
+                    stateApi, state, out string restoreFailure, verify: true))
             {
                 result = Failure("minimal compute/SSBO state restore failed: "
                     + restoreFailure, observed, advisory);

@@ -8,23 +8,30 @@ namespace VintageHorizons;
 public partial class LodTerrainRenderer
 {
     internal const double WaterOitOrder = 0.38;
+    const int WaterOitStartupErrorChecks = 240;
     BeforeStageRenderer? waterOitRenderer;
     IShaderProgram? waterOitProg;
     bool waterOitShaderOk;
     bool waterOitFailed;
     bool previousWaterOit;
+    int waterOitErrorChecksLeft = WaterOitStartupErrorChecks;
+    bool waterOitReportedPendingError;
+    readonly LodOpenGlStateApi waterOitStateApi = new();
     readonly int[] waterOitTextures = new int[LodTerrainSamplerLayout.Bindings.Length];
     int waterVanillaRevealageTexture;
     int waterVanillaRevealageFramebuffer;
     int waterVanillaRevealageWidth;
     int waterVanillaRevealageHeight;
     int waterVanillaRevealageFormat;
+    int waterVanillaRevealageSourceTex;
+    FrameBufferRef? waterVanillaRevealageTarget;
     bool waterJunctionSurfaceFailed;
     // Revealage before the game's chunks draw (SnapshotRevealageBeforeChunks).
     internal const double RevealageBeforeChunksOrder = 0.365;
     BeforeStageRenderer? revealageBeforeRenderer;
     int revealageBeforeTexture, revealageBeforeFramebuffer;
-    int revealageBeforeWidth, revealageBeforeHeight, revealageBeforeFormat;
+    int revealageBeforeWidth, revealageBeforeHeight, revealageBeforeFormat, revealageBeforeSourceTex;
+    FrameBufferRef? revealageBeforeTarget;
     long revealageBeforeFrame = -1;
     bool revealageBeforeFailed;
 
@@ -46,6 +53,7 @@ public partial class LodTerrainRenderer
         waterOitFailed = false;
         waterJunctionSurfaceFailed = false;
         revealageBeforeFailed = false;
+        waterOitErrorChecksLeft = WaterOitStartupErrorChecks;
         if (waterOitShaderOk)
             capi.Logger.Detail(
                 "[Landscapes] dedicated water OIT shader ready; fallback disabled.");
@@ -104,13 +112,12 @@ public partial class LodTerrainRenderer
                 throw new InvalidOperationException("another shader is still active at water OIT");
             if (!GL.IsEnabled(EnableCap.Blend) || !GL.IsEnabled(EnableCap.DepthTest))
                 throw new InvalidOperationException("engine OIT blend/depth state unavailable");
-            ErrorCode incomingError = GL.GetError();
-            if (incomingError != ErrorCode.NoError)
-                throw new InvalidOperationException("GL error already present before water OIT: " + incomingError);
+            if (waterOitErrorChecksLeft > 0)
+                DrainPendingGlErrors("before water OIT", ref waterOitReportedPendingError);
 
             CaptureWaterOitRevealage("05a-vanilla-oit-revealage", target);
 
-            var stateApi = new LodOpenGlStateApi();
+            var stateApi = waterOitStateApi;
             var state = LodGlStateGuard.Capture(stateApi, LodGlStateMask.Program | LodGlStateMask.VertexArray);
             bool cull = GL.IsEnabled(EnableCap.CullFace);
             bool depthWrite = GL.GetBoolean(GetPName.DepthWritemask);
@@ -178,9 +185,13 @@ public partial class LodTerrainRenderer
                     SubmitWaterMesh(key, mesh);
                     WaterOitDraws++;
                 }
-                ErrorCode drawError = GL.GetError();
-                if (drawError != ErrorCode.NoError)
-                    throw new InvalidOperationException("water OIT GL error: " + drawError);
+                if (waterOitErrorChecksLeft > 0)
+                {
+                    ErrorCode drawError = GL.GetError();
+                    if (drawError != ErrorCode.NoError)
+                        throw new InvalidOperationException("water OIT GL error: " + drawError);
+                    waterOitErrorChecksLeft--;
+                }
                 gpuTelemetry.EndWater();
                 waterTimingStarted = false;
                 CaptureWaterOitRevealage("05b-combined-oit-revealage", target);
@@ -246,14 +257,17 @@ public partial class LodTerrainRenderer
 
     void SnapshotVanillaOitRevealage(FrameBufferRef target) =>
         CopyOitRevealage(target, ref waterVanillaRevealageTexture, ref waterVanillaRevealageFramebuffer,
-            ref waterVanillaRevealageWidth, ref waterVanillaRevealageHeight, ref waterVanillaRevealageFormat);
+            ref waterVanillaRevealageWidth, ref waterVanillaRevealageHeight,
+            ref waterVanillaRevealageFormat, ref waterVanillaRevealageSourceTex,
+            ref waterVanillaRevealageTarget);
 
     /// <summary>
     /// Copies the transparency target's revealage (attachment 1) into an owned texture of the same
     /// size and format, allocating it on first use or after a resize.
     /// </summary>
     void CopyOitRevealage(FrameBufferRef target, ref int texture, ref int framebuffer,
-        ref int width, ref int height, ref int storedFormat)
+        ref int width, ref int height, ref int storedFormat, ref int sourceTexture,
+        ref FrameBufferRef? sourceTarget)
     {
         if (target.ColorTextureIds == null || target.ColorTextureIds.Length < 2
             || target.ColorTextureIds[1] == 0)
@@ -261,31 +275,46 @@ public partial class LodTerrainRenderer
             throw new InvalidOperationException("OIT revealage attachment is unavailable");
         }
 
-        ErrorCode incoming = GL.GetError();
-        if (incoming != ErrorCode.NoError)
-            throw new InvalidOperationException(
-                "GL error already present before OIT revealage snapshot: " + incoming);
+        int targetColorTex = target.ColorTextureIds[1];
+        bool needsStorageCheck = texture == 0 || width != target.Width
+            || height != target.Height || sourceTexture != targetColorTex
+            || !ReferenceEquals(target, sourceTarget);
+        bool checkErrors = waterOitErrorChecksLeft > 0 || needsStorageCheck;
+        if (checkErrors)
+            DrainPendingGlErrors("before OIT revealage snapshot", ref waterOitReportedPendingError);
 
         int previousReadFramebuffer = GL.GetInteger(GetPName.ReadFramebufferBinding);
         int previousDrawFramebuffer = GL.GetInteger(GetPName.DrawFramebufferBinding);
         int previousReadBuffer = GL.GetInteger(GetPName.ReadBuffer);
-        int activeTexture = GL.GetInteger(GetPName.ActiveTexture);
-        GL.ActiveTexture(TextureUnit.Texture0);
-        int previousTexture = GL.GetInteger(GetPName.TextureBinding2D);
+        int activeTexture = 0;
+        int previousTexture = 0;
+        if (needsStorageCheck)
+        {
+            activeTexture = GL.GetInteger(GetPName.ActiveTexture);
+            GL.ActiveTexture(TextureUnit.Texture0);
+            previousTexture = GL.GetInteger(GetPName.TextureBinding2D);
+        }
         try
         {
-            GL.BindTexture(TextureTarget.Texture2D, target.ColorTextureIds[1]);
-            GL.GetTexLevelParameter(TextureTarget.Texture2D, 0,
-                GetTextureParameter.TextureInternalFormat, out int format);
-            if (texture == 0 || width != target.Width || height != target.Height || storedFormat != format)
+            if (needsStorageCheck)
             {
-                DisposeRevealageCopy(ref texture, ref framebuffer, ref width, ref height, ref storedFormat);
-                texture = GL.GenTexture();
-                framebuffer = GL.GenFramebuffer();
-                AllocateWaterOitRevealageSnapshot(target, format, texture, framebuffer);
-                width = target.Width;
-                height = target.Height;
-                storedFormat = format;
+                GL.BindTexture(TextureTarget.Texture2D, targetColorTex);
+                GL.GetTexLevelParameter(TextureTarget.Texture2D, 0,
+                    GetTextureParameter.TextureInternalFormat, out int format);
+                if (texture == 0 || width != target.Width || height != target.Height || storedFormat != format)
+                {
+                    DisposeRevealageCopy(ref texture, ref framebuffer, ref width, ref height,
+                        ref storedFormat, ref sourceTexture, ref sourceTarget);
+                    texture = GL.GenTexture();
+                    framebuffer = GL.GenFramebuffer();
+                    AllocateWaterOitRevealageSnapshot(target, format, texture, framebuffer);
+                    width = target.Width;
+                    height = target.Height;
+                    storedFormat = format;
+                    waterOitErrorChecksLeft = WaterOitStartupErrorChecks;
+                }
+                sourceTexture = targetColorTex;
+                sourceTarget = target;
             }
 
             GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer, target.FboId);
@@ -294,18 +323,24 @@ public partial class LodTerrainRenderer
             GL.BlitFramebuffer(0, 0, target.Width, target.Height,
                 0, 0, target.Width, target.Height,
                 ClearBufferMask.ColorBufferBit, BlitFramebufferFilter.Nearest);
-            ErrorCode copied = GL.GetError();
-            if (copied != ErrorCode.NoError)
-                throw new InvalidOperationException("OIT revealage snapshot copy failed: " + copied);
+            if (checkErrors)
+            {
+                ErrorCode copied = GL.GetError();
+                if (copied != ErrorCode.NoError)
+                    throw new InvalidOperationException("OIT revealage snapshot copy failed: " + copied);
+            }
         }
         finally
         {
             GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer, previousReadFramebuffer);
             GL.ReadBuffer((ReadBufferMode)previousReadBuffer);
             GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer, previousDrawFramebuffer);
-            GL.ActiveTexture(TextureUnit.Texture0);
-            GL.BindTexture(TextureTarget.Texture2D, previousTexture);
-            GL.ActiveTexture((TextureUnit)activeTexture);
+            if (needsStorageCheck)
+            {
+                GL.ActiveTexture(TextureUnit.Texture0);
+                GL.BindTexture(TextureTarget.Texture2D, previousTexture);
+                GL.ActiveTexture((TextureUnit)activeTexture);
+            }
         }
     }
 
@@ -334,20 +369,26 @@ public partial class LodTerrainRenderer
         }
     }
 
-    static void DisposeRevealageCopy(ref int texture, ref int framebuffer, ref int width, ref int height, ref int format)
+    static void DisposeRevealageCopy(ref int texture, ref int framebuffer, ref int width,
+        ref int height, ref int format, ref int sourceTexture, ref FrameBufferRef? sourceTarget)
     {
         if (framebuffer != 0) GL.DeleteFramebuffer(framebuffer);
         if (texture != 0) GL.DeleteTexture(texture);
         framebuffer = texture = 0;
-        width = height = format = 0;
+        width = height = format = sourceTexture = 0;
+        sourceTarget = null;
     }
 
     void DisposeWaterOitCoverageResources()
     {
         DisposeRevealageCopy(ref waterVanillaRevealageTexture, ref waterVanillaRevealageFramebuffer,
-            ref waterVanillaRevealageWidth, ref waterVanillaRevealageHeight, ref waterVanillaRevealageFormat);
+            ref waterVanillaRevealageWidth, ref waterVanillaRevealageHeight,
+            ref waterVanillaRevealageFormat, ref waterVanillaRevealageSourceTex,
+            ref waterVanillaRevealageTarget);
         DisposeRevealageCopy(ref revealageBeforeTexture, ref revealageBeforeFramebuffer,
-            ref revealageBeforeWidth, ref revealageBeforeHeight, ref revealageBeforeFormat);
+            ref revealageBeforeWidth, ref revealageBeforeHeight,
+            ref revealageBeforeFormat, ref revealageBeforeSourceTex,
+            ref revealageBeforeTarget);
         revealageBeforeFrame = -1;
     }
 
@@ -370,7 +411,9 @@ public partial class LodTerrainRenderer
             if (target == null || target.Disposed || GL.GetInteger(GetPName.DrawFramebufferBinding) != target.FboId)
                 return;
             CopyOitRevealage(target, ref revealageBeforeTexture, ref revealageBeforeFramebuffer,
-                ref revealageBeforeWidth, ref revealageBeforeHeight, ref revealageBeforeFormat);
+                ref revealageBeforeWidth, ref revealageBeforeHeight,
+                ref revealageBeforeFormat, ref revealageBeforeSourceTex,
+                ref revealageBeforeTarget);
             revealageBeforeFrame = frameCounter;
         }
         catch (Exception e)

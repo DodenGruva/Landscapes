@@ -1948,10 +1948,42 @@ public partial class LodTerrainRenderer : IRenderer
     readonly float[] prevHzbViewProjection = new float[16];
     public long TwoPassHzbFrames { get; private set; }
 
+    static readonly bool ProbeHzbDepthEveryFrame =
+        Environment.GetEnvironmentVariable("VINTAGEHORIZONS_HZB_PROBE_EVERY_FRAME") == "1";
+    LodGpuDepthFacts cachedHzbDepthFacts;
+    FrameBufferRef? cachedHzbPrimaryRef;
+    bool cachedHzbDepthValid;
+    int cachedHzbDrawFbo;
+    int cachedHzbDepthTex;
+    int cachedHzbWidth;
+    int cachedHzbHeight;
+    int cachedHzbDepthFunc;
+    double cachedHzbClearDepth;
+
     void InvalidatePrevHzb()
     {
         prevHzbValid = false;
         prevHzbFrame = -1;
+        cachedHzbDepthValid = false;
+        cachedHzbPrimaryRef = null;
+    }
+
+    /// <summary>
+    /// Clears any GL errors left queued by earlier passes before a re-armed startup check so
+    /// an expired countdown in one pass can never permanently latch another pass off.
+    /// </summary>
+    void DrainPendingGlErrors(string where, ref bool reported)
+    {
+        for (int i = 0; i < 8; i++)
+        {
+            ErrorCode pending = GL.GetError();
+            if (pending == ErrorCode.NoError) return;
+            if (reported) continue;
+            reported = true;
+            capi.Logger.Warning(
+                "[Landscapes] a GL error ({0}) was already pending {1}; cleared here rather than "
+                + "attributed to this pass.", pending, where);
+        }
     }
 
     /// <summary>
@@ -10002,16 +10034,66 @@ public partial class LodTerrainRenderer : IRenderer
 
             depthPyramid ??= new LodGpuDepthPyramid(capi, () => hzbShaderOk ? hzbProg : null);
 
-            // Probed per frame rather than cached: the engine is free to change which
-            // framebuffer it draws into, and a pyramid copied out of last frame's
-            // attachment would be wrong in exactly the way nobody would notice.
-            LodGpuDepthFacts depth = LodGpuCapabilities.ProbeActiveDepth();
             (int frameWidth, int frameHeight) = GpuFrameSize();
+            FrameBufferRef? primary = PrimaryFrameBuffer();
+            int activeDrawFbo = GL.GetInteger(GetPName.DrawFramebufferBinding);
+            int liveDepthFunc = GL.GetInteger(GetPName.DepthFunc);
+            double liveClearDepth = GL.GetDouble(GetPName.DepthClearValue);
+            bool canReuseDepthFacts = LodGpuDepthCachePolicy.CanReuse(
+                ProbeHzbDepthEveryFrame,
+                cachedHzbDepthValid,
+                cachedHzbPrimaryRef,
+                primary,
+                primary?.Disposed ?? true,
+                cachedHzbDrawFbo,
+                activeDrawFbo,
+                primary?.FboId ?? 0,
+                cachedHzbDepthTex,
+                primary?.DepthTextureId ?? 0,
+                cachedHzbWidth,
+                cachedHzbHeight,
+                frameWidth,
+                frameHeight,
+                cachedHzbDepthFunc,
+                liveDepthFunc,
+                cachedHzbClearDepth,
+                liveClearDepth);
+            if (!canReuseDepthFacts)
+            {
+                // Synchronize both caches: a new FrameBufferRef reusing GL names, a
+                // convention change, or VINTAGEHORIZONS_HZB_PROBE_EVERY_FRAME=1 also drops
+                // the pyramid's source format cache and re-arms startup GL error checks.
+                depthPyramid.InvalidateSourceValidation();
+            }
+            LodGpuDepthFacts depth = canReuseDepthFacts
+                ? cachedHzbDepthFacts
+                : LodGpuCapabilities.ProbeActiveDepth();
 
             timing = splitMid
                 ? gpuTelemetry.BeginSplitHzb()
                 : gpuTelemetry.BeginHzb();
             LastHzbBuild = depthPyramid.Build(depth, frameWidth, frameHeight);
+            if (LastHzbBuild.Built
+                && depth.AttachmentPresent
+                && primary != null && !primary.Disposed
+                && primary.FboId == depth.DrawFramebuffer
+                && primary.DepthTextureId == depth.AttachmentName)
+            {
+                cachedHzbDepthFacts = depth;
+                cachedHzbPrimaryRef = primary;
+                cachedHzbDepthValid = true;
+                cachedHzbDrawFbo = depth.DrawFramebuffer;
+                cachedHzbDepthTex = depth.AttachmentName;
+                cachedHzbWidth = frameWidth;
+                cachedHzbHeight = frameHeight;
+                cachedHzbDepthFunc = liveDepthFunc;
+                cachedHzbClearDepth = liveClearDepth;
+            }
+            else if (!LastHzbBuild.Built)
+            {
+                cachedHzbDepthValid = false;
+                cachedHzbPrimaryRef = null;
+            }
 
             if (!LastHzbBuild.Built && !reportedHzbFailure)
             {

@@ -937,9 +937,12 @@ public static class GpuRendererChecks
         api.Textures[LodGlStateGuard.Texture0] = 127;
         api.CopyWriteBuffer = 131;
         api.Operations.Clear();
+        api.ReadbackCount = 0;
 
-        c.True(LodGlStateGuard.TryRestore(api, incoming, out string failure),
+        c.True(LodGlStateGuard.TryRestore(api, incoming, out string failure, verify: false),
             "the shared GL guard restores every requested state group exactly");
+        c.Eq(0, api.ReadbackCount,
+            "steady-frame GL state restore issues zero verification readback queries");
         c.Eq("", failure, "an exact GL state restore has no failure reason");
         c.Eq(7, api.Program, "the incoming shader program is restored");
         c.Eq(11, api.GenericSsbo,
@@ -969,6 +972,20 @@ public static class GpuRendererChecks
         c.True(api.Operations.IndexOf("indexed-ssbo-1")
             < api.Operations.IndexOf("generic-ssbo"),
             "and so does slot one, since binding it also moves the generic binding");
+
+        // Explicit verification mode reads bindings back and reports driver mismatches.
+        api.ReadbackCount = 0;
+        c.True(LodGlStateGuard.TryRestore(api, incoming, out string verifyOk, verify: true),
+            "verified GL state restore succeeds when bindings match");
+        c.Eq("", verifyOk, "verified GL state restore has no failure reason");
+        c.True(api.ReadbackCount > 0, "verified GL state restore performs driver readbacks");
+        api.Program = 999;
+        api.IgnoreUseProgram = true;
+        c.False(LodGlStateGuard.TryRestore(api, incoming, out string mismatchFailure, verify: true),
+            "verified GL state restore detects when a binding failed to restore");
+        c.True(mismatchFailure.Contains("program binding", StringComparison.Ordinal),
+            "verified GL state restore names the mismatched binding");
+        api.IgnoreUseProgram = false;
     }
 
     static void DepthConvention(Check c)
@@ -985,6 +1002,146 @@ public static class GpuRendererChecks
         c.Eq(LodGpuDepthConvention.Unknown,
             LodGpuCapabilityPolicy.ClassifyDepthConvention("Always", 1.0),
             "a non-occluding depth function is not guessed");
+
+        // Pure depth-facts cache reuse policy: rejects GL handle reuse on a rebuilt
+        // framebuffer object, live depth-convention changes, resizes, and overrides.
+        var primaryA = new object();
+        var primaryB = new object();
+        c.True(LodGpuDepthCachePolicy.CanReuse(
+            probeEveryFrame: false, cacheValid: true,
+            primaryA, primaryA, primaryDisposed: false,
+            cachedDrawFbo: 1, activeDrawFbo: 1, primaryFboId: 1,
+            cachedDepthTexture: 4, primaryDepthTexture: 4,
+            cachedWidth: 1920, cachedHeight: 1080, frameWidth: 1920, frameHeight: 1080,
+            cachedDepthFunc: 513, liveDepthFunc: 513,
+            cachedClearDepth: 1.0, liveClearDepth: 1.0),
+            "matching framebuffer object, IDs, size, and depth convention reuse cached depth facts");
+        c.False(LodGpuDepthCachePolicy.CanReuse(
+            probeEveryFrame: false, cacheValid: true,
+            primaryA, primaryB, primaryDisposed: false,
+            cachedDrawFbo: 1, activeDrawFbo: 1, primaryFboId: 1,
+            cachedDepthTexture: 4, primaryDepthTexture: 4,
+            cachedWidth: 1920, cachedHeight: 1080, frameWidth: 1920, frameHeight: 1080,
+            cachedDepthFunc: 513, liveDepthFunc: 513,
+            cachedClearDepth: 1.0, liveClearDepth: 1.0),
+            "reused GL FBO and texture IDs on a new FrameBufferRef object force a fresh probe");
+        c.False(LodGpuDepthCachePolicy.CanReuse(
+            probeEveryFrame: true, cacheValid: true,
+            primaryA, primaryA, primaryDisposed: false,
+            cachedDrawFbo: 1, activeDrawFbo: 1, primaryFboId: 1,
+            cachedDepthTexture: 4, primaryDepthTexture: 4,
+            cachedWidth: 1920, cachedHeight: 1080, frameWidth: 1920, frameHeight: 1080,
+            cachedDepthFunc: 513, liveDepthFunc: 513,
+            cachedClearDepth: 1.0, liveClearDepth: 1.0),
+            "probeEveryFrame override disables depth-facts cache reuse");
+        c.False(LodGpuDepthCachePolicy.CanReuse(
+            probeEveryFrame: false, cacheValid: true,
+            primaryA, primaryA, primaryDisposed: false,
+            cachedDrawFbo: 1, activeDrawFbo: 1, primaryFboId: 1,
+            cachedDepthTexture: 4, primaryDepthTexture: 4,
+            cachedWidth: 1920, cachedHeight: 1080, frameWidth: 1920, frameHeight: 1080,
+            cachedDepthFunc: 513, liveDepthFunc: 516,
+            cachedClearDepth: 1.0, liveClearDepth: 1.0),
+            "live DepthFunc change invalidates cached depth facts");
+        c.False(LodGpuDepthCachePolicy.CanReuse(
+            probeEveryFrame: false, cacheValid: true,
+            primaryA, primaryA, primaryDisposed: false,
+            cachedDrawFbo: 1, activeDrawFbo: 1, primaryFboId: 1,
+            cachedDepthTexture: 4, primaryDepthTexture: 4,
+            cachedWidth: 1920, cachedHeight: 1080, frameWidth: 1920, frameHeight: 1080,
+            cachedDepthFunc: 513, liveDepthFunc: 513,
+            cachedClearDepth: 1.0, liveClearDepth: 0.0),
+            "live ClearDepth change invalidates cached depth facts");
+        c.False(LodGpuDepthCachePolicy.CanReuse(
+            probeEveryFrame: false, cacheValid: true,
+            primaryA, primaryA, primaryDisposed: false,
+            cachedDrawFbo: 1, activeDrawFbo: 2, primaryFboId: 2,
+            cachedDepthTexture: 4, primaryDepthTexture: 4,
+            cachedWidth: 1920, cachedHeight: 1080, frameWidth: 1920, frameHeight: 1080,
+            cachedDepthFunc: 513, liveDepthFunc: 513,
+            cachedClearDepth: 1.0, liveClearDepth: 1.0),
+            "active draw framebuffer mismatch invalidates cached depth facts");
+        c.False(LodGpuDepthCachePolicy.CanReuse(
+            probeEveryFrame: false, cacheValid: false,
+            primaryA, primaryA, primaryDisposed: false,
+            cachedDrawFbo: 1, activeDrawFbo: 1, primaryFboId: 1,
+            cachedDepthTexture: 4, primaryDepthTexture: 4,
+            cachedWidth: 1920, cachedHeight: 1080, frameWidth: 1920, frameHeight: 1080,
+            cachedDepthFunc: 513, liveDepthFunc: 513,
+            cachedClearDepth: 1.0, liveClearDepth: 1.0),
+            "invalid cache flag forces a fresh probe");
+        c.False(LodGpuDepthCachePolicy.CanReuse(
+            probeEveryFrame: false, cacheValid: true,
+            null, null, primaryDisposed: false,
+            cachedDrawFbo: 1, activeDrawFbo: 1, primaryFboId: 1,
+            cachedDepthTexture: 4, primaryDepthTexture: 4,
+            cachedWidth: 1920, cachedHeight: 1080, frameWidth: 1920, frameHeight: 1080,
+            cachedDepthFunc: 513, liveDepthFunc: 513,
+            cachedClearDepth: 1.0, liveClearDepth: 1.0),
+            "null primary framebuffer forces a fresh probe");
+        c.False(LodGpuDepthCachePolicy.CanReuse(
+            probeEveryFrame: false, cacheValid: true,
+            primaryA, primaryA, primaryDisposed: true,
+            cachedDrawFbo: 1, activeDrawFbo: 1, primaryFboId: 1,
+            cachedDepthTexture: 4, primaryDepthTexture: 4,
+            cachedWidth: 1920, cachedHeight: 1080, frameWidth: 1920, frameHeight: 1080,
+            cachedDepthFunc: 513, liveDepthFunc: 513,
+            cachedClearDepth: 1.0, liveClearDepth: 1.0),
+            "disposed primary framebuffer forces a fresh probe");
+        c.False(LodGpuDepthCachePolicy.CanReuse(
+            probeEveryFrame: false, cacheValid: true,
+            primaryA, primaryA, primaryDisposed: false,
+            cachedDrawFbo: 1, activeDrawFbo: 1, primaryFboId: 2,
+            cachedDepthTexture: 4, primaryDepthTexture: 4,
+            cachedWidth: 1920, cachedHeight: 1080, frameWidth: 1920, frameHeight: 1080,
+            cachedDepthFunc: 513, liveDepthFunc: 513,
+            cachedClearDepth: 1.0, liveClearDepth: 1.0),
+            "primary FBO ID mismatch alone invalidates cached depth facts");
+        c.False(LodGpuDepthCachePolicy.CanReuse(
+            probeEveryFrame: false, cacheValid: true,
+            primaryA, primaryA, primaryDisposed: false,
+            cachedDrawFbo: 0, activeDrawFbo: 0, primaryFboId: 0,
+            cachedDepthTexture: 4, primaryDepthTexture: 4,
+            cachedWidth: 1920, cachedHeight: 1080, frameWidth: 1920, frameHeight: 1080,
+            cachedDepthFunc: 513, liveDepthFunc: 513,
+            cachedClearDepth: 1.0, liveClearDepth: 1.0),
+            "zero draw FBO handle never reuses cached depth facts");
+        c.False(LodGpuDepthCachePolicy.CanReuse(
+            probeEveryFrame: false, cacheValid: true,
+            primaryA, primaryA, primaryDisposed: false,
+            cachedDrawFbo: 1, activeDrawFbo: 1, primaryFboId: 1,
+            cachedDepthTexture: 0, primaryDepthTexture: 0,
+            cachedWidth: 1920, cachedHeight: 1080, frameWidth: 1920, frameHeight: 1080,
+            cachedDepthFunc: 513, liveDepthFunc: 513,
+            cachedClearDepth: 1.0, liveClearDepth: 1.0),
+            "zero depth texture handle never reuses cached depth facts");
+        c.False(LodGpuDepthCachePolicy.CanReuse(
+            probeEveryFrame: false, cacheValid: true,
+            primaryA, primaryA, primaryDisposed: false,
+            cachedDrawFbo: 1, activeDrawFbo: 1, primaryFboId: 1,
+            cachedDepthTexture: 4, primaryDepthTexture: 5,
+            cachedWidth: 1920, cachedHeight: 1080, frameWidth: 1920, frameHeight: 1080,
+            cachedDepthFunc: 513, liveDepthFunc: 513,
+            cachedClearDepth: 1.0, liveClearDepth: 1.0),
+            "changed depth texture ID on same FrameBufferRef invalidates cache");
+        c.False(LodGpuDepthCachePolicy.CanReuse(
+            probeEveryFrame: false, cacheValid: true,
+            primaryA, primaryA, primaryDisposed: false,
+            cachedDrawFbo: 1, activeDrawFbo: 1, primaryFboId: 1,
+            cachedDepthTexture: 4, primaryDepthTexture: 4,
+            cachedWidth: 1920, cachedHeight: 1080, frameWidth: 2560, frameHeight: 1080,
+            cachedDepthFunc: 513, liveDepthFunc: 513,
+            cachedClearDepth: 1.0, liveClearDepth: 1.0),
+            "width-only resize invalidates cached depth facts");
+        c.False(LodGpuDepthCachePolicy.CanReuse(
+            probeEveryFrame: false, cacheValid: true,
+            primaryA, primaryA, primaryDisposed: false,
+            cachedDrawFbo: 1, activeDrawFbo: 1, primaryFboId: 1,
+            cachedDepthTexture: 4, primaryDepthTexture: 4,
+            cachedWidth: 1920, cachedHeight: 1080, frameWidth: 1920, frameHeight: 1440,
+            cachedDepthFunc: 513, liveDepthFunc: 513,
+            cachedClearDepth: 1.0, liveClearDepth: 1.0),
+            "height-only resize invalidates cached depth facts");
     }
 
     static void DelayedTimerRing(Check c)
@@ -1232,32 +1389,35 @@ public static class GpuRendererChecks
         public int DrawIndirectBuffer;
         public readonly Dictionary<int, int> Textures = new();
         public readonly List<string> Operations = new();
+        public int ReadbackCount;
+        public bool IgnoreUseProgram;
 
-        public int GetProgram() => Program;
-        public void UseProgram(int value) { Program = value; Operations.Add("program"); }
-        public int GetGenericShaderStorageBuffer() => GenericSsbo;
-        public int GetIndexedShaderStorageBuffer0() => IndexedSsbo;
+        int CountRead(int value) { ReadbackCount++; return value; }
+        public int GetProgram() => CountRead(Program);
+        public void UseProgram(int value) { if (!IgnoreUseProgram) Program = value; Operations.Add("program"); }
+        public int GetGenericShaderStorageBuffer() => CountRead(GenericSsbo);
+        public int GetIndexedShaderStorageBuffer0() => CountRead(IndexedSsbo);
         public void BindIndexedShaderStorageBuffer0(int value)
         {
             IndexedSsbo = value;
             GenericSsbo = value;
             Operations.Add("indexed-ssbo");
         }
-        public int GetIndexedShaderStorageBuffer1() => IndexedSsbo1;
+        public int GetIndexedShaderStorageBuffer1() => CountRead(IndexedSsbo1);
         public void BindIndexedShaderStorageBuffer1(int value)
         {
             IndexedSsbo1 = value;
             GenericSsbo = value;
             Operations.Add("indexed-ssbo-1");
         }
-        public int GetIndexedShaderStorageBuffer2() => IndexedSsbo2;
+        public int GetIndexedShaderStorageBuffer2() => CountRead(IndexedSsbo2);
         public void BindIndexedShaderStorageBuffer2(int value)
         {
             IndexedSsbo2 = value;
             GenericSsbo = value;
             Operations.Add("indexed-ssbo-2");
         }
-        public int GetIndexedShaderStorageBuffer3() => IndexedSsbo3;
+        public int GetIndexedShaderStorageBuffer3() => CountRead(IndexedSsbo3);
         public void BindIndexedShaderStorageBuffer3(int value)
         {
             IndexedSsbo3 = value;
@@ -1269,8 +1429,8 @@ public static class GpuRendererChecks
             GenericSsbo = value;
             Operations.Add("generic-ssbo");
         }
-        public int GetDrawFramebuffer() => DrawFramebuffer;
-        public int GetReadFramebuffer() => ReadFramebuffer;
+        public int GetDrawFramebuffer() => CountRead(DrawFramebuffer);
+        public int GetReadFramebuffer() => CountRead(ReadFramebuffer);
         public void BindDrawFramebuffer(int value)
         {
             DrawFramebuffer = value;
@@ -1281,31 +1441,31 @@ public static class GpuRendererChecks
             ReadFramebuffer = value;
             Operations.Add("read-fbo");
         }
-        public int GetActiveTexture() => ActiveTexture;
+        public int GetActiveTexture() => CountRead(ActiveTexture);
         public void SetActiveTexture(int value)
         {
             ActiveTexture = value;
             Operations.Add("active-texture");
         }
-        public int GetTexture2D() => Textures.GetValueOrDefault(ActiveTexture);
+        public int GetTexture2D() => CountRead(Textures.GetValueOrDefault(ActiveTexture));
         public void BindTexture2D(int value)
         {
             Textures[ActiveTexture] = value;
             Operations.Add("texture-2d");
         }
-        public int GetCopyWriteBuffer() => CopyWriteBuffer;
+        public int GetCopyWriteBuffer() => CountRead(CopyWriteBuffer);
         public void BindCopyWriteBuffer(int value)
         {
             CopyWriteBuffer = value;
             Operations.Add("copy-write-buffer");
         }
-        public int GetVertexArray() => VertexArray;
+        public int GetVertexArray() => CountRead(VertexArray);
         public void BindVertexArray(int value)
         {
             VertexArray = value;
             Operations.Add("vertex-array");
         }
-        public int GetDrawIndirectBuffer() => DrawIndirectBuffer;
+        public int GetDrawIndirectBuffer() => CountRead(DrawIndirectBuffer);
         public void BindDrawIndirectBuffer(int value)
         {
             DrawIndirectBuffer = value;

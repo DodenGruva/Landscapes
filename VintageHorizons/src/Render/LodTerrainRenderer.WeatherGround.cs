@@ -17,6 +17,7 @@ public partial class LodTerrainRenderer
 
     /// <summary>This frame's weather field for the ground, or null when the ground is left as it is.</summary>
     FarRainTable.Result? groundWeather;
+    bool weatherGroundUploadErrorLogged;
     readonly Vec2f groundWeatherOrigin = new();
     readonly Vec3f groundWeatherStrength = new();
 
@@ -32,8 +33,20 @@ public partial class LodTerrainRenderer
         if (rainFieldMap == null || rainTable.Latest is not { PrecipitatingTiles: > 0 } field) return;
         if (!ReferenceEquals(field, uploadedRain))
         {
-            UploadRainTable(field);
-            uploadedRain = field;
+            try
+            {
+                UploadRainTable(field);
+                uploadedRain = field;
+            }
+            catch (Exception e)
+            {
+                if (!weatherGroundUploadErrorLogged)
+                {
+                    weatherGroundUploadErrorLogged = true;
+                    capi.Logger.Warning("[Landscapes] weather ground table upload failed: {0}", e.Message);
+                }
+                return;
+            }
         }
         if (rainLinearTexture == 0) return;
         groundWeather = field;

@@ -13,6 +13,7 @@ namespace VintageHorizons;
 
 public partial class LodTerrainRenderer
 {
+    const int PrecipitationStartupErrorChecks = 240;
     const string OrderedWeatherHookId = FarClouds.HarmonyId + ".orderedweather";
     static LodTerrainRenderer? orderedWeatherOwner;
     static Harmony? orderedWeatherHarmony;
@@ -23,6 +24,8 @@ public partial class LodTerrainRenderer
     int skippingGroundSampler = -1;
     string orderedWeatherStatus = "waiting for the first volumetric cloud pass";
     bool orderedWeatherFailed;
+    int precipitationErrorChecksLeft = PrecipitationStartupErrorChecks;
+    bool precipitationReportedPendingError;
     int verifiedWeatherFramebuffer;
     double orderedWeatherClock;
     long nextOrderedWindSample;
@@ -133,6 +136,7 @@ public partial class LodTerrainRenderer
         weatherResolveProgram = NewTaaProgram("lodweatherresolve");
         cloudsOnlyProgram = NewTaaProgram("lodprecipitationclouds");
         orderedWeatherFailed = false;
+        precipitationErrorChecksLeft = PrecipitationStartupErrorChecks;
         verifiedWeatherFramebuffer = 0;
         verifiedWeatherProgram = null;
         orderedGroundSampler = orderedWeatherProgram.Compile() ? PrecipitationGroundSampler(orderedWeatherProgram) : -1;
@@ -289,6 +293,14 @@ public partial class LodTerrainRenderer
         bool depthDetached = false;
         try
         {
+            int boundsGroups = (frame.Width + WeatherGroupSize - 1) / WeatherGroupSize;
+            bool halfAllocDue = field != null && (halfWeatherFramebuffer == 0
+                || halfWeatherWidth != (primary.Width + 1) / 2
+                || halfWeatherHeight != (primary.Height + 1) / 2);
+            if (weatherGroupsSize != boundsGroups || halfAllocDue)
+                precipitationErrorChecksLeft = PrecipitationStartupErrorChecks;
+            if (precipitationErrorChecksLeft > 0)
+                DrainPendingGlErrors("before ordered weather pass", ref precipitationReportedPendingError);
             if (field != null && !ReferenceEquals(field, uploadedRain))
             {
                 UploadRainTable(field);
@@ -369,14 +381,16 @@ public partial class LodTerrainRenderer
                     TextureTarget.Texture2D, 0, 0);
                 depthDetached = true;
             }
-            ErrorCode before = GL.GetError();
-            if (before != ErrorCode.NoError) throw new InvalidOperationException("transparency setup: " + before);
             var drawProfile = OrderedWeatherCapturePart(field != null ? "dl:weather resolve" : "dl:clouds full trace");
             try { GL.DrawArrays(PrimitiveType.Triangles, 0, 3); }
             finally { drawProfile.Leave(); }
             submitted = true;
-            ErrorCode after = GL.GetError();
-            if (after != ErrorCode.NoError) throw new InvalidOperationException("ordered cloud draw: " + after);
+            if (precipitationErrorChecksLeft > 0)
+            {
+                ErrorCode after = GL.GetError();
+                if (after != ErrorCode.NoError) throw new InvalidOperationException("ordered cloud draw: " + after);
+                precipitationErrorChecksLeft--;
+            }
         }
         finally
         {
@@ -430,8 +444,11 @@ public partial class LodTerrainRenderer
             GL.Viewport(0, 0, halfWidth, halfHeight);
             shader.Uniform("traceMode", 1);
             GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
-            ErrorCode error = GL.GetError();
-            if (error != ErrorCode.NoError) throw new InvalidOperationException("half-resolution cloud draw: " + error);
+            if (precipitationErrorChecksLeft > 0)
+            {
+                ErrorCode error = GL.GetError();
+                if (error != ErrorCode.NoError) throw new InvalidOperationException("half-resolution cloud draw: " + error);
+            }
         }
         finally
         {

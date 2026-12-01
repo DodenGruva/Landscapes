@@ -3207,6 +3207,25 @@ public static class StaticAssetChecks
             && renderer.Contains("ShouldEvictMarker(key)", StringComparison.Ordinal)
             && renderer.Contains("clusterDrawingThisFrame || !opaqueSections.Contains(key)", StringComparison.Ordinal),
             "stand-in gate, water-only quarter clipping, radial demand terminal check, and finite marker eviction all honor opaqueWithheld");
+
+        // Step 1C-1 steady-frame GL query & error-countdown invariants.
+        string depthPyramid = File.ReadAllText(Path.Combine(root, "VintageHorizons", "src", "Render", "Gpu", "LodGpuDepthPyramid.cs"));
+        string runtimeProbe = File.ReadAllText(Path.Combine(root, "VintageHorizons", "src", "Render", "Gpu", "LodGpuRuntimeProbe.cs"));
+        string copyProbe = File.ReadAllText(Path.Combine(root, "VintageHorizons", "src", "Render", "Gpu", "LodGpuDepthCopyProbe.cs"));
+        string waterOit = File.ReadAllText(Path.Combine(root, "VintageHorizons", "src", "Render", "LodTerrainRenderer.WaterOit.cs"));
+        string waterRepair = File.ReadAllText(Path.Combine(root, "VintageHorizons", "src", "Render", "LodTerrainRenderer.WaterRepair.cs"));
+        string precip = File.ReadAllText(Path.Combine(root, "VintageHorizons", "src", "Render", "LodTerrainRenderer.PrecipitationVolume.cs"));
+        c.True(depthPyramid.Contains("StartupErrorChecks", StringComparison.Ordinal)
+            && depthPyramid.Contains("validatedSourceAttachment", StringComparison.Ordinal)
+            && depthPyramid.Contains("framebufferValidated", StringComparison.Ordinal),
+            "LodGpuDepthPyramid gates startup error checks, caches validated source attachment, and checks private FBO once per allocation");
+        c.True(runtimeProbe.Contains("verify: true", StringComparison.Ordinal)
+            && copyProbe.Contains("verify: true", StringComparison.Ordinal),
+            "startup GPU probes retain explicit GL state-restore verification");
+        c.True(waterOit.Contains("WaterOitStartupErrorChecks", StringComparison.Ordinal)
+            && waterRepair.Contains("WaterRepairStartupErrorChecks", StringComparison.Ordinal)
+            && precip.Contains("PrecipitationStartupErrorChecks", StringComparison.Ordinal),
+            "water OIT, water repair, and ordered precipitation use bounded startup GL error countdowns");
     }
 
     /// <summary>

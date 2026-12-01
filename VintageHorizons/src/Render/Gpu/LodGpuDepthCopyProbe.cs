@@ -261,7 +261,7 @@ internal static class LodGpuDepthCopyProbe
         {
             string restoreFailure = "";
             bool restored = !stateCaptured || LodGlStateGuard.TryRestore(
-                stateApi, state, out restoreFailure);
+                stateApi, state, out restoreFailure, verify: true);
             if (!restored)
             {
                 result = Failure("private depth-copy state restore failed: " + restoreFailure,

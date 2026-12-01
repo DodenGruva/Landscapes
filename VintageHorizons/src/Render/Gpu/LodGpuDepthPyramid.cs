@@ -14,6 +14,49 @@ internal readonly record struct LodHzbBuildResult(
 }
 
 /// <summary>
+/// Pure cache-reuse decision for <see cref="LodGpuDepthFacts"/>. Keyed on the concrete
+/// primary framebuffer object identity (defeating OpenGL handle reuse after rebuilds),
+/// active draw FBO and depth texture names, rendered frame size, and the live global
+/// depth convention (function + clear value).
+/// </summary>
+internal static class LodGpuDepthCachePolicy
+{
+    public static bool CanReuse(
+        bool probeEveryFrame,
+        bool cacheValid,
+        object? cachedPrimaryRef,
+        object? currentPrimaryRef,
+        bool primaryDisposed,
+        int cachedDrawFbo,
+        int activeDrawFbo,
+        int primaryFboId,
+        int cachedDepthTexture,
+        int primaryDepthTexture,
+        int cachedWidth,
+        int cachedHeight,
+        int frameWidth,
+        int frameHeight,
+        int cachedDepthFunc,
+        int liveDepthFunc,
+        double cachedClearDepth,
+        double liveClearDepth) =>
+        !probeEveryFrame
+        && cacheValid
+        && currentPrimaryRef != null
+        && !primaryDisposed
+        && ReferenceEquals(currentPrimaryRef, cachedPrimaryRef)
+        && activeDrawFbo != 0
+        && activeDrawFbo == cachedDrawFbo
+        && primaryFboId == activeDrawFbo
+        && primaryDepthTexture != 0
+        && primaryDepthTexture == cachedDepthTexture
+        && frameWidth == cachedWidth
+        && frameHeight == cachedHeight
+        && liveDepthFunc == cachedDepthFunc
+        && liveClearDepth.Equals(cachedClearDepth);
+}
+
+/// <summary>
 /// A private copy of the scene's depth, reduced into a pyramid whose every texel holds the
 /// FARTHEST depth in the patch it stands for.
 ///
@@ -52,9 +95,18 @@ internal sealed class LodGpuDepthPyramid : IDisposable
     int vertexArray;
     int width;
     int height;
+    internal const int StartupErrorChecks = 240;
+    readonly int[] viewportScratch = new int[4];
+    readonly bool[] colorMaskScratch = new bool[4];
     int levels;
     int internalFormat;
+    int errorChecksLeft = StartupErrorChecks;
+    int validatedSourceAttachment;
+    int validatedSourceWidth;
+    int validatedSourceHeight;
+    bool framebufferValidated;
     bool reportedViewportMismatch;
+    bool reportedPendingError;
 
     public int Width => width;
     public int Height => height;
@@ -78,6 +130,19 @@ internal sealed class LodGpuDepthPyramid : IDisposable
     }
 
     /// <summary>
+    /// Forces the next build to re-query source texture format/dimensions and re-arms
+    /// startup GL error checks. Called whenever the caller's depth-facts cache misses
+    /// so GL handle reuse or in-place source changes can never bypass format validation.
+    /// </summary>
+    public void InvalidateSourceValidation()
+    {
+        validatedSourceAttachment = 0;
+        validatedSourceWidth = 0;
+        validatedSourceHeight = 0;
+        errorChecksLeft = StartupErrorChecks;
+    }
+
+    /// <summary>
     /// Copies the current depth attachment and reduces it through every level.
     ///
     /// Returns a failure rather than throwing for anything the driver or the frame can
@@ -94,24 +159,26 @@ internal sealed class LodGpuDepthPyramid : IDisposable
         // a failure to report or even an attempt to count - it is the game being in the
         // background - and counting it made two thirds of a real session's builds look
         // broken. Checked before anything else, including the attempt counter.
-        int[] viewportProbe = new int[4];
-        GL.GetInteger(GetPName.Viewport, viewportProbe);
         if (frameWidth <= 0 || frameHeight <= 0)
         {
             BuildsSkipped++;
             return LodHzbBuildResult.Failed("the rendered frame has no area");
         }
 
-        if (!reportedViewportMismatch
-            && (viewportProbe[0] != 0 || viewportProbe[1] != 0
-                || viewportProbe[2] != frameWidth || viewportProbe[3] != frameHeight))
+        bool checkErrors = errorChecksLeft > 0;
+        if (!reportedViewportMismatch && checkErrors)
         {
-            reportedViewportMismatch = true;
-            capi.Logger.Notification(
-                "[Landscapes] depth pyramid uses rendered frame {0}x{1}; the GL "
-                + "viewport is {2},{3} {4}x{5} and is not used as the copy size.",
-                frameWidth, frameHeight,
-                viewportProbe[0], viewportProbe[1], viewportProbe[2], viewportProbe[3]);
+            GL.GetInteger(GetPName.Viewport, viewportScratch);
+            if (viewportScratch[0] != 0 || viewportScratch[1] != 0
+                || viewportScratch[2] != frameWidth || viewportScratch[3] != frameHeight)
+            {
+                reportedViewportMismatch = true;
+                capi.Logger.Notification(
+                    "[Landscapes] depth pyramid uses rendered frame {0}x{1}; the GL "
+                    + "viewport is {2},{3} {4}x{5} and is not used as the copy size.",
+                    frameWidth, frameHeight,
+                    viewportScratch[0], viewportScratch[1], viewportScratch[2], viewportScratch[3]);
+            }
         }
 
         BuildsAttempted++;
@@ -141,9 +208,19 @@ internal sealed class LodGpuDepthPyramid : IDisposable
 
         try
         {
-            ErrorCode existing = GL.GetError();
-            if (existing != ErrorCode.NoError)
-                return Fail($"a pre-existing OpenGL error {existing} prevented an isolated build");
+            if (checkErrors)
+            {
+                for (int i = 0; i < 8; i++)
+                {
+                    ErrorCode existing = GL.GetError();
+                    if (existing == ErrorCode.NoError) break;
+                    if (reportedPendingError) continue;
+                    reportedPendingError = true;
+                    capi.Logger.Warning(
+                        "[Landscapes] a GL error ({0}) was already pending before depth pyramid build; "
+                        + "cleared here rather than attributed to the pyramid.", existing);
+                }
+            }
 
             state = LodGlStateGuard.Capture(
                 stateApi,
@@ -151,17 +228,23 @@ internal sealed class LodGpuDepthPyramid : IDisposable
                     | LodGlStateMask.Program | LodGlStateMask.VertexArray);
             stateCaptured = true;
 
-            pipeline = LodHzbPipelineState.Capture();
+            pipeline = LodHzbPipelineState.Capture(viewportScratch, colorMaskScratch);
             pipelineCaptured = true;
 
             if (!TryEnsureStorage(depth, frameWidth, frameHeight, out string storageFailure))
                 return Fail(storageFailure);
 
+            // Re-read checkErrors in case TryEnsureStorage reallocated and re-armed checks.
+            checkErrors = errorChecksLeft > 0;
             CopyLevelZero(depth);
             ReduceLevels(program);
 
-            ErrorCode error = GL.GetError();
-            if (error != ErrorCode.NoError) return Fail("pyramid build raised " + error);
+            if (checkErrors)
+            {
+                ErrorCode error = GL.GetError();
+                if (error != ErrorCode.NoError) return Fail("pyramid build raised " + error);
+                errorChecksLeft--;
+            }
 
             BuildsCompleted++;
             LastFailure = "";
@@ -197,6 +280,14 @@ internal sealed class LodGpuDepthPyramid : IDisposable
     {
         failure = "";
 
+        if (texture != 0 && width == frameWidth && height == frameHeight
+            && validatedSourceAttachment == depth.AttachmentName
+            && validatedSourceWidth >= frameWidth
+            && validatedSourceHeight >= frameHeight)
+        {
+            return true;
+        }
+
         GL.ActiveTexture(TextureUnit.Texture0);
         GL.BindTexture(TextureTarget.Texture2D, depth.AttachmentName);
         GL.GetTexLevelParameter(
@@ -222,6 +313,9 @@ internal sealed class LodGpuDepthPyramid : IDisposable
         if (texture != 0 && width == frameWidth && height == frameHeight
             && internalFormat == sourceFormat)
         {
+            validatedSourceAttachment = depth.AttachmentName;
+            validatedSourceWidth = sourceWidth;
+            validatedSourceHeight = sourceHeight;
             return true;
         }
 
@@ -258,6 +352,11 @@ internal sealed class LodGpuDepthPyramid : IDisposable
         // array object is exactly what that needs.
         vertexArray = GL.GenVertexArray();
 
+        validatedSourceAttachment = depth.AttachmentName;
+        validatedSourceWidth = sourceWidth;
+        validatedSourceHeight = sourceHeight;
+        framebufferValidated = false;
+        errorChecksLeft = StartupErrorChecks;
         Reallocations++;
         return true;
     }
@@ -272,12 +371,15 @@ internal sealed class LodGpuDepthPyramid : IDisposable
         // A fresh framebuffer object targets colour attachment zero, which a depth-only
         // attachment can never satisfy. Both have to be turned off before completeness
         // means anything.
-        GL.DrawBuffer(DrawBufferMode.None);
-        GL.ReadBuffer(ReadBufferMode.None);
-
-        FramebufferErrorCode status = GL.CheckFramebufferStatus(FramebufferTarget.Framebuffer);
-        if (status != FramebufferErrorCode.FramebufferComplete)
-            throw new InvalidOperationException("private depth framebuffer is incomplete: " + status);
+        if (!framebufferValidated)
+        {
+            GL.DrawBuffer(DrawBufferMode.None);
+            GL.ReadBuffer(ReadBufferMode.None);
+            FramebufferErrorCode status = GL.CheckFramebufferStatus(FramebufferTarget.Framebuffer);
+            if (status != FramebufferErrorCode.FramebufferComplete)
+                throw new InvalidOperationException("private depth framebuffer is incomplete: " + status);
+            framebufferValidated = true;
+        }
 
         GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer, depth.DrawFramebuffer);
         GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer, framebuffer);
@@ -406,6 +508,10 @@ internal sealed class LodGpuDepthPyramid : IDisposable
         height = 0;
         levels = 0;
         internalFormat = 0;
+        validatedSourceAttachment = 0;
+        validatedSourceWidth = 0;
+        validatedSourceHeight = 0;
+        framebufferValidated = false;
     }
 
     public void Dispose() => ReleaseGpuObjects();
@@ -432,11 +538,12 @@ internal readonly record struct LodHzbPipelineState(
     bool ColorMaskB,
     bool ColorMaskA)
 {
-    public static LodHzbPipelineState Capture()
+    public static LodHzbPipelineState Capture() =>
+        Capture(new int[4], new bool[4]);
+
+    public static LodHzbPipelineState Capture(int[] viewport, bool[] colorMask)
     {
-        int[] viewport = new int[4];
         GL.GetInteger(GetPName.Viewport, viewport);
-        bool[] colorMask = new bool[4];
         GL.GetBoolean(GetPName.ColorWritemask, colorMask);
 
         return new LodHzbPipelineState(

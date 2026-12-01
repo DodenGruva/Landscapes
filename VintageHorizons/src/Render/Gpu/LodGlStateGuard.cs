@@ -182,8 +182,21 @@ internal static class LodGlStateGuard
             drawIndirectBuffer);
     }
 
+    /// <summary>
+    /// Diagnostic switch that reads every restored GL binding back after <see cref="TryRestore"/>.
+    /// Off on steady frames to avoid ~100+ synchronous GL state queries per frame; startup
+    /// probes explicitly request verification, and setting
+    /// <c>VINTAGEHORIZONS_GL_VERIFY_RESTORE=1</c> enables it globally.
+    /// </summary>
+    public static bool VerifyRestores { get; set; } =
+        Environment.GetEnvironmentVariable("VINTAGEHORIZONS_GL_VERIFY_RESTORE") == "1";
+
     public static bool TryRestore(
-        ILodGlStateApi api, in LodGlStateSnapshot state, out string failure)
+        ILodGlStateApi api, in LodGlStateSnapshot state, out string failure) =>
+        TryRestore(api, state, out failure, VerifyRestores);
+
+    public static bool TryRestore(
+        ILodGlStateApi api, in LodGlStateSnapshot state, out string failure, bool verify)
     {
         try
         {
@@ -219,6 +232,12 @@ internal static class LodGlStateGuard
                 api.BindVertexArray(state.VertexArray);
             if ((state.Mask & LodGlStateMask.DrawIndirectBuffer) != 0)
                 api.BindDrawIndirectBuffer(state.DrawIndirectBuffer);
+
+            if (!verify)
+            {
+                failure = "";
+                return true;
+            }
 
             if ((state.Mask & LodGlStateMask.Program) != 0
                 && api.GetProgram() != state.Program)

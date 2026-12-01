@@ -425,7 +425,25 @@ public partial class LodTerrainRenderer
         GL.ActiveTexture(TextureUnit.Texture0);
         int incomingTexture = GL.GetInteger(GetPName.TextureBinding2D);
         int incomingUnpack = GL.GetInteger(GetPName.UnpackAlignment);
-        try { UploadRainTableTexels(table); }
+        bool validateUpload = rainTableTexture == 0 || rainLinearTexture == 0
+            || rainTableTextureWidth != table.Grid.Width || rainLinearTextureWidth != table.Grid.Width
+            || precipitationErrorChecksLeft > 0;
+        try
+        {
+            if (validateUpload)
+                DrainPendingGlErrors("before rain table upload", ref precipitationReportedPendingError);
+            UploadRainTableTexels(table);
+            if (validateUpload)
+            {
+                ErrorCode uploadError = GL.GetError();
+                if (uploadError != ErrorCode.NoError)
+                {
+                    rainTableTextureWidth = 0;
+                    rainLinearTextureWidth = 0;
+                    throw new InvalidOperationException("rain table upload failed: " + uploadError);
+                }
+            }
+        }
         finally
         {
             GL.BindTexture(TextureTarget.Texture2D, incomingTexture);

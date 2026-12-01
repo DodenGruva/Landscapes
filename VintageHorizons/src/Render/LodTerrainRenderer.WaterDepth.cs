@@ -237,6 +237,13 @@ public partial class LodTerrainRenderer
                         "required water junction-depth snapshot failed", e);
                 }
             }
+            else if (WaterDepthRepair && !waterRepairFailed
+                && (waterRepairErrorChecksLeft > 0 || NeedsWaterRepairStorageCheck(target)))
+            {
+                // When the pre-draw junction snapshot did not run, drain foreign incoming GL errors
+                // at pass entry so the post-draw repair snapshot only sees errors from our own draw.
+                DrainPendingGlErrors("before water-depth pass", ref waterRepairReportedPendingError);
+            }
             bool majority = WaterDepthMajority;
             Vec2f texelScale = new(1f, 1f);
             if (majority) texelScale = BindFullWaterDepth(target);
