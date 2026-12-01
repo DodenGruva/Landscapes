@@ -2586,6 +2586,304 @@ public static class StaticAssetChecks
         c.True(seen.Count > 0, "found chat command registrations to scan");
         c.SeqEq(Array.Empty<string>(), duplicates,
             $"all {seen.Count} chat command names are registered exactly once");
+
+        // Vintage Story parses chat replies and /help descriptions as VTML wrapped in <font>...</font>:
+        // raw angle brackets (<name>, bare >) wedge subsequent chat redraws (caught live on .dlset).
+        // Assemble constant string concatenations ("a" + "b") across all command/helper sources
+        // (excluding GLSL/SQL/plain-text GUI/log-only calls) and validate every string containing
+        // angle brackets through Vintage Story's real VtmlParser.
+        var vtmlViolations = new List<string>();
+        var nonChatFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "VanillaShadowShaderPatcher.cs",
+            "CloudLightningShaderPatcher.cs",
+            "LodGpuRuntimeProbe.cs",
+            "LodHzbClassifier.cs",
+            "LodStore.cs",
+            "LodAssistBlobReader.cs",
+            "LodSilhouetteStore.cs",
+        };
+        foreach (string allowed in nonChatFiles)
+        {
+            c.True(Directory.EnumerateFiles(src, allowed, SearchOption.AllDirectories).Any(),
+                $"VTML allowlist entry {allowed} exists in VintageHorizons/src");
+        }
+        foreach (string path in Directory.EnumerateFiles(src, "*.cs", SearchOption.AllDirectories))
+        {
+            string file = Path.GetFileName(path);
+            if (nonChatFiles.Contains(file)) continue;
+            string rel = Path.GetRelativePath(GameAssemblies.RepoRoot, path);
+            string text = File.ReadAllText(path);
+            foreach (var (line, assembled, isLogOrSql) in ExtractAssembledCSharpStrings(text))
+            {
+                if (isLogOrSql) continue;
+                if (!assembled.Contains('<') && !assembled.Contains('>')) continue;
+                string? err = CheckVtmlInChatWrapper(assembled);
+                if (err != null)
+                    vtmlViolations.Add($"{rel}:{line}: {err} ({assembled})");
+            }
+        }
+        c.SeqEq(Array.Empty<string>(), vtmlViolations,
+            "all assembled chat/command/helper/tooltip strings tokenize cleanly as VTML");
+
+        string setCommandSource = File.ReadAllText(Path.Combine(src, "VintageHorizonsModSystem.SetCommand.cs"));
+        c.True(setCommandSource.Contains("TextCommandResult.Error(FormatUnknownSettingError(name))", StringComparison.Ordinal)
+            && setCommandSource.Contains("TextCommandResult.Error(FormatRefusedSettingError(refused, about))", StringComparison.Ordinal),
+            ".dlset handler routes unknown-setting and refused-value errors through its VTML-escaping formatters");
+        string modSystemSource = File.ReadAllText(Path.Combine(src, "VintageHorizonsModSystem.cs"));
+        c.True(modSystemSource.Contains("no tab called '\" + EscapeChatVtml(name)", StringComparison.Ordinal)
+            && modSystemSource.Contains("no block called '{EscapeChatVtml(code)}'", StringComparison.Ordinal),
+            ".dlconfig and .dltint escape echoed user arguments before returning chat errors");
+
+        string[] dynamicReplies =
+        [
+            "[Landscapes] wrote 65 settings to client-main.log. Use .dlset [name] to inspect one, or .dlset [name] [value] to change it.",
+            VintageHorizonsModSystem.FormatUnknownSettingError("<name>"),
+            VintageHorizonsModSystem.FormatUnknownSettingError("&lt;foo>"),
+            VintageHorizonsModSystem.FormatRefusedSettingError("expected <0-1> or > 0", "Far Clouds (clouds): on/off"),
+            "[Landscapes] Balanced preset chosen. Change it any time in Settings &gt; Landscapes or with .dlconfig.",
+            "The look, also on Developer &gt; Clouds: shadowdepth 0-1",
+        ];
+        var dynamicErrors = new List<string>();
+        foreach (string reply in dynamicReplies)
+        {
+            if (CheckVtmlInChatWrapper(reply) is { } err)
+                dynamicErrors.Add($"{err} ({reply})");
+        }
+        c.SeqEq(Array.Empty<string>(), dynamicErrors,
+            "production .dlset error formatters and escaped chat replies tokenize cleanly as VTML");
+        c.True(CheckVtmlInChatWrapper("use .dlset <name> <value>") != null,
+            "the VTML tokenizer guard rejects unclosed angle-bracket placeholders");
+        c.True(CheckVtmlInChatWrapper("Settings > Landscapes") != null,
+            "the VTML tokenizer guard rejects bare closing angle brackets");
+        var splitSample = ExtractAssembledCSharpStrings("string s = \"<font>Settings\" + \" Landscapes</font>\";");
+        c.True(splitSample.Count == 1 && CheckVtmlInChatWrapper(splitSample[0].Text) == null,
+            "the VTML guard joins split string concatenations before tokenizing");
+        var groupedSample = ExtractAssembledCSharpStrings("string s = (\"<font>Settings\" + \" Landscapes\") + \"</font>\";");
+        c.True(groupedSample.Count == 1 && CheckVtmlInChatWrapper(groupedSample[0].Text) == null,
+            "the VTML guard joins parenthesized string concatenations before tokenizing");
+    }
+
+    static List<(int Line, string Text, bool IsLogOrSql)> ExtractAssembledCSharpStrings(string src)
+    {
+        var results = new List<(int Line, string Text, bool IsLogOrSql)>();
+        int line = 1;
+        int i = 0;
+        while (i < src.Length)
+        {
+            char ch = src[i];
+            if (ch == '\n') { line++; i++; continue; }
+            if (ch == '/' && i + 1 < src.Length && src[i + 1] == '/')
+            {
+                while (i < src.Length && src[i] != '\n') i++;
+                continue;
+            }
+            if (ch == '/' && i + 1 < src.Length && src[i + 1] == '*')
+            {
+                i += 2;
+                while (i + 1 < src.Length && !(src[i] == '*' && src[i + 1] == '/'))
+                {
+                    if (src[i] == '\n') line++;
+                    i++;
+                }
+                i = Math.Min(src.Length, i + 2);
+                continue;
+            }
+            if (ch == '\'')
+            {
+                i++;
+                while (i < src.Length)
+                {
+                    if (src[i] == '\\') { i += 2; continue; }
+                    if (src[i] == '\n') line++;
+                    if (src[i] == '\'') { i++; break; }
+                    i++;
+                }
+                continue;
+            }
+            if (ch != '"') { i++; continue; }
+
+            int startLine = line;
+            bool isLogOrSql = PrecedingCallIsLogOrSql(src, i);
+            var combined = new System.Text.StringBuilder();
+            while (true)
+            {
+                string part = ReadCSharpStringLiteral(src, ref i, ref line);
+                combined.Append(part);
+                int j = i;
+                int tempLine = line;
+                SkipWhitespaceAndComments(src, ref j, ref tempLine);
+                // Allow closing parentheses wrapping a grouped concatenation like ("a" + "b") + "c".
+                while (j < src.Length && src[j] == ')')
+                {
+                    j++;
+                    SkipWhitespaceAndComments(src, ref j, ref tempLine);
+                }
+                if (j < src.Length && src[j] == '+')
+                {
+                    j++;
+                    SkipWhitespaceAndComments(src, ref j, ref tempLine);
+                    while (j < src.Length && src[j] == '(')
+                    {
+                        j++;
+                        SkipWhitespaceAndComments(src, ref j, ref tempLine);
+                    }
+                    // Allow $"...", @"...", $@"...", @$"..."
+                    int k = j;
+                    if (k < src.Length && (src[k] == '$' || src[k] == '@')) k++;
+                    if (k < src.Length && (src[k] == '$' || src[k] == '@') && src[k] != src[j]) k++;
+                    if (k < src.Length && src[k] == '"')
+                    {
+                        i = k;
+                        line = tempLine;
+                        continue;
+                    }
+                }
+                break;
+            }
+            results.Add((startLine, combined.ToString(), isLogOrSql));
+        }
+        return results;
+    }
+
+    static bool PrecedingCallIsLogOrSql(string src, int quoteIndex)
+    {
+        int start = Math.Max(0, quoteIndex - 160);
+        string prefix = src.Substring(start, quoteIndex - start);
+        int stmtBoundary = Math.Max(prefix.LastIndexOf(';'), prefix.LastIndexOf('{'));
+        if (stmtBoundary >= 0) prefix = prefix.Substring(stmtBoundary + 1);
+        return prefix.Contains("Logger.", StringComparison.Ordinal)
+            || prefix.Contains("CommandText", StringComparison.Ordinal)
+            || prefix.Contains("LogImpl", StringComparison.Ordinal)
+            || prefix.Contains("Console.Write", StringComparison.Ordinal)
+            || prefix.EndsWith(".Replace(", StringComparison.Ordinal);
+    }
+
+    static void SkipWhitespaceAndComments(string src, ref int i, ref int line)
+    {
+        while (i < src.Length)
+        {
+            char ch = src[i];
+            if (ch == '\n') { line++; i++; }
+            else if (char.IsWhiteSpace(ch)) { i++; }
+            else if (ch == '/' && i + 1 < src.Length && src[i + 1] == '/')
+            {
+                while (i < src.Length && src[i] != '\n') i++;
+            }
+            else if (ch == '/' && i + 1 < src.Length && src[i + 1] == '*')
+            {
+                i += 2;
+                while (i + 1 < src.Length && !(src[i] == '*' && src[i + 1] == '/'))
+                {
+                    if (src[i] == '\n') line++;
+                    i++;
+                }
+                i = Math.Min(src.Length, i + 2);
+            }
+            else break;
+        }
+    }
+
+    static string ReadCSharpStringLiteral(string src, ref int i, ref int line)
+    {
+        bool interp = (i > 0 && src[i - 1] == '$')
+            || (i > 1 && src[i - 1] == '@' && src[i - 2] == '$');
+        bool verbatim = (i > 0 && src[i - 1] == '@')
+            || (i > 1 && src[i - 1] == '$' && src[i - 2] == '@');
+        // Handle raw string literals ("""...""") by skipping safely.
+        if (!verbatim && i + 2 < src.Length && src[i + 1] == '"' && src[i + 2] == '"')
+        {
+            int quotes = 0;
+            while (i < src.Length && src[i] == '"') { quotes++; i++; }
+            int closeRun = 0;
+            while (i < src.Length)
+            {
+                if (src[i] == '\n') line++;
+                if (src[i] == '"') { closeRun++; if (closeRun == quotes) { i++; break; } }
+                else closeRun = 0;
+                i++;
+            }
+            return "";
+        }
+        var sb = new System.Text.StringBuilder();
+        int braceDepth = 0;
+        bool inInnerString = false;
+        bool innerEscaped = false;
+        i++; // skip opening quote
+        for (; i < src.Length; i++)
+        {
+            char ch = src[i];
+            if (ch == '\n') line++;
+            if (interp && braceDepth > 0)
+            {
+                if (inInnerString)
+                {
+                    if (innerEscaped) innerEscaped = false;
+                    else if (ch == '\\') innerEscaped = true;
+                    else if (ch == '"') inInnerString = false;
+                }
+                else if (ch == '"') inInnerString = true;
+                else if (ch == '{') braceDepth++;
+                else if (ch == '}') braceDepth--;
+                continue;
+            }
+            if (verbatim)
+            {
+                if (ch == '"')
+                {
+                    if (i + 1 < src.Length && src[i + 1] == '"') { sb.Append('"'); i++; continue; }
+                    i++;
+                    break;
+                }
+                if (interp && ch == '{')
+                {
+                    if (i + 1 < src.Length && src[i + 1] == '{') { sb.Append('{'); i++; continue; }
+                    braceDepth = 1;
+                    continue;
+                }
+                sb.Append(ch);
+            }
+            else
+            {
+                if (ch == '\\' && i + 1 < src.Length)
+                {
+                    char next = src[++i];
+                    if (next == '\n') line++;
+                    sb.Append(next == 'n' ? '\n' : next);
+                    continue;
+                }
+                if (ch == '"') { i++; break; }
+                if (interp && ch == '{')
+                {
+                    if (i + 1 < src.Length && src[i + 1] == '{') { sb.Append('{'); i++; continue; }
+                    braceDepth = 1;
+                    continue;
+                }
+                sb.Append(ch);
+            }
+        }
+        return sb.ToString();
+    }
+
+    static string? CheckVtmlInChatWrapper(string text)
+    {
+        var logger = new VtmlCaptureLogger();
+        Vintagestory.API.Common.VtmlParser.Tokenize(logger, "<font>" + text + "</font>");
+        return logger.FirstError;
+    }
+
+    sealed class VtmlCaptureLogger : Vintagestory.API.Common.LoggerBase
+    {
+        public string? FirstError { get; private set; }
+        protected override void LogImpl(Vintagestory.API.Common.EnumLogType logType, string message, params object[] args)
+        {
+            if (FirstError == null && (logType == Vintagestory.API.Common.EnumLogType.Error
+                || logType == Vintagestory.API.Common.EnumLogType.Warning
+                || logType == Vintagestory.API.Common.EnumLogType.Fatal))
+            {
+                FirstError = args.Length > 0 ? string.Format(message, args) : message;
+            }
+        }
     }
 
     static void ConfigDialogWiring(Check c)
@@ -3067,11 +3365,11 @@ public static class StaticAssetChecks
             && !water.Contains("ownDepth = linearDepth(", StringComparison.Ordinal),
             "shore foam takes its planes under its own names and leaves the accepted murk's alone");
         c.True(rend.Contains("float waterShoreFoam = 1f;", StringComparison.Ordinal)
-            && mod.Contains("shore <0-2>", StringComparison.Ordinal),
+            && mod.Contains("shore [0-2]", StringComparison.Ordinal),
             "vanilla's own strength is the default and a live switch compares it");
         c.True(rend.Contains("set => waterFoam = Math.Clamp(value, 0f, 2f);",
                 StringComparison.Ordinal)
-            && mod.Contains("foam <0-2>", StringComparison.Ordinal),
+            && mod.Contains("foam [0-2]", StringComparison.Ordinal),
             "the live foam diagnostic can amplify the vanilla term beyond its literal strength");
         c.True(water.Contains("uniform float waterMaxAlpha;", StringComparison.Ordinal)
             && water.Contains("0.8 * waterFresnelValue, 0.0, max(0.0, waterMaxAlpha)",

@@ -41,8 +41,8 @@ public partial class VintageHorizonsModSystem
     {
         capi.ChatCommands.Create("dlset")
             .WithDescription("Change any settings-window row by name, as the window's Save does. "
-                + "No argument lists every setting and its value (also written to the client log); "
-                + "a name alone shows that one. Names are the window's titles with dashes, "
+                + "No argument writes every setting and its value to client-main.log; "
+                + "a name alone shows that one in chat. Names are the window's titles with dashes, "
                 + "such as plant-textures or far-biome-colors.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("setting"),
                       capi.ChatCommands.Parsers.OptionalAll("value"))
@@ -54,11 +54,13 @@ public partial class VintageHorizonsModSystem
                 SettingRow[] rows = settingRows ??= BuildSettingRows();
                 if (args.Parsers[0].IsMissing)
                 {
-                    var list = new StringBuilder("[Landscapes] settings (.dlset <name> <value>):");
+                    var list = new StringBuilder("[Landscapes] settings (.dlset [name] [value]):");
                     foreach (SettingRow row in rows)
                         list.Append("\n  ").Append(row.Key).Append(" = ").Append(row.Read());
                     capi.Logger.Notification(list.ToString());
-                    return TextCommandResult.Success(list.ToString());
+                    return TextCommandResult.Success(
+                        $"[Landscapes] wrote {rows.Length} settings to client-main.log. "
+                        + "Use .dlset [name] to inspect one, or .dlset [name] [value] to change it.");
                 }
 
                 string name = ((string)args[0]).Trim().ToLowerInvariant();
@@ -68,23 +70,32 @@ public partial class VintageHorizonsModSystem
                     if (row.Key == name || SettingSlug(row.Title) == name) { found = row; break; }
                 }
                 if (found is not { } setting)
-                    return TextCommandResult.Error($"[Landscapes] no setting called '{name}'. "
-                        + ".dlset with nothing lists them.");
+                    return TextCommandResult.Error(FormatUnknownSettingError(name));
 
                 string about = $"{setting.Title} ({setting.Key}): {setting.Values}"
                     + (setting.Saved ? "" : ", this session only");
                 if (args.Parsers[1].IsMissing || string.IsNullOrWhiteSpace((string)args[1]))
-                    return TextCommandResult.Success($"[Landscapes] {about}. Now {setting.Read()}.");
+                    return TextCommandResult.Success($"[Landscapes] {about}. Now {EscapeChatVtml(setting.Read())}.");
 
                 if (setting.Apply(((string)args[1]).Trim()) is { } refused)
-                    return TextCommandResult.Error($"[Landscapes] {refused}. {about}.");
+                    return TextCommandResult.Error(FormatRefusedSettingError(refused, about));
 
                 string reply = $"[Landscapes] {setting.Title} set to {setting.Read()}"
                     + (setting.Saved ? " (saved)." : " (this session only).");
                 capi.Logger.Notification(reply);
-                return TextCommandResult.Success(reply);
+                return TextCommandResult.Success(EscapeChatVtml(reply));
             });
     }
+
+    internal static string EscapeChatVtml(string text) =>
+        text.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
+
+    internal static string FormatUnknownSettingError(string name) =>
+        $"[Landscapes] no setting called '{EscapeChatVtml(name)}'. "
+        + ".dlset with nothing writes the full list to client-main.log.";
+
+    internal static string FormatRefusedSettingError(string refused, string about) =>
+        $"[Landscapes] {EscapeChatVtml(refused)}. {about}.";
 
     /// <summary>A window title as a command name: "Far Biome Colors" is far-biome-colors.</summary>
     static string SettingSlug(string title)

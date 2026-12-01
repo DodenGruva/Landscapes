@@ -656,7 +656,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         "Every plant feature at once: leaf shapes, crops, reeds, ferns, vines, flowers, bushes, fruit "
         + "trees and forage markers. Off draws leaves as cubes, crops, reeds and ferns as flat patches "
         + "of color, bushes in plain color, and every fruit tree in plain leaf color. Each feature has "
-        + "its own switch under Developer > Plants, which keep their positions.";
+        + "its own switch under Developer &gt; Plants, which keep their positions.";
 
     const string LeafShapeTip =
         "What leaves are drawn as, out to the end of the nearest detail level; past that they are "
@@ -1106,7 +1106,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
 
     const string ShadowsTip =
         "Hills, mountains and forests cast shadows across distant land, and the seam fog in them. "
-        + "Developer > Shadows sets how dark they are, how much small hills and trees add, and how much "
+        + "Developer &gt; Shadows sets how dark they are, how much small hills and trees add, and how much "
         + "top-to-side block contrast stays visible inside shadows. Off, no shadow maps are built.";
 
     /// <summary>Clouds on General: Far Clouds itself, the same setting as Developer > Clouds' switch.</summary>

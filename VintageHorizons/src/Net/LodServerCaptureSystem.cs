@@ -559,7 +559,7 @@ public class LodServerCaptureSystem : ModSystem
             worldGenAuthority.Release(EnumWorldGenAuthority.TransientGeneration);
             return TextCommandResult.Error(
                 "[Landscapes] Give both coordinates or neither: /dlgen start "
-                + $"{radius} <x> <z>. With neither, the run centres on you.");
+                + $"{radius} [x] [z]. With neither, the run centres on you.");
         }
 
         bool fromSpawn = centre == LodPlayerPregen.EnumCentre.Spawn;

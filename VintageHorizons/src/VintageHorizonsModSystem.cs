@@ -912,7 +912,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         ApplyPresetWeather(preset);
         Mod.Logger.Notification("[Landscapes] First-run preset: {0}.", preset.Name);
         capi.ShowChatMessage("[Landscapes] " + preset.Name
-            + " preset chosen. Change it any time in Settings > Landscapes or with .dlconfig.");
+            + " preset chosen. Change it any time in Settings &gt; Landscapes or with .dlconfig.");
     }
 
     /// <summary>
@@ -4508,7 +4508,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 {
                     string name = (string)args[0];
                     if (VintageHorizonsConfigDialog.TabNamed(name) is not int tab)
-                        return TextCommandResult.Error("[Landscapes] no tab called '" + name
+                        return TextCommandResult.Error("[Landscapes] no tab called '" + EscapeChatVtml(name)
                             + "': use general, generate, developer or plants.");
                     if (!configDialog!.ShowTab(tab))
                         return TextCommandResult.Error(
@@ -4780,7 +4780,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                     Block? named = capi.World.GetBlock(new AssetLocation(code));
                     if (named == null || named.BlockId <= 0)
                         return TextCommandResult.Error(
-                            $"[Landscapes] no block called '{code}'. Give a full code such as "
+                            $"[Landscapes] no block called '{EscapeChatVtml(code)}'. Give a full code such as "
                             + "soil-medium-normal, or leave it off and aim at one.");
                     // The named block is described where the player is standing: climate and
                     // season are functions of position, so it has to be asked somewhere.
@@ -5187,7 +5187,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "terrain. No argument reports it. on | off | a reach in blocks ("
                 + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | shadows on|off | rain on|off | volume on|off | columns on|off (session diagnostic) | climate on|off | fill on|local|off "
                 + "(where the game has no weather: on follows the land's climate, local copies yours) | here (the rain where "
-                + "you stand, the game's against the far weather's; logged). Saved. The look, also on Developer > Clouds: "
+                + "you stand, the game's against the far weather's; logged). Saved. The look, also on Developer &gt; Clouds: "
                 + "shadowdepth 0-1 | seamfade 0-1 | raintone 0-1.5 | raindensity 0-4 | rainclouds 0-1 (storm cloud strength) "
                 + "| stormcoverage 0-1 | stormthickness 0-1 | stormdarkening 0-1 | terrainshadows 0-1 "
                 + "(land and forests shading distant ground; 0 off) | smallshadows 0-1 (small hills and trees within level 0, "
@@ -5199,7 +5199,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "distant ground under it; 0 off) | snowground 0-1 (snow lightens it) | hailground 0-1 (hail lightens "
                 + "it, a little blue) | lightning on|off|test (flashes rolling through storm clouds; test lights one "
                 + "ahead whatever the weather) | lightningrate 0-4 | lightningbrightness 0-3 | lightningsize 0.25-3 | lightningbolts 0-1 (share of distant strokes that end in a bolt) | groundglow 0-6 (ground lit under a flash) | glowarea 0.25-10 (how far that light spreads under a cloud flash) | boltglowarea 0.25-10 (under a bolt) | thunder 0-2 (thunder volume; 0 silent) | skyglow 0-3 (the whole dark scene lit faintly by a flash) "
-                + "| lightningtest 1 (a test stroke in the cloud only) | lightningtest 2 (with its bolt) | lightningtest <blocks> (with its bolt, that far ahead).")
+                + "| lightningtest 1 (a test stroke in the cloud only) | lightningtest 2 (with its bolt) | lightningtest [blocks] (with its bolt, that far ahead).")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("value"),
                       capi.ChatCommands.Parsers.OptionalWord("fill"))
             .HandleWith(args =>
@@ -5424,7 +5424,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                     reach = FarClouds.ClampReach(blocks);
                 else
                     return TextCommandResult.Success(
-                        "[Landscapes] use .dlclouds on, .dlclouds off, .dlclouds <blocks>, .dlclouds shadows on|off or .dlclouds fill on|local|off.");
+                        "[Landscapes] use .dlclouds on, .dlclouds off, .dlclouds [blocks], .dlclouds shadows on|off or .dlclouds fill on|local|off.");
 
                 FarClouds.Apply(capi, on, reach);
                 config.FarClouds = FarClouds.Enabled;
@@ -5974,9 +5974,9 @@ public partial class VintageHorizonsModSystem : ModSystem
 
         capi.ChatCommands.Create("dlwater")
             .WithDescription("How distant water meets the game's own. No argument reports the settings. "
-                + "off | a number of chunks | edge <chunks> | fresnel on|off | glint <0-1> | "
-                + "foam <0-2> | shore <0-2>|paint | depth on|off | alpha <0.05-2> | clarity <blocks> | "
-                + "wave <blocks> | walls on|off | murk on|off | surface on|off | coverage on|off | "
+                + "off | a number of chunks | edge [chunks] | fresnel on|off | glint [0-1] | "
+                + "foam [0-2] | shore [0-2]|paint | depth on|off | alpha [0.05-2] | clarity [blocks] | "
+                + "wave [blocks] | walls on|off | murk on|off | surface on|off | coverage on|off | "
                 + "texture on|off | pipeline oit|opaque | majority on|off | "
                 + "junction on|off | log | capture.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("part"),
@@ -6002,7 +6002,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                             + renderer.DescribeWaterAbsorption());
                         return TextCommandResult.Success(
                             $"[Landscapes] {DescribeWater(renderer)}. Use: .dlwater off |"
-                            + " a number of CHUNKS | edge <chunks> | fresnel on/off |"
+                            + " a number of CHUNKS | edge [chunks] | fresnel on/off |"
                             + " glint 0-1 | foam 0-2 | murk on/off."
                             + " Distant water hands over to the game's water at the game's own"
                             + " chunk edges and nowhere else - there is no radius any more, in"
@@ -6316,8 +6316,8 @@ public partial class VintageHorizonsModSystem : ModSystem
                         {
                             return TextCommandResult.Error(
                                 "[Landscapes] use: .dlwater off | a number of chunks | "
-                                + "edge <chunks> | fresnel on/off | glint 0-1 | foam 0-2 | "
-                                + "depth on/off | alpha 0.05-2 | clarity <blocks> | wave <blocks> | "
+                                + "edge [chunks] | fresnel on/off | glint 0-1 | foam 0-2 | "
+                                + "depth on/off | alpha 0.05-2 | clarity [blocks] | wave [blocks] | "
                                 + "walls on/off");
                         }
 
@@ -6628,8 +6628,8 @@ public partial class VintageHorizonsModSystem : ModSystem
         capi.ChatCommands.Create("dldetail")
             .WithDescription("LOD thresholds. auto (the default) chooses them from your field of view "
                 + "and render resolution so every level hands over at the same size on screen; "
-                + "<blocks> sets a fixed doubling sequence from that distance and switches automatic "
-                + "off; manual goes back to your own distances; target <pixels> sets the on-screen "
+                + "[blocks] sets a fixed doubling sequence from that distance and switches automatic "
+                + "off; manual goes back to your own distances; target [pixels] sets the on-screen "
                 + "size automatic mode aims for. Saved; automatic is also a switch in .dlconfig.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("mode"),
                       capi.ChatCommands.Parsers.OptionalWord("value"))
@@ -6690,7 +6690,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 }
                 else
                 {
-                    reply = "[Landscapes] .dldetail auto | manual | target <pixels> | <blocks>. "
+                    reply = "[Landscapes] .dldetail auto | manual | target [pixels] | [blocks]. "
                         + DescribeLodThresholds();
                 }
                 capi.Logger.Notification(reply);
@@ -6699,8 +6699,8 @@ public partial class VintageHorizonsModSystem : ModSystem
 
         capi.ChatCommands.Create("dltaa")
             .WithDescription("Distant anti-aliasing: blends distant cached terrain over several frames "
-                + "so it stops shimmering as you move. on | off | show | reach <1-32> | "
-                + "nudge <0-1> | sharpen <0-1> | blend <0-0.97> | still <0-0.99> | clip <0.5-4> | "
+                + "so it stops shimmering as you move. on | off | show | reach [1-32] | "
+                + "nudge [0-1] | sharpen [0-1] | blend [0-0.97] | still [0-0.99] | clip [0.5-4] | "
                 + "reset. reach is the on-screen block width, in pixels, where it begins (larger "
                 + "reaches closer); nudge is how far terrain is moved each frame (lower is crisper "
                 + "but shimmers more); sharpen restores contrast on the way to the screen; blend "
