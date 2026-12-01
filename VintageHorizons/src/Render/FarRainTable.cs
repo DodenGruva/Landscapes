@@ -85,8 +85,12 @@ internal sealed class FarRainTable
         internal readonly WeatherRevision Weather;
         internal readonly int RainyTiles;
         internal readonly int PrecipitatingTiles;
+        internal readonly int PrecipitatingGroups;
+        internal readonly int TotalGroups;
         internal readonly double BuildMs;
         internal ReadOnlySpan<byte> Texels => texels;
+
+        internal const int GroupTiles = 8;
 
         internal Result(Grid grid, long epoch, long sampledMs, double days, WeatherRevision weather,
             Cell[] cells, byte[] texels, int rainyTiles, int precipitatingTiles, long started)
@@ -100,13 +104,35 @@ internal sealed class FarRainTable
             this.texels = texels;
             RainyTiles = rainyTiles;
             PrecipitatingTiles = precipitatingTiles;
+            int width = grid.Width;
+            int groupWidth = (width + GroupTiles - 1) / GroupTiles;
+            TotalGroups = groupWidth * groupWidth;
+            int wetGroups = 0;
             precipitationCells = precipitatingTiles == 0 ? [] : new ulong[(cells.Length + 63) / 64];
-            if (precipitatingTiles != 0)
+            if (precipitatingTiles != 0 && width > 0)
             {
+                int groupWords = (TotalGroups + 63) / 64;
+                Span<ulong> seenGroups = groupWords <= 64
+                    ? stackalloc ulong[groupWords]
+                    : new ulong[groupWords];
+                seenGroups.Clear();
                 for (int i = 0; i < cells.Length; i++)
-                    if (texels[2 * i + 1] != (byte)PrecipitationCode.Dry)
-                        precipitationCells[i >> 6] |= 1UL << (i & 63);
+                {
+                    if (texels[2 * i + 1] == (byte)PrecipitationCode.Dry) continue;
+                    precipitationCells[i >> 6] |= 1UL << (i & 63);
+                    int gx = (i % width) / GroupTiles;
+                    int gz = (i / width) / GroupTiles;
+                    int g = gz * groupWidth + gx;
+                    ulong bit = 1UL << (g & 63);
+                    ref ulong word = ref seenGroups[g >> 6];
+                    if ((word & bit) == 0)
+                    {
+                        word |= bit;
+                        wetGroups++;
+                    }
+                }
             }
+            PrecipitatingGroups = wetGroups;
             BuildMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
         }
 

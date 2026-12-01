@@ -244,6 +244,7 @@ public partial class VintageHorizonsModSystem
         Entry(lines, ".dlclouds rain", renderer.RainShaftsEnabled);
         Entry(lines, "Rain reach", renderer.RainReachBlocks + " blocks");
         Entry(lines, ".dlclouds volume", renderer.OrderedWeatherEnabled);
+        Entry(lines, ".dlclouds groupskip", renderer.WeatherGroupSkip.ToString().ToLowerInvariant());
         Entry(lines, ".dlclouds columns", renderer.RainColumnsEnabled);
         Entry(lines, ".dlclouds vanillashadows", renderer.VanillaTerrainShadowsEnabled);
         Entry(lines, ".dlclouds shadowsplit", renderer.ShadowSplitDebug);

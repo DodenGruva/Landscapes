@@ -526,13 +526,38 @@ void traceVolume(vec4 viewEnd)
     GridWalk clouds = startGrid(ray.xz, cloudOrigin, cloudTileBlocks, cloudSize, from, to);
 #if USEOIT > 0 && VH_WEATHER_GROUPS > 0
     ivec2 lastGroup = ivec2(-1);
+    ivec2 weatherGroupSize = textureSize(weatherGroups, 0);
+#if VH_CLOUDS_ONLY == 0
+    float groupSkipFlushAt = -1.0;
+    float groupSkipNoSkipUntil = -1.0;
 #endif
+#endif
+#if USEOIT > 0 && VH_WEATHER_GROUPS > 0
+    int maxSegments = cloudSize.x + cloudSize.y + weatherGroupSize.x + weatherGroupSize.y + 8;
+#else
     int maxSegments = cloudSize.x + cloudSize.y + 4;
+#endif
     for (int i = 0; i < maxSegments && from < to; i++)
     {
 #if USEOIT > 0 && VH_WEATHER_GROUPS > 0
+#if VH_CLOUDS_ONLY == 0
+        if (groupSkipFlushAt >= 0.0 && from >= groupSkipFlushAt - 1e-4)
+        {
+            if (pendingFrom >= 0.0)
+            {
+                marchFallSpan(outVolume, pendingFrom, pendingTo, ray, invRainSpan, cloudSize, ground, localInterval);
+                pendingFrom = -1.0;
+                if (outVolume.a >= 0.995) break;
+            }
+            groupSkipFlushAt = -1.0;
+            lastGroup = ivec2(-1);
+        }
+        bool allowGroupSkip = groupSkipFlushAt < 0.0 && from >= groupSkipNoSkipUntil - 1e-4;
+#else
+        bool allowGroupSkip = true;
+#endif
         ivec2 group = clouds.cell / 8;
-        if (any(notEqual(group, lastGroup)))
+        if (allowGroupSkip && any(notEqual(group, lastGroup)))
         {
             lastGroup = group;
             vec4 localBounds = texelFetch(weatherGroups, group, 0);
@@ -554,14 +579,103 @@ void traceVolume(vec4 viewEnd)
 #endif
             if (emptyGroup && exitGroup > from)
             {
-                from = exitGroup;
+                // Coalesce consecutive empty 8x8 groups into one dry span [from, emptyRunEnd].
+                float emptyRunEnd = exitGroup;
+                if (emptyRunEnd < to)
+                {
+                    GridWalk gWalk = startGrid(ray.xz, cloudOrigin, 8.0 * cloudTileBlocks,
+                        weatherGroupSize, emptyRunEnd, to);
+                    int maxEmpty = weatherGroupSize.x + weatherGroupSize.y + 4;
+                    for (int eg = 0; eg < maxEmpty && emptyRunEnd < to; eg++)
+                    {
+                        float gEnd = min(to, min(gWalk.nextEdge.x, gWalk.nextEdge.y));
+                        if (gEnd > emptyRunEnd)
+                        {
+                            vec4 gb = texelFetch(weatherGroups, gWalk.cell, 0);
+                            float gc0 = emptyRunEnd, gc1 = gEnd;
+                            bool gCloud = gb.y > gb.x
+                                && clipAxis(ray.y, cloudLevel + gb.x * cloudTileBlocks - cameraY,
+                                    cloudLevel + gb.y * cloudTileBlocks - cameraY, gc0, gc1);
+                            bool gEmpty = !gCloud;
+#if VH_CLOUDS_ONLY == 0
+                            float gp0 = max(emptyRunEnd, fallFrom), gp1 = min(gEnd, fallTo);
+                            bool gRain = crossesFall && gb.w > 0.0 && gp1 > gp0
+                                && clipAxis(ray.y, -cameraY, cloudLevel + gb.z * cloudTileBlocks - cameraY, gp0, gp1);
+                            gEmpty = gEmpty && !gRain;
+#endif
+                            if (!gEmpty) break;
+                            emptyRunEnd = gEnd;
+                        }
+                        if (gEnd >= to) break;
+                        advanceGrid(gWalk, gEnd);
+                        if (!insideGrid(gWalk, weatherGroupSize)) break;
+                    }
+                }
+#if VH_CLOUDS_ONLY == 0
+                if (pendingFrom >= 0.0)
+                {
+                    if (pendingTo >= from - 0.01)
+                    {
+                        float kHi = max(0.0, ceil((-18.0 + sqrt(324.0 + 2.6 * pendingTo)) / 1.3));
+                        float latticeEnd = min(fallTo, 18.0 * kHi + 0.65 * kHi * kHi);
+                        if (latticeEnd >= emptyRunEnd && emptyRunEnd < fallTo)
+                        {
+                            // Short empty corner clip inside one lattice step: keep pendingFrom open
+                            // and walk real cells through emptyRunEnd without splitting the step.
+                            groupSkipNoSkipUntil = emptyRunEnd;
+                        }
+                        else if (latticeEnd > from + 0.01)
+                        {
+                            // Walk real cells up to latticeEnd so per-cell cloud.b clipping matches direct walk.
+                            groupSkipFlushAt = latticeEnd;
+                        }
+                    }
+                    if (groupSkipFlushAt < 0.0 && groupSkipNoSkipUntil < emptyRunEnd - 1e-4)
+                    {
+                        marchFallSpan(outVolume, pendingFrom, pendingTo, ray, invRainSpan, cloudSize, ground, localInterval);
+                        pendingFrom = -1.0;
+                        if (outVolume.a >= 0.995) break;
+                    }
+                }
+                if (groupSkipFlushAt < 0.0 && groupSkipNoSkipUntil < emptyRunEnd - 1e-4)
+                {
+                    float jumpTarget = emptyRunEnd;
+                    if (crossesFall && emptyRunEnd < min(to, fallTo))
+                    {
+                        // Stop at the start of the lattice step straddling emptyRunEnd so real cells
+                        // in [tEdge, emptyRunEnd] supply exact per-cell cloud.b clipping before wet cells.
+                        float kLo = max(0.0, floor((-18.0 + sqrt(324.0 + 2.6 * emptyRunEnd)) / 1.3));
+                        float tEdge = max(max(from, fallFrom), 18.0 * kLo + 0.65 * kLo * kLo);
+                        if (tEdge < emptyRunEnd)
+                        {
+                            jumpTarget = tEdge;
+                            groupSkipNoSkipUntil = emptyRunEnd;
+                        }
+                    }
+                    if (jumpTarget > from + 1e-4)
+                    {
+                        from = jumpTarget;
+                        if (from >= to) break;
+                        clouds = startGrid(ray.xz, cloudOrigin, cloudTileBlocks, cloudSize, from, to);
+                        lastGroup = ivec2(-1);
+                        continue;
+                    }
+                }
+#else
+                from = emptyRunEnd;
                 if (from >= to) break;
                 clouds = startGrid(ray.xz, cloudOrigin, cloudTileBlocks, cloudSize, from, to);
+                lastGroup = ivec2(-1);
                 continue;
+#endif
             }
         }
 #endif
         float end = min(to, min(clouds.nextEdge.x, clouds.nextEdge.y));
+#if USEOIT > 0 && VH_WEATHER_GROUPS > 0 && VH_CLOUDS_ONLY == 0
+        if (groupSkipFlushAt >= 0.0 && end > groupSkipFlushAt)
+            end = groupSkipFlushAt;
+#endif
         if (end > from)
         {
             vec4 cloud = texelFetch(cloudMap, clouds.cell, 0);

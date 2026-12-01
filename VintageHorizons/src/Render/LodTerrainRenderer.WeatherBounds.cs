@@ -7,6 +7,13 @@ namespace VintageHorizons;
 
 public partial class LodTerrainRenderer
 {
+    public enum WeatherGroupSkipMode
+    {
+        Auto,
+        On,
+        Off
+    }
+
     const int WeatherGroupSize = 8;
     const int WeatherGroupsUnit = 10, WeatherBoundsUnit = 11;
     IShaderProgram? weatherBoundsProgram;
@@ -15,15 +22,29 @@ public partial class LodTerrainRenderer
     int weatherBoundsCloudMap, weatherBoundsCloudWidth;
     long weatherBoundsFrame = -2;
 
+    /// <summary>Live A/B control for ordered-weather 8x8 empty-group skipping (<c>.dlclouds groupskip</c>).</summary>
+    public WeatherGroupSkipMode WeatherGroupSkip { get; set; } = WeatherGroupSkipMode.Auto;
+
     bool CloudShadowBoundsReady => HasCloudShadowBounds(cloudShadow, CloudShadowSourceFrame);
 
     bool HasCloudShadowBounds(FarCloudShadows.Frame source, long sourceFrame) => weatherBoundsTexture != 0
         && weatherBoundsCloudMap == source.TextureId && weatherBoundsCloudWidth == source.Width
         && weatherBoundsFrame == sourceFrame;
 
-    // In broad storms the global height bounds help, but checking each group can cost more than it saves.
-    static bool ShouldUseWeatherGroupSkipping(FarRainTable.Result? field) =>
-        field == null || field.PrecipitatingTiles * 4 <= field.Grid.Width * field.Grid.Width;
+    // Decides whether ordered precipitation skips dry 8x8 groups. Clouds-only (field == null)
+    // always binds weatherGroups because lodprecipitationclouds.fsh declares VH_WEATHER_GROUPS 1.
+    // Auto retains the established <= 25% wet-tile rule until paired live GPU on/off A/B captures
+    // calibrate a broader cutoff; On/Off force the switch for A/B measurement.
+    internal static bool ResolveWeatherGroupSkipping(
+        WeatherGroupSkipMode mode,
+        FarRainTable.Result? field)
+    {
+        if (field == null) return true;
+        if (mode == WeatherGroupSkipMode.On) return true;
+        if (mode == WeatherGroupSkipMode.Off) return false;
+        long totalTiles = (long)field.Grid.Width * field.Grid.Width;
+        return field.PrecipitatingTiles * 4L <= totalTiles;
+    }
 
     bool LoadWeatherBounds()
     {

@@ -390,17 +390,87 @@ public static class FarRainChecks
         c.True(traceStartIdx >= 0 && boundsFetchIdx > traceStartIdx && earlyGroundWalk < 0 && oitGroundWalkIdx > boundsFetchIdx,
             "OIT trace reads weatherBounds before initializing GroundWalk on fall-capable rays");
 
-        c.Eq("waiting", LodTerrainRenderer.FormatOrderedWeatherTelemetry(false, false, false, 0, 0, "waiting"),
+        c.Eq("waiting",
+            LodTerrainRenderer.FormatOrderedWeatherTelemetry(
+                false, false, false, 0, 0, 0, 0, LodTerrainRenderer.WeatherGroupSkipMode.Auto, "waiting"),
             "inactive weather telemetry reports fallback status");
-        c.Eq("clouds-only (no precipitation field, group-skip on)",
-            LodTerrainRenderer.FormatOrderedWeatherTelemetry(true, false, true, 0, 0, "waiting"),
-            "clouds-only telemetry reports no precipitation field and group-skip flag");
-        c.Eq("half-res clouds+precip (150/10000 tiles wet = 1.5%, group-skip on)",
-            LodTerrainRenderer.FormatOrderedWeatherTelemetry(true, true, true, 150, 10000, "waiting"),
-            "sparse wet telemetry reports wet tile share and group-skip on");
-        c.Eq("half-res clouds+precip (4000/10000 tiles wet = 40.0%, group-skip off)",
-            LodTerrainRenderer.FormatOrderedWeatherTelemetry(true, true, false, 4000, 10000, "waiting"),
-            "broad storm telemetry reports wet tile share and group-skip off");
+        c.Eq("clouds-only (no precipitation field, group-skip on [clouds-only], mode off)",
+            LodTerrainRenderer.FormatOrderedWeatherTelemetry(
+                true, false, true, 0, 0, 0, 0, LodTerrainRenderer.WeatherGroupSkipMode.Off, "waiting"),
+            "clouds-only telemetry notes clouds-only group-skip even when mode is off");
+        c.Eq("half-res clouds+precip (150/10000 tiles wet = 1.5%, 10/169 rain-table groups wet = 5.9%, group-skip on, mode auto)",
+            LodTerrainRenderer.FormatOrderedWeatherTelemetry(
+                true, true, true, 150, 10000, 10, 169, LodTerrainRenderer.WeatherGroupSkipMode.Auto, "waiting"),
+            "sparse wet telemetry reports tile share, rain-table group share, effective state and drawn mode");
+        c.Eq("half-res clouds+precip (4000/10000 tiles wet = 40.0%, 150/169 rain-table groups wet = 88.8%, group-skip off, mode auto)",
+            LodTerrainRenderer.FormatOrderedWeatherTelemetry(
+                true, true, false, 4000, 10000, 150, 169, LodTerrainRenderer.WeatherGroupSkipMode.Auto, "waiting"),
+            "broad storm telemetry reports tile share, rain-table group share, effective state and drawn mode");
+
+        // Wet-group counting: clustered vs scattered precipitation on a non-multiple-of-8 grid (17x17 => 3x3 = 9 groups).
+        var groupGrid = new FarRainTable.Grid(17, 0, 0);
+        int tileCount = groupGrid.Width * groupGrid.Width;
+        var emptyCells = new FarRainTable.Cell[tileCount];
+        var clusteredTexels = new byte[tileCount * 2];
+        for (int z = 0; z < 8; z++)
+            for (int x = 0; x < 8; x++)
+                clusteredTexels[(z * groupGrid.Width + x) * 2 + 1] = (byte)FarRainTable.PrecipitationCode.Rain;
+        var clustered = new FarRainTable.Result(groupGrid, 1, 0, 0, default, emptyCells, clusteredTexels, 64, 64, 0);
+        c.Eq(9, clustered.TotalGroups, "17x17 grid rounds up to 3x3 = 9 weather groups");
+        c.Eq(1, clustered.PrecipitatingGroups, "64 wet tiles inside one 8x8 block count as 1 rain-table group");
+
+        var scatteredTexels = new byte[tileCount * 2];
+        int scatteredWet = 0;
+        for (int gz = 0; gz < 3; gz++)
+            for (int gx = 0; gx < 3; gx++)
+            {
+                int idx = (gz * 8) * groupGrid.Width + (gx * 8);
+                scatteredTexels[idx * 2 + 1] = (byte)FarRainTable.PrecipitationCode.Snow;
+                scatteredWet++;
+            }
+        var scattered = new FarRainTable.Result(groupGrid, 1, 0, 0, default, emptyCells, scatteredTexels, 0, scatteredWet, 0);
+        c.Eq(9, scattered.PrecipitatingGroups, "9 tiles spread across all 3x3 blocks light up all 9 rain-table groups");
+
+        // Auto retains the established <= 25% wet-tile rule; On/Off force the switch; clouds-only stays on.
+        var broadGrid = new FarRainTable.Grid(20, 0, 0);
+        int broadTiles = broadGrid.Width * broadGrid.Width;
+        var broadCells = new FarRainTable.Cell[broadTiles];
+        var quarterTexels = new byte[broadTiles * 2];
+        for (int i = 0; i < 100; i++) quarterTexels[i * 2 + 1] = (byte)FarRainTable.PrecipitationCode.Rain;
+        var atCutoff = new FarRainTable.Result(broadGrid, 1, 0, 0, default, broadCells, quarterTexels, 100, 100, 0);
+        var overCutoffTexels = (byte[])quarterTexels.Clone();
+        overCutoffTexels[100 * 2 + 1] = (byte)FarRainTable.PrecipitationCode.Rain;
+        var overCutoff = new FarRainTable.Result(broadGrid, 1, 0, 0, default, broadCells, overCutoffTexels, 101, 101, 0);
+
+        c.True(LodTerrainRenderer.ResolveWeatherGroupSkipping(
+                LodTerrainRenderer.WeatherGroupSkipMode.Off, null),
+            "clouds-only (field == null) always keeps group-skip on");
+        c.True(LodTerrainRenderer.ResolveWeatherGroupSkipping(
+                LodTerrainRenderer.WeatherGroupSkipMode.Auto, atCutoff),
+            "mode Auto enables group-skip at exactly 25% wet tiles (100/400)");
+        c.False(LodTerrainRenderer.ResolveWeatherGroupSkipping(
+                LodTerrainRenderer.WeatherGroupSkipMode.Auto, overCutoff),
+            "mode Auto disables group-skip above 25% wet tiles (101/400)");
+        c.True(LodTerrainRenderer.ResolveWeatherGroupSkipping(
+                LodTerrainRenderer.WeatherGroupSkipMode.On, overCutoff),
+            "mode On forces group-skip above 25% wet tiles for live A/B measurement");
+        c.False(LodTerrainRenderer.ResolveWeatherGroupSkipping(
+                LodTerrainRenderer.WeatherGroupSkipMode.Off, atCutoff),
+            "mode Off forces direct path at or below 25% wet tiles for live A/B measurement");
+
+        // Chat replies separate requested mode from last rendered frame and escape dynamic failure text for VTML.
+        string rawError = "cloud map failed: <generic> & <unclosed";
+        string queryReply = VintageHorizonsModSystem.EscapeChatVtml(
+            VintageHorizonsModSystem.FormatGroupSkipQueryReply(LodTerrainRenderer.WeatherGroupSkipMode.On, rawError));
+        string setReply = VintageHorizonsModSystem.EscapeChatVtml(
+            VintageHorizonsModSystem.FormatGroupSkipSetReply(LodTerrainRenderer.WeatherGroupSkipMode.Off, rawError));
+        c.True(setReply.Contains("takes effect next frame", StringComparison.Ordinal)
+            && setReply.Contains("last rendered frame:", StringComparison.Ordinal),
+            "groupskip set reply distinguishes next-frame request from last rendered frame");
+        string? queryVtmlErr = StaticAssetChecks.CheckVtmlInChatWrapper(queryReply);
+        string? setVtmlErr = StaticAssetChecks.CheckVtmlInChatWrapper(setReply);
+        c.True(queryVtmlErr == null && setVtmlErr == null && !queryReply.Contains('<') && !setReply.Contains('<'),
+            "escaped groupskip replies tokenize cleanly in VTML even with angle brackets and ampersands in fallback status");
     }
 
     static void PrecipitationModes(Check c)

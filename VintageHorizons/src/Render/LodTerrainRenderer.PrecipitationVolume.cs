@@ -27,8 +27,11 @@ public partial class LodTerrainRenderer
     bool orderedWeatherActive;
     bool orderedWeatherHadField;
     bool orderedWeatherSkippedGroups;
+    WeatherGroupSkipMode orderedWeatherDrawnMode = WeatherGroupSkipMode.Auto;
     int orderedWeatherWetTiles;
     int orderedWeatherTotalTiles;
+    int orderedWeatherWetGroups;
+    int orderedWeatherTotalGroups;
     int precipitationErrorChecksLeft = PrecipitationStartupErrorChecks;
     bool precipitationReportedPendingError;
     int verifiedWeatherFramebuffer;
@@ -241,7 +244,8 @@ public partial class LodTerrainRenderer
                 (orderedWind.X, orderedWind.Y) = ComputeRainSlant(windX, windZ);
                 nextOrderedWindSample = capi.ElapsedMilliseconds + 250;
             }
-            bool skipGroups = ShouldUseWeatherGroupSkipping(field);
+            WeatherGroupSkipMode drawnMode = WeatherGroupSkip;
+            bool skipGroups = ResolveWeatherGroupSkipping(drawnMode, field);
             IShaderProgram? program = field == null ? cloudsOnlyProgram
                 : skipGroups ? skippingWeatherProgram : orderedWeatherProgram;
             if (program is not { LoadError: false, Disposed: false } shader)
@@ -269,8 +273,11 @@ public partial class LodTerrainRenderer
             orderedWeatherActive = true;
             orderedWeatherHadField = field != null;
             orderedWeatherSkippedGroups = skipGroups;
+            orderedWeatherDrawnMode = drawnMode;
             orderedWeatherWetTiles = field?.PrecipitatingTiles ?? 0;
             orderedWeatherTotalTiles = field != null ? field.Grid.Width * field.Grid.Width : 0;
+            orderedWeatherWetGroups = field?.PrecipitatingGroups ?? 0;
+            orderedWeatherTotalGroups = field?.TotalGroups ?? 0;
             orderedWeatherStatus = field == null ? "drawing clouds" : "drawing clouds and precipitation at half resolution";
             if (skipGroups)
                 orderedWeatherStatus = field == null ? "drawing clouds with empty-space skipping"
@@ -290,17 +297,40 @@ public partial class LodTerrainRenderer
     internal string DescribeOrderedWeather() =>
         FormatOrderedWeatherTelemetry(
             orderedWeatherActive, orderedWeatherHadField, orderedWeatherSkippedGroups,
-            orderedWeatherWetTiles, orderedWeatherTotalTiles, orderedWeatherStatus);
+            orderedWeatherWetTiles, orderedWeatherTotalTiles,
+            orderedWeatherWetGroups, orderedWeatherTotalGroups,
+            orderedWeatherDrawnMode, orderedWeatherStatus);
 
     internal static string FormatOrderedWeatherTelemetry(
-        bool active, bool hadField, bool skipGroups, int wetTiles, int totalTiles, string fallbackStatus)
+        bool active, bool hadField, bool skipGroups,
+        int wetTiles, int totalTiles,
+        int wetGroups, int totalGroups,
+        WeatherGroupSkipMode drawnMode,
+        string fallbackStatus)
     {
         if (!active) return fallbackStatus;
-        string mode = hadField ? "half-res clouds+precip" : "clouds-only";
-        string skip = skipGroups ? "group-skip on" : "group-skip off";
-        if (!hadField || totalTiles <= 0) return $"{mode} (no precipitation field, {skip})";
-        double pct = 100.0 * wetTiles / totalTiles;
-        return $"{mode} ({wetTiles}/{totalTiles} tiles wet = {pct.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}%, {skip})";
+        string requested = drawnMode switch
+        {
+            WeatherGroupSkipMode.On => "on",
+            WeatherGroupSkipMode.Off => "off",
+            _ => "auto"
+        };
+        string renderMode = hadField ? "half-res clouds+precip" : "clouds-only";
+        if (!hadField || totalTiles <= 0)
+        {
+            string skip = skipGroups ? "group-skip on [clouds-only]" : "group-skip off";
+            return $"{renderMode} (no precipitation field, {skip}, mode {requested})";
+        }
+        string effSkip = skipGroups ? "group-skip on" : "group-skip off";
+        double tilePct = 100.0 * wetTiles / totalTiles;
+        string tilePart = $"{wetTiles}/{totalTiles} tiles wet = {tilePct.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}%";
+        if (totalGroups > 0)
+        {
+            double groupPct = 100.0 * wetGroups / totalGroups;
+            string groupPart = $"{wetGroups}/{totalGroups} rain-table groups wet = {groupPct.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}%";
+            return $"{renderMode} ({tilePart}, {groupPart}, {effSkip}, mode {requested})";
+        }
+        return $"{renderMode} ({tilePart}, {effSkip}, mode {requested})";
     }
 
     static bool HasOrderedWeatherAttachments()

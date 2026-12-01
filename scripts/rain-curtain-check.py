@@ -739,6 +739,43 @@ def ordered_oit_checks(gl, vertex, fragment, direct_fragment, resolve_vertex, re
     sparse_dry_handoff = SparseScene(
         VolumeScene.band(16, 19, 0.85, VolumeScene.rain, 13, 17),
         {(x, z): (0.52, 218., 294., (0.64, 0.70, 0.78)) for x in range(13, 17) for z in (16, 17, 18)})
+    # Real cloud-walk wet->dry->wet group-jump regression scenes (size=96 => 4800 m, terrain=4500 m):
+    # Rain in tiles z=56..62 (ends 3150 m, bilinear feather to 3175 m) and z=73..79 (starts 3650 m,
+    # feather from 3625 m) leaves tiles 63..72 completely dry, so cloud group 8 (z=64..71, 3200..3600 m,
+    # padded +-25.01 m => tiles 63..72) is strictly empty (weatherGroups.w == 0) while 3200 m straddles
+    # quadratic lattice step [3137.85, 3230.60] (clipped midpoint 3168.925 wet vs unclipped 3184.225 dry).
+    class CloudJumpScene(VolumeScene):
+        size = 96
+        origin = (-1000.0, 0.0)
+        cloud_origin = (-1000.0, 0.0)
+
+    class CloudJumpShiftedScene(CloudJumpScene):
+        cloud_origin = (-1000.0, 20.0)
+
+    cj_rain = (VolumeScene.band(56, 63, 0.90, VolumeScene.rain, 14, 26)
+               | VolumeScene.band(73, 79, 0.90, VolumeScene.rain, 14, 26))
+    cj_clouds = {(x, z): (0.45, 225., 295., (0.66, 0.70, 0.76))
+                 for x in range(14, 26) for z in (4, 5, 76, 77)}
+    # Dropping base at z=64..71 (base drops from 245 to 200 at 3200 m, opacity 0 => empty group).
+    cj_clouds_drop = dict(cj_clouds)
+    for x in range(14, 26):
+        for z in range(64, 72):
+            cj_clouds_drop[(x, z)] = (0.0, 200., 200., (0.60, 0.65, 0.70))
+    cloud_jump_cont = CloudJumpScene(cj_rain, cj_clouds)
+    cloud_jump_drop = CloudJumpScene(cj_rain, cj_clouds_drop)
+    cloud_jump_shifted = CloudJumpShiftedScene(cj_rain, cj_clouds)
+    class CloudJumpDiagScene(CloudJumpScene):
+        cloud_origin = (-1000.0, -24.0)
+
+    # Diagonal corner clip: empty group (gx=2, gz=8) spans z=3176..3576 (padded 3150.99..3601.01 =>
+    # rain tiles 63..72, all dry) between wet group (2, 7) and wet group (3, 8); an oblique ray from
+    # (-897.5, 210, 0) grazes the corner of (2, 8) for only a few metres inside lattice step
+    # [3324.65, 3420.0] before entering wet group (3, 8).
+    cj_rain_diag = (VolumeScene.band(61, 63, 0.90, VolumeScene.rain, 14, 28)
+                    | VolumeScene.band(64, 72, 0.90, VolumeScene.rain, 25, 34))
+    cj_clouds_diag = {(x, z): (0.25, 180., 295., (0.66, 0.70, 0.76))
+                      for x in range(0, 38) for z in (4, 5)}
+    cloud_jump_diag = CloudJumpDiagScene(cj_rain_diag, cj_clouds_diag)
     results = {}
     for name, scene, camera, has_weather, direction, wind_vec in (
         ('three-bins', VolumeScene(clouds=dry_clouds), (25, 180, 20), False, 1., (0.12, 0.07)),
@@ -788,6 +825,64 @@ def ordered_oit_checks(gl, vertex, fragment, direct_fragment, resolve_vertex, re
         results[name] = dict(pixels=width * height, centre_opacities=centre_opacities, max_channel_error=max_error)
     results['half_resolution'] = half_volume_checks(gl, oit, resolve_oit)
     results['half_resolution_global_bounds'] = half_volume_checks(gl, direct_oit, resolve_oit)
+    # Real cloud-walk wet->dry->wet group-jump parity across continuous base, dropping base,
+    # pitched-up ascending rays, and pitched-down descending rays (full-res + half-res).
+    jump_cases = {}
+    for cj_name, cj_scene, cj_pose in (
+        ('continuous-base', cloud_jump_cont, dict(camera=(0, 210, 0), terrain=4500., pitch=0.0, wind=(0.0, 0.0), width=163, height=93)),
+        ('dropping-base', cloud_jump_drop, dict(camera=(0, 210, 0), terrain=4500., pitch=0.0, wind=(0.0, 0.0), width=163, height=93)),
+        ('pitch-up-below-base', cloud_jump_cont, dict(camera=(0, 175, 0), terrain=4500., pitch=0.025, wind=(0.0, 0.0), width=163, height=93)),
+        ('pitch-down-shifted', cloud_jump_shifted, dict(camera=(0, 290, 0), terrain=4500., pitch=-0.022, wind=(0.0, 0.0), width=163, height=93)),
+        ('diagonal-corner-clip', cloud_jump_diag, dict(camera=(-897.5, 210, 0), terrain=4500., pitch=0.0, wind=(0.0, 0.0), width=163, height=93)),
+    ):
+        # Verify group 8 (gx=2, gz=8) is genuinely dry in weatherGroups (not a no-op jump).
+        cloud_values = [0.] * (cj_scene.size * cj_scene.size * 4)
+        for z in range(cj_scene.size):
+            for x in range(cj_scene.size):
+                op, base, top, _ = cj_scene.clouds.get((x, z), cj_scene.default_cloud)
+                i = (z * cj_scene.size + x) * 4
+                cloud_values[i:i + 4] = [op, 0., (base - 250.) / 50., (top - 250.) / 50.]
+        rain_values = [0.] * (cj_scene.size * cj_scene.size * 4)
+        for (x, z), (amt, kind) in cj_scene.weather.items():
+            rain_values[(z * cj_scene.size + x) * 4: (z * cj_scene.size + x) * 4 + 4] = [amt, kind / 255., 0., 1.]
+        groups_w = (cj_scene.size + 7) // 8
+        gl.fn('UseProgram', None, C.c_uint)(gl.weather_bounds_program)
+        for uname, uval in {
+            'cloudOrigin': (cj_scene.cloud_origin[0] - cj_pose['camera'][0], cj_scene.cloud_origin[1] - cj_pose['camera'][2]),
+            'rainOrigin': (cj_scene.origin[0] - cj_pose['camera'][0], cj_scene.origin[1] - cj_pose['camera'][2]),
+            'cloudTileBlocks': 50., 'rainTileBlocks': 50., 'cloudLevel': 250., 'windSlant': cj_pose['wind'],
+        }.items():
+            gl.uniform(gl.weather_bounds_program, uname, uval)
+        gl.uniform(gl.weather_bounds_program, 'hasWeather', 1, integer=True)
+        gl.uniform(gl.weather_bounds_program, 'reduceBounds', 0, integer=True)
+        gdata = gl.render_target(gl.weather_bounds_program, groups_w, groups_w, [
+            ('cloudMap', cj_scene.size, cj_scene.size, cloud_values),
+            ('rainTable', cj_scene.size, cj_scene.size, rain_values),
+            ('groupBounds', 1, 1, [0., 0., 0., 0.]),
+        ])[2]
+        g8_w = gdata[(8 * groups_w + 2) * 4 + 3]
+        g8_cmin = gdata[(8 * groups_w + 2) * 4 + 0]
+        g8_cmax = gdata[(8 * groups_w + 2) * 4 + 1]
+        assert g8_w == 0.0 and g8_cmax <= g8_cmin, (cj_name, 'group 8 was not empty!', g8_w, g8_cmin, g8_cmax)
+
+        cj_skip_full6 = cj_scene.render(gl, oit, outputs=6, has_weather=True, **cj_pose)[2]
+        cj_dir_full6 = cj_scene.render(gl, direct_oit, outputs=6, has_weather=True, **cj_pose)[2]
+        cj_full_delta = max(abs(a - b) for la, lb in zip(cj_skip_full6, cj_dir_full6) for a, b in zip(la, lb))
+        assert max(cj_dir_full6[5][3::4]) > 0.05, (cj_name, 'fixture had no far precipitation')
+        assert cj_full_delta <= 1e-5, (cj_name, 'full-res grouped vs direct differed', cj_full_delta)
+
+        cj_skip_low = cj_scene.render(gl, oit, trace_mode=1, has_weather=True, **cj_pose)[2]
+        cj_dir_low = cj_scene.render(gl, direct_oit, trace_mode=1, has_weather=True, **cj_pose)[2]
+        cj_half_delta = max(abs(a - b) for la, lb in zip(cj_skip_low, cj_dir_low) for a, b in zip(la, lb))
+        assert cj_half_delta <= 1e-5, (cj_name, 'half-res trace grouped vs direct differed', cj_half_delta)
+
+        cj_skip_res = cj_scene.render(gl, resolve_oit, outputs=6, trace_mode=2, half=cj_skip_low, has_weather=True, **cj_pose)[2]
+        cj_dir_res = cj_scene.render(gl, resolve_oit, outputs=6, trace_mode=2, half=cj_dir_low, has_weather=True, **cj_pose)[2]
+        cj_res_delta = max(abs(a - b) for la, lb in zip(cj_skip_res, cj_dir_res) for a, b in zip(la, lb))
+        assert cj_res_delta <= 1e-5, (cj_name, 'half-res resolve grouped vs direct differed', cj_res_delta)
+        jump_cases[cj_name] = dict(group8_wet=g8_w, full_max_delta=cj_full_delta,
+                                   half_trace_max_delta=cj_half_delta, half_resolve_max_delta=cj_res_delta)
+    results['cloud_walk_group_jump'] = jump_cases
     # The full-resolution centre lands between half-resolution taps. Flying directly above
     # a wet cell should show just its cloud in both ordered programs after reconstruction.
     local_cloud = {(14, 2): (1.0, *VolumeScene.default_cloud[1:])}

@@ -2865,7 +2865,7 @@ public static class StaticAssetChecks
         return sb.ToString();
     }
 
-    static string? CheckVtmlInChatWrapper(string text)
+    internal static string? CheckVtmlInChatWrapper(string text)
     {
         var logger = new VtmlCaptureLogger();
         Vintagestory.API.Common.VtmlParser.Tokenize(logger, "<font>" + text + "</font>");

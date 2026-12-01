@@ -499,6 +499,18 @@ public partial class VintageHorizonsModSystem : ModSystem
         if (next.Length > 0) assist.SendClimateRequest(next);
     }
 
+    internal static string FormatGroupSkipQueryReply(
+        LodTerrainRenderer.WeatherGroupSkipMode requestedMode, string lastRenderedFrameStatus) =>
+        "[Landscapes] ordered weather group-skipping mode is "
+        + requestedMode.ToString().ToLowerInvariant()
+        + "; last rendered frame: " + lastRenderedFrameStatus + ".";
+
+    internal static string FormatGroupSkipSetReply(
+        LodTerrainRenderer.WeatherGroupSkipMode requestedMode, string lastRenderedFrameStatus) =>
+        "[Landscapes] ordered weather group-skipping set to "
+        + requestedMode.ToString().ToLowerInvariant()
+        + " (session only, takes effect next frame); last rendered frame: " + lastRenderedFrameStatus + ".";
+
     /// <summary>What `.dlclouds` reports: Far Clouds, its fill and shadows, then far climate.</summary>
     string CloudsStatus() => FarClouds.Describe(capi) + " " + FarClimateStatus()
         + " " + (renderer?.RainShaftsStatus ?? "rain shafts: no terrain renderer")
@@ -5187,7 +5199,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         capi.ChatCommands.Create("dlclouds")
             .WithDescription("Far Clouds: the game's volumetric clouds reach further, over distant "
                 + "terrain. No argument reports it. on | off | a reach in blocks ("
-                + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | shadows on|off | rain on|off | volume on|off | columns on|off (session diagnostic) | climate on|off | fill on|local|off "
+                + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | shadows on|off | rain on|off | volume on|off | groupskip auto|on|off (session only) | columns on|off (session diagnostic) | climate on|off | fill on|local|off "
                 + "(where the game has no weather: on follows the land's climate, local copies yours) | here (the rain where "
                 + "you stand, the game's against the far weather's; logged). Saved. The look, also on Developer &gt; Clouds: "
                 + "shadowdepth 0-1 | seamfade 0-1 | raintone 0-1.5 | raindensity 0-4 | rainclouds 0-1 (storm cloud strength) "
@@ -5341,6 +5353,26 @@ public partial class VintageHorizonsModSystem : ModSystem
                     return TextCommandResult.Success(config.FarCloudsUseOrderedVolume
                         ? "[Landscapes] ordered cloud and precipitation volume enabled when Far Clouds is on. Saved."
                         : "[Landscapes] using the game's volumetric clouds and nearby precipitation. Saved.");
+                }
+
+                if (value == "groupskip")
+                {
+                    if (renderer == null)
+                        return TextCommandResult.Success("[Landscapes] ordered weather group-skipping needs a world.");
+                    string lastFrame = renderer.DescribeOrderedWeather();
+                    if (args.Parsers[1].IsMissing)
+                    {
+                        string current = FormatGroupSkipQueryReply(renderer.WeatherGroupSkip, lastFrame);
+                        return TextCommandResult.Success(EscapeChatVtml(current));
+                    }
+                    string mode = ((string)args[1]).ToLowerInvariant();
+                    if (mode == "auto") renderer.WeatherGroupSkip = LodTerrainRenderer.WeatherGroupSkipMode.Auto;
+                    else if (mode == "on") renderer.WeatherGroupSkip = LodTerrainRenderer.WeatherGroupSkipMode.On;
+                    else if (mode == "off") renderer.WeatherGroupSkip = LodTerrainRenderer.WeatherGroupSkipMode.Off;
+                    else return TextCommandResult.Success("[Landscapes] use .dlclouds groupskip auto, on or off.");
+                    string replyMsg = FormatGroupSkipSetReply(renderer.WeatherGroupSkip, lastFrame);
+                    Mod.Logger.Detail("{0}", replyMsg);
+                    return TextCommandResult.Success(EscapeChatVtml(replyMsg));
                 }
 
                 if (value == "columns")
