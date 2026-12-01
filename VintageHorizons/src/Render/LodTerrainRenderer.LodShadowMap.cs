@@ -97,39 +97,39 @@ public partial class LodTerrainRenderer
     /// <summary>
     /// Runs once per frame in PrepareFrame (before vanilla opaque terrain at 0.37 and LOD terrain at
     /// 0.38). Rebuilds the 2048x2048 3D shadow map only when camera travel, sun shift or throttled
-    /// nearby section uploads require it; 0 ms on steady frames.
+    /// nearby section uploads require it; 0 ms on steady frames. Returns true when a shadow pass ran.
     /// </summary>
-    void UpdateLodShadowMap()
+    bool UpdateLodShadowMap()
     {
         if (lodShadowFailed || !lodShadowShaderOk || lodShadowProg is not { LoadError: false, Disposed: false })
         {
             lodShadowValid = false;
-            return;
+            return false;
         }
         if (TerrainShadowStrength <= 0f || SmallShadowShare <= 0f)
         {
             lodShadowValid = false;
-            return;
+            return false;
         }
         LodGpuGeometryMirror? mirror = gpuShadow.Mirror;
         if (mirror == null || opaqueSections.Count == 0)
         {
             lodShadowValid = false;
-            return;
+            return false;
         }
         bool useClustered = (mirror.Retention & LodGpuGeometryRetention.ClusteredPacked) != 0;
         bool usePacked = (mirror.Retention & LodGpuGeometryRetention.Packed) != 0;
         if (!useClustered && !usePacked)
         {
             lodShadowValid = false;
-            return;
+            return false;
         }
 
         lodShadowTempSun.Set(capi.World.Calendar.SunPositionNormalized);
         if (lodShadowTempSun.Y < LodShadowMapMath.MinSunY)
         {
             lodShadowValid = false;
-            return;
+            return false;
         }
 
         long nowMs = Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency;
@@ -147,14 +147,14 @@ public partial class LodTerrainRenderer
             bool dirtyReady = lodShadowSectionsDirty
                 && (nowMs - lodShadowLastBuildMs) >= LodShadowMapMath.DirtyRefreshIntervalMs;
             if (!moved && !sunMoved && !dirtyReady)
-                return;
+                return false;
         }
 
         if (!LodShadowMapMath.BuildMatrices(lodShadowTempSun, camPos, out Vec3d snappedCenter,
                 lodShadowRenderMatrix, lodShadowSampleMatrix))
         {
             lodShadowValid = false;
-            return;
+            return false;
         }
 
         if (lodShadowBuilder == null || lodShadowBuilderClustered != useClustered)
@@ -169,14 +169,14 @@ public partial class LodTerrainRenderer
         {
             lodShadowFailed = true;
             lodShadowValid = false;
-            return;
+            return false;
         }
 
         int added = PopulateLodShadowBuilder(mirror, snappedCenter);
         if (added == 0)
         {
             lodShadowValid = false;
-            return;
+            return false;
         }
 
         try
@@ -187,10 +187,11 @@ public partial class LodTerrainRenderer
         {
             lodShadowValid = false;
             capi.Logger.Warning("[Landscapes] 3D LOD shadow map batch build skipped: {0}", e.Message);
-            return;
+            return false;
         }
 
         RenderLodShadowMapPass(snappedCenter, lodShadowTempSun, nowMs, added);
+        return true;
     }
 
     int PopulateLodShadowBuilder(LodGpuGeometryMirror mirror, Vec3d snappedCenter)

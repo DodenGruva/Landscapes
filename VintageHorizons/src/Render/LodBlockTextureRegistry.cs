@@ -206,8 +206,14 @@ public sealed class LodBlockTextureRegistry
 
     public IReadOnlyList<float> Table => table;
 
+    /// <summary>Direct span access for zero-interface-dispatch GPU table staging.</summary>
+    internal ReadOnlySpan<float> TableSpan => table;
+
     /// <summary>The alternate pictures, four floats each, uploaded under the slot rows.</summary>
     public IReadOnlyList<float> Pool => pool;
+
+    /// <summary>Direct span access for zero-interface-dispatch GPU pool staging.</summary>
+    internal ReadOnlySpan<float> PoolSpan => pool;
 
     /// <summary>Alternate pictures taken, and faces whose alternates were left out.</summary>
     public int AlternatesAccepted => nextPool;

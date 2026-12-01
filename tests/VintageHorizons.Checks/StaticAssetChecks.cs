@@ -1718,11 +1718,12 @@ public static class StaticAssetChecks
         c.True(renderer.Contains("liveTexturedMeshes > 0", StringComparison.Ordinal)
             && renderer.Contains("DisposeBlockTableTexture();", StringComparison.Ordinal),
             "the block table survives the transition and is released after the last textured mesh");
-        c.True(renderer.Contains("replacementTexture = GL.GenTexture()", StringComparison.Ordinal)
-            && renderer.Contains("blockTableTexture = replacementTexture", StringComparison.Ordinal)
-            && renderer.Contains("blockTexturesLive = blockTableTexture != 0 && blockTexturesLive",
-                StringComparison.Ordinal),
-            "a failed table refresh preserves the previous live table until its meshes retire");
+        c.True(renderer.Contains("GL.TexSubImage2D(TextureTarget.Texture2D, 0, 0, 0,", StringComparison.Ordinal)
+            && renderer.Contains("blockTableTexture = createdTexture", StringComparison.Ordinal)
+            && renderer.Contains("DrainPendingGlErrors(\"before block texture table creation\"", StringComparison.Ordinal)
+            && renderer.Contains("bool checkRefreshError = blockTableRefreshErrorChecks > 0;", StringComparison.Ordinal)
+            && renderer.Contains("CommitBlockTableUpload(uploadSucceeded: false,", StringComparison.Ordinal),
+            "a failed table refresh preserves the previous live table until its meshes retire and steady refreshes avoid G373 GL.GetError stalls");
 
         c.True(pipeline.Contains("tintSlot, ResolveTextureSlot(block)", StringComparison.Ordinal)
             && pipeline.Contains("TextureSlotsEnabled && block != null", StringComparison.Ordinal),

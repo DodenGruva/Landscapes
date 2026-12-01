@@ -83,6 +83,7 @@ internal sealed class LodShadowHeightField
     internal int TextureId { get; private set; }
     internal int StampCount => stamps.Count;
     internal int DirtyRows => dirtyCount;
+    internal bool NeedsUpload => TextureId == 0 || dirtyCount > 0;
     internal bool HasWindow => windowSet;
     internal long UploadGeneration { get; private set; }
 

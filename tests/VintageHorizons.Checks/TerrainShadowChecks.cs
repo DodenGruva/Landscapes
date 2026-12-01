@@ -1,3 +1,5 @@
+using Vintagestory.API.Client;
+using Vintagestory.API.Common;
 using VintageHorizons.Render;
 
 namespace VintageHorizons.Checks;
@@ -25,6 +27,7 @@ public static class TerrainShadowChecks
         Haze(c);
         OnVanillaTerrain(c);
         Lod3dShadowMap(c);
+        PrepareStaggerAndBlockTableStaging(c);
     }
 
     static void Lod3dShadowMap(Check c)
@@ -608,5 +611,123 @@ public static class TerrainShadowChecks
         c.True(fineGate > gate && fineRead > fineGate, "and the fine map only behind both strengths");
         c.True(CloudLook.Default.TerrainShadows > 0f && CloudLook.Default.SmallShadows > 0f,
             "terrain shadows and small ones are on by default");
+    }
+
+    /// <summary>
+    /// 0.5.4-dev.13: horizon shadow 1-frame stagger, shadow-height upload gating, and zero-LOH
+    /// block-table staging parity (including in-place bush visibility toggles and Clear() shrink).
+    /// </summary>
+    static void PrepareStaggerAndBlockTableStaging(Check c)
+    {
+        c.True(LodTerrainRenderer.ShouldDeferHorizonShadowRefresh(
+                lodShadowRebuilt: true, horizonValid: true, modeChanged: false, alreadyDeferred: false, out bool nextDeferred)
+            && nextDeferred,
+            "3D shadow rebuild staggers an existing horizon shadow refresh by 1 frame");
+        c.False(LodTerrainRenderer.ShouldDeferHorizonShadowRefresh(
+                lodShadowRebuilt: true, horizonValid: false, modeChanged: false, alreadyDeferred: false, out nextDeferred)
+            || nextDeferred,
+            "initial horizon shadow build is never deferred");
+        c.False(LodTerrainRenderer.ShouldDeferHorizonShadowRefresh(
+                lodShadowRebuilt: true, horizonValid: true, modeChanged: true, alreadyDeferred: false, out nextDeferred)
+            || nextDeferred,
+            "3D-map mode transitions are never deferred");
+        c.False(LodTerrainRenderer.ShouldDeferHorizonShadowRefresh(
+                lodShadowRebuilt: true, horizonValid: true, modeChanged: false, alreadyDeferred: true, out nextDeferred)
+            || nextDeferred,
+            "horizon shadow deferral is bounded to 1 consecutive frame");
+        c.False(LodTerrainRenderer.ShouldDeferHorizonShadowRefresh(
+                lodShadowRebuilt: false, horizonValid: true, modeChanged: false, alreadyDeferred: true, out nextDeferred)
+            || nextDeferred,
+            "a quiet frame clears deferral state");
+
+        var field = new LodShadowHeightField(256, Coarse);
+        c.True(field.NeedsUpload, "an uninitialized shadow height field requires an upload");
+
+        static TextureAtlasPosition Rect(float x1) => new()
+        {
+            atlasTextureId = 5, atlasNumber = 0, x1 = x1, y1 = 0.1f, x2 = x1 + 0.01f, y2 = 0.11f,
+        };
+        TextureAtlasPosition[] rock = { Rect(0.1f), Rect(0.2f), Rect(0.3f) };
+        var registry = new LodBlockTextureRegistry(block => block.BlockId switch
+        {
+            1 => new(rock[0], null, 0x00102030, 0x00102030, Variation: new(0, rock, rock, rock)),
+            2 => new(Rect(0.4f), null, 0x00224422, 0x00224422, DenseLeaves: Rect(0.45f), DenseLeavesMean: 0x00113311),
+            _ => new(Rect(0.5f), null, 0x00405060, 0x00405060),
+        });
+        registry.SlotFor(new Block { BlockId = 1 }, 0x00AABBCC);
+        registry.SlotFor(new Block { BlockId = 2 }, 0x00224422);
+        registry.SlotFor(new Block { BlockId = 3 }, 0x00405060);
+
+        static float[] ReferenceCopy(LodBlockTextureRegistry r)
+        {
+            int total = LodBlockTextureRegistry.MaxSlots * LodBlockTextureRegistry.TableRows * 4;
+            var expected = new float[total];
+            IReadOnlyList<float> table = r.Table;
+            for (int slot = 0; slot < LodBlockTextureRegistry.MaxSlots; slot++)
+            {
+                int from = slot * LodBlockTextureRegistry.FloatsPerSlot;
+                for (int row = 0; row < LodBlockTextureRegistry.RowsPerSlot; row++)
+                {
+                    int at = (row * LodBlockTextureRegistry.MaxSlots + slot) * 4;
+                    expected[at + 0] = table[from + row * 4 + 0];
+                    expected[at + 1] = table[from + row * 4 + 1];
+                    expected[at + 2] = table[from + row * 4 + 2];
+                    expected[at + 3] = table[from + row * 4 + 3];
+                }
+            }
+            IReadOnlyList<float> pool = r.Pool;
+            int poolAt = LodBlockTextureRegistry.RowsPerSlot * LodBlockTextureRegistry.MaxSlots * 4;
+            for (int i = 0; i < pool.Count; i++) expected[poolAt + i] = pool[i];
+            return expected;
+        }
+
+        int totalFloats = LodBlockTextureRegistry.MaxSlots * LodBlockTextureRegistry.TableRows * 4;
+        var staged = new float[totalFloats];
+        int stagedSlotEnd = 0, stagedPool = 0;
+        LodTerrainRenderer.StageBlockTextureTable(registry, staged, ref stagedSlotEnd, ref stagedPool);
+        c.True(staged.AsSpan().SequenceEqual(ReferenceCopy(registry)),
+            "StageBlockTextureTable matches full-table layout bit-for-bit");
+
+        // In-place mutation (dense leaves toggled from default true to false) must actually
+        // change the staging buffer and match the full reference copy bit-for-bit.
+        c.True(registry.DenseLeavesShown, "precondition: DenseLeavesShown defaults to true");
+        float[] beforeToggle = (float[])staged.Clone();
+        registry.DenseLeavesShown = false;
+        LodTerrainRenderer.StageBlockTextureTable(registry, staged, ref stagedSlotEnd, ref stagedPool);
+        c.False(staged.AsSpan().SequenceEqual(beforeToggle),
+            "toggling DenseLeavesShown mutates the persistent staging buffer");
+        c.True(staged.AsSpan().SequenceEqual(ReferenceCopy(registry)),
+            "in-place DenseLeavesShown mutation updates the persistent staging buffer bit-for-bit");
+
+        // Clear() followed by fewer slots must clear stale tail slots and pool entries.
+        registry.Clear();
+        registry.SlotFor(new Block { BlockId = 3 }, 0x00405060);
+        LodTerrainRenderer.StageBlockTextureTable(registry, staged, ref stagedSlotEnd, ref stagedPool);
+        c.True(staged.AsSpan().SequenceEqual(ReferenceCopy(registry)),
+            "Clear() shrink clears stale slots and pool entries in the persistent staging buffer");
+
+        // Rejected refresh must not advance liveVersion, must mark failed, and must preserve an
+        // existing live texture for already-published meshes.
+        int liveVersion = 7;
+        bool tableLive = true;
+        bool tableFailed = false;
+        c.False(LodTerrainRenderer.CommitBlockTableUpload(
+                uploadSucceeded: false, candidateVersion: 8, hasPreviousTexture: true,
+                ref liveVersion, ref tableLive, ref tableFailed),
+            "a rejected table upload reports failure");
+        c.Eq(7, liveVersion, "a rejected upload does not advance blockTableVersion");
+        c.True(tableFailed, "a rejected upload disables further table refreshes");
+        c.True(tableLive, "an existing live texture stays live until its meshes retire");
+
+        bool noPrevLive = false;
+        bool noPrevFailed = false;
+        int noPrevVersion = -1;
+        c.False(LodTerrainRenderer.CommitBlockTableUpload(
+                uploadSucceeded: false, candidateVersion: 1, hasPreviousTexture: false,
+                ref noPrevVersion, ref noPrevLive, ref noPrevFailed),
+            "a rejected initial upload reports failure");
+        c.Eq(-1, noPrevVersion, "initial failure leaves version unchanged");
+        c.False(noPrevLive, "initial failure never marks blockTexturesLive");
+        c.True(noPrevFailed, "initial failure marks blockTableFailed");
     }
 }

@@ -133,7 +133,10 @@ public partial class LodTerrainRenderer
         {
             PrepareRenderFrame(dt);
             long silhouetteStart = Stopwatch.GetTimestamp();
-            PrepareSilhouetteFrame();
+            LodHitchMarks.Scope farseerPart = LodHitchMarks.EnterPart(
+                HitchPrepareBetween, HitchPrepareFarseer, timeGpu: false);
+            try { PrepareSilhouetteFrame(); }
+            finally { farseerPart.Leave(); }
             long silhouetteTicks = Stopwatch.GetTimestamp() - silhouetteStart;
             NoteSilhouettePrepare(silhouetteTicks);
             if (Silhouettes is { Enabled: true }) SilhouettePrepareCost.AddElapsedTicks(silhouetteTicks);

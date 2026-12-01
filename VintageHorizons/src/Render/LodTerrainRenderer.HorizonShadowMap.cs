@@ -30,12 +30,31 @@ public partial class LodTerrainRenderer
     double horizonShadowCamX, horizonShadowCamZ;
     long horizonShadowHeightGen = -1;
     long horizonShadowLastBuildMs;
+    bool horizonShadowDeferred;
 
     /// <summary>True when the 1-tap horizon mountain shadow map holds valid ceilings for this frame.</summary>
     internal bool HorizonShadowMapReady => horizonShadowValid && !horizonShadowFailed
         && horizonShadowTexture != 0 && TerrainShadowsDrawable;
 
     internal long HorizonShadowMapBuilds { get; private set; }
+
+    /// <summary>
+    /// Bounded 1-frame stagger so the 2048x2048 3D shadow map rebuild and the 1024x1024 horizon
+    /// shadow raymarch refresh never stack on the same frame during flight. Initial builds,
+    /// 3D-map mode transitions, and consecutive-frame refreshes are never deferred.
+    /// </summary>
+    internal static bool ShouldDeferHorizonShadowRefresh(
+        bool lodShadowRebuilt, bool horizonValid, bool modeChanged,
+        bool alreadyDeferred, out bool nextDeferred)
+    {
+        if (lodShadowRebuilt && horizonValid && !modeChanged && !alreadyDeferred)
+        {
+            nextDeferred = true;
+            return true;
+        }
+        nextDeferred = false;
+        return false;
+    }
 
     void LoadHorizonShadowMapShader()
     {
@@ -63,13 +82,14 @@ public partial class LodTerrainRenderer
     /// R16 horizon ceiling map only on sun movement, camera travel past 256 blocks, 3D-map mode
     /// changes, or throttled coarse height uploads; 0 ms on steady frames.
     /// </summary>
-    void UpdateHorizonShadowMap()
+    void UpdateHorizonShadowMap(bool deferRefresh = false)
     {
         if (horizonShadowFailed || !horizonShadowShaderOk
             || horizonShadowProg is not { LoadError: false, Disposed: false }
             || !TerrainShadowsDrawable)
         {
             horizonShadowValid = false;
+            horizonShadowDeferred = false;
             return;
         }
 
@@ -79,6 +99,7 @@ public partial class LodTerrainRenderer
         if (horizonShadowTempSun.Y <= 0.003f || sunFlat <= 0.001f)
         {
             horizonShadowValid = false;
+            horizonShadowDeferred = false;
             return;
         }
 
@@ -96,9 +117,19 @@ public partial class LodTerrainRenderer
             bool heightsDirty = shadowHeights.UploadGeneration != horizonShadowHeightGen
                 && (nowMs - horizonShadowLastBuildMs) >= HorizonShadowDirtyIntervalMs;
             if (!sunMoved && !camMoved && !modeChanged && !heightsDirty)
+            {
+                horizonShadowDeferred = false;
                 return;
+            }
+            if (ShouldDeferHorizonShadowRefresh(deferRefresh, horizonShadowValid, modeChanged,
+                    horizonShadowDeferred, out bool nextDeferred))
+            {
+                horizonShadowDeferred = nextDeferred;
+                return;
+            }
         }
 
+        horizonShadowDeferred = false;
         RenderHorizonShadowMapPass(horizonShadowTempSun, sunFlat, use3d, nowMs);
     }
 

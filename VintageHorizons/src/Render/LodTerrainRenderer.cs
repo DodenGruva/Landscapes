@@ -83,6 +83,8 @@ public partial class LodTerrainRenderer : IRenderer
     /// each one restarted or fell behind under movement, and holes outlived the movement.
     /// </summary>
     internal const long ReadinessFullRevalidateMilliseconds = 1000;
+    internal const int ReadinessResyncMaxCellsPerFrame = 512;
+    internal const double ReadinessResyncMaxMillisecondsPerFrame = 0.25;
     internal const int ReadinessInteriorCellsPerFrame = 32;
     internal const int ReadinessGuardChunks = 2;
 
@@ -1749,6 +1751,14 @@ public partial class LodTerrainRenderer : IRenderer
     int readinessSeedCursor;
     int readinessBoundaryCursor;
     int readinessInteriorCursor;
+    int readinessResyncCursor;
+    bool readinessResyncInProgress;
+    float[]? blockTableStaging;
+    LodBlockTextureRegistry? blockTableStagedRegistry;
+    int blockTableStagedSlotEnd;
+    int blockTableStagedPoolEntries;
+    int blockTableRefreshErrorChecks;
+    bool blockTablePendingGlErrorReported;
     bool readinessDisabled;
     bool readinessFailureReported;
     int[] readinessColumnReady = Array.Empty<int>();
@@ -4228,6 +4238,8 @@ public partial class LodTerrainRenderer : IRenderer
         {
             readiness?.Clear();
             readinessSeedCursor = readinessBoundaryCursor = readinessInteriorCursor = 0;
+            readinessResyncCursor = 0;
+            readinessResyncInProgress = false;
             readinessOwnsHandoff = false;
             // Another dimension's spheres decide nothing here, and the sweep must not compare
             // this world's player position against them.
@@ -4260,6 +4272,8 @@ public partial class LodTerrainRenderer : IRenderer
                 readiness = new VanillaRenderReadiness(window.RequiredCapacity, verticalChunks);
                 readiness.ColumnEvicted = (chunkX, chunkZ) => readinessMask?.ClearColumn(chunkX, chunkZ);
                 readinessSeedCursor = readinessBoundaryCursor = readinessInteriorCursor = 0;
+                readinessResyncCursor = 0;
+                readinessResyncInProgress = false;
                 readinessHandoffStale = true;
                 lastGainSweptDrawRange = default;
                 rangeSweepNow = true;
@@ -4297,6 +4311,9 @@ public partial class LodTerrainRenderer : IRenderer
                 // first slice - so stale ownership behind the camera was never revisited by
                 // the one sweep guaranteed to reach it.
                 readinessBoundaryCursor = 0;
+                // Deliberately not resetting readinessResyncCursor or readinessResyncInProgress:
+                // during sustained flight a chunk crossing happens faster than a full sliced resync,
+                // so resetting here would starve air-exclusion repair on retained cells.
                 readinessHandoffStale = true;
                 readinessSweepShellNow = true;
                 rangeSweepNow = true;
@@ -4320,30 +4337,44 @@ public partial class LodTerrainRenderer : IRenderer
                 ref readinessInteriorCursor, ReadinessInteriorCellsPerFrame, frameCounter);
 
             long now = capi.ElapsedMilliseconds;
-            if (now - readinessLastFullRevalidateMs >= ReadinessFullRevalidateMilliseconds)
+            if (StepReadinessRevalidateTick(
+                now, ref readinessLastFullRevalidateMs, ReadinessFullRevalidateMilliseconds,
+                maskAvailable: readinessMask != null && !readinessMaskFailed,
+                ref readinessResyncInProgress, ref readinessResyncCursor))
             {
-                readinessLastFullRevalidateMs = now;
                 ReadinessFullRevalidations++;
-                readiness.QueueAllReadyCells(frameCounter);
-                ResyncReadinessMask();
-
-                // The counts the whole-mesh skip trusts are derived state that nothing else
-                // re-derives. A single drift high hides a section permanently, so they are
-                // checked against the cell states each pass and any repair is reported: a
-                // non-zero number here is a bug in this class, not a tuning problem.
-                int repaired = readiness.AuditReadyCounts();
-                if (repaired > 0)
+                LodHitchMarks.Scope revalidatePart = LodHitchMarks.EnterPart(
+                    HitchPrepareReadiness, HitchPrepareRevalidate, timeGpu: false);
+                try
                 {
-                    ReadinessAggregateRepairs += repaired;
-                    if (!readinessAggregateReported)
+                    readiness.QueueAllReadyCells(frameCounter);
+
+                    // The counts the whole-mesh skip trusts are derived state that nothing else
+                    // re-derives. A single drift high hides a section permanently, so they are
+                    // checked against the cell states each pass and any repair is reported: a
+                    // non-zero number here is a bug in this class, not a tuning problem.
+                    int repaired = readiness.AuditReadyCounts();
+                    if (repaired > 0)
                     {
-                        readinessAggregateReported = true;
-                        capi.Logger.Warning(
-                            "[Landscapes] ownership audit repaired {0} section counts; a section "
-                            + "was reporting itself fully covered by vanilla terrain when it was not. "
-                            + "Please report this with the surrounding log.", repaired);
+                        ReadinessAggregateRepairs += repaired;
+                        if (!readinessAggregateReported)
+                        {
+                            readinessAggregateReported = true;
+                            capi.Logger.Warning(
+                                "[Landscapes] ownership audit repaired {0} section counts; a section "
+                                + "was reporting itself fully covered by vanilla terrain when it was not. "
+                                + "Please report this with the surrounding log.", repaired);
+                        }
                     }
                 }
+                finally { revalidatePart.Leave(); }
+            }
+            if (readinessResyncInProgress)
+            {
+                LodHitchMarks.Scope resyncPart = LodHitchMarks.EnterPart(
+                    HitchPrepareReadiness, HitchPrepareResync, timeGpu: false);
+                try { ResyncReadinessMaskSlice(); }
+                finally { resyncPart.Leave(); }
             }
             // When the player moves closer or view distance widens, prioritize probing chunks
             // that just entered vanilla's draw range instead of waiting hundreds of frames for
@@ -4587,9 +4618,24 @@ public partial class LodTerrainRenderer : IRenderer
                 // window change, and a rebuild has no chunk to ask - so the exclusion has to
                 // live in the tracker or every 32 blocks of travel puts air ownership back
                 // into the atlas until the next resync scrubs it out again.
-                bool air = VanillaChunkIsAir(publication.Cell);
-                readiness.SetMaskExcluded(publication.Cell, air);
-                readinessMask?.Set(publication.Cell, publication.Ready && !air);
+                // On a gain, reuse decisionChunk (already fetched under the chunk lock above)
+                // instead of acquiring the client chunk lock a second time. On a loss, WriteMask
+                // ignores MaskExcluded for non-ready cells and any future gain rewrites it, so
+                // skip the chunk lookup altogether.
+                if (publication.Ready)
+                {
+                    Debug.Assert(publication.Cell == cell,
+                        "Ready publication must correspond to the probed cell.");
+                    bool air = publication.Cell == cell
+                        ? decisionChunk is { Empty: true }
+                        : VanillaChunkIsAir(publication.Cell);
+                    readiness.SetMaskExcluded(publication.Cell, air);
+                    readinessMask?.Set(publication.Cell, !air);
+                }
+                else
+                {
+                    readinessMask?.Set(publication.Cell, false);
+                }
                 readinessHandoffStale = true;
                 if (publication.Ready) ReadinessReadyTransitions++;
                 else ReadinessLostTransitions++;
@@ -5218,7 +5264,7 @@ public partial class LodTerrainRenderer : IRenderer
             return;
         }
 
-        int replacementTexture = 0;
+        int createdTexture = 0;
         try
         {
             // Twelve rows per slot: the top's atlas rectangle, the averaged colour the quad no
@@ -5228,72 +5274,104 @@ public partial class LodTerrainRenderer : IRenderer
             // alternate pictures those rows point into (PoolRows).
             // Float, because an atlas rectangle in eight bits would land a fragment on the
             // wrong block's texture.
-            var pixels = new float[LodBlockTextureRegistry.MaxSlots
-                * LodBlockTextureRegistry.TableRows * 4];
-            IReadOnlyList<float> table = blockTextures.Table;
-            for (int slot = 0; slot < LodBlockTextureRegistry.MaxSlots; slot++)
+            int totalFloats = LodBlockTextureRegistry.MaxSlots
+                * LodBlockTextureRegistry.TableRows * 4;
+            if (blockTableStaging == null || blockTableStaging.Length != totalFloats)
             {
-                int from = slot * LodBlockTextureRegistry.FloatsPerSlot;
-                for (int row = 0; row < LodBlockTextureRegistry.RowsPerSlot; row++)
+                blockTableStaging = new float[totalFloats];
+                blockTableStagedRegistry = blockTextures;
+                blockTableStagedSlotEnd = 0;
+                blockTableStagedPoolEntries = 0;
+            }
+            else if (!ReferenceEquals(blockTableStagedRegistry, blockTextures))
+            {
+                Array.Clear(blockTableStaging);
+                blockTableStagedRegistry = blockTextures;
+                blockTableStagedSlotEnd = 0;
+                blockTableStagedPoolEntries = 0;
+            }
+
+            float[] pixels = blockTableStaging;
+            StageBlockTextureTable(
+                blockTextures, pixels, ref blockTableStagedSlotEnd, ref blockTableStagedPoolEntries);
+
+            if (blockTableTexture == 0)
+            {
+                DrainPendingGlErrors("before block texture table creation",
+                    ref blockTablePendingGlErrorReported);
+                createdTexture = GL.GenTexture();
+                if (createdTexture == 0)
+                    throw new InvalidOperationException("block texture table was not created.");
+
+                GL.BindTexture(TextureTarget.Texture2D, createdTexture);
+                GL.TexParameter(TextureTarget.Texture2D,
+                    TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+                GL.TexParameter(TextureTarget.Texture2D,
+                    TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+                GL.TexParameter(TextureTarget.Texture2D,
+                    TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+                GL.TexParameter(TextureTarget.Texture2D,
+                    TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+                GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f,
+                    LodBlockTextureRegistry.MaxSlots, LodBlockTextureRegistry.TableRows, 0,
+                    PixelFormat.Rgba, PixelType.Float, pixels);
+                GL.BindTexture(TextureTarget.Texture2D, 0);
+                ErrorCode createError = GL.GetError();
+                if (createError != ErrorCode.NoError)
+                    throw new InvalidOperationException($"block texture table upload failed ({createError}).");
+
+                blockTableTexture = createdTexture;
+                createdTexture = 0;
+                // Validate the first two in-place refreshes after creation, then stop querying
+                // GL.GetError so flight block discoveries never force a G373 CPU/GPU flush.
+                blockTableRefreshErrorChecks = 2;
+            }
+            else
+            {
+                // Update the live Rgba32f texture in place instead of creating/deleting a new GL
+                // texture object on every newly encountered block during flight.
+                bool checkRefreshError = blockTableRefreshErrorChecks > 0;
+                if (checkRefreshError)
                 {
-                    int at = (row * LodBlockTextureRegistry.MaxSlots + slot) * 4;
-                    pixels[at + 0] = table[from + row * 4 + 0];
-                    pixels[at + 1] = table[from + row * 4 + 1];
-                    pixels[at + 2] = table[from + row * 4 + 2];
-                    pixels[at + 3] = table[from + row * 4 + 3];
+                    DrainPendingGlErrors("before block texture table refresh",
+                        ref blockTablePendingGlErrorReported);
+                }
+                GL.BindTexture(TextureTarget.Texture2D, blockTableTexture);
+                GL.TexSubImage2D(TextureTarget.Texture2D, 0, 0, 0,
+                    LodBlockTextureRegistry.MaxSlots, LodBlockTextureRegistry.TableRows,
+                    PixelFormat.Rgba, PixelType.Float, pixels);
+                GL.BindTexture(TextureTarget.Texture2D, 0);
+                if (checkRefreshError)
+                {
+                    blockTableRefreshErrorChecks--;
+                    ErrorCode updateError = GL.GetError();
+                    if (updateError != ErrorCode.NoError)
+                        throw new InvalidOperationException($"block texture table update failed ({updateError}).");
                 }
             }
-            IReadOnlyList<float> pool = blockTextures.Pool;
-            int poolAt = LodBlockTextureRegistry.RowsPerSlot * LodBlockTextureRegistry.MaxSlots * 4;
-            for (int i = 0; i < pool.Count; i++) pixels[poolAt + i] = pool[i];
 
-            replacementTexture = GL.GenTexture();
-            if (replacementTexture == 0)
-                throw new InvalidOperationException("block texture table was not created.");
-
-            // Upload to a new object. Re-defining the live texture in place makes a failed
-            // refresh destroy the only table old slot-bearing meshes can still read.
-            GL.BindTexture(TextureTarget.Texture2D, replacementTexture);
-            GL.TexParameter(TextureTarget.Texture2D,
-                TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
-            GL.TexParameter(TextureTarget.Texture2D,
-                TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
-            GL.TexParameter(TextureTarget.Texture2D,
-                TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
-            GL.TexParameter(TextureTarget.Texture2D,
-                TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
-            GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f,
-                LodBlockTextureRegistry.MaxSlots, LodBlockTextureRegistry.TableRows, 0,
-                PixelFormat.Rgba, PixelType.Float, pixels);
-            GL.BindTexture(TextureTarget.Texture2D, 0);
-
-            int retiredTexture = blockTableTexture;
-            blockTableTexture = replacementTexture;
-            replacementTexture = 0;
-            blockTableVersion = blockTextures.Version;
-            blockTexturesLive = true;
-            if (retiredTexture != 0)
-            {
-                try { GL.DeleteTexture(retiredTexture); }
-                catch { /* the replacement is already live; retirement is best effort */ }
-            }
+            CommitBlockTableUpload(uploadSucceeded: true, blockTextures.Version,
+                hasPreviousTexture: blockTableTexture != 0,
+                ref blockTableVersion, ref blockTexturesLive, ref blockTableFailed);
             SetTextureSlotEmission(blendPipelineEnabled && textureSlotSourceReady);
         }
         catch (Exception e)
         {
             try { GL.BindTexture(TextureTarget.Texture2D, 0); }
             catch { /* preserve the original failure */ }
-            if (replacementTexture != 0)
+            if (createdTexture != 0)
             {
-                try { GL.DeleteTexture(replacementTexture); }
+                try { GL.DeleteTexture(createdTexture); }
                 catch { /* preserve the original failure */ }
             }
 
-            blockTableFailed = true;
-            // Keep a previous successful table live for already-published textured meshes.
-            // The revision flip below prevents any queued result carrying newer slots from
-            // publishing, and the table retires once the old live count reaches zero.
-            blockTexturesLive = blockTableTexture != 0 && blockTexturesLive;
+            // Keep a previous successful table live for already-published textured meshes without
+            // advancing blockTableVersion. The revision flip below prevents any queued result
+            // carrying newer slots from publishing, and the table retires once the old live count
+            // reaches zero.
+            CommitBlockTableUpload(uploadSucceeded: false, blockTextures.Version,
+                hasPreviousTexture: blockTableTexture != 0,
+                ref blockTableVersion, ref blockTexturesLive, ref blockTableFailed);
             SetTextureSlotEmission(false);
             MaybeReleaseBlockTextureTable();
             capi.Logger.Warning(
@@ -5302,8 +5380,60 @@ public partial class LodTerrainRenderer : IRenderer
         }
     }
 
+    internal static bool CommitBlockTableUpload(
+        bool uploadSucceeded, int candidateVersion, bool hasPreviousTexture,
+        ref int liveVersion, ref bool tableLive, ref bool tableFailed)
+    {
+        if (uploadSucceeded)
+        {
+            liveVersion = candidateVersion;
+            tableLive = true;
+            return true;
+        }
+        tableFailed = true;
+        tableLive = hasPreviousTexture && tableLive;
+        return false;
+    }
+
+    internal static void StageBlockTextureTable(
+        LodBlockTextureRegistry registry, float[] pixels,
+        ref int stagedSlotEnd, ref int stagedPoolEntries)
+    {
+        int slotEnd = Math.Min(LodBlockTextureRegistry.MaxSlots, registry.SlotCount + 1);
+        int poolEntries = Math.Min(LodBlockTextureRegistry.PoolCapacity, registry.AlternatesAccepted);
+        if (slotEnd < stagedSlotEnd || poolEntries < stagedPoolEntries)
+            Array.Clear(pixels);
+
+        ReadOnlySpan<float> table = registry.TableSpan;
+        for (int slot = 0; slot < slotEnd; slot++)
+        {
+            int from = slot * LodBlockTextureRegistry.FloatsPerSlot;
+            for (int row = 0; row < LodBlockTextureRegistry.RowsPerSlot; row++)
+            {
+                int at = (row * LodBlockTextureRegistry.MaxSlots + slot) * 4;
+                pixels[at + 0] = table[from + row * 4 + 0];
+                pixels[at + 1] = table[from + row * 4 + 1];
+                pixels[at + 2] = table[from + row * 4 + 2];
+                pixels[at + 3] = table[from + row * 4 + 3];
+            }
+        }
+        int poolFloats = poolEntries * 4;
+        if (poolFloats > 0)
+        {
+            int poolAt = LodBlockTextureRegistry.RowsPerSlot * LodBlockTextureRegistry.MaxSlots * 4;
+            registry.PoolSpan.Slice(0, poolFloats).CopyTo(pixels.AsSpan(poolAt, poolFloats));
+        }
+        stagedSlotEnd = slotEnd;
+        stagedPoolEntries = poolEntries;
+    }
+
     void DisposeBlockTableTexture()
     {
+        blockTableStaging = null;
+        blockTableStagedRegistry = null;
+        blockTableStagedSlotEnd = 0;
+        blockTableStagedPoolEntries = 0;
+        blockTableRefreshErrorChecks = 0;
         if (blockTableTexture == 0) return;
         try { GL.DeleteTexture(blockTableTexture); }
         catch { /* teardown must not throw over a texture the driver already released */ }
@@ -5498,6 +5628,8 @@ public partial class LodTerrainRenderer : IRenderer
         readinessMaskFailed = true;
         readinessMaskActive = false;
         readinessMask = null;
+        readinessResyncCursor = 0;
+        readinessResyncInProgress = false;
         DisposeReadinessMaskTexture();
         seamField = null;
         DisposeSeamFieldTexture();
@@ -5568,7 +5700,7 @@ public partial class LodTerrainRenderer : IRenderer
     }
 
     /// <summary>
-    /// Rewrites the whole ownership atlas from the tracker's committed state.
+    /// Incrementally resyncs the ownership atlas against the tracker's committed state.
     ///
     /// <para>
     /// The atlas is fed incrementally, by publication, and an incremental mirror is only
@@ -5580,31 +5712,140 @@ public partial class LodTerrainRenderer : IRenderer
     /// texel claiming ownership the tracker does not have.
     /// </para>
     /// <para>
-    /// Rather than keep hunting for the next missing path, the mirror is rebuilt from the
-    /// authority once a second. It costs one pass over the window and at most one upload that
-    /// was already budgeted, and it bounds any future desync to a second by construction.
-    /// Disagreements are counted, because a non-zero figure here means an update path is
-    /// still missing and the resync is masking it.
+    /// Rather than keep hunting for the next missing path, the mirror is swept against the
+    /// authority on the <see cref="ReadinessFullRevalidateMilliseconds"/> cadence whenever no sweep
+    /// is already running, advancing in bounded per-frame slices
+    /// (<see cref="ReadinessResyncMaxCellsPerFrame"/> cells /
+    /// <see cref="ReadinessResyncMaxMillisecondsPerFrame"/> ms) so a large readiness window never
+    /// stalls one frame under client chunk-lock contention. Worst-case mask repair bound is one
+    /// revalidation interval plus the sliced sweep duration (while the 1-second hole-detection
+    /// revalidation itself continues running unconditionally). Disagreements are counted, because
+    /// a non-zero figure here means an update path is still missing and the resync is masking it.
+    /// </para>
+    /// <para>
+    /// The cursor walks the tracker's fixed power-of-two ring slots and is intentionally preserved
+    /// across window moves and map-edge dimension changes (reset only on tracker reallocation,
+    /// teardown, or mask disable) so a retained cell keeps a fixed cursor index and cannot be
+    /// starved during flight. Every cell in the active window is still visited so any stale GPU
+    /// ownership bit on a non-ready cell is cleared, while <see cref="VanillaChunkIsAir"/> runs
+    /// only on <see cref="VanillaReadinessState.VanillaReady"/> cells.
     /// </para>
     /// </summary>
-    void ResyncReadinessMask()
+    void ResyncReadinessMaskSlice()
     {
-        if (readiness == null || readinessMask == null || readinessMaskFailed) return;
-
-        for (int z = readiness.ActiveMinChunkZ; z < readiness.ActiveMinChunkZ + readiness.ActiveDepth; z++)
-        for (int x = readiness.ActiveMinChunkX; x < readiness.ActiveMinChunkX + readiness.ActiveWidth; x++)
-        for (int y = 0; y < readiness.VerticalChunks; y++)
+        if (readiness == null || readinessMask == null || readinessMaskFailed)
         {
-            var cell = new VanillaChunkCell(x, y, z);
-            // The chunk lookup stays authoritative here. The stored bit is a cache of this
-            // answer for the paths that cannot ask - a rebuild, and the shader mirror - and
-            // a chunk that stops being air after its publication would otherwise keep the
-            // stale bit forever. Refreshing it here bounds that to one resync interval.
-            bool air = VanillaChunkIsAir(cell);
-            readiness.SetMaskExcluded(cell, air);
-            bool owned = readiness.State(cell) == VanillaReadinessState.VanillaReady && !air;
-            if (readinessMask.Set(cell, owned)) ReadinessMaskResyncs++;
+            readinessResyncCursor = 0;
+            readinessResyncInProgress = false;
+            return;
         }
+
+        long maxTicks = Math.Max(1,
+            (long)Math.Ceiling(ReadinessResyncMaxMillisecondsPerFrame * Stopwatch.Frequency / 1000.0));
+        bool completed = StepResyncReadinessMask(
+            readiness, readinessMask, VanillaChunkIsAir,
+            ref readinessResyncCursor,
+            ReadinessResyncMaxCellsPerFrame, maxTicks,
+            out int resyncChanges);
+        ReadinessMaskResyncs += resyncChanges;
+        if (completed)
+        {
+            readinessResyncCursor = 0;
+            readinessResyncInProgress = false;
+        }
+    }
+
+    internal static bool StepReadinessRevalidateTick(
+        long nowMs, ref long lastRevalidateMs, long intervalMs,
+        bool maskAvailable, ref bool resyncInProgress, ref int resyncCursor)
+    {
+        if (nowMs - lastRevalidateMs < intervalMs) return false;
+        lastRevalidateMs = nowMs;
+        if (!resyncInProgress && maskAvailable)
+        {
+            resyncCursor = 0;
+            resyncInProgress = true;
+        }
+        return true;
+    }
+
+    internal static bool StepResyncReadinessMask(
+        VanillaRenderReadiness tracker,
+        VanillaReadinessMask mask,
+        System.Func<VanillaChunkCell, bool> isChunkAir,
+        ref int cursor,
+        int maxCells,
+        long maxTicks,
+        out int resyncChanges)
+    {
+        resyncChanges = 0;
+        int capacity = tracker.HorizontalCapacity;
+        int capacityMask = capacity - 1;
+        int width = tracker.ActiveWidth;
+        int depth = tracker.ActiveDepth;
+        int vertical = tracker.VerticalChunks;
+        int totalSlots = capacity * capacity * vertical;
+        if (width <= 0 || depth <= 0 || totalSlots <= 0 || cursor >= totalSlots)
+        {
+            cursor = totalSlots;
+            return true;
+        }
+
+        int minX = tracker.ActiveMinChunkX;
+        int minZ = tracker.ActiveMinChunkZ;
+        int strideZ = capacity * vertical;
+        long started = Stopwatch.GetTimestamp();
+        int visited = 0;
+
+        while (cursor < totalSlots && visited < maxCells)
+        {
+            // Walk the tracker's fixed power-of-two ring slots (ringZ, ringX, y) rather than
+            // window-relative or width-modulo coordinates so a retained cell keeps the exact same
+            // cursor index across BOTH window moves (minX/minZ shifts) AND map-edge window
+            // dimension changes (e.g. 69x69 -> 68x69 -> 69x69) without reallocation.
+            int idx = cursor;
+            int ringZ = idx / strideZ;
+            int rem = idx - ringZ * strideZ;
+            int dz = (ringZ - minZ) & capacityMask;
+            if (dz >= depth)
+            {
+                cursor += strideZ - rem;
+                continue;
+            }
+            int ringX = rem / vertical;
+            int y = rem - ringX * vertical;
+            int dx = (ringX - minX) & capacityMask;
+            if (dx >= width)
+            {
+                cursor += vertical - y;
+                continue;
+            }
+            cursor++;
+            var cell = new VanillaChunkCell(minX + dx, y, minZ + dz);
+
+            bool ready = tracker.State(cell) == VanillaReadinessState.VanillaReady;
+            if (ready)
+            {
+                bool air = isChunkAir(cell);
+                tracker.SetMaskExcluded(cell, air);
+                if (mask.Set(cell, !air)) resyncChanges++;
+            }
+            else
+            {
+                // Still clear any stale GPU mask texel without acquiring the client chunk lock.
+                if (mask.Set(cell, false)) resyncChanges++;
+            }
+
+            visited++;
+            if (visited < maxCells && cursor < totalSlots
+                && (ready || (visited & 31) == 0)
+                && Stopwatch.GetTimestamp() - started >= maxTicks)
+            {
+                break;
+            }
+        }
+
+        return cursor >= totalSlots;
     }
 
     /// <summary>
@@ -6549,6 +6790,21 @@ public partial class LodTerrainRenderer : IRenderer
     const string HitchLodTaa = "vh:lod anti-aliasing";
     const string HitchLodFarseer = "vh:lod farseer";
 
+    // CPU-only sub-parts of vh:prepare so flying/join hitches name the exact culprit without
+    // issuing nested GPU timer queries during .dlframe captures.
+    const string HitchPrepareBetween = "vh:prepare:other";
+    const string HitchPrepareShadows = "vh:prepare:shadows";
+    const string HitchPrepareReadiness = "vh:prepare:readiness";
+    const string HitchPrepareRevalidate = "vh:prepare:revalidate";
+    const string HitchPrepareResync = "vh:prepare:resync";
+    const string HitchPrepareBlockTable = "vh:prepare:blocktable";
+    const string HitchPrepareDemand = "vh:prepare:demand";
+    const string HitchPrepareSchedule = "vh:prepare:schedule";
+    const string HitchPrepareUpload = "vh:prepare:upload";
+    const string HitchPrepareSeasonal = "vh:prepare:seasonal";
+    const string HitchPrepareWalk = "vh:prepare:walk";
+    const string HitchPrepareFarseer = "vh:prepare:farseer";
+
     /// <summary>Per-frame measurement of the client's own frame interval against ours.</summary>
     public LodFrameTimeline FrameTimeline => frameTimeline;
 
@@ -6584,17 +6840,24 @@ public partial class LodTerrainRenderer : IRenderer
         steadyShadowIntensity = LodSteadyFogColour.SteadyShadowIntensity(capi.World.Calendar.SunPosition.Y,
             capi.World.Calendar.MoonPosition.Y, capi.World.Calendar.MoonPhaseBrightness);
         UpdateSeamWeatherLighting();
-        // Terrain shadows' height map: follow the camera, then send a few changed rows. Its
-        // upload uses its own texture unit, and the unit current before is put back.
-        shadowHeights.Follow(camPos.X, camPos.Z);
-        fineShadowHeights.Follow(camPos.X, camPos.Z);
-        if (TerrainShadowStrength > 0f)
+        // Terrain shadows' height map: follow the camera, then send changed rows only when dirty
+        // or uninitialized so steady frames avoid a redundant GL.GetInteger(ActiveTexture) query.
+        LodHitchMarks.Scope shadowHeightsPart = LodHitchMarks.EnterPart(
+            HitchPrepareBetween, HitchPrepareShadows, timeGpu: false);
+        try
         {
-            int activeUnit = GL.GetInteger(GetPName.ActiveTexture);
-            shadowHeights.Upload();
-            if (SmallShadowShare > 0f) fineShadowHeights.Upload();
-            GL.ActiveTexture((TextureUnit)activeUnit);
+            shadowHeights.Follow(camPos.X, camPos.Z);
+            fineShadowHeights.Follow(camPos.X, camPos.Z);
+            if (TerrainShadowStrength > 0f
+                && (shadowHeights.NeedsUpload || (SmallShadowShare > 0f && fineShadowHeights.NeedsUpload)))
+            {
+                int activeUnit = GL.GetInteger(GetPName.ActiveTexture);
+                if (shadowHeights.NeedsUpload) shadowHeights.Upload();
+                if (SmallShadowShare > 0f && fineShadowHeights.NeedsUpload) fineShadowHeights.Upload();
+                GL.ActiveTexture((TextureUnit)activeUnit);
+            }
         }
+        finally { shadowHeightsPart.Leave(); }
         frameCounter++;
         ConfigureRenderPaths();
         // Before anything reads a threshold: radial demand, residency and traversal all do.
@@ -6604,8 +6867,14 @@ public partial class LodTerrainRenderer : IRenderer
         ApplyGpuShadowRequest();
         SyncShadowLossInvalidation();
         ApplyGpuDrawFailureInjection();
-        UpdateLodShadowMap();
-        UpdateHorizonShadowMap();
+        LodHitchMarks.Scope shadowMapsPart = LodHitchMarks.EnterPart(
+            HitchPrepareBetween, HitchPrepareShadows, timeGpu: false);
+        try
+        {
+            bool lodShadowRebuilt = UpdateLodShadowMap();
+            UpdateHorizonShadowMap(deferRefresh: lodShadowRebuilt);
+        }
+        finally { shadowMapsPart.Leave(); }
         float viewDistance = ApprovedViewDistance();
 
         // Fixed before anything reads it, and before the occlusion queries are resolved:
@@ -6669,17 +6938,26 @@ public partial class LodTerrainRenderer : IRenderer
             && ActiveFarBuilder != null;
 
         LodPhaseStart phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
-        UpdateReadinessShadow(viewDistance);
+        LodHitchMarks.Scope readinessPart = LodHitchMarks.EnterPart(
+            HitchPrepareBetween, HitchPrepareReadiness, timeGpu: false);
+        try { UpdateReadinessShadow(viewDistance); }
+        finally { readinessPart.Leave(); }
         // Before any draw: a quad can carry a block slot instead of a colour, and a slot the
         // table does not describe yet would draw as black ground.
-        PublishBlockTextureTable();
+        LodHitchMarks.Scope blockTablePart = LodHitchMarks.EnterPart(
+            HitchPrepareBetween, HitchPrepareBlockTable, timeGpu: false);
+        try { PublishBlockTextureTable(); }
+        finally { blockTablePart.Leave(); }
         ReadinessCost.Add(phaseStart);
 
         if (prog == null || !shaderOk || prog.LoadError) return;
 
         // Demand exists independently of draw visibility. This runs before the empty-mesh
         // return below, breaking the old no-mesh -> no-walk -> no-request join cycle.
-        PlanRadialDemand();
+        LodHitchMarks.Scope demandPart = LodHitchMarks.EnterPart(
+            HitchPrepareBetween, HitchPrepareDemand, timeGpu: false);
+        try { PlanRadialDemand(); }
+        finally { demandPart.Leave(); }
 
         // Reclaim retired spans before scheduling or uploading even when the draw list is
         // empty (cold start or after eviction) so capacity never strands behind unsampled fences.
@@ -6690,16 +6968,28 @@ public partial class LodTerrainRenderer : IRenderer
         // rebuilds when the camera crosses a coarse cell; scheduling then consumes a
         // bounded nearest-first queue without scanning the complete dirty set.
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
-        PruneRenderDirty();
+        LodHitchMarks.Scope prunePart = LodHitchMarks.EnterPart(
+            HitchPrepareBetween, HitchPrepareDemand, timeGpu: false);
+        try { PruneRenderDirty(); }
+        finally { prunePart.Leave(); }
         PruneCost.Add(phaseStart);
 
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
-        ScheduleMeshJobs();
+        LodHitchMarks.Scope schedulePart = LodHitchMarks.EnterPart(
+            HitchPrepareBetween, HitchPrepareSchedule, timeGpu: false);
+        try { ScheduleMeshJobs(); }
+        finally { schedulePart.Leave(); }
         ScheduleCost.Add(phaseStart);
 
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
-        UploadFinishedMeshes();
-        SyncShadowLossInvalidation();
+        LodHitchMarks.Scope uploadPart = LodHitchMarks.EnterPart(
+            HitchPrepareBetween, HitchPrepareUpload, timeGpu: false);
+        try
+        {
+            UploadFinishedMeshes();
+            SyncShadowLossInvalidation();
+        }
+        finally { uploadPart.Leave(); }
         UploadCost.Add(phaseStart);
 
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
@@ -6707,7 +6997,10 @@ public partial class LodTerrainRenderer : IRenderer
         EvictCost.Add(phaseStart);
 
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
-        RefreshSeasonalState();
+        LodHitchMarks.Scope seasonalPart = LodHitchMarks.EnterPart(
+            HitchPrepareBetween, HitchPrepareSeasonal, timeGpu: false);
+        try { RefreshSeasonalState(); }
+        finally { seasonalPart.Leave(); }
         SeasonalCost.Add(phaseStart);
         if (opaqueSections.Count == 0 && waterMeshes.Count == 0)
         {
@@ -6742,9 +7035,15 @@ public partial class LodTerrainRenderer : IRenderer
         LastTemporalOcclusionEdgeDraws = 0;
 
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
-        drawList.Clear();
-        standInQuarters.Clear();
-        foreach (long top in world.TopLevelKeys) CollectDrawNodes(top);
+        LodHitchMarks.Scope walkPart = LodHitchMarks.EnterPart(
+            HitchPrepareBetween, HitchPrepareWalk, timeGpu: false);
+        try
+        {
+            drawList.Clear();
+            standInQuarters.Clear();
+            foreach (long top in world.TopLevelKeys) CollectDrawNodes(top);
+        }
+        finally { walkPart.Leave(); }
         WalkCost.Add(phaseStart);
         LastDrawCount = drawList.Count;
         LastTraversalCulledCount = traversalCulledThisFrame;

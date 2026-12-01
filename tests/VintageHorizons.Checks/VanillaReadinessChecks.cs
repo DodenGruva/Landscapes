@@ -32,6 +32,7 @@ public static class VanillaReadinessChecks
         BandOwnershipIgnoresTheCellsNoMeshOccupies(c);
         FreshChunksAreRecheckedUntilHandedOver(c);
         FreshChunkWatchesEndCleanly(c);
+        IncrementalResyncSkipsChunkLookupsOnUnreadyCells(c);
     }
 
     /// <summary>
@@ -1502,5 +1503,153 @@ public static class VanillaReadinessChecks
         c.True(renderer.Contains("GL.PolygonOffset(1.0f, 2.0f);", StringComparison.Ordinal)
             && renderer.Contains("GL.PolygonOffset(0f, 0f);", StringComparison.Ordinal),
             "seam-tier opaque batches apply and restore PolygonOffsetFill to stop coplanar vertical-face Z-fighting");
+    }
+
+    /// <summary>
+    /// 0.5.4-dev.13: incremental readiness mask resync visits every cell in the active window
+    /// across bounded slices so stale GPU mask bits on non-ready cells are still cleared, while
+    /// the chunk-air lookup runs strictly on VanillaReady cells.
+    /// </summary>
+    static void IncrementalResyncSkipsChunkLookupsOnUnreadyCells(Check c)
+    {
+        var model = new VanillaRenderReadiness(4, 2);
+        model.SetWindow(0, 0, 4, 4); // 4 * 4 * 2 = 32 cells
+        var mask = new VanillaReadinessMask(4, 2);
+
+        var readySolid = new VanillaChunkCell(1, 0, 1);
+        var readyAir = new VanillaChunkCell(2, 1, 2);
+        var staleUnready = new VanillaChunkCell(3, 0, 3);
+
+        CommitReady(model, readySolid, frame: 10);
+        CommitReady(model, readyAir, frame: 11);
+
+        // Seed deliberate drift: readySolid missing from mask, readyAir & staleUnready stuck true.
+        mask.Set(readySolid, false);
+        mask.Set(readyAir, true);
+        mask.Set(staleUnready, true);
+
+        int airLookups = 0;
+        bool IsChunkAir(VanillaChunkCell cell)
+        {
+            airLookups++;
+            return cell == readyAir;
+        }
+
+        int cursor = 0;
+        int slices = 0;
+        int totalChanges = 0;
+        bool done = false;
+        while (!done)
+        {
+            done = LodTerrainRenderer.StepResyncReadinessMask(
+                model, mask, IsChunkAir, ref cursor,
+                maxCells: 5, maxTicks: long.MaxValue, out int sliceChanges);
+            slices++;
+            totalChanges += sliceChanges;
+            c.True(slices <= 10, "resync converges in bounded slices");
+        }
+
+        c.Eq(7, slices, "32 cells at 5 cells/slice takes ceil(32/5) = 7 slices");
+        c.Eq(32, cursor, "cursor reaches exact total cell count on completion");
+        c.Eq(2, airLookups, "chunk-air lookup runs ONLY on the 2 VanillaReady cells, never on the 30 unready cells");
+        c.Eq(3, totalChanges, "resync repairs all 3 drifted mask bits (1 ready set + 1 air clear + 1 stale unready clear)");
+        c.True(mask.IsReady(readySolid), "solid ready cell is marked ready in GPU mask");
+        c.False(mask.IsReady(readyAir), "air ready cell is cleared in GPU mask");
+        c.False(mask.IsReady(staleUnready), "stale unready cell is cleared in GPU mask without a chunk lookup");
+        c.Eq(0, model.HighestSuppressingY(1, 1), "solid ready cell remains suppressing");
+        c.Eq(-1, model.HighestSuppressingY(2, 2), "air ready cell is excluded from suppression");
+
+        // Time-budget guard: maxTicks = 0 stops immediately once a ready cell triggers the clock check.
+        int timedCursor = 0;
+        bool timedDone = LodTerrainRenderer.StepResyncReadinessMask(
+            model, mask, IsChunkAir, ref timedCursor,
+            maxCells: 32, maxTicks: 0, out _);
+        c.False(timedDone, "zero tick budget stops early instead of running the whole window");
+        c.True(timedCursor > 0 && timedCursor < 32, "time-budgeted slice advances partway through the window");
+
+        // 1-second revalidation cadence must keep firing even while a sliced resync is still in
+        // progress, without resetting the active resync cursor back to 0.
+        long lastRevalidate = 1000;
+        bool resyncActive = false;
+        int resyncCursor = 0;
+        c.True(LodTerrainRenderer.StepReadinessRevalidateTick(
+                nowMs: 2000, ref lastRevalidate, intervalMs: 1000,
+                maskAvailable: true, ref resyncActive, ref resyncCursor),
+            "first 1s tick triggers revalidation");
+        c.True(resyncActive && resyncCursor == 0, "and arms a new resync from cursor 0");
+        resyncCursor = 17;
+        c.True(LodTerrainRenderer.StepReadinessRevalidateTick(
+                nowMs: 3000, ref lastRevalidate, intervalMs: 1000,
+                maskAvailable: true, ref resyncActive, ref resyncCursor),
+            "next 1s tick still triggers revalidation while resync is still running");
+        c.Eq(17, resyncCursor, "without resetting the in-progress resync cursor");
+        c.True(resyncActive, "and keeps the resync running");
+
+        // Flight continuity: moving the window across slices (with WriteMask rebuilding from
+        // tracker state) must not starve air-exclusion repair on a retained cell.
+        var flightModel = new VanillaRenderReadiness(8, 2);
+        flightModel.SetWindow(0, 0, 6, 6); // 72 cells
+        var flightMask = new VanillaReadinessMask(8, 2);
+        var retained = new VanillaChunkCell(4, 0, 4);
+        CommitReady(flightModel, retained, frame: 50);
+        flightModel.SetMaskExcluded(retained, false);
+        flightModel.WriteMask(flightMask);
+        c.True(flightMask.IsReady(retained), "precondition: retained cell suppresses cached ground");
+
+        // The retained cell becomes air while the player flies forward one chunk every slice.
+        int flightCursor = 0;
+        bool flightDone = false;
+        int flightSlices = 0;
+        for (int step = 0; step < 20 && !flightDone; step++)
+        {
+            if (step < 3)
+            {
+                flightModel.SetWindow(step + 1, step + 1, 6, 6, 60 + step);
+                flightModel.WriteMask(flightMask);
+            }
+            flightDone = LodTerrainRenderer.StepResyncReadinessMask(
+                flightModel, flightMask, cell => cell == retained,
+                ref flightCursor, maxCells: 12, maxTicks: long.MaxValue, out _);
+            flightSlices++;
+        }
+        c.True(flightDone, "resync finishes across window moves instead of starving during flight");
+        c.False(flightMask.IsReady(retained), "retained cell that became air is cleared from GPU mask");
+        c.Eq(-1, flightModel.HighestSuppressingY(4, 4), "and its air exclusion is updated in the tracker");
+
+        // Map-edge window resize without tracker reallocation (69x69 -> 68x69 -> 69x69 inside
+        // capacity 128): ring-slot indexing keeps the retained cell at a fixed cursor slot so
+        // shrinking and regrowing ActiveWidth mid-sweep never skips it.
+        var edgeModel = new VanillaRenderReadiness(128, 2);
+        edgeModel.SetWindow(0, 0, 69, 69);
+        var edgeMask = new VanillaReadinessMask(128, 2);
+        var edgeRetained = new VanillaChunkCell(67, 0, 40);
+        CommitReady(edgeModel, edgeRetained, frame: 80);
+        edgeModel.SetMaskExcluded(edgeRetained, false);
+        edgeModel.WriteMask(edgeMask);
+        c.True(edgeMask.IsReady(edgeRetained), "precondition: map-edge retained cell suppresses cached ground");
+
+        int edgeCursor = 0;
+        bool edgeDone = false;
+        int edgeSlices = 0;
+        while (!edgeDone && edgeSlices < 64)
+        {
+            if (edgeSlices == 11)
+            {
+                edgeModel.SetWindow(0, 0, 68, 69, 90);
+                edgeModel.WriteMask(edgeMask);
+            }
+            else if (edgeSlices == 12)
+            {
+                edgeModel.SetWindow(0, 0, 69, 69, 91);
+                edgeModel.WriteMask(edgeMask);
+            }
+            edgeDone = LodTerrainRenderer.StepResyncReadinessMask(
+                edgeModel, edgeMask, cell => cell == edgeRetained,
+                ref edgeCursor, maxCells: 512, maxTicks: long.MaxValue, out _);
+            edgeSlices++;
+        }
+        c.True(edgeDone, "ring-slot resync finishes across map-edge 69x69 -> 68x69 -> 69x69 resizes");
+        c.False(edgeMask.IsReady(edgeRetained), "map-edge retained cell that became air is cleared from GPU mask");
+        c.Eq(-1, edgeModel.HighestSuppressingY(67, 40), "and its air exclusion is updated in the tracker");
     }
 }

@@ -29,6 +29,7 @@ public static class HitchRecorderChecks
         WritesTheMinuteOffTheCallingThread(c);
         NamesTheCollector(c);
         WritesCorrelatedCpuFrames(c);
+        BlamesNestedPrepareSubPart(c);
     }
 
     static void WritesCorrelatedCpuFrames(Check c)
@@ -335,5 +336,92 @@ public static class HitchRecorderChecks
         }
         root.ElapsedTicks = total;
         return root;
+    }
+
+    /// <summary>
+    /// 0.5.4-dev.13: CPU-only nested vh:prepare:* sub-parts blame the exact slow sub-phase without
+    /// double-counting into vh:prepare or vh:prepare:readiness, and EnterPart(timeGpu: false)
+    /// records a nested child range under FrameProfilerUtil.
+    /// </summary>
+    static void BlamesNestedPrepareSubPart(Check c)
+    {
+        var log = new CaptureLogger();
+        var recorder = new LodHitchRecorder(null, log);
+        recorder.BeginWindowForChecks();
+
+        long start = 1;
+        for (int frame = 0; frame < 3000; frame++)
+        {
+            bool spike = frame % 40 == 39;
+            double resyncMs = spike ? 23.0 : 0.0;
+            double readinessSelfMs = 0.5;
+            double shadowsMs = 0.25;
+            double otherMs = 0.25;
+
+            var resyncRange = new ProfileEntryRange
+            {
+                Code = "vh:prepare:resync",
+                ElapsedTicks = (long)(resyncMs * TicksPerMs),
+            };
+            var readinessRange = new ProfileEntryRange
+            {
+                Code = "vh:prepare:readiness",
+                Marks = new Dictionary<string, ProfileEntry>
+                {
+                    ["vh:prepare:readiness"] = new ProfileEntry((int)(readinessSelfMs * TicksPerMs), 1),
+                },
+                ChildRanges = new Dictionary<string, ProfileEntryRange>
+                {
+                    ["vh:prepare:resync"] = resyncRange,
+                },
+                ElapsedTicks = (long)((readinessSelfMs + resyncMs) * TicksPerMs),
+            };
+            var shadowsRange = new ProfileEntryRange
+            {
+                Code = "vh:prepare:shadows",
+                ElapsedTicks = (long)(shadowsMs * TicksPerMs),
+            };
+            var prepareRange = new ProfileEntryRange
+            {
+                Code = "vh:prepare",
+                Marks = new Dictionary<string, ProfileEntry>
+                {
+                    ["vh:prepare:other"] = new ProfileEntry((int)(otherMs * TicksPerMs), 1),
+                },
+                ChildRanges = new Dictionary<string, ProfileEntryRange>
+                {
+                    ["vh:prepare:shadows"] = shadowsRange,
+                    ["vh:prepare:readiness"] = readinessRange,
+                },
+                ElapsedTicks = (long)((otherMs + shadowsMs + readinessSelfMs + resyncMs) * TicksPerMs),
+            };
+
+            ProfileEntryRange root = Frame(start, [("gametick", 2.0), ("end", 5.0)]);
+            root.ChildRanges = new Dictionary<string, ProfileEntryRange>
+            {
+                ["vh:prepare"] = prepareRange,
+            };
+            root.ElapsedTicks += prepareRange.ElapsedTicks;
+
+            recorder.Feed(root, 0, 0);
+            start += root.ElapsedTicks;
+        }
+        recorder.WriteReport("check");
+
+        string? blamed = log.Lines.FirstOrDefault(l => l.Contains("blamed on", StringComparison.Ordinal));
+        c.True(blamed != null && blamed.Contains("vh:prepare:resync", StringComparison.Ordinal),
+            "nested vh:prepare:resync spike is blamed directly");
+        c.False(blamed != null && blamed.Contains("vh:prepare:readiness", StringComparison.Ordinal),
+            "parent vh:prepare:readiness is not double-counted when its child spikes");
+        c.False(blamed != null && blamed.Contains("vh:prepare:other", StringComparison.Ordinal),
+            "sibling vh:prepare:other is not blamed for a resync spike");
+        c.True(log.Lines.Any(l => l.Contains("worst:", StringComparison.Ordinal)
+                && l.Contains("unusually slow: vh:prepare:resync +", StringComparison.Ordinal)),
+            "worst frames name vh:prepare:resync directly");
+
+        // EnterPart(timeGpu: false) with no active profiler is a clean no-op.
+        LodHitchMarks.Scope noop = LodHitchMarks.EnterPart("vh:prepare:other", "vh:prepare:shadows", timeGpu: false);
+        noop.Leave();
+        c.True(true, "EnterPart(timeGpu: false) leaves cleanly when no profiler is active");
     }
 }

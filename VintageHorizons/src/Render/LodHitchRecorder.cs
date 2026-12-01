@@ -128,15 +128,16 @@ public static class LodHitchMarks
 
     /// <summary>
     /// A part inside an open range, timed but not tallied: its allocations already count
-    /// toward the range around it.
+    /// toward the range around it. Pass <paramref name="timeGpu"/> = false for pure-CPU
+    /// sub-parts so frame captures do not issue nested GPU timer queries.
     /// </summary>
-    public static Scope EnterPart(string between, string part)
+    public static Scope EnterPart(string between, string part, bool timeGpu = true)
     {
         FrameProfilerUtil? recording = profiler;
         if (recording == null) return default;
         recording.Mark(between);
         recording.Enter(part);
-        return new Scope(recording, part, tally: false);
+        return new Scope(recording, part, tally: false, timeGpu: timeGpu);
     }
 
     /// <summary>Opens a range, or returns an empty scope when not recording.</summary>
