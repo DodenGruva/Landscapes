@@ -24,6 +24,11 @@ public partial class LodTerrainRenderer
     int skippingGroundSampler = -1;
     string orderedWeatherStatus = "waiting for the first volumetric cloud pass";
     bool orderedWeatherFailed;
+    bool orderedWeatherActive;
+    bool orderedWeatherHadField;
+    bool orderedWeatherSkippedGroups;
+    int orderedWeatherWetTiles;
+    int orderedWeatherTotalTiles;
     int precipitationErrorChecksLeft = PrecipitationStartupErrorChecks;
     bool precipitationReportedPendingError;
     int verifiedWeatherFramebuffer;
@@ -110,6 +115,8 @@ public partial class LodTerrainRenderer
         (weatherResolveProgram as IDisposable)?.Dispose();
         skippingWeatherProgram = weatherResolveProgram = verifiedWeatherProgram = null;
         orderedWeatherProgram = cloudsOnlyProgram = null;
+        orderedWeatherActive = false;
+        orderedWeatherStatus = "waiting for the first volumetric cloud pass";
         ReleaseWeatherBounds();
         if (rainFoldNoiseTexture != 0) GL.DeleteTexture(rainFoldNoiseTexture);
         rainFoldNoiseTexture = 0;
@@ -136,6 +143,8 @@ public partial class LodTerrainRenderer
         weatherResolveProgram = NewTaaProgram("lodweatherresolve");
         cloudsOnlyProgram = NewTaaProgram("lodprecipitationclouds");
         orderedWeatherFailed = false;
+        orderedWeatherActive = false;
+        orderedWeatherStatus = "waiting for the first volumetric cloud pass";
         precipitationErrorChecksLeft = PrecipitationStartupErrorChecks;
         verifiedWeatherFramebuffer = 0;
         verifiedWeatherProgram = null;
@@ -153,11 +162,22 @@ public partial class LodTerrainRenderer
 
     bool TryDrawOrderedWeather(CloudRendererMap cloudMap, float dt)
     {
-        if (!OrderedWeatherEnabled || !FarClouds.Enabled || orderedWeatherFailed) return false;
-        if (!FarCloudShadows.Available || capi.World?.Player?.Entity is not { } player)
+        if (!OrderedWeatherEnabled || !FarClouds.Enabled || orderedWeatherFailed)
+        {
+            orderedWeatherActive = false;
             return false;
+        }
+        if (!FarCloudShadows.Available || capi.World?.Player?.Entity is not { } player)
+        {
+            orderedWeatherActive = false;
+            orderedWeatherStatus = !FarCloudShadows.Available
+                ? FarCloudShadows.NotAvailableReason ?? "cloud map not available, using the game's clouds"
+                : "waiting for the player";
+            return false;
+        }
 
         bool submitted = false;
+        orderedWeatherActive = false;
         var timing = LodHitchMarks.Enter("vs:oit ordered clouds", "dl:ordered-weather");
         try
         {
@@ -192,7 +212,10 @@ public partial class LodTerrainRenderer
             for (int i = 0; i < orderedProjection.Length; i++) orderedProjection[i] = (float)projection[i];
             if (Mat4f.Invert(rainInvProjection, orderedProjection) == null
                 || Mat4f.Invert(rainInvView, capi.Render.CameraMatrixOriginf) == null)
+            {
+                orderedWeatherStatus = "waiting for camera matrices";
                 return false;
+            }
 
             FarRainTable.Result? field = null;
             if (DrawsFallingPrecipitation && OrderedPrecipitationDensity > 0f
@@ -222,10 +245,16 @@ public partial class LodTerrainRenderer
             IShaderProgram? program = field == null ? cloudsOnlyProgram
                 : skipGroups ? skippingWeatherProgram : orderedWeatherProgram;
             if (program is not { LoadError: false, Disposed: false } shader)
+            {
+                orderedWeatherStatus = "ordered weather shader unavailable";
                 return false;
+            }
             IShaderProgram? resolveShader = field != null ? weatherResolveProgram : null;
             if (field != null && resolveShader is not { LoadError: false, Disposed: false })
+            {
+                orderedWeatherStatus = "ordered weather resolve shader unavailable";
                 return false;
+            }
             IShaderProgram drawShader = resolveShader ?? shader;
             if (target.FboId != verifiedWeatherFramebuffer || !ReferenceEquals(drawShader, verifiedWeatherProgram))
             {
@@ -237,6 +266,11 @@ public partial class LodTerrainRenderer
             }
             DrawOrderedWeather(shader, resolveShader, primary, liquid, frame, field, camera, player, skipGroups,
                 attachedDepth == primary.DepthTextureId, ref submitted);
+            orderedWeatherActive = true;
+            orderedWeatherHadField = field != null;
+            orderedWeatherSkippedGroups = skipGroups;
+            orderedWeatherWetTiles = field?.PrecipitatingTiles ?? 0;
+            orderedWeatherTotalTiles = field != null ? field.Grid.Width * field.Grid.Width : 0;
             orderedWeatherStatus = field == null ? "drawing clouds" : "drawing clouds and precipitation at half resolution";
             if (skipGroups)
                 orderedWeatherStatus = field == null ? "drawing clouds with empty-space skipping"
@@ -245,11 +279,28 @@ public partial class LodTerrainRenderer
         catch (Exception e)
         {
             orderedWeatherFailed = true;
+            orderedWeatherActive = false;
             orderedWeatherStatus = "stopped after a render error, using the game's clouds";
             capi.Logger.Warning("[Landscapes] ordered weather stopped: {0}", e.Message);
         }
         finally { timing.Leave(); }
         return submitted;
+    }
+
+    internal string DescribeOrderedWeather() =>
+        FormatOrderedWeatherTelemetry(
+            orderedWeatherActive, orderedWeatherHadField, orderedWeatherSkippedGroups,
+            orderedWeatherWetTiles, orderedWeatherTotalTiles, orderedWeatherStatus);
+
+    internal static string FormatOrderedWeatherTelemetry(
+        bool active, bool hadField, bool skipGroups, int wetTiles, int totalTiles, string fallbackStatus)
+    {
+        if (!active) return fallbackStatus;
+        string mode = hadField ? "half-res clouds+precip" : "clouds-only";
+        string skip = skipGroups ? "group-skip on" : "group-skip off";
+        if (!hadField || totalTiles <= 0) return $"{mode} (no precipitation field, {skip})";
+        double pct = 100.0 * wetTiles / totalTiles;
+        return $"{mode} ({wetTiles}/{totalTiles} tiles wet = {pct.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}%, {skip})";
     }
 
     static bool HasOrderedWeatherAttachments()

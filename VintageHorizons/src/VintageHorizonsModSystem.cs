@@ -3784,6 +3784,8 @@ public partial class VintageHorizonsModSystem : ModSystem
                 renderer.LiveGpuMeshBytes / (1024.0 * 1024.0),
                 renderer.LiveOpaqueVertices, renderer.LiveOpaqueIndices,
                 renderer.LiveWaterVertices, renderer.LiveWaterIndices);
+            if (FarClouds.Enabled && renderer.OrderedWeatherEnabled)
+                Mod.Logger.Detail("  ordered weather: {0}", renderer.DescribeOrderedWeather());
 
             string? arena = renderer.DescribeGpuArena();
             if (arena != null)

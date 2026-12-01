@@ -362,6 +362,45 @@ public static class FarRainChecks
             };
             c.True(uniforms.All(names.Contains), pass + " bounds bindings are visible to the game's uniform collector");
         }
+
+        string precipBody = File.ReadAllText(Path.Combine(mod, "assets", "dodenslandscapes",
+            "shaderincludes", "lodprecipitationbody.fsh"));
+        c.True(precipBody.All(ch => ch < 128), "lodprecipitationbody.fsh is pure ASCII (G10)");
+        c.True(precipBody.Contains("void marchFallGroups(", StringComparison.Ordinal),
+            "lodprecipitationbody.fsh defines coarse weatherGroups skipping for falling precipitation");
+        int fastPathIdx = precipBody.IndexOf("if (!crossesCloud)", StringComparison.Ordinal);
+        int preCloudIdx = precipBody.IndexOf("if (crossesFall && fallFrom < cloudFrom)", StringComparison.Ordinal);
+        int fastGroupCall = fastPathIdx >= 0 ? precipBody.IndexOf("marchFallGroups(", fastPathIdx, StringComparison.Ordinal) : -1;
+        int preGroupCall = preCloudIdx >= 0 ? precipBody.IndexOf("marchFallGroups(", preCloudIdx, StringComparison.Ordinal) : -1;
+        c.True(fastPathIdx >= 0 && fastGroupCall > fastPathIdx && fastGroupCall < preCloudIdx,
+            "below-cloud !crossesCloud fast path uses weatherGroups skipping");
+        c.True(preCloudIdx >= 0 && preGroupCall > preCloudIdx,
+            "pre-cloud fallFrom < cloudFrom span uses weatherGroups skipping with deferred end merge");
+        int traceStartIdx = precipBody.IndexOf("void traceVolume(", StringComparison.Ordinal);
+        int boundsFetchIdx = precipBody.IndexOf("vec4 bounds = texelFetch(weatherBounds, ivec2(0), 0);", StringComparison.Ordinal);
+        int nonOitElseIdx = boundsFetchIdx >= 0 ? precipBody.IndexOf("#else\n#if VH_CLOUDS_ONLY == 0", boundsFetchIdx, StringComparison.Ordinal) : -1;
+        if (nonOitElseIdx < 0 && boundsFetchIdx >= 0)
+            nonOitElseIdx = precipBody.IndexOf("#else\r\n#if VH_CLOUDS_ONLY == 0", boundsFetchIdx, StringComparison.Ordinal);
+        int earlyGroundWalk = traceStartIdx >= 0 && boundsFetchIdx > traceStartIdx
+            ? precipBody.IndexOf("startGroundWalk(", traceStartIdx, boundsFetchIdx - traceStartIdx, StringComparison.Ordinal)
+            : -1;
+        int oitGroundWalkIdx = boundsFetchIdx >= 0 && nonOitElseIdx > boundsFetchIdx
+            ? precipBody.IndexOf("startGroundWalk(ray.xz)", boundsFetchIdx, nonOitElseIdx - boundsFetchIdx, StringComparison.Ordinal)
+            : -1;
+        c.True(traceStartIdx >= 0 && boundsFetchIdx > traceStartIdx && earlyGroundWalk < 0 && oitGroundWalkIdx > boundsFetchIdx,
+            "OIT trace reads weatherBounds before initializing GroundWalk on fall-capable rays");
+
+        c.Eq("waiting", LodTerrainRenderer.FormatOrderedWeatherTelemetry(false, false, false, 0, 0, "waiting"),
+            "inactive weather telemetry reports fallback status");
+        c.Eq("clouds-only (no precipitation field, group-skip on)",
+            LodTerrainRenderer.FormatOrderedWeatherTelemetry(true, false, true, 0, 0, "waiting"),
+            "clouds-only telemetry reports no precipitation field and group-skip flag");
+        c.Eq("half-res clouds+precip (150/10000 tiles wet = 1.5%, group-skip on)",
+            LodTerrainRenderer.FormatOrderedWeatherTelemetry(true, true, true, 150, 10000, "waiting"),
+            "sparse wet telemetry reports wet tile share and group-skip on");
+        c.Eq("half-res clouds+precip (4000/10000 tiles wet = 40.0%, group-skip off)",
+            LodTerrainRenderer.FormatOrderedWeatherTelemetry(true, true, false, 4000, 10000, "waiting"),
+            "broad storm telemetry reports wet tile share and group-skip off");
     }
 
     static void PrecipitationModes(Check c)

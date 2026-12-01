@@ -65,7 +65,7 @@ public partial class LodTerrainRenderer
         get
         {
             string volume = OrderedWeatherEnabled
-                ? "ordered clouds: " + (FarClouds.Enabled ? orderedWeatherStatus : "Far Clouds is off")
+                ? "ordered clouds: " + (FarClouds.Enabled ? DescribeOrderedWeather() : "Far Clouds is off")
                 : "game's volumetric clouds selected";
             volume += RainShaftsEnabled && RainReachBlocks > 0
                 ? $"; precipitation reach {RainReachBlocks} blocks" : "; falling precipitation off";

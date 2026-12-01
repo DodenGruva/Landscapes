@@ -330,6 +330,83 @@ void marchFallSpan(inout vec4 result, float from, float to, vec3 ray,
         spanFrom = spanEnd;
     }
 }
+
+#if USEOIT > 0 && VH_WEATHER_GROUPS > 0
+// Skip dry 8x8 cloud groups before marching falling precipitation. Snaps each wet group's
+// interval outward to the quadratic lattice T(k) = 18*k + 0.65*k^2 (clamped to [origFrom, to])
+// before merging contiguous/overlapping runs, so every lattice step straddling a wet/dry group
+// boundary keeps its exact original midpoint and dt without double-sampling. When deferEnd is
+// true, a trailing wet run reaching `to` is returned in outPendingFrom/outPendingTo so the
+// cloud loop can merge it seamlessly with the first tile.
+void marchFallGroups(inout vec4 result, float from, float to, vec3 ray,
+    vec2 invRainSpan, ivec2 cloudSize, inout GroundWalk ground, vec2 localInterval,
+    bool deferEnd, out float outPendingFrom, out float outPendingTo)
+{
+    outPendingFrom = -1.0;
+    outPendingTo = -1.0;
+    if (precipitationDensity <= 0.0 || to <= from || result.a >= 0.965) return;
+    float origFrom = from;
+    ivec2 groupSize = textureSize(weatherGroups, 0);
+    float groupSpacing = 8.0 * cloudTileBlocks;
+    GridWalk groups = startGrid(ray.xz, cloudOrigin, groupSpacing, groupSize, from, to);
+    int maxGroups = groupSize.x + groupSize.y + 4;
+    float wetFrom = -1.0, wetTo = -1.0;
+    for (int g = 0; g < maxGroups && from < to && result.a < 0.965; g++)
+    {
+        float end = min(to, min(groups.nextEdge.x, groups.nextEdge.y));
+        if (end > from)
+        {
+            vec4 localBounds = texelFetch(weatherGroups, groups.cell, 0);
+            float p0 = from, p1 = end;
+            bool wet = localBounds.w > 0.0
+                && clipAxis(ray.y, -cameraY, cloudLevel + localBounds.z * cloudTileBlocks - cameraY, p0, p1);
+            if (wet)
+            {
+                float kLo = max(0.0, floor((-18.0 + sqrt(324.0 + 2.6 * p0)) / 1.3));
+                float kHi = max(0.0, ceil((-18.0 + sqrt(324.0 + 2.6 * p1)) / 1.3));
+                p0 = max(origFrom, 18.0 * kLo + 0.65 * kLo * kLo);
+                p1 = min(to, 18.0 * kHi + 0.65 * kHi * kHi);
+                if (wetFrom < 0.0) { wetFrom = p0; wetTo = p1; }
+                else if (p0 <= wetTo + 0.01) wetTo = max(wetTo, p1);
+                else
+                {
+                    marchFallSpan(result, wetFrom, wetTo, ray, invRainSpan, cloudSize, ground, localInterval);
+                    wetFrom = p0; wetTo = p1;
+                }
+            }
+        }
+        if (end >= to) break;
+        advanceGrid(groups, end);
+        if (!insideGrid(groups, groupSize)) break;
+        from = end;
+    }
+    if (wetFrom >= 0.0 && result.a < 0.965)
+    {
+        if (deferEnd && wetTo >= to - 0.01)
+        {
+            outPendingFrom = wetFrom;
+            outPendingTo = to;
+        }
+        else
+        {
+            marchFallSpan(result, wetFrom, wetTo, ray, invRainSpan, cloudSize, ground, localInterval);
+        }
+    }
+    if (deferEnd && outPendingFrom < 0.0 && result.a < 0.965)
+    {
+        // Even when the pre-cloud tail is dry, carry the start of any lattice step straddling `to`
+        // (cloudFrom) into pendingFrom..pendingTo so a wet cloud cell right after `cloudFrom`
+        // keeps the exact original step midpoint and dt.
+        float kEnd = max(0.0, floor((-18.0 + sqrt(324.0 + 2.6 * to)) / 1.3));
+        float tEdge = max(origFrom, 18.0 * kEnd + 0.65 * kEnd * kEnd);
+        if (tEdge < to - 0.01 && (wetTo < 0.0 || tEdge >= wetTo - 0.01))
+        {
+            outPendingFrom = tEdge;
+            outPendingTo = to;
+        }
+    }
+}
+#endif
 #endif
 
 vec4 depthPoint(ivec2 pixel)
@@ -358,6 +435,56 @@ void traceVolume(vec4 viewEnd)
     float from = 0.0;
     if (!clipGrid(ray.xz, cloudOrigin, vec2(cloudSize) * cloudTileBlocks, from, to)
         || !clipAxis(ray.y, -cameraY, cloudLevel + 11.0 * cloudTileBlocks - cameraY, from, to)) return;
+#if USEOIT > 0
+    // Read global bounds before precipitation/ground setup so empty-sky and dry-horizon rays
+    // exit without touching rainTable or farseerGround.
+    vec4 bounds = texelFetch(weatherBounds, ivec2(0), 0);
+    float cloudFrom = from, cloudTo = to;
+    bool crossesCloud = bounds.y > bounds.x
+        && clipAxis(ray.y, cloudLevel + bounds.x * cloudTileBlocks - cameraY,
+            cloudLevel + bounds.y * cloudTileBlocks - cameraY, cloudFrom, cloudTo);
+#if VH_CLOUDS_ONLY > 0
+    if (!crossesCloud) return;
+    from = cloudFrom;
+    to = cloudTo;
+#else
+    float fallFrom = from, fallTo = min(to, precipitationDistance(ray.xz, precipitationReach));
+    bool crossesFall = false;
+    vec2 invRainSpan = vec2(0.0);
+    vec2 localInterval = vec2(1e30, -1e30);
+    if (hasWeather != 0 && bounds.w > 0.0 && fallTo > fallFrom
+        && clipAxis(ray.y, -cameraY, cloudLevel + bounds.z * cloudTileBlocks - cameraY, fallFrom, fallTo))
+    {
+        ivec2 weatherSize = textureSize(rainTable, 0);
+        invRainSpan = 1.0 / (vec2(weatherSize) * rainTileBlocks);
+        vec2 weatherRayXZ = ray.xz + windSlant * ray.y;
+        vec2 dualOrigin = rainOrigin - vec2(0.5 * rainTileBlocks) + windSlant * (cloudLevel - cameraY);
+        if (clipGrid(weatherRayXZ, dualOrigin, vec2(weatherSize + ivec2(1)) * rainTileBlocks, fallFrom, fallTo))
+        {
+            localInterval = localPrecipitationInterval(ray.xz);
+            crossesFall = !(fallFrom >= localInterval.x && fallTo <= localInterval.y);
+        }
+    }
+    if (!crossesCloud && !crossesFall) return;
+    GroundWalk ground;
+    if (crossesFall) ground = startGroundWalk(ray.xz);
+    // Fast path: ray stays strictly below all clouds, so skip the cloud grid walk completely,
+    // while still skipping dry 8x8 weather groups when group skipping is active.
+    if (!crossesCloud)
+    {
+#if VH_WEATHER_GROUPS > 0
+        float unusedFrom, unusedTo;
+        marchFallGroups(outVolume, fallFrom, fallTo, ray, invRainSpan, cloudSize, ground, localInterval,
+            false, unusedFrom, unusedTo);
+#else
+        marchFallSpan(outVolume, fallFrom, fallTo, ray, invRainSpan, cloudSize, ground, localInterval);
+#endif
+        return;
+    }
+    from = crossesFall ? min(cloudFrom, fallFrom) : cloudFrom;
+    to = crossesFall ? max(cloudTo, fallTo) : cloudTo;
+#endif
+#else
 #if VH_CLOUDS_ONLY == 0
     ivec2 weatherSize = textureSize(rainTable, 0);
     vec2 invRainSpan = 1.0 / (vec2(weatherSize) * rainTileBlocks);
@@ -369,49 +496,29 @@ void traceVolume(vec4 viewEnd)
     bool crossesWeather = hasWeather != 0 && weatherTo > weatherFrom
         && clipGrid(weatherRayXZ, dualOrigin, vec2(weatherSize + ivec2(1)) * rainTileBlocks, weatherFrom, weatherTo);
     vec2 localInterval = crossesWeather ? localPrecipitationInterval(ray.xz) : vec2(1e30, -1e30);
-#endif
-#if USEOIT > 0
-    // Even broad storms have empty space above and below the contributing layers.
-    vec4 bounds = texelFetch(weatherBounds, ivec2(0), 0);
-    float cloudFrom = from, cloudTo = to;
-    bool crossesCloud = bounds.y > bounds.x
-        && clipAxis(ray.y, cloudLevel + bounds.x * cloudTileBlocks - cameraY,
-            cloudLevel + bounds.y * cloudTileBlocks - cameraY, cloudFrom, cloudTo);
-#if VH_CLOUDS_ONLY > 0
-    if (!crossesCloud) return;
-    from = cloudFrom;
-    to = cloudTo;
-#else
-    float fallFrom = weatherFrom, fallTo = weatherTo;
-    bool crossesFall = crossesWeather && bounds.w > 0.0
-        && !(weatherFrom >= localInterval.x && weatherTo <= localInterval.y)
-        && clipAxis(ray.y, -cameraY, cloudLevel + bounds.z * cloudTileBlocks - cameraY, fallFrom, fallTo);
-    if (!crossesCloud && !crossesFall) return;
-    // Fast path: ray stays strictly below all clouds, so skip the cloud grid walk completely.
-    if (!crossesCloud)
-    {
-        marchFallSpan(outVolume, fallFrom, fallTo, ray, invRainSpan, cloudSize, ground, localInterval);
-        return;
-    }
-    from = crossesFall ? min(cloudFrom, fallFrom) : cloudFrom;
-    to = crossesFall ? max(cloudTo, fallTo) : cloudTo;
-#endif
-#else
     float cloudFrom = from;
     float fallFrom = weatherFrom, fallTo = weatherTo;
     bool crossesFall = crossesWeather
         && !(weatherFrom >= localInterval.x && weatherTo <= localInterval.y);
 #endif
+#endif
 
 #if VH_CLOUDS_ONLY == 0
     float pendingFrom = -1.0, pendingTo = -1.0;
-    // Carry any precipitation strictly ahead of the cloud envelope into the pending span
-    // without walking cloud cells below the cloud base or splitting the distance lattice.
+    // Carry any precipitation strictly ahead of the cloud envelope without walking cloud cells
+    // below the cloud base; with weatherGroups active, skip dry 8x8 groups first and hand any
+    // trailing wet run touching cloudFrom to pendingFrom/pendingTo so it merges seamlessly.
     if (crossesFall && fallFrom < cloudFrom)
     {
+        float preEnd = min(fallTo, cloudFrom);
+#if USEOIT > 0 && VH_WEATHER_GROUPS > 0
+        marchFallGroups(outVolume, fallFrom, preEnd, ray, invRainSpan, cloudSize, ground, localInterval,
+            preEnd < fallTo, pendingFrom, pendingTo);
+#else
         pendingFrom = fallFrom;
-        pendingTo = min(fallTo, cloudFrom);
-        fallFrom = pendingTo;
+        pendingTo = preEnd;
+#endif
+        fallFrom = preEnd;
         from = max(from, cloudFrom);
     }
 #endif

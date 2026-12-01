@@ -732,6 +732,13 @@ def ordered_oit_checks(gl, vertex, fragment, direct_fragment, resolve_vertex, re
         | VolumeScene.band(23, 24, 0.8, VolumeScene.hail, 13, 17),
         {(x, z): (0.52, 218., 294., colour) for x in range(13, 17)
          for z, colour in ((6, (0.84, 0.72, 0.60)), (24, (0.50, 0.63, 0.82)))})
+    sparse_below = SparseScene(
+        VolumeScene.band(10, 12, 0.8, VolumeScene.snow, 13, 17)
+        | VolumeScene.band(23, 25, 0.8, VolumeScene.rain, 13, 17),
+        {(x, z): (0.52, 260., 320., (0.72, 0.76, 0.82)) for x in range(13, 17) for z in (28,)})
+    sparse_dry_handoff = SparseScene(
+        VolumeScene.band(16, 19, 0.85, VolumeScene.rain, 13, 17),
+        {(x, z): (0.52, 218., 294., (0.64, 0.70, 0.78)) for x in range(13, 17) for z in (16, 17, 18)})
     results = {}
     for name, scene, camera, has_weather, direction, wind_vec in (
         ('three-bins', VolumeScene(clouds=dry_clouds), (25, 180, 20), False, 1., (0.12, 0.07)),
@@ -739,6 +746,9 @@ def ordered_oit_checks(gl, vertex, fragment, direct_fragment, resolve_vertex, re
          (25, 180, 0), True, 1., (0.12, 0.07)),
         ('sparse-forward', sparse, (25, 195, 0), True, 1., (0.12, 0.07)),
         ('sparse-strong-wind', sparse, (45, 195, 0), True, 1., (0.45, -0.30)),
+        ('sparse-below-cloud', sparse_below, (25, 110, 0), True, 1., (0.35, -0.20)),
+        ('sparse-pre-cloud', sparse, (25, 120, 0), True, 1., (0.35, -0.20)),
+        ('sparse-dry-to-wet-handoff', sparse_dry_handoff, (25, 120, 0), True, 1., (0.0, 0.0)),
         ('sparse-reverse', sparse, (25, 195, 1220), True, -1., (0.12, 0.07)),
         ('empty', VolumeScene(), (25, 180, 20), False, 1., (0.12, 0.07)),
     ):
