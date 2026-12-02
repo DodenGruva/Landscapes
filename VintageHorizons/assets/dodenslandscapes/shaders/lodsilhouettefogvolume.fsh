@@ -366,8 +366,8 @@ float vhFogTerrainShade(vec3 point)
 {
     float worldY = cameraInField.y + point.y;
     float steady = smoothstep(vhSteadyFrom, vhSteadyFrom + vhSteadySpan, length(point.xz));
-    float shade = 1.0;
-    float blocked = 0.0;
+    float cloudMix = 0.0;
+    float cloudCap = 1.0;
     if (vhCloudShadeReady == 1 && vhCloudShadowDepth > 0.0)
     {
         float localDim = vhLocalWeatherDim * (1.0 - steady);
@@ -384,22 +384,23 @@ float vhFogTerrainShade(vec3 point)
                 + vhCloudProjection.w) * vhCloudProjection.z;
             if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0))))
             {
-                blocked = textureLod(vhCloudShadowProjection, uv, 0.0).r;
-                shade = 1.0 - depthHere * cloudSun * blocked;
+                cloudMix = textureLod(vhCloudShadowProjection, uv, 0.0).r * cloudSun;
+                cloudCap = 1.0 - depthHere;
             }
         }
     }
+    float clearCap = 1.0;
     vec3 sun = normalize(sunPosition);
-    if (vhHorizonShadowReady == 1 && vhTerrainShadowStrength > 0.0 && sun.y > 0.003)
+    if (cloudMix < 1.0 && vhHorizonShadowReady == 1 && vhTerrainShadowStrength > 0.0 && sun.y > 0.003)
     {
         float fade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, length(point.xz));
-        float direct = mix(vhSeamTerrainShadow, vhTerrainShadowStrength * smoothstep(0.003, 0.05, sun.y), steady)
-            * (1.0 - blocked);
-        // G holds the full t >= 16 mountain shadow ceiling (seam fog has no 3D shadow map behind it).
+        float direct = mix(vhSeamTerrainShadow, vhTerrainShadowStrength * smoothstep(0.003, 0.05, sun.y), steady);
+        // G holds the full t >= 8 mountain shadow ceiling (seam fog has no 3D shadow map behind it).
         float ceiling = textureLod(vhHorizonShadowMap, (point.xz + vhShadowWrap) / vhShadowSpan, 0.0).g * 4096.0;
         float shadowed = clamp((ceiling - (worldY + 1.0)) / 4.0, 0.0, 1.0);
-        shade = min(shade, 1.0 - direct * shadowed * fade);
+        clearCap = 1.0 - direct * shadowed * fade;
     }
+    float shade = mix(clearCap, cloudCap, cloudMix);
     return mix(1.0, shade, clamp(fogTerrainShade, 0.0, 1.0));
 }
 

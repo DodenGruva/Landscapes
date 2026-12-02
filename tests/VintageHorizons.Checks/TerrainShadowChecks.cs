@@ -177,7 +177,7 @@ public static class TerrainShadowChecks
             includesField.SetValue(null, incMap);
             string[] requiredSamplers = ["vhShadowHeights", "vhFineShadowHeights", "vhCloudShadowBounds", "vhCloudShadowProjection", "vhHorizonShadowMap"];
             string[] requiredUniforms = ["vhVanillaShadowsOn", "vhCameraY", "vhSunPos", "vhDirectShadow",
-                "vhCloudFadeOn", "vhCloudShadowStrength", "vhShadowWrap", "vhShadowSpan", "vhShadowReach",
+                "vhCloudFadeOn", "vhCloudShadowStrength", "vhCloudMixScale", "vhShadowWrap", "vhShadowSpan", "vhShadowReach",
                 "vhSmallShadowShare", "vhFineShadowWrap", "vhFineShadowSpan", "vhFineShadowReach",
                 "vhHorizonShadowReady", "vhVanillaCastReach", "vhVanillaShadowMatrix", "vhShadowSplitDebug"];
 
@@ -250,8 +250,10 @@ public static class TerrainShadowChecks
             "LOD coarse march uses fixed step rungs rather than shifting phase continuously with vhBoxDist");
         c.True(finish.Contains("vhHorizonShadowReady == 1", StringComparison.Ordinal)
                 && patcherSrc.Contains("vhHorizonShadowReady == 1 && !vhCheckGame", StringComparison.Ordinal)
-                && patcherSrc.Contains("vhVanillaCastReach / 1536.0", StringComparison.Ordinal),
-            "both LOD and vanilla support 1-tap horizon mountain shadows and depth-skip 3D shadows on near vanilla");
+                && patcherSrc.Contains("float vhSkipZ = min(vhLegacySkipZ, vhCylSkipZ);", StringComparison.Ordinal)
+                && patcherSrc.Contains(VanillaShadowShaderPatcher.LodDepthSpanToken, StringComparison.Ordinal)
+                && patcherSrc.Contains("LodShadowMapMath.DepthHalfBlocks", StringComparison.Ordinal),
+            "both LOD and vanilla support 1-tap horizon mountain shadows and tapered 2D-cylinder depth-skip on near vanilla");
         string[] sharedHorizonHandoff =
         [
             "vhHorizonBoxFade = smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, vhBoxDist);",
@@ -273,21 +275,26 @@ public static class TerrainShadowChecks
                 && LodTerrainRenderer.HorizonShadowMapResolution == 1024,
             "lodhorizonshadow shaders are pure ASCII and sweep the bare-earth peak height field at 1024x1024 via texelFetch");
 
-        c.True(finish.Contains("float vhDirectShadow = mix(vhSeamTerrainShadow, vhFarDirectShadow, vhSteady)", StringComparison.Ordinal)
-                && finish.Contains("shade = min(shade, (1.0 - vhHillDark) * vhHillFace);", StringComparison.Ordinal)
-                && patcherSrc.Contains("b = min(b, (1.0 - vhHillDark) * vhHillFace);", StringComparison.Ordinal)
-                && patcherSrc.Contains("b = min(b, (1.0 - vhCloudDark) * vhCloudFace);", StringComparison.Ordinal)
+        c.True(finish.Contains("float vhDirectShadow = mix(vhSeamTerrainShadow, vhFarDirectShadow, vhSteady);", StringComparison.Ordinal)
+                && finish.Contains("mix(vhClearCap, vhCloudCap, vhCloudMix)", StringComparison.Ordinal)
+                && finish.Contains("shade = min(shade, vhCombinedCap);", StringComparison.Ordinal)
+                && patcherSrc.Contains("vhClearCap = min(vhClearCap, (1.0 - vhHillDark) * vhHillFace);", StringComparison.Ordinal)
+                && patcherSrc.Contains("b = mix(vhClearCap, vhCloudCap, vhCloudMix);", StringComparison.Ordinal)
                 && patcherSrc.Contains("float vhFineShare = vhSmallShadowShare * (1.0 - vhVanillaCov);", StringComparison.Ordinal),
-            "both sides combine shadows with min(), suppress fine blobs inside vanilla's shadow range, and match at the seam");
+            "both sides blend clear-sky and overcast caps monotonically, suppress fine blobs inside vanilla's shadow range, and match at the seam");
 
         string gameLight = File.ReadAllText(Path.Combine(gameAssets, "shaderincludes", "fogandlight.fsh"));
         c.True(gameLight.Contains("shadowIntensity * totalFar * shadowCoordsFar.w * 0.5", StringComparison.Ordinal)
                 && LodTerrainRenderer.GameShadowDarkness == 0.5f
                 && vanillaShadowsSrc.Contains("GameShadowDarkness * EffectiveSeamShadowIntensity()", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("blend = CloudSunFade(vanillaShadowSun);", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("float sunFade = CloudSunFade(sun);", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("bool active = terrainOn || cloudFade || steadyWeatherActive;", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("SetUniform(program, \"vhCloudMixScale\", cloudMixScale);", StringComparison.Ordinal)
                 && patcherSrc.Contains("if (vhSteadyWeatherOn == 1) ambientColor = vhSeamAmbient;", StringComparison.Ordinal)
-                && patcherSrc.Contains("b = 1.0 - (1.0 - b) * (1.0 - vhSunCloudBlocked);", StringComparison.Ordinal)
+                && patcherSrc.Contains("vhCloudMix = clamp(vhSunCloudBlocked * vhCloudMixScale * vhOpenSky, 0.0, 1.0);", StringComparison.Ordinal)
                 && !File.Exists(Path.Combine(root, "assets", "dodenslandscapes", "shaders", "lodvanillashadow.fsh")),
-            "seam darkness matches fogandlight.fsh, strips local weather darkening under cloud shadows, and removes the retired overlay shader");
+            "seam darkness matches fogandlight.fsh, aligns steady-weather and cloud-mix sun ramps, weights mix by open sky, activates on cloudFade, and removes the retired overlay shader");
 
         c.True(mainSrc.Contains("        RegisterRainShaftStage();\n        RegisterVanillaShadowStage();\n", StringComparison.Ordinal)
                 && mainSrc.Contains("        LoadRainShaftShaders();\n        LoadVanillaShadowShader();\n", StringComparison.Ordinal)
@@ -405,8 +412,9 @@ public static class TerrainShadowChecks
         string march = start >= 0 && end > start ? finish[start..end] : "";
         c.True(march.Length > 0 && !march.Contains("shadowIntensity", StringComparison.Ordinal),
             "terrain shadows follow the sun's own height, not the game's shadowIntensity, which fades at low sun and with the player's fog");
-        c.True(march.Contains("(1.0 - vhSunCloudBlocked)", StringComparison.Ordinal),
-            "and a cloud hiding the sun there takes them away");
+        c.True(march.Contains("vhCloudMix < 1.0", StringComparison.Ordinal)
+                && march.Contains("mix(vhClearCap, vhCloudCap, vhCloudMix)", StringComparison.Ordinal),
+            "and a cloud hiding the sun blends smoothly from clear-sky terrain shadow to overcast without bright edges");
     }
 
     static short[] EmptyColumns()
@@ -616,7 +624,7 @@ public static class TerrainShadowChecks
             "each height map has a unit of its own");
         string finish = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes",
             "shaderincludes", "lodsurfacefinish.fsh"));
-        int gate = finish.IndexOf("if (vhTerrainShadowStrength > 0.0", StringComparison.Ordinal);
+        int gate = finish.IndexOf("if (vhCloudMix < 1.0 && vhTerrainShadowStrength > 0.0", StringComparison.Ordinal);
         int read = finish.IndexOf("texture(vhShadowHeights", StringComparison.Ordinal);
         c.True(gate >= 0 && read > gate, "the shader reads the coarse map only behind its strength");
         int fineGate = finish.IndexOf("else if (!vhUse3dMap && vhSmallShadowShare > vhShadowed", StringComparison.Ordinal);
@@ -650,8 +658,8 @@ public static class TerrainShadowChecks
             || nextDeferred,
             "a quiet frame clears deferral state");
 
-        // 0.5.4-dev.15: dual-channel RG16 horizon shadow map stores both R=far (t>=48) and G=full (t>=16),
-        // independent of vhUse3dMap, so steep mountain tops past 480b keep summit self-shadowing.
+        // 0.5.4-dev.15 / dev.17: dual-channel RG16 horizon shadow map stores both R=far (t>=48) and G=full (t>=8),
+        // independent of vhUse3dMap, so steep mountain tops past 480b keep upper-ridge self-shadowing.
         string horizonCs = File.ReadAllText(Path.Combine(
             GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render", "LodTerrainRenderer.HorizonShadowMap.cs"));
         string horizonFsh = File.ReadAllText(Path.Combine(
@@ -663,10 +671,11 @@ public static class TerrainShadowChecks
                 && !horizonCs.Contains("vhUse3dMap", StringComparison.Ordinal),
             "horizon shadow target is RG16 and mode-independent");
         c.True(!horizonFsh.Contains("vhUse3dMap", StringComparison.Ordinal)
-                && horizonFsh.Contains("float t = 16.0;", StringComparison.Ordinal)
+                && horizonFsh.Contains("float t = 8.0;", StringComparison.Ordinal)
                 && horizonFsh.Contains("if (t >= 48.0) farCeil = max(farCeil, ceilAt);", StringComparison.Ordinal)
-                && fogVolFsh.Contains("vhHorizonShadowMap, (point.xz + vhShadowWrap) / vhShadowSpan, 0.0).g * 4096.0", StringComparison.Ordinal),
-            "lodhorizonshadow bakes R=far(>=48) and G=full(>=16) in one pass and seam fog reads G");
+                && fogVolFsh.Contains("vhHorizonShadowMap, (point.xz + vhShadowWrap) / vhShadowSpan, 0.0).g * 4096.0", StringComparison.Ordinal)
+                && fogVolFsh.Contains("float shade = mix(clearCap, cloudCap, cloudMix);", StringComparison.Ordinal),
+            "lodhorizonshadow bakes R=far(>=48) and G=full(>=8) in one pass and seam fog blends clear/cloud caps cleanly");
 
         var field = new LodShadowHeightField(256, Coarse);
         c.True(field.NeedsUpload, "an uninitialized shadow height field requires an upload");

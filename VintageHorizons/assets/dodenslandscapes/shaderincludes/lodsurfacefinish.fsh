@@ -64,8 +64,11 @@
     // an overcast sky every far storm lost its shadow, and at best it took half the light (owner,
     // 2026-11-17: in his reference screenshots a storm darkens the ground under it, ours did not).
     float vhCloudBright = 1.0;
-    // How much of the sun the cloud above stops, for terrain shadows below: none under solid cloud.
-    float vhSunCloudBlocked = 0.0;
+    // Effective cloud blend weight (0 = clear sky, 1 = full overcast at midday), carrying seam fade
+    // and sun height once so partial clouds and SeamFade > 0 interpolate smoothly between clear-sky
+    // terrain shadows and overcast without bright cloud-edge halos or shadow erasure.
+    float vhCloudMix = 0.0;
+    float vhCloudCap = 1.0;
     // At the seam (vhSteady == 0), subtract local weather ambient dimming identically to vanilla
     // world shaders so passing clouds glide across the handoff and storms never double-darken;
     // beyond vhSteadySpan, full steady cloud depth applies regardless of weather over the player.
@@ -73,9 +76,8 @@
     float vhCloudDepthHere = vhCloudShadowDepth > vhLocalDim
         ? clamp((vhCloudShadowDepth - vhLocalDim) / max(1.0 - vhLocalDim, 0.01), 0.0, 1.0) : 0.0;
     float vhCloudSun = smoothstep(0.0, 0.15, sunPosition.y) * smoothstep(0.15, 0.5, dayLight);
-    float vhCloudStrength = vhCloudDepthHere * vhCloudSun;
     float vhCloudKeep = 1.0 - vhCloudShadowSeamFade * bandWeight;
-    if (vhCloudShadowEnabled == 1 && vhCloudShadowDepth > 0.0 && vhCloudSun > 0.0)
+    if (vhCloudShadowEnabled == 1 && vhCloudShadowDepth > 0.0 && vhCloudSun > 0.0 && vhCloudKeep > 0.0)
     {
         // Fallback envelope covers the game's cloud slabs even before a reduction is available.
         vec2 vhCloudHeights = vhCloudShadowBoundsReady == 1
@@ -103,11 +105,10 @@
                     vhCloudMap, vhCloudWidth, vhCloudHeights);
             }
         }
-        float vhCloudDark = vhCloudStrength * vhCloudBlocked * vhCloudKeep;
-        vhCloudBright = 1.0 - vhCloudDark;
-        float vhCloudFace = mix(1.0, vhFaceFactor, clamp(vhCloudDark * 2.0, 0.0, 1.0));
-        shade = min(shade, vhCloudBright * vhCloudFace);
-        vhSunCloudBlocked = vhCloudBlocked;
+        vhCloudMix = clamp(vhCloudBlocked * vhCloudKeep * vhCloudSun, 0.0, 1.0);
+        vhCloudBright = 1.0 - vhCloudDepthHere * vhCloudMix;
+        float vhCloudFace = mix(1.0, vhFaceFactor, clamp(vhCloudDepthHere * 2.0, 0.0, 1.0));
+        vhCloudCap = (1.0 - vhCloudDepthHere) * vhCloudFace;
     }
 
     // Terrain shadows (0.5.3-dev.17). From the fragment toward the sun, twelve steps that widen
@@ -119,19 +120,20 @@
     // darkness and sun fade (vhSeamTerrainShadow), then ramps smoothly across vhSteadySpan to the
     // full distant dial following the sun's own height so far ridges keep long sunrise/sunset
     // shadows without creating a step at the vanilla handoff (dev.52).
+    float vhHillDark = 0.0;
     vec3 vhSun = normalize(sunPosition);
-    if (vhTerrainShadowStrength > 0.0 && vhSun.y > 0.003)
+    if (vhCloudMix < 1.0 && vhTerrainShadowStrength > 0.0 && vhSun.y > 0.003)
     {
         float vhSunFlat = length(vhSun.xz);
         float vhFromCamera = vhHorizDist;
         float vhShadowFade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, vhFromCamera);
         float vhFarDirectShadow = vhTerrainShadowStrength * smoothstep(0.003, 0.05, vhSun.y);
-        float vhDirectShadow = mix(vhSeamTerrainShadow, vhFarDirectShadow, vhSteady)
-            * (1.0 - vhSunCloudBlocked);
-        // Both height maps can block at most all the remaining direct sun. If the
-        // ground is already that dark, tracing either height map cannot change shade.
+        float vhDirectShadow = mix(vhSeamTerrainShadow, vhFarDirectShadow, vhSteady);
+        float vhMinClearCap = (1.0 - vhDirectShadow * vhShadowFade) * vhFaceFactor;
+        // Both height maps can block at most all the remaining direct sun. If even the darkest
+        // blended shadow cannot darken shade further, tracing either height map cannot change shade.
         if (vhSunFlat > 0.001 && vhFromCamera < vhShadowReach
-            && (1.0 - vhDirectShadow * vhShadowFade) * vhFaceFactor < shade)
+            && mix(vhMinClearCap, vhCloudCap, vhCloudMix) < shade)
         {
             vec2 vhSunDir = vhSun.xz / vhSunFlat;
             float vhSunRise = vhSun.y / vhSunFlat;
@@ -144,7 +146,7 @@
             float vhHorizonBoxFade = 0.0;
             // Pre-baked 1-tap dual-channel Horizon Mountain Shadow Map (dev.59, RG16 0.5.4-dev.15):
             // R holds far ceilings (t >= 48) for crisp 3D shadows near the camera; G holds full
-            // ceilings (t >= 16) so steep mountain faces beyond 480 blocks never lose self-shadowing
+            // ceilings (t >= 8) so steep mountain faces beyond 480 blocks never lose self-shadowing
             // from their own summit crest. Falls back to the 12-step ladder if unavailable.
             if (vhHorizonShadowReady == 1)
             {
@@ -245,10 +247,18 @@
             {
                 vhShadowed = mix(max(vhShadowed, vhShadow3d), vhHorizonFullShadow, vhHorizonBoxFade);
             }
-            float vhHillDark = vhDirectShadow * vhShadowed * vhShadowFade;
-            float vhHillFace = mix(1.0, vhFaceFactor, clamp(vhHillDark * 2.0, 0.0, 1.0));
-            shade = min(shade, (1.0 - vhHillDark) * vhHillFace);
+            vhHillDark = vhDirectShadow * vhShadowed * vhShadowFade;
         }
+    }
+    if (vhCloudMix > 0.0 || vhHillDark > 0.0)
+    {
+        float vhClearCap = vhHillDark > 0.0
+            ? (1.0 - vhHillDark) * mix(1.0, vhFaceFactor, clamp(vhHillDark * 2.0, 0.0, 1.0))
+            : 1.0;
+        float vhCombinedCap = vhCloudMix > 0.0
+            ? mix(vhClearCap, vhCloudCap, vhCloudMix)
+            : vhClearCap;
+        shade = min(shade, vhCombinedCap);
     }
 
     vec4 terraColor = vec4(albedo, outAlpha);

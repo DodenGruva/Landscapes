@@ -17,6 +17,10 @@ h = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(h)
 
 patcher_cs = (repo / "VintageHorizons/src/Render/VanillaShadowShaderPatcher.cs").read_text(encoding="utf-8")
+shadow_map_cs = (repo / "VintageHorizons/src/Render/LodShadowMap.cs").read_text(encoding="utf-8")
+depth_half_match = re.search(r"const float DepthHalfBlocks\s*=\s*([0-9.]+)f?;", shadow_map_cs)
+assert depth_half_match, "could not extract DepthHalfBlocks from LodShadowMap.cs"
+LOD_DEPTH_SPAN = f"{2.0 * float(depth_half_match.group(1)):.1f}"
 
 
 def extract_cs_string(name):
@@ -32,7 +36,8 @@ VERTEX_APPLY_ANCHOR = extract_cs_string("VertexApplyLightAnchor")
 VERTEX_NO_PT_ANCHOR = extract_cs_string("VertexNoPointLightAnchor")
 VERTEX_PT_ANCHOR = extract_cs_string("VertexPointLightAnchor")
 
-FRAG_HELPERS = extract_cs_string("FragmentHelpers")
+LOD_DEPTH_SPAN_TOKEN = extract_cs_string("LodDepthSpanToken")
+FRAG_HELPERS = extract_cs_string("FragmentHelpers").replace(LOD_DEPTH_SPAN_TOKEN, LOD_DEPTH_SPAN)
 FRAG_SHADOW_ANCHOR = extract_cs_string("FragmentShadowFnAnchor")
 FRAG_NORMAL_ANCHOR = extract_cs_string("FragmentNormalFnAnchor")
 FRAG_BLOCK_ANCHOR = extract_cs_string("FragmentBlockBrightAnchor")
@@ -184,7 +189,7 @@ targets = ["chunkopaque", "chunktopsoil", "chunktransparent", "chunkliquid", "en
 
 gl = h.GL(game)
 try:
-    # 1. Compile and link every real patched vanilla world shader in SHADOWQUALITY 2, 0 and SSBO modes,
+    # 1. Compile and link every real patched vanilla world shader in SHADOWQUALITY 2, 1, 0 and SSBO modes,
     # plus our packed 3D LOD shadow map shader (lodshadowmap.vsh/.fsh).
     mod_shaders = repo / "VintageHorizons/assets/dodenslandscapes/shaders"
     gl.program((mod_shaders / "lodshadowmap.vsh").read_text(encoding="utf-8"),
@@ -195,7 +200,7 @@ try:
         raw_f = expand_includes((game_assets / "shaders" / f"{name}.fsh").read_text(encoding="utf-8"), includes)
         pv = patch_vertex(raw_v)
         pf = patch_fragment(raw_f)
-        for sq in (2, 0):
+        for sq in (2, 1, 0):
             oit = 1 if name in ("chunktransparent", "chunkliquid") else 0
             pref = engine_prefix(sq, use_ssbo=0, oit=oit)
             gl.program(with_prefix(pv, pref), with_prefix(pf, pref))
@@ -251,6 +256,7 @@ void main() {
         fine=None,
         cloud=None,
         cloud_strength=0.0,
+        cloud_mix_scale=None,
         sky=1.0,
         on=1,
         map3d=0,
@@ -260,12 +266,15 @@ void main() {
         horizon_full_ceil=None,
         lod_depth=None,
         world_pos=(0., -10., 0.),
+        sun_pos=(0.9486833, 0.3162278, 0.0),
         steady_weather=0,
         contrast=0.0,
         normal=(0., 1., 0.),
     ):
         if horizon_full_ceil is None:
             horizon_full_ceil = horizon_ceil
+        if cloud_mix_scale is None:
+            cloud_mix_scale = 0.0 if cloud is None else 1.0
         lod_matrix = (
             [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.5, 0.5, 0.5, 1.]
             if lod_depth is not None
@@ -279,10 +288,11 @@ void main() {
             "testVanillaCov": vanilla_cov,
             "testNormal": normal,
             "vhCameraY": 100.,
-            "vhSunPos": (0.9, 0.3, 0.0),
+            "vhSunPos": sun_pos,
             "vhDirectShadow": direct,
             "vhShadowContrast": contrast,
             "vhCloudShadowStrength": cloud_strength,
+            "vhCloudMixScale": cloud_mix_scale,
             "vhCloudProjection": (0., 0., 1. / 64., 0.),
             "vhCloudOrigin": (-1000., -1000.),
             "vhCloudLevel": 200.,
@@ -362,6 +372,140 @@ void main() {
     check("hill shadow contrast: E/W wall", eval_shadow(contrast=0.65, normal=(1., 0., 0.)), 0.3635)
     check("hill shadow contrast: away wall beats early-out", eval_shadow(vanilla_b=0.45, contrast=0.65, normal=(1., 0., 0.)), 0.3635)
     check("sunlit wall untouched by shadow contrast", eval_shadow(wall=90., cloud=0.0, contrast=0.65, normal=(1., 0., 0.)), 1.0)
+    # 0.5.4-dev.17 Item A: monotonic clear/overcast blend without cloud-edge halos, wall rims, or SeamFade erasure.
+    check("half cloud edge over hill (no bright halo)", eval_shadow(cloud=0.5, cloud_strength=0.55), 0.475)
+    check("seam fade 0.5 under solid cloud keeps shadow", eval_shadow(vanilla_b=0.5, direct=0.45, cloud=1.0, cloud_strength=0.55, cloud_mix_scale=0.5), 0.475)
+    check("wall counterexample (50% cloud, 0.45 depth, E/W)", eval_shadow(wall=90., vanilla_b=0.5, cloud=0.5, cloud_strength=0.45, contrast=0.65, normal=(1., 0., 0.)), 0.4574325)
+    check("clear-sky vanilla wall untouched by contrast", eval_shadow(wall=90., vanilla_b=0.5, cloud=0.0, contrast=0.65, normal=(1., 0., 0.)), 0.500)
+    check("dawn low cloud mix scale stays smooth", eval_shadow(cloud=1.0, cloud_strength=0.55, cloud_mix_scale=0.05), 0.4975)
+    check("zero cloud mix scale disables blend", eval_shadow(cloud=1.0, cloud_strength=0.55, cloud_mix_scale=0.0), 0.500)
+    check("full seam fade keeps steady-weather vanilla shadow", eval_shadow(wall=90., direct=0.0, vanilla_b=0.5, cloud=1.0, cloud_strength=0.55, cloud_mix_scale=0.0, steady_weather=1), 0.500)
+    # Sweep across 0.99 to verify thick-cloud blend stays monotonic with no shortcut bump.
+    b_989 = eval_shadow(cloud=0.9899, cloud_strength=0.55)
+    b_990 = eval_shadow(cloud=0.9901, cloud_strength=0.55)
+    b_100 = eval_shadow(cloud=1.0, cloud_strength=0.55)
+    check("thick cloud sweep monotonic at 0.9899", b_989, 0.5 + (0.45 - 0.5) * 0.9899)
+    check("thick cloud sweep monotonic at 0.9901", b_990, 0.5 + (0.45 - 0.5) * 0.9901)
+    assert b_989 >= b_990 >= b_100 - 1e-5, f"non-monotonic thick cloud sweep: {b_989}, {b_990}, {b_100}"
+    check("zero residual cloud depth dissolves vanilla shadow", eval_shadow(wall=90., direct=0.0, vanilla_b=0.5, cloud=1.0, cloud_strength=0.0, cloud_mix_scale=1.0), 1.000)
+    check("sheltered doorway cutoff: sky 0.05 untouched", eval_shadow(wall=90., direct=0.0, vanilla_b=0.5, cloud=1.0, cloud_strength=0.55, sky=0.05), 0.500)
+    check("sheltered doorway cutoff: sky 0.06 stays smooth", eval_shadow(wall=90., direct=0.0, vanilla_b=0.5, cloud=1.0, cloud_strength=0.55, sky=0.06), 0.4996375)
+    check("sheltered porch sky 0.15 blends smoothly", eval_shadow(wall=90., direct=0.0, vanilla_b=0.5, cloud=1.0, cloud_strength=0.55, sky=0.15), 0.475)
+    # 0.5.4-dev.17 Item B: tapered 2D-cylinder skipZ capped by legacy skip.
+    check("outer sunward elevated receiver catches 3D crest", eval_shadow(small=1.0, map3d=1, vanilla_cov=0.85, cast_reach=127.0, wall=90., horizon_ready=1, horizon_ceil=0., horizon_full_ceil=0., lod_depth=0.48, world_pos=(115., 80., 0.)), 0.500)
+    check("interior player receiver keeps vanilla tree crisp", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, cast_reach=127.0, wall=90., horizon_ready=1, horizon_ceil=0., horizon_full_ceil=0., lod_depth=0.48, world_pos=(0., 0., 0.)), 1.000)
+    check("anti-sun receiver caps skip at legacy cast reach", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, cast_reach=127.0, wall=90., horizon_ready=1, horizon_ceil=0., horizon_full_ceil=0., lod_depth=0.402, world_pos=(-80., 0., 0.), sun_pos=(0.8, 0.6, 0.0)), 0.500)
+    check("anti-sun edge taper opens smoothly near reach", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, cast_reach=127.0, wall=90., horizon_ready=1, horizon_ceil=0., horizon_full_ceil=0., lod_depth=0.485, world_pos=(-124., 0., 0.)), 0.500)
+    check("outer vanilla fade band (cov 0.4) hands off to 3D", eval_shadow(small=1.0, map3d=1, vanilla_cov=0.4, cast_reach=127.0, wall=90., horizon_ready=1, horizon_ceil=0., horizon_full_ceil=0., lod_depth=0.48, world_pos=(-60., 0., 0.)), 0.500)
+
+    # 3. SHADOWQUALITY == 1 real-shader path using stock shadowcoords.vsh calcShadowMapCoords()
+    # + patched fogandlight.fsh getBrightnessFromShadowMap() (far-only coverage without near cascade).
+    raw_shadow_v = expand_includes((game_assets / "shaderincludes" / "shadowcoords.vsh").read_text(encoding="utf-8"), includes)
+    raw_fog_f = expand_includes((game_assets / "shaderincludes" / "fogandlight.fsh").read_text(encoding="utf-8"), includes)
+    patched_fog_f = patch_fragment(raw_fog_f)
+    patched_fog_shadow_only = patched_fog_f[:patched_fog_f.index(FRAG_NORMAL_ANCHOR)]
+    sq1_vert = (
+        "#version 330 core\n"
+        + engine_prefix(1, use_ssbo=0, oit=0)
+        + "out vec3 vhWorldPos;\n"
+        + "out float vhSkyLight;\n"
+        + "out float blockBrightness;\n"
+        + "out vec3 normal;\n"
+        + raw_shadow_v
+        + """
+uniform vec3 testWorldPos;
+uniform float testSkyLight;
+void main() {
+    vec2 c = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    gl_Position = vec4(c * 2.0 - 1.0, 0.0, 1.0);
+    vhWorldPos = testWorldPos;
+    vhSkyLight = testSkyLight;
+    blockBrightness = 0.0;
+    normal = vec3(0.0, 1.0, 0.0);
+    calcShadowMapCoords(mat4(1.0), vec4(testWorldPos, 1.0));
+}
+"""
+    )
+    sq1_frag = (
+        "#version 330 core\n"
+        + engine_prefix(1, use_ssbo=0, oit=0)
+        + "uniform vec4 rgbaFog;\n"
+        + "in vec3 normal;\n"
+        + patched_fog_shadow_only
+        + "\nlayout(location = 0) out vec4 outColor;\nvoid main() {\n    outColor = vec4(getBrightnessFromShadowMap(), shadowCoordsFar.w, 0.0, 1.0);\n}\n"
+    )
+    sq1_prog = gl.program(sq1_vert, sq1_frag)
+    flat_data = [90. / 4096.] * 256
+
+    def eval_sq1(world_pos, shadow_range_far, cast_reach, lod_depth):
+        gl.fn("UseProgram", None, C.c_uint)(sq1_prog)
+        for k, v in {
+            "testWorldPos": world_pos,
+            "testSkyLight": 1.0,
+            "shadowRangeFar": shadow_range_far,
+            "toShadowMapSpaceMatrixFar": [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.5, 0.5, 0.5, 1.],
+            "shadowIntensity": 1.0,
+            "shadowMapWidthInv": 1.0 / 2048.0,
+            "shadowMapHeightInv": 1.0 / 2048.0,
+            "vhCameraY": 100.,
+            "vhSunPos": (0.9486833, 0.3162278, 0.0),
+            "vhDirectShadow": 0.5,
+            "vhShadowContrast": 0.0,
+            "vhCloudShadowStrength": 0.0,
+            "vhCloudMixScale": 0.0,
+            "vhCloudProjection": (0., 0., 1. / 64., 0.),
+            "vhCloudOrigin": (-1000., -1000.),
+            "vhCloudLevel": 200.,
+            "vhCloudTileSize": 50.,
+            "vhShadowWrap": (4096., 4096.),
+            "vhShadowSpan": 8192.,
+            "vhShadowReach": 4096.,
+            "vhSmallShadowShare": 1.0,
+            "vhFineShadowWrap": (1024., 1024.),
+            "vhFineShadowSpan": 2048.,
+            "vhFineShadowReach": 1024.,
+            "vhLodShadowMatrix": [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.5, 0.5, 0.5, 1.],
+            "vhLodShadowOffset": (0., 0., 0.),
+            "vhLodShadowFade": (400., 480.),
+            "vhVanillaCastReach": cast_reach,
+            "vhVanillaShadowMatrix": shadow_box(1000.0),
+        }.items():
+            gl.uniform(sq1_prog, k, v)
+        for k, v in {
+            "vhVanillaShadowsOn": 1,
+            "vhSteadyWeatherOn": 0,
+            "vhCloudFadeOn": 0,
+            "vhCloudShadowBoundsReady": 0,
+            "vhShadowSplitDebug": 0,
+            "vhLodShadowMapReady": 1,
+            "vhHorizonShadowReady": 1,
+        }.items():
+            gl.uniform(sq1_prog, k, v, integer=True)
+        px = gl.render_target(sq1_prog, 4, 4, [
+            ("shadowMapFar", 2, 2, [1.0] * 4, None, 0x81A6),
+            ("vhShadowHeights", 64, 1, flat_data),
+            ("vhFineShadowHeights", 64, 1, flat_data),
+            ("vhCloudShadowBounds", 1, 1, [-1.25, 11., 0., 0.]),
+            ("vhCloudShadowProjection", 2, 2, [0., 0., 0., 0.] * 4),
+            ("vhHorizonShadowMap", 2, 2, [0., 0., 0., 0.] * 4),
+            ("vhLodShadowMap", 2, 2, [lod_depth] * 4, None, 0x81A6),
+        ])[2]
+        return px[0], px[1]
+
+    # Range-limited SHADOWQUALITY 1 (shadowRangeFar=150 -> cast_reach=127.5): real calcShadowMapCoords()
+    # yields w ≈ 0.197 at (115, 35, 0); legacy skip 0.0173 missed depth 0.49, new skip catches it.
+    sq1_range_b, sq1_range_cov = eval_sq1((115., 35., 0.), 150.0, 127.5, 0.49)
+    assert 0.15 < sq1_range_cov < 0.25, f"expected real far coverage ~0.197, got {sq1_range_cov}"
+    check("SHADOWQUALITY 1 range-limited real calcShadowMapCoords", sq1_range_b, 0.500)
+    # View-distance-limited SHADOWQUALITY 1 (shadowRangeFar=300, cast_reach=127): real calcShadowMapCoords()
+    # yields w ≈ 0.999 at (115, 35, 0); legacy skip 0.0826 missed depth 0.48, new cylinder skip catches it.
+    sq1_view_b, sq1_view_cov = eval_sq1((115., 35., 0.), 300.0, 127.0, 0.48)
+    assert sq1_view_cov > 0.95, f"expected real far coverage ~1.0, got {sq1_view_cov}"
+    check("SHADOWQUALITY 1 view-limited real calcShadowMapCoords", sq1_view_b, 0.500)
+    # Interior receiver in SHADOWQUALITY 1 (w=1.0 at origin): legacy/cylinder skip preserves vanilla shadows.
+    sq1_inner_b, sq1_inner_cov = eval_sq1((0., 0., 0.), 300.0, 127.0, 0.48)
+    assert sq1_inner_cov > 0.99, f"expected real far coverage 1.0 at origin, got {sq1_inner_cov}"
+    check("SHADOWQUALITY 1 interior receiver keeps vanilla crisp", sq1_inner_b, 1.000)
     print("all unified vanilla shadow checks passed")
 finally:
     gl.close()

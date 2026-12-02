@@ -1071,7 +1071,7 @@ def projected_cloud_shadow_checks(gl, shaders, vertex):
     includes = shaders.parent / 'shaderincludes'
     ray = (includes / 'lodcloudshadow.fsh').read_text()
     finish = (includes / 'lodsurfacefinish.fsh').read_text()
-    receiver = finish[finish.index('        vec2 vhCloudHeights'):finish.index('        float vhCloudDark =')]
+    receiver = finish[finish.index('        vec2 vhCloudHeights'):finish.index('        vhCloudMix =')]
     used = set(re.findall(r'\bvh\w+\b', receiver))
     uniforms = [line for line in (includes / 'lodfragmentinputs.fsh').read_text().splitlines()
                 if line.startswith('uniform ') and line.split(';')[0].split()[-1] in used]
@@ -1177,6 +1177,7 @@ void main()
     report = {}
     for name, density, coarse, fine, facing in (
         ('cloud_wins', 1.6, 500., 500., 1.),
+        ('half_cloud_no_bright_halo', 0.8 * math.log(2.0), 500., 500., 1.),
         ('terrain_under_partial_cloud', 0.2, 500., 500., 1.),
         ('fine_terrain_wins', 0., 0., 500., 1.),
         ('facing_wins', 0., 500., 500., 0.2),
@@ -1192,7 +1193,9 @@ void main()
         ])[2][0]
         blocked = 1. - math.exp(-density / 0.8)
         terrain = 1. if coarse else 0.75 if fine else 0.
-        expected = min(facing, 1. - 0.55 * blocked, 1. - 0.60 * (1. - blocked) * terrain)
+        clear_cap = 1. - 0.60 * terrain
+        cloud_cap = 1. - 0.55
+        expected = min(facing, clear_cap + (cloud_cap - clear_cap) * blocked)
         assert abs(shade - expected) < 1e-5, (name, shade, expected)
         report[name] = shade
 

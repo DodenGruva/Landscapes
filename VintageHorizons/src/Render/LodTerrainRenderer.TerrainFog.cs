@@ -115,7 +115,7 @@ public partial class LodTerrainRenderer
             + $"{(SilhouetteFogLastHadResidual ? " + residual" : "")}), "
             + $"{SilhouetteFogPrepareRuns} prepares ({SilhouetteFogQueueCoalesced} coalesced, {SilhouetteFogStaleDiscarded} stale), "
             + $"pool {SilhouetteFogTextureAllocations} alloc / {SilhouetteFogTextureReuses} reuse, "
-            + $"peak {SilhouetteFogPeakTextureBytes / (1024.0 * 1024.0):0.1} MiB";
+            + $"peak {SilhouetteFogPeakTextureBytes / (1024.0 * 1024.0):0.0} MiB";
 
     /// <summary>
     /// Render thread, in the same place as Farseer's own preparation: once per frame while

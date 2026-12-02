@@ -11,7 +11,7 @@
 // Channel layout (invariant: G >= R everywhere):
 //   R = far ceiling (t >= 48 blocks), used inside the 3D shadow map so crisp 1-block 3D shadows
 //       stay untouched by 8-block coarse cells.
-//   G = full ceiling (t >= 16 blocks), blended in across the 3D shadow fade band and used beyond
+//   G = full ceiling (t >= 8 blocks), blended in across the 3D shadow fade band and used beyond
 //       480 blocks (or when the 3D map is off) so steep mountain faces past 480 blocks never lose
 //       self-shadowing from their own summit crest.
 uniform sampler2D vhHeightField;
@@ -37,13 +37,13 @@ void main()
     vec2 cellCenter = gl_FragCoord.xy;
     vec2 sunTexelsPerBlock = vhSunDir * (1024.0 / vhSpanBlocks);
 
-    // Exact 8-block (1-texel) steps starting at t = 16 (cell centers: 16, 24, 32, 40, 48, ...)
-    // to 1024 blocks and 16-block steps to 2560 blocks catch narrow alpine spires without skipping
-    // peaks; the +4 block half-cell bias keeps 8-block max cells from overshooting the 3D shadow
-    // map's 1-block tip.
+    // Exact 8-block (1-texel) steps starting at t = 8 (cell centers: 8, 16, 24, 32, 40, 48, ...)
+    // to 1024 blocks and 16-block steps to 2560 blocks catch narrow alpine spires and immediate
+    // upper-ridge crests without skipping peaks; the +4 block half-cell bias keeps 8-block max
+    // cells from overshooting the 3D shadow map's 1-block tip.
     float farCeil = 0.0;
     float fullCeil = 0.0;
-    float t = 16.0;
+    float t = 8.0;
     for (int step = 0; step < 230; step++)
     {
         float climb = vhSunRise * (t + 4.0);

@@ -104,7 +104,7 @@ void main()
         return gl.render_target(sp, 1, 1, [
             ("vhCloudShadowProjection", 4, 4, [blocked, 0.0, 0.0, 1.0] * 16),
             ("vhCloudShadowBounds", 1, 1, [0.0, 0.0, 0.0, 0.0]),
-            # R=0 (far >=48) and G=ceiling (full >=16) proves seam fog reads G.
+            # R=0 (far >=48) and G=ceiling (full >=8) proves seam fog reads G.
             ("vhHorizonShadowMap", 4, 4, [0.0, ceiling / 4096.0, 0.0, 1.0] * 16)])[2][0]
 
     overcast = shade(1.0, True, False)
@@ -112,14 +112,17 @@ void main()
     off = shade(0.0, True, True)
     ridge = shade(1.0, False, True)
     both = shade(1.0, True, True)
+    cloud_edge_ridge = shade(1.0, True, True, blocked=0.5)
     clear = shade(1.0, True, True, blocked=0.0, ceiling=0.0)
     print(f"under solid cloud {overcast:.3f} (terrain 0.450), at half the dial {half:.3f} (0.725), dial off {off:.3f},"
-          f" behind a ridge {ridge:.3f} (0.400), both {both:.3f} (0.450), clear sky {clear:.3f}")
+          f" behind a ridge {ridge:.3f} (0.400), both {both:.3f} (0.450), half cloud edge {cloud_edge_ridge:.3f} (0.425),"
+          f" clear sky {clear:.3f}")
     assert abs(overcast - 0.45) < 0.01, "under solid cloud the fog takes the cloud shadow depth, as the ground does"
     assert abs(half - 0.725) < 0.01, "the dial takes a share of it"
     assert abs(off - 1.0) < 1e-4, "the dial at 0 leaves the fog as it was"
     assert abs(ridge - 0.4) < 0.01, "behind a ridge it takes the mountain shadow"
     assert abs(both - 0.45) < 0.01, "under cloud a ridge's shadow is already in the cloud's, the darker wins"
+    assert abs(cloud_edge_ridge - 0.425) < 0.01, "a 50% cloud edge over a ridge stays monotonic without a bright halo"
     assert abs(clear - 1.0) < 1e-4, "in clear sun nothing changes"
 
     # 0.5.4-dev.16: verify vhFieldSampleUv matches exact CLAMP_TO_EDGE filtering when fogField

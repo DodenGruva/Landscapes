@@ -86,8 +86,7 @@ public partial class LodTerrainRenderer
             && vanillaShadowPatcher is { Installed: true, PatchedProgramCount: > 0 }
             && cloudShadow.On && VanillaCloudProjectionReady && FarCloudShadows.Depth > 0f)
         {
-            blend = SmoothStep(0f, 0.05f, vanillaShadowSun.Y)
-                * SmoothStep(0.15f, 0.25f, Math.Max(0f, capi.World.Calendar.DayLightStrength));
+            blend = CloudSunFade(vanillaShadowSun);
         }
         steadyWeatherBlend = blend;
         steadyWeatherActive = blend > 0f;
@@ -125,27 +124,39 @@ public partial class LodTerrainRenderer
         && seamFieldActive && seamField != null && seamFieldTexture != null;
 
     /// <summary>
-    /// Extra per-pixel cloud shadow strength on vanilla world geometry after accounting for how
-    /// much the game's local weather ambient is still dimming the scene (<see cref="effectiveLocalWeatherDim"/>).
-    /// Matches cached LOD terrain at <c>vhSteady == 0</c>: applies <see cref="FarCloudShadows.SeamFade"/>
-    /// only when the seam band actually owns pixels (so <c>bandWeight == 1</c> at the edge on LOD);
-    /// when the seam band is off (<c>bandWeight == 0</c> on LOD), keeps full cloud shadow depth on both sides.
+    /// Full overcast cloud shadow darkness on vanilla world geometry after accounting for how much
+    /// the game's local weather ambient is still dimming the scene (<see cref="effectiveLocalWeatherDim"/>).
+    /// Matches <c>vhCloudDepthHere</c> on cached LOD terrain at <c>vhSteady == 0</c>; sun height and
+    /// <see cref="FarCloudShadows.SeamFade"/> travel separately in <see cref="VanillaCloudMixScale"/>
+    /// so partial cloud cover and seam fade interpolate cleanly between clear-sky and overcast caps.
     /// </summary>
-    internal float VanillaCloudShadowStrength(Vec3f sun)
+    internal float VanillaCloudShadowStrength()
     {
         if (!cloudShadow.On || !VanillaCloudProjectionReady || FarCloudShadows.Depth <= 0f) return 0f;
         float remaining = LodSteadyFogColour.RemainingCloudDepth(FarCloudShadows.Depth, effectiveLocalWeatherDim);
-        if (remaining <= 0f) return 0f;
-        float sunFade = SmoothStep(0f, 0.15f, sun.Y)
-            * SmoothStep(0.15f, 0.5f, Math.Max(0f, capi.World.Calendar.DayLightStrength));
-        float seamKeep = SeamBandOwnsPixels ? 1f - Math.Clamp(FarCloudShadows.SeamFade, 0f, 1f) : 1f;
-        return Math.Clamp(remaining * sunFade * seamKeep, 0f, 1f);
+        return Math.Clamp(remaining, 0f, 1f);
     }
 
-    bool VanillaCloudFadeReady(Vec3f sun)
+    /// <summary>
+    /// Shared sun-elevation and daylight ramp for cloud shadow blending and steady-weather
+    /// restoration, keeping both ramps locked together at dawn and dusk.
+    /// </summary>
+    internal float CloudSunFade(Vec3f sun) =>
+        SmoothStep(0f, 0.15f, sun.Y)
+        * SmoothStep(0.15f, 0.5f, Math.Max(0f, capi.World.Calendar.DayLightStrength));
+
+    /// <summary>
+    /// Cloud blend weight scale on vanilla world geometry (sun height times seam keep). Applies
+    /// <see cref="FarCloudShadows.SeamFade"/> only when the seam band actually owns pixels
+    /// (<c>bandWeight == 1</c> at the edge on LOD); when the seam band is off, keeps full blend on both sides.
+    /// </summary>
+    internal float VanillaCloudMixScale(Vec3f sun)
     {
-        if (!cloudShadow.On || !VanillaCloudProjectionReady || FarCloudShadows.Depth <= 0f) return false;
-        return sun.Y > 0f && capi.World.Calendar.DayLightStrength > 0.15f;
+        if (!cloudShadow.On || !VanillaCloudProjectionReady || FarCloudShadows.Depth <= 0f) return 0f;
+        float sunFade = CloudSunFade(sun);
+        if (sunFade <= 0f) return 0f;
+        float seamKeep = SeamBandOwnsPixels ? 1f - Math.Clamp(FarCloudShadows.SeamFade, 0f, 1f) : 1f;
+        return Math.Clamp(sunFade * seamKeep, 0f, 1f);
     }
 
     static float SmoothStep(float from, float to, float x)
@@ -184,10 +195,11 @@ public partial class LodTerrainRenderer
 
         vanillaShadowSun.Set(capi.World.Calendar.SunPositionNormalized);
         float direct = SeamTerrainShadow(vanillaShadowSun);
-        bool cloudFade = VanillaCloudFadeReady(vanillaShadowSun);
-        float cloudStrength = cloudFade ? VanillaCloudShadowStrength(vanillaShadowSun) : 0f;
+        float cloudMixScale = VanillaCloudMixScale(vanillaShadowSun);
+        bool cloudFade = cloudMixScale > 0f;
+        float cloudStrength = cloudFade ? VanillaCloudShadowStrength() : 0f;
         bool terrainOn = direct > 0f && TerrainShadowsDrawable;
-        bool active = terrainOn || cloudStrength > 0f;
+        bool active = terrainOn || cloudFade || steadyWeatherActive;
 
         if (!active && !ShadowSplitDebug)
         {
@@ -224,6 +236,7 @@ public partial class LodTerrainRenderer
         // Cloud shadow projection (shared with cached LOD terrain).
         SetUniform(program, "vhCloudFadeOn", cloudFade ? 1 : 0);
         SetUniform(program, "vhCloudShadowStrength", cloudStrength);
+        SetUniform(program, "vhCloudMixScale", cloudMixScale);
         bool currentProj = cloudShadowProjectionFrame == frameCounter;
         bool bounds = cloudFade && projectedCloudBounds && weatherBoundsTexture != 0;
         SetUniform(program, "vhCloudShadowBoundsReady", bounds ? 1 : 0);

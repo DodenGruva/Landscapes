@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using VintageHorizons.Silhouette;
 
 namespace VintageHorizons;
@@ -7,7 +9,7 @@ internal readonly record struct LodSilhouetteBoundaryEdge(
     int StartGridX, int StartGridZ, int EndGridX, int EndGridZ);
 
 /// <summary>
-/// One byte per 32-block Farseer ownership cell, packed four cells into each integer.
+/// One byte per 32-block Farseer ownership cell in a reusable flat grid.
 ///
 /// Bit zero says a drawable Farseer tile describes the cell, bit one says ready real terrain
 /// replaces it, and bits two through five mark a west/east/north/south edge against the other
@@ -17,7 +19,6 @@ internal readonly record struct LodSilhouetteBoundaryEdge(
 internal sealed class LodSilhouetteSeamMask
 {
     public const int CellBlocks = LodSilhouetteField.CoverageCellBlocks;
-    public const int CellsPerTexel = 4;
     public const byte Available = 1 << 0;
     public const byte Replaced = 1 << 1;
     public const byte WestEdge = 1 << 2;
@@ -25,31 +26,28 @@ internal sealed class LodSilhouetteSeamMask
     public const byte NorthEdge = 1 << 4;
     public const byte SouthEdge = 1 << 5;
     public const byte EdgeMask = WestEdge | EastEdge | NorthEdge | SouthEdge;
+    const byte OwnerMask = Available | Replaced;
 
-    int[] texels = Array.Empty<int>();
-    readonly List<(int CellX, int CellZ)> tiles = new();
+    readonly record struct TileEntry(int CellX, int CellZ, bool Uniform);
+
+    byte[] cells = Array.Empty<byte>();
+    readonly List<TileEntry> tiles = new();
     readonly List<LodSilhouetteBoundaryEdge> boundaries = new();
     ulong signature;
     bool hasSignature;
 
-    public int[] Texels => texels;
     public int MinCellX { get; private set; }
     public int MinCellZ { get; private set; }
     public int WidthCells { get; private set; }
     public int DepthCells { get; private set; }
-    public int TextureWidth { get; private set; }
-    public int TextureHeight { get; private set; }
     public bool Active { get; private set; }
-    public bool Dirty { get; private set; }
-    public bool TextureSizeChanged { get; private set; }
     public int BoundaryCells { get; private set; }
     public IReadOnlyList<LodSilhouetteBoundaryEdge> Boundaries => boundaries;
     public bool HasEdges => boundaries.Count > 0;
 
     /// <summary>
     /// Starts a complete visible-window rebuild. False means the exact same tile set and
-    /// replacement coverage are already live, so neither the CPU table nor the GPU texture needs
-    /// touching this frame.
+    /// replacement coverage are already live, so the CPU table does not need touching this frame.
     /// </summary>
     public bool BeginBuild(int minTileX, int minTileZ, int maxTileX, int maxTileZ,
         ulong contentSignature)
@@ -62,25 +60,20 @@ internal sealed class LodSilhouetteSeamMask
         int minCellZ = checked(minTileZ * cellsPerTile);
         int widthCells = checked((maxTileX - minTileX + 1) * cellsPerTile);
         int depthCells = checked((maxTileZ - minTileZ + 1) * cellsPerTile);
-        int textureWidth = NextPowerOfTwo((widthCells + CellsPerTexel - 1) / CellsPerTexel);
-        int textureHeight = NextPowerOfTwo(depthCells);
 
         bool unchanged = Active && hasSignature && signature == contentSignature
             && MinCellX == minCellX && MinCellZ == minCellZ
             && WidthCells == widthCells && DepthCells == depthCells;
         if (unchanged) return false;
 
-        bool sizeChanged = TextureWidth != textureWidth || TextureHeight != textureHeight;
-        if (sizeChanged)
+        int cellCount = checked(widthCells * depthCells);
+        if (cells.Length < cellCount)
         {
-            texels = new int[checked(textureWidth * textureHeight)];
-            TextureWidth = textureWidth;
-            TextureHeight = textureHeight;
-            TextureSizeChanged = true;
+            cells = new byte[cellCount];
         }
         else
         {
-            Array.Clear(texels);
+            Array.Clear(cells, 0, cellCount);
         }
 
         MinCellX = minCellX;
@@ -93,7 +86,6 @@ internal sealed class LodSilhouetteSeamMask
         boundaries.Clear();
         BoundaryCells = 0;
         Active = true;
-        Dirty = true;
         return true;
     }
 
@@ -107,21 +99,90 @@ internal sealed class LodSilhouetteSeamMask
         LodSilhouetteCoverage? available = null)
     {
         if (!Active) throw new InvalidOperationException("The Farseer seam mask has no active build.");
+        if (available is { IsEmpty: true }) return;
+
         int cellsPerTile = LodSilhouetteField.CoverageCellsPerEdge;
+        Debug.Assert(cellsPerTile == 16, "ShortWord row fast path assumes 16 coverage cells per tile edge.");
         int tileCellX = checked(tileX * cellsPerTile);
         int tileCellZ = checked(tileZ * cellsPerTile);
-        tiles.Add((tileCellX, tileCellZ));
+        int localX = tileCellX - MinCellX;
+        int localZ = tileCellZ - MinCellZ;
+        if ((uint)localX > (uint)(WidthCells - cellsPerTile)
+            || (uint)localZ > (uint)(DepthCells - cellsPerTile))
+            throw new ArgumentOutOfRangeException(nameof(tileX));
 
+        int width = WidthCells;
+        if (available == null || available.Value.IsFull)
+        {
+            if (replacements.IsEmpty)
+            {
+                FillTile(localX, localZ, cellsPerTile, width, Available);
+                tiles.Add(new TileEntry(tileCellX, tileCellZ, Uniform: true));
+                return;
+            }
+            if (replacements.IsFull)
+            {
+                FillTile(localX, localZ, cellsPerTile, width, OwnerMask);
+                tiles.Add(new TileEntry(tileCellX, tileCellZ, Uniform: true));
+                return;
+            }
+
+            for (int z = 0; z < cellsPerTile; z++)
+            {
+                int rowStart = (localZ + z) * width + localX;
+                ushort repRow = replacements.ShortWord(z);
+                if (repRow == 0)
+                {
+                    cells.AsSpan(rowStart, cellsPerTile).Fill(Available);
+                }
+                else if (repRow == ushort.MaxValue)
+                {
+                    cells.AsSpan(rowStart, cellsPerTile).Fill(OwnerMask);
+                }
+                else
+                {
+                    for (int x = 0; x < cellsPerTile; x++)
+                        cells[rowStart + x] = (repRow & (1 << x)) != 0 ? OwnerMask : Available;
+                }
+            }
+            tiles.Add(new TileEntry(tileCellX, tileCellZ, Uniform: false));
+            return;
+        }
+
+        LodSilhouetteCoverage within = available.Value;
         for (int z = 0; z < cellsPerTile; z++)
         {
+            ushort availRow = within.ShortWord(z);
+            if (availRow == 0) continue;
+            int rowStart = (localZ + z) * width + localX;
+            ushort repRow = replacements.ShortWord(z);
+            if (availRow == ushort.MaxValue)
+            {
+                if (repRow == 0)
+                {
+                    cells.AsSpan(rowStart, cellsPerTile).Fill(Available);
+                    continue;
+                }
+                if (repRow == ushort.MaxValue)
+                {
+                    cells.AsSpan(rowStart, cellsPerTile).Fill(OwnerMask);
+                    continue;
+                }
+            }
             for (int x = 0; x < cellsPerTile; x++)
             {
-                if (available is { } within && !within.Covered(x, z)) continue;
-                byte state = (byte)(Available
-                    | (replacements.Covered(x, z) ? Replaced : 0));
-                WriteState(tileCellX + x, tileCellZ + z, state);
+                int bit = 1 << x;
+                if ((availRow & bit) == 0) continue;
+                cells[rowStart + x] = (repRow & bit) != 0 ? OwnerMask : Available;
             }
         }
+        tiles.Add(new TileEntry(tileCellX, tileCellZ, Uniform: false));
+    }
+
+    void FillTile(int localX, int localZ, int cellsPerTile, int width, byte state)
+    {
+        for (int z = 0; z < cellsPerTile; z++)
+            cells.AsSpan((localZ + z) * width + localX, cellsPerTile).Fill(state);
     }
 
     /// <summary>
@@ -132,49 +193,78 @@ internal sealed class LodSilhouetteSeamMask
     {
         if (!Active) return;
         int cellsPerTile = LodSilhouetteField.CoverageCellsPerEdge;
-        foreach ((int tileCellX, int tileCellZ) in tiles)
+        int minX = MinCellX;
+        int minZ = MinCellZ;
+        int width = WidthCells;
+        int depth = DepthCells;
+        int last = cellsPerTile - 1;
+
+        foreach (TileEntry tile in tiles)
         {
+            int tileCellX = tile.CellX;
+            int tileCellZ = tile.CellZ;
+            int tileLocalX = tileCellX - minX;
+            int tileLocalZ = tileCellZ - minZ;
+
+            if (tile.Uniform)
+            {
+                // Interior cells of a uniform tile share their owner with all four neighbours and
+                // can never carry an edge. Visit the perimeter in exact row-major (z, x) order so
+                // Boundaries matches a full scan bit-for-bit.
+                for (int x = 0; x < cellsPerTile; x++)
+                    ProcessCell(tileLocalX + x, tileLocalZ, tileCellX + x, tileCellZ, width, depth);
+                for (int z = 1; z < last; z++)
+                {
+                    int localZ = tileLocalZ + z;
+                    int cellZ = tileCellZ + z;
+                    ProcessCell(tileLocalX, localZ, tileCellX, cellZ, width, depth);
+                    ProcessCell(tileLocalX + last, localZ, tileCellX + last, cellZ, width, depth);
+                }
+                for (int x = 0; x < cellsPerTile; x++)
+                    ProcessCell(tileLocalX + x, tileLocalZ + last, tileCellX + x, tileCellZ + last, width, depth);
+                continue;
+            }
+
             for (int z = 0; z < cellsPerTile; z++)
             {
+                int localZ = tileLocalZ + z;
+                int cellZ = tileCellZ + z;
                 for (int x = 0; x < cellsPerTile; x++)
-                {
-                    int cellX = tileCellX + x;
-                    int cellZ = tileCellZ + z;
-                    byte state = StateAt(cellX, cellZ);
-                    if ((state & Available) == 0) continue;
-                    bool replaced = (state & Replaced) != 0;
-                    if (OppositeOwner(cellX - 1, cellZ, replaced)) state |= WestEdge;
-                    if (OppositeOwner(cellX + 1, cellZ, replaced)) state |= EastEdge;
-                    if (OppositeOwner(cellX, cellZ - 1, replaced)) state |= NorthEdge;
-                    if (OppositeOwner(cellX, cellZ + 1, replaced)) state |= SouthEdge;
-                    if ((state & EdgeMask) != 0) BoundaryCells++;
-                    WriteState(cellX, cellZ, state);
-                    // Keep one copy of each shared edge. Its opposite cell carries the matching
-                    // west/north flag, so east and south are sufficient for the complete set.
-                    // Direct every edge so its right-hand normal points into Farseer terrain.
-                    // The fog path builder can then widen that side without re-reading ownership.
-                    if ((state & EastEdge) != 0)
-                        boundaries.Add(replaced
-                            ? new LodSilhouetteBoundaryEdge(
-                                cellX + 1, cellZ + 1, cellX + 1, cellZ)
-                            : new LodSilhouetteBoundaryEdge(
-                                cellX + 1, cellZ, cellX + 1, cellZ + 1));
-                    if ((state & SouthEdge) != 0)
-                        boundaries.Add(replaced
-                            ? new LodSilhouetteBoundaryEdge(
-                                cellX, cellZ + 1, cellX + 1, cellZ + 1)
-                            : new LodSilhouetteBoundaryEdge(
-                                cellX + 1, cellZ + 1, cellX, cellZ + 1));
-                }
+                    ProcessCell(tileLocalX + x, localZ, tileCellX + x, cellZ, width, depth);
             }
         }
     }
 
-    bool OppositeOwner(int cellX, int cellZ, bool replaced)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    void ProcessCell(int localX, int localZ, int cellX, int cellZ, int width, int depth)
     {
-        byte neighbour = StateAt(cellX, cellZ);
-        return (neighbour & Available) != 0
-            && ((neighbour & Replaced) != 0) != replaced;
+        int idx = localZ * width + localX;
+        byte state = cells[idx];
+        if ((state & Available) == 0) return;
+        bool replaced = (state & Replaced) != 0;
+        byte want = replaced ? Available : OwnerMask;
+        if (localX > 0 && (cells[idx - 1] & OwnerMask) == want) state |= WestEdge;
+        if (localX + 1 < width && (cells[idx + 1] & OwnerMask) == want) state |= EastEdge;
+        if (localZ > 0 && (cells[idx - width] & OwnerMask) == want) state |= NorthEdge;
+        if (localZ + 1 < depth && (cells[idx + width] & OwnerMask) == want) state |= SouthEdge;
+        if ((state & EdgeMask) != 0) BoundaryCells++;
+        cells[idx] = state;
+        // Keep one copy of each shared edge. Its opposite cell carries the matching
+        // west/north flag, so east and south are sufficient for the complete set.
+        // Direct every edge so its right-hand normal points into Farseer terrain.
+        // The fog path builder can then widen that side without re-reading ownership.
+        if ((state & EastEdge) != 0)
+            boundaries.Add(replaced
+                ? new LodSilhouetteBoundaryEdge(
+                    cellX + 1, cellZ + 1, cellX + 1, cellZ)
+                : new LodSilhouetteBoundaryEdge(
+                    cellX + 1, cellZ, cellX + 1, cellZ + 1));
+        if ((state & SouthEdge) != 0)
+            boundaries.Add(replaced
+                ? new LodSilhouetteBoundaryEdge(
+                    cellX, cellZ + 1, cellX + 1, cellZ + 1)
+                : new LodSilhouetteBoundaryEdge(
+                    cellX + 1, cellZ + 1, cellX, cellZ + 1));
     }
 
     public byte StateAt(int cellX, int cellZ)
@@ -182,31 +272,12 @@ internal sealed class LodSilhouetteSeamMask
         int x = cellX - MinCellX;
         int z = cellZ - MinCellZ;
         if ((uint)x >= (uint)WidthCells || (uint)z >= (uint)DepthCells) return 0;
-        int packed = texels[z * TextureWidth + x / CellsPerTexel];
-        return (byte)(packed >> ((x & (CellsPerTexel - 1)) * 8));
-    }
-
-    void WriteState(int cellX, int cellZ, byte state)
-    {
-        int x = cellX - MinCellX;
-        int z = cellZ - MinCellZ;
-        if ((uint)x >= (uint)WidthCells || (uint)z >= (uint)DepthCells)
-            throw new ArgumentOutOfRangeException(nameof(cellX));
-        int index = z * TextureWidth + x / CellsPerTexel;
-        int shift = (x & (CellsPerTexel - 1)) * 8;
-        texels[index] = (texels[index] & ~(0xFF << shift)) | (state << shift);
-    }
-
-    public void MarkUploaded()
-    {
-        Dirty = false;
-        TextureSizeChanged = false;
+        return cells[z * WidthCells + x];
     }
 
     public void Deactivate()
     {
         Active = false;
-        Dirty = false;
         hasSignature = false;
         tiles.Clear();
         boundaries.Clear();
@@ -215,17 +286,8 @@ internal sealed class LodSilhouetteSeamMask
     public void Clear()
     {
         Deactivate();
-        texels = Array.Empty<int>();
+        cells = Array.Empty<byte>();
         MinCellX = MinCellZ = WidthCells = DepthCells = 0;
-        TextureWidth = TextureHeight = 0;
         BoundaryCells = 0;
-        TextureSizeChanged = false;
-    }
-
-    static int NextPowerOfTwo(int value)
-    {
-        int result = 1;
-        while (result < value) result = checked(result << 1);
-        return result;
     }
 }

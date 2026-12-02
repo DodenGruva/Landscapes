@@ -332,11 +332,168 @@ public static class SilhouetteChecks
         c.True(islandVolume.DiagonalCenterlineSpans > 0,
             "closed-loop corners receive the same organic curve smoothing");
 
-        mask.MarkUploaded();
         c.False(mask.BeginBuild(-2, 3, -2, 3, 17),
-            "unchanged ownership reuses the uploaded fog volume");
-        c.False(mask.Dirty,
-            "an unchanged frame does not upload the seam-fog geometry again");
+            "unchanged ownership reuses the seam-fog mask without rebuilding");
+
+        SeamMaskFastPathMatchesBruteForce(c);
+    }
+
+    /// <summary>
+    /// 0.5.4-dev.17: verifies the flat byte[] + uniform-tile perimeter fast path in
+    /// <see cref="LodSilhouetteSeamMask"/> matches a direct brute-force cell-by-cell reference
+    /// bit-for-bit (every cell state, BoundaryCells count, and exact ordered Boundaries list)
+    /// across randomized full, empty, mixed, available-masked, missing tiles, and grow/shrink rebuilds.
+    /// </summary>
+    static void SeamMaskFastPathMatchesBruteForce(Check c)
+    {
+        var rng = new Random(17054);
+        var mask = new LodSilhouetteSeamMask();
+        const int edge = LodSilhouetteField.CoverageCellsPerEdge;
+        c.Eq(16, edge, "ShortWord row fast path matches 16 coverage cells per tile edge");
+
+        for (int trial = 0; trial < 40; trial++)
+        {
+            int minTileX = rng.Next(-4, 4);
+            int minTileZ = rng.Next(-4, 4);
+            int spanX = trial % 3 == 0 ? 1 : rng.Next(2, 6);
+            int spanZ = trial % 4 == 0 ? 1 : rng.Next(2, 6);
+            int maxTileX = minTileX + spanX - 1;
+            int maxTileZ = minTileZ + spanZ - 1;
+
+            int minCellX = minTileX * edge;
+            int minCellZ = minTileZ * edge;
+            int width = spanX * edge;
+            int depth = spanZ * edge;
+            var refCells = new byte[width * depth];
+            var refTiles = new List<(int TileX, int TileZ, LodSilhouetteCoverage Rep, LodSilhouetteCoverage? Avail)>();
+
+            // Build tiles in a shuffled order to verify exact tile-list ordering is preserved.
+            for (int tz = minTileZ; tz <= maxTileZ; tz++)
+            {
+                for (int tx = minTileX; tx <= maxTileX; tx++)
+                {
+                    int kind = rng.Next(8);
+                    if (kind == 0) continue; // missing neighbour tile
+
+                    LodSilhouetteCoverage rep = kind switch
+                    {
+                        1 => LodSilhouetteCoverage.Empty,
+                        2 => LodSilhouetteCoverage.Full,
+                        _ => RandomCoverage(rng, kind == 3 ? 0.15 : kind == 4 ? 0.85 : 0.5),
+                    };
+                    LodSilhouetteCoverage? avail = (rng.Next(5)) switch
+                    {
+                        0 => null,
+                        1 => LodSilhouetteCoverage.Full,
+                        2 => LodSilhouetteCoverage.Empty,
+                        _ => RandomCoverage(rng, 0.7),
+                    };
+                    refTiles.Add((tx, tz, rep, avail));
+                }
+            }
+            // Shuffle tile insertion order.
+            for (int i = refTiles.Count - 1; i > 0; i--)
+            {
+                int j = rng.Next(i + 1);
+                (refTiles[i], refTiles[j]) = (refTiles[j], refTiles[i]);
+            }
+
+            c.True(mask.BeginBuild(minTileX, minTileZ, maxTileX, maxTileZ, (ulong)(trial + 1000)),
+                $"trial {trial} starts a fresh seam-mask build");
+            foreach (var (tx, tz, rep, avail) in refTiles)
+            {
+                mask.SetTile(tx, tz, rep, avail);
+                int tcx = tx * edge, tcz = tz * edge;
+                for (int z = 0; z < edge; z++)
+                {
+                    for (int x = 0; x < edge; x++)
+                    {
+                        if (avail is { } within && !within.Covered(x, z)) continue;
+                        byte st = (byte)(LodSilhouetteSeamMask.Available
+                            | (rep.Covered(x, z) ? LodSilhouetteSeamMask.Replaced : 0));
+                        refCells[(tcz + z - minCellZ) * width + (tcx + x - minCellX)] = st;
+                    }
+                }
+            }
+            mask.CompleteBuild();
+
+            byte RefAt(int cx, int cz)
+            {
+                int lx = cx - minCellX, lz = cz - minCellZ;
+                if ((uint)lx >= (uint)width || (uint)lz >= (uint)depth) return 0;
+                return refCells[lz * width + lx];
+            }
+            bool RefOpp(int cx, int cz, bool replaced)
+            {
+                byte n = RefAt(cx, cz);
+                return (n & LodSilhouetteSeamMask.Available) != 0
+                    && ((n & LodSilhouetteSeamMask.Replaced) != 0) != replaced;
+            }
+
+            int refBoundaryCells = 0;
+            var refBoundaries = new List<LodSilhouetteBoundaryEdge>();
+            foreach (var (tx, tz, _, _) in refTiles)
+            {
+                int tcx = tx * edge, tcz = tz * edge;
+                for (int z = 0; z < edge; z++)
+                {
+                    for (int x = 0; x < edge; x++)
+                    {
+                        int cx = tcx + x, cz = tcz + z;
+                        byte st = RefAt(cx, cz);
+                        if ((st & LodSilhouetteSeamMask.Available) == 0) continue;
+                        bool replaced = (st & LodSilhouetteSeamMask.Replaced) != 0;
+                        if (RefOpp(cx - 1, cz, replaced)) st |= LodSilhouetteSeamMask.WestEdge;
+                        if (RefOpp(cx + 1, cz, replaced)) st |= LodSilhouetteSeamMask.EastEdge;
+                        if (RefOpp(cx, cz - 1, replaced)) st |= LodSilhouetteSeamMask.NorthEdge;
+                        if (RefOpp(cx, cz + 1, replaced)) st |= LodSilhouetteSeamMask.SouthEdge;
+                        if ((st & LodSilhouetteSeamMask.EdgeMask) != 0) refBoundaryCells++;
+                        refCells[(cz - minCellZ) * width + (cx - minCellX)] = st;
+                        if ((st & LodSilhouetteSeamMask.EastEdge) != 0)
+                            refBoundaries.Add(replaced
+                                ? new LodSilhouetteBoundaryEdge(cx + 1, cz + 1, cx + 1, cz)
+                                : new LodSilhouetteBoundaryEdge(cx + 1, cz, cx + 1, cz + 1));
+                        if ((st & LodSilhouetteSeamMask.SouthEdge) != 0)
+                            refBoundaries.Add(replaced
+                                ? new LodSilhouetteBoundaryEdge(cx, cz + 1, cx + 1, cz + 1)
+                                : new LodSilhouetteBoundaryEdge(cx + 1, cz + 1, cx, cz + 1));
+                    }
+                }
+            }
+
+            c.Eq(refBoundaryCells, mask.BoundaryCells, $"trial {trial} BoundaryCells matches brute force");
+            c.Eq(refBoundaries.Count, mask.Boundaries.Count, $"trial {trial} Boundaries.Count matches brute force");
+            bool edgesExact = true;
+            for (int i = 0; i < refBoundaries.Count; i++)
+            {
+                if (refBoundaries[i] != mask.Boundaries[i]) { edgesExact = false; break; }
+            }
+            c.True(edgesExact, $"trial {trial} Boundaries order and orientation match brute force bit-for-bit");
+
+            bool statesExact = true;
+            for (int z = -1; z <= depth && statesExact; z++)
+            {
+                for (int x = -1; x <= width; x++)
+                {
+                    if (mask.StateAt(minCellX + x, minCellZ + z) != RefAt(minCellX + x, minCellZ + z))
+                    {
+                        statesExact = false;
+                        break;
+                    }
+                }
+            }
+            c.True(statesExact, $"trial {trial} every cell StateAt (including out-of-bounds) matches brute force");
+        }
+    }
+
+    static LodSilhouetteCoverage RandomCoverage(Random rng, double fillProbability)
+    {
+        var cov = LodSilhouetteCoverage.Empty;
+        for (int z = 0; z < LodSilhouetteField.CoverageCellsPerEdge; z++)
+            for (int x = 0; x < LodSilhouetteField.CoverageCellsPerEdge; x++)
+                if (rng.NextDouble() < fillProbability)
+                    cov = cov.WithCovered(x, z);
+        return cov;
     }
 
     /// <summary>
@@ -2047,7 +2204,7 @@ public static class SilhouetteChecks
         string fragment = Source("assets", "dodenslandscapes", "shaders", "lodsilhouettefogvolume.fsh");
         string draw = Source("src", "Render", "LodTerrainRenderer.SilhouetteFog.cs");
         c.True(fragment.Contains("outFog.rgb *= vhFogTerrainShade(rayDirection * (fogDepthSum / fogWeightSum));", StringComparison.Ordinal)
-                && fragment.Contains("shade = min(shade, 1.0 - direct * shadowed * fade);", StringComparison.Ordinal)
+                && fragment.Contains("float shade = mix(clearCap, cloudCap, cloudMix);", StringComparison.Ordinal)
                 && draw.Contains("ApplyFogTerrainShade(p, cam);", StringComparison.Ordinal)
                 && draw.Contains("GL.BindTexture(TextureTarget.Texture2D, textureUnit7);", StringComparison.Ordinal),
             "the march shades its fog as terrain is shaded there, and gives units 5-7 back");

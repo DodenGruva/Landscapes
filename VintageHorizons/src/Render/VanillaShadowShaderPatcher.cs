@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
@@ -335,6 +336,8 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
     const string NormalFloorExpr = "0.34 + (1 - shadowIntensity)/8.0";
     const string WaterSpecularExpr = "clamp(1.5 * shadowIntensity, 0, 1)";
 
+    internal const string LodDepthSpanToken = "__VH_LOD_DEPTH_SPAN__";
+
     const string FragmentHelpers =
         "\nin vec3 vhWorldPos;\n"
         + "in float vhSkyLight;\n"
@@ -350,6 +353,7 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "uniform float vhShadowContrast;\n"
         + "uniform int vhCloudFadeOn;\n"
         + "uniform float vhCloudShadowStrength;\n"
+        + "uniform float vhCloudMixScale;\n"
         + "uniform sampler2D vhCloudShadowBounds;\n"
         + "uniform int vhCloudShadowBoundsReady;\n"
         + "uniform sampler2D vhCloudShadowProjection;\n"
@@ -394,12 +398,15 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "        vhFaceFactor = 1.0 - vhShadowContrast * clamp(vhUpDrop + vhAxisDrop, 0.0, 0.55);\n"
         + "    }\n"
         + "    float vhYLevel = vhCameraY + vhWorldPos.y;\n"
-        + "    float vhSunCloudBlocked = 0.0;\n"
-        + "    if (vhCloudFadeOn == 1) {\n"
+        + "    float vhCloudMix = 0.0;\n"
+        + "    float vhCloudFull = 0.0;\n"
+        + "    float vhCloudCap = 1.0;\n"
+        + "    if (vhCloudFadeOn == 1 && vhCloudMixScale > 0.0) {\n"
         + "        vec2 vhCloudHeights = vhCloudShadowBoundsReady == 1\n"
         + "            ? texelFetch(vhCloudShadowBounds, ivec2(0), 0).xy : vec2(-1.25, 11.0);\n"
         + "        vec2 vhCloudPosition = (vhWorldPos.xz - vhCloudOrigin) / vhCloudTileSize;\n"
         + "        float vhCloudReceiver = (vhYLevel - vhCloudLevel) / vhCloudTileSize;\n"
+        + "        float vhSunCloudBlocked = 0.0;\n"
         + "        if (vhCloudHeights.x < vhCloudHeights.y && vhCloudReceiver < vhCloudHeights.y\n"
         + "            && vhCloudProjection.z > 0.0 && vhCloudReceiver <= vhCloudHeights.x) {\n"
         + "            vec2 vhCloudAtReference = vhCloudPosition\n"
@@ -408,22 +415,19 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "            if (all(greaterThanEqual(vhCloudUv, vec2(0.0))) && all(lessThan(vhCloudUv, vec2(1.0))))\n"
         + "                vhSunCloudBlocked = textureLod(vhCloudShadowProjection, vhCloudUv, 0.0).r;\n"
         + "        }\n"
-        + "        if (vhSteadyWeatherOn == 1 && vhSunCloudBlocked > 0.0) {\n"
-        + "            b = 1.0 - (1.0 - b) * (1.0 - vhSunCloudBlocked);\n"
-        + "            if (vhShadowSplitDebug == 1) vhDbgVanilla = clamp((1.0 - b) * 2.0, 0.0, 1.0);\n"
-        + "        }\n"
-        + "        if (vhCloudShadowStrength > 0.0 && vhSunCloudBlocked > 0.0) {\n"
-        + "            float vhCloudDark = vhCloudShadowStrength * vhSunCloudBlocked * vhOpenSky;\n"
-        + "            float vhCloudFace = mix(1.0, vhFaceFactor, clamp(vhCloudDark * 2.0, 0.0, 1.0));\n"
-        + "            b = min(b, (1.0 - vhCloudDark) * vhCloudFace);\n"
-        + "            if (vhShadowSplitDebug == 1) vhDbgCloud = clamp(vhCloudDark * 2.0, 0.0, 1.0);\n"
+        + "        vhCloudMix = clamp(vhSunCloudBlocked * vhCloudMixScale * vhOpenSky, 0.0, 1.0);\n"
+        + "        if (vhCloudMix > 0.0) {\n"
+        + "            vhCloudFull = vhCloudShadowStrength;\n"
+        + "            float vhCloudFace = mix(1.0, vhFaceFactor, clamp(vhCloudFull * 2.0, 0.0, 1.0));\n"
+        + "            vhCloudCap = (1.0 - vhCloudFull) * vhCloudFace;\n"
         + "        }\n"
         + "    }\n"
-        + "    if (vhDirectShadow > 0.0 && vhSunPos.y > 0.003) {\n"
+        + "    float vhHillDark = 0.0;\n"
+        + "    if ((vhCloudMix < 1.0 || vhShadowSplitDebug == 1) && vhDirectShadow > 0.0 && vhSunPos.y > 0.003) {\n"
         + "        float vhSunFlat = length(vhSunPos.xz);\n"
         + "        float vhFromCamera = length(vhWorldPos.xz);\n"
         + "        float vhShadowFade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, vhFromCamera);\n"
-        + "        float vhDirect = vhDirectShadow * (1.0 - vhSunCloudBlocked) * vhOpenSky;\n"
+        + "        float vhDirect = vhDirectShadow * vhOpenSky;\n"
         + "        if (vhSunFlat > 0.001 && vhFromCamera < vhShadowReach && vhDirect * vhShadowFade > 0.0\n"
         + "            && (vhShadowSplitDebug == 1 || (1.0 - vhDirect * vhShadowFade) * vhFaceFactor < b)) {\n"
         + "            vec2 vhSunDir = vhSunPos.xz / vhSunFlat;\n"
@@ -487,7 +491,17 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "                if (vhLs.x > 0.01 && vhLs.x < 0.99 && vhLs.y > 0.01 && vhLs.y < 0.99\n"
         + "                    && vhLs.z > 0.0 && vhLs.z < 0.999) {\n"
         + "                    float vhTexel = 1.0 / 2048.0;\n"
-        + "                    float vhSkipZ = mix(0.0012, max(0.0012, vhVanillaCastReach / 1536.0), vhVanillaCov);\n"
+        + "                    float vhLegacySkipZ = mix(0.0012, max(0.0012, vhVanillaCastReach / __VH_LOD_DEPTH_SPAN__), vhVanillaCov);\n"
+        + "                    float vhSunAlongH = dot(vhWorldPos.xz, vhSunDir);\n"
+        + "                    float vhDistSqH = dot(vhWorldPos.xz, vhWorldPos.xz);\n"
+        + "                    float vhRemH = vhDistSqH < vhCastReachSq\n"
+        + "                        ? max(0.0, -vhSunAlongH + sqrt(max(0.0, vhSunAlongH * vhSunAlongH - (vhDistSqH - vhCastReachSq))))\n"
+        + "                        : 0.0;\n"
+        + "                    float vhSkipBlocks = vhRemH / max(vhSunFlat, 0.001);\n"
+        + "                    float vhReachFade = smoothstep(0.0, 32.0, vhVanillaCastReach - vhFromCamera);\n"
+        + "                    float vhSkipWeight = smoothstep(0.65, 0.95, vhVanillaCov) * vhReachFade;\n"
+        + "                    float vhCylSkipZ = mix(0.0012, max(0.0012, vhSkipBlocks / __VH_LOD_DEPTH_SPAN__), vhSkipWeight);\n"
+        + "                    float vhSkipZ = min(vhLegacySkipZ, vhCylSkipZ);\n"
         + "                    float vhZ = vhLs.z - vhSkipZ;\n"
         + "                    float vhLit = vhZ <= 0.0 ? 1.0 : 0.25 * (\n"
         + "                        texture(vhLodShadowMap, vec3(vhLs.xy + vec2(-0.75, -0.25) * vhTexel, vhZ)) +\n"
@@ -519,11 +533,24 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "            if (vhHorizonUsed && vhUse3dMap) {\n"
         + "                vhShadowed = mix(max(vhShadowed, vhShadow3d), vhHorizonFullShadow, vhHorizonBoxFade);\n"
         + "            }\n"
-        + "            float vhHillDark = vhDirect * vhShadowed * vhShadowFade;\n"
-        + "            float vhHillFace = mix(1.0, vhFaceFactor, clamp(vhHillDark * 2.0, 0.0, 1.0));\n"
-        + "            b = min(b, (1.0 - vhHillDark) * vhHillFace);\n"
+        + "            vhHillDark = vhDirect * vhShadowed * vhShadowFade;\n"
         + "            if (vhShadowSplitDebug == 1) vhDbgHill = clamp(vhHillDark * 2.0, 0.0, 1.0);\n"
         + "        }\n"
+        + "    }\n"
+        + "    float vhClearCap = b;\n"
+        + "    if (vhHillDark > 0.0) {\n"
+        + "        float vhHillFace = mix(1.0, vhFaceFactor, clamp(vhHillDark * 2.0, 0.0, 1.0));\n"
+        + "        vhClearCap = min(vhClearCap, (1.0 - vhHillDark) * vhHillFace);\n"
+        + "    }\n"
+        + "    if (vhCloudMix > 0.0) {\n"
+        + "        b = mix(vhClearCap, vhCloudCap, vhCloudMix);\n"
+        + "        if (vhShadowSplitDebug == 1) {\n"
+        + "            vhDbgVanilla *= (1.0 - vhCloudMix);\n"
+        + "            vhDbgHill *= (1.0 - vhCloudMix);\n"
+        + "            vhDbgCloud = clamp(vhCloudFull * vhCloudMix * 2.0, 0.0, 1.0);\n"
+        + "        }\n"
+        + "    } else {\n"
+        + "        b = vhClearCap;\n"
         + "    }\n"
         + "    return b;\n"
         + "}\n"
@@ -664,7 +691,9 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
             .Replace(NormalFloorExpr, $"0.34 + (1 - {effShadow})/8.0", StringComparison.Ordinal)
             .Replace(WaterSpecularExpr, $"clamp(1.5 * {effShadow}, 0, 1)", StringComparison.Ordinal);
 
-        string s = source[..fnStart] + FragmentHelpers + patchedFnBody + tail;
+        string lodDepthSpan = (2f * LodShadowMapMath.DepthHalfBlocks).ToString("0.0", CultureInfo.InvariantCulture);
+        string helpers = FragmentHelpers.Replace(LodDepthSpanToken, lodDepthSpan, StringComparison.Ordinal);
+        string s = source[..fnStart] + helpers + patchedFnBody + tail;
 
         // Optional shadowsplit debug tint in applyFogAndShadowWithNormal and applyFogAndShadowFromBrightness.
         s = InjectDebugAfterAnchor(s, FragmentApplyNormalAnchor);

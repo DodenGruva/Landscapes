@@ -530,7 +530,6 @@ public partial class LodTerrainRenderer
         if (!SilhouetteFogEnabled || !silhouetteSeamMask.HasEdges)
         {
             ClearSilhouetteFogField();
-            silhouetteSeamMask.MarkUploaded();
             return;
         }
 
@@ -580,7 +579,6 @@ public partial class LodTerrainRenderer
         if (!SilhouetteFogEnabled || !silhouetteSeamMask.HasEdges)
         {
             ClearSilhouetteFogField();
-            silhouetteSeamMask.MarkUploaded();
             return;
         }
         PendingSilhouetteFogRequest? pending = silhouetteFogPendingRequest;
@@ -773,7 +771,6 @@ public partial class LodTerrainRenderer
             silhouetteFogMinGroundY = arrays.MinGroundY;
             silhouetteFogMaxGroundY = arrays.MaxGroundY;
             silhouetteFogBoundaryEdges = arrays.BoundaryEdges;
-            silhouetteSeamMask.MarkUploaded();
 
             // Recycle or release replaced textures AFTER live handles are swapped so a handle
             // is never simultaneously live and pooled.
@@ -800,11 +797,11 @@ public partial class LodTerrainRenderer
             if (!nextReused || (residual != null && !residualReused))
             {
                 capi.Logger.Debug(
-                    "[Landscapes] seam-fog field published {0}x{1} (backing {2}x{3}, {4:0.1} KiB){5}; "
-                    + "pool {6} alloc / {7} reuse, peak {8:0.1} MiB.",
+                    "[Landscapes] seam-fog field published {0}x{1} (backing {2}x{3}, {4:0.0} KiB){5}; "
+                    + "pool {6} alloc / {7} reuse, peak {8:0.0} MiB.",
                     arrays.Width, arrays.Height, next.CapWidth, next.CapHeight, mainBytes / 1024.0,
                     residual != null
-                        ? $" + residual {residual.Layer.Width}x{residual.Layer.Height} (backing {nextResidual.CapWidth}x{nextResidual.CapHeight}, {residualBytes / 1024.0:0.1} KiB)"
+                        ? $" + residual {residual.Layer.Width}x{residual.Layer.Height} (backing {nextResidual.CapWidth}x{nextResidual.CapHeight}, {residualBytes / 1024.0:0.0} KiB)"
                         : "",
                     SilhouetteFogTextureAllocations, SilhouetteFogTextureReuses,
                     SilhouetteFogPeakTextureBytes / (1024.0 * 1024.0));
