@@ -252,6 +252,18 @@ public static class TerrainShadowChecks
                 && patcherSrc.Contains("vhHorizonShadowReady == 1 && !vhCheckGame", StringComparison.Ordinal)
                 && patcherSrc.Contains("vhVanillaCastReach / 1536.0", StringComparison.Ordinal),
             "both LOD and vanilla support 1-tap horizon mountain shadows and depth-skip 3D shadows on near vanilla");
+        string[] sharedHorizonHandoff =
+        [
+            "vhHorizonBoxFade = smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, vhBoxDist);",
+            "vhShadowed = mix(vhHorizonFarShadow, vhHorizonFullShadow, vhHorizonNearBlend);",
+            "vhShadowed = mix(max(vhShadowed, vhShadow3d), vhHorizonFullShadow, vhHorizonBoxFade);",
+        ];
+        foreach (string line in sharedHorizonHandoff)
+            c.True(finish.Contains(line, StringComparison.Ordinal) && patcherSrc.Contains(line, StringComparison.Ordinal),
+                "vanilla world shaders and cached LOD terrain share the dual-channel horizon handoff: " + line);
+        c.True(finish.Contains("float vhNearOccluderBox = length(worldPos.xz + vhSunDir * 48.0 + vhLodShadowOffset.xz);", StringComparison.Ordinal)
+                && patcherSrc.Contains("float vhNearOccluderBox = length(vhWorldPos.xz + vhSunDir * 48.0 + vhLodShadowOffset.xz);", StringComparison.Ordinal),
+            "both LOD and vanilla advance the horizon near-blend by the 48-block occluder offset");
         string horizonVsh = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaders", "lodhorizonshadow.vsh"));
         string horizonFsh = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaders", "lodhorizonshadow.fsh"));
         c.True(horizonVsh.All(ch => ch < 128) && horizonFsh.All(ch => ch < 128)
@@ -622,25 +634,39 @@ public static class TerrainShadowChecks
     static void PrepareStaggerAndBlockTableStaging(Check c)
     {
         c.True(LodTerrainRenderer.ShouldDeferHorizonShadowRefresh(
-                lodShadowRebuilt: true, horizonValid: true, modeChanged: false, alreadyDeferred: false, out bool nextDeferred)
+                lodShadowRebuilt: true, horizonValid: true, alreadyDeferred: false, out bool nextDeferred)
             && nextDeferred,
             "3D shadow rebuild staggers an existing horizon shadow refresh by 1 frame");
         c.False(LodTerrainRenderer.ShouldDeferHorizonShadowRefresh(
-                lodShadowRebuilt: true, horizonValid: false, modeChanged: false, alreadyDeferred: false, out nextDeferred)
+                lodShadowRebuilt: true, horizonValid: false, alreadyDeferred: false, out nextDeferred)
             || nextDeferred,
             "initial horizon shadow build is never deferred");
         c.False(LodTerrainRenderer.ShouldDeferHorizonShadowRefresh(
-                lodShadowRebuilt: true, horizonValid: true, modeChanged: true, alreadyDeferred: false, out nextDeferred)
-            || nextDeferred,
-            "3D-map mode transitions are never deferred");
-        c.False(LodTerrainRenderer.ShouldDeferHorizonShadowRefresh(
-                lodShadowRebuilt: true, horizonValid: true, modeChanged: false, alreadyDeferred: true, out nextDeferred)
+                lodShadowRebuilt: true, horizonValid: true, alreadyDeferred: true, out nextDeferred)
             || nextDeferred,
             "horizon shadow deferral is bounded to 1 consecutive frame");
         c.False(LodTerrainRenderer.ShouldDeferHorizonShadowRefresh(
-                lodShadowRebuilt: false, horizonValid: true, modeChanged: false, alreadyDeferred: true, out nextDeferred)
+                lodShadowRebuilt: false, horizonValid: true, alreadyDeferred: true, out nextDeferred)
             || nextDeferred,
             "a quiet frame clears deferral state");
+
+        // 0.5.4-dev.15: dual-channel RG16 horizon shadow map stores both R=far (t>=48) and G=full (t>=16),
+        // independent of vhUse3dMap, so steep mountain tops past 480b keep summit self-shadowing.
+        string horizonCs = File.ReadAllText(Path.Combine(
+            GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render", "LodTerrainRenderer.HorizonShadowMap.cs"));
+        string horizonFsh = File.ReadAllText(Path.Combine(
+            GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes", "shaders", "lodhorizonshadow.fsh"));
+        string fogVolFsh = File.ReadAllText(Path.Combine(
+            GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes", "shaders", "lodsilhouettefogvolume.fsh"));
+        c.True(horizonCs.Contains("PixelInternalFormat.Rg16", StringComparison.Ordinal)
+                && horizonCs.Contains("PixelFormat.Rg", StringComparison.Ordinal)
+                && !horizonCs.Contains("vhUse3dMap", StringComparison.Ordinal),
+            "horizon shadow target is RG16 and mode-independent");
+        c.True(!horizonFsh.Contains("vhUse3dMap", StringComparison.Ordinal)
+                && horizonFsh.Contains("float t = 16.0;", StringComparison.Ordinal)
+                && horizonFsh.Contains("if (t >= 48.0) farCeil = max(farCeil, ceilAt);", StringComparison.Ordinal)
+                && fogVolFsh.Contains("vhHorizonShadowMap, (point.xz + vhShadowWrap) / vhShadowSpan, 0.0).g * 4096.0", StringComparison.Ordinal),
+            "lodhorizonshadow bakes R=far(>=48) and G=full(>=16) in one pass and seam fog reads G");
 
         var field = new LodShadowHeightField(256, Coarse);
         c.True(field.NeedsUpload, "an uninitialized shadow height field requires an upload");

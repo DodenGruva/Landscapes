@@ -24,7 +24,6 @@ public partial class LodTerrainRenderer
     IShaderProgram? horizonShadowProg;
     int horizonShadowFramebuffer, horizonShadowTexture;
     bool horizonShadowShaderOk, horizonShadowFailed, horizonShadowValid;
-    bool horizonShadowUse3d;
     readonly Vec3f horizonShadowSun = new();
     readonly Vec3f horizonShadowTempSun = new();
     double horizonShadowCamX, horizonShadowCamZ;
@@ -40,14 +39,14 @@ public partial class LodTerrainRenderer
 
     /// <summary>
     /// Bounded 1-frame stagger so the 2048x2048 3D shadow map rebuild and the 1024x1024 horizon
-    /// shadow raymarch refresh never stack on the same frame during flight. Initial builds,
-    /// 3D-map mode transitions, and consecutive-frame refreshes are never deferred.
+    /// shadow raymarch refresh never stack on the same frame during flight. Initial builds and
+    /// consecutive-frame refreshes are never deferred.
     /// </summary>
     internal static bool ShouldDeferHorizonShadowRefresh(
-        bool lodShadowRebuilt, bool horizonValid, bool modeChanged,
+        bool lodShadowRebuilt, bool horizonValid,
         bool alreadyDeferred, out bool nextDeferred)
     {
-        if (lodShadowRebuilt && horizonValid && !modeChanged && !alreadyDeferred)
+        if (lodShadowRebuilt && horizonValid && !alreadyDeferred)
         {
             nextDeferred = true;
             return true;
@@ -79,8 +78,8 @@ public partial class LodTerrainRenderer
 
     /// <summary>
     /// Runs once per frame in PrepareFrame right after UpdateLodShadowMap(). Rebuilds the 1024x1024
-    /// R16 horizon ceiling map only on sun movement, camera travel past 256 blocks, 3D-map mode
-    /// changes, or throttled coarse height uploads; 0 ms on steady frames.
+    /// RG16 dual-channel horizon ceiling map only on sun movement, camera travel past 256 blocks,
+    /// or throttled coarse height uploads; 0 ms on steady frames.
     /// </summary>
     void UpdateHorizonShadowMap(bool deferRefresh = false)
     {
@@ -103,7 +102,6 @@ public partial class LodTerrainRenderer
             return;
         }
 
-        bool use3d = LodShadowMapReady;
         long nowMs = Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency;
         if (horizonShadowValid)
         {
@@ -113,15 +111,14 @@ public partial class LodTerrainRenderer
             bool sunMoved = sunDot < LodShadowMapMath.SunDotThreshold;
             bool camMoved = Math.Abs(camPos.X - horizonShadowCamX) > HorizonShadowRecentreBlocks
                 || Math.Abs(camPos.Z - horizonShadowCamZ) > HorizonShadowRecentreBlocks;
-            bool modeChanged = use3d != horizonShadowUse3d;
             bool heightsDirty = shadowHeights.UploadGeneration != horizonShadowHeightGen
                 && (nowMs - horizonShadowLastBuildMs) >= HorizonShadowDirtyIntervalMs;
-            if (!sunMoved && !camMoved && !modeChanged && !heightsDirty)
+            if (!sunMoved && !camMoved && !heightsDirty)
             {
                 horizonShadowDeferred = false;
                 return;
             }
-            if (ShouldDeferHorizonShadowRefresh(deferRefresh, horizonShadowValid, modeChanged,
+            if (ShouldDeferHorizonShadowRefresh(deferRefresh, horizonShadowValid,
                     horizonShadowDeferred, out bool nextDeferred))
             {
                 horizonShadowDeferred = nextDeferred;
@@ -130,10 +127,10 @@ public partial class LodTerrainRenderer
         }
 
         horizonShadowDeferred = false;
-        RenderHorizonShadowMapPass(horizonShadowTempSun, sunFlat, use3d, nowMs);
+        RenderHorizonShadowMapPass(horizonShadowTempSun, sunFlat, nowMs);
     }
 
-    void RenderHorizonShadowMapPass(Vec3f sun, float sunFlat, bool use3d, long nowMs)
+    void RenderHorizonShadowMapPass(Vec3f sun, float sunFlat, long nowMs)
     {
         LodGlStateSnapshot saved = LodGlStateGuard.Capture(rainStateApi,
             LodGlStateMask.Program | LodGlStateMask.VertexArray
@@ -175,7 +172,6 @@ public partial class LodTerrainRenderer
                 (float)(RainWrap(camPos.Z, coarse.SpanBlocks) / coarse.SpanBlocks));
             shader.Uniform("vhSpanBlocks", (float)coarse.SpanBlocks);
             shader.Uniform("vhReachBlocks", coarse.ReachBlocks);
-            shader.Uniform("vhUse3dMap", use3d ? 1 : 0);
 
             GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
             shader.Stop();
@@ -190,7 +186,6 @@ public partial class LodTerrainRenderer
             horizonShadowSun.Set(sun.X, sun.Y, sun.Z);
             horizonShadowCamX = camPos.X;
             horizonShadowCamZ = camPos.Z;
-            horizonShadowUse3d = use3d;
             horizonShadowHeightGen = shadowHeights.UploadGeneration;
             horizonShadowLastBuildMs = nowMs;
             horizonShadowValid = true;
@@ -235,9 +230,9 @@ public partial class LodTerrainRenderer
         }
 
         GL.BindTexture(TextureTarget.Texture2D, tex);
-        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.R16,
+        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rg16,
             HorizonShadowMapResolution, HorizonShadowMapResolution, 0,
-            PixelFormat.Red, PixelType.UnsignedShort, IntPtr.Zero);
+            PixelFormat.Rg, PixelType.UnsignedShort, IntPtr.Zero);
         GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Linear);
         GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
         GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.Repeat);

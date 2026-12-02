@@ -120,16 +120,21 @@ class GL:
         target = 0x0DE1 if layers is None else 0x8C1A
         self.fn('BindTexture', None, C.c_uint, C.c_uint)(target, texture)
         integer = internal_format == 0x8D70
+        depth_shadow = internal_format == 0x81A6
         filter_mode = 0x2600 if integer else 0x2601
         wrap_mode = 0x812D if internal_format == 0x8058 else 0x812F
         for key, value in [(0x2801, filter_mode), (0x2800, filter_mode), (0x2802, wrap_mode), (0x2803, wrap_mode)]:
             self.fn('TexParameteri', None, C.c_uint, C.c_uint, C.c_int)(target, key, value)
+        if depth_shadow:
+            self.fn('TexParameteri', None, C.c_uint, C.c_uint, C.c_int)(target, 0x884C, 0x884E)
+            self.fn('TexParameteri', None, C.c_uint, C.c_uint, C.c_int)(target, 0x884D, 0x0203)
         if wrap_mode == 0x812D:
             border = (C.c_float * 4)(0., 0., 0., 0.)
             self.fn('TexParameterfv', None, C.c_uint, C.c_uint, C.POINTER(C.c_float))(target, 0x1004, border)
         element = C.c_uint if integer else C.c_float
         data = (element * len(values))(*values) if values is not None else None
-        format_code, element_code = (0x8D99, 0x1405) if integer else (0x1908, 0x1406)
+        format_code, element_code = (
+            (0x8D99, 0x1405) if integer else ((0x1902, 0x1406) if depth_shadow else (0x1908, 0x1406)))
         if layers is None:
             self.fn('TexImage2D', None, C.c_uint, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int,
                     C.c_uint, C.c_uint, C.c_void_p)(
@@ -1066,7 +1071,7 @@ def projected_cloud_shadow_checks(gl, shaders, vertex):
     includes = shaders.parent / 'shaderincludes'
     ray = (includes / 'lodcloudshadow.fsh').read_text()
     finish = (includes / 'lodsurfacefinish.fsh').read_text()
-    receiver = finish[finish.index('        vec2 vhCloudHeights'):finish.index('        vhCloudBright =')]
+    receiver = finish[finish.index('        vec2 vhCloudHeights'):finish.index('        float vhCloudDark =')]
     used = set(re.findall(r'\bvh\w+\b', receiver))
     uniforms = [line for line in (includes / 'lodfragmentinputs.fsh').read_text().splitlines()
                 if line.startswith('uniform ') and line.split(';')[0].split()[-1] in used]
@@ -1143,24 +1148,30 @@ def overlapping_shadow_checks(gl, shaders, vertex):
                 if line.startswith('uniform ') and line.split(';')[0].split()[-1] in used]
     program = gl.program(vertex, '\n'.join(['#version 330 core', ray, *uniforms, '''
 uniform float facingShade;
+uniform vec3 testWorldPos;
 out vec4 color;
 void main()
 {
-    vec3 worldPos = vec3(0.0);
+    vec3 worldPos = testWorldPos;
     vec3 sunPosition = vec3(0.6, 0.8, 0.0);
     float yLevel = 100.0, dayLight = 1.0, bandWeight = 0.0, vhSteady = 1.0;
+    float vhHorizDist = length(worldPos.xz);
+    float vhFaceFactor = 1.0;
     int vhFaceAxis = 0;
     float shade = facingShade;
 ''', shade_body, '    color = vec4(shade);\n}']))
 
     gl.fn('UseProgram', None, C.c_uint)(program)
-    for name, value in {'vhCloudOrigin': (-500., -500.), 'vhCloudTileSize': 50., 'vhCloudLevel': 250.,
+    for name, value in {'testWorldPos': (0., 0., 0.),
+                        'vhCloudOrigin': (-500., -500.), 'vhCloudTileSize': 50., 'vhCloudLevel': 250.,
                         'vhShadowWrap': (4096., 4096.), 'vhShadowSpan': 8192., 'vhShadowReach': 4096.,
                         'vhFineShadowWrap': (1024., 1024.), 'vhFineShadowSpan': 2048., 'vhFineShadowReach': 1024.,
-                        'vhCloudShadowDepth': 0.55, 'vhTerrainShadowStrength': 0.60, 'vhSmallShadowShare': 0.75}.items():
+                        'vhCloudShadowDepth': 0.55, 'vhTerrainShadowStrength': 0.60, 'vhSmallShadowShare': 0.75,
+                        'vhLodShadowOffset': (0., 0., 0.), 'vhLodShadowFade': (400., 480.),
+                        'vhLodShadowMatrix': [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.5, 0.5, 0.5, 1.]}.items():
         gl.uniform(program, name, value)
     for name, value in {'vhCloudShadowEnabled': 1, 'vhCloudShadowBoundsReady': 1, 'vhCloudWidth': 20,
-                        'vhLodShadowMapReady': 0, 'vhLodShadowMap': 5}.items():
+                        'vhLodShadowMapReady': 0, 'vhHorizonShadowReady': 0}.items():
         gl.uniform(program, name, value, integer=True)
 
     report = {}
@@ -1176,11 +1187,46 @@ void main()
             ('vhCloudShadowBounds', 1, 1, [0., 1., 0., 0.]),
             ('vhShadowHeights', 1, 1, [coarse / 4096., 0., 0., 0.], None, 0x822A),
             ('vhFineShadowHeights', 1, 1, [fine / 4096., 0., 0., 0.], None, 0x822A),
+            ('vhHorizonShadowMap', 2, 2, [0., 0., 0., 0.] * 4),
+            ('vhLodShadowMap', 2, 2, [1.0] * 4, None, 0x81A6),
         ])[2][0]
         blocked = 1. - math.exp(-density / 0.8)
         terrain = 1. if coarse else 0.75 if fine else 0.
         expected = min(facing, 1. - 0.55 * blocked, 1. - 0.60 * (1. - blocked) * terrain)
         assert abs(shade - expected) < 1e-5, (name, shade, expected)
+        report[name] = shade
+
+    # Dual-channel RG16 horizon shadow map + real 3D depth-compare handoff on cached terrain (0.5.4-dev.15).
+    gl.uniform(program, 'facingShade', 1.0)
+    gl.uniform(program, 'vhSmallShadowShare', 1.0)
+    gl.uniform(program, 'vhLodShadowMapReady', 1, integer=True)
+    gl.uniform(program, 'vhHorizonShadowReady', 1, integer=True)
+    for name, world_pos, r_ceil, g_ceil, lod_depth, expected_shadowed in (
+        # Inside 400m with lit 3D map: uses R (lit), never leaks G.
+        ('horizon_inside_400_lit_uses_R', (-200., 0., 0.), 80., 160., 0.9, 0.0),
+        # Inside 400m with blocked 3D map: 3D shadow stays at full strength.
+        ('horizon_inside_400_3d_blocked', (-200., 0., 0.), 80., 160., 0.2, 1.0),
+        # Midpoint 440m (fBox=0.5, fOcc=0.5) with blocked 3D map and R=0, G=1: must stay 1.0 (no dip).
+        ('horizon_midpoint_440_3d_blocked_no_dip', (-440., 0., 0.), 0., 160., 0.2, 1.0),
+        # Midpoint 440m (fBox=0.5, fOcc=0.5) with lit 3D map: blends shadow amounts (0.75) regardless of G height.
+        ('horizon_midpoint_440_lit_blend_160', (-440., 0., 0.), 0., 160., 0.9, 0.75),
+        ('horizon_midpoint_440_lit_blend_400', (-440., 0., 0.), 0., 400., 0.9, 0.75),
+        # Sunward occluder edge at +440m (occluder at +488m -> fOcc=1.0, fBox=0.5) with lit 3D map: full G shadow.
+        ('horizon_occluder_edge_440_uses_G', (440., 0., 0.), 80., 160., 0.9, 1.0),
+        # Beyond 480m: full G shadow even with lit 3D map (3D lookup skipped).
+        ('horizon_beyond_480_uses_G', (-520., 0., 0.), 80., 160., 0.9, 1.0),
+    ):
+        gl.uniform(program, 'testWorldPos', world_pos)
+        shade = gl.render_target(program, 1, 1, [
+            ('vhCloudMap', 20, 20, [0., 0., 0., 1.] * 400),
+            ('vhCloudShadowBounds', 1, 1, [0., 1., 0., 0.]),
+            ('vhShadowHeights', 1, 1, [0., 0., 0., 0.], None, 0x822A),
+            ('vhFineShadowHeights', 1, 1, [0., 0., 0., 0.], None, 0x822A),
+            ('vhHorizonShadowMap', 2, 2, [r_ceil / 4096., g_ceil / 4096., 0., 0.] * 4),
+            ('vhLodShadowMap', 2, 2, [lod_depth] * 4, None, 0x81A6),
+        ])[2][0]
+        expected = 1.0 - 0.60 * expected_shadowed
+        assert abs(shade - expected) < 2e-3, (name, shade, expected)
         report[name] = shade
     return report
 

@@ -104,7 +104,8 @@ void main()
         return gl.render_target(sp, 1, 1, [
             ("vhCloudShadowProjection", 4, 4, [blocked, 0.0, 0.0, 1.0] * 16),
             ("vhCloudShadowBounds", 1, 1, [0.0, 0.0, 0.0, 0.0]),
-            ("vhHorizonShadowMap", 4, 4, [ceiling / 4096.0, 0.0, 0.0, 1.0] * 16)])[2][0]
+            # R=0 (far >=48) and G=ceiling (full >=16) proves seam fog reads G.
+            ("vhHorizonShadowMap", 4, 4, [0.0, ceiling / 4096.0, 0.0, 1.0] * 16)])[2][0]
 
     overcast = shade(1.0, True, False)
     half = shade(0.5, True, False)

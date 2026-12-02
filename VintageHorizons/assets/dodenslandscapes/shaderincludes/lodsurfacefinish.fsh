@@ -139,13 +139,31 @@
             float vhShadowed = 0.0;
             bool vhUse3dMap = vhLodShadowMapReady == 1 && vhSmallShadowShare > 0.0;
             float vhBoxDist = vhUse3dMap ? length(worldPos.xz + vhLodShadowOffset.xz) : 0.0;
-            // Pre-baked 1-tap Horizon Mountain Shadow Map (dev.59): unbroken large ridge/mountain
-            // shadows out to 2560 blocks with a single bilinear lookup; falls back to the fixed
-            // 12-step geometric ladder if the horizon pass is unavailable.
+            bool vhHorizonUsed = false;
+            float vhHorizonFullShadow = 0.0;
+            float vhHorizonBoxFade = 0.0;
+            // Pre-baked 1-tap dual-channel Horizon Mountain Shadow Map (dev.59, RG16 0.5.4-dev.15):
+            // R holds far ceilings (t >= 48) for crisp 3D shadows near the camera; G holds full
+            // ceilings (t >= 16) so steep mountain faces beyond 480 blocks never lose self-shadowing
+            // from their own summit crest. Falls back to the 12-step ladder if unavailable.
             if (vhHorizonShadowReady == 1)
             {
-                float vhHorizonCeil = texture(vhHorizonShadowMap, (worldPos.xz + vhShadowWrap) / vhShadowSpan).r * 4096.0;
-                vhShadowed = clamp((vhHorizonCeil - (yLevel + 1.0)) / 4.0, 0.0, 1.0);
+                vhHorizonUsed = true;
+                vec2 vhHorizonRg = texture(vhHorizonShadowMap, (worldPos.xz + vhShadowWrap) / vhShadowSpan).rg * 4096.0;
+                float vhHorizonFarShadow = clamp((vhHorizonRg.x - (yLevel + 1.0)) / 4.0, 0.0, 1.0);
+                vhHorizonFullShadow = clamp((vhHorizonRg.y - (yLevel + 1.0)) / 4.0, 0.0, 1.0);
+                if (vhUse3dMap)
+                {
+                    float vhNearOccluderBox = length(worldPos.xz + vhSunDir * 48.0 + vhLodShadowOffset.xz);
+                    vhHorizonBoxFade = smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, vhBoxDist);
+                    float vhHorizonNearBlend = smoothstep(
+                        vhLodShadowFade.x, vhLodShadowFade.y, max(vhBoxDist, vhNearOccluderBox));
+                    vhShadowed = mix(vhHorizonFarShadow, vhHorizonFullShadow, vhHorizonNearBlend);
+                }
+                else
+                {
+                    vhShadowed = vhHorizonFullShadow;
+                }
             }
             else
             {
@@ -175,6 +193,7 @@
             // roofs, cliffs and small hills. Near solid surfaces keep 4-tap rotated hardware PCF;
             // overlapping leaf sheets (vhFaceAxis >= 4) and distant terrain use 1-tap hardware
             // bilinear PCF to cut forest foliage texture bandwidth by 4x.
+            float vhShadow3d = 0.0;
             if (vhUse3dMap && vhSmallShadowShare > vhShadowed && vhBoxDist < vhLodShadowFade.y)
             {
                 vec3 vhLs = (vhLodShadowMatrix * vec4(worldPos.xyz + vhLodShadowOffset, 1.0)).xyz;
@@ -196,9 +215,12 @@
                             texture(vhLodShadowMap, vec3(vhLs.xy + vec2( 0.75,  0.25) * vhTexel, vhZ)) +
                             texture(vhLodShadowMap, vec3(vhLs.xy + vec2(-0.25,  0.75) * vhTexel, vhZ)));
                     }
-                    float vhMapWeight = (1.0 - smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, vhBoxDist))
-                        * smoothstep(0.03, 0.08, vhSun.y);
-                    vhShadowed = max(vhShadowed, (1.0 - vhLit) * vhMapWeight * vhSmallShadowShare);
+                    vhShadow3d = (1.0 - vhLit) * smoothstep(0.03, 0.08, vhSun.y) * vhSmallShadowShare;
+                    if (!vhHorizonUsed)
+                    {
+                        float vhMapWeight = 1.0 - smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, vhBoxDist);
+                        vhShadowed = max(vhShadowed, vhShadow3d * vhMapWeight);
+                    }
                 }
             }
             else if (!vhUse3dMap && vhSmallShadowShare > vhShadowed && vhFromCamera < vhFineShadowReach)
@@ -218,6 +240,10 @@
                 }
                 vhShadowed = max(vhShadowed, vhSmall * vhSmallShadowShare
                     * (1.0 - smoothstep(0.85 * vhFineShadowReach, vhFineShadowReach, vhFromCamera)));
+            }
+            if (vhHorizonUsed && vhUse3dMap)
+            {
+                vhShadowed = mix(max(vhShadowed, vhShadow3d), vhHorizonFullShadow, vhHorizonBoxFade);
             }
             float vhHillDark = vhDirectShadow * vhShadowed * vhShadowFade;
             float vhHillFace = mix(1.0, vhFaceFactor, clamp(vhHillDark * 2.0, 0.0, 1.0));

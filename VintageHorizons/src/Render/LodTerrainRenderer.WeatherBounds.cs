@@ -33,8 +33,10 @@ public partial class LodTerrainRenderer
 
     // Decides whether ordered precipitation skips dry 8x8 groups. Clouds-only (field == null)
     // always binds weatherGroups because lodprecipitationclouds.fsh declares VH_WEATHER_GROUPS 1.
-    // Auto retains the established <= 25% wet-tile rule until paired live GPU on/off A/B captures
-    // calibrate a broader cutoff; On/Off force the switch for A/B measurement.
+    // Auto enables skipping when <= 60% of 8x8 rain-table groups are wet. This is a conservative
+    // lower bound anchored to the paired RTX 3060 Ti A/B at 57.8% wet groups / 27.7% wet tiles
+    // (-10.2% half-trace time); the true upper break-even point and non-NVIDIA (AMD wave64)
+    // behavior remain unmeasured. On/Off force the switch for live A/B measurement.
     internal static bool ResolveWeatherGroupSkipping(
         WeatherGroupSkipMode mode,
         FarRainTable.Result? field)
@@ -42,8 +44,8 @@ public partial class LodTerrainRenderer
         if (field == null) return true;
         if (mode == WeatherGroupSkipMode.On) return true;
         if (mode == WeatherGroupSkipMode.Off) return false;
-        long totalTiles = (long)field.Grid.Width * field.Grid.Width;
-        return field.PrecipitatingTiles * 4L <= totalTiles;
+        return field.TotalGroups == 0
+            || field.PrecipitatingGroups * 5L <= field.TotalGroups * 3L;
     }
 
     bool LoadWeatherBounds()

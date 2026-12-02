@@ -431,32 +431,53 @@ public static class FarRainChecks
         var scattered = new FarRainTable.Result(groupGrid, 1, 0, 0, default, emptyCells, scatteredTexels, 0, scatteredWet, 0);
         c.Eq(9, scattered.PrecipitatingGroups, "9 tiles spread across all 3x3 blocks light up all 9 rain-table groups");
 
-        // Auto retains the established <= 25% wet-tile rule; On/Off force the switch; clouds-only stays on.
-        var broadGrid = new FarRainTable.Grid(20, 0, 0);
+        // Auto enables group-skip at <= 60% rain-table wet groups (calibrated against RTX 3060 Ti
+        // A/B at 57.8% wet groups / 27.7% wet tiles); On/Off force the switch; clouds-only stays on.
+        // 40x40 tiles = 5x5 = 25 rain-table groups (8x8 tiles each). 15/25 = 60%, 16/25 = 64%.
+        var broadGrid = new FarRainTable.Grid(40, 0, 0);
         int broadTiles = broadGrid.Width * broadGrid.Width;
         var broadCells = new FarRainTable.Cell[broadTiles];
-        var quarterTexels = new byte[broadTiles * 2];
-        for (int i = 0; i < 100; i++) quarterTexels[i * 2 + 1] = (byte)FarRainTable.PrecipitationCode.Rain;
-        var atCutoff = new FarRainTable.Result(broadGrid, 1, 0, 0, default, broadCells, quarterTexels, 100, 100, 0);
-        var overCutoffTexels = (byte[])quarterTexels.Clone();
-        overCutoffTexels[100 * 2 + 1] = (byte)FarRainTable.PrecipitationCode.Rain;
-        var overCutoff = new FarRainTable.Result(broadGrid, 1, 0, 0, default, broadCells, overCutoffTexels, 101, 101, 0);
+        var at60Texels = new byte[broadTiles * 2];
+        int at60Wet = 0;
+        for (int g = 0; g < 15; g++)
+        {
+            int gx = g % 5, gz = g / 5;
+            // Fill half of each group (32/64 tiles -> 480/1600 = 30% wet tiles > old 25% tile cutoff,
+            // while still at 15/25 = 60% wet groups!).
+            for (int lz = 0; lz < 4; lz++)
+            for (int lx = 0; lx < 8; lx++)
+            {
+                int idx = (gz * 8 + lz) * broadGrid.Width + (gx * 8 + lx);
+                at60Texels[idx * 2 + 1] = (byte)FarRainTable.PrecipitationCode.Rain;
+                at60Wet++;
+            }
+        }
+        var atCutoff = new FarRainTable.Result(broadGrid, 1, 0, 0, default, broadCells, at60Texels, at60Wet, at60Wet, 0);
+        c.Eq(15, atCutoff.PrecipitatingGroups, "atCutoff lights up 15/25 (60%) rain-table groups");
+        c.Eq(25, atCutoff.TotalGroups, "40x40 grid has 25 rain-table groups");
+
+        var over60Texels = (byte[])at60Texels.Clone();
+        // Light up one tile in group 15 -> 16/25 = 64% wet groups.
+        int g15Idx = (3 * 8) * broadGrid.Width + (0 * 8);
+        over60Texels[g15Idx * 2 + 1] = (byte)FarRainTable.PrecipitationCode.Rain;
+        var overCutoff = new FarRainTable.Result(broadGrid, 1, 0, 0, default, broadCells, over60Texels, at60Wet + 1, at60Wet + 1, 0);
+        c.Eq(16, overCutoff.PrecipitatingGroups, "overCutoff lights up 16/25 (64%) rain-table groups");
 
         c.True(LodTerrainRenderer.ResolveWeatherGroupSkipping(
                 LodTerrainRenderer.WeatherGroupSkipMode.Off, null),
             "clouds-only (field == null) always keeps group-skip on");
         c.True(LodTerrainRenderer.ResolveWeatherGroupSkipping(
                 LodTerrainRenderer.WeatherGroupSkipMode.Auto, atCutoff),
-            "mode Auto enables group-skip at exactly 25% wet tiles (100/400)");
+            "mode Auto enables group-skip at <= 60% wet rain-table groups (15/25) even at 30% wet tiles");
         c.False(LodTerrainRenderer.ResolveWeatherGroupSkipping(
                 LodTerrainRenderer.WeatherGroupSkipMode.Auto, overCutoff),
-            "mode Auto disables group-skip above 25% wet tiles (101/400)");
+            "mode Auto disables group-skip above 60% wet rain-table groups (16/25)");
         c.True(LodTerrainRenderer.ResolveWeatherGroupSkipping(
                 LodTerrainRenderer.WeatherGroupSkipMode.On, overCutoff),
-            "mode On forces group-skip above 25% wet tiles for live A/B measurement");
+            "mode On forces group-skip above 60% wet groups for live A/B measurement");
         c.False(LodTerrainRenderer.ResolveWeatherGroupSkipping(
                 LodTerrainRenderer.WeatherGroupSkipMode.Off, atCutoff),
-            "mode Off forces direct path at or below 25% wet tiles for live A/B measurement");
+            "mode Off forces direct path at or below 60% wet groups for live A/B measurement");
 
         // Chat replies separate requested mode from last rendered frame and escape dynamic failure text for VTML.
         string rawError = "cloud map failed: <generic> & <unclosed";

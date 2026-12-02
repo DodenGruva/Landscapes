@@ -257,13 +257,23 @@ void main() {
         wall_range=(34, 37),
         horizon_ready=0,
         horizon_ceil=0.,
+        horizon_full_ceil=None,
+        lod_depth=None,
+        world_pos=(0., -10., 0.),
         steady_weather=0,
         contrast=0.0,
         normal=(0., 1., 0.),
     ):
+        if horizon_full_ceil is None:
+            horizon_full_ceil = horizon_ceil
+        lod_matrix = (
+            [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.5, 0.5, 0.5, 1.]
+            if lod_depth is not None
+            else [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 2.0, 2.0, 0.5, 1.]
+        )
         gl.fn("UseProgram", None, C.c_uint)(prog)
         for k, v in {
-            "testWorldPos": (0., -10., 0.),
+            "testWorldPos": world_pos,
             "testSkyLight": sky,
             "testVanillaB": vanilla_b,
             "testVanillaCov": vanilla_cov,
@@ -284,7 +294,7 @@ void main() {
             "vhFineShadowWrap": (1024., 1024.),
             "vhFineShadowSpan": 2048.,
             "vhFineShadowReach": 1024.,
-            "vhLodShadowMatrix": [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 2.0, 2.0, 0.5, 1.],
+            "vhLodShadowMatrix": lod_matrix,
             "vhLodShadowOffset": (0., 0., 0.),
             "vhLodShadowFade": (400., 480.),
             "vhVanillaCastReach": cast_reach,
@@ -299,7 +309,6 @@ void main() {
             "vhShadowSplitDebug": 0,
             "vhLodShadowMapReady": map3d,
             "vhHorizonShadowReady": horizon_ready,
-            "vhLodShadowMap": 6,
         }.items():
             gl.uniform(prog, k, v, integer=True)
         # 64 texels over 8192 blocks: default wall_range (34, 37) puts a wall at x = 256..640.
@@ -310,12 +319,13 @@ void main() {
             ("vhFineShadowHeights", 64, 1, [fine / 4096.] * 256 if fine else data),
             ("vhCloudShadowBounds", 1, 1, [-1.25, 11., 0., 0.]),
             ("vhCloudShadowProjection", 2, 2, [cloud or 0., 0., 0., 0.] * 4),
-            ("vhHorizonShadowMap", 2, 2, [horizon_ceil / 4096., 0., 0., 0.] * 4),
+            ("vhHorizonShadowMap", 2, 2, [horizon_ceil / 4096., horizon_full_ceil / 4096., 0., 0.] * 4),
+            ("vhLodShadowMap", 2, 2, [1.0 if lod_depth is None else lod_depth] * 4, None, 0x81A6),
         ])[2]
         return out[0]
 
     def check(label, got, expected):
-        print(f"{label:<44} got {got:.3f}  expected {expected:.3f}")
+        print(f"{label:<52} got {got:.3f}  expected {expected:.3f}")
         assert abs(got - expected) < 2e-3, f"{label}: got {got}, expected {expected}"
 
     check("sunlit under distant hill", eval_shadow(), 0.5)
@@ -330,8 +340,16 @@ void main() {
     check("fine trees active outside vanilla coverage", eval_shadow(wall=90., small=1.0, fine=200., vanilla_cov=0.0), 0.5)
     check("3d map suppresses inner coarse (<400m)", eval_shadow(small=1.0, map3d=1, vanilla_cov=0.0, wall_range=(33, 35)), 1.0)
     check("3d map keeps far mountain coarse (>480m)", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, cast_reach=1000.0, box=1000.0, wall_range=(36, 38)), 0.5)
-    check("1-tap horizon map shadows near vanilla", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=140.), 0.5)
-    check("1-tap horizon map lit when ceiling below y", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=80.), 1.0)
+    check("1-tap horizon map shadows near vanilla", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=140., horizon_full_ceil=140.), 0.5)
+    check("1-tap horizon map lit when ceiling below y", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=80., horizon_full_ceil=80.), 1.0)
+    check("dual-ch horizon near (<400m) uses R not G", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=80., horizon_full_ceil=140., lod_depth=0.9, world_pos=(-200., -10., 0.)), 1.0)
+    check("dual-ch horizon near (<400m) 3D blocked stays full", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=80., horizon_full_ceil=140., lod_depth=0.2, world_pos=(-200., -10., 0.)), 0.5)
+    check("dual-ch horizon midpoint (440m) 3D blocked no dip", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=0., horizon_full_ceil=140., lod_depth=0.2, world_pos=(-440., -10., 0.)), 0.5)
+    check("dual-ch horizon midpoint (440m) lit blends R/G 140", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=0., horizon_full_ceil=140., lod_depth=0.9, world_pos=(-440., -10., 0.)), 0.625)
+    check("dual-ch horizon midpoint (440m) lit blends R/G 400", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=0., horizon_full_ceil=400., lod_depth=0.9, world_pos=(-440., -10., 0.)), 0.625)
+    check("dual-ch horizon occluder edge (440m->488m) uses G", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=80., horizon_full_ceil=140., lod_depth=0.9, world_pos=(440., -10., 0.)), 0.5)
+    check("dual-ch horizon far (>480m) uses G not R", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=80., horizon_full_ceil=140., lod_depth=0.9, world_pos=(520., -10., 0.)), 0.5)
+    check("dual-ch horizon without 3D map uses G", eval_shadow(small=0.0, map3d=0, vanilla_cov=0.0, wall=90., horizon_ready=1, horizon_ceil=80., horizon_full_ceil=140., world_pos=(100., -10., 0.)), 0.5)
     check("steady weather fades vanilla shadow under cloud", eval_shadow(wall=90., vanilla_b=0.5, cloud=1.0, cloud_strength=0.35, steady_weather=1), 0.65)
     check("steady weather keeps sunlit vanilla shadow", eval_shadow(wall=90., vanilla_b=0.5, cloud=0.0, cloud_strength=0.35, steady_weather=1), 0.50)
     check("cave / indoor pixel untouched", eval_shadow(sky=0.0, cloud=1.0, cloud_strength=0.55), 1.0)
