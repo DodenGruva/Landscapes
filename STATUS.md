@@ -3,40 +3,32 @@
 > Tier 2: current state and verification evidence. Historical measurements and development
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
-**Status date:** `2026-11-24`
-**Mod version:** `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)), promoted from owner-played `0.5.3-dev.110` (`9901c7c`) with version stamps only, verified and copy-installed in both profiles, and pushed to `origin/main`.
+**Status date:** `2026-12-02`
+**Mod version:** `0.5.4-dev.19` ([Session 144](dev/sessions/SESSION_144.md), commit `e64004c`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, live-verified on RX 9070 XT, not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
-**Source files:** `195` C# files under `VintageHorizons/src`
-**Assist protocol:** `1` (feature bit 3 and the append-only far-climate pair since 0.5.3-dev.6)
-**Blob format:** `4`
+**Source files:** `196` C# files under `VintageHorizons/src`
+**Assist protocol:** `1` (feature bit 3 and append-only far-climate pair since `0.5.3-dev.6`; `AssistHello.MaxBlobFormat` field 7 since `0.5.4-dev.11`)
+**Blob format:** `5` (native `libzstd` SoA delta format since `0.5.4-dev.11`; backward-compatible format-4 reads and background v5->v4 transcoding for `0.5.3` assist clients)
 **Database schema:** `6` (column fingerprints carry their own rule version, now `2`)
 
 ## Current result
 
-**Release 0.5.3 (`v0.5.3`, promoted from owner-played `0.5.3-dev.110` `9901c7c`).** Verified with 0 failures on both
-`1.22.0` and `1.22.7` (`28,869` assertions), all 16 patched vanilla world shaders and 12 LOD terrain/water shaders
-compiled and linked cleanly in real OpenGL with 26 GPU shadow pixel checks passing, packaged on `1.22.7`
-(`dist/dodenslandscapes_0.5.3.zip`, 89 entries, no `.pdb`), copy-installed with SHA-256 verification in both local
-Mods profiles, tagged `v0.5.3`, and pushed to `origin`.
+**0.5.4-dev.19 (`e64004c`, Session 144): Multi-phase performance overhaul, native `libzstd` storage format v5, rain-lattice polish, and upper-mountain shadow fix.** Nineteen local checkpoints (`0.5.4-dev.1` `8d1ceac` through `0.5.4-dev.19` `e64004c`), verified with `33,047` fast-check assertions and 0 failures on both `1.22.0` and `1.22.7`, 0 Release warnings, all 5 OpenGL GPU shader suites passing, packaged (`dist/dodenslandscapes_0.5.4-dev.19.zip`, 93 entries, `DodensLandscapes.dll` only, 0 `.pdb`s, SHA-256 `942E2A29A47070D83245F7615E09B3A8F9E1E244240DF92F6A8DD03846D4C08A`), and copy-installed in both local Mods profiles.
 
-- **Shadow face contrast & `Developer > Shadows` (`dev.109`, `4c9c387`, decision 120, G415):** Added overhead
-  sky-dome top-vs-side and subtle N/S-vs-E/W face contrast inside cloud and mountain/terrain shadows identically across
-  cached LOD (`lodsurfacefinish.fsh`) and all patched vanilla world shaders (`VanillaShadowShaderPatcher.cs`), weighted
-  by shadow darkness so sunlit surfaces stay untouched, with a live **Shadow face contrast** dial (default `65%`,
-  `.dlclouds shadowcontrast`) on a dedicated **`Developer > Shadows`** sub-tab (`.dlconfig shadows`). Owner-verified
-  ("I just tested this new build and it looks great.").
-- **Settings scale spacing, blue rain icon, uniform text, and Developer tab cleanup (`dev.110`, `9901c7c`, G416):**
-  Expanded `ScaleHeight` (`170 -> 202` inside the 640-tall window) for 10-unit stems clear of the threshold bar and
-  4-unit lane gaps, fixed the yellow/gold rain drop icon by passing explicit RGBA color to `LoadSvgWithPadding`
-  (bypassing `SvgLoader`'s `color == null` R/B swap), normalized all threshold handle text to uniform 14pt / 20-tall
-  comma-formatted labels, shortened `Farseer look` to `Farseer`, and removed the bottom diagnostic status dump from
-  `Developer > Clouds`. Owner-verified ("Excellent. Looks great.").
+- **Phase 1 — CPU, VRAM, GL overhead & SQLite concurrency (`dev.1`–`dev.7`, decision 122):** Fixed vertical-face Z-fighting on vanilla range entry (`dev.1`), retired dead expanded `MeshRef` and flat-packed duplicate GPU streams (~6.8× less GPU geometry VRAM per mesh), pooled `ClusteredPacked` staging buffers for zero-copy GL uploads, removed redundant steady-frame `GL.Get*` readbacks/queries, skipped zero-apron Farseer distance scans/remeshes, unlocked SQLite during section decompression (`DeleteSectionIfMatching`), and removed dead cave-culling buffers. Live RTX 3060 Ti A/B (`0.5.3` vs `dev.7`–`dev.11`): stationary 1% low improved `57–61 -> 70 -> 119–134 FPS`, flying avg/1% low improved `145/48 -> 162–166/53–54 FPS`.
+- **VTML chat-freeze fix (`dev.8`, `94f1ca9`, G417):** Replaced raw `<...>` placeholders with `[...]`, escaped `&`/`<`/`>` in chat echoes and VTML tooltips (`EscapeChatVtml`), shortened bare `.dlset` chat reply to 1 line, and added a full-source `VtmlParser.Tokenize` regression check in `StaticAssetChecks`. Live-verified on RTX 3060 Ti.
+- **Phase 2 & 4 — Ordered-weather skipping, deterministic rain lattice & flying hitch cuts (`dev.9`–`dev.10`, `dev.12`–`dev.18`, decisions 123–124, G418, G421–G422):** Confirmed via `dev.9` A/B (`0.0%` delta on RTX 3060 Ti driver 621.01) that NVIDIA already early-Z-rejects pre-passed cutout/outer fragments; added lattice-snapped `weatherGroups` empty-space skipping (`[0.0]` OIT delta, `.dlclouds groupskip [auto|on|off]`); added incremental ring-slot readiness resync, 1-frame shadow stagger, zero-LOH block table, bucketed 4-spare seam-fog texture pool, flat `byte[]` seam mask (`vh:prepare:farseer:mask` 0 slow frames on RX 9070 XT), and zero-allocation top-down `SelectSections<TSink>` 3D shadow map quadtree selection; refined the deterministic rain lattice to `10.0*k + 0.25*k^2` (`s < 144`, `4.3×` radial ripple reduction). Owner-verified on RX 9070 XT (`dev.18`: *"The circles are gone from the rain areas. It looks good."*, `dl:weather half trace` `0.563 / 0.610 ms`, frame medians `3.27 / 3.03 ms`).
+- **Phase 3 — Native `libzstd` SoA delta blob format 5 & `0.5.3` assist transcoding (`dev.11`, `5780e22`, decision 121, G419–G420):** Reuses Vintage Story's bundled `Lib/libzstd.dll` via `Vintagestory.Common.Convert.ZstdNative` (zero extra DLLs/NuGet packages) with semaphore-bounded pooled native contexts and strict RFC 8878 single-frame validation. Offline 1,000-section real-cache benchmark: 1,000/1,000 bit-exact lossless, **`69.45 -> 37.85 MiB` (`45.5%` smaller)**, **`5.90×` faster encode**, **`4.71×` faster decode**. Keeps `SchemaVersion = "6"` (mixed v4+v5 caches read unchanged) and negotiates `AssistHello.MaxBlobFormat` (field 7) with background v5->v4 transcoding for `0.5.3` clients. Live-verified on RTX 3060 Ti.
+- **Upper-mountain shadow fix (`dev.15`, `dev.17`, `dev.19`, `e64004c`, decision 125, G423):** Upgraded `lodhorizonshadow.fsh` to dual-channel `RG16` (`R` far ceiling `t >= 48` with `+4` bias; `G` unbiased `t >= 8` summit ceiling), unified the `G` receiver ramp to `(G - (y + 0.5)) / 3.0` across LOD/vanilla/seam fog, and added far away-wall self-shadowing (`vhWallShadow`) blended at the far endpoint of `vhHorizonBoxFade`. Owner-verified on RX 9070 XT (*"Excellent. Shadows look good now."*).
+- **Deferred open follow-up (`dev.19` `.dlhitch` on RX 9070 XT):** Seven `389–1290 ms` `end` (`SwapBuffers`) stalls occurred during the first ~2 minutes of initial mesh fill-in / early flight (`11:50:58–11:53:02`), while the subsequent 90 s / 2,031-block flight had `0` frames `> 50 ms` (`318–328 FPS`, max `20.7 ms`). Not GC, not mod CPU phases, and not timed GPU passes (`opaque <= 1.37 ms`). Documented in [Session 144](dev/sessions/SESSION_144.md) and [TODO](dev/TODO.md) for later A/B and `LodGpuOpenGlArenaBackend.Upload` / `GL.BufferSubData` + `GL.GetError()` investigation.
 
-[Session 143](dev/sessions/SESSION_143.md) records `dev.109`, `dev.110`, and the `0.5.3` promotion.
+[Session 144](dev/sessions/SESSION_144.md) records `0.5.4-dev.1` through `0.5.4-dev.19`.
 
 ## Previous checkpoints
+
+**Release 0.5.3 (`v0.5.3`, promoted from owner-played `0.5.3-dev.110` `9901c7c`, 2026-11-24).** Verified with 0 failures on both `1.22.0` and `1.22.7` (`28,869` assertions), all 16 patched vanilla world shaders and 12 LOD terrain/water shaders compiled and linked cleanly in real OpenGL with 26 GPU shadow pixel checks passing, packaged on `1.22.7` (`dist/dodenslandscapes_0.5.3.zip`, 89 entries, no `.pdb`), copy-installed with SHA-256 verification in both local Mods profiles, tagged `v0.5.3`, and pushed. Added overhead sky-dome shadow face contrast (`dev.109`, `4c9c387`, decision 120, G415) on a new `Developer > Shadows` tab plus settings-scale spacing, blue rain icon (`LoadSvgWithPadding` explicit tint, G416), uniform handle text, and `Farseer` rename (`dev.110`, `9901c7c`). See [Session 143](dev/sessions/SESSION_143.md).
 
 **0.5.3-dev.108: NVIDIA cached grass seasonal-row flicker fix (2026-11-24).** Single checkpoint in Session 142
 (`ae5030b`, `28,858` assertions, 0 failures on both games, copy-installed in both profiles; owner-verified on NVIDIA

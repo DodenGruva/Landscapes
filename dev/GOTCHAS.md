@@ -7236,3 +7236,73 @@ while saving and restoring `ActiveTexture` (decision 119).
 **Safer action:** always pass an explicit `ColorUtil.ToRgba(a, r, g, b)` tint to `LoadSvg` / `LoadSvgWithPadding` for colored icons; the `color.HasValue` branch writes `[R, G, B, A]` directly from `ColorUtil.ToRGBABytes` without swapping channels.
 
 **Found:** 2026-11-24, 0.5.3-dev.110, Session 143.
+
+### G417 - Raw angle brackets (`<placeholder>` or bare `>`) in chat replies, `/help`, or VTML tooltips freeze chat redraws
+
+**Trigger:** emitting unescaped `<name>`, `<value>`, or `Settings > Landscapes` in chat replies, command help text, or VTML `GuiElementHoverText` tooltips (discovered live when `.dlset` permanently broke chat redraws for the session).
+
+**Trap:** Vintage Story parses chat lines and hover text through `VtmlParser.Tokenize("<font>" + text + "</font>")`. Unmatched `<...>` tags or bare `>` malform the VTML stream and wedge subsequent chat widget updates for the rest of the session.
+
+**Safer action:** use `[...]` for command placeholders, escape literal `&`, `<`, `>` in dynamic chat output via `EscapeChatVtml` and in static VTML tooltips via `&gt;`, keep bare `.dlset` chat replies to 1 line (full table in `client-main.log`), and rely on `StaticAssetChecks`'s `VtmlParser.Tokenize` scan across `VintageHorizons/src`.
+
+**Found:** 2026-12-01, 0.5.4-dev.7 (fixed in dev.8), Session 144.
+
+### G418 - Ordered-weather `weatherGroups` skipping must snap outward to the active quadratic step lattice
+
+**Trigger:** terminating or restarting `marchFallGroups` at raw wet/dry 8x8 group boundaries or at `cloudFrom` while skipping empty sky space.
+
+**Trap:** shifting step boundaries changes sample midpoints and `dt`, producing subtle OIT alpha mismatches at group edges and where a pre-cloud march hands off to a wet cloud tile across `cloudFrom`.
+
+**Safer action:** snap every wet group's `[p0, p1]` outward onto the active quadratic lattice (`fallLatticeT` / `fallLatticeIndex`) before merging contiguous runs, carry any step straddling `cloudFrom` into `outPendingFrom`/`outPendingTo` when `deferEnd` is true, and verify `[0.0]` delta across all 6 OIT attachments in `scripts/rain-curtain-check.py`.
+
+**Found:** 2026-12-01, 0.5.4-dev.10 (updated to `10*k + 0.25*k^2` in dev.18), Session 144.
+
+### G419 - `ZstdNative` exposes no free function, and `Lazy<bool>` caches JIT load exceptions if not wrapped
+
+**Trigger:** storing `ZstdNative.ZSTD_createCCtx()` / `ZSTD_createDCtx()` handles in `[ThreadStatic]` fields or invoking native methods directly inside a `Lazy<bool>` factory.
+
+**Trap:** Vintage Story's `Vintagestory.Common.Convert.ZstdNative` does not expose `ZSTD_freeCCtx`/`ZSTD_freeDCtx`, so `[ThreadStatic]` contexts leak whenever worker threads restart across world reloads. Calling a method that references `ZstdNative` directly inside `Lazy<bool>` also lets a JIT-time `TypeLoadException` or `MissingMethodException` escape instead of cleanly caching `Available = false`; on Windows, `GameAssemblies.cs` must also probe `Lib/libzstd.dll` (`.dll`, not only `.so`) for `VintageHorizons.Checks`.
+
+**Safer action:** pool native Zstd contexts in static `ConcurrentBag`s gated by fixed-capacity `SemaphoreSlim`s (releasing the gate if `ZSTD_create*Ctx` returns null), wrap the startup self-test probe in an outer `try/catch` lambda calling `[MethodImpl(MethodImplOptions.NoInlining)]` native helpers, and cap retained per-thread scratch arrays at `256 KiB` (`LodZstdCodec.cs`).
+
+**Found:** 2026-12-01, 0.5.4-dev.11, Session 144.
+
+### G420 - Never delete format-5 cache rows on codec unavailability or OOM, and enforce reader limits on write
+
+**Trigger:** treating every `Deserialize` failure identically in `LodStore.LoadSection` or writing a synthetic hyper-repetitive section whose Zstd compression ratio exceeds the reader's `ExceedsDecompressionRatio` safety cap.
+
+**Trap:** `LoadSection` deletes corrupt rows and `LodAssistBlobReader` issues a non-retryable `TerminalRefusal`. Collapsing `!LodZstdCodec.Available` or `OutOfMemoryException` into "corrupt" would wipe valid cached terrain; failing to run the exact same `ExceedsDecompressionRatio` check in the format-5 writer causes a save-delete-recapture loop on extreme synthetic sections.
+
+**Safer action:** keep codec unavailability, OOM (`DecoderFallbackException`-only catch on UTF-8 decoding), and confirmed format corruption as distinct outcomes so valid rows are skipped/retried rather than deleted, run `ExceedsDecompressionRatio` on write with automatic fallback to format 4, validate single-frame RFC 8878 headers (`IsSingleZstdFrame`) before decompressing, and preserve the literal `store.SaveBatch(batch)` call site pinned by `StaticAssetChecks`.
+
+**Found:** 2026-12-01, 0.5.4-dev.11, Session 144.
+
+### G421 - Independent multi-pass `L0`/`L1` selection for the 3D LOD shadow map leaves holes under straddling `L1` sections
+
+**Trigger:** drawing `L0` sections inside the 3D shadow box first and then suppressing any `L1` section that overlaps at least one drawn `L0`.
+
+**Trap:** when an `L1` section straddles the shadow box boundary or has partial `L0` residency (e.g., 1 inner `L0` drawn, 1–3 outer `L0` siblings missing or unmeshed), suppressing the parent `L1` leaves uncovered shadow holes over the remaining 1–3 quadrants; conversely, drawing the `L1` unconditionally double-covers the drawn `L0` quadrant with coarser geometry.
+
+**Safer action:** select shadow casters top-down per `L2` subtree via `LodShadowMap.SelectSections<TSink>` with side-effect-free `CanAdd`, 16-bit `CanAddClusterMask` occupancy staging, and `unresolvedSubCells` propagation (decision 124) so every covered sub-cell has exact 1x shadow coverage.
+
+**Found:** 2026-12-02, 0.5.4-dev.18, Session 144.
+
+### G422 - Step-aware mip bias on volumetric rain curtains worsens radial banding and washes out vertical streaks
+
+**Trigger:** attempting to hide concentric step-lattice rings in heavy distant rain by biasing the 3D rain curtain texture's LOD with march step length `dt`.
+
+**Trap:** real OpenGL probing on RX 9070 XT proved step-aware mip bias increased storm-front radial peak-to-peak ripple (`0.01565 -> 0.0235`) and crushed vertical rain streak RMS contrast down to `40.8%` inside storms.
+
+**Safer action:** keep the deterministic quadratic lattice without screen-space dither (G348) or step-aware mip bias, and refine the lattice spacing (`10.0*k + 0.25*k^2`, `s < 144`; `storm_front_radial_p2p` `0.01565 -> 0.00362` in `scripts/rain-curtain-check.py`, decision 123).
+
+**Found:** 2026-12-02, 0.5.4-dev.18, Session 144.
+
+### G423 - Upper mountain domes lose shadow past `400..480 m` if horizon `G` keeps the `+4` bias or omits far away-wall self-shadowing (and avoid reversed GLSL `smoothstep`)
+
+**Trigger:** handing off from the 3D shadow map to the `RG16` Horizon Shadow Map across `400..480 m` while `lodhorizonshadow.fsh` applies the `+4.0` block half-cell climb bias to `G` (`fullCeil`), `lodsurfacefinish.fsh` ramps `(G - (y + 1.0)) / 4.0`, and vertical walls turned away from the sun rely only on the 2D height field.
+
+**Trap:** near a convex mountain summit under a `35°–50°` sun, the `+4.0` bias lowers `G` by `4 * vhSunRise`, and a summit-adjacent away-facing cliff has no higher 8-block cell behind it in the 2D height map — causing the upper 20–40 blocks of a shadowed mountain to pop bright past `400..480 m` while lower slopes stay dark. Two implementation traps also bite here: (1) GLSL `smoothstep(0.0, -0.05, dot(normal, vhSun))` is **undefined behavior** (`edge0 >= edge1`) — always write `smoothstep(0.0, 0.05, -dot(normal, vhSun))`; (2) adding `vhWallShadow` outside `mix(..., vhHorizonFullShadow, f)` or scaling by `f` creates a bright midpoint dip at `f = 0.5` when `vhShadow3d = 1` and `vhHorizonFullShadow = 0` — combine it at the far endpoint `mix(max(vhShadowed, vhShadow3d), max(vhHorizonFullShadow, vhWallShadow), vhHorizonBoxFade)`.
+
+**Safer action:** keep `+4.0` bias exclusively on `R` (`farCeil`, `t >= 48`) with independent `384.0` climb caps so `G >= R` everywhere, sweep `G` with unbiased `climbFull = vhSunRise * t` (`t >= 8`), use `(G - (y + 0.5)) / 3.0` consistently across LOD/vanilla/seam fog, and blend `vhWallShadow` at the far endpoint of `vhHorizonBoxFade` (decision 125; pinned in `scripts/rain-curtain-check.py` and `TerrainShadowChecks.cs`).
+
+**Found:** 2026-12-02, 0.5.4-dev.16–dev.19, Session 144.

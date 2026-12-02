@@ -5,7 +5,7 @@
 ## Current compatibility numbers
 
 - **Assist protocol:** `1`
-- **Section blob format:** `4`
+- **Section blob format:** `5`
 - **Database schema meaning:** `6`
 
 ## Assist protocol ledger
@@ -237,11 +237,22 @@ patches keep their format; a patch now merges stored cells under cells learned b
 An existing file's value is read once: 0 (the documented off switch) becomes `SweepSavegame: false`,
 anything else is ignored, and the key is not written back. `SweepSavegame` alone switches the sweep.
 
+**Append-compatible protocol-1 addition for section blob format negotiation (0.5.4-dev.11, Session 144).** No
+existing message or field changed meaning:
+- `AssistHello` field 7 `MaxBlobFormat`: sent by a `0.5.4-dev.11+` client as `LodStore.SupportedMaxBlobFormat` (`5`
+  when `LodZstdCodec.Available`, else `4`); older (`0.5.3` and earlier) clients omit the field, which the server
+  normalizes `0 -> 4`.
+- When serving a section row stored in format 5 to a peer with `MaxBlobFormat < 5`, `LodAssistBlobReader` transcodes
+  the blob v5 -> v4 via `LodStore.TranscodeV5ToV4` on its background reader thread after closing the SQLite reader and
+  before `resultBytes` accounting. Confirmed blob corruption sets `TerminalRefusal = true` (`Retryable = false`), while
+  codec unavailability or runtime exceptions stay retryable (`Retryable = true`). Protocol remains `1`.
+
 ## Section blob-format ledger
 
 | Blob format | Current schema | Meaning |
 |---|---|---|
-| 4 | 6 | Deflated section containing block-code palette entries, untinted colors, material flags, per-column run counts, packed runs, captured-column bits, and optional append-only observed-snow provenance/coverage bitsets. Tint and texture slots are resolved live and are not persisted. |
+| 4 | 6 | Deflated section containing block-code palette entries, untinted colors, material flags, per-column run counts, packed runs, captured-column bits, and optional append-only observed-snow provenance/coverage bitsets, palette variants, and sparse block light. Tint and texture slots are resolved live and are not persisted. |
+| 5 | 6 | Self-contained Structure-of-Arrays (SoA) delta-coded section compressed as a single native Zstandard (`libzstd` via `Vintagestory.Common.Convert.ZstdNative`) level-3 frame: `[5 (1B)][uint32 LE uncompressedLength (4B)][single Zstd frame]`. Payload carries palette (7-bit varint UTF-8 len + UTF-8 + int32 color + byte flags), 4,096 column run counts (`0..254` or `255 + uint16 LE`), width-adaptive `paletteIds` (`1 B` when `<= 256` entries, else `2 B`), `uint32 LE topDeltaBytes`, canonical 3-byte zigzag varint `topDelta` and `thickness` streams, 3x512 B bitmasks (`captured`, `snowObserved`, `snowCovered`), palette variants, and sparse block light. Mixed v4+v5 caches remain readable without a schema purge (`SchemaVersion = "6"`). |
 
 Earlier blob formats existed in the original development history but have not yet been reconstructed from Git. Do not invent their meanings from the current reader; add rows only from source history or preserved release evidence.
 

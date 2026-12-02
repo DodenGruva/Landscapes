@@ -8,6 +8,15 @@ first.
 
 ## [Unreleased]
 
+- **Lower VRAM, faster loading, and smoother flight (`0.5.4-dev.1`–`dev.18`):** Retired duplicate GPU geometry copies when `ClusteredPacked` is active (~6.8× less geometry VRAM per mesh), pooled cluster staging buffers, removed steady-frame GL readbacks, unlocked SQLite during section decompression, added incremental readiness-mask resync, 1-frame shadow-map stagger, bucketed seam-fog texture reuse, and a flat `byte[]` seam mask, and fixed vertical-face Z-fighting on vanilla range entry.
+- **Native Zstandard section cache (blob format 5, `0.5.4-dev.11`):** Switched newly written cache sections to a self-contained SoA delta format compressed with Vintage Story's bundled `libzstd` (~45.5% smaller blobs, ~5.9× faster encode, ~4.7× faster decode) while keeping existing format-4 caches readable without a wipe and automatically transcoding v5 -> v4 on the server assist thread for `0.5.3` clients.
+- **Fixed chat redraw freeze from `.dlset` (`0.5.4-dev.8`):** Escaped raw angle brackets in chat replies, help text, and VTML tooltips and shortened bare `.dlset` output to one chat line (full table in `client-main.log`).
+- **Cleaner distant rain and mountain shadows (`0.5.4-dev.10`, `dev.12`, `dev.14`–`dev.19`):** Added lossless empty-space skipping for distant weather (`.dlclouds groupskip [auto|on|off]`), eliminated concentric distance rings in heavy rain via a finer deterministic march lattice, replaced the 3D LOD shadow map selector with a hole-free top-down quadtree selector, restored mid-range fine shadows, and fixed upper-mountain shadow loss past `400..480` blocks via a dual-channel `RG16` Horizon Shadow Map and far away-wall self-shadowing.
+
+## [0.5.4-dev.19] - 2026-12-02
+
+Private test checkpoints (`0.5.4-dev.1` `8d1ceac` through `0.5.4-dev.19` `e64004c`) delivering the multi-phase performance overhaul (GPU VRAM/upload/GL-overhead cuts, SQLite decompression unlock, incremental readiness resync, shadow stagger, bucketed seam-fog texture pool, flat `byte[]` seam mask), VTML chat-freeze fix (`dev.8`), native `libzstd` SoA delta blob format 5 with `0.5.3` assist transcoding (`dev.11`), lossless ordered-weather group skipping and refined `10*k + 0.25*k^2` rain lattice (`dev.10`, `dev.12`, `dev.15`, `dev.18`), top-down 3D shadow map quadtree selector (`dev.18`), and the dual-channel `RG16` Horizon Shadow Map unbiased `G` crest + far away-wall self-shadowing fix for upper-mountain shadows past `400..480` blocks (`dev.19`). Verified with `33,047` fast-check assertions (0 failures on `1.22.0` and `1.22.7`) and all 5 OpenGL GPU suites; live-verified on RTX 3060 Ti (`dev.7`–`dev.11`) and RX 9070 XT (`dev.17`–`dev.19`). [Session 144](dev/sessions/SESSION_144.md)
+
 ## [0.5.3] - 2026-11-24
 
 **Distant clouds, rain, snow, hail, lightning, unified mountain and cloud shadows, seamless ground and

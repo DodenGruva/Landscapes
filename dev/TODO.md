@@ -4,6 +4,18 @@
 
 ## Start here
 
+Read [Session 144](sessions/SESSION_144.md) for **0.5.4-dev.19** (`e64004c`; `dev.1`–`dev.19`, fast checks `33,047`
+assertions, 0 failures on `1.22.0` and `1.22.7`, all 5 OpenGL GPU suites passing; copy-installed in both local Mods
+profiles, not pushed): multi-phase performance overhaul (retired dead duplicate GPU geometry streams ~6.8× less VRAM,
+pooled `ClusteredPacked` uploads, stripped steady-frame GL readbacks, SQLite decompression unlock, incremental
+readiness resync, shadow stagger, bucketed 4-spare seam-fog pool, flat `byte[]` seam mask; decision 122), VTML
+chat-freeze fix (`dev.8`, G417), native `libzstd` SoA delta blob format 5 with `0.5.3` assist transcoding (`dev.11`,
+decision 121, G419–G420), lattice-snapped ordered-weather group skipping + refined `10*k + 0.25*k^2` rain lattice
+eliminating concentric rain rings (`dev.10`, `dev.12`, `dev.15`, `dev.18`, decision 123, G418, G422), zero-alloc
+top-down 3D shadow map quadtree selector (`dev.18`, decision 124, G421), and upper-mountain shadow fix past `400..480 m`
+via dual-channel `RG16` Horizon Shadow Map + far away-wall self-shadowing (`dev.19`, decision 125, G423; owner:
+*"Excellent. Shadows look good now."*). Open items — including the deferred AMD RX 9070 XT initial fill-in `SwapBuffers`
+(`end`) lag spikes — are under **"What Session 144 left open"** below.
 Read [Session 143](sessions/SESSION_143.md) for **Release 0.5.3** (promoted from owner-played **0.5.3-dev.110**
 `9901c7c`, tagged `v0.5.3` and pushed on 2026-11-24; fast checks `28,869` assertions, 0 failures on 1.22.0 and 1.22.7):
 adds overhead sky-dome shadow face contrast inside cloud and mountain/terrain shadows on both vanilla and cached
@@ -93,6 +105,21 @@ login, and made Generate's Settings button unpause the game; it carries Session 
 fast tier passes (27,056 assertions at 0.5.2-dev.52). Session 118 built the ModDB page (private tooling in `notes/moddb/`, G297). The stutter while exploring
 is solved for him by the all-cores garbage collector, an opt-in switch on General (0.4.134, settled
 decision 54), and the game's chunk thread rests when it has nothing to do (0.4.132, settled decision 53).
+
+### What Session 144 left open (`0.5.4-dev.19`, deferred for later)
+
+- **AMD RX 9070 XT `400–1290 ms` `end` (`SwapBuffers`) spikes during initial ~2-minute fill-in (`.dlhitch` on `dev.19`, `2026-12-02` `11:50:58–11:53:02`):**
+  - Owner logged 3 manual `.dlhitch` reports showing 7 major `end` (`SwapBuffers`) stalls: `1008.0 ms`, `438.7 ms` (very next frame), `389.3 ms`, `789.3 ms`, `1289.8 ms`, `444.5 ms`, and `469.8 ms` (plus one unrelated `122.0 ms` `doneMTT` vanilla `/time set` + WorldEdit spike). Once initial fill-in settled (`11:53:09–11:54:39`), 90 seconds / 2,031 blocks of flight ran at `318–328 FPS` with **0 frames > 50 ms** (worst `20.7 ms`).
+  - Logs ruled out .NET GC (`3–7 ms` max during `.dlhitch` windows), mod C# CPU phases (`0` phase hitches `>= 25 ms`), timed GPU passes (`opaque <= 1.368 ms`, `water <= 0.196 ms`, `cull <= 0.053 ms`, `TAA <= 0.205 ms`), screenshots (0 taken), ReLive replay saves (saved at `11:54:12`, after all spikes), and `seam-fog` publish alone (absent on 3 of 7 spikes). Not seen on RTX 3060 Ti logs (0 `end` spikes `> 200 ms`).
+  - **Quick live A/B checks when resuming:** Test Borderless Windowed vs Fullscreen, toggle off AMD Adrenalin overlay / ReLive Instant Replay, and run `.dlframe 10 gpu` during the first ~90 s right after joining to separate an untimed GPU pass spike from a driver/swapchain stall.
+  - **Code-side suspects to audit (with 3-AI collab):** `LodGpuOpenGlArenaBackend.Upload()` (`VintageHorizons/src/Render/Gpu/LodGpuArenaBackend.cs`: `GL.BufferSubData` into active in-flight 8 MiB `ClusteredPacked` SSBO pages + synchronous per-upload `GL.GetError()`) and per-frame buffer orphaning in `LodGpuPackedDrawBackend.Stream()` (`LodGpuPackedDrawBackend.cs`), plus adding lightweight per-frame hitch attribution noting whether an arena page allocation, `BufferSubData` upload, or shadow/fog rebuild ran on an `end`-spike frame.
+- **Minor background diagnostics spotted in `dev.19` RX 9070 XT `client-debug.log` (not the 400–1290 ms cause):**
+  - `delayed GPU pass` logged `8845 time-query target conflicts` in the GPU timer query ring — inspect query-ring contention/skipping when convenient.
+  - `unnamed thread 12280` continuously allocates `~30 MB/s` of `Vec3d` (matches Session 126's cloud-thread observation; verify whether any new work contributes).
+- **Cross-GPU & multiplayer live verification remaining for `0.5.4-dev.19`:**
+  - Live RTX 3060 Ti visual and `.dlframe 10 gpu` verification of `dev.18`–`dev.19` (refined `10*k + 0.25*k^2` rain lattice and `dev.19` upper-mountain shadow handoff).
+  - Early-Z (`.dlprepass earlyz on|off`) A/B measurement on AMD RX 9070 XT (measured `0.0%` on RTX 3060 Ti driver 621.01 in `dev.9`).
+  - Live multi-client `0.5.3` server-assist v5->v4 transcode stress test (`3.95 ms/section` offline on background reader thread).
 
 ### Unified shadows, Horizon Mountain Shadow Map, and weather-free seam lighting (Session 132; dev.60 accepted visually, dev.61 unplayed)
 

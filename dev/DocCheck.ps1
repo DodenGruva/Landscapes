@@ -93,7 +93,7 @@ Add-Check ($sourceCount -eq [int]$statusSourceCount) "STATUS says $statusSourceC
 $protocolText = Read-RepoText 'VintageHorizons/src/Net/LodAssistProtocol.cs'
 $storeText = Read-RepoText 'VintageHorizons/src/Storage/LodStore.cs'
 $protocol = Match-One $protocolText 'public\s+const\s+int\s+Protocol\s*=\s*(\d+)' 'assist Protocol constant'
-$blobFormat = Match-One $storeText 'const\s+byte\s+BlobFormatVersion\s*=\s*(\d+)' 'blob format constant'
+$blobFormat = Match-One $storeText 'const\s+byte\s+(?:Current)?BlobFormatVersion\s*=\s*(\d+)' 'blob format constant'
 $schema = Match-One $storeText 'const\s+string\s+SchemaVersion\s*=\s*"([^"]+)"' 'schema version constant'
 
 $statusProtocol = Match-One $statusText '\*\*Assist protocol:\*\*\s*`([^`]+)`' 'STATUS assist protocol'
