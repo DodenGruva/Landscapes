@@ -306,6 +306,8 @@ public partial class LodTerrainRenderer : IRenderer
     public long ReadinessRangeSweepLosses { get; private set; }
     public long ReadinessRangeSweeps { get; private set; }
     public long ReadinessRangeGainProbes { get; private set; }
+    public long ReadinessSphereSplits { get; private set; }
+    public long ReadinessUploadRefreshes { get; private set; }
 
     /// <summary>Worst observed cost of one range sweep, in milliseconds.</summary>
     public double ReadinessRangeSweepPeakMs { get; private set; }
@@ -1618,6 +1620,8 @@ public partial class LodTerrainRenderer : IRenderer
         ReadinessRangeSweeps = 0;
         ReadinessRangeSweepLosses = 0;
         ReadinessRangeGainProbes = 0;
+        ReadinessSphereSplits = 0;
+        ReadinessUploadRefreshes = 0;
         ReadinessRangeSweepPeakMs = 0;
         ReadinessMaskResyncs = 0;
         ReadinessOwnedWithoutGeometryNearest = -1;
@@ -1847,6 +1851,8 @@ public partial class LodTerrainRenderer : IRenderer
     VanillaDrawRangeState lastGainSweptDrawRange;
     bool rangeSweepNow = true;
     readonly List<VanillaChunkCell> rangeLosses = new();
+    readonly HashSet<VanillaChunkCell> uploadedReadinessCells = new();
+    Action<VanillaChunkCell>? chunkUploadCallback;
 
     /// <summary>Meshes outside the residency band for one minute get evicted.</summary>
     const long EvictAfterMs = 60_000;
@@ -2503,6 +2509,9 @@ public partial class LodTerrainRenderer : IRenderer
         // printed the failures a second time at world join (2026-10-13; see LoadShader).
         capi.Event.ReloadShader += LoadShader;
         capi.Event.ChunkDirty += OnReadinessChunkDirty;
+        chunkUploadCallback = OnChunkMeshUploaded;
+        VanillaChunkBoundsPatch.Install(capi.Logger);
+        VanillaChunkBoundsPatch.SetUploadListener(chunkUploadCallback);
         RegisterRenderer();
         RegisterWaterDepthStages();
         RegisterSilhouetteFogStage();
@@ -2530,6 +2539,11 @@ public partial class LodTerrainRenderer : IRenderer
         // not fast confirmation is on, so `.dlstandin off` still measures the old delay.
         readiness?.Watch(cell, Environment.TickCount64);
         NoteGapChunkEvent(chunkCoord.X, chunkCoord.Y, chunkCoord.Z, reason);
+    }
+
+    void OnChunkMeshUploaded(VanillaChunkCell cell)
+    {
+        uploadedReadinessCells.Add(cell);
     }
 
     /// <summary>
@@ -4226,6 +4240,90 @@ public partial class LodTerrainRenderer : IRenderer
         if (elapsedMs > ReadinessRangeSweepPeakMs) ReadinessRangeSweepPeakMs = elapsedMs;
     }
 
+    /// <summary>
+    /// Refreshes stored draw bounds for already-committed cells that uploaded new mesh parts in
+    /// <c>ChunkTesselatorManager.OnBeforeFrame</c> (Before/0.99), right ahead of this preparation
+    /// (Before/0.994). Never grants ownership early; only refreshes spheres, forces a same-frame
+    /// range sweep when a sphere moves, clears air texels, and withdraws split chunks immediately.
+    /// </summary>
+    void RefreshUploadedReadinessCells(long frameCounter)
+    {
+        if (uploadedReadinessCells.Count == 0) return;
+        if (readiness == null || !ExactDrawRange || !ChunkMaskEnabled || !drawRange.Available)
+        {
+            uploadedReadinessCells.Clear();
+            return;
+        }
+
+        foreach (VanillaChunkCell cell in uploadedReadinessCells)
+        {
+            if (cell.Y < 0 || cell.Y >= readiness.VerticalChunks) continue;
+            if (readiness.State(cell) != VanillaReadinessState.VanillaReady) continue;
+            if (readiness.HasPendingPublication(cell)) continue;
+
+            IWorldChunk? chunk;
+            try { chunk = capi.World.BlockAccessor.GetChunk(cell.X, cell.Y, cell.Z); }
+            catch { continue; }
+            if (chunk == null) continue;
+
+            ReadinessUploadRefreshes++;
+
+            if (chunk.Empty)
+            {
+                readiness.SetMaskExcluded(cell, true);
+                readiness.ClearDrawSphere(cell);
+                readinessMask?.Set(cell, false);
+                readinessHandoffStale = true;
+                continue;
+            }
+
+            VanillaDrawBoundsStatus status = VanillaChunkGeometry.ReadDrawBounds(
+                chunk, out float cx, out float cz, out int lodMask);
+            if (status == VanillaDrawBoundsStatus.Exact)
+            {
+                readiness.SetDrawSphere(cell, cx, cz, lodMask);
+                if (!drawRange.DrawsGroundWithMargin(cx, cz, lodMask, OverlapMarginBlocks))
+                {
+                    // Sphere moved outside vanilla's draw range (including while stationary):
+                    // withdraw this cell immediately without triggering an unnecessary full sweep.
+                    if (readiness.Observe(cell, rendered: false, frameCounter,
+                        out VanillaReadinessPublication publication)
+                        && readiness.ResolvePublication(publication, accepted: true))
+                    {
+                        readinessMask?.Set(publication.Cell, false);
+                        readinessHandoffStale = true;
+                        ReadinessLostTransitions++;
+                        ReadinessRangeSweepLosses++;
+                    }
+                }
+                else if (readiness.IsMaskExcluded(cell))
+                {
+                    // Air-to-solid transition on an already-VanillaReady cell: restore ground
+                    // ownership in the published mask immediately instead of waiting for resync.
+                    readiness.SetMaskExcluded(cell, false);
+                    readinessMask?.Set(cell, true);
+                    readinessHandoffStale = true;
+                }
+            }
+            else if (status == VanillaDrawBoundsStatus.Split)
+            {
+                ReadinessSphereSplits++;
+                if (readiness.Observe(cell, rendered: false, frameCounter,
+                    out VanillaReadinessPublication publication)
+                    && readiness.ResolvePublication(publication, accepted: true))
+                {
+                    readiness.ClearDrawSphere(cell);
+                    readinessMask?.Set(publication.Cell, false);
+                    readinessHandoffStale = true;
+                    ReadinessLostTransitions++;
+                }
+            }
+            // Unavailable on a non-empty chunk is deliberately not treated as a loss signal:
+            // transient mesh replacement must not oscillate ownership (G40, 0.4.48).
+        }
+        uploadedReadinessCells.Clear();
+    }
+
     void UpdateReadinessShadow(float viewDistance)
     {
         if (readinessDisabled) return;
@@ -4247,6 +4345,7 @@ public partial class LodTerrainRenderer : IRenderer
             // this world's player position against them.
             lastSweptDrawRange = default;
             lastGainSweptDrawRange = default;
+            uploadedReadinessCells.Clear();
             rangeSweepNow = true;
             // Ownership belongs to the world it was measured in. Leaving the default
             // dimension must return every cell to the cache rather than keep suppressing
@@ -4539,20 +4638,33 @@ public partial class LodTerrainRenderer : IRenderer
                 {
                     float centreX = 0f, centreZ = 0f;
                     int lodMask = 0;
-                    bool exact = ExactDrawRange && drawRange.Available
-                        && VanillaChunkGeometry.TryReadDrawBounds(
-                            decisionChunk, out centreX, out centreZ, out lodMask);
+                    VanillaDrawBoundsStatus boundsStatus = ExactDrawRange && drawRange.Available
+                        ? VanillaChunkGeometry.ReadDrawBounds(
+                            decisionChunk, out centreX, out centreZ, out lodMask)
+                        : VanillaDrawBoundsStatus.Unavailable;
 
                     bool denied;
-                    if (exact)
+                    if (boundsStatus == VanillaDrawBoundsStatus.Exact)
                     {
-                        denied = !drawRange.DrawsWithMargin(
+                        denied = !drawRange.DrawsGroundWithMargin(
                             centreX, centreZ, lodMask, OverlapMarginBlocks);
                         // Record the exact sphere even when denied by range so QueueRangeGains can
                         // re-probe this cell on the exact player block that brings it into range
                         // without waiting for the interior maintenance sweep.
                         readiness.SetDrawSphere(cell, centreX, centreZ, lodMask);
                         ReadinessExactRangeDecisions++;
+                    }
+                    else if (boundsStatus == VanillaDrawBoundsStatus.Split)
+                    {
+                        // Centre and edge pool locations carry different horizontal spheres, so
+                        // vanilla can range-cull one half while keeping the other. Never fall
+                        // through to ColumnCertainlyNotDrawn (which is sound only for air) and
+                        // never keep exact ownership on a split chunk: deny outright so cached
+                        // terrain covers the chunk safely until the pools share one sphere.
+                        ReadinessSphereSplits++;
+                        readiness.ClearDrawSphere(cell);
+                        denied = true;
+                        ReadinessBoundedRangeDecisions++;
                     }
                     else
                     {
@@ -4644,8 +4756,12 @@ public partial class LodTerrainRenderer : IRenderer
                 if (publication.Ready) NoteFreshChunkConfirmed(publication.Cell);
             }
 
-            // After the probes, so a cell committed this frame is swept with the sphere the
-            // probe just recorded rather than a frame later.
+            // Re-read spheres for committed cells whose mesh just uploaded at Before/0.99, so a
+            // sphere shift on re-tesselation takes effect in the same frame even while stationary.
+            RefreshUploadedReadinessCells(frameCounter);
+
+            // After the probes and upload refreshes, so a cell committed or updated this frame is
+            // swept with its latest sphere rather than a frame later.
             SweepRangeLosses(frameCounter);
 
             // Measures this frame's final ownership against what the engine is drawing, and
@@ -4814,12 +4930,26 @@ public partial class LodTerrainRenderer : IRenderer
             // bound alone. The two differ by up to 62 blocks, so quoting the bound while
             // ownership ran on the measurement would report a hole in every column inside
             // that ring - a search whose whole job is finding real ones (G72).
-            bool beyondDrawRange = ExactDrawRange && drawRange.Available
-                && VanillaChunkGeometry.TryReadDrawBounds(
-                    vanillaChunk, out float holeCentreX, out float holeCentreZ, out int holeLods)
-                ? !drawRange.DrawsWithMargin(holeCentreX, holeCentreZ, holeLods, OverlapMarginBlocks)
-                : VanillaRenderReadiness.BeyondVanillaDrawRange(
+            bool beyondDrawRange;
+            if (ExactDrawRange && drawRange.Available)
+            {
+                VanillaDrawBoundsStatus holeBounds = VanillaChunkGeometry.ReadDrawBounds(
+                    vanillaChunk, out float holeCentreX, out float holeCentreZ, out int holeLods);
+                beyondDrawRange = holeBounds switch
+                {
+                    VanillaDrawBoundsStatus.Exact =>
+                        !drawRange.DrawsGroundWithMargin(holeCentreX, holeCentreZ, holeLods, OverlapMarginBlocks),
+                    VanillaDrawBoundsStatus.Split =>
+                        !VanillaChunkGeometry.AllPoolGroupsDrawGround(vanillaChunk, drawRange, OverlapMarginBlocks),
+                    _ => VanillaRenderReadiness.BeyondVanillaDrawRange(
+                        cell.X, cell.Z, startX, startZ, viewDistance, OverlapMarginBlocks),
+                };
+            }
+            else
+            {
+                beyondDrawRange = VanillaRenderReadiness.BeyondVanillaDrawRange(
                     cell.X, cell.Z, startX, startZ, viewDistance, OverlapMarginBlocks);
+            }
 
             // Ground can be drawn by any level, so report all of them. A single verdict has
             // twice now been read as evidence when it was describing a different level than
@@ -4933,11 +5063,15 @@ public partial class LodTerrainRenderer : IRenderer
         float viewDistance = ApprovedViewDistance();
         string rangeDetail;
         bool beyondDrawRange;
-        if (ExactDrawRange && drawRange.Available
-            && VanillaChunkGeometry.TryReadDrawBounds(
-                vanillaChunk, out float sphereX, out float sphereZ, out int cellLodMask))
+        float sphereX = 0f, sphereZ = 0f;
+        int cellLodMask = 0;
+        VanillaDrawBoundsStatus descBounds = ExactDrawRange && drawRange.Available
+            ? VanillaChunkGeometry.ReadDrawBounds(
+                vanillaChunk, out sphereX, out sphereZ, out cellLodMask)
+            : VanillaDrawBoundsStatus.Unavailable;
+        if (descBounds == VanillaDrawBoundsStatus.Exact)
         {
-            beyondDrawRange = !drawRange.DrawsWithMargin(
+            beyondDrawRange = !drawRange.DrawsGroundWithMargin(
                 sphereX, sphereZ, cellLodMask, OverlapMarginBlocks);
             double centreDistance = Math.Sqrt(VanillaDrawRangeState.HorizontalDistanceSq(
                 drawRange.PlayerBlockX, drawRange.PlayerBlockZ, sphereX, sphereZ));
@@ -4945,6 +5079,12 @@ public partial class LodTerrainRenderer : IRenderer
                 + $"blocks away and stops at {Math.Sqrt(drawRange.ViewDistanceSq):0}, "
                 + $"less a {OverlapMarginBlocks:0}-block early handover "
                 + $"(pools {VanillaChunkGeometry.LodMaskText(cellLodMask)})";
+        }
+        else if (descBounds == VanillaDrawBoundsStatus.Split)
+        {
+            beyondDrawRange = !VanillaChunkGeometry.AllPoolGroupsDrawGround(
+                vanillaChunk, drawRange, OverlapMarginBlocks);
+            rangeDetail = $"measured SPLIT spheres ({VanillaChunkGeometry.DescribeSignals(vanillaChunk)})";
         }
         else
         {
@@ -6347,10 +6487,11 @@ public partial class LodTerrainRenderer : IRenderer
             // reached it, and the range clause admits it. Anything short of all three and the
             // engine submits nothing, so cached terrain there is not an overlap.
             if (!VanillaChunkGeometry.TryIsVanillaDrawing(chunk, out bool drawing) || !drawing) continue;
-            if (!VanillaChunkGeometry.TryReadDrawBounds(chunk, out float cx, out float cz, out int lods))
-                continue;
             if (!drawRange.Available) continue;
-            if (!drawRange.DrawsWithMargin(cx, cz, lods, OverlapMarginBlocks)) continue;
+            VanillaDrawBoundsStatus auditBounds = VanillaChunkGeometry.ReadDrawBounds(
+                chunk, out float cx, out float cz, out int lods);
+            if (auditBounds != VanillaDrawBoundsStatus.Exact) continue;
+            if (!drawRange.DrawsGroundWithMargin(cx, cz, lods, OverlapMarginBlocks)) continue;
 
             engineDraws++;
             if (readinessMask.IsReady(cell)) { covered++; continue; }
@@ -6404,11 +6545,18 @@ public partial class LodTerrainRenderer : IRenderer
             IWorldChunk? chunk;
             try { chunk = capi.World.BlockAccessor.GetChunk(cell.X, cell.Y, cell.Z); }
             catch { continue; }
-            bool draws = chunk is { Empty: false }
+            bool draws = false;
+            if (chunk is { Empty: false }
                 && VanillaChunkGeometry.TryIsVanillaDrawing(chunk, out bool d) && d
-                && VanillaChunkGeometry.TryReadDrawBounds(chunk, out float sx, out float sz, out int sl)
-                && drawRange.Available
-                && drawRange.DrawsWithMargin(sx, sz, sl, OverlapMarginBlocks);
+                && drawRange.Available)
+            {
+                VanillaDrawBoundsStatus overStatus = VanillaChunkGeometry.ReadDrawBounds(
+                    chunk, out float sx, out float sz, out int sl);
+                draws = overStatus == VanillaDrawBoundsStatus.Exact
+                    ? drawRange.DrawsGroundWithMargin(sx, sz, sl, OverlapMarginBlocks)
+                    : overStatus == VanillaDrawBoundsStatus.Split
+                        && VanillaChunkGeometry.AllPoolGroupsDrawGround(chunk, drawRange, OverlapMarginBlocks);
+            }
             if (!draws) overOwned++;
         }
 
@@ -6563,6 +6711,8 @@ public partial class LodTerrainRenderer : IRenderer
             + $" -- {ReadinessExactRangeDecisions} exact/{ReadinessBoundedRangeDecisions} bounded"
             + $" ({exactShare:0}% exact)/{readiness?.CellsWithDrawSphere() ?? 0} cells measured/"
             + $"{ReadinessRangeSweeps} sweeps/{ReadinessRangeSweepLosses} losses/"
+            + $"{VanillaChunkBoundsPatch.SphereUnions} unions/{ReadinessSphereSplits} splits/"
+            + $"{ReadinessUploadRefreshes} refreshes/"
             + $"peak {ReadinessRangeSweepPeakMs:0.000} ms";
     }
 
@@ -9503,10 +9653,55 @@ public partial class LodTerrainRenderer : IRenderer
         // A skipped section never reaches the shader, so it could never be painted.
         if (MaskDebugPaint) return false;
         if (!WholeMeshSkip) return false;
-        if (!readinessMaskActive || readiness == null) return false;
+        if (!readinessMaskActive || readiness == null || readinessMask == null) return false;
         if (readiness.Classify(key) != VanillaSectionOwnership.VanillaOnly) return false;
+        if (!CanSkipSectionByPublishedMask(key, readiness, readinessMask)) return false;
         VanillaOwnedDrawsSkipped++;
         skippedLastFrame.Add(key);
+        return true;
+    }
+
+    /// <summary>
+    /// Verifies that every ownership cell the shader can query for this section — including both
+    /// the -1 and +1 X/Z chunk-plane halo (walls at sectionLocal == 0 query base - 1; east/south
+    /// walls at sectionLocal == 64*step query base + edgeCells) and every Y slice (edgeY) — is
+    /// either ground-owned in the published GPU mask or a ready air cell (which holds no vanilla
+    /// geometry and never owns a ground texel). If any candidate cell is unready, split,
+    /// out-of-window, or missing its published ground texel, submit the section and let the
+    /// shader decide.
+    /// </summary>
+    internal static bool CanSkipSectionByPublishedMask(
+        long sectionKey, VanillaRenderReadiness readiness, VanillaReadinessMask mask)
+    {
+        int level = LodWorld.KeyLevel(sectionKey);
+        if (level < 0 || level > LodWorld.MaxLevel) return false;
+        int edgeCells = 2 << level;
+        int baseX = LodWorld.KeySx(sectionKey) * edgeCells;
+        int baseZ = LodWorld.KeySz(sectionKey) * edgeCells;
+        int minX = baseX - 1;
+        int maxX = baseX + edgeCells;
+        int minZ = baseZ - 1;
+        int maxZ = baseZ + edgeCells;
+
+        if (minX < readiness.ActiveMinChunkX
+            || maxX >= readiness.ActiveMinChunkX + readiness.ActiveWidth
+            || minZ < readiness.ActiveMinChunkZ
+            || maxZ >= readiness.ActiveMinChunkZ + readiness.ActiveDepth)
+        {
+            return false;
+        }
+
+        int vertical = Math.Min(readiness.VerticalChunks, mask.VerticalChunks);
+        for (int cz = minZ; cz <= maxZ; cz++)
+        for (int cx = minX; cx <= maxX; cx++)
+        for (int cy = 0; cy < vertical; cy++)
+        {
+            var cell = new VanillaChunkCell(cx, cy, cz);
+            bool covered = mask.IsReady(cell)
+                || (readiness.State(cell) == VanillaReadinessState.VanillaReady
+                    && readiness.IsMaskExcluded(cell));
+            if (!covered) return false;
+        }
         return true;
     }
 
@@ -11372,6 +11567,13 @@ public partial class LodTerrainRenderer : IRenderer
         ReleaseSilhouetteMeshes();
         world.SectionBecameResident -= OnSectionBecameResident;
         capi.Event.ChunkDirty -= OnReadinessChunkDirty;
+        if (chunkUploadCallback != null)
+        {
+            VanillaChunkBoundsPatch.ClearUploadListener(chunkUploadCallback);
+            chunkUploadCallback = null;
+        }
+        VanillaChunkBoundsPatch.Uninstall();
+        uploadedReadinessCells.Clear();
         capi.Event.ReloadShader -= LoadShader;
         UnregisterWaterDepthStages();
         if (rendererRegistered)

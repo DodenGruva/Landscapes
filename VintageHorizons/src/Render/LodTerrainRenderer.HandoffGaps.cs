@@ -196,7 +196,7 @@ public partial class LodTerrainRenderer
             bool sphereStale = reason == VanillaGapReason.OutOfRange
                 && readiness.TryGetDrawSphere(cell, out float recordedX, out float recordedZ,
                     out int recordedLods)
-                && drawRange.Draws(recordedX, recordedZ, recordedLods);
+                && drawRange.DrawsGround(recordedX, recordedZ, recordedLods);
             string? detail = !gapTracker.IsOpen(cell) && VanillaHandoffGap.LoggedIndividually(reason)
                 ? VanillaChunkGeometry.DescribeSignals(chunk)
                 : null;
@@ -244,12 +244,18 @@ public partial class LodTerrainRenderer
         bool geometryKnown = VanillaChunkGeometry.TryHoldsGeometry(chunk, out bool holds);
         float centreX = 0f, centreZ = 0f;
         int lodMask = 0;
-        bool drawable = geometryKnown && holds
-            && VanillaChunkGeometry.TryReadDrawBounds(chunk, out centreX, out centreZ, out lodMask);
+        VanillaDrawBoundsStatus boundsStatus = geometryKnown && holds
+            ? VanillaChunkGeometry.ReadDrawBounds(chunk, out centreX, out centreZ, out lodMask)
+            : VanillaDrawBoundsStatus.Unavailable;
+        bool drawable = boundsStatus != VanillaDrawBoundsStatus.Unavailable;
         bool cullKnown = VanillaChunkGeometry.TryIsCullVisible(chunk, out bool cullVisible);
         // The engine's clause exactly, with no margin: this measures what the engine did.
+        // For a split chunk, require EVERY pool group (centre and edge) to draw ground so an
+        // edge shell culled ahead of its centre is reported as OutOfRange instead of Drawing.
         bool rangeKnown = drawable && drawRange.Available;
-        bool rangeDraws = !rangeKnown || drawRange.Draws(centreX, centreZ, lodMask);
+        bool rangeDraws = !rangeKnown || (boundsStatus == VanillaDrawBoundsStatus.Exact
+            ? drawRange.DrawsGround(centreX, centreZ, lodMask)
+            : VanillaChunkGeometry.AllPoolGroupsDrawGround(chunk, drawRange, marginBlocks: 0f));
 
         bool empty;
         try { empty = chunk.Empty; }

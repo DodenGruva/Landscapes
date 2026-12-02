@@ -2310,13 +2310,18 @@ public static class StaticAssetChecks
             && fragment.Contains("return localBlocks - 32.0 * floor(localBlocks / 32.0 + 0.5);", StringComparison.Ordinal),
             "the shader measures how far a fragment is from the nearest chunk plane");
         c.True(fragment.Contains("int edgeX = abs(planeOffsetX) < MASK_PLANE_SLACK ? 1 : 0;", StringComparison.Ordinal)
+            && fragment.Contains("int edgeY = abs(planeOffsetY) < MASK_PLANE_SLACK ? 1 : 0;", StringComparison.Ordinal)
             && fragment.Contains("int edgeZ = abs(planeOffsetZ) < MASK_PLANE_SLACK ? 1 : 0;", StringComparison.Ordinal),
-            "and records that a fragment lying in one has two candidate cells, not one");
+            "and records that a fragment lying in an X, Y, or Z chunk plane has two candidate cells, not one");
         c.True(fragment.Contains("if (owned && edgeX == 1) owned = vanillaOwnsCell(cellX - 1, cellY, cellZ, ownershipBand);", StringComparison.Ordinal)
             && fragment.Contains("if (owned && edgeZ == 1) owned = vanillaOwnsCell(cellX, cellY, cellZ - 1, ownershipBand);", StringComparison.Ordinal),
             "a face in a chunk plane is hidden only when BOTH cells that could hold its block are owned");
         c.True(fragment.Contains("owned = vanillaOwnsCell(cellX - 1, cellY, cellZ - 1, ownershipBand);", StringComparison.Ordinal),
             "and the chunk-corner line asks the fourth candidate too");
+        c.True(fragment.Contains("if (owned && ownershipBand != 1 && edgeY == 1 && cellY > 0)", StringComparison.Ordinal)
+            && fragment.Contains("owned = vanillaOwnsCell(cellX, cellY - 1, cellZ, ownershipBand);", StringComparison.Ordinal)
+            && fragment.Contains("owned = vanillaOwnsCell(cellX - 1, cellY - 1, cellZ - 1, ownershipBand);", StringComparison.Ordinal),
+            "a ground face on a Y chunk plane also requires the lower chunk cell (and X/Z corner combinations) to be owned, while leaving water untouched");
         // The slack absorbs interpolation slop at a plane and nothing else. Larger than a
         // quarter block would swallow the thin-cover mat, the shortest surface drawn here,
         // and start treating ordinary faces as boundaries.

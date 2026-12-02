@@ -121,7 +121,8 @@ public static class TerrainSamplerChecks
                     "packed fragment rainfall and seasonal lookups snap flat-face plane coordinates (G300)");
                 string ownTestFsh = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
                     "assets", "dodenslandscapes", "shaderincludes", "lodownershiptest.fsh"));
-                c.True(ownTestFsh.Contains("snapToPlane(sectionLocal.y, 32.0)", StringComparison.Ordinal),
+                c.True(ownTestFsh.Contains("float planeOffsetY = maskPlaneOffset(sectionLocal.y);", StringComparison.Ordinal)
+                    && ownTestFsh.Contains("int cellY = int(floor((sectionLocal.y - planeOffsetY * float(edgeY)) / 32.0));", StringComparison.Ordinal),
                     "ownership test snaps Y onto 32-block chunk planes (G300)");
 
                 // Dev.93 pure-solid shaders, dev.104 opaque-only dead-code strip, and dev.105 outer-L0 split:

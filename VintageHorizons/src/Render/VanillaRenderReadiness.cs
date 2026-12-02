@@ -748,6 +748,10 @@ internal sealed class VanillaRenderReadiness
         lodMasks[index] = 0;
     }
 
+    public bool HasPendingPublication(VanillaChunkCell cell) =>
+        TryGetCellIndex(cell, prepareColumn: false, out int index)
+        && (flags[index] & PublicationPendingFlag) != 0;
+
     public bool TryGetDrawSphere(VanillaChunkCell cell,
         out float centreX, out float centreZ, out int lodMask)
     {
@@ -807,7 +811,7 @@ internal sealed class VanillaRenderReadiness
                 if ((VanillaReadinessState)states[index] != VanillaReadinessState.VanillaReady) continue;
                 if ((flags[index] & PublicationPendingFlag) != 0) continue;
                 if (float.IsNaN(sphereCentreX[index]) || lodMasks[index] == 0) continue;
-                if (range.DrawsWithMargin(sphereCentreX[index], sphereCentreZ[index],
+                if (range.DrawsGroundWithMargin(sphereCentreX[index], sphereCentreZ[index],
                     lodMasks[index], marginBlocks)) continue;
                 into.Add(new VanillaChunkCell(chunkX, y, chunkZ));
             }
@@ -866,7 +870,7 @@ internal sealed class VanillaRenderReadiness
                     bool hasSphere = !float.IsNaN(sphereCentreX[index]) && lodMasks[index] != 0;
                     if (hasSphere)
                     {
-                        if (!currentRange.DrawsWithMargin(sphereCentreX[index], sphereCentreZ[index],
+                        if (!currentRange.DrawsGroundWithMargin(sphereCentreX[index], sphereCentreZ[index],
                             lodMasks[index], marginBlocks))
                             continue;
                     }

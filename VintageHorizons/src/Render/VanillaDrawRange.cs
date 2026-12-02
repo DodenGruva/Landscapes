@@ -192,6 +192,50 @@ internal readonly struct VanillaDrawRangeState
     }
 
     /// <summary>
+    /// Ownership range predicate for terrain coverage. Ordinary ground (<see cref="EverywhereLod"/>,
+    /// pool level 1: cubes and topsoil) must itself remain inside range whenever present - pool
+    /// level 0 (<c>lod0BiasSq + 1024</c>) can reach past <c>ViewDistanceSq</c> at high LOD bias
+    /// (e.g. 101.2 vs 98.1 blocks at view distance 96), and letting level-0 detail hold ownership
+    /// after level-1 ground stopped drawing opens a terrain hole.
+    /// </summary>
+    public bool DrawsGround(float centreX, float centreZ, int lodMask)
+    {
+        if (!Available || lodMask == 0) return false;
+        double distanceSq = HorizontalDistanceSq(PlayerBlockX, PlayerBlockZ, centreX, centreZ);
+        if ((lodMask & EverywhereLod) != 0)
+            return DrawsAtLod(distanceSq, 1);
+        for (int level = 0; level < LodLevelCount; level++)
+        {
+            if ((lodMask & (1 << level)) == 0) continue;
+            if (DrawsAtLod(distanceSq, level)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// <see cref="DrawsGround"/> with the chunk treated as <paramref name="marginBlocks"/>
+    /// further away, ANDed with the unmargined check so the margin can only ever hand ground back.
+    /// </summary>
+    public bool DrawsGroundWithMargin(float centreX, float centreZ, int lodMask, float marginBlocks)
+    {
+        if (!Available || lodMask == 0) return false;
+        if (!DrawsGround(centreX, centreZ, lodMask)) return false;
+        if (marginBlocks <= 0f) return true;
+
+        double distance = Math.Sqrt(HorizontalDistanceSq(PlayerBlockX, PlayerBlockZ, centreX, centreZ))
+            + marginBlocks;
+        double distanceSq = distance * distance;
+        if ((lodMask & EverywhereLod) != 0)
+            return DrawsAtLod(distanceSq, 1);
+        for (int level = 0; level < LodLevelCount; level++)
+        {
+            if ((lodMask & (1 << level)) == 0) continue;
+            if (DrawsAtLod(distanceSq, level)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
     /// Whether anything this state decides has moved since <paramref name="previous"/>.
     ///
     /// <para>

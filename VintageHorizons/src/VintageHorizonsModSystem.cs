@@ -6627,8 +6627,10 @@ public partial class VintageHorizonsModSystem : ModSystem
             .WithDescription("Use the game's own measurement of how far it draws each chunk, "
                 + "instead of a safe estimate. No argument reports it; 'map' writes the "
                 + "measurement to the client log; 'audit' checks the mask against what the game "
-                + "is actually drawing, chunk by chunk. on | off | map | audit.")
-            .WithArgs(capi.ChatCommands.Parsers.OptionalWord("part"))
+                + "is actually drawing, chunk by chunk; 'spherepatch [on|off]' toggles the "
+                + "centre/edge bounding-sphere unification patch. on | off | map | audit | spherepatch.")
+            .WithArgs(capi.ChatCommands.Parsers.OptionalWord("part"),
+                      capi.ChatCommands.Parsers.OptionalWord("value"))
             .HandleWith(args =>
             {
                 if (renderer == null)
@@ -6649,6 +6651,24 @@ public partial class VintageHorizonsModSystem : ModSystem
                                 + "two chunks of the game's own. Settles over the next second.")
                             + " " + renderer.DescribeExactRange());
 
+                    case "spherepatch":
+                    {
+                        string val = args.Parsers[1].IsMissing ? "" : ((string)args[1]).ToLowerInvariant();
+                        if (val is "on" or "off")
+                            VanillaChunkBoundsPatch.Enabled = val == "on";
+                        string state = !VanillaChunkBoundsPatch.Installed
+                            ? $"not installed ({VanillaChunkBoundsPatch.NotInstalledReason ?? "unknown reason"})"
+                            : VanillaChunkBoundsPatch.Enabled ? "on" : "off";
+                        return TextCommandResult.Success(
+                            $"[Landscapes] vanilla chunk spherepatch: {state} "
+                            + $"(unions {VanillaChunkBoundsPatch.SphereUnions}, "
+                            + $"merge fixes {VanillaChunkBoundsPatch.MergeBoundsFixes}, "
+                            + $"invalid skipped {VanillaChunkBoundsPatch.InvalidBoundsSkipped}, "
+                            + $"splits caught {renderer.ReadinessSphereSplits}, "
+                            + $"upload refreshes {renderer.ReadinessUploadRefreshes}). "
+                            + "Note: toggling takes effect on subsequent chunk uploads.");
+                    }
+
                     case "map":
                         // The chat window cannot hold this and the owner cannot copy from it,
                         // so it goes to the log and chat gets the one-line answer (G72).
@@ -6667,7 +6687,8 @@ public partial class VintageHorizonsModSystem : ModSystem
                             + "itself measures each chunk by, so distant terrain gives ground back "
                             + "at the exact chunk the game stops drawing. Off estimates that "
                             + "boundary and keeps a two-chunk overlap as a hole guard. "
-                            + "'.dlexact map' writes the measurement to the client log.");
+                            + "'.dlexact map' writes the measurement to the client log; "
+                            + "'.dlexact spherepatch [on|off]' controls centre/edge sphere unification.");
                 }
             });
 

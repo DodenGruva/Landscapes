@@ -39,21 +39,21 @@
     // only, because on the other two the mis-charged face points away and is back-face culled
     // anyway. The plane is recorded here; the ownership test below asks every candidate.
     float planeOffsetX = maskPlaneOffset(sectionLocal.x);
+    float planeOffsetY = maskPlaneOffset(sectionLocal.y);
     float planeOffsetZ = maskPlaneOffset(sectionLocal.z);
     int edgeX = abs(planeOffsetX) < MASK_PLANE_SLACK ? 1 : 0;
+    int edgeY = abs(planeOffsetY) < MASK_PLANE_SLACK ? 1 : 0;
     int edgeZ = abs(planeOffsetZ) < MASK_PLANE_SLACK ? 1 : 0;
     // Snapped onto the plane before the divide, so a last-bit interpolation difference
-    // cannot decide which PAIR of cells is asked. Off a plane this is the same floor as
+    // cannot decide which PAIR of cells is asked (G300). Off a plane this is the same floor as
     // before, to the bit.
     int cellX = maskSectionOriginX + int(floor((sectionLocal.x - planeOffsetX * float(edgeX)) / 32.0));
-    // Y needs no second candidate. A top face is drawn at its block's ceiling, so it charges
-    // to the cell ABOVE the block - and an air cell is never marked owned (G40), so that error
-    // can only ever leave cached ground drawn, which is the safe direction. A floor face and
-    // every wall fragment away from a ceiling already address their own cell.
-    // Snap Y onto 32-block chunk planes (G300): NVIDIA interpolates a top face at y = 32*k
-    // slightly below the plane on some pixels, flipping cellY between the owned solid chunk
-    // below and the unowned air chunk above.
-    int cellY = int(floor(snapToPlane(sectionLocal.y, 32.0) / 32.0));
+    // A top face at y = 32*k stands on the ceiling of block 32*k - 1 (cellY - 1), so floor()
+    // files it under the cell ABOVE (cellY). On flat terrain cellY is air and never owns a
+    // ground texel, but on a hillside cellY holds uphill terrain with its own closer draw
+    // sphere and can be owned while cellY - 1 is not. Treat y = 32*k chunk planes symmetrically
+    // with X and Z below so ground faces on the plane are discarded only when both cells agree.
+    int cellY = int(floor((sectionLocal.y - planeOffsetY * float(edgeY)) / 32.0));
     int cellZ = maskSectionOriginZ + int(floor((sectionLocal.z - planeOffsetZ * float(edgeZ)) / 32.0));
 
     // Cached water immediately around the camera, by CHUNK rather than by distance, so its
@@ -101,6 +101,18 @@
         if (owned && edgeX == 1 && edgeZ == 1)
         {
             owned = vanillaOwnsCell(cellX - 1, cellY, cellZ - 1, ownershipBand);
+        }
+        // Ground-only Y-plane ambiguity check (water's green channel is uniform down a column,
+        // so leaving ownershipBand == 1 untouched preserves water semantics).
+        if (owned && ownershipBand != 1 && edgeY == 1 && cellY > 0)
+        {
+            owned = vanillaOwnsCell(cellX, cellY - 1, cellZ, ownershipBand);
+            if (owned && edgeX == 1) owned = vanillaOwnsCell(cellX - 1, cellY - 1, cellZ, ownershipBand);
+            if (owned && edgeZ == 1) owned = vanillaOwnsCell(cellX, cellY - 1, cellZ - 1, ownershipBand);
+            if (owned && edgeX == 1 && edgeZ == 1)
+            {
+                owned = vanillaOwnsCell(cellX - 1, cellY - 1, cellZ - 1, ownershipBand);
+            }
         }
 
 #if defined(VH_WATER_DEPTH) || defined(VH_WATER_OIT)

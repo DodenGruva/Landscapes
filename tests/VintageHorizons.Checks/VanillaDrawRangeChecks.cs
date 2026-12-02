@@ -1,6 +1,8 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Vintagestory.API.Client;
 using Vintagestory.API.MathTools;
+using Vintagestory.Client.NoObf;
 
 namespace VintageHorizons.Checks;
 
@@ -42,6 +44,11 @@ public static class VanillaDrawRangeChecks
         ANearBoundCanBeTighterThanTheViewDistance(c);
         UnavailableStateOwnsNothing(c);
         PoolLocationBinding(c);
+        ChunkBoundsPatchBindingAndUnion(c);
+        MergeBoundsResolutionOrders(c);
+        SplitSphereDetectionAndAudits(c);
+        DrawsGroundConsistency(c);
+        WholeSectionSkipRespectsHaloAndMask(c);
     }
 
     /// <summary>
@@ -525,5 +532,269 @@ public static class VanillaDrawRangeChecks
         culler.UpdateViewDistance(256);
         c.Eq(256 * 256 + 400, culler.ViewDistanceSq,
             "the engine still pads the squared view distance by 400");
+    }
+
+    static void ChunkBoundsPatchBindingAndUnion(Check c)
+    {
+        c.True(VanillaChunkBoundsPatch.TryBind(out MethodInfo? addMethod, out MethodInfo? mergeMethod, out string? reason),
+            "VanillaChunkBoundsPatch binds AddTesselatedChunk, MergeIfEqual, and TesselatedChunk/ClientChunk fields: " + reason);
+        c.True(addMethod != null && mergeMethod != null, "both Harmony targets resolve");
+
+        // HasValidBounds rejects default zero, negative extents (empty SetBounds 0 - 32), and non-finite fields.
+        c.False(VanillaChunkBoundsPatch.HasValidBounds(default), "default zero sphere is invalid");
+        c.False(VanillaChunkBoundsPatch.HasValidBounds(new Sphere(16f, 16f, 16f, -32f, -32f, -32f)),
+            "negative extents from empty SetBounds are invalid");
+        c.False(VanillaChunkBoundsPatch.HasValidBounds(new Sphere(16f, 16f, 16f, 4f, -1f, 4f)),
+            "any negative axis extent makes bounds invalid");
+        c.False(VanillaChunkBoundsPatch.HasValidBounds(new Sphere(float.NaN, 0f, 0f, 4f, 4f, 4f)),
+            "NaN midpoint is invalid");
+        c.True(VanillaChunkBoundsPatch.HasValidBounds(new Sphere(16f, 128f, 16f, 32f, 0f, 32f)),
+            "flat horizontal plane with zero Y extent is valid");
+        c.True(VanillaChunkBoundsPatch.HasValidBounds(new Sphere(31.5f, 144f, 16f, 0f, 16f, 32f)),
+            "flat vertical wall plane with zero X extent is valid");
+
+        // UnionSpheres: identical spheres stay unchanged; disjoint hillside center+edge union encloses both at 512k+.
+        var center = new Sphere(512336f, 140f, 513008f, 30f, 20f, 30f);
+        Sphere same = VanillaChunkBoundsPatch.UnionSpheres(center, center);
+        c.True(VanillaChunkBoundsPatch.SpheresMatchExactly(center, same),
+            "union of identical spheres is a no-op");
+
+        var edge = new Sphere(512351.5f, 152f, 513023.5f, 1f, 8f, 1f);
+        Sphere unified = VanillaChunkBoundsPatch.UnionSpheres(center, edge);
+        c.True(VanillaChunkBoundsPatch.HasValidBounds(unified), "union of valid spheres is valid");
+
+        const double planeSqrt3 = 1.7320508075688772;
+        double uMinX = unified.x - unified.radius / planeSqrt3;
+        double uMaxX = unified.x + unified.radius / planeSqrt3;
+        double uMinY = unified.y - unified.radiusY / planeSqrt3;
+        double uMaxY = unified.y + unified.radiusY / planeSqrt3;
+        double uMinZ = unified.z - unified.radiusZ / planeSqrt3;
+        double uMaxZ = unified.z + unified.radiusZ / planeSqrt3;
+
+        foreach (Sphere part in new[] { center, edge })
+        {
+            double pMinX = part.x - part.radius / planeSqrt3;
+            double pMaxX = part.x + part.radius / planeSqrt3;
+            double pMinY = part.y - part.radiusY / planeSqrt3;
+            double pMaxY = part.y + part.radiusY / planeSqrt3;
+            double pMinZ = part.z - part.radiusZ / planeSqrt3;
+            double pMaxZ = part.z + part.radiusZ / planeSqrt3;
+            c.True(uMinX <= pMinX && uMaxX >= pMaxX
+                && uMinY <= pMinY && uMaxY >= pMaxY
+                && uMinZ <= pMinZ && uMaxZ >= pMaxZ,
+                "unified AABB conservatively encloses both centre and edge under Plane.AABBisOutside math at 512k+ coords");
+        }
+    }
+
+    static void MergeBoundsResolutionOrders(Check c)
+    {
+        var fullSphere = new Sphere(512336f, 140f, 513008f, 30f, 20f, 30f);
+        var edgeSphere1 = new Sphere(512351.5f, 150f, 513023.5f, 1f, 8f, 1f);
+        var edgeSphere2 = new Sphere(512320.5f, 132f, 512992.5f, 1f, 6f, 1f);
+        var emptySphere = default(Sphere);
+
+        // Order 1: Full merged onto queued edge-only -> replaces bounds completely with fullSphere.
+        Sphere r1 = VanillaChunkBoundsPatch.ResolveMergedBounds(
+            thisHadCenter: false, thisCenterSource: default, thisSphereBefore: edgeSphere1,
+            incomingHasCenter: true, incomingHasEdge: true, incomingEdgeCount: 1, incomingSphere: fullSphere,
+            out Sphere src1, out bool hasSrc1, out bool inv1);
+        c.True(VanillaChunkBoundsPatch.SpheresMatchExactly(fullSphere, r1) && hasSrc1 && !inv1
+            && VanillaChunkBoundsPatch.SpheresMatchExactly(fullSphere, src1),
+            "full merge over queued edge-only adopts full bounds");
+
+        // Order 2: Edge-only merged onto queued edge-only -> replaces bounds with latest edge (no stale growth).
+        Sphere r2 = VanillaChunkBoundsPatch.ResolveMergedBounds(
+            thisHadCenter: false, thisCenterSource: default, thisSphereBefore: edgeSphere1,
+            incomingHasCenter: false, incomingHasEdge: true, incomingEdgeCount: 1, incomingSphere: edgeSphere2,
+            out _, out bool hasSrc2, out bool inv2);
+        c.True(VanillaChunkBoundsPatch.SpheresMatchExactly(edgeSphere2, r2) && !hasSrc2 && !inv2,
+            "edge-only over edge-only takes latest edge bounds without growing");
+
+        // Order 3: Edge-only merged onto queued full -> unions center source with edge1;
+        // then a second edge-only unions pristine center source with edge2 (dropping obsolete edge1!).
+        Sphere r3a = VanillaChunkBoundsPatch.ResolveMergedBounds(
+            thisHadCenter: true, thisCenterSource: fullSphere, thisSphereBefore: fullSphere,
+            incomingHasCenter: false, incomingHasEdge: true, incomingEdgeCount: 1, incomingSphere: edgeSphere1,
+            out Sphere src3a, out bool hasSrc3a, out bool inv3a);
+        c.True(hasSrc3a && !inv3a && VanillaChunkBoundsPatch.SpheresMatchExactly(fullSphere, src3a),
+            "edge-only over full preserves pristine centre source");
+        c.True(VanillaChunkBoundsPatch.SpheresMatchExactly(
+            VanillaChunkBoundsPatch.UnionSpheres(fullSphere, edgeSphere1), r3a),
+            "and returns the union of centre and edge1");
+
+        Sphere r3b = VanillaChunkBoundsPatch.ResolveMergedBounds(
+            thisHadCenter: true, thisCenterSource: src3a, thisSphereBefore: r3a,
+            incomingHasCenter: false, incomingHasEdge: true, incomingEdgeCount: 1, incomingSphere: edgeSphere2,
+            out Sphere src3b, out bool hasSrc3b, out bool inv3b);
+        c.True(hasSrc3b && !inv3b
+            && VanillaChunkBoundsPatch.SpheresMatchExactly(
+                VanillaChunkBoundsPatch.UnionSpheres(fullSphere, edgeSphere2), r3b),
+            "repeated edge-only unions pristine centre with latest edge rather than accumulating obsolete edge1");
+
+        // Order 4: Empty edge replacement over queued full -> keeps pristine center, never drags to origin.
+        Sphere r4 = VanillaChunkBoundsPatch.ResolveMergedBounds(
+            thisHadCenter: true, thisCenterSource: src3b, thisSphereBefore: r3b,
+            incomingHasCenter: false, incomingHasEdge: true, incomingEdgeCount: 0, incomingSphere: emptySphere,
+            out _, out bool hasSrc4, out bool inv4);
+        c.True(hasSrc4 && !inv4 && VanillaChunkBoundsPatch.SpheresMatchExactly(fullSphere, r4),
+            "empty edge replacement restores pristine centre bounds");
+    }
+
+    static void SplitSphereDetectionAndAudits(Check c)
+    {
+        FieldInfo centerField = typeof(ClientChunk).GetField("centerModelPoolLocations",
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+        FieldInfo edgeField = typeof(ClientChunk).GetField("edgeModelPoolLocations",
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+
+        // Allocate a bare ClientChunk shell and attach synthetic center + edge locations.
+        var chunk = (ClientChunk)RuntimeHelpers.GetUninitializedObject(typeof(ClientChunk));
+        var centerLoc = new ModelDataPoolLocation
+        {
+            IndicesStart = 0, IndicesEnd = 36, LodLevel = 1, Hide = false,
+            FrustumCullSphere = new Sphere(90f, 128f, 0f, 30f, 16f, 30f),
+        };
+        var edgeSame = new ModelDataPoolLocation
+        {
+            IndicesStart = 0, IndicesEnd = 24, LodLevel = 1, Hide = false,
+            FrustumCullSphere = new Sphere(90f, 128f, 0f, 30f, 16f, 30f),
+        };
+        var edgeFar = new ModelDataPoolLocation
+        {
+            IndicesStart = 0, IndicesEnd = 24, LodLevel = 1, Hide = false,
+            FrustumCullSphere = new Sphere(105.5f, 128f, 0f, 1f, 8f, 1f),
+        };
+
+        centerField.SetValue(chunk, new[] { centerLoc });
+        edgeField.SetValue(chunk, new[] { edgeSame });
+        c.Eq(VanillaDrawBoundsStatus.Exact,
+            VanillaChunkGeometry.ReadDrawBounds(chunk, out float ex, out float ez, out int elods),
+            "matching centre and edge spheres report Exact");
+        c.Eq(90f, ex, "exact X matches");
+        c.Eq(0f, ez, "exact Z matches");
+        c.Eq(1 << 1, elods, "exact lodMask carries LOD1");
+
+        // Split: centre at 90 m (inside vd=96 -> 98.06 m), edge at 105.5 m (outside!).
+        edgeField.SetValue(chunk, new[] { edgeFar });
+        c.Eq(VanillaDrawBoundsStatus.Split,
+            VanillaChunkGeometry.ReadDrawBounds(chunk, out _, out _, out _),
+            "divergent centre and edge spheres report Split instead of silently trusting centre[0]");
+
+        var range96 = new VanillaDrawRangeState(0, 0, 96 * 96 + 400, lod0BiasSq: 96f * 96f, lod2BiasSq: 64.0 * 64.0);
+        c.False(VanillaChunkGeometry.AllPoolGroupsDrawGround(chunk, range96, 0f),
+            "AllPoolGroupsDrawGround flags a center-in / edge-out split chunk as NOT fully drawn");
+
+        // When both spheres are well inside range (e.g. player at x=50), AllPoolGroupsDrawGround is true.
+        var rangeClose = new VanillaDrawRangeState(50, 0, 96 * 96 + 400, lod0BiasSq: 96f * 96f, lod2BiasSq: 64.0 * 64.0);
+        c.True(VanillaChunkGeometry.AllPoolGroupsDrawGround(chunk, rangeClose, 0f),
+            "AllPoolGroupsDrawGround accepts a split chunk only when BOTH centre and edge are inside range");
+
+        // Source-wiring guard: Split never falls through to ColumnCertainlyNotDrawn, and upload
+        // refresh runs before SweepRangeLosses.
+        string renderer = File.ReadAllText(Path.Combine(
+            GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render", "LodTerrainRenderer.cs"));
+        c.True(renderer.Contains("else if (boundsStatus == VanillaDrawBoundsStatus.Split)", StringComparison.Ordinal)
+            && renderer.Contains("ReadinessSphereSplits++;", StringComparison.Ordinal),
+            "renderer handles Split explicitly and denies ownership instead of falling into ColumnCertainlyNotDrawn");
+        int refreshIdx = renderer.IndexOf("RefreshUploadedReadinessCells(frameCounter);", StringComparison.Ordinal);
+        int sweepIdx = renderer.IndexOf("SweepRangeLosses(frameCounter);", StringComparison.Ordinal);
+        c.True(refreshIdx > 0 && sweepIdx > refreshIdx,
+            "same-frame upload refresh runs before SweepRangeLosses");
+    }
+
+    static void DrawsGroundConsistency(Check c)
+    {
+        // At view distance 96 with max near LOD bias (1.0), LOD1 stops at sqrt(96^2 + 400) = 98.06 m,
+        // while LOD0 reaches sqrt(96^2 + 1024) = 101.19 m. A chunk with LOD0+LOD1 must NOT stay owned
+        // at 99.5 m after its LOD1 solid ground stopped drawing.
+        var range96 = new VanillaDrawRangeState(0, 0, 96 * 96 + 400, lod0BiasSq: 96f * 96f, lod2BiasSq: 64.0 * 64.0);
+        int lod0And1 = (1 << 0) | (1 << 1);
+        c.True(range96.Draws(99.5f, 0f, lod0And1),
+            "precondition: engine's any-pool Draws still submits LOD0 at 99.5 m");
+        c.False(range96.DrawsGround(99.5f, 0f, lod0And1),
+            "DrawsGround requires LOD1 ground to remain in range when present");
+        c.False(range96.DrawsGroundWithMargin(99.5f, 0f, lod0And1, 0f),
+            "DrawsGroundWithMargin matches DrawsGround at zero margin");
+        c.True(range96.DrawsGround(97.5f, 0f, lod0And1),
+            "DrawsGround admits LOD0+LOD1 inside the LOD1 cutoff");
+
+        // Unpaired LOD2-only chunk stops at lod2BiasSq (64 m); paired LOD2|LOD3 continues to 98.06 m.
+        c.True(range96.DrawsGround(63f, 0f, 1 << 2), "LOD2-only draws inside lod2BiasSq");
+        c.False(range96.DrawsGround(70f, 0f, 1 << 2), "LOD2-only stops past lod2BiasSq");
+        c.True(range96.DrawsGround(70f, 0f, (1 << 2) | (1 << 3)), "paired LOD2|LOD3 draws past lod2BiasSq");
+
+        // CollectRangeLosses and QueueRangeGains must agree under DrawsGround (no oscillation at 99.5 m).
+        var model = new VanillaRenderReadiness(16, 2);
+        model.SetWindow(0, 0, 8, 8);
+        var cell = new VanillaChunkCell(3, 0, 0);
+        model.EnqueueCandidate(cell, 1);
+        model.TryDequeueCandidate(out _);
+        model.Observe(cell, rendered: true, 1, out _);
+        model.Observe(cell, rendered: true, 2, out VanillaReadinessPublication pub);
+        model.ResolvePublication(pub, accepted: true);
+        model.SetDrawSphere(cell, 99.5f, 0f, lod0And1);
+
+        var losses = new List<VanillaChunkCell>();
+        c.Eq(1, model.CollectRangeLosses(range96, losses),
+            "CollectRangeLosses withdraws a LOD0+LOD1 cell at 99.5 m once LOD1 stops drawing");
+        model.Observe(cell, rendered: false, 3, out VanillaReadinessPublication lossPub);
+        model.ResolvePublication(lossPub, accepted: true);
+
+        // Moving 1 block sideways while keeping distance at 99.5 m must NOT re-queue via QueueRangeGains.
+        var rangePrev = new VanillaDrawRangeState(0, 1, 96 * 96 + 400, lod0BiasSq: 96f * 96f, lod2BiasSq: 64.0 * 64.0);
+        c.Eq(0, model.QueueRangeGains(rangePrev, range96, 0f, 4),
+            "QueueRangeGains agrees with DrawsGround and does not re-queue the LOD0-only outlier");
+    }
+
+    static void WholeSectionSkipRespectsHaloAndMask(Check c)
+    {
+        var readiness = new VanillaRenderReadiness(8, 2);
+        readiness.SetWindow(0, 0, 6, 6);
+        var mask = new VanillaReadinessMask(8, 2);
+        // L0 section (1, 1) covers chunk columns [2..3] x [2..3]; its +/-1 X/Z shader halo is [1..4] x [1..4].
+        long key = LodWorld.SectionKey(0, 1, 1);
+
+        for (int cz = 1; cz <= 4; cz++)
+        for (int cx = 1; cx <= 4; cx++)
+        for (int cy = 0; cy < 2; cy++)
+        {
+            var cell = new VanillaChunkCell(cx, cy, cz);
+            readiness.EnqueueCandidate(cell, 1);
+            readiness.TryDequeueCandidate(out _);
+            readiness.Observe(cell, rendered: true, 1, out _);
+            readiness.Observe(cell, rendered: true, 2, out VanillaReadinessPublication pub);
+            readiness.ResolvePublication(pub, accepted: true);
+            mask.Set(cell, true);
+        }
+
+        c.True(LodTerrainRenderer.CanSkipSectionByPublishedMask(key, readiness, mask),
+            "section with full published mask coverage across its footprint and +/-1 X/Z halo may skip");
+
+        // Clearing one -X halo cell (cx=1, cy=0, cz=2) must prevent CPU skipping so the shader's
+        // edgeX check can still draw the boundary wall.
+        mask.Set(new VanillaChunkCell(1, 0, 2), false);
+        c.False(LodTerrainRenderer.CanSkipSectionByPublishedMask(key, readiness, mask),
+            "unowned -X halo cell blocks whole-section skip");
+
+        mask.Set(new VanillaChunkCell(1, 0, 2), true);
+        // Clearing one +X halo cell (cx=4, cy=0, cz=2) must also prevent CPU skipping for east walls at x=64.
+        mask.Set(new VanillaChunkCell(4, 0, 2), false);
+        c.False(LodTerrainRenderer.CanSkipSectionByPublishedMask(key, readiness, mask),
+            "unowned +X halo cell blocks whole-section skip");
+
+        mask.Set(new VanillaChunkCell(4, 0, 2), true);
+        // A ready air cell above the surface (MaskExcluded=true, mask texel=false) must STILL
+        // allow whole-section skipping; real terrain columns always have air above ground.
+        var airCell = new VanillaChunkCell(2, 1, 2);
+        readiness.SetMaskExcluded(airCell, true);
+        mask.Set(airCell, false);
+        c.True(LodTerrainRenderer.CanSkipSectionByPublishedMask(key, readiness, mask),
+            "ready air cell (MaskExcluded) above ground still allows whole-section skip");
+
+        // A solid (non-excluded) interior cell whose published mask texel is false must block
+        // CPU skipping so the shader can still cover it.
+        readiness.SetMaskExcluded(airCell, false);
+        c.False(LodTerrainRenderer.CanSkipSectionByPublishedMask(key, readiness, mask),
+            "unmasked non-air interior cell blocks whole-section skip");
     }
 }

@@ -7,6 +7,24 @@ using Vintagestory.Client.NoObf;
 namespace VintageHorizons;
 
 /// <summary>
+/// Result of reading a vanilla chunk's active pool bounding spheres.
+/// Callers must distinguish <see cref="Split"/> from <see cref="Unavailable"/>: an unavailable
+/// chunk may be air (excluded from the mask), whereas a split chunk holds live terrain whose
+/// centre and edge pools are range-culled from different centres.
+/// </summary>
+internal enum VanillaDrawBoundsStatus : byte
+{
+    /// <summary>No readable drawable unhidden pool locations (air, unmeshed, or binding unavailable).</summary>
+    Unavailable,
+
+    /// <summary>All drawable unhidden pool locations share one horizontal bounding-sphere centre.</summary>
+    Exact,
+
+    /// <summary>Two or more drawable unhidden pool locations carry different horizontal centres.</summary>
+    Split,
+}
+
+/// <summary>
 /// Answers the one question the engine's own "is this chunk rendered" query cannot:
 /// did the engine actually produce any geometry for it.
 ///
@@ -135,16 +153,24 @@ static class VanillaChunkGeometry
     }
 
     /// <summary>
+    /// Horizontal tolerance (in blocks) within which two pool locations are treated as sharing
+    /// the same bounding-sphere centre.
+    /// </summary>
+    internal const float SphereCenterMatchEpsilon = 1e-3f;
+
+    /// <summary>
     /// The inputs the engine's own range cull uses for this chunk: the bounding-sphere centre
     /// it measures from, and which terrain LOD pools it actually holds drawable, unhidden
     /// geometry in.
     ///
     /// <para>
-    /// One sphere covers the whole chunk. `ChunkRenderer.AddTesselatedChunk` reads
-    /// `tesschunk.boundingSphere` once and hands that same value to every centre and edge part,
-    /// so all of a chunk's pool locations carry an identical `FrustumCullSphere` and only their
-    /// `LodLevel` differs. That is what collapses "will the engine submit any of this chunk's
-    /// meshes" to one point and one small bitmask.
+    /// On a full tesselation, `ChunkRenderer.AddTesselatedChunk` hands one `boundingSphere` to
+    /// both centre and edge pool locations. On an edge-only re-tesselation (`skipChunkCenter`),
+    /// however, vanilla leaves `centerModelPoolLocations` on its old sphere and replaces
+    /// `edgeModelPoolLocations` with a shell-only sphere. Because `ModelDataPoolLocation.IsVisible`
+    /// range-culls each location independently, this method scans EVERY drawable unhidden location
+    /// in both arrays and returns <see cref="VanillaDrawBoundsStatus.Split"/> if any two disagree
+    /// on `(x, z)` rather than trusting `center[0]` alone.
     /// </para>
     /// <para>
     /// The centre is NOT the chunk centre. `TesselatedChunk.SetBounds` builds it as the geometry
@@ -155,39 +181,88 @@ static class VanillaChunkGeometry
     /// <para>
     /// `Hide` is applied here rather than by the caller because it is part of the same engine
     /// predicate: a hidden pool location is not submitted, so it must not contribute its level.
-    /// A chunk whose every mesh is hidden reports no levels and is answered as "not drawing",
-    /// which is the same conclusion <see cref="TryIsVanillaDrawing"/> reaches by its own route.
-    /// </para>
-    /// <para>
-    /// Returns false when the answer is unavailable OR when the chunk holds nothing drawable.
-    /// Both are the same instruction to the caller - do not decide ownership from this - and
-    /// keeping them one return value is deliberate: a caller that treated "no mesh" as a
-    /// confident "the engine draws nothing here" would be reinventing 0.3.3 (G40).
     /// </para>
     /// </summary>
-    public static bool TryReadDrawBounds(IWorldChunk? chunk,
+    public static VanillaDrawBoundsStatus ReadDrawBounds(IWorldChunk? chunk,
         out float centreX, out float centreZ, out int lodMask)
     {
         centreX = centreZ = 0f;
         lodMask = 0;
-        if (chunk is not ClientChunk client || Center == null || Edge == null) return false;
+        if (chunk is not ClientChunk client || Center == null || Edge == null)
+            return VanillaDrawBoundsStatus.Unavailable;
 
         try
         {
             bool found = false;
-            AccumulateDrawBounds(Center(client), ref centreX, ref centreZ, ref lodMask, ref found);
-            AccumulateDrawBounds(Edge(client), ref centreX, ref centreZ, ref lodMask, ref found);
-            return found && lodMask != 0;
+            bool split = false;
+            AccumulateDrawBounds(Center(client), ref centreX, ref centreZ, ref lodMask, ref found, ref split);
+            AccumulateDrawBounds(Edge(client), ref centreX, ref centreZ, ref lodMask, ref found, ref split);
+            if (!found || lodMask == 0) return VanillaDrawBoundsStatus.Unavailable;
+            return split ? VanillaDrawBoundsStatus.Split : VanillaDrawBoundsStatus.Exact;
         }
         catch
         {
             lodMask = 0;
+            return VanillaDrawBoundsStatus.Unavailable;
+        }
+    }
+
+    /// <summary>
+    /// Reads centre and edge pool bounds separately for diagnostics, `.dlgap`, and `.dlexact audit`
+    /// so a split chunk can be evaluated against every independently range-culled pool group.
+    /// </summary>
+    public static bool TryReadPoolGroupBounds(IWorldChunk? chunk,
+        out bool hasCenter, out float centerX, out float centerZ, out int centerLods,
+        out bool hasEdge, out float edgeX, out float edgeZ, out int edgeLods,
+        out bool internalSplit)
+    {
+        hasCenter = hasEdge = internalSplit = false;
+        centerX = centerZ = edgeX = edgeZ = 0f;
+        centerLods = edgeLods = 0;
+        if (chunk is not ClientChunk client || Center == null || Edge == null) return false;
+
+        try
+        {
+            bool centerSplit = false;
+            bool edgeSplit = false;
+            AccumulateDrawBounds(Center(client), ref centerX, ref centerZ, ref centerLods, ref hasCenter, ref centerSplit);
+            AccumulateDrawBounds(Edge(client), ref edgeX, ref edgeZ, ref edgeLods, ref hasEdge, ref edgeSplit);
+            internalSplit = centerSplit || edgeSplit;
+            return (hasCenter && centerLods != 0) || (hasEdge && edgeLods != 0);
+        }
+        catch
+        {
+            hasCenter = hasEdge = false;
+            centerLods = edgeLods = 0;
             return false;
         }
     }
 
+    /// <summary>
+    /// Evaluates whether EVERY drawable pool group in <paramref name="chunk"/> (both centre and
+    /// edge, when present) passes <see cref="VanillaDrawRangeState.DrawsGroundWithMargin"/>.
+    /// Used by gap scans and coverage audits so a split chunk whose edge shell fell out of range
+    /// is detected as not fully drawn.
+    /// </summary>
+    public static bool AllPoolGroupsDrawGround(IWorldChunk? chunk, in VanillaDrawRangeState range,
+        float marginBlocks = 0f)
+    {
+        if (!range.Available) return false;
+        if (!TryReadPoolGroupBounds(chunk,
+            out bool hasCenter, out float cx, out float cz, out int cLods,
+            out bool hasEdge, out float ex, out float ez, out int eLods,
+            out bool internalSplit))
+        {
+            return false;
+        }
+        if (internalSplit) return false;
+        if (hasCenter && !range.DrawsGroundWithMargin(cx, cz, cLods, marginBlocks)) return false;
+        if (hasEdge && !range.DrawsGroundWithMargin(ex, ez, eLods, marginBlocks)) return false;
+        return hasCenter || hasEdge;
+    }
+
     static void AccumulateDrawBounds(ModelDataPoolLocation[]? locations,
-        ref float centreX, ref float centreZ, ref int lodMask, ref bool found)
+        ref float centreX, ref float centreZ, ref int lodMask, ref bool found, ref bool split)
     {
         if (locations == null) return;
         foreach (ModelDataPoolLocation? location in locations)
@@ -202,11 +277,22 @@ static class VanillaChunkGeometry
             int level = location.LodLevel;
             if (level < 0 || level >= VanillaDrawRangeState.LodLevelCount) continue;
 
-            if (!found)
+            float lx = location.FrustumCullSphere.x;
+            float lz = location.FrustumCullSphere.z;
+            if (!float.IsFinite(lx) || !float.IsFinite(lz))
             {
-                centreX = location.FrustumCullSphere.x;
-                centreZ = location.FrustumCullSphere.z;
+                split = true;
+            }
+            else if (!found)
+            {
+                centreX = lx;
+                centreZ = lz;
                 found = true;
+            }
+            else if (MathF.Abs(lx - centreX) > SphereCenterMatchEpsilon
+                || MathF.Abs(lz - centreZ) > SphereCenterMatchEpsilon)
+            {
+                split = true;
             }
             lodMask |= 1 << level;
         }
@@ -254,9 +340,27 @@ static class VanillaChunkGeometry
             // range-culled looked identical to one that was not, in the one report written
             // for standing at a hole. Printed even when the range rule is off, because the
             // question "where does the engine measure this chunk from" is the same either way.
-            string bounds = TryReadDrawBounds(chunk, out float centreX, out float centreZ, out int lodMask)
-                ? $" sphere={centreX:0.0},{centreZ:0.0} lods={LodMaskText(lodMask)}"
-                : " sphere=none";
+            string bounds;
+            VanillaDrawBoundsStatus boundsStatus = ReadDrawBounds(
+                chunk, out float centreX, out float centreZ, out int lodMask);
+            if (boundsStatus == VanillaDrawBoundsStatus.Exact)
+            {
+                bounds = $" sphere={centreX:0.0},{centreZ:0.0} lods={LodMaskText(lodMask)}";
+            }
+            else if (boundsStatus == VanillaDrawBoundsStatus.Split
+                && TryReadPoolGroupBounds(chunk,
+                    out bool hasC, out float cx, out float cz, out int cLods,
+                    out bool hasE, out float ex, out float ez, out int eLods,
+                    out bool internalSplit))
+            {
+                string cPart = hasC ? $"center={cx:0.0},{cz:0.0}(lods={LodMaskText(cLods)})" : "center=none";
+                string ePart = hasE ? $"edge={ex:0.0},{ez:0.0}(lods={LodMaskText(eLods)})" : "edge=none";
+                bounds = $" SPLIT[{cPart} {ePart}{(internalSplit ? " internal" : "")}]";
+            }
+            else
+            {
+                bounds = " sphere=none";
+            }
 
             // The drawn counter is the FIRST gate every probe passes through - it is what
             // `IsChunkRendered` reads - and this report was written to print every signal side
