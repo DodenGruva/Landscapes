@@ -7306,3 +7306,23 @@ while saving and restoring `ActiveTexture` (decision 119).
 **Safer action:** keep `+4.0` bias exclusively on `R` (`farCeil`, `t >= 48`) with independent `384.0` climb caps so `G >= R` everywhere, sweep `G` with unbiased `climbFull = vhSunRise * t` (`t >= 8`), use `(G - (y + 0.5)) / 3.0` consistently across LOD/vanilla/seam fog, and blend `vhWallShadow` at the far endpoint of `vhHorizonBoxFade` (decision 125; pinned in `scripts/rain-curtain-check.py` and `TerrainShadowChecks.cs`).
 
 **Found:** 2026-12-02, 0.5.4-dev.16–dev.19, Session 144.
+
+### G424 - Vanilla `edgeOnly` chunk re-tesselation splits centre and edge draw spheres on sloped/treed hillsides
+
+**Trigger:** running at zero overlap (`OverlapMarginBlocks = 0`) when Vintage Story performs an `edgeOnly` re-tesselation (`skipChunkCenter = true`) on a chunk sitting on a sloped or tree-covered hillside.
+
+**Trap:** `ChunkTesselator` resets `xMin..zMax` to `32/0` on `edgeOnly` builds, leaving `centerParts = null` and writing a shell-only `boundingSphere`. `ChunkRenderer.AddTesselatedChunk` keeps `centerModelPoolLocations` on its earlier sphere while assigning the shell-only sphere to `edgeModelPoolLocations`. Because `ModelDataPoolLocation.IsVisible` range-culls each pool location independently, the 1-block outer shell can cull before the 30×30×30 centre, opening a 1-block L-shaped hole to the sky whenever our ownership check inspects only `Center[0]` or falls through to permissive `ColumnCertainlyNotDrawn`. Furthermore, `MergeIfEqual` runs on the tessellation thread: toggling the patch between prefix and postfix without a `MergeState.Captured` flag can overwrite a live queued mesh's `boundingSphere` with zero, and sphere-union math must match `Plane.AABBisOutside`'s exact float32 `radius / 1.7320508f` half-extent decoding.
+
+**Safer action:** keep `VanillaChunkBoundsPatch` unifying centre/edge bounds across `AddTesselatedChunk` and all 3 `MergeIfEqual` orders (`MergeState.Captured` + float32 `PlaneSqrt3F` / `MathF.BitIncrement` enclosure), scan every non-hidden recognized-LOD location across both `Center` and `Edge` via tri-state `ReadDrawBounds` (`Unavailable | Exact | Split`), deny `Split` cells outright without falling through to `ColumnCertainlyNotDrawn`, require `LodLevel 1` in `DrawsGround` when present, and refresh committed cells on the same frame via `RefreshUploadedReadinessCells` at `Before/0.994` (decision 126).
+
+**Found:** 2026-12-02, 0.5.4-dev.19 (fixed in dev.20), Session 145.
+
+### G425 - Hillside `y = 32k` chunk-plane ambiguity (`edgeY`) and `CanSkipSectionByPublishedMask` air-cell / `±1` halo invariants
+
+**Trigger:** omitting the vertical `edgeY` plane check in `lodownershiptest.fsh`, or guarding whole-section CPU skipping (`CanSkipSectionByPublishedMask`) without matching the shader's exact `±1 X/Z` halo and air-cell rules.
+
+**Trap:** (1) On a hillside, a top face at `y = 32k` belongs to block `32k - 1` (`cellY - 1`) but `floor(y / 32.0)` files it in `cellY` (uphill terrain with its own closer draw sphere); discarding it on `cellY` alone opens a horizontal seam slit when `cellY - 1` is not owned. (2) On the CPU skip path, checking only `[-1, edgeCells - 1]` misses east/south walls at `sectionLocal == 64*step` that query `base + edgeCells`, while checking only `mask.IsReady(cell)` across every `cy` rejects every real terrain column that has air chunks above the surface (`VanillaReady && IsMaskExcluded`, which never own a ground texel), silently turning off `WholeMeshSkip` everywhere.
+
+**Safer action:** run the `edgeY` (`cellY - 1`) 8-cell corner check in `lodownershiptest.fsh` for ground only (`ownershipBand != 1`, keeping water semantics intact), and in `CanSkipSectionByPublishedMask` check `[baseX - 1 .. baseX + edgeCells]` × `[baseZ - 1 .. baseZ + edgeCells]` across all `cy` accepting `mask.IsReady(cell) || (readiness.State(cell) == VanillaReadinessState.VanillaReady && readiness.IsMaskExcluded(cell))`.
+
+**Found:** 2026-12-02, 0.5.4-dev.20, Session 145.

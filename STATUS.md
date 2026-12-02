@@ -4,16 +4,26 @@
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
 **Status date:** `2026-12-02`
-**Mod version:** `0.5.4-dev.19` ([Session 144](dev/sessions/SESSION_144.md), commit `e64004c`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, live-verified on RX 9070 XT, not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
+**Mod version:** `0.5.4-dev.20` ([Session 145](dev/sessions/SESSION_145.md), commit `f6b57b3`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, owner-verified visually on RX 9070 XT, not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
-**Source files:** `196` C# files under `VintageHorizons/src`
+**Source files:** `197` C# files under `VintageHorizons/src`
 **Assist protocol:** `1` (feature bit 3 and append-only far-climate pair since `0.5.3-dev.6`; `AssistHello.MaxBlobFormat` field 7 since `0.5.4-dev.11`)
 **Blob format:** `5` (native `libzstd` SoA delta format since `0.5.4-dev.11`; backward-compatible format-4 reads and background v5->v4 transcoding for `0.5.3` assist clients)
 **Database schema:** `6` (column fingerprints carry their own rule version, now `2`)
 
 ## Current result
+
+**0.5.4-dev.20 (`f6b57b3`, Session 145): Vertical hillside terrain seam holes fixed while keeping zero overlap (`OverlapMarginBlocks = 0`).** Verified with `33,089` fast-check assertions and `0` failures on both `1.22.0` and `1.22.7`, `0` Release warnings, all 14 ownership shader variants + 7 GPU pixel assertions passing in real OpenGL on both installs, packaged (`dist/dodenslandscapes_0.5.4-dev.20.zip`, `93` entries, `1,177,740` bytes, `DodensLandscapes.dll` only, `0` `.pdb`s, SHA-256 `9CCA7BD5AB18EE1C010473831E12DC18FDF0BD37995EC2E03C56A1460F01C2B0`), and copy-installed in both local Mods profiles.
+
+- **Vanilla chunk-bounds unification & full-pool ownership (`dev.20`, decision 126, G424–G425):** Fixed see-through 1-block L-shaped chunk-edge holes on sloped/treed hillsides caused by Vintage Story `edgeOnly` re-tesselations assigning a shell-only `boundingSphere` to `edgeModelPoolLocations` while leaving `centerModelPoolLocations` on its earlier sphere. Added `VanillaChunkBoundsPatch` (Harmony unification on `ChunkRenderer.AddTesselatedChunk` and `TesselatedChunk.MergeIfEqual`, `.dlexact spherepatch [on|off]`), tri-state `Unavailable | Exact | Split` scanning across all centre/edge pools, `DrawsGround` LOD 1 range gating, same-frame `Before/0.994` upload refresh, ground-only `edgeY` plane check in `lodownershiptest.fsh` (water untouched), and `±1 X/Z` halo + ready-air-cell gating in `CanSkipSectionByPublishedMask`.
+- **Owner-verified visually on RX 9070 XT:** *"Looks good, I don't see any holes like before."*
+- **Open follow-up (`dev.20`):** `.dlexact audit` still reported non-zero `hidden with nothing drawing` counts (`122` at `96` render distance, `12` at `32` render distance) even with no visible holes — logged in [Session 145](dev/sessions/SESSION_145.md) and [TODO](dev/TODO.md) for next-session investigation, alongside Session 144's deferred RX 9070 XT initial fill-in `SwapBuffers` (`end`) hitch audit.
+
+[Session 145](dev/sessions/SESSION_145.md) records `0.5.4-dev.20`.
+
+## Previous checkpoints
 
 **0.5.4-dev.19 (`e64004c`, Session 144): Multi-phase performance overhaul, native `libzstd` storage format v5, rain-lattice polish, and upper-mountain shadow fix.** Nineteen local checkpoints (`0.5.4-dev.1` `8d1ceac` through `0.5.4-dev.19` `e64004c`), verified with `33,047` fast-check assertions and 0 failures on both `1.22.0` and `1.22.7`, 0 Release warnings, all 5 OpenGL GPU shader suites passing, packaged (`dist/dodenslandscapes_0.5.4-dev.19.zip`, 93 entries, `DodensLandscapes.dll` only, 0 `.pdb`s, SHA-256 `942E2A29A47070D83245F7615E09B3A8F9E1E244240DF92F6A8DD03846D4C08A`), and copy-installed in both local Mods profiles.
 
@@ -25,8 +35,6 @@
 - **Deferred open follow-up (`dev.19` `.dlhitch` on RX 9070 XT):** Seven `389–1290 ms` `end` (`SwapBuffers`) stalls occurred during the first ~2 minutes of initial mesh fill-in / early flight (`11:50:58–11:53:02`), while the subsequent 90 s / 2,031-block flight had `0` frames `> 50 ms` (`318–328 FPS`, max `20.7 ms`). Not GC, not mod CPU phases, and not timed GPU passes (`opaque <= 1.37 ms`). Documented in [Session 144](dev/sessions/SESSION_144.md) and [TODO](dev/TODO.md) for later A/B and `LodGpuOpenGlArenaBackend.Upload` / `GL.BufferSubData` + `GL.GetError()` investigation.
 
 [Session 144](dev/sessions/SESSION_144.md) records `0.5.4-dev.1` through `0.5.4-dev.19`.
-
-## Previous checkpoints
 
 **Release 0.5.3 (`v0.5.3`, promoted from owner-played `0.5.3-dev.110` `9901c7c`, 2026-11-24).** Verified with 0 failures on both `1.22.0` and `1.22.7` (`28,869` assertions), all 16 patched vanilla world shaders and 12 LOD terrain/water shaders compiled and linked cleanly in real OpenGL with 26 GPU shadow pixel checks passing, packaged on `1.22.7` (`dist/dodenslandscapes_0.5.3.zip`, 89 entries, no `.pdb`), copy-installed with SHA-256 verification in both local Mods profiles, tagged `v0.5.3`, and pushed. Added overhead sky-dome shadow face contrast (`dev.109`, `4c9c387`, decision 120, G415) on a new `Developer > Shadows` tab plus settings-scale spacing, blue rain icon (`LoadSvgWithPadding` explicit tint, G416), uniform handle text, and `Farseer` rename (`dev.110`, `9901c7c`). See [Session 143](dev/sessions/SESSION_143.md).
 

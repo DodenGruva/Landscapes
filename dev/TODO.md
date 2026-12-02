@@ -4,6 +4,7 @@
 
 ## Start here
 
+Read [Session 145](sessions/SESSION_145.md) for **0.5.4-dev.20** (`f6b57b3`, fast checks `33,089` assertions, `0` failures on `1.22.0` and `1.22.7`, 14-variant OpenGL ownership shader/pixel verification passing; copy-installed in both local Mods profiles, not pushed): fixes see-through 1-block L-shaped vertical hillside seam holes while keeping zero overlap (`OverlapMarginBlocks = 0`) via `VanillaChunkBoundsPatch` (Harmony unification on `ChunkRenderer.AddTesselatedChunk` + `TesselatedChunk.MergeIfEqual`, `.dlexact spherepatch [on|off]`), tri-state full-pool `ReadDrawBounds` (`Unavailable | Exact | Split`), `DrawsGround` LOD 1 gating, same-frame `Before/0.994` upload refreshes, ground-only `edgeY` plane checks in `lodownershiptest.fsh`, and `±1 X/Z` halo + ready-air-cell gating in `CanSkipSectionByPublishedMask` (decision 126, G424–G425). Owner verified visually on RX 9070 XT (*"Looks good, I don't see any holes like before."*). Open follow-up under **"What Session 145 left open"** below: `.dlexact audit` still reported non-zero `hidden with nothing drawing` counts (`122` at `96` render distance, `12` at `32` render distance).
 Read [Session 144](sessions/SESSION_144.md) for **0.5.4-dev.19** (`e64004c`; `dev.1`–`dev.19`, fast checks `33,047`
 assertions, 0 failures on `1.22.0` and `1.22.7`, all 5 OpenGL GPU suites passing; copy-installed in both local Mods
 profiles, not pushed): multi-phase performance overhaul (retired dead duplicate GPU geometry streams ~6.8× less VRAM,
@@ -105,6 +106,14 @@ login, and made Generate's Settings button unpause the game; it carries Session 
 fast tier passes (27,056 assertions at 0.5.2-dev.52). Session 118 built the ModDB page (private tooling in `notes/moddb/`, G297). The stutter while exploring
 is solved for him by the all-cores garbage collector, an opt-in switch on General (0.4.134, settled
 decision 54), and the game's chunk thread rests when it has nothing to do (0.4.132, settled decision 53).
+
+### What Session 145 left open (`0.5.4-dev.20`)
+
+- **`.dlexact audit` reports `hidden with nothing drawing` (`122` at `96` render distance, `12` at `32` render distance) despite no visible terrain holes:**
+  - Observed live by the owner on `0.5.4-dev.20` (visual check passed: no hillside seam holes seen).
+  - Investigate in `LodTerrainRenderer.LogCoverageAudit` (`overOwned` classification) what category of chunks accounts for these cells: e.g., underground cave/buried chunks with zero mesh parts or `Hide` set (where `AllPoolGroupsDrawGround` returns `false` while `mask.IsReady` is `true`), `chunk.Empty` cells whose mask exclusion was stale, or newly uploaded/evicted border chunks. Determine whether the audit predicate should distinguish underground solid-occluded chunks from true seam exposure or whether ownership should be cleared on those cells.
+- **Cross-GPU & skip telemetry check for `0.5.4-dev.20`:**
+  - Verify `0.5.4-dev.20` (and `VanillaOwnedDrawsSkipped` remaining non-zero after the `CanSkipSectionByPublishedMask` air-cell fix) on NVIDIA RTX 3060 Ti as well as AMD RX 9070 XT.
 
 ### What Session 144 left open (`0.5.4-dev.19`, deferred for later)
 
