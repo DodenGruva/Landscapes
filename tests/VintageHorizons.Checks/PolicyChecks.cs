@@ -1,3 +1,4 @@
+using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
 
@@ -18,7 +19,85 @@ public static class PolicyChecks
         HalfBlocks(c);
         Degenerate(c);
         BranchyLeavesLookLikeLeaves(c);
+        SeeThroughGlacierIce(c);
     }
+
+    /// <summary>
+    /// Glacier ice is drawn see-through by the game and as a solid cube here, so its distant
+    /// colour is its texture's at the texture's own opacity (owner's paired shots, 2026-12-02).
+    /// Both forms - the mountain layer and the block a player places after breaking it - and
+    /// nothing else: packed glacier ice is opaque, and lake ice was not measured.
+    /// </summary>
+    static void SeeThroughGlacierIce(Check c)
+    {
+        c.True(IsGlacier("game", "glacierice", EnumChunkRenderPass.Transparent),
+            "glacier ice on a mountain is see-through glacier ice");
+        c.True(IsGlacier("game", "ice-glacier", EnumChunkRenderPass.Transparent),
+            "so is the glacier ice a player places after breaking it (a lake-ice class)");
+        c.False(IsGlacier("game", "packedglacierice", EnumChunkRenderPass.Opaque),
+            "packed glacier ice is opaque and keeps its colour");
+        c.False(IsGlacier("game", "ice-packedglacier", EnumChunkRenderPass.Opaque),
+            "so does placed packed glacier ice");
+        c.False(IsGlacier("game", "lakeice", EnumChunkRenderPass.Transparent),
+            "lake ice is left alone until a paired shot measures it");
+        c.False(IsGlacier("game", "glacierice", EnumChunkRenderPass.Opaque),
+            "a glacier block a mod made opaque draws as its paint");
+        c.False(IsGlacier("othermod", "glacierice", EnumChunkRenderPass.Transparent),
+            "another mod's block of the same name is not assumed to be vanilla's");
+        c.False(LodBlockPolicy.IsSeeThroughGlacierIce(new Block { RenderPass = EnumChunkRenderPass.Transparent }),
+            "a block with no code is not glacier ice");
+
+        // Vanilla 1.22.7's glacier1.png: every pixel alpha 179, colour 183, 217, 241.
+        var glacier = new VintageHorizonsModSystem.TextureMean(183f, 217f, 241f, 179f / 255f);
+        VintageHorizonsModSystem.TextureMean seen = VintageHorizonsModSystem.SeenThrough(glacier);
+        c.Near(183.0 * 179 / 255, seen.R, 1e-3, "red at the texture's own opacity, about 0.70x its paint");
+        c.Near(217.0 * 179 / 255, seen.G, 1e-3, "green likewise");
+        c.Near(241.0 * 179 / 255, seen.B, 1e-3, "blue likewise");
+        c.Near(glacier.Coverage, seen.Coverage, 0, "coverage is carried, not applied twice");
+
+        var opaque = new VintageHorizonsModSystem.TextureMean(183f, 217f, 241f, 1f);
+        c.True(VintageHorizonsModSystem.SeenThrough(opaque) == opaque, "a fully opaque texture is unchanged");
+
+        // The decision StableColorOf actually makes, packed as the palette stores it: opaque,
+        // red in the low byte. Each block against its OWN mean: packed glacier orders the same
+        // colours differently across its four textures, so their means need not match.
+        int glacierColor = Rgb(128, 152, 169); // 183, 217, 241 at 179/255, rounded
+        c.Eq(glacierColor, PaletteColor("glacierice", EnumChunkRenderPass.Transparent, glacier),
+            "glacier ice on a mountain is stored at its texture's opacity");
+        c.Eq(glacierColor, PaletteColor("ice-glacier", EnumChunkRenderPass.Transparent, glacier),
+            "and so is glacier ice a player placed");
+        var packed = new VintageHorizonsModSystem.TextureMean(182f, 216f, 241f, 1f);
+        c.Eq(Rgb(182, 216, 241), PaletteColor("packedglacierice", EnumChunkRenderPass.Opaque, packed),
+            "packed glacier ice keeps its texture colour");
+        c.Eq(Rgb(182, 216, 241), PaletteColor("ice-packedglacier", EnumChunkRenderPass.Opaque, packed),
+            "as does placed packed glacier ice");
+        var lake = new VintageHorizonsModSystem.TextureMean(168f, 184f, 195f, 149f / 255f);
+        c.Eq(Rgb(168, 184, 195), PaletteColor("lakeice", EnumChunkRenderPass.Transparent, lake),
+            "lake ice keeps its unscaled colour until it is measured");
+
+        const int sampled = unchecked((int)0xFF405060);
+        c.Eq(sampled, PaletteColor("glacierice", EnumChunkRenderPass.Transparent, null),
+            "with no readable texture the sampled colour stands, for the placeholder repair to judge");
+        c.Eq(sampled, PaletteColor("glacierice", EnumChunkRenderPass.Transparent,
+                new VintageHorizonsModSystem.TextureMean(0f, 0f, 0f, 0f)),
+            "a texture that covers nothing is no answer either");
+    }
+
+    static int PaletteColor(string path, EnumChunkRenderPass pass, VintageHorizonsModSystem.TextureMean? mean) =>
+        VintageHorizonsModSystem.TextureColorFor(IceBlock("game", path, pass),
+            unchecked((int)0xFF405060), mean);
+
+    static int Rgb(int r, int g, int b) => unchecked((int)0xFF000000) | b << 16 | g << 8 | r;
+
+    static bool IsGlacier(string domain, string path, EnumChunkRenderPass pass) =>
+        LodBlockPolicy.IsSeeThroughGlacierIce(IceBlock(domain, path, pass));
+
+    static Block IceBlock(string domain, string path, EnumChunkRenderPass pass) => new()
+    {
+        BlockMaterial = EnumBlockMaterial.Ice,
+        Code = new AssetLocation(domain, path),
+        RenderPass = pass,
+    };
 
     /// <summary>
     /// Branchy leaves carry no colour map of their own - vanilla tints them inside their shape -

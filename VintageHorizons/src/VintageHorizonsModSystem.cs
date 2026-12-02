@@ -1669,11 +1669,10 @@ public partial class VintageHorizonsModSystem : ModSystem
         // with the atlas's four-pixel estimate, and four pixels is a worse average than the
         // thirty already sampled above - so that case keeps what it had.
         CompositeTexture? colorTexture = TextureFor(block, block.TextureSubIdForBlockColor);
-        if (colorTexture != null && !IsPlaceholderColor(block, color))
-        {
-            TextureMean exact = MeanOf(colorTexture, block.TextureSubIdForBlockColor);
-            if (exact.Coverage > 0f) color = PackMean(exact);
-        }
+        TextureMean? exact = colorTexture != null && !IsPlaceholderColor(block, color)
+            ? MeanOf(colorTexture, block.TextureSubIdForBlockColor)
+            : null;
+        color = TextureColorFor(block, color, exact);
 
         // With no real texture anywhere, a plain block whose own answer is the missing-texture
         // image is one the game itself draws as that box - typically from a mod that has since
@@ -2579,6 +2578,26 @@ public partial class VintageHorizonsModSystem : ModSystem
         { "east", "west", "horizontals", "sides", "all" };
     internal static readonly string[] ZWallTextureNames =
         { "north", "south", "horizontals", "sides", "all" };
+
+    /// <summary>
+    /// The colour <see cref="StableColorOf"/> settles on from what it read: the texture's exact
+    /// mean where it has one that covers anything, packed opaque, at its own opacity for
+    /// see-through glacier ice; otherwise the colour sampled from the atlas, unchanged, for the
+    /// placeholder repair to judge. Pulled out so checks can hold the real decision.
+    /// </summary>
+    internal static int TextureColorFor(Block block, int sampled, TextureMean? exact) =>
+        exact is { Coverage: > 0f } mean
+            ? PackMean(LodBlockPolicy.IsSeeThroughGlacierIce(block) ? SeenThrough(mean) : mean)
+            : sampled;
+
+    /// <summary>
+    /// A see-through texture's colour at its own opacity, for a block the game draws see-through
+    /// and this mod as a solid cube (<see cref="LodBlockPolicy.IsSeeThroughGlacierIce"/>). Only
+    /// the stored colour changes: the seam band draws <c>colour * (texel / mean)</c> against the
+    /// texture's own, unscaled mean, so it darkens with this and must not be darkened again.
+    /// </summary>
+    internal static TextureMean SeenThrough(TextureMean mean) =>
+        mean with { R = mean.R * mean.Coverage, G = mean.G * mean.Coverage, B = mean.B * mean.Coverage };
 
     static int PackMean(TextureMean mean) => unchecked((int)0xFF000000)
         | Math.Clamp((int)(mean.B + 0.5f), 0, 255) << 16

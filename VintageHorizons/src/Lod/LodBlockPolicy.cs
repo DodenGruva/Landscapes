@@ -1,3 +1,4 @@
+using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
 using Vintagestory.GameContent;
@@ -115,6 +116,20 @@ public static class LodBlockPolicy
 
         return flags;
     }
+
+    /// <summary>
+    /// Vanilla's see-through glacier ice: the mountain layer (<c>glacierice</c>) and the block a
+    /// player places after breaking it (<c>ice-glacier</c>, a lake-ice class with glacier
+    /// textures). Its texture is 70% opaque on every pixel and the game draws it in the
+    /// transparent pass, so the near terrain shows it a good deal darker than its paint; a solid
+    /// cube in its texture colour drew glaciers far too bright (owner's paired shots, 2026-12-02:
+    /// vanilla about 0.64x ours while gravel matched). Packed glacier ice is opaque and lake ice
+    /// was not measured, so neither is included. Exact vanilla codes, and only while the block
+    /// still draws see-through.
+    /// </summary>
+    public static bool IsSeeThroughGlacierIce(Block block) =>
+        block.RenderPass == EnumChunkRenderPass.Transparent
+        && block.Code is { Domain: "game", Path: "glacierice" or "ice-glacier" };
 
     /// <summary>
     /// A plant drawn as crossed planes at level 0: reeds, ferns and crops. A fern as a mat is half
