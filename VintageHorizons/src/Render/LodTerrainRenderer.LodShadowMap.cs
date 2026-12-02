@@ -29,11 +29,6 @@ public partial class LodTerrainRenderer
     readonly float[] lodShadowSampleMatrix = new float[16];
     readonly int[] lodShadowViewport = new int[4];
     readonly bool[] lodShadowColorMask = new bool[4];
-    readonly HashSet<long> lodShadowCoveredL1 = new();
-    readonly HashSet<long> lodShadowCoveredL2 = new();
-    readonly List<long> lodShadowOuterL0 = new();
-    readonly List<long> lodShadowCandidatesL1 = new();
-    readonly List<long> lodShadowCandidatesL2 = new();
     long lodShadowLastBuildMs;
 
     /// <summary>True when the 3D LOD shadow map holds a valid sun-view depth image for this frame.</summary>
@@ -42,6 +37,7 @@ public partial class LodTerrainRenderer
 
     internal long LodShadowMapBuilds { get; private set; }
     internal int LodShadowMapLastSections { get; private set; }
+    internal int LodShadowMapLastFallbacks { get; private set; }
 
     void LoadLodShadowMapShader()
     {
@@ -172,7 +168,7 @@ public partial class LodTerrainRenderer
             return false;
         }
 
-        int added = PopulateLodShadowBuilder(mirror, snappedCenter);
+        int added = PopulateLodShadowBuilder(mirror, snappedCenter, useClustered, out int partialFallbacks);
         if (added == 0)
         {
             lodShadowValid = false;
@@ -190,135 +186,80 @@ public partial class LodTerrainRenderer
             return false;
         }
 
-        RenderLodShadowMapPass(snappedCenter, lodShadowTempSun, nowMs, added);
+        RenderLodShadowMapPass(snappedCenter, lodShadowTempSun, nowMs, added, partialFallbacks);
         return true;
     }
 
-    int PopulateLodShadowBuilder(LodGpuGeometryMirror mirror, Vec3d snappedCenter)
+    struct LodShadowSectionSink : LodShadowMapMath.IShadowSectionSink
+    {
+        readonly HashSet<long> opaque;
+        readonly LodGpuGeometryMirror mirror;
+        readonly LodGpuIndirectBuilder builder;
+        readonly Vec3d snappedCenter;
+        internal int Added;
+
+        internal LodShadowSectionSink(
+            HashSet<long> opaque,
+            LodGpuGeometryMirror mirror,
+            LodGpuIndirectBuilder builder,
+            Vec3d snappedCenter)
+        {
+            this.opaque = opaque;
+            this.mirror = mirror;
+            this.builder = builder;
+            this.snappedCenter = snappedCenter;
+            Added = 0;
+        }
+
+        public int AvailableCellsMask(long key)
+        {
+            return opaque.Contains(key) && mirror.TryGet(key, out LodGpuGeometryMirror.MirroredSection section)
+                ? builder.CanAddClusterMask(section)
+                : 0;
+        }
+
+        public bool Add(long key, int quarters)
+        {
+            if (!opaque.Contains(key) || !mirror.TryGet(key, out LodGpuGeometryMirror.MirroredSection section))
+                return false;
+            int footprint = LodWorld.KeyFootprintBlocks(key);
+            double originX = LodWorld.KeySx(key) * (double)footprint;
+            double originZ = LodWorld.KeySz(key) * (double)footprint;
+            var facts = new LodGpuSectionFacts(
+                key,
+                (float)(originX - snappedCenter.X),
+                (float)-snappedCenter.Y,
+                (float)(originZ - snappedCenter.Z),
+                footprint,
+                (float)originX,
+                (float)originZ,
+                LodWorld.ColumnStepBlocks(LodWorld.KeyLevel(key)),
+                0, 0, 0);
+            if (!builder.Add(section, facts, quarters: quarters)) return false;
+            Added++;
+            return true;
+        }
+    }
+
+    int PopulateLodShadowBuilder(
+        LodGpuGeometryMirror mirror, Vec3d snappedCenter, bool quarterStandIns, out int partialFallbacks)
     {
         lodShadowBuilder!.Begin();
-        lodShadowCoveredL1.Clear();
-        lodShadowCoveredL2.Clear();
-        lodShadowOuterL0.Clear();
-        lodShadowCandidatesL1.Clear();
-        lodShadowCandidatesL2.Clear();
-
-        double reach = LodShadowMapMath.HalfExtentBlocks + 96.0;
-        double minBoxX = snappedCenter.X - reach, maxBoxX = snappedCenter.X + reach;
-        double minBoxZ = snappedCenter.Z - reach, maxBoxZ = snappedCenter.Z + reach;
-        double l0RadSq = LodShadowMapMath.L0RadiusBlocks * LodShadowMapMath.L0RadiusBlocks;
-        int added = 0;
-
-        foreach (long key in opaqueSections)
-        {
-            int level = LodWorld.KeyLevel(key);
-            if (level > 2) continue;
-            int footprint = LodWorld.KeyFootprintBlocks(key);
-            double originX = LodWorld.KeySx(key) * (double)footprint;
-            double originZ = LodWorld.KeySz(key) * (double)footprint;
-            if (originX + footprint < minBoxX || originX > maxBoxX
-                || originZ + footprint < minBoxZ || originZ > maxBoxZ)
-                continue;
-
-            if (level == 0)
-            {
-                double cx = originX + footprint * 0.5 - snappedCenter.X;
-                double cz = originZ + footprint * 0.5 - snappedCenter.Z;
-                if (cx * cx + cz * cz <= l0RadSq)
-                {
-                    if (AddShadowSection(mirror, key, footprint, originX, originZ, snappedCenter))
-                    {
-                        added++;
-                        long p1 = LodWorld.ParentKey(key);
-                        lodShadowCoveredL1.Add(p1);
-                        lodShadowCoveredL2.Add(LodWorld.ParentKey(p1));
-                    }
-                }
-                else
-                {
-                    // Prefer 2-block L1 in the outer ring (320..608 blocks) to cut dense-forest
-                    // shadow pass triangles; keep outer L0 as fallback only if L1 is not resident.
-                    lodShadowOuterL0.Add(key);
-                }
-            }
-            else if (level == 1)
-            {
-                lodShadowCandidatesL1.Add(key);
-            }
-            else
-            {
-                lodShadowCandidatesL2.Add(key);
-            }
-        }
-
-        for (int i = 0; i < lodShadowCandidatesL1.Count; i++)
-        {
-            long key = lodShadowCandidatesL1[i];
-            if (lodShadowCoveredL1.Contains(key)) continue;
-            int footprint = LodWorld.KeyFootprintBlocks(key);
-            double originX = LodWorld.KeySx(key) * (double)footprint;
-            double originZ = LodWorld.KeySz(key) * (double)footprint;
-            if (AddShadowSection(mirror, key, footprint, originX, originZ, snappedCenter))
-            {
-                added++;
-                lodShadowCoveredL1.Add(key);
-                lodShadowCoveredL2.Add(LodWorld.ParentKey(key));
-            }
-        }
-
-        for (int i = 0; i < lodShadowOuterL0.Count; i++)
-        {
-            long key = lodShadowOuterL0[i];
-            long p1 = LodWorld.ParentKey(key);
-            if (lodShadowCoveredL1.Contains(p1)) continue;
-            int footprint = LodWorld.KeyFootprintBlocks(key);
-            double originX = LodWorld.KeySx(key) * (double)footprint;
-            double originZ = LodWorld.KeySz(key) * (double)footprint;
-            if (AddShadowSection(mirror, key, footprint, originX, originZ, snappedCenter))
-            {
-                added++;
-                lodShadowCoveredL2.Add(LodWorld.ParentKey(p1));
-            }
-        }
-
-        for (int i = 0; i < lodShadowCandidatesL2.Count; i++)
-        {
-            long key = lodShadowCandidatesL2[i];
-            if (lodShadowCoveredL2.Contains(key)) continue;
-            int footprint = LodWorld.KeyFootprintBlocks(key);
-            double originX = LodWorld.KeySx(key) * (double)footprint;
-            double originZ = LodWorld.KeySz(key) * (double)footprint;
-            if (AddShadowSection(mirror, key, footprint, originX, originZ, snappedCenter))
-                added++;
-        }
-
-        return added;
+        var sink = new LodShadowSectionSink(opaqueSections, mirror, lodShadowBuilder, snappedCenter);
+        LodShadowMapMath.SelectSections(
+            snappedCenter.X,
+            snappedCenter.Z,
+            LodShadowMapMath.HalfExtentBlocks,
+            marginBlocks: 96.0,
+            LodShadowMapMath.L0RadiusBlocks,
+            quarterStandIns,
+            ref sink,
+            out partialFallbacks);
+        return sink.Added;
     }
 
-    bool AddShadowSection(
-        LodGpuGeometryMirror mirror,
-        long key,
-        int footprint,
-        double originX,
-        double originZ,
-        Vec3d snappedCenter)
-    {
-        if (!mirror.TryGet(key, out LodGpuGeometryMirror.MirroredSection section))
-            return false;
-        var facts = new LodGpuSectionFacts(
-            key,
-            (float)(originX - snappedCenter.X),
-            (float)-snappedCenter.Y,
-            (float)(originZ - snappedCenter.Z),
-            footprint,
-            (float)originX,
-            (float)originZ,
-            LodWorld.ColumnStepBlocks(LodWorld.KeyLevel(key)),
-            0, 0, 0);
-        return lodShadowBuilder!.Add(section, facts);
-    }
-
-    void RenderLodShadowMapPass(Vec3d snappedCenter, Vec3f sun, long nowMs, int sectionsAdded)
+    void RenderLodShadowMapPass(
+        Vec3d snappedCenter, Vec3f sun, long nowMs, int sectionsAdded, int partialFallbacks)
     {
         LodGlStateSnapshot state = LodGlStateGuard.Capture(rainStateApi,
             LodGlStateMask.Program | LodGlStateMask.Framebuffers
@@ -376,6 +317,7 @@ public partial class LodTerrainRenderer
             lodShadowValid = true;
             LodShadowMapBuilds++;
             LodShadowMapLastSections = sectionsAdded;
+            LodShadowMapLastFallbacks = partialFallbacks;
         }
         catch (Exception e)
         {

@@ -217,6 +217,14 @@ public static class FarRainChecks
         string seamFog = File.ReadAllText(Path.Combine(shaders, "lodsilhouettefogvolume.fsh"));
         c.False(Regex.IsMatch(seamFog, @"Hash\s*\(\s*vec\d\s*\(\s*gl_FragCoord"),
             "nor has the seam fog: its splotchy shimmer was the same screen-keyed dither (owner, 2026-11-17)");
+        string precipBody = File.ReadAllText(Path.Combine(
+            GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes", "shaderincludes", "lodprecipitationbody.fsh"));
+        c.False(Regex.IsMatch(precipBody, @"(?:Hash|dot|fract)\s*\([^;\n]*gl_FragCoord"),
+            "nor has lodprecipitationbody.fsh: screen-keyed dither/IGN stays off rain marches (G348)");
+        c.True(precipBody.Contains("float fallLatticeT(float k)", StringComparison.Ordinal)
+                && precipBody.Contains("float fallLatticeIndex(float t)", StringComparison.Ordinal)
+                && precipBody.Contains("10.0 * k + 0.25 * k * k", StringComparison.Ordinal),
+            "lodprecipitationbody.fsh uses shared fallLatticeT/fallLatticeIndex helpers on the 10k + 0.25k^2 lattice");
 
     }
 

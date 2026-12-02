@@ -839,6 +839,7 @@ def ordered_oit_checks(gl, vertex, fragment, direct_fragment, resolve_vertex, re
         ('pitch-up-below-base', cloud_jump_cont, dict(camera=(0, 175, 0), terrain=4500., pitch=0.025, wind=(0.0, 0.0), width=163, height=93)),
         ('pitch-down-shifted', cloud_jump_shifted, dict(camera=(0, 290, 0), terrain=4500., pitch=-0.022, wind=(0.0, 0.0), width=163, height=93)),
         ('diagonal-corner-clip', cloud_jump_diag, dict(camera=(-897.5, 210, 0), terrain=4500., pitch=0.0, wind=(0.0, 0.0), width=163, height=93)),
+        ('long-pitched-wet-span', cloud_jump_cont, dict(camera=(0, 140, 0), terrain=4500., pitch=0.14, wind=(0.0, 0.0), width=163, height=93)),
     ):
         # Verify group 8 (gx=2, gz=8) is genuinely dry in weatherGroups (not a no-op jump).
         cloud_values = [0.] * (cj_scene.size * cj_scene.size * 4)
@@ -872,8 +873,10 @@ def ordered_oit_checks(gl, vertex, fragment, direct_fragment, resolve_vertex, re
 
         cj_skip_full6 = cj_scene.render(gl, oit, outputs=6, has_weather=True, **cj_pose)[2]
         cj_dir_full6 = cj_scene.render(gl, direct_oit, outputs=6, has_weather=True, **cj_pose)[2]
+        cj_dry_full6 = cj_scene.render(gl, direct_oit, outputs=6, has_weather=False, **cj_pose)[2]
         cj_full_delta = max(abs(a - b) for la, lb in zip(cj_skip_full6, cj_dir_full6) for a, b in zip(la, lb))
-        assert max(cj_dir_full6[5][3::4]) > 0.05, (cj_name, 'fixture had no far precipitation')
+        cj_rain_contrib = max(abs(a - b) for a, b in zip(cj_dir_full6[5][3::4], cj_dry_full6[5][3::4]))
+        assert cj_rain_contrib > 0.05, (cj_name, 'fixture had no far precipitation above cloud-only control', cj_rain_contrib)
         assert cj_full_delta <= 1e-5, (cj_name, 'full-res grouped vs direct differed', cj_full_delta)
 
         cj_skip_low = cj_scene.render(gl, oit, trace_mode=1, has_weather=True, **cj_pose)[2]
@@ -885,9 +888,117 @@ def ordered_oit_checks(gl, vertex, fragment, direct_fragment, resolve_vertex, re
         cj_dir_res = cj_scene.render(gl, resolve_oit, outputs=6, trace_mode=2, half=cj_dir_low, has_weather=True, **cj_pose)[2]
         cj_res_delta = max(abs(a - b) for la, lb in zip(cj_skip_res, cj_dir_res) for a, b in zip(la, lb))
         assert cj_res_delta <= 1e-5, (cj_name, 'half-res resolve grouped vs direct differed', cj_res_delta)
-        jump_cases[cj_name] = dict(group8_wet=g8_w, full_max_delta=cj_full_delta,
+        jump_cases[cj_name] = dict(group8_wet=g8_w, rain_contrib=cj_rain_contrib, full_max_delta=cj_full_delta,
                                    half_trace_max_delta=cj_half_delta, half_resolve_max_delta=cj_res_delta)
     results['cloud_walk_group_jump'] = jump_cases
+
+    # Build checked shader variants from the SAME direct_fragment source:
+    # - fine_oit:  finer reference lattice (4.5k + 0.04k^2, s < 320; ~2.4x finer at 2.5 km)
+    # - old_oit:   0.5.4-dev.17 coarse lattice (18k + 0.65k^2, s < 84) to verify our regression catches rings
+    # - cap84_oit: current lattice mutated only with s < 84 to verify our tail test catches span truncation
+    direct_oit_src = direct_fragment.replace('#version 330 core', '#version 330 core\n#define USEOIT 1', 1)
+    def substitute_lattice(src, t_expr, inv_expr, cap_expr):
+        pairs = (
+            ("10.0 * k + 0.25 * k * k", t_expr),
+            ("(-10.0 + sqrt(100.0 + max(0.0, t))) * 2.0", inv_expr),
+            ("s < 144", cap_expr),
+        )
+        out = src
+        for needle, repl in pairs:
+            assert out.count(needle) >= 1, f"expected lattice token missing from shader: {needle!r}"
+            out = out.replace(needle, repl)
+        assert out != src
+        return out
+
+    fine_oit = gl.program(vertex, substitute_lattice(
+        direct_oit_src,
+        "4.5 * k + 0.04 * k * k",
+        "(-4.5 + sqrt(20.25 + 0.16 * max(0.0, t))) / 0.08",
+        "s < 320"))
+    old_oit = gl.program(vertex, substitute_lattice(
+        direct_oit_src,
+        "18.0 * k + 0.65 * k * k",
+        "(-18.0 + sqrt(324.0 + 2.6 * max(0.0, t))) / 1.3",
+        "s < 84"))
+    assert direct_oit_src.count("s < 144") >= 1
+    cap84_src = direct_oit_src.replace("s < 144", "s < 84")
+    assert cap84_src != direct_oit_src
+    cap84_oit = gl.program(vertex, cap84_src)
+
+    # 0.5.4-dev.18: unbroken long wet span tail check — camera sits at y=125 inside one continuous
+    # wet span starting at z=0 (light rain 0.02 from 0..3700 m) flowing seamlessly into a heavy rain
+    # wall at 3700..4300 m (z=74..86, well past T(84 + k0)). Comparing against a near-only control
+    # and the s < 84 mutation on the center horizon strip (where rays stay inside y=0..250 out to
+    # 4300 m) proves s < 84 truncates the far wall while both grouped (oit) and direct (direct_oit)
+    # with s < 144 reach it and match the finer reference.
+    tail_near_rain = VolumeScene.band(0, 74, 0.02, VolumeScene.rain, 14, 26)
+    tail_full_rain = tail_near_rain | VolumeScene.band(74, 86, 1.0, VolumeScene.rain, 14, 26)
+    tail_near_scene = CloudJumpScene(tail_near_rain, {})
+    tail_full_scene = CloudJumpScene(tail_full_rain, {})
+    tail_pose = dict(camera=(0, 125, 0), terrain=4500., pitch=0.0, wind=(0.0, 0.0), width=160, height=90)
+    tw, th, tail_skip = tail_full_scene.render(gl, oit, outputs=6, has_weather=True, **tail_pose)
+    _, _, tail_dir = tail_full_scene.render(gl, direct_oit, outputs=6, has_weather=True, **tail_pose)
+    _, _, tail_near = tail_near_scene.render(gl, direct_oit, outputs=6, has_weather=True, **tail_pose)
+    _, _, tail_near_cap84 = tail_near_scene.render(gl, cap84_oit, outputs=6, has_weather=True, **tail_pose)
+    _, _, tail_cap84 = tail_full_scene.render(gl, cap84_oit, outputs=6, has_weather=True, **tail_pose)
+    _, _, tail_ref = tail_full_scene.render(gl, fine_oit, outputs=6, has_weather=True, **tail_pose)
+    tail_skip_delta = max(abs(a - b) for la, lb in zip(tail_skip, tail_dir) for a, b in zip(la, lb))
+    horizon_idx = [
+        (ry * tw + rx) * 4 + 3
+        for ry in range(th // 2 - 1, th // 2 + 2)
+        for rx in range(tw // 2 - 10, tw // 2 + 11)
+    ]
+    def band_mean_diff(a, b):
+        return sum(abs(a[5][i] - b[5][i]) for i in horizon_idx) / len(horizon_idx)
+
+    tail_wall_delta_skip = band_mean_diff(tail_skip, tail_near)
+    tail_wall_delta_dir = band_mean_diff(tail_dir, tail_near)
+    cap84_wall_delta = band_mean_diff(tail_cap84, tail_near_cap84)
+    cur_fine_err = band_mean_diff(tail_dir, tail_ref)
+    cap84_fine_err = band_mean_diff(tail_cap84, tail_ref)
+    assert tail_skip_delta <= 1e-5, f"long wet span grouped vs direct differed: {tail_skip_delta}"
+    assert tail_wall_delta_skip > 0.25 and tail_wall_delta_dir > 0.25, (
+        f"long wet span did not reach far rain wall: skip={tail_wall_delta_skip:.4f}, dir={tail_wall_delta_dir:.4f}")
+    assert cap84_wall_delta < 0.01 and cap84_fine_err > 0.20, (
+        f"s<84 mutation should truncate far wall: wall_delta={cap84_wall_delta:.4f}, fine_err={cap84_fine_err:.4f}")
+    assert cur_fine_err < 0.02, f"long wet span diverged from fine reference on horizon band: {cur_fine_err:.4f}"
+    results['long_wet_span_tail'] = dict(
+        grouped_direct_delta=tail_skip_delta,
+        wall_delta_skip=tail_wall_delta_skip,
+        wall_delta_dir=tail_wall_delta_dir,
+        cap84_wall_delta=cap84_wall_delta,
+        cur_fine_horizon_err=cur_fine_err,
+        cap84_fine_horizon_err=cap84_fine_err)
+
+    # 0.5.4-dev.18: storm-front radial ripple regression check — compares same-shader direct_oit and
+    # old_oit against fine_oit, proves heavy rain contribution above cloud-only control, proves the old
+    # 18k + 0.65k^2 lattice FAILS (> 0.012), and proves 10k + 0.25k^2 keeps ripple < 0.008 (< 1/255).
+    front_clouds = {(x, z): (0.9, 240., 340., (0.45, 0.48, 0.52)) for x in range(0, 32) for z in range(16, 32)}
+    front_weather = {(x, z): (1.0, VolumeScene.rain) for x in range(10, 22) for z in range(20, 30)}
+    front_scene = VolumeScene(weather=front_weather, clouds=front_clouds)
+    front_pose = dict(camera=(0, 210, 0), terrain=4500., pitch=0.05, wind=(0.0, 0.0), width=160, height=90)
+    fw, fh, front_cur = front_scene.render(gl, direct_oit, outputs=6, has_weather=True, **front_pose)
+    _, _, front_old = front_scene.render(gl, old_oit, outputs=6, has_weather=True, **front_pose)
+    _, _, front_ref = front_scene.render(gl, fine_oit, outputs=6, has_weather=True, **front_pose)
+    _, _, front_dry = front_scene.render(gl, direct_oit, outputs=6, has_weather=False, **front_pose)
+    front_rain_contrib = max(abs(a - b) for a, b in zip(front_cur[5][3::4], front_dry[5][3::4]))
+    assert front_rain_contrib > 0.2, f"storm-front fixture had insufficient rain contribution: {front_rain_contrib:.4f}"
+
+    def radial_p2p(img, ref):
+        rad_bins = {}
+        for ry in range(fh):
+            for rx in range(fw):
+                rb = int(math.hypot(rx - fw * 0.5, ry - fh * 0.5) / 2.0) * 2
+                rad_bins.setdefault(rb, []).append(img[5][(ry * fw + rx) * 4 + 3] - ref[5][(ry * fw + rx) * 4 + 3])
+        rad_means = [sum(v) / len(v) for v in rad_bins.values() if len(v) >= 12]
+        return max(rad_means) - min(rad_means)
+
+    front_rad_p2p = radial_p2p(front_cur, front_ref)
+    old_rad_p2p = radial_p2p(front_old, front_ref)
+    assert old_rad_p2p > 0.012, f"old lattice should fail ripple check (> 0.012), got {old_rad_p2p:.4f}"
+    assert front_rad_p2p < 0.008, f"storm-front concentric radial ripple too high: {front_rad_p2p:.4f}"
+    results['storm_front_radial_p2p'] = dict(
+        rain_contrib=front_rain_contrib, old_lattice=old_rad_p2p, new_lattice=front_rad_p2p)
     # The full-resolution centre lands between half-resolution taps. Flying directly above
     # a wet cell should show just its cloud in both ordered programs after reconstruction.
     local_cloud = {(14, 2): (1.0, *VolumeScene.default_cloud[1:])}

@@ -121,6 +121,325 @@ public static class TerrainShadowChecks
         }
         c.True(chunkOpaqueUnits.Values.Distinct().Count() == chunkOpaqueUnits.Count,
             "every engine and injected sampler on chunkopaque has a distinct texture unit");
+
+        Lod3dShadowMapSectionSelection(c);
+    }
+
+    /// <summary>
+    /// 0.5.4-dev.18: verifies top-down quadtree selection for the 3D LOD shadow map leaves zero
+    /// 64x64 straddling holes across L0RadiusBlocks (320 blocks), uses exact quarter masks for
+    /// partial coarse fallbacks, skips box-edge L2 re-draws, respects opaqueSections eligibility,
+    /// and clamps safely when the shadow box crosses world coordinate zero.
+    /// </summary>
+    static void Lod3dShadowMapSectionSelection(Check c)
+    {
+        const double centerX = 512640.0;
+        const double centerZ = 512896.0;
+        const double halfExtent = LodShadowMapMath.HalfExtentBlocks;
+        const double margin = 96.0;
+        const double l0Radius = LodShadowMapMath.L0RadiusBlocks;
+        double reach = halfExtent + margin;
+        double minBoxX = centerX - reach, maxBoxX = centerX + reach;
+        double minBoxZ = centerZ - reach, maxBoxZ = centerZ + reach;
+
+        // Build a complete resident set of L0, L1, L2 covering the entire box.
+        var fullResident = new HashSet<long>();
+        for (int level = 0; level <= 2; level++)
+        {
+            int fp = LodSection.SectionBlocks << level;
+            int x0 = (int)Math.Floor(minBoxX / fp) - 1;
+            int x1 = (int)Math.Floor(maxBoxX / fp) + 1;
+            int z0 = (int)Math.Floor(minBoxZ / fp) - 1;
+            int z1 = (int)Math.Floor(maxBoxZ / fp) + 1;
+            for (int sz = z0; sz <= z1; sz++)
+                for (int sx = x0; sx <= x1; sx++)
+                    fullResident.Add(LodWorld.SectionKey(level, sx, sz));
+        }
+
+        // Helper: map emitted (key, quarters) onto 64x64 L0 cells inside the shadow box, optionally
+        // respecting per-section 16-bit 4x4 cluster occupancy masks (so L2 single-cluster draws only
+        // count coverage on populated cluster cells).
+        Dictionary<(int X, int Z), int> CountL0Coverage(
+            List<(long Key, int Quarters)> emitted,
+            System.Func<long, int>? cellsMaskForKey = null)
+        {
+            var counts = new Dictionary<(int, int), int>();
+            int l0MinX = (int)Math.Floor(minBoxX / 64.0);
+            int l0MaxX = (int)Math.Floor(maxBoxX / 64.0);
+            int l0MinZ = (int)Math.Floor(minBoxZ / 64.0);
+            int l0MaxZ = (int)Math.Floor(maxBoxZ / 64.0);
+            for (int sz = l0MinZ; sz <= l0MaxZ; sz++)
+                for (int sx = l0MinX; sx <= l0MaxX; sx++)
+                    counts[(sx, sz)] = 0;
+
+            foreach (var (key, quarters) in emitted)
+            {
+                int level = LodWorld.KeyLevel(key);
+                int sx = LodWorld.KeySx(key);
+                int sz = LodWorld.KeySz(key);
+                int span = 1 << level;
+                int half = span >> 1;
+                int cellsMask = cellsMaskForKey != null ? cellsMaskForKey(key) : LodShadowMapMath.AllClusterCellsMask;
+                for (int dz = 0; dz < span; dz++)
+                {
+                    for (int dx = 0; dx < span; dx++)
+                    {
+                        if (level > 0 && quarters != 0)
+                        {
+                            int qx = dx / half;
+                            int qz = dz / half;
+                            if ((quarters & LodStandInPolicy.QuarterBit(qx, qz)) == 0) continue;
+                        }
+                        if (level == 2 && (cellsMask & (1 << (dz * 4 + dx))) == 0) continue;
+                        var cell = (sx * span + dx, sz * span + dz);
+                        if (counts.ContainsKey(cell)) counts[cell]++;
+                    }
+                }
+            }
+            return counts;
+        }
+
+        // Helper: run SelectSections with a zero-alloc struct sink tracking exact availability queries & draws.
+        (List<(long Key, int Quarters)> Emitted, int Fallbacks, Dictionary<long, int> Queries) RunSelect(
+            System.Func<long, int> availableCells, double cx, double cz, bool quarterStandIns)
+        {
+            var sink = new TestShadowSink(availableCells);
+            LodShadowMapMath.SelectSections(cx, cz, halfExtent, margin, l0Radius, quarterStandIns, ref sink, out int fb);
+            return (sink.Emitted, fb, sink.Queries);
+        }
+        (List<(long Key, int Quarters)> Emitted, int Fallbacks, Dictionary<long, int> Queries) RunSelectAllQuarters(
+            System.Func<long, bool> available, double cx, double cz, bool quarterStandIns) =>
+            RunSelect(k => available(k) ? LodShadowMapMath.AllClusterCellsMask : 0, cx, cz, quarterStandIns);
+
+        // 1. Complete resident set: every 64x64 cell inside the box is covered EXACTLY once (0 holes, 0 duplicates),
+        //    zero L2 draws (even on box edges), zero partial fallbacks, and outer ring uses L1.
+        var (emitted, fallbacks, _) = RunSelectAllQuarters(fullResident.Contains, centerX, centerZ, quarterStandIns: true);
+        var cov = CountL0Coverage(emitted);
+        c.Eq(0, cov.Values.Count(v => v == 0), "full resident set has zero 64x64 shadow holes across the 320-block L0/L1 ring");
+        c.Eq(0, cov.Values.Count(v => v > 1), "full resident set has zero duplicate/overlapping shadow draws (including box-edge L2s)");
+        c.Eq(0, emitted.Count(e => LodWorld.KeyLevel(e.Key) == 2), "fully covered box emits zero L2 draws");
+        c.True(emitted.Any(e => LodWorld.KeyLevel(e.Key) == 0) && emitted.Any(e => LodWorld.KeyLevel(e.Key) == 1),
+            "selector draws L0 inside 320m (plus straddling L0 siblings) and L1 in the outer ring");
+        c.Eq(0, fallbacks, "full resident set needs zero partial fallbacks");
+
+        // 2. Missing outer L1: falls back seamlessly to its 4 L0 children with zero holes, zero L2 draw,
+        //    and queries the missing L1 only once (never double-counted).
+        long outerL1 = emitted.First(e => LodWorld.KeyLevel(e.Key) == 1).Key;
+        var withoutOuterL1 = new HashSet<long>(fullResident);
+        withoutOuterL1.Remove(outerL1);
+        var (emittedNoL1, fbNoL1, queriesNoL1) = RunSelectAllQuarters(withoutOuterL1.Contains, centerX, centerZ, quarterStandIns: true);
+        var covNoL1 = CountL0Coverage(emittedNoL1);
+        c.Eq(0, covNoL1.Values.Count(v => v != 1), "missing outer L1 falls back to its 4 L0 children with exact 1x coverage");
+        c.Eq(0, fbNoL1, "all 4 L0 children present needs zero coarse fallback");
+        c.Eq(1, queriesNoL1[outerL1], "missing outer L1 is queried once and never retried on the same branch");
+
+        // 3. Straddling L1 with one missing outer L0 child: clustered path draws parent L1 ONLY in that single quarter!
+        long straddlingL0 = emitted.First(e =>
+        {
+            if (LodWorld.KeyLevel(e.Key) != 0) return false;
+            double cx = (LodWorld.KeySx(e.Key) + 0.5) * 64.0 - centerX;
+            double cz = (LodWorld.KeySz(e.Key) + 0.5) * 64.0 - centerZ;
+            return cx * cx + cz * cz > l0Radius * l0Radius;
+        }).Key;
+        long straddlingParent = LodWorld.ParentKey(straddlingL0);
+        int expectedQuarter = LodStandInPolicy.QuarterBit(LodWorld.KeySx(straddlingL0) & 1, LodWorld.KeySz(straddlingL0) & 1);
+        var missingOneStraddle = new HashSet<long>(fullResident);
+        missingOneStraddle.Remove(straddlingL0);
+        var (emittedPartial, fbPartial, _) = RunSelectAllQuarters(missingOneStraddle.Contains, centerX, centerZ, quarterStandIns: true);
+        var covPartial = CountL0Coverage(emittedPartial);
+        c.Eq(0, covPartial.Values.Count(v => v != 1), "missing straddling L0 is filled by its L1 parent quarter with exact 1x coverage");
+        c.True(emittedPartial.Any(e => e.Key == straddlingParent && e.Quarters == expectedQuarter),
+            "straddling L1 fallback emits ONLY the single uncovered quarter bitmask");
+        c.Eq(1, fbPartial, "single partial fallback is counted accurately");
+
+        // 4. Unclustered path (quarterStandIns: false) replaces the branch's L0 siblings with whole parent
+        //    (quarters == 0), achieving exact 1x coverage (zero holes AND zero coarse-over-fine double-cover).
+        var (emittedUnclustered, fbUnclustered, _) = RunSelectAllQuarters(missingOneStraddle.Contains, centerX, centerZ, quarterStandIns: false);
+        var covUnclustered = CountL0Coverage(emittedUnclustered);
+        c.Eq(0, covUnclustered.Values.Count(v => v != 1), "unclustered fallback replaces children cleanly for exact 1x coverage (0 holes, 0 overlap)");
+        c.True(emittedUnclustered.Any(e => e.Key == straddlingParent && e.Quarters == 0),
+            "unclustered fallback passes quarters=0 (whole section)");
+        c.Eq(1, fbUnclustered, "unclustered fallback over resident siblings is counted");
+
+        // 5. Missing L1 + missing one L0 child -> parent L2 fills ONLY that single L1 quarter AND compacts
+        //    out the 3 subsumed L0 grandchildren under that L1 so every cell has exact 1x coverage!
+        long outerL2 = LodWorld.ParentKey(outerL1);
+        int expectedL2Quarter = LodStandInPolicy.QuarterBit(LodWorld.KeySx(outerL1) & 1, LodWorld.KeySz(outerL1) & 1);
+        var missingL1AndChild = new HashSet<long>(withoutOuterL1);
+        missingL1AndChild.Remove(LodWorld.ChildKey(outerL1, 0, 0));
+        var (emittedL2Quarter, fbL2, queriesL2) = RunSelectAllQuarters(missingL1AndChild.Contains, centerX, centerZ, quarterStandIns: true);
+        var covL2 = CountL0Coverage(emittedL2Quarter);
+        c.Eq(0, covL2.Values.Count(v => v != 1), "missing L1 + missing L0 grandchild achieves exact 1x coverage (0 holes, 0 double-cover)");
+        c.True(emittedL2Quarter.Any(e => e.Key == outerL2 && e.Quarters == expectedL2Quarter),
+            "L2 fallback emits ONLY the uncovered L1 quarter bitmask");
+        c.Eq(1, queriesL2[outerL1], "missing outer L1 is never re-queried even when one of its L0 children is also missing");
+        c.Eq(1, fbL2, "L2 partial fallback over subsumed L0 grandchildren is counted");
+
+        // 5b. Missing L1 + missing one L0 child + missing L2 -> preserves the 3 surviving L0 grandchildren!
+        var missingL2Too = new HashSet<long>(missingL1AndChild);
+        missingL2Too.Remove(outerL2);
+        var (emittedBestEffort, _, _) = RunSelectAllQuarters(missingL2Too.Contains, centerX, centerZ, quarterStandIns: true);
+        var covBestEffort = CountL0Coverage(emittedBestEffort);
+        c.Eq(1, covBestEffort.Values.Count(v => v == 0), "when L1 and L2 are both unavailable, only the 1 missing L0 cell is uncovered");
+        c.Eq(0, covBestEffort.Values.Count(v => v > 1), "when L1 and L2 are both unavailable, surviving L0s still have zero double-cover");
+
+        // 5c. Clustered L2 is resident overall but its selected quarter has ZERO clusters -> must NOT
+        //     discard the 3 surviving L0 grandchildren under the missing L1!
+        int l1Qx = LodWorld.KeySx(outerL1) & 1, l1Qz = LodWorld.KeySz(outerL1) & 1;
+        int l2QuarterCells = LodShadowMapMath.QuarterClusterCellsMask(l1Qx, l1Qz);
+        int l2MaskEmptyQ = LodShadowMapMath.AllClusterCellsMask & ~l2QuarterCells;
+        var (emittedEmptyQuarterL2, fbEmptyQ, _) = RunSelect(
+            k => !missingL1AndChild.Contains(k) ? 0 : (k == outerL2 ? l2MaskEmptyQ : LodShadowMapMath.AllClusterCellsMask),
+            centerX, centerZ, quarterStandIns: true);
+        var covEmptyQ = CountL0Coverage(emittedEmptyQuarterL2, k => k == outerL2 ? l2MaskEmptyQ : LodShadowMapMath.AllClusterCellsMask);
+        c.Eq(1, covEmptyQ.Values.Count(v => v == 0), "L2 with empty requested cluster quarter preserves the 3 surviving L0 grandchildren");
+        c.Eq(0, covEmptyQ.Values.Count(v => v > 1), "L2 with empty requested cluster quarter causes zero double-cover");
+        c.True(!emittedEmptyQuarterL2.Any(e => e.Key == outerL2), "L2 with empty requested quarter is not emitted");
+        c.Eq(0, fbEmptyQ, "empty-quarter L2 is not counted as a fallback");
+
+        // 5d. Clustered L2 has ONLY 1 cluster inside the uncovered quarter covering the missing (0,0) L0 cell,
+        //     while the other 3 cells in that L2 quarter are empty -> L2 fills ONLY (0,0) and preserves
+        //     ALL 3 surviving L0 grandchildren (exact 1x coverage, zero fine shadows erased)!
+        int singleCellBit = 1 << ((l1Qz * 2 + 0) * 4 + (l1Qx * 2 + 0));
+        int l2MaskSingleCluster = (LodShadowMapMath.AllClusterCellsMask & ~l2QuarterCells) | singleCellBit;
+        var (emittedSingleClusterL2, fbSingleC, _) = RunSelect(
+            k => !missingL1AndChild.Contains(k) ? 0 : (k == outerL2 ? l2MaskSingleCluster : LodShadowMapMath.AllClusterCellsMask),
+            centerX, centerZ, quarterStandIns: true);
+        var covSingleC = CountL0Coverage(emittedSingleClusterL2, k => k == outerL2 ? l2MaskSingleCluster : LodShadowMapMath.AllClusterCellsMask);
+        c.Eq(0, covSingleC.Values.Count(v => v != 1), "single-cluster L2 quarter fills missing L0 and preserves all 3 surviving L0 siblings with exact 1x coverage");
+        c.True(emittedSingleClusterL2.Any(e => e.Key == outerL2 && e.Quarters == expectedL2Quarter),
+            "single-cluster L2 emits the uncovered L1 quarter mask");
+        c.True(emittedSingleClusterL2.Any(e => e.Key == LodWorld.ChildKey(outerL1, 1, 0))
+                && emittedSingleClusterL2.Any(e => e.Key == LodWorld.ChildKey(outerL1, 0, 1))
+                && emittedSingleClusterL2.Any(e => e.Key == LodWorld.ChildKey(outerL1, 1, 1)),
+            "all 3 surviving L0 siblings sitting over empty L2 cluster cells are preserved");
+        c.Eq(1, fbSingleC, "single-cluster L2 fallback is counted");
+
+        // 5e. Box-edge clipped L1 + sparse L2: L1 straddles the shadow box edge (some L0 children clipped
+        //     outside the box, one in-box L0 missing, another in-box L0 ready). L2 has clusters ONLY on a
+        //     clipped cell and the ready in-box L0 (none on the missing in-box L0) -> L2 must NOT fire
+        //     and must NOT discard the ready in-box L0 caster!
+        const double edgeCenterX = centerX + 40.0; // edgeMinBoxX % 128 = 72 > 64, so west L0 pair of edge L1 is strictly clipped
+        double edgeMinBoxX = edgeCenterX - reach, edgeMaxBoxX = edgeCenterX + reach;
+        var (edgeBaseEmitted, _, _) = RunSelectAllQuarters(fullResident.Contains, edgeCenterX, centerZ, quarterStandIns: true);
+        long edgeL1 = 0, edgeMissingL0 = 0, edgeReadyL0 = 0;
+        int edgeClippedDx = -1, edgeClippedDz = -1, edgeReadyDx = -1, edgeReadyDz = -1;
+        foreach (var (k, _) in edgeBaseEmitted)
+        {
+            if (LodWorld.KeyLevel(k) != 1) continue;
+            var inBox = new List<(long Key, int Dx, int Dz)>();
+            var outBox = new List<(int Dx, int Dz)>();
+            for (int dz = 0; dz < 2; dz++)
+            {
+                for (int dx = 0; dx < 2; dx++)
+                {
+                    long ch = LodWorld.ChildKey(k, dx, dz);
+                    double ox = LodWorld.KeySx(ch) * 64.0, oz = LodWorld.KeySz(ch) * 64.0;
+                    if (ox + 64.0 < edgeMinBoxX || ox > edgeMaxBoxX || oz + 64.0 < minBoxZ || oz > maxBoxZ)
+                        outBox.Add((dx, dz));
+                    else
+                        inBox.Add((ch, dx, dz));
+                }
+            }
+            if (outBox.Count >= 1 && inBox.Count >= 2)
+            {
+                edgeL1 = k;
+                edgeMissingL0 = inBox[0].Key;
+                edgeReadyL0 = inBox[1].Key;
+                edgeReadyDx = inBox[1].Dx;
+                edgeReadyDz = inBox[1].Dz;
+                edgeClippedDx = outBox[0].Dx;
+                edgeClippedDz = outBox[0].Dz;
+                break;
+            }
+        }
+        c.True(edgeL1 != 0, "setup: found an L1 straddling the shadow box edge with clipped and in-box L0 children");
+        long edgeL2 = LodWorld.ParentKey(edgeL1);
+        int edgeL1Qx = LodWorld.KeySx(edgeL1) & 1, edgeL1Qz = LodWorld.KeySz(edgeL1) & 1;
+        int edgeL2QuarterCells = LodShadowMapMath.QuarterClusterCellsMask(edgeL1Qx, edgeL1Qz);
+        int edgeL2SparseMask = (LodShadowMapMath.AllClusterCellsMask & ~edgeL2QuarterCells)
+            | (1 << ((edgeL1Qz * 2 + edgeClippedDz) * 4 + (edgeL1Qx * 2 + edgeClippedDx)))
+            | (1 << ((edgeL1Qz * 2 + edgeReadyDz) * 4 + (edgeL1Qx * 2 + edgeReadyDx)));
+        var edgeSet = new HashSet<long>(fullResident);
+        edgeSet.Remove(edgeL1);
+        edgeSet.Remove(edgeMissingL0);
+        var (emittedEdge, fbEdge, _) = RunSelect(
+            k => !edgeSet.Contains(k) ? 0 : (k == edgeL2 ? edgeL2SparseMask : LodShadowMapMath.AllClusterCellsMask),
+            edgeCenterX, centerZ, quarterStandIns: true);
+        c.True(!emittedEdge.Any(e => e.Key == edgeL2), "clipped out-of-box cells never trigger an L2 fallback that fills no in-box gap");
+        c.True(emittedEdge.Any(e => e.Key == edgeReadyL0), "ready in-box L0 caster at box edge is preserved");
+        c.Eq(0, fbEdge, "non-filling box-edge L2 is not counted as a fallback");
+
+        // 5f. Nested L1 partial fallback trimmed at L2: two L0s missing under a straddling L1 whose
+        //     clusters populate only one of those two quarters, while parent L2 is fully populated ->
+        //     L2 fills the quarter cleanly and trims out the nested L1 partial draw for exact 1x coverage.
+        long straddleL2 = LodWorld.ParentKey(straddlingParent);
+        int straddleL1Qx = LodWorld.KeySx(straddlingParent) & 1, straddleL1Qz = LodWorld.KeySz(straddlingParent) & 1;
+        long straddleMissA = LodWorld.ChildKey(straddlingParent, 0, 0);
+        long straddleMissB = LodWorld.ChildKey(straddlingParent, 1, 0);
+        var missingTwoStraddle = new HashSet<long>(fullResident);
+        missingTwoStraddle.Remove(straddleMissA);
+        missingTwoStraddle.Remove(straddleMissB);
+        int partialL1Mask = LodShadowMapMath.QuarterClusterCellsMask(0, 0); // populates ONLY missA's quarter, not missB's
+        var (emittedNestedTrim, _, _) = RunSelect(
+            k => !missingTwoStraddle.Contains(k) ? 0 : (k == straddlingParent ? partialL1Mask : LodShadowMapMath.AllClusterCellsMask),
+            centerX, centerZ, quarterStandIns: true);
+        var covNestedTrim = CountL0Coverage(emittedNestedTrim);
+        c.Eq(0, covNestedTrim.Values.Count(v => v != 1), "nested L1 partial fallback trimmed by full L2 quarter achieves exact 1x coverage");
+        c.True(!emittedNestedTrim.Any(e => e.Key == straddlingParent), "fully overlapped nested L1 partial draw is trimmed out by L2");
+        c.True(emittedNestedTrim.Any(e => e.Key == straddleL2 && e.Quarters == LodStandInPolicy.QuarterBit(straddleL1Qx, straddleL1Qz)),
+            "parent L2 draws the uncovered L1 quarter");
+
+        // 6. Empty ocean region: 0 draws and 0 partial fallbacks (no false fallback noise).
+        var (emittedEmpty, fbEmpty, _) = RunSelectAllQuarters(_ => false, centerX, centerZ, quarterStandIns: true);
+        c.Eq(0, emittedEmpty.Count, "empty ocean emits zero draws");
+        c.Eq(0, fbEmpty, "empty ocean records zero partial fallbacks");
+
+        // 7. Box crossing world coordinate zero (0, 0): clamps to unsigned coords >= 0 with zero invalid/wrapped keys.
+        var (originEmitted, _, _) = RunSelectAllQuarters(
+            k =>
+            {
+                int sx = LodWorld.KeySx(k), sz = LodWorld.KeySz(k);
+                return sx >= 0 && sz >= 0 && sx <= 100 && sz <= 100;
+            },
+            100.0, 100.0, quarterStandIns: true);
+        c.True(originEmitted.Count > 0 && originEmitted.All(e => LodWorld.KeySx(e.Key) >= 0 && LodWorld.KeySz(e.Key) >= 0),
+            "shadow box crossing world origin clamps cleanly to non-negative section coordinates");
+
+        // 8. Source pin: LodTerrainRenderer.LodShadowMap.cs gates SelectSections via opaque.Contains + builder.CanAddClusterMask + quarter masks.
+        string shadowMapCs = File.ReadAllText(Path.Combine(
+            GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render", "LodTerrainRenderer.LodShadowMap.cs"));
+        c.True(shadowMapCs.Contains("opaque.Contains(key)", StringComparison.Ordinal)
+                && shadowMapCs.Contains("builder.CanAddClusterMask(section)", StringComparison.Ordinal)
+                && shadowMapCs.Contains("LodShadowMapMath.SelectSections(", StringComparison.Ordinal)
+                && shadowMapCs.Contains("quarters: quarters", StringComparison.Ordinal),
+            "LodTerrainRenderer.LodShadowMap gates SelectSections through opaqueSections + CanAddClusterMask and forwards quarter masks");
+    }
+
+    struct TestShadowSink : LodShadowMapMath.IShadowSectionSink
+    {
+        readonly System.Func<long, int> availableCells;
+        internal readonly List<(long Key, int Quarters)> Emitted;
+        internal readonly Dictionary<long, int> Queries;
+
+        internal TestShadowSink(System.Func<long, int> availableCells)
+        {
+            this.availableCells = availableCells;
+            Emitted = new List<(long, int)>();
+            Queries = new Dictionary<long, int>();
+        }
+
+        public int AvailableCellsMask(long key)
+        {
+            Queries[key] = Queries.TryGetValue(key, out int prev) ? prev + 1 : 1;
+            return availableCells(key);
+        }
+
+        public bool Add(long key, int quarters)
+        {
+            Emitted.Add((key, quarters));
+            return true;
+        }
     }
 
     /// <summary>

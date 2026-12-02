@@ -37,9 +37,11 @@ public partial class LodTerrainRenderer
     /// </summary>
     internal sealed class SilhouetteFogTexturePool
     {
-        internal const int MaxSpares = 2;
+        internal const int MaxSpares = 4;
         internal const int BucketGranularity = 256;
         internal const long MinReuseAgeFrames = 4;
+        internal const long MinSpareBudgetBytes = 18L * 1024 * 1024;
+        internal const long MaxSpareBudgetBytes = 64L * 1024 * 1024;
 
         readonly List<SilhouetteFogTextureSlot> spares = new(MaxSpares + 1);
 
@@ -54,6 +56,9 @@ public partial class LodTerrainRenderer
                 return total;
             }
         }
+
+        internal static long SpareByteBudget(long liveBytes) =>
+            Math.Clamp(liveBytes * 2L, MinSpareBudgetBytes, MaxSpareBudgetBytes);
 
         internal static int BucketEdge(int size)
         {
@@ -98,15 +103,33 @@ public partial class LodTerrainRenderer
             return false;
         }
 
-        /// <summary>Returns a retired texture to the tail of the FIFO pool, evicting the oldest if full.</summary>
-        public void Return(SilhouetteFogTextureSlot slot, long retiredFrame, Action<int> deleteTexture)
+        /// <summary>
+        /// Returns a retired texture to the tail of the FIFO pool, bounding both spare count and
+        /// total spare bytes. Trims existing spares to <paramref name="maxSpareBytes"/> first and
+        /// rejects any single oversized retiree larger than the budget without evicting smaller spares.
+        /// </summary>
+        public void Return(
+            SilhouetteFogTextureSlot slot, long retiredFrame, Action<int> deleteTexture,
+            long maxSpareBytes = MaxSpareBudgetBytes)
         {
             if (!slot.IsValid) return;
             if (ContainsHandle(slot.Handle))
                 throw new InvalidOperationException(
                     $"seam-fog texture handle {slot.Handle} returned to pool while already pooled");
+            long capBytes = Math.Max(0L, maxSpareBytes);
+            TrimToBudget(capBytes, deleteTexture);
+            if (slot.Bytes > capBytes)
+            {
+                deleteTexture(slot.Handle);
+                return;
+            }
             spares.Add(slot with { RetiredFrame = retiredFrame });
-            while (spares.Count > MaxSpares)
+            TrimToBudget(capBytes, deleteTexture);
+        }
+
+        void TrimToBudget(long capBytes, Action<int> deleteTexture)
+        {
+            while (spares.Count > MaxSpares || (spares.Count > 0 && SpareBytes > capBytes))
             {
                 SilhouetteFogTextureSlot evicted = spares[0];
                 spares.RemoveAt(0);
@@ -810,10 +833,23 @@ public partial class LodTerrainRenderer
         finally { swapPart.Leave(); }
     }
 
+    long LiveSilhouetteFogTextureBytes()
+    {
+        long total = 0L;
+        if (silhouetteFogFieldTexture != 0)
+            total += (long)silhouetteFogFieldCapWidth * silhouetteFogFieldCapHeight * 8L;
+        if (silhouetteFogResidualTexture != 0)
+            total += (long)silhouetteFogResidualCapWidth * silhouetteFogResidualCapHeight * 8L;
+        return total;
+    }
+
     void RetireSilhouetteFogTexture(SilhouetteFogTextureSlot slot, bool allowPool)
     {
         if (!slot.IsValid) return;
-        if (allowPool) silhouetteFogTexturePool.Return(slot, frameCounter, GL.DeleteTexture);
+        if (allowPool)
+            silhouetteFogTexturePool.Return(
+                slot, frameCounter, GL.DeleteTexture,
+                SilhouetteFogTexturePool.SpareByteBudget(LiveSilhouetteFogTextureBytes()));
         else GL.DeleteTexture(slot.Handle);
     }
 
@@ -951,7 +987,10 @@ public partial class LodTerrainRenderer
     void RollbackSilhouetteFogTexture(SilhouetteFogTextureSlot slot, bool reused)
     {
         if (!slot.IsValid) return;
-        if (reused) silhouetteFogTexturePool.Return(slot, slot.RetiredFrame, GL.DeleteTexture);
+        if (reused)
+            silhouetteFogTexturePool.Return(
+                slot, slot.RetiredFrame, GL.DeleteTexture,
+                SilhouetteFogTexturePool.SpareByteBudget(LiveSilhouetteFogTextureBytes()));
         else GL.DeleteTexture(slot.Handle);
     }
 

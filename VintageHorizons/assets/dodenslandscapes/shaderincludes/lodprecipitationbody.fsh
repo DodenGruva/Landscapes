@@ -198,10 +198,22 @@ vec2 measureCloud(float from, float to, float rayY, float opacity, float base, f
 
 #if VH_CLOUDS_ONLY == 0
 // Integrate falling precipitation across [from, to] on a deterministic quadratic distance lattice
-// T(k) = 18*k + 0.65*k^2 (18.7 m near -> ~95 m at 3 km, covering 5 km in <= 76 steps).
-// Snapping to a fixed ray-distance lattice keeps samples identical across cloud or group splits.
-// The mipmapped 3D rainFoldNoise volume tiles every 512 blocks: R = multi-octave edge noise,
-// G = multi-octave rain curtain, B = fine vertical ribbons, A = 64-block billow noise.
+// T(k) = 10*k + 0.25*k^2 (10.25 m near -> ~50 m at 2.5 km, covering 5 km in 123 steps; the
+// 144-step cap covers >6.6 km including steep pitched rays). Shorter steps suppress concentric
+// spherical aliasing rings against the 4-block rainFoldNoise volume without screen-keyed dither
+// (G348), while snapping to a fixed ray-distance lattice keeps samples identical across cloud or
+// group splits. The mipmapped 3D rainFoldNoise volume tiles every 512 blocks: R = multi-octave
+// edge noise, G = multi-octave rain curtain, B = fine vertical ribbons, A = 64-block billow noise.
+float fallLatticeT(float k)
+{
+    return 10.0 * k + 0.25 * k * k;
+}
+
+float fallLatticeIndex(float t)
+{
+    return (-10.0 + sqrt(100.0 + max(0.0, t))) * 2.0;
+}
+
 void marchFallSpan(inout vec4 result, float from, float to, vec3 ray,
     vec2 invRainSpan, ivec2 cloudSize, inout GroundWalk ground, vec2 localInterval)
 {
@@ -214,12 +226,12 @@ void marchFallSpan(inout vec4 result, float from, float to, vec3 ray,
     {
         float spanEnd;
         if (!nextDistantPrecipitationSpan(ground, ray.xz, localInterval, to, spanFrom, spanEnd)) break;
-        float k = max(0.0, floor((-18.0 + sqrt(324.0 + 2.6 * spanFrom)) / 1.3));
-        float t0 = 18.0 * k + 0.65 * k * k;
-        for (int s = 0; s < 84 && t0 < spanEnd && result.a < 0.965; s++)
+        float k = max(0.0, floor(fallLatticeIndex(spanFrom)));
+        float t0 = fallLatticeT(k);
+        for (int s = 0; s < 144 && t0 < spanEnd && result.a < 0.965; s++)
         {
             float k1 = k + 1.0;
-            float t1 = 18.0 * k1 + 0.65 * k1 * k1;
+            float t1 = fallLatticeT(k1);
             float a = max(t0, spanFrom);
             float b = min(t1, spanEnd);
             k = k1;
@@ -333,7 +345,7 @@ void marchFallSpan(inout vec4 result, float from, float to, vec3 ray,
 
 #if USEOIT > 0 && VH_WEATHER_GROUPS > 0
 // Skip dry 8x8 cloud groups before marching falling precipitation. Snaps each wet group's
-// interval outward to the quadratic lattice T(k) = 18*k + 0.65*k^2 (clamped to [origFrom, to])
+// interval outward to the quadratic lattice T(k) = 10*k + 0.25*k^2 (clamped to [origFrom, to])
 // before merging contiguous/overlapping runs, so every lattice step straddling a wet/dry group
 // boundary keeps its exact original midpoint and dt without double-sampling. When deferEnd is
 // true, a trailing wet run reaching `to` is returned in outPendingFrom/outPendingTo so the
@@ -362,10 +374,10 @@ void marchFallGroups(inout vec4 result, float from, float to, vec3 ray,
                 && clipAxis(ray.y, -cameraY, cloudLevel + localBounds.z * cloudTileBlocks - cameraY, p0, p1);
             if (wet)
             {
-                float kLo = max(0.0, floor((-18.0 + sqrt(324.0 + 2.6 * p0)) / 1.3));
-                float kHi = max(0.0, ceil((-18.0 + sqrt(324.0 + 2.6 * p1)) / 1.3));
-                p0 = max(origFrom, 18.0 * kLo + 0.65 * kLo * kLo);
-                p1 = min(to, 18.0 * kHi + 0.65 * kHi * kHi);
+                float kLo = max(0.0, floor(fallLatticeIndex(p0)));
+                float kHi = max(0.0, ceil(fallLatticeIndex(p1)));
+                p0 = max(origFrom, fallLatticeT(kLo));
+                p1 = min(to, fallLatticeT(kHi));
                 if (wetFrom < 0.0) { wetFrom = p0; wetTo = p1; }
                 else if (p0 <= wetTo + 0.01) wetTo = max(wetTo, p1);
                 else
@@ -397,8 +409,8 @@ void marchFallGroups(inout vec4 result, float from, float to, vec3 ray,
         // Even when the pre-cloud tail is dry, carry the start of any lattice step straddling `to`
         // (cloudFrom) into pendingFrom..pendingTo so a wet cloud cell right after `cloudFrom`
         // keeps the exact original step midpoint and dt.
-        float kEnd = max(0.0, floor((-18.0 + sqrt(324.0 + 2.6 * to)) / 1.3));
-        float tEdge = max(origFrom, 18.0 * kEnd + 0.65 * kEnd * kEnd);
+        float kEnd = max(0.0, floor(fallLatticeIndex(to)));
+        float tEdge = max(origFrom, fallLatticeT(kEnd));
         if (tEdge < to - 0.01 && (wetTo < 0.0 || tEdge >= wetTo - 0.01))
         {
             outPendingFrom = tEdge;
@@ -616,8 +628,8 @@ void traceVolume(vec4 viewEnd)
                 {
                     if (pendingTo >= from - 0.01)
                     {
-                        float kHi = max(0.0, ceil((-18.0 + sqrt(324.0 + 2.6 * pendingTo)) / 1.3));
-                        float latticeEnd = min(fallTo, 18.0 * kHi + 0.65 * kHi * kHi);
+                        float kHi = max(0.0, ceil(fallLatticeIndex(pendingTo)));
+                        float latticeEnd = min(fallTo, fallLatticeT(kHi));
                         if (latticeEnd >= emptyRunEnd && emptyRunEnd < fallTo)
                         {
                             // Short empty corner clip inside one lattice step: keep pendingFrom open
@@ -644,8 +656,8 @@ void traceVolume(vec4 viewEnd)
                     {
                         // Stop at the start of the lattice step straddling emptyRunEnd so real cells
                         // in [tEdge, emptyRunEnd] supply exact per-cell cloud.b clipping before wet cells.
-                        float kLo = max(0.0, floor((-18.0 + sqrt(324.0 + 2.6 * emptyRunEnd)) / 1.3));
-                        float tEdge = max(max(from, fallFrom), 18.0 * kLo + 0.65 * kLo * kLo);
+                        float kLo = max(0.0, floor(fallLatticeIndex(emptyRunEnd)));
+                        float tEdge = max(max(from, fallFrom), fallLatticeT(kLo));
                         if (tEdge < emptyRunEnd)
                         {
                             jumpTarget = tEdge;

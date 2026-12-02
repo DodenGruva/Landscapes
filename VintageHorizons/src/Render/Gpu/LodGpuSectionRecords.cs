@@ -419,6 +419,42 @@ internal sealed class LodGpuIndirectBuilder
     public void AddMissing() => MissingSections++;
 
     /// <summary>
+    /// Side-effect-free readiness check matching <see cref="Add"/>: returns true only when the
+    /// mirrored section holds live geometry for this builder's layout (without incrementing
+    /// <see cref="CandidatesDropped"/>).
+    /// </summary>
+    public bool CanAdd(in LodGpuGeometryMirror.MirroredSection section)
+    {
+        bool geometryReady = Clustered
+            ? section.ClusteredPackedQuads.IsLive && section.PackedClusters.Length > 0
+            : Packed
+            ? section.PackedQuadCount > 0 && section.PackedQuads.IsLive
+            : section.IndexCount > 0 && section.Indices.IsLive && section.Vertices.IsLive;
+        if (!geometryReady) return false;
+        if (Clustered)
+        {
+            foreach (LodPackedCluster cluster in section.PackedClusters)
+                if (!cluster.HasGeometry) return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Returns the 16-bit 4x4 cluster-cell occupancy mask (<c>1 &lt;&lt; cluster.Cell</c>) for a
+    /// ready section, or <c>0</c> if <see cref="CanAdd"/> is false. Non-clustered builders return
+    /// <c>0xFFFF</c> when ready because whole-section streams cover all 16 sub-cells.
+    /// </summary>
+    public int CanAddClusterMask(in LodGpuGeometryMirror.MirroredSection section)
+    {
+        if (!CanAdd(section)) return 0;
+        if (!Clustered) return 0xFFFF;
+        int mask = 0;
+        foreach (LodPackedCluster cluster in section.PackedClusters)
+            if ((uint)cluster.Cell < 16u) mask |= 1 << cluster.Cell;
+        return mask;
+    }
+
+    /// <summary>
     /// Adds one CPU-approved candidate, in the traversal's own front-to-back order.
     /// A section with no geometry is dropped rather than turned into an empty command.
     ///
@@ -439,12 +475,7 @@ internal sealed class LodGpuIndirectBuilder
         LodGpuBatchKind batchKind = LodGpuBatchKind.Cutout)
     {
         LodGpuBatchKind kind = pureSolid ? LodGpuBatchKind.PureSolid : batchKind;
-        bool geometryReady = Clustered
-            ? section.ClusteredPackedQuads.IsLive && section.PackedClusters.Length > 0
-            : Packed
-            ? section.PackedQuadCount > 0 && section.PackedQuads.IsLive
-            : section.IndexCount > 0 && section.Indices.IsLive && section.Vertices.IsLive;
-        if (!geometryReady)
+        if (!CanAdd(section))
         {
             CandidatesDropped++;
             return false;
@@ -454,14 +485,7 @@ internal sealed class LodGpuIndirectBuilder
         {
             bool anySelected = false;
             foreach (LodPackedCluster cluster in section.PackedClusters)
-            {
-                if (!cluster.HasGeometry)
-                {
-                    CandidatesDropped++;
-                    return false;
-                }
                 anySelected |= LodStandInPolicy.DrawsCluster(quarters, cluster.Cell);
-            }
             if (!anySelected)
             {
                 AddedSections++;

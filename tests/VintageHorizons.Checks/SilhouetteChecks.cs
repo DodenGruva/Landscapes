@@ -3026,18 +3026,22 @@ public static class SilhouetteChecks
         var slot1 = new LodTerrainRenderer.SilhouetteFogTextureSlot(101, 512, 512);
         var slot2 = new LodTerrainRenderer.SilhouetteFogTextureSlot(102, 512, 512);
         var slot3 = new LodTerrainRenderer.SilhouetteFogTextureSlot(103, 512, 512);
+        var slot4 = new LodTerrainRenderer.SilhouetteFogTextureSlot(104, 512, 512);
+        var slot5 = new LodTerrainRenderer.SilhouetteFogTextureSlot(105, 512, 512);
         pool.Return(slot1, retiredFrame: 10, deleted.Add);
         pool.Return(slot2, retiredFrame: 11, deleted.Add);
-        c.Eq(2, pool.SpareCount, "pool holds up to 2 spares");
-        c.Eq(0, deleted.Count, "no deletion while within 2-slot cap");
+        pool.Return(slot3, retiredFrame: 12, deleted.Add);
+        pool.Return(slot4, retiredFrame: 13, deleted.Add);
+        c.Eq(4, pool.SpareCount, "pool holds up to 4 spares within byte budget");
+        c.Eq(0, deleted.Count, "no deletion while within 4-slot cap and byte cap");
         bool threwDuplicate = false;
-        try { pool.Return(slot1, retiredFrame: 12, deleted.Add); }
+        try { pool.Return(slot1, retiredFrame: 14, deleted.Add); }
         catch (InvalidOperationException) { threwDuplicate = true; }
         c.True(threwDuplicate, "returning an already-pooled handle throws instead of creating double ownership");
 
-        // Returning a 3rd spare evicts the oldest (slot1 = 101) in FIFO order.
-        pool.Return(slot3, retiredFrame: 12, deleted.Add);
-        c.Eq(1, deleted.Count, "3rd spare evicts oldest");
+        // Returning a 5th spare evicts the oldest (slot1 = 101) in FIFO order.
+        pool.Return(slot5, retiredFrame: 14, deleted.Add);
+        c.Eq(1, deleted.Count, "5th spare evicts oldest");
         c.Eq(101, deleted[0], "oldest handle (101) is evicted first");
         c.False(pool.TryTakeMatching(400, 400, currentFrame: 14, out _),
             "recently retired spares (< 4 frames old) are skipped to avoid GPU pipeline sync stalls");
@@ -3047,8 +3051,63 @@ public static class SilhouetteChecks
         pool.Clear(deleted.Add);
         c.Eq(0, pool.SpareCount, "Clear empties pool");
         c.Eq(0L, pool.SpareBytes, "Clear releases all spare bytes");
-        c.Eq(2, deleted.Count, "Clear deletes remaining spare handle (103)");
-        c.Eq(103, deleted[1], "Clear deleted handle 103");
+        c.Eq(4, deleted.Count, "Clear deletes remaining 3 spare handles (103, 104, 105)");
+
+        // 0.5.4-dev.18: paired 768x768 publishes at 2-frame cadence (frames 0, 2, 4, 6, ...) must
+        // reach steady-state 0 allocations after warm-up (6 textures total = 2 live + 4 spares = 27 MiB).
+        var cadencePool = new LodTerrainRenderer.SilhouetteFogTexturePool();
+        var cadenceDeleted = new List<int>();
+        int nextHandle = 200;
+        var liveMain = new LodTerrainRenderer.SilhouetteFogTextureSlot(nextHandle++, 768, 768);
+        var liveRes = new LodTerrainRenderer.SilhouetteFogTextureSlot(nextHandle++, 768, 768);
+        int allocsAfterWarmup = 0;
+        for (int step = 1; step <= 10; step++)
+        {
+            long frame = step * 2L; // 2-frame stagger (publish -> 1 wait frame -> publish)
+            if (!cadencePool.TryTakeMatching(570, 710, frame, out var newMain))
+            {
+                newMain = new LodTerrainRenderer.SilhouetteFogTextureSlot(nextHandle++, 768, 768);
+                if (step >= 3) allocsAfterWarmup++;
+            }
+            if (!cadencePool.TryTakeMatching(570, 710, frame, out var newRes))
+            {
+                newRes = new LodTerrainRenderer.SilhouetteFogTextureSlot(nextHandle++, 768, 768);
+                if (step >= 3) allocsAfterWarmup++;
+            }
+            long budget = LodTerrainRenderer.SilhouetteFogTexturePool.SpareByteBudget(newMain.Bytes + newRes.Bytes);
+            cadencePool.Return(liveMain, frame, cadenceDeleted.Add, budget);
+            cadencePool.Return(liveRes, frame, cadenceDeleted.Add, budget);
+            liveMain = newMain;
+            liveRes = newRes;
+        }
+        c.Eq(0, allocsAfterWarmup, "paired 768x768 publishes at 2-frame cadence hit 0 allocations after warm-up");
+        c.Eq(0, cadenceDeleted.Count, "paired 768x768 publishes at 2-frame cadence trigger 0 evictions");
+        c.True(cadencePool.SpareBytes <= 18L * 1024 * 1024, "768x768 spare bytes stay within 18 MiB budget");
+
+        // Oversized retiree trap (ChatGPT R2): when live budget shrinks to 18 MiB, returning a 32 MiB
+        // 2048x2048 retiree must delete the oversized retiree directly without evicting useful smaller spares.
+        var budgetPool = new LodTerrainRenderer.SilhouetteFogTexturePool();
+        var budgetDeleted = new List<int>();
+        budgetPool.Return(new LodTerrainRenderer.SilhouetteFogTextureSlot(301, 768, 768), 10, budgetDeleted.Add, 18L * 1024 * 1024);
+        budgetPool.Return(new LodTerrainRenderer.SilhouetteFogTextureSlot(302, 768, 768), 11, budgetDeleted.Add, 18L * 1024 * 1024);
+        var huge = new LodTerrainRenderer.SilhouetteFogTextureSlot(399, 2048, 2048); // 32 MiB > 18 MiB budget
+        budgetPool.Return(huge, 12, budgetDeleted.Add, 18L * 1024 * 1024);
+        c.Eq(1, budgetDeleted.Count, "oversized retiree is deleted directly");
+        c.Eq(399, budgetDeleted[0], "deleted handle is the oversized retiree (399), not smaller spares");
+        c.Eq(2, budgetPool.SpareCount, "existing useful 768x768 spares survive oversized retiree rejection");
+
+        // At 2048x2048 (32 MiB each), SpareByteBudget caps idle spares at 64 MiB (max 2 spares, not 128 MiB).
+        long cap2048 = LodTerrainRenderer.SilhouetteFogTexturePool.SpareByteBudget(64L * 1024 * 1024);
+        c.Eq(64L * 1024 * 1024, cap2048, "2048x2048 spare budget clamps at 64 MiB");
+        var largePool = new LodTerrainRenderer.SilhouetteFogTexturePool();
+        var largeDeleted = new List<int>();
+        largePool.Return(new LodTerrainRenderer.SilhouetteFogTextureSlot(401, 2048, 2048), 1, largeDeleted.Add, cap2048);
+        largePool.Return(new LodTerrainRenderer.SilhouetteFogTextureSlot(402, 2048, 2048), 2, largeDeleted.Add, cap2048);
+        largePool.Return(new LodTerrainRenderer.SilhouetteFogTextureSlot(403, 2048, 2048), 3, largeDeleted.Add, cap2048);
+        c.Eq(2, largePool.SpareCount, "2048x2048 pool evicts down to 2 spares (64 MiB) under byte cap");
+        c.Eq(64L * 1024 * 1024, largePool.SpareBytes, "2048x2048 spare bytes never exceed 64 MiB cap");
+        c.Eq(1, largeDeleted.Count, "3rd 2048x2048 spare evicts oldest (401)");
+        c.Eq(401, largeDeleted[0], "evicted 2048x2048 spare is oldest handle");
 
         // ChatGPT R3 Blocker #2: cancellation inside BuildResidual must return its rented array to HalfPool.
         var mask = new LodSilhouetteSeamMask();

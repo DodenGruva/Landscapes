@@ -80,6 +80,11 @@ public static class PackedClusterChecks
             "a stand-in for a quarter with no ground in it is still recorded");
         c.Eq(0, empty.CommandCount, "with nothing to draw");
         c.Eq(0, empty.CandidatesDropped, "and is not counted as refused");
+        int cornerMask = empty.CanAddClusterMask(cornerSection);
+        c.True((cornerMask & VintageHorizons.Render.LodShadowMapMath.QuarterClusterCellsMask(0, 0)) != 0,
+            "CanAddClusterMask reports populated NW cluster cells");
+        c.Eq(0, cornerMask & VintageHorizons.Render.LodShadowMapMath.QuarterClusterCellsMask(1, 1),
+            "CanAddClusterMask reports zero clusters in empty SE quarter");
     }
 
     /// <summary>Ground in the north-west quarter only.</summary>

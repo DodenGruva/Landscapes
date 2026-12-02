@@ -692,7 +692,9 @@ public partial class LodTerrainRenderer : IRenderer
         : $"terrain shadows {TerrainShadowStrength * 100f:0}% from {shadowHeights.StampCount} terrain pieces"
             + (SmallShadowShare > 0f
                 ? (LodShadowMapReady
-                    ? $", 3D map {SmallShadowShare * 100f:0}% ({LodShadowMapLastSections} sections, {LodShadowMapBuilds} builds)"
+                    ? $", 3D map {SmallShadowShare * 100f:0}% ({LodShadowMapLastSections} sections"
+                        + (LodShadowMapLastFallbacks > 0 ? $", {LodShadowMapLastFallbacks} fallbacks" : "")
+                        + $", {LodShadowMapBuilds} builds)"
                     : $", small ones {SmallShadowShare * 100f:0}% from {fineShadowHeights.StampCount} level-0 pieces")
                 : ", small ones off")
             + (HorizonShadowMapReady ? $", horizon map ({HorizonShadowMapBuilds} builds)" : "")
