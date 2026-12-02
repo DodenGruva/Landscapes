@@ -153,7 +153,7 @@
                 vhHorizonUsed = true;
                 vec2 vhHorizonRg = texture(vhHorizonShadowMap, (worldPos.xz + vhShadowWrap) / vhShadowSpan).rg * 4096.0;
                 float vhHorizonFarShadow = clamp((vhHorizonRg.x - (yLevel + 1.0)) / 4.0, 0.0, 1.0);
-                vhHorizonFullShadow = clamp((vhHorizonRg.y - (yLevel + 1.0)) / 4.0, 0.0, 1.0);
+                vhHorizonFullShadow = clamp((vhHorizonRg.y - (yLevel + 0.5)) / 3.0, 0.0, 1.0);
                 if (vhUse3dMap)
                 {
                     float vhNearOccluderBox = length(worldPos.xz + vhSunDir * 48.0 + vhLodShadowOffset.xz);
@@ -218,11 +218,6 @@
                             texture(vhLodShadowMap, vec3(vhLs.xy + vec2(-0.25,  0.75) * vhTexel, vhZ)));
                     }
                     vhShadow3d = (1.0 - vhLit) * smoothstep(0.03, 0.08, vhSun.y) * vhSmallShadowShare;
-                    if (!vhHorizonUsed)
-                    {
-                        float vhMapWeight = 1.0 - smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, vhBoxDist);
-                        vhShadowed = max(vhShadowed, vhShadow3d * vhMapWeight);
-                    }
                 }
             }
             else if (!vhUse3dMap && vhSmallShadowShare > vhShadowed && vhFromCamera < vhFineShadowReach)
@@ -243,9 +238,28 @@
                 vhShadowed = max(vhShadowed, vhSmall * vhSmallShadowShare
                     * (1.0 - smoothstep(0.85 * vhFineShadowReach, vhFineShadowReach, vhFromCamera)));
             }
+            // Beyond the 3D shadow map (400..480 blocks), opaque solid vertical walls turned away
+            // from the sun are physically self-shadowed by their own block even right below a
+            // mountain summit where no higher terrain lies behind the crest (0.5.4-dev.19).
+            // Scaled identically to vhShadow3d (sun fade * small-shadow share) and combined only at
+            // the far endpoint of the 3D fade band so near PCF (< 400 m), midpoint blending (440 m),
+            // dawn/dusk transitions, and Small-Shadows-off rendering stay seamless.
+            float vhWallShadow = 0.0;
+#ifdef VH_PACKED
+            if (!translucent && band != 1 && vhFaceAxis < 4 && abs(normal.y) < 0.5)
+            {
+                vhWallShadow = smoothstep(0.0, 0.05, -dot(normal, vhSun))
+                    * smoothstep(0.03, 0.08, vhSun.y) * vhSmallShadowShare;
+            }
+#endif
             if (vhHorizonUsed && vhUse3dMap)
             {
-                vhShadowed = mix(max(vhShadowed, vhShadow3d), vhHorizonFullShadow, vhHorizonBoxFade);
+                vhShadowed = mix(max(vhShadowed, vhShadow3d), max(vhHorizonFullShadow, vhWallShadow), vhHorizonBoxFade);
+            }
+            else if (vhUse3dMap)
+            {
+                float vhWallFade = smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, vhBoxDist);
+                vhShadowed = max(vhShadowed, mix(vhShadow3d, vhWallShadow, vhWallFade));
             }
             vhHillDark = vhDirectShadow * vhShadowed * vhShadowFade;
         }

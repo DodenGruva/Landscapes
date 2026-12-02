@@ -1310,7 +1310,8 @@ void main()
         assert abs(shade - expected) < 1e-5, (name, shade, expected)
         report[name] = shade
 
-    # Dual-channel RG16 horizon shadow map + real 3D depth-compare handoff on cached terrain (0.5.4-dev.15).
+    # Dual-channel RG16 horizon shadow map + real 3D depth-compare handoff on cached terrain (0.5.4-dev.15,
+    # refined dev.19: unbiased G crest ceiling + packed vertical-wall self-shadow at the 3D far endpoint).
     gl.uniform(program, 'facingShade', 1.0)
     gl.uniform(program, 'vhSmallShadowShare', 1.0)
     gl.uniform(program, 'vhLodShadowMapReady', 1, integer=True)
@@ -1329,6 +1330,9 @@ void main()
         ('horizon_occluder_edge_440_uses_G', (440., 0., 0.), 80., 160., 0.9, 1.0),
         # Beyond 480m: full G shadow even with lit 3D map (3D lookup skipped).
         ('horizon_beyond_480_uses_G', (-520., 0., 0.), 80., 160., 0.9, 1.0),
+        # dev.19 unsaturated G ramp (+0.5 / 3.0) at yLevel=100: ceil=102.0 -> 0.5; ceil=100.5 -> 0.0.
+        ('horizon_g_ramp_midpoint', (-520., 0., 0.), 80., 102.0, 0.9, 0.5),
+        ('horizon_g_ramp_threshold_zero', (-520., 0., 0.), 80., 100.5, 0.9, 0.0),
     ):
         gl.uniform(program, 'testWorldPos', world_pos)
         shade = gl.render_target(program, 1, 1, [
@@ -1342,6 +1346,190 @@ void main()
         expected = 1.0 - 0.60 * expected_shadowed
         assert abs(shade - expected) < 2e-3, (name, shade, expected)
         report[name] = shade
+
+    # 0.5.4-dev.19: Real lodhorizonshadow.fsh bake verification (unbiased G, bit-identical R +4/384 cutoff, G >= R).
+    bake_prog = gl.program((shaders / 'lodhorizonshadow.vsh').read_text(),
+                           (shaders / 'lodhorizonshadow.fsh').read_text())
+    gl.fn('UseProgram', None, C.c_uint)(bake_prog)
+    # Place a single tall spire at cell (512, 512) (h = 400) and a far spire at cell (614, 512) (dx = 102 cells = 816 blocks, h = 400)
+    # on a flat h = 100 plain, with sunDir = (+1, 0), sunRise = 0.47 (climbFull at t=816 is 383.52 <= 384, climbFar is 385.4 > 384!).
+    # gl.texture uploads GL_RGBA/GL_FLOAT into GL_R16, so pack 4 floats per texel.
+    hf_data = [100.0 / 4096.0, 0.0, 0.0, 0.0] * (1024 * 1024)
+    hf_data[(512 * 1024 + 512) * 4] = 400.0 / 4096.0
+    hf_data[(512 * 1024 + 614) * 4] = 400.0 / 4096.0
+    for k, v in {'vhSunDir': (1.0, 0.0), 'vhSunRise': 0.47, 'vhWrapUv': (0.5, 0.5),
+                 'vhSpanBlocks': 8192.0, 'vhReachBlocks': 3568.0}.items():
+        gl.uniform(bake_prog, k, v)
+    _, _, baked = gl.render_target(bake_prog, 1024, 1024, [
+        ('vhHeightField', 1024, 1024, hf_data, None, 0x822A),
+    ], output_format=0x822C)
+    def baked_rg(cx, cz):
+        off = (cz * 1024 + cx) * 4
+        return baked[off] * 4096.0, baked[off + 1] * 4096.0
+    # 1 cell (t=8) west of spire at (512,512) -> cell (511,512): G = 400 - 0.47*8 = 396.24 (unbiased!), R comes from flat plain/far spire.
+    r_crest, g_crest = baked_rg(511, 512)
+    assert abs(g_crest - (400.0 - 0.47 * 8.0)) < 0.2, ('bake_crest_G', g_crest)
+    assert g_crest >= r_crest - 1e-3, ('bake_G_ge_R_crest', r_crest, g_crest)
+    # Zero-floor plain with ONLY the t=816 spire: climbFull=383.52<=384 gives G=16.48, climbFar=385.4>384 gives R=0!
+    hf_far = [0.0] * (1024 * 1024 * 4)
+    hf_far[(512 * 1024 + 614) * 4] = 400.0 / 4096.0
+    _, _, baked_far = gl.render_target(bake_prog, 1024, 1024, [
+        ('vhHeightField', 1024, 1024, hf_far, None, 0x822A),
+    ], output_format=0x822C)
+    off_512 = (512 * 1024 + 512) * 4
+    r_cut, g_cut = baked_far[off_512] * 4096.0, baked_far[off_512 + 1] * 4096.0
+    assert r_cut < 0.05, ('bake_R_cutoff_384_preserved', r_cut)
+    assert abs(g_cut - (400.0 - 0.47 * 816.0)) < 0.25, ('bake_G_816_kept', g_cut)
+    assert g_cut >= r_cut, ('bake_G_ge_R_cutoff', r_cut, g_cut)
+    # Flat plain (h=100 everywhere) + 0.5-block slab step at (513,512) (h=100.5) at low sun (rise=0.01): G <= 100.5 - 0.08 = 100.42 < 100.5 -> zero FP!
+    hf_slab = [100.0 / 4096.0, 0.0, 0.0, 0.0] * (1024 * 1024)
+    hf_slab[(512 * 1024 + 513) * 4] = 100.5 / 4096.0
+    gl.uniform(bake_prog, 'vhSunRise', 0.01)
+    _, _, baked_slab = gl.render_target(bake_prog, 1024, 1024, [
+        ('vhHeightField', 1024, 1024, hf_slab, None, 0x822A),
+    ], output_format=0x822C)
+    g_slab = baked_slab[off_512 + 1] * 4096.0
+    assert g_slab < 100.5, ('bake_slab_no_self_shadow', g_slab)
+    report['bake_crest_G'] = g_crest
+    report['bake_R_cutoff'] = r_cut
+    report['bake_G_cutoff'] = g_cut
+
+    # 0.5.4-dev.19: Packed, VH_PURE_SOLID, and Expanded wall self-shadow checks across all 4 readiness combos,
+    # snapped vhLodShadowOffset, 440m no-dip, fractional share, dawn, grazing wall, roofs/undersides/foliage/water.
+    def build_wall_program(defines):
+        return gl.program(vertex, '\n'.join(['#version 330 core', *defines, ray, *uniforms, '''
+uniform vec3 testWorldPos;
+uniform vec3 testNormal;
+uniform vec3 testSunPos;
+uniform float testYLevel;
+uniform int testFaceAxis;
+uniform int testBand;
+out vec4 color;
+void main()
+{
+    vec3 worldPos = testWorldPos;
+    vec3 sunPosition = testSunPos;
+    vec3 normal = testNormal;
+    float yLevel = testYLevel, dayLight = 1.0, bandWeight = 0.0, vhSteady = 1.0;
+    float vhHorizDist = length(worldPos.xz);
+    float vhFaceFactor = 1.0;
+    int vhFaceAxis = testFaceAxis;
+    int band = testBand;
+#ifdef VH_PACKED
+    const bool translucent = false;
+#else
+    bool translucent = (band == 1 || band == 2);
+#endif
+    float shade = 1.0;
+''', shade_body, '    color = vec4(shade);\n}']))
+
+    prog_packed = build_wall_program(['#define VH_PACKED'])
+    prog_pure = build_wall_program(['#define VH_PACKED', '#define VH_PURE_SOLID'])
+    prog_expanded = build_wall_program([])
+
+    def eval_wall(prog, world_pos=(-520., 0., 0.), offset=(0., 0., 0.), normal=(-1., 0., 0.),
+                  sun=(0.6, 0.8, 0.0), y_level=100.0, face_axis=2, band=0, share=1.0,
+                  map3d=1, horizon=1, r_ceil=0., g_ceil=0., coarse_h=0., lod_depth=0.9,
+                  baked_horizon=None, shadow_wrap=(4096., 4096.)):
+        gl.fn('UseProgram', None, C.c_uint)(prog)
+        for k, v in {'testWorldPos': world_pos, 'testNormal': normal, 'testSunPos': sun, 'testYLevel': y_level,
+                     'vhCloudOrigin': (-500., -500.), 'vhCloudTileSize': 50., 'vhCloudLevel': 250.,
+                     'vhShadowWrap': shadow_wrap, 'vhShadowSpan': 8192., 'vhShadowReach': 4096.,
+                     'vhFineShadowWrap': (1024., 1024.), 'vhFineShadowSpan': 2048., 'vhFineShadowReach': 1024.,
+                     'vhCloudShadowDepth': 0.0, 'vhTerrainShadowStrength': 0.60, 'vhSmallShadowShare': share,
+                     'vhLodShadowOffset': offset, 'vhLodShadowFade': (400., 480.),
+                     'vhLodShadowMatrix': [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.5, 0.5, 0.5, 1.]}.items():
+            gl.uniform(prog, k, v)
+        for k, v in {'vhCloudShadowEnabled': 0, 'vhCloudShadowBoundsReady': 0, 'vhCloudWidth': 20,
+                     'vhLodShadowMapReady': map3d, 'vhHorizonShadowReady': horizon,
+                     'testFaceAxis': face_axis, 'testBand': band}.items():
+            gl.uniform(prog, k, v, integer=True)
+        hor_tex = (('vhHorizonShadowMap', 1024, 1024, baked_horizon, None, 0x822C) if baked_horizon is not None
+                   else ('vhHorizonShadowMap', 2, 2, [r_ceil / 4096., g_ceil / 4096., 0., 0.] * 4, None, 0x822C))
+        return gl.render_target(prog, 1, 1, [
+            ('vhCloudMap', 20, 20, [0., 0., 0., 1.] * 400),
+            ('vhCloudShadowBounds', 1, 1, [0., 1., 0., 0.]),
+            ('vhShadowHeights', 1, 1, [coarse_h / 4096., 0., 0., 0.], None, 0x822A),
+            ('vhFineShadowHeights', 1, 1, [0., 0., 0., 0.], None, 0x822A),
+            hor_tex,
+            ('vhLodShadowMap', 2, 2, [lod_depth] * 4, None, 0x81A6),
+        ])[2][0]
+
+    def assert_wall(name, got, expected_shadowed):
+        expected = 1.0 - 0.60 * expected_shadowed
+        assert abs(got - expected) < 2e-3, (name, got, expected)
+        report[name] = got
+
+    # Packed back-facing vertical wall (normal=-X, sun=+X) across 350 / 440 / 480 / 520m with G=0:
+    assert_wall('packed_wall_350_lit_3d_untouched', eval_wall(prog_packed, world_pos=(-350., 0., 0.), lod_depth=0.9), 0.0)
+    assert_wall('packed_wall_440_blocked_3d_no_dip', eval_wall(prog_packed, world_pos=(-440., 0., 0.), lod_depth=0.2), 1.0)
+    assert_wall('packed_wall_480_snapped_edge', eval_wall(prog_packed, world_pos=(-460., 0., 0.), offset=(-20., 0., 0.), lod_depth=0.9), 1.0)
+    assert_wall('packed_wall_470_snapped_inside', eval_wall(prog_packed, world_pos=(-490., 0., 0.), offset=(20., 0., 0.), lod_depth=0.9), 0.875 * 0.875 * (3.0 - 2.0 * 0.875))
+    assert_wall('packed_wall_520_far_shadowed', eval_wall(prog_packed, world_pos=(-520., 0., 0.), lod_depth=0.9), 1.0)
+    # VH_PURE_SOLID hardcodes vhFaceAxis=1 even on walls; abs(normal.y) < 0.5 catches walls while sparing horizontal tops.
+    assert_wall('pure_solid_wall_520_shadowed', eval_wall(prog_pure, world_pos=(-520., 0., 0.), face_axis=1), 1.0)
+    assert_wall('pure_solid_top_520_unshadowed', eval_wall(prog_pure, world_pos=(-520., 0., 0.), face_axis=1, normal=(0., 1., 0.)), 0.0)
+    # Expanded geometry control: no wall term applied.
+    assert_wall('expanded_wall_520_control', eval_wall(prog_expanded, world_pos=(-520., 0., 0.), face_axis=0), 0.0)
+    # Fractional SmallShadowShare=0.5: flat 0.5 across 440m in daylight, and 0.25 at sun.y=0.055 (smoothstep(0.03,0.08,0.055)=0.5).
+    assert_wall('packed_wall_share05_440_day', eval_wall(prog_packed, world_pos=(-440., 0., 0.), share=0.5, lod_depth=0.2), 0.5)
+    assert_wall('packed_wall_share05_520_day', eval_wall(prog_packed, world_pos=(-520., 0., 0.), share=0.5, lod_depth=0.9), 0.5)
+    assert_wall('packed_wall_share05_440_dawn', eval_wall(prog_packed, world_pos=(-440., 0., 0.), share=0.5, sun=(0.998486, 0.055, 0.0), lod_depth=0.2), 0.25)
+    assert_wall('packed_wall_share05_520_dawn', eval_wall(prog_packed, world_pos=(-520., 0., 0.), share=0.5, sun=(0.998486, 0.055, 0.0), lod_depth=0.9), 0.25)
+    # Dawn below 3D cutoff (sun.y=0.02 -> smoothstep=0): wall term stays 0.
+    assert_wall('packed_wall_dawn_below_cutoff', eval_wall(prog_packed, world_pos=(-520., 0., 0.), sun=(0.9998, 0.02, 0.0)), 0.0)
+    # Grazing cardinal wall (dot(normal, sun)==0), sun-facing wall, roof/top, underside, foliage, water: all 0.
+    assert_wall('packed_wall_grazing_zero', eval_wall(prog_packed, world_pos=(-520., 0., 0.), normal=(0., 0., 1.)), 0.0)
+    assert_wall('packed_wall_sunfacing_zero', eval_wall(prog_packed, world_pos=(-520., 0., 0.), normal=(1., 0., 0.)), 0.0)
+    assert_wall('packed_top_roof_zero', eval_wall(prog_packed, world_pos=(-520., 0., 0.), normal=(0., 1., 0.), face_axis=1), 0.0)
+    assert_wall('packed_underside_zero', eval_wall(prog_packed, world_pos=(-520., 0., 0.), normal=(0., -1., 0.), face_axis=1), 0.0)
+    assert_wall('packed_foliage_zero', eval_wall(prog_packed, world_pos=(-520., 0., 0.), face_axis=5), 0.0)
+    assert_wall('packed_water_zero', eval_wall(prog_packed, world_pos=(-520., 0., 0.), band=1), 0.0)
+    # All 4 readiness combos:
+    # (horizon=0, map3d=1) 12-step fallback + 3D map: 440m blocked stays 1.0, 520m shadows wall, and fractional share=0.75 with coarse=0.75 never exceeds coarse.
+    assert_wall('fallback_3d_440_no_dip', eval_wall(prog_packed, world_pos=(-440., 0., 0.), horizon=0, map3d=1, lod_depth=0.2), 1.0)
+    assert_wall('fallback_3d_520_wall', eval_wall(prog_packed, world_pos=(-520., 0., 0.), horizon=0, map3d=1, lod_depth=0.9), 1.0)
+    assert_wall('fallback_3d_share075_anti_sun_blend', eval_wall(prog_packed, world_pos=(-440., 0., 0.), horizon=0, map3d=1, share=0.75, coarse_h=500., lod_depth=0.2), 0.75)
+    assert_wall('fallback_3d_share075_coarse_wins', eval_wall(prog_packed, world_pos=(440., 0., 0.), horizon=0, map3d=1, share=0.75, coarse_h=500., lod_depth=0.2), 1.0)
+    # (horizon=1, map3d=0) and (horizon=0, map3d=0): 3D map off -> NO wall term at 520m!
+    assert_wall('horizon_only_3d_off_no_wall_ring', eval_wall(prog_packed, world_pos=(-520., 0., 0.), horizon=1, map3d=0), 0.0)
+    assert_wall('fallback_only_3d_off_no_wall_ring', eval_wall(prog_packed, world_pos=(-520., 0., 0.), horizon=0, map3d=0), 0.0)
+
+    # End-to-end RG16 bake -> packed receiver stepped-ridge fixture across 350 / 440 / 520m (sunRise=0.75, sun=(0.8,0.6,0)):
+    # Summit cell (512,512) y=200; downwind slope cell (511,512) y=188 (G=200-6=194); isolated 4-block step at (550,512) y=104 -> (549,512) y=100 (G=98).
+    hf_ridge = [100.0 / 4096.0, 0.0, 0.0, 0.0] * (1024 * 1024)
+    hf_ridge[(512 * 1024 + 512) * 4] = 200.0 / 4096.0
+    hf_ridge[(512 * 1024 + 511) * 4] = 188.0 / 4096.0
+    hf_ridge[(512 * 1024 + 550) * 4] = 104.0 / 4096.0
+    gl.fn('UseProgram', None, C.c_uint)(bake_prog)
+    gl.uniform(bake_prog, 'vhSunDir', (1.0, 0.0))
+    gl.uniform(bake_prog, 'vhSunRise', 0.75)
+    _, _, baked_ridge = gl.render_target(bake_prog, 1024, 1024, [
+        ('vhHeightField', 1024, 1024, hf_ridge, None, 0x822A),
+    ], output_format=0x822C)
+    ridge_sun = (0.8, 0.6, 0.0)
+    for label, wx, depth in (('350', -350., 0.2), ('440', -440., 0.2), ('520', -520., 0.9)):
+        # Upper-slope horizontal tread at cell center 8 blocks downwind of summit (y=188, baked G=194 -> full 1.0 shadow across fade).
+        assert_wall(f'e2e_ridge_tread_{label}', eval_wall(
+            prog_packed, world_pos=(wx, 0., 0.), normal=(0., 1., 0.), face_axis=1, sun=ridge_sun,
+            y_level=188.0, lod_depth=depth, baked_horizon=baked_ridge, shadow_wrap=(4092.0 - wx, 4100.0)), 1.0)
+        # Upper-crest back-facing cliff wall (y=198, baked G=194 -> G shadow=0, wall term holds 1.0 across fade).
+        assert_wall(f'e2e_ridge_wall_{label}', eval_wall(
+            prog_packed, world_pos=(wx, 0., 0.), normal=(-1., 0., 0.), face_axis=2, sun=ridge_sun,
+            y_level=198.0, lod_depth=depth, baked_horizon=baked_ridge, shadow_wrap=(4092.0 - wx, 4100.0)), 1.0)
+    # Known linear-filter cliff-foot limit (pre-existing, deferred): 2 blocks sunward of cell 511 center (toward summit cell 512, G=94),
+    # linear blend drops G below 188.5 at 520m.
+    assert_wall('e2e_cliff_foot_520_linear_limit', eval_wall(
+        prog_packed, world_pos=(-520., 0., 0.), normal=(0., 1., 0.), face_axis=1, sun=ridge_sun,
+        y_level=188.0, lod_depth=0.9, baked_horizon=baked_ridge, shadow_wrap=(4094.0 + 520.0, 4100.0)), 0.0)
+    # Known coarse-grid sub-cell limit: tread y=100 positioned 1 block west of the 4-block riser at cell 550 (549.5*8 + 3 = 4399)
+    # at sunRise=0.75 (baked G=98 < 100.5 -> 0 at 520m under linear filtering, 1 inside 3D).
+    assert_wall('e2e_subcell_tread_350_3d', eval_wall(
+        prog_packed, world_pos=(-350., 0., 0.), normal=(0., 1., 0.), face_axis=1, sun=ridge_sun,
+        y_level=100.0, lod_depth=0.2, baked_horizon=baked_ridge, shadow_wrap=(549.5 * 8.0 + 3.0 + 350.0, 4100.0)), 1.0)
+    assert_wall('e2e_subcell_tread_520_coarse_limit', eval_wall(
+        prog_packed, world_pos=(-520., 0., 0.), normal=(0., 1., 0.), face_axis=1, sun=ridge_sun,
+        y_level=100.0, lod_depth=0.9, baked_horizon=baked_ridge, shadow_wrap=(549.5 * 8.0 + 3.0 + 520.0, 4100.0)), 0.0)
     return report
 
 

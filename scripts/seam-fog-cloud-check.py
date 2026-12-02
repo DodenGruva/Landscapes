@@ -111,16 +111,21 @@ void main()
     half = shade(0.5, True, False)
     off = shade(0.0, True, True)
     ridge = shade(1.0, False, True)
+    ridge_mid = shade(1.0, False, True, ceiling=102.0)
+    ridge_zero = shade(1.0, False, True, ceiling=100.5)
     both = shade(1.0, True, True)
     cloud_edge_ridge = shade(1.0, True, True, blocked=0.5)
     clear = shade(1.0, True, True, blocked=0.0, ceiling=0.0)
     print(f"under solid cloud {overcast:.3f} (terrain 0.450), at half the dial {half:.3f} (0.725), dial off {off:.3f},"
-          f" behind a ridge {ridge:.3f} (0.400), both {both:.3f} (0.450), half cloud edge {cloud_edge_ridge:.3f} (0.425),"
+          f" behind a ridge {ridge:.3f} (0.400), ridge ramp mid {ridge_mid:.3f} (0.700), ridge threshold {ridge_zero:.3f} (1.000),"
+          f" both {both:.3f} (0.450), half cloud edge {cloud_edge_ridge:.3f} (0.425),"
           f" clear sky {clear:.3f}")
     assert abs(overcast - 0.45) < 0.01, "under solid cloud the fog takes the cloud shadow depth, as the ground does"
     assert abs(half - 0.725) < 0.01, "the dial takes a share of it"
     assert abs(off - 1.0) < 1e-4, "the dial at 0 leaves the fog as it was"
     assert abs(ridge - 0.4) < 0.01, "behind a ridge it takes the mountain shadow"
+    assert abs(ridge_mid - 0.70) < 0.01, "unsaturated G ramp (+0.5/3.0) at ceiling=worldY+2.0 matches terrain (50% shadow -> 0.70)"
+    assert abs(ridge_zero - 1.0) < 1e-4, "G ramp (+0.5/3.0) stays 0 at ceiling=worldY+0.5"
     assert abs(both - 0.45) < 0.01, "under cloud a ridge's shadow is already in the cloud's, the darker wins"
     assert abs(cloud_edge_ridge - 0.425) < 0.01, "a 50% cloud edge over a ridge stays monotonic without a bright halo"
     assert abs(clear - 1.0) < 1e-4, "in clear sun nothing changes"

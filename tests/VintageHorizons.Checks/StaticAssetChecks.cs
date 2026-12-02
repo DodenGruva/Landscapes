@@ -1198,8 +1198,8 @@ public static class StaticAssetChecks
             "non-packed vertex branches cover inputs, expanded texture payloads, climate/tint, water waves, and redundant varyings");
         c.Eq(1, Occurrences(vertex, "#ifdef VH_PACKED"),
             "the vertex body branches once to decode pulled packed quads");
-        c.Eq(6, Occurrences(fragment, "#ifdef VH_PACKED"),
-            "packed fragment branches move climate/season/albedo post-Early-Z and specialize opaque-only varyings and water bypass");
+        c.Eq(7, Occurrences(fragment, "#ifdef VH_PACKED"),
+            "packed fragment branches move climate/season/albedo post-Early-Z, specialize opaque-only varyings/water bypass, and apply far wall self-shadowing");
         c.True(vertex.Contains("uint vhQuad = uint(gl_VertexID) / 4u;", StringComparison.Ordinal)
             && vertex.Contains("uint vhLogicalCorner = uint(gl_VertexID) % 4u;", StringComparison.Ordinal)
             && vertex.Contains("uint vhBase = vhQuad * 3u;", StringComparison.Ordinal)

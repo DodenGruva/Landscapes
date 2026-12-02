@@ -445,7 +445,7 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "                vhHorizonUsed = true;\n"
         + "                vec2 vhHorizonRg = texture(vhHorizonShadowMap, (vhWorldPos.xz + vhShadowWrap) / vhShadowSpan).rg * 4096.0;\n"
         + "                float vhHorizonFarShadow = clamp((vhHorizonRg.x - (vhYLevel + 1.0)) / 4.0, 0.0, 1.0);\n"
-        + "                vhHorizonFullShadow = clamp((vhHorizonRg.y - (vhYLevel + 1.0)) / 4.0, 0.0, 1.0);\n"
+        + "                vhHorizonFullShadow = clamp((vhHorizonRg.y - (vhYLevel + 0.5)) / 3.0, 0.0, 1.0);\n"
         + "                if (vhUse3dMap) {\n"
         + "                    float vhNearOccluderBox = length(vhWorldPos.xz + vhSunDir * 48.0 + vhLodShadowOffset.xz);\n"
         + "                    vhHorizonBoxFade = smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, vhBoxDist);\n"

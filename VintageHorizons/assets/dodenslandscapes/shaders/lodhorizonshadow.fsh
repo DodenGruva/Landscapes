@@ -9,11 +9,11 @@
 // shift, 256-block camera travel, or throttled terrain uploads -- 0 ms on steady frames.
 //
 // Channel layout (invariant: G >= R everywhere):
-//   R = far ceiling (t >= 48 blocks), used inside the 3D shadow map so crisp 1-block 3D shadows
-//       stay untouched by 8-block coarse cells.
-//   G = full ceiling (t >= 8 blocks), blended in across the 3D shadow fade band and used beyond
-//       480 blocks (or when the 3D map is off) so steep mountain faces past 480 blocks never lose
-//       self-shadowing from their own summit crest.
+//   R = far ceiling (t >= 48 blocks, +4 block half-cell bias), used inside the 3D shadow map so
+//       crisp 1-block 3D shadows stay untouched by 8-block coarse cells.
+//   G = full ceiling (t >= 8 blocks, unbiased t), blended in across the 3D shadow fade band and
+//       used beyond 480 blocks (or when the 3D map is off) so steep upper mountain domes past
+//       480 blocks keep self-shadowing right up to their summit crest.
 uniform sampler2D vhHeightField;
 uniform vec2 vhSunDir;
 uniform float vhSunRise;
@@ -39,24 +39,30 @@ void main()
 
     // Exact 8-block (1-texel) steps starting at t = 8 (cell centers: 8, 16, 24, 32, 40, 48, ...)
     // to 1024 blocks and 16-block steps to 2560 blocks catch narrow alpine spires and immediate
-    // upper-ridge crests without skipping peaks; the +4 block half-cell bias keeps 8-block max
-    // cells from overshooting the 3D shadow map's 1-block tip.
+    // upper-ridge crests without skipping peaks. Only farCeil (R, t >= 48) applies the +4 block
+    // half-cell bias so 8-block max cells cannot overshoot crisp 1-block 3D shadow tips inside
+    // 400 blocks; fullCeil (G, t >= 8) uses exact t so upper mountain crests beyond 480 blocks
+    // stay shadowed (0.5.4-dev.19). Both keep the 384-block vertical climb cap independently so
+    // farCeil stays bit-identical while fullCeil never truncates early (G >= R everywhere).
     float farCeil = 0.0;
     float fullCeil = 0.0;
     float t = 8.0;
     for (int step = 0; step < 230; step++)
     {
-        float climb = vhSunRise * (t + 4.0);
-        if (climb > 384.0) break;
+        float climbFull = vhSunRise * t;
+        if (climbFull > 384.0) break;
 
         vec2 atPos = relPos + vhSunDir * t;
         if (max(abs(atPos.x), abs(atPos.y)) > vhReachBlocks) break;
 
         ivec2 sampleCell = ivec2(floor(cellCenter + sunTexelsPerBlock * t)) & 1023;
         float h = texelFetch(vhHeightField, sampleCell, 0).r * 4096.0;
-        float ceilAt = h - climb;
-        fullCeil = max(fullCeil, ceilAt);
-        if (t >= 48.0) farCeil = max(farCeil, ceilAt);
+        fullCeil = max(fullCeil, h - climbFull);
+        if (t >= 48.0)
+        {
+            float climbFar = vhSunRise * (t + 4.0);
+            if (climbFar <= 384.0) farCeil = max(farCeil, h - climbFar);
+        }
 
         t += t < 1024.0 ? 8.0 : 16.0;
         if (t > 2560.0) break;

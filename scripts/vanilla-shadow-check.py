@@ -359,6 +359,8 @@ void main() {
     check("dual-ch horizon midpoint (440m) lit blends R/G 400", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=0., horizon_full_ceil=400., lod_depth=0.9, world_pos=(-440., -10., 0.)), 0.625)
     check("dual-ch horizon occluder edge (440m->488m) uses G", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=80., horizon_full_ceil=140., lod_depth=0.9, world_pos=(440., -10., 0.)), 0.5)
     check("dual-ch horizon far (>480m) uses G not R", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=80., horizon_full_ceil=140., lod_depth=0.9, world_pos=(520., -10., 0.)), 0.5)
+    check("dual-ch horizon G ramp (+0.5/3.0) unsaturated midpoint", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=80., horizon_full_ceil=92.0, lod_depth=0.9, world_pos=(520., -10., 0.)), 0.75)
+    check("dual-ch horizon G ramp (+0.5/3.0) zero at +0.5 threshold", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=80., horizon_full_ceil=90.5, lod_depth=0.9, world_pos=(520., -10., 0.)), 1.0)
     check("dual-ch horizon without 3D map uses G", eval_shadow(small=0.0, map3d=0, vanilla_cov=0.0, wall=90., horizon_ready=1, horizon_ceil=80., horizon_full_ceil=140., world_pos=(100., -10., 0.)), 0.5)
     check("steady weather fades vanilla shadow under cloud", eval_shadow(wall=90., vanilla_b=0.5, cloud=1.0, cloud_strength=0.35, steady_weather=1), 0.65)
     check("steady weather keeps sunlit vanilla shadow", eval_shadow(wall=90., vanilla_b=0.5, cloud=0.0, cloud_strength=0.35, steady_weather=1), 0.50)

@@ -577,11 +577,22 @@ public static class TerrainShadowChecks
         [
             "vhHorizonBoxFade = smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, vhBoxDist);",
             "vhShadowed = mix(vhHorizonFarShadow, vhHorizonFullShadow, vhHorizonNearBlend);",
-            "vhShadowed = mix(max(vhShadowed, vhShadow3d), vhHorizonFullShadow, vhHorizonBoxFade);",
         ];
         foreach (string line in sharedHorizonHandoff)
             c.True(finish.Contains(line, StringComparison.Ordinal) && patcherSrc.Contains(line, StringComparison.Ordinal),
                 "vanilla world shaders and cached LOD terrain share the dual-channel horizon handoff: " + line);
+        c.True(finish.Contains("vhHorizonFullShadow = clamp((vhHorizonRg.y - (yLevel + 0.5)) / 3.0, 0.0, 1.0);", StringComparison.Ordinal)
+                && patcherSrc.Contains("vhHorizonFullShadow = clamp((vhHorizonRg.y - (vhYLevel + 0.5)) / 3.0, 0.0, 1.0);", StringComparison.Ordinal),
+            "both LOD and vanilla share the dev.19 full-horizon ceiling threshold (+0.5 / 3.0)");
+        c.True(finish.Contains("vhShadowed = mix(max(vhShadowed, vhShadow3d), max(vhHorizonFullShadow, vhWallShadow), vhHorizonBoxFade);", StringComparison.Ordinal)
+                && finish.Contains("vhShadowed = max(vhShadowed, mix(vhShadow3d, vhWallShadow, vhWallFade));", StringComparison.Ordinal)
+                && finish.Contains("smoothstep(0.0, 0.05, -dot(normal, vhSun))", StringComparison.Ordinal)
+                && finish.Contains("abs(normal.y) < 0.5", StringComparison.Ordinal)
+                && !finish.Contains("smoothstep(400.0, 480.0, vhFromCamera)", StringComparison.Ordinal),
+            "LOD terrain blends packed solid back-facing wall self-shadow only at the 3D-map far endpoint with ascending smoothstep and no 3D-off distance ring");
+        c.True(patcherSrc.Contains("vhShadowed = mix(max(vhShadowed, vhShadow3d), vhHorizonFullShadow, vhHorizonBoxFade);", StringComparison.Ordinal)
+                && !patcherSrc.Contains("vhWallShadow", StringComparison.Ordinal),
+            "vanilla world shaders keep the horizon-only endpoint without a generic wall term");
         c.True(finish.Contains("float vhNearOccluderBox = length(worldPos.xz + vhSunDir * 48.0 + vhLodShadowOffset.xz);", StringComparison.Ordinal)
                 && patcherSrc.Contains("float vhNearOccluderBox = length(vhWorldPos.xz + vhSunDir * 48.0 + vhLodShadowOffset.xz);", StringComparison.Ordinal),
             "both LOD and vanilla advance the horizon near-blend by the 48-block occluder offset");
@@ -590,9 +601,13 @@ public static class TerrainShadowChecks
         c.True(horizonVsh.All(ch => ch < 128) && horizonFsh.All(ch => ch < 128)
                 && horizonFsh.Contains("vhHeightField", StringComparison.Ordinal)
                 && horizonFsh.Contains("texelFetch", StringComparison.Ordinal)
+                && horizonFsh.Contains("float climbFull = vhSunRise * t;", StringComparison.Ordinal)
+                && horizonFsh.Contains("if (climbFull > 384.0) break;", StringComparison.Ordinal)
+                && horizonFsh.Contains("float climbFar = vhSunRise * (t + 4.0);", StringComparison.Ordinal)
+                && horizonFsh.Contains("if (climbFar <= 384.0) farCeil = max(farCeil, h - climbFar);", StringComparison.Ordinal)
                 && !horizonFsh.Contains("vhLodCenterRel", StringComparison.Ordinal)
                 && LodTerrainRenderer.HorizonShadowMapResolution == 1024,
-            "lodhorizonshadow shaders are pure ASCII and sweep the bare-earth peak height field at 1024x1024 via texelFetch");
+            "lodhorizonshadow shaders are pure ASCII, sweep via texelFetch at 1024x1024, use unbiased t for fullCeil, and preserve +4 / 384 cutoff on farCeil");
 
         c.True(finish.Contains("float vhDirectShadow = mix(vhSeamTerrainShadow, vhFarDirectShadow, vhSteady);", StringComparison.Ordinal)
                 && finish.Contains("mix(vhClearCap, vhCloudCap, vhCloudMix)", StringComparison.Ordinal)
@@ -991,10 +1006,11 @@ public static class TerrainShadowChecks
             "horizon shadow target is RG16 and mode-independent");
         c.True(!horizonFsh.Contains("vhUse3dMap", StringComparison.Ordinal)
                 && horizonFsh.Contains("float t = 8.0;", StringComparison.Ordinal)
-                && horizonFsh.Contains("if (t >= 48.0) farCeil = max(farCeil, ceilAt);", StringComparison.Ordinal)
+                && horizonFsh.Contains("if (climbFar <= 384.0) farCeil = max(farCeil, h - climbFar);", StringComparison.Ordinal)
                 && fogVolFsh.Contains("vhHorizonShadowMap, (point.xz + vhShadowWrap) / vhShadowSpan, 0.0).g * 4096.0", StringComparison.Ordinal)
+                && fogVolFsh.Contains("float shadowed = clamp((ceiling - (worldY + 0.5)) / 3.0, 0.0, 1.0);", StringComparison.Ordinal)
                 && fogVolFsh.Contains("float shade = mix(clearCap, cloudCap, cloudMix);", StringComparison.Ordinal),
-            "lodhorizonshadow bakes R=far(>=48) and G=full(>=8) in one pass and seam fog blends clear/cloud caps cleanly");
+            "lodhorizonshadow bakes R=far(>=48) and G=full(>=8) in one pass and seam fog matches terrain G ramp (+0.5/3.0) and clear/cloud blend");
 
         var field = new LodShadowHeightField(256, Coarse);
         c.True(field.NeedsUpload, "an uninitialized shadow height field requires an upload");
