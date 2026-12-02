@@ -46,6 +46,7 @@ public static class SilhouetteChecks
         AcceleratorSelectionAndSampling(c);
         TileTransferState(c);
         BuilderYieldRules(c);
+        SeamFogUploadValidationAndLazyPrepare(c);
     }
 
     static void StableReplacementLevelSelection(Check c)
@@ -2841,5 +2842,205 @@ public static class SilhouetteChecks
         int queued = handler < 0 ? -1 : server.IndexOf("EnqueueMainThreadTask", handler, StringComparison.Ordinal);
         c.True(drop > handler && queued > drop,
             "the server drops an oversized tile request on the network thread, before queuing work");
+    }
+
+    /// <summary>
+    /// 0.5.4-dev.16: bucketed 2-slot FIFO texture pool for TexSubImage2D reuse under a single
+    /// isolated batch GL error + pixel-unpack guard, lazy coalesced Prepare() with mode-scoped
+    /// cancellation that never strands terrain-fog requests, 1-frame publish/prepare stagger,
+    /// publish-time mode/reach metadata, and flat CPU-only vh:prepare:farseer:* sub-phase marks.
+    /// </summary>
+    static void SeamFogUploadValidationAndLazyPrepare(Check c)
+    {
+        // Bucketed FIFO texture pool + no double-ownership invariant.
+        c.Eq(256, LodTerrainRenderer.SilhouetteFogTexturePool.BucketEdge(2), "minimum edge rounds to 256 bucket");
+        c.Eq(256, LodTerrainRenderer.SilhouetteFogTexturePool.BucketEdge(256), "exact 256 stays 256");
+        c.Eq(512, LodTerrainRenderer.SilhouetteFogTexturePool.BucketEdge(257), "257 rounds up to 512 bucket");
+        c.Eq(2048, LodTerrainRenderer.SilhouetteFogTexturePool.BucketEdge(4096), "edge caps at MaxFieldTextureEdge");
+        c.True(LodTerrainRenderer.SilhouetteFogTexturePool.FitsBucket(512, 512, 300, 400),
+            "512x512 spare fits 300x400 field");
+        c.False(LodTerrainRenderer.SilhouetteFogTexturePool.FitsBucket(512, 512, 513, 400),
+            "spare smaller than width is rejected");
+        c.False(LodTerrainRenderer.SilhouetteFogTexturePool.FitsBucket(1024, 512, 200, 200),
+            "oversized spare (> 2x bucket) is rejected so VRAM shrinks cleanly");
+
+        var pool = new LodTerrainRenderer.SilhouetteFogTexturePool();
+        var deleted = new List<int>();
+        var slot1 = new LodTerrainRenderer.SilhouetteFogTextureSlot(101, 512, 512);
+        var slot2 = new LodTerrainRenderer.SilhouetteFogTextureSlot(102, 512, 512);
+        var slot3 = new LodTerrainRenderer.SilhouetteFogTextureSlot(103, 512, 512);
+        pool.Return(slot1, retiredFrame: 10, deleted.Add);
+        pool.Return(slot2, retiredFrame: 11, deleted.Add);
+        c.Eq(2, pool.SpareCount, "pool holds up to 2 spares");
+        c.Eq(0, deleted.Count, "no deletion while within 2-slot cap");
+        bool threwDuplicate = false;
+        try { pool.Return(slot1, retiredFrame: 12, deleted.Add); }
+        catch (InvalidOperationException) { threwDuplicate = true; }
+        c.True(threwDuplicate, "returning an already-pooled handle throws instead of creating double ownership");
+
+        // Returning a 3rd spare evicts the oldest (slot1 = 101) in FIFO order.
+        pool.Return(slot3, retiredFrame: 12, deleted.Add);
+        c.Eq(1, deleted.Count, "3rd spare evicts oldest");
+        c.Eq(101, deleted[0], "oldest handle (101) is evicted first");
+        c.False(pool.TryTakeMatching(400, 400, currentFrame: 14, out _),
+            "recently retired spares (< 4 frames old) are skipped to avoid GPU pipeline sync stalls");
+        c.True(pool.TryTakeMatching(400, 400, currentFrame: 15, out var taken) && taken.Handle == 102,
+            "TryTakeMatching borrows oldest aged matching spare (102) first (FIFO)");
+        c.False(pool.ContainsHandle(102), "borrowed handle is removed from spare list (never live and spare)");
+        pool.Clear(deleted.Add);
+        c.Eq(0, pool.SpareCount, "Clear empties pool");
+        c.Eq(0L, pool.SpareBytes, "Clear releases all spare bytes");
+        c.Eq(2, deleted.Count, "Clear deletes remaining spare handle (103)");
+        c.Eq(103, deleted[1], "Clear deleted handle 103");
+
+        // ChatGPT R3 Blocker #2: cancellation inside BuildResidual must return its rented array to HalfPool.
+        var mask = new LodSilhouetteSeamMask();
+        LodSilhouetteCoverage halfTile = LodSilhouetteCoverage.Empty;
+        for (int z = 0; z < 16; z++)
+            for (int x = 0; x < 8; x++)
+                halfTile = halfTile.WithCovered(x, z);
+        mask.BeginBuild(0, 0, 0, 0, 42);
+        mask.SetTile(0, 0, halfTile);
+        mask.CompleteBuild();
+        var prep = LodSilhouetteFogVolume.Prepare(mask, (_, _) => 100f);
+        var halves = new LodSilhouetteFogVolume.HalfPool();
+        LodSilhouetteFogFieldArrays builtField = LodSilhouetteFogVolume.Build(prep, default, null, halves);
+        int expectedLength = builtField.HalfTexels.Length;
+        using var cancelNow = new CancellationTokenSource();
+        cancelNow.Cancel();
+        bool residualCancelled = false;
+        try
+        {
+            LodSilhouetteFogVolume.BuildResidual(
+                builtField, builtField.Layer, null, 0f, 0.1f, prep.SpillBlocks, cancelNow.Token, halves);
+        }
+        catch (OperationCanceledException) { residualCancelled = true; }
+        c.True(residualCancelled, "BuildResidual honours cancellation token");
+        ushort[] reusedAfterCancel = halves.Rent(expectedLength);
+        c.True(reusedAfterCancel.Length == expectedLength && !ReferenceEquals(reusedAfterCancel, builtField.HalfTexels),
+            "BuildResidual cancellation returns its rented residual buffer back to HalfPool without leaking");
+        halves.Return(reusedAfterCancel);
+        halves.Return(builtField.HalfTexels);
+
+        // Lazy Prepare coalescing gate: repeated queues while running coalesce without starting.
+        var gate = new LodTerrainRenderer.SilhouetteFogBuildGate();
+        c.False(gate.Queue(followsTerrain: false), "first queue while idle is not coalesced");
+        c.True(gate.TryTakePendingForStart(out long rev1) && rev1 == 1 && gate.BuildRunning && !gate.HasPending,
+            "idle worker slot immediately claims revision 1");
+        c.False(gate.Queue(followsTerrain: false), "first queue while running marks pending without coalescing");
+        c.True(gate.Queue(followsTerrain: false), "second queue while running coalesces without running Prepare");
+        c.True(gate.Queue(followsTerrain: false), "third queue while running coalesces without running Prepare");
+        c.False(gate.TryTakePendingForStart(out _), "cannot start a second build while one is running");
+        c.False(gate.CompleteRunning(rev1), "older completed revision is rejected when newer work is queued");
+        c.True(gate.TryTakePendingForStart(out long rev4) && rev4 == 4 && gate.BuildRunning && !gate.HasPending,
+            "freed worker slot claims the latest coalesced revision (4)");
+        c.True(gate.CompleteRunning(rev4), "completed build with no newer queue publishes as newest");
+
+        // ChatGPT Blocker #2 scenario: settings reapply with Farseer off calls ReleaseSilhouetteTerrainMeshes
+        // (outgoingFollowsTerrain: false) while a terrain-curtain update is running and another is pending.
+        gate.Queue(followsTerrain: true);
+        c.True(gate.TryTakePendingForStart(out long tRun) && gate.RunningFollowsTerrain, "starts terrain curtain build");
+        gate.Queue(followsTerrain: true);
+        c.True(gate.HasPending && gate.PendingFollowsTerrain, "newer terrain curtain request is pending");
+        bool cancelOnFarseerDrop = gate.DropForMode(outgoingFollowsTerrain: false, out bool droppedOnFarseerDrop);
+        c.False(cancelOnFarseerDrop || droppedOnFarseerDrop,
+            "dropping Farseer mode leaves terrain-curtain running and pending work completely untouched");
+        c.False(gate.CompleteRunning(tRun), "superseded terrain build does not publish");
+        c.True(gate.TryTakePendingForStart(out long tNext) && gate.CompleteRunning(tNext),
+            "pending terrain-curtain request starts and publishes cleanly after Farseer-off settings reapply");
+
+        // Claude R2 scenario: Farseer build running, terrain-curtain build already queued, then
+        // DropForMode(outgoingFollowsTerrain: false) cancels the obsolete Farseer build without
+        // stranding the surviving terrain-curtain pending revision.
+        gate.Queue(followsTerrain: false);
+        c.True(gate.TryTakePendingForStart(out long fRun) && !gate.RunningFollowsTerrain, "starts Farseer build");
+        gate.Queue(followsTerrain: true);
+        c.True(gate.HasPending && gate.PendingFollowsTerrain, "terrain curtain request is pending behind Farseer");
+        bool cancelFarseer = gate.DropForMode(outgoingFollowsTerrain: false, out bool droppedPending);
+        c.True(cancelFarseer && !droppedPending && gate.HasPending,
+            "DropForMode(Farseer) cancels running Farseer build while keeping pending terrain request");
+        c.False(gate.CompleteRunning(fRun), "cancelled Farseer build does not publish");
+        c.True(gate.TryTakePendingForStart(out long tAfterCancel) && gate.CompleteRunning(tAfterCancel),
+            "surviving terrain request has its PendingRevision re-stamped and publishes cleanly");
+
+        // Farseer takeover drops/cancels outgoing terrain work.
+        gate.Queue(followsTerrain: true);
+        c.True(gate.TryTakePendingForStart(out long tOld), "starts terrain build");
+        gate.Queue(followsTerrain: true);
+        bool cancelTerrain = gate.DropForMode(outgoingFollowsTerrain: true, out bool droppedTerrain);
+        c.True(cancelTerrain && droppedTerrain && !gate.HasPending,
+            "Farseer takeover drops pending terrain work and cancels running terrain build");
+        c.False(gate.CompleteRunning(tOld), "obsolete terrain build does not publish after Farseer takeover");
+
+        // Cancel invalidates both running and pending builds.
+        gate.Queue(followsTerrain: false);
+        c.True(gate.TryTakePendingForStart(out long revCancel), "starts build before Cancel");
+        gate.Queue(followsTerrain: false);
+        gate.Cancel();
+        c.False(gate.HasPending || gate.BuildRunning, "Cancel clears both pending and running state");
+        c.False(gate.CompleteRunning(revCancel), "cancelled revision never publishes as newest");
+
+        // Wiring checks: single batch error + pixel-unpack guard, rollback, stagger, lazy Prepare,
+        // publish-time mode metadata, dual-capacity shader uniforms, and CPU-only hitch marks.
+        string fog = Source("src", "Render", "LodTerrainRenderer.SilhouetteFog.cs");
+        string sil = Source("src", "Render", "LodTerrainRenderer.Silhouette.cs");
+        string tfog = Source("src", "Render", "LodTerrainRenderer.TerrainFog.cs");
+        string fogShader = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+            "assets", "dodenslandscapes", "shaders", "lodsilhouettefogvolume.fsh"));
+
+        int batchStart = fog.IndexOf("void UploadSilhouetteFogBatch(", StringComparison.Ordinal);
+        int batchEnd = batchStart < 0 ? -1 : fog.IndexOf("void RollbackSilhouetteFogTexture(", batchStart, StringComparison.Ordinal);
+        string batchBody = batchStart >= 0 && batchEnd > batchStart ? fog[batchStart..batchEnd] : "";
+        c.True(batchBody.Contains("TryEstablishBaseline", StringComparison.Ordinal)
+                && batchBody.Contains("PixelUnpackBufferBinding", StringComparison.Ordinal)
+                && batchBody.Contains("UnpackRowLength", StringComparison.Ordinal)
+                && batchBody.Contains("UnpackAlignment", StringComparison.Ordinal)
+                && batchBody.Contains("GL.GetError()", StringComparison.Ordinal)
+                && batchBody.Contains("RollbackSilhouetteFogTexture(next, nextReused);", StringComparison.Ordinal)
+                && batchBody.Contains("RollbackSilhouetteFogTexture(nextResidual, residualReused);", StringComparison.Ordinal),
+            "UploadSilhouetteFogBatch guards pixel-unpack state, runs one isolated batch GL.GetError(), and rolls back on failure");
+
+        c.True(fog.Contains("frameCounter == silhouetteFogLastPublishFrame", StringComparison.Ordinal)
+                && fog.Contains("silhouetteFogLastPublishFrame = frameCounter;", StringComparison.Ordinal),
+            "publish and Prepare are staggered by 1 frame so one frame never stacks fogupload + fogswap + fogprep");
+
+        int queueStart = fog.IndexOf("void QueueSilhouetteFogVolume(", StringComparison.Ordinal);
+        int queueEnd = queueStart < 0 ? -1 : fog.IndexOf("void DropPendingSilhouetteFogRequest(", queueStart, StringComparison.Ordinal);
+        string queueBody = queueStart >= 0 && queueEnd > queueStart ? fog[queueStart..queueEnd] : "";
+        int startStart = fog.IndexOf("void StartPendingSilhouetteFogBuild(", StringComparison.Ordinal);
+        int startEnd = startStart < 0 ? -1 : fog.IndexOf("void ReturnUnshownSilhouetteFogArrays(", startStart, StringComparison.Ordinal);
+        string startBody = startStart >= 0 && startEnd > startStart ? fog[startStart..startEnd] : "";
+        c.True(queueBody.Length > 0
+                && !queueBody.Contains("LodSilhouetteFogVolume.Prepare(", StringComparison.Ordinal)
+                && !queueBody.Contains("silhouetteFogReachBlocks =", StringComparison.Ordinal)
+                && !queueBody.Contains("silhouetteFogCurtain =", StringComparison.Ordinal)
+                && startBody.Contains("LodSilhouetteFogVolume.Prepare(", StringComparison.Ordinal)
+                && startBody.Contains("request.ReachBlocks", StringComparison.Ordinal)
+                && startBody.Contains("halves.Return(field?.HalfTexels);", StringComparison.Ordinal),
+            "Prepare runs lazily with request.ReachBlocks, mode metadata applies at publish time, and worker cancellation returns rented halves");
+
+        c.True(sil.Contains("silhouetteFogFieldTexture != 0 && !silhouetteFogCurtain;", StringComparison.Ordinal),
+            "SilhouetteFogReady requires a published Farseer field rather than accepting an old terrain-curtain field");
+        c.True(fogShader.All(ch => ch < 128)
+                && fogShader.Contains("uniform vec2 fieldTextureSize;", StringComparison.Ordinal)
+                && fogShader.Contains("uniform vec2 residualTextureSize;", StringComparison.Ordinal)
+                && fogShader.Contains("vhFieldSampleUv(", StringComparison.Ordinal)
+                && fog.Contains("p.Uniform(\"fieldTextureSize\"", StringComparison.Ordinal)
+                && fog.Contains("p.Uniform(\"residualTextureSize\"", StringComparison.Ordinal),
+            "lodsilhouettefogvolume.fsh is pure ASCII and samples fogField and fogResidual with independent backing texture sizes");
+
+        string combined = fog + "\n" + sil + "\n" + tfog;
+        foreach (string part in new[]
+        {
+            "HitchPrepareFarseerMeshes",
+            "HitchPrepareFarseerShader",
+            "HitchPrepareFarseerFogUpload",
+            "HitchPrepareFarseerFogSwap",
+            "HitchPrepareFarseerFogPrep",
+            "HitchPrepareFarseerWalk",
+            "HitchPrepareFarseerMask",
+        })
+            c.True(combined.Contains($"HitchPrepareFarseerOther, {part}, timeGpu: false", StringComparison.Ordinal),
+                $"farseer sub-phase {part} uses HitchPrepareFarseerOther and is CPU-only (timeGpu: false)");
     }
 }

@@ -108,9 +108,14 @@ public partial class LodTerrainRenderer
     /// <summary>The published field's ground range and grid, for `.dlfog stats`.</summary>
     internal string SilhouetteFogFieldSummary => silhouetteFogFieldTexture == 0
         ? "no field published"
-        : $"field {silhouetteFogFieldWidth}x{silhouetteFogFieldHeight} at "
+        : $"field {silhouetteFogFieldWidth}x{silhouetteFogFieldHeight} (backing {silhouetteFogFieldCapWidth}x{silhouetteFogFieldCapHeight}) at "
             + $"{silhouetteFogFieldTexelBlocks:0} blocks per texel, ground {silhouetteFogMinGroundY:0} to "
-            + $"{silhouetteFogMaxGroundY:0}, {silhouetteFogBoundaryEdges} edges, reach {silhouetteFogReachBlocks:0}";
+            + $"{silhouetteFogMaxGroundY:0}, {silhouetteFogBoundaryEdges} edges, reach {silhouetteFogReachBlocks:0}, "
+            + $"{SilhouetteFogPublishes} publishes ({SilhouetteFogLastUploadBytes / 1024.0:0.0} KiB"
+            + $"{(SilhouetteFogLastHadResidual ? " + residual" : "")}), "
+            + $"{SilhouetteFogPrepareRuns} prepares ({SilhouetteFogQueueCoalesced} coalesced, {SilhouetteFogStaleDiscarded} stale), "
+            + $"pool {SilhouetteFogTextureAllocations} alloc / {SilhouetteFogTextureReuses} reuse, "
+            + $"peak {SilhouetteFogPeakTextureBytes / (1024.0 * 1024.0):0.1} MiB";
 
     /// <summary>
     /// Render thread, in the same place as Farseer's own preparation: once per frame while
@@ -123,11 +128,17 @@ public partial class LodTerrainRenderer
             ClearTerrainFog();
             return;
         }
+        // Farseer is off or has no loaded tiles yet: drop/cancel any stale Farseer-mode work
+        // while leaving TerrainFog's own pending/running requests untouched.
+        DropPendingSilhouetteFogRequest(outgoingFollowsTerrain: false);
 
         if (!silhouetteShaderWanted)
         {
             silhouetteShaderWanted = true;
-            LoadSilhouetteShader();
+            LodHitchMarks.Scope shaderPart = LodHitchMarks.EnterPart(
+                HitchPrepareFarseerOther, HitchPrepareFarseerShader, timeGpu: false);
+            try { LoadSilhouetteShader(); }
+            finally { shaderPart.Leave(); }
         }
         if (!silhouetteShaderOk || silhouetteFogVolumeProg == null || silhouetteFogVolumeProg.LoadError
             || silhouetteFogUpsampleProg == null || silhouetteFogUpsampleProg.LoadError
@@ -151,77 +162,101 @@ public partial class LodTerrainRenderer
         float farDistance = EffectiveFarDistance;
         float radius = TerrainFogRadius(farDistance, TerrainFadeDistance);
         terrainFogFrame++;
-        CollectTerrainFogTiles(cam.X, cam.Z, radius);
-        RefreshTerrainFogCoverage(cam.X, cam.Z, radius);
-
-        if (!terrainFogChanged)
-        {
-            if (silhouetteSeamMask.HasEdges
-                && (silhouetteFogGeometryDirty
-                    || silhouetteFogFieldTexture == 0
-                        && silhouetteFogBuildTask == null && silhouetteFogPendingBuild == null))
-            {
-                SilhouetteFogFollowsTerrain = true;
-                terrainFogHeights.Clear();
-                QueueSilhouetteFogVolume(farDistance, TerrainFogHeightAtGrid, globe: false, curtain: true);
-            }
-            return;
-        }
-        terrainFogChanged = false;
-
         int minTileX = int.MaxValue, minTileZ = int.MaxValue;
         int maxTileX = int.MinValue, maxTileZ = int.MinValue;
         ulong signatureXor = 0;
         ulong signatureSum = 0;
         int known = 0;
-        foreach (TerrainFogTile tile in terrainFogFrameTiles)
+        LodHitchMarks.Scope walkPart = LodHitchMarks.EnterPart(
+            HitchPrepareFarseerOther, HitchPrepareFarseerWalk, timeGpu: false);
+        try
         {
-            // A tile joins the outline once its coverage is known. Until then it is no owner,
-            // so its neighbours form no edge against it.
-            if (tile.CoverageFrame < 0) continue;
-            known++;
-            minTileX = Math.Min(minTileX, tile.TileX);
-            minTileZ = Math.Min(minTileZ, tile.TileZ);
-            maxTileX = Math.Max(maxTileX, tile.TileX);
-            maxTileZ = Math.Max(maxTileZ, tile.TileZ);
-            ulong tileSignature = TerrainFogTileSignature(tile);
-            signatureXor ^= tileSignature;
-            signatureSum += tileSignature;
+            CollectTerrainFogTiles(cam.X, cam.Z, radius);
+            RefreshTerrainFogCoverage(cam.X, cam.Z, radius);
+            if (terrainFogChanged)
+            {
+                foreach (TerrainFogTile tile in terrainFogFrameTiles)
+                {
+                    // A tile joins the outline once its coverage is known. Until then it is no owner,
+                    // so its neighbours form no edge against it.
+                    if (tile.CoverageFrame < 0) continue;
+                    known++;
+                    minTileX = Math.Min(minTileX, tile.TileX);
+                    minTileZ = Math.Min(minTileZ, tile.TileZ);
+                    maxTileX = Math.Max(maxTileX, tile.TileX);
+                    maxTileZ = Math.Max(maxTileZ, tile.TileZ);
+                    ulong tileSignature = TerrainFogTileSignature(tile);
+                    signatureXor ^= tileSignature;
+                    signatureSum += tileSignature;
+                }
+            }
         }
+        finally { walkPart.Leave(); }
+
+        if (!terrainFogChanged)
+        {
+            if (silhouetteSeamMask.HasEdges
+                && (silhouetteFogGeometryDirty
+                    || (silhouetteFogFieldTexture == 0 || !silhouetteFogCurtain)
+                        && silhouetteFogBuildTask == null && !silhouetteFogBuildGate.HasPending))
+            {
+                SilhouetteFogFollowsTerrain = true;
+                QueueSilhouetteFogVolume(farDistance, TerrainFogHeightAtGrid, globe: false, curtain: true);
+            }
+            else
+            {
+                TryStartPendingSilhouetteFogBuild();
+            }
+            return;
+        }
+        terrainFogChanged = false;
 
         if (known == 0)
         {
             if (silhouetteSeamMask.Active) silhouetteSeamMask.Deactivate();
             if (silhouetteFogFieldTexture != 0 || silhouetteFogBuildTask != null
-                || silhouetteFogPendingBuild != null)
+                || silhouetteFogBuildGate.HasPending)
                 ClearSilhouetteFogField();
             return;
         }
 
-        // The edge's heights are read when a build is queued, not hashed here: they change
+        // The edge's heights are read when a build is prepared, not hashed here: they change
         // only with the terrain, and the coverage that frames them is what moves.
         ulong signature = signatureXor ^ RotateLeft(signatureSum, 23)
             ^ ((ulong)known * 0x9E3779B97F4A7C15UL) ^ 0x5445_5252_4149_4EUL;
-        if (silhouetteSeamMask.BeginBuild(minTileX, minTileZ, maxTileX, maxTileZ, signature))
+        bool maskRebuilt;
+        LodHitchMarks.Scope maskPart = LodHitchMarks.EnterPart(
+            HitchPrepareFarseerOther, HitchPrepareFarseerMask, timeGpu: false);
+        try
         {
-            foreach (TerrainFogTile tile in terrainFogFrameTiles)
+            maskRebuilt = silhouetteSeamMask.BeginBuild(minTileX, minTileZ, maxTileX, maxTileZ, signature);
+            if (maskRebuilt)
             {
-                if (tile.CoverageFrame < 0) continue;
-                silhouetteSeamMask.SetTile(tile.TileX, tile.TileZ, tile.Replacements, tile.Available);
+                foreach (TerrainFogTile tile in terrainFogFrameTiles)
+                {
+                    if (tile.CoverageFrame < 0) continue;
+                    silhouetteSeamMask.SetTile(tile.TileX, tile.TileZ, tile.Replacements, tile.Available);
+                }
+                silhouetteSeamMask.CompleteBuild();
             }
-            silhouetteSeamMask.CompleteBuild();
+        }
+        finally { maskPart.Leave(); }
+        if (maskRebuilt)
+        {
             SilhouetteFogFollowsTerrain = true;
-            terrainFogHeights.Clear();
             QueueSilhouetteFogVolume(farDistance, TerrainFogHeightAtGrid, globe: false, curtain: true);
         }
         else if (silhouetteSeamMask.HasEdges
             && (silhouetteFogGeometryDirty
-                || silhouetteFogFieldTexture == 0
-                    && silhouetteFogBuildTask == null && silhouetteFogPendingBuild == null))
+                || (silhouetteFogFieldTexture == 0 || !silhouetteFogCurtain)
+                    && silhouetteFogBuildTask == null && !silhouetteFogBuildGate.HasPending))
         {
             SilhouetteFogFollowsTerrain = true;
-            terrainFogHeights.Clear();
             QueueSilhouetteFogVolume(farDistance, TerrainFogHeightAtGrid, globe: false, curtain: true);
+        }
+        else
+        {
+            TryStartPendingSilhouetteFogBuild();
         }
     }
 
@@ -474,7 +509,7 @@ public partial class LodTerrainRenderer
         SilhouetteFogFollowsTerrain = false;
         if (silhouetteSeamMask.Active) silhouetteSeamMask.Deactivate();
         if (silhouetteFogFieldTexture != 0 || silhouetteFogBuildTask != null
-            || silhouetteFogPendingBuild != null)
+            || silhouetteFogBuildGate.HasPending)
             ClearSilhouetteFogField();
     }
 }

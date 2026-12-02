@@ -131,7 +131,7 @@ public partial class LodTerrainRenderer
         && silhouetteShaderOk && silhouetteMeshes.Count > 0 && SilhouetteFogReady;
 
     bool SilhouetteFogReady => !SilhouetteFogEnabled || !silhouetteSeamMask.HasEdges
-        || silhouetteFogFieldTexture != 0;
+        || silhouetteFogFieldTexture != 0 && !silhouetteFogCurtain;
 
     internal string SilhouetteShaderState => !silhouetteShaderWanted
         ? "not compiled (never switched on)"
@@ -223,13 +223,17 @@ public partial class LodTerrainRenderer
             ReleaseSilhouetteMeshes();
             silhouetteMeshEpoch = silhouettes.Epoch;
         }
-        UploadSilhouetteMeshes(silhouettes);
+        LodHitchMarks.Scope meshesPart = LodHitchMarks.EnterPart(
+            HitchPrepareFarseerOther, HitchPrepareFarseerMeshes, timeGpu: false);
+        try { UploadSilhouetteMeshes(silhouettes); }
+        finally { meshesPart.Leave(); }
         if (silhouetteMeshes.Count > 0 && terrainFogTiles.Count > 0)
         {
             // Farseer's seam takes over from the cached terrain's edge.
             terrainFogTiles.Clear();
             terrainFogFrameTiles.Clear();
             ForgetTerrainFogCollection();
+            DropPendingSilhouetteFogRequest(outgoingFollowsTerrain: true);
         }
         // No offered/decoded tile means no Farseer compile either. The seam fog does not wait
         // for one: it follows the cached terrain's edge until Farseer's tiles arrive, and on a
@@ -242,7 +246,10 @@ public partial class LodTerrainRenderer
         if (!silhouetteShaderWanted)
         {
             silhouetteShaderWanted = true;
-            LoadSilhouetteShader();
+            LodHitchMarks.Scope shaderPart = LodHitchMarks.EnterPart(
+                HitchPrepareFarseerOther, HitchPrepareFarseerShader, timeGpu: false);
+            try { LoadSilhouetteShader(); }
+            finally { shaderPart.Leave(); }
         }
         if (!silhouetteShaderOk || silhouetteProg == null || silhouetteProg.LoadError
             || silhouetteFogVolumeProg == null || silhouetteFogVolumeProg.LoadError
@@ -267,7 +274,7 @@ public partial class LodTerrainRenderer
         }
         // Fog switched off: nothing is built, uploaded or drawn for it.
         if (!SilhouetteFogEnabled && (silhouetteFogFieldTexture != 0
-                || silhouetteFogBuildTask != null || silhouetteFogPendingBuild != null))
+                || silhouetteFogBuildTask != null || silhouetteFogBuildGate.HasPending))
             ClearSilhouetteFogField();
         if (!PublishSilhouetteFogVolume()) return;
 
@@ -286,82 +293,101 @@ public partial class LodTerrainRenderer
         silhouetteFogFrame++;
         int offscreenRefreshes = SilhouetteFogCoverageRefreshesPerFrame;
 
-        foreach (SilhouetteGpuMesh mesh in silhouetteMeshes.Values)
+        LodHitchMarks.Scope walkPart = LodHitchMarks.EnterPart(
+            HitchPrepareFarseerOther, HitchPrepareFarseerWalk, timeGpu: false);
+        try
         {
-            double relX = mesh.TileX * (double)tileBlocks - cam.X;
-            double relZ = mesh.TileZ * (double)tileBlocks - cam.Z;
-            double nearX = Math.Clamp(0, relX, relX + tileBlocks);
-            double nearZ = Math.Clamp(0, relZ, relZ + tileBlocks);
-            double nearestDistanceSq = nearX * nearX + nearZ * nearZ;
-            if (nearestDistanceSq > reachSq) continue;
-            if (silhouetteFrustum.BoxInView(relX, mesh.MinY - drop - cam.Y, relZ,
-                relX + tileBlocks, mesh.MaxY - cam.Y, relZ + tileBlocks))
+            foreach (SilhouetteGpuMesh mesh in silhouetteMeshes.Values)
             {
-                LodSilhouetteCoverage replacements = SilhouetteStableReplacementCoverage(mesh);
-                mesh.FogReplacements = replacements;
-                mesh.FogCoverageFrame = silhouetteFogFrame;
-                // Wholly covered, the shader discards every fragment, so the draw is skipped.
-                if (replacements.IsFull)
+                double relX = mesh.TileX * (double)tileBlocks - cam.X;
+                double relZ = mesh.TileZ * (double)tileBlocks - cam.Z;
+                double nearX = Math.Clamp(0, relX, relX + tileBlocks);
+                double nearZ = Math.Clamp(0, relZ, relZ + tileBlocks);
+                double nearestDistanceSq = nearX * nearX + nearZ * nearZ;
+                if (nearestDistanceSq > reachSq) continue;
+                if (silhouetteFrustum.BoxInView(relX, mesh.MinY - drop - cam.Y, relZ,
+                    relX + tileBlocks, mesh.MaxY - cam.Y, relZ + tileBlocks))
                 {
-                    SilhouetteCoveredTilesSkipped++;
+                    LodSilhouetteCoverage replacements = SilhouetteStableReplacementCoverage(mesh);
+                    mesh.FogReplacements = replacements;
+                    mesh.FogCoverageFrame = silhouetteFogFrame;
+                    // Wholly covered, the shader discards every fragment, so the draw is skipped.
+                    if (replacements.IsFull)
+                    {
+                        SilhouetteCoveredTilesSkipped++;
+                    }
+                    else
+                    {
+                        int resolution = LodSilhouetteField.ResolutionFor(
+                            ScreenBlockScale, Math.Max(1.0, Math.Sqrt(nearestDistanceSq)),
+                            SilhouetteOutlineDetail);
+                        silhouetteFrameDraws.Add(new SilhouetteFrameDraw(
+                            mesh, (float)relX, (float)relZ, replacements, resolution));
+                    }
                 }
-                else
+                else if (SilhouetteFogEnabled && offscreenRefreshes > 0
+                    && (mesh.FogCoverageFrame < 0
+                        || silhouetteFogFrame - mesh.FogCoverageFrame
+                            >= SilhouetteFogCoverageStaleFrames))
                 {
-                    int resolution = LodSilhouetteField.ResolutionFor(
-                        ScreenBlockScale, Math.Max(1.0, Math.Sqrt(nearestDistanceSq)),
-                        SilhouetteOutlineDetail);
-                    silhouetteFrameDraws.Add(new SilhouetteFrameDraw(
-                        mesh, (float)relX, (float)relZ, replacements, resolution));
+                    offscreenRefreshes--;
+                    mesh.FogReplacements = SilhouetteStableReplacementCoverage(mesh);
+                    mesh.FogCoverageFrame = silhouetteFogFrame;
                 }
+                // A tile joins the fog outline once its coverage is known, wherever the camera is
+                // facing, so the outline follows the terrain and not the view.
+                if (mesh.FogCoverageFrame < 0) continue;
+                silhouetteFogTiles.Add(mesh);
+                minTileX = Math.Min(minTileX, mesh.TileX);
+                minTileZ = Math.Min(minTileZ, mesh.TileZ);
+                maxTileX = Math.Max(maxTileX, mesh.TileX);
+                maxTileZ = Math.Max(maxTileZ, mesh.TileZ);
+                ulong tileSignature = SilhouetteSeamTileSignature(mesh, mesh.FogReplacements);
+                signatureXor ^= tileSignature;
+                signatureSum += tileSignature;
             }
-            else if (SilhouetteFogEnabled && offscreenRefreshes > 0
-                && (mesh.FogCoverageFrame < 0
-                    || silhouetteFogFrame - mesh.FogCoverageFrame
-                        >= SilhouetteFogCoverageStaleFrames))
-            {
-                offscreenRefreshes--;
-                mesh.FogReplacements = SilhouetteStableReplacementCoverage(mesh);
-                mesh.FogCoverageFrame = silhouetteFogFrame;
-            }
-            // A tile joins the fog outline once its coverage is known, wherever the camera is
-            // facing, so the outline follows the terrain and not the view.
-            if (mesh.FogCoverageFrame < 0) continue;
-            silhouetteFogTiles.Add(mesh);
-            minTileX = Math.Min(minTileX, mesh.TileX);
-            minTileZ = Math.Min(minTileZ, mesh.TileZ);
-            maxTileX = Math.Max(maxTileX, mesh.TileX);
-            maxTileZ = Math.Max(maxTileZ, mesh.TileZ);
-            ulong tileSignature = SilhouetteSeamTileSignature(mesh, mesh.FogReplacements);
-            signatureXor ^= tileSignature;
-            signatureSum += tileSignature;
         }
+        finally { walkPart.Leave(); }
 
         // With the fog switched off its outline is not built either.
         if (!SilhouetteFogEnabled || silhouetteFogTiles.Count == 0)
         {
             if (silhouetteSeamMask.Active) silhouetteSeamMask.Deactivate();
             if (silhouetteFogFieldTexture != 0 || silhouetteFogBuildTask != null
-                || silhouetteFogPendingBuild != null)
+                || silhouetteFogBuildGate.HasPending)
                 ClearSilhouetteFogField();
             return;
         }
 
         ulong signature = signatureXor ^ RotateLeft(signatureSum, 23)
             ^ ((ulong)silhouetteFogTiles.Count * 0x9E3779B97F4A7C15UL);
-        if (silhouetteSeamMask.BeginBuild(
-            minTileX, minTileZ, maxTileX, maxTileZ, signature))
+        bool maskRebuilt;
+        LodHitchMarks.Scope maskPart = LodHitchMarks.EnterPart(
+            HitchPrepareFarseerOther, HitchPrepareFarseerMask, timeGpu: false);
+        try
         {
-            foreach (SilhouetteGpuMesh mesh in silhouetteFogTiles)
-                silhouetteSeamMask.SetTile(mesh.TileX, mesh.TileZ, mesh.FogReplacements);
-            silhouetteSeamMask.CompleteBuild();
+            maskRebuilt = silhouetteSeamMask.BeginBuild(
+                minTileX, minTileZ, maxTileX, maxTileZ, signature);
+            if (maskRebuilt)
+            {
+                foreach (SilhouetteGpuMesh mesh in silhouetteFogTiles)
+                    silhouetteSeamMask.SetTile(mesh.TileX, mesh.TileZ, mesh.FogReplacements);
+                silhouetteSeamMask.CompleteBuild();
+            }
+        }
+        finally { maskPart.Leave(); }
+        if (maskRebuilt)
+        {
             SilhouetteFogFollowsTerrain = false;
             QueueSilhouetteFogVolume(silhouettes.ReachBlocks, SilhouetteFogHeightAtGrid);
         }
         else if (SilhouetteFogEnabled && silhouetteSeamMask.HasEdges
             && (silhouetteFogGeometryDirty
-                || silhouetteFogFieldTexture == 0
-                    && silhouetteFogBuildTask == null && silhouetteFogPendingBuild == null))
+                || (silhouetteFogFieldTexture == 0 || silhouetteFogCurtain)
+                    && silhouetteFogBuildTask == null && !silhouetteFogBuildGate.HasPending))
             QueueSilhouetteFogVolume(silhouettes.ReachBlocks, SilhouetteFogHeightAtGrid);
+        else
+            TryStartPendingSilhouetteFogBuild();
     }
 
     void DrawSilhouettes()
@@ -665,6 +691,7 @@ public partial class LodTerrainRenderer
         silhouetteMeshes.Clear();
         silhouetteFrameDraws.Clear();
         silhouetteFogTiles.Clear();
+        DropPendingSilhouetteFogRequest(outgoingFollowsTerrain: false);
     }
 
     /// <summary>Main thread. Frees every silhouette mesh on the GPU, and the seam fog with them.</summary>

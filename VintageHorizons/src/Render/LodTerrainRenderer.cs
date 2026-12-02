@@ -6804,6 +6804,14 @@ public partial class LodTerrainRenderer : IRenderer
     const string HitchPrepareSeasonal = "vh:prepare:seasonal";
     const string HitchPrepareWalk = "vh:prepare:walk";
     const string HitchPrepareFarseer = "vh:prepare:farseer";
+    const string HitchPrepareFarseerOther = "vh:prepare:farseer:other";
+    const string HitchPrepareFarseerMeshes = "vh:prepare:farseer:meshes";
+    const string HitchPrepareFarseerShader = "vh:prepare:farseer:shader";
+    const string HitchPrepareFarseerFogUpload = "vh:prepare:farseer:fogupload";
+    const string HitchPrepareFarseerFogSwap = "vh:prepare:farseer:fogswap";
+    const string HitchPrepareFarseerFogPrep = "vh:prepare:farseer:fogprep";
+    const string HitchPrepareFarseerWalk = "vh:prepare:farseer:walk";
+    const string HitchPrepareFarseerMask = "vh:prepare:farseer:mask";
 
     /// <summary>Per-frame measurement of the client's own frame interval against ours.</summary>
     public LodFrameTimeline FrameTimeline => frameTimeline;

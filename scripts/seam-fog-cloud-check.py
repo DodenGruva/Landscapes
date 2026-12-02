@@ -121,6 +121,72 @@ void main()
     assert abs(ridge - 0.4) < 0.01, "behind a ridge it takes the mountain shadow"
     assert abs(both - 0.45) < 0.01, "under cloud a ridge's shadow is already in the cloud's, the darker wins"
     assert abs(clear - 1.0) < 1e-4, "in clear sun nothing changes"
+
+    # 0.5.4-dev.16: verify vhFieldSampleUv matches exact CLAMP_TO_EDGE filtering when fogField
+    # and fogResidual borrow padded bucket textures of different physical capacities with hostile
+    # sentinel values in the padding region, including corner +/-1-texel curtain gradient taps.
+    uv_probe = re.sub(r"\bvoid main\(\)", "void vhMarchMain()", fragment, count=1) + """
+uniform vec2 testUv;
+uniform int testMode;
+void main()
+{
+    if (testMode == 0) {
+        outFog = textureLod(fogField, vhFieldSampleUv(testUv, fieldTextureSize), 0.0);
+    } else if (testMode == 1) {
+        outFog = textureLod(fogResidual, vhFieldSampleUv(testUv, residualTextureSize), 0.0);
+    } else {
+        vec2 fieldTexel = 1.0 / vec2(fieldWidth, fieldHeight);
+        float gx = textureLod(fogField, vhFieldSampleUv(testUv + vec2(fieldTexel.x, 0.0), fieldTextureSize), 0.0).r
+            - textureLod(fogField, vhFieldSampleUv(testUv - vec2(fieldTexel.x, 0.0), fieldTextureSize), 0.0).r;
+        float gy = textureLod(fogField, vhFieldSampleUv(testUv + vec2(0.0, fieldTexel.y), fieldTextureSize), 0.0).r
+            - textureLod(fogField, vhFieldSampleUv(testUv - vec2(0.0, fieldTexel.y), fieldTextureSize), 0.0).r;
+        outFog = vec4(gx, gy, 0.0, 1.0);
+    }
+    outDistance = vec2(0.0);
+}
+"""
+    up = gl.program(probe_vertex, uv_probe)
+    lw, lh = 8, 6
+
+    def make_field(cap_w, cap_h, offset):
+        buf = []
+        for y in range(cap_h):
+            for x in range(cap_w):
+                if x < lw and y < lh:
+                    buf.extend((offset + x * 0.1 + y * 0.03, 100.0 + x + y * 2.0, x * 0.25, 0.8))
+                else:
+                    buf.extend((99999.0, 99999.0, 99999.0, 99999.0))
+        return buf
+
+    exact_main = make_field(lw, lh, 1.0)
+    exact_res = make_field(lw, lh, 5.0)
+    padded_main = make_field(16, 12, 1.0)
+    padded_res = make_field(24, 16, 5.0)
+
+    def eval_uv(uv, mode, main_dim, main_buf, res_dim, res_buf):
+        gl.fn("UseProgram", None, h.C.c_uint)(up)
+        for k, v in {
+            "fieldWidth": float(lw),
+            "fieldHeight": float(lh),
+            "fieldTextureSize": (float(main_dim[0]), float(main_dim[1])),
+            "residualTextureSize": (float(res_dim[0]), float(res_dim[1])),
+            "testUv": uv,
+        }.items():
+            gl.uniform(up, k, v)
+        gl.uniform(up, "testMode", mode, integer=True)
+        return gl.render_target(up, 1, 1, [
+            ("fogField", main_dim[0], main_dim[1], main_buf),
+            ("fogResidual", res_dim[0], res_dim[1], res_buf),
+        ])[2][:4]
+
+    for uv in ((0.37, 0.41), (0.0, 0.0), (1.0, 1.0), (-0.25, 1.25), (0.99, 0.01)):
+        for mode in (0, 1, 2):
+            e = eval_uv(uv, mode, (lw, lh), exact_main, (lw, lh), exact_res)
+            p = eval_uv(uv, mode, (16, 12), padded_main, (24, 16), padded_res)
+            diff = max(abs(a - b) for a, b in zip(e, p))
+            assert all(abs(v) < 1000.0 for v in p), f"padding sentinel leaked at uv={uv} mode={mode}: {p}"
+            assert diff < 1e-4, f"padded vs exact mismatch at uv={uv} mode={mode}: exact={e}, padded={p}"
+    print("padded dual-capacity fogField/fogResidual UV clamp checks passed (exact parity, 0 sentinel leaks)")
     print("seam fog cloud checks passed")
 finally:
     gl.close()

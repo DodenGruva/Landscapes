@@ -1281,81 +1281,86 @@ internal static class LodSilhouetteFogVolume
         // Every texel of the field's extent is written below, so a reused array needs no clearing.
         int texelCount = checked(width * height * 4);
         ushort[] half = halves?.Rent(texelCount) ?? new ushort[texelCount];
-        float maxWeight = 0f;
-        float minGround = float.PositiveInfinity, maxGround = float.NegativeInfinity;
-        int live = 0;
-        Span<float> chosen = stackalloc float[4];
-        for (int z = 0; z < height; z++)
+        bool handedOff = false;
+        try
         {
-            if ((z & 15) == 0) cancellationToken.ThrowIfCancellationRequested();
-            for (int x = 0; x < width; x++)
+            float maxWeight = 0f;
+            float minGround = float.PositiveInfinity, maxGround = float.NegativeInfinity;
+            int live = 0;
+            Span<float> chosen = stackalloc float[4];
+            for (int z = 0; z < height; z++)
             {
-                int at = (z * width + x) * 4;
-                float bestPresence = 0f;
-                bool have = false;
+                if ((z & 15) == 0) cancellationToken.ThrowIfCancellationRequested();
+                for (int x = 0; x < width; x++)
+                {
+                    int at = (z * width + x) * 4;
+                    float bestPresence = 0f;
+                    bool have = false;
 
-                if (shown != null && TexelIndex(next, shown, x, z) is int shownAt)
-                {
-                    float r = Half(shown, shownAt), g = Half(shown, shownAt + 1);
-                    float b = Half(shown, shownAt + 2), a = Half(shown, shownAt + 3);
-                    // Where the new field already draws the same fog, nothing needs to dissolve.
-                    // Compared as uploaded, so half-float rounding far out cannot differ.
-                    bool same = MathF.Abs(r - NextHalf(at)) < 0.5f
-                        && MathF.Abs(g - NextHalf(at + 1)) < 0.5f
-                        && MathF.Abs(a - NextHalf(at + 3)) < 0.02f;
-                    float weight = same ? 0f : a + headStart;
-                    chosen[0] = r;
-                    chosen[1] = g;
-                    chosen[2] = b;
-                    chosen[3] = weight;
-                    bestPresence = Presence(weight, r);
-                    have = true;
-                }
-                if (fading != null && TexelIndex(next, fading, x, z) is int fadingAt)
-                {
-                    float r = Half(fading, fadingAt);
-                    float weight = Half(fading, fadingAt + 3) - fadingElapsed;
-                    float presence = Presence(weight, r);
-                    if (!have || presence > bestPresence)
+                    if (shown != null && TexelIndex(next, shown, x, z) is int shownAt)
                     {
+                        float r = Half(shown, shownAt), g = Half(shown, shownAt + 1);
+                        float b = Half(shown, shownAt + 2), a = Half(shown, shownAt + 3);
+                        // Where the new field already draws the same fog, nothing needs to dissolve.
+                        // Compared as uploaded, so half-float rounding far out cannot differ.
+                        bool same = MathF.Abs(r - NextHalf(at)) < 0.5f
+                            && MathF.Abs(g - NextHalf(at + 1)) < 0.5f
+                            && MathF.Abs(a - NextHalf(at + 3)) < 0.02f;
+                        float weight = same ? 0f : a + headStart;
                         chosen[0] = r;
-                        chosen[1] = Half(fading, fadingAt + 1);
-                        chosen[2] = Half(fading, fadingAt + 2);
-                        chosen[3] = MathF.Max(0f, weight);
-                        bestPresence = presence;
+                        chosen[1] = g;
+                        chosen[2] = b;
+                        chosen[3] = weight;
+                        bestPresence = Presence(weight, r);
                         have = true;
                     }
+                    if (fading != null && TexelIndex(next, fading, x, z) is int fadingAt)
+                    {
+                        float r = Half(fading, fadingAt);
+                        float weight = Half(fading, fadingAt + 3) - fadingElapsed;
+                        float presence = Presence(weight, r);
+                        if (!have || presence > bestPresence)
+                        {
+                            chosen[0] = r;
+                            chosen[1] = Half(fading, fadingAt + 1);
+                            chosen[2] = Half(fading, fadingAt + 2);
+                            chosen[3] = MathF.Max(0f, weight);
+                            bestPresence = presence;
+                            have = true;
+                        }
+                    }
+                    if (!have)
+                    {
+                        // Outside both old lattices: no old fog, on the new field's own geometry
+                        // so filtering toward a live neighbour stays smooth.
+                        chosen[0] = next.Texels[at];
+                        chosen[1] = next.Texels[at + 1];
+                        chosen[2] = next.Texels[at + 2];
+                        chosen[3] = 0f;
+                    }
+                    for (int channel = 0; channel < 4; channel++)
+                        half[at + channel] = BitConverter.HalfToUInt16Bits((Half)chosen[channel]);
+                    if (chosen[3] <= 0f) continue;
+                    live++;
+                    maxWeight = MathF.Max(maxWeight, chosen[3]);
+                    minGround = MathF.Min(minGround, chosen[1]);
+                    maxGround = MathF.Max(maxGround, chosen[1]);
                 }
-                if (!have)
-                {
-                    // Outside both old lattices: no old fog, on the new field's own geometry
-                    // so filtering toward a live neighbour stays smooth.
-                    chosen[0] = next.Texels[at];
-                    chosen[1] = next.Texels[at + 1];
-                    chosen[2] = next.Texels[at + 2];
-                    chosen[3] = 0f;
-                }
-                for (int channel = 0; channel < 4; channel++)
-                    half[at + channel] = BitConverter.HalfToUInt16Bits((Half)chosen[channel]);
-                if (chosen[3] <= 0f) continue;
-                live++;
-                maxWeight = MathF.Max(maxWeight, chosen[3]);
-                minGround = MathF.Min(minGround, chosen[1]);
-                maxGround = MathF.Max(maxGround, chosen[1]);
             }
+            if (live == 0) return null;
+            handedOff = true;
+            return new LodSilhouetteFogResidual
+            {
+                Layer = new LodSilhouetteFogLayer(half, width, height, next.OriginBlockX,
+                    next.OriginBlockZ, next.TexelBlocks, minGround, maxGround),
+                MaxWeight = maxWeight,
+                LiveTexels = live,
+            };
         }
-        if (live == 0)
+        finally
         {
-            halves?.Return(half);
-            return null;
+            if (!handedOff) halves?.Return(half);
         }
-        return new LodSilhouetteFogResidual
-        {
-            Layer = new LodSilhouetteFogLayer(half, width, height, next.OriginBlockX,
-                next.OriginBlockZ, next.TexelBlocks, minGround, maxGround),
-            MaxWeight = maxWeight,
-            LiveTexels = live,
-        };
 
         float Presence(float weight, float signed) => weight <= 0f ? 0f
             : weight * MathF.Exp(-MathF.Max(0f, MathF.Abs(signed) - core) / shoulder);

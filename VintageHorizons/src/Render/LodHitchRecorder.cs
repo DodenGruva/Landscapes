@@ -186,7 +186,7 @@ public sealed class LodHitchRecorder : IRenderer
     const int HistogramBuckets = 10_000;
     const int MaxRecords = 1 << 16;
     const int WorstKept = 5;
-    const int MaxDepth = 6;
+    const int MaxDepth = 8;
     const int MaxNames = 1024;
 
     const string OwnBefore = "before vh:hitchrecorder";

@@ -105,8 +105,9 @@ public partial class VintageHorizonsModSystem
                 + "timing diagnostic, the fog's upsample does no work (empty) or draws one pixel "
                 + "(tiny), or the march draws one pixel (march); the fog is not drawn properly "
                 + "meanwhile. steps [n]: timing test, every ray stops after n steps (1 to 192; "
-                + "steps alone puts back 192); thick fog may look thinner meanwhile. stats: the full "
-                + "report, written to the log.")
+                + "steps alone puts back 192); thick fog may look thinner meanwhile. upload pool/fresh: "
+                + "A/B switch for reusing bucketed fog field textures with TexSubImage2D (pool, default) "
+                + "or allocating fresh textures each publish (fresh). stats: the full report, written to the log.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("action"),
                 capi.ChatCommands.Parsers.OptionalWord("value"))
             .HandleWith(args =>
@@ -163,12 +164,19 @@ public partial class VintageHorizonsModSystem
                                 + LodTerrainRenderer.SilhouetteFogMaxSteps + ", or .dlfog steps alone for the usual "
                                 + LodTerrainRenderer.SilhouetteFogMaxSteps);
                         break;
+                    case "upload":
+                        if (value is not (null or "pool" or "fresh"))
+                            return TextCommandResult.Error("[Landscapes] use .dlfog upload pool or .dlfog upload fresh");
+                        renderer.SilhouetteFogUseTexturePool = value == null
+                            ? !renderer.SilhouetteFogUseTexturePool
+                            : value == "pool";
+                        break;
                     case "stats":
                         break;
                     default:
                         return TextCommandResult.Error("[Landscapes] use .dlfog, .dlfog on, .dlfog off, "
                             + ".dlfog memory on|off, .dlfog sparse on|off, .dlfog fullres, .dlfog halfres, "
-                            + ".dlfog probe empty|tiny|march|off, .dlfog steps [n] or .dlfog stats");
+                            + ".dlfog probe empty|tiny|march|off, .dlfog steps [n], .dlfog upload pool|fresh or .dlfog stats");
                 }
                 // The full report goes to the log only: a long reply in chat made every later
                 // command freeze the game while the chat laid it out again (owner's dev.70 test).
@@ -211,7 +219,8 @@ public partial class VintageHorizonsModSystem
     string DescribeSeamFogShort() => !renderer.SilhouetteFogEnabled
         ? "seam fog off"
         : "seam fog on, memory " + (renderer.SilhouetteFogMemory ? "on" : "off")
-            + ", sparse " + (renderer.SilhouetteFogSparse ? "on" : "off") + ", "
+            + ", sparse " + (renderer.SilhouetteFogSparse ? "on" : "off")
+            + ", upload " + (renderer.SilhouetteFogUseTexturePool ? "pool" : "fresh") + ", "
             + (renderer.SilhouetteFogFullResolution ? "full resolution (diagnostic)" : "half resolution")
             + SeamFogProbeText();
 

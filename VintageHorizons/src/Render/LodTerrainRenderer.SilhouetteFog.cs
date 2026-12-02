@@ -15,7 +15,188 @@ public partial class LodTerrainRenderer
     /// </summary>
     readonly record struct SilhouetteFogBuildOutcome(
         long Revision, LodSilhouetteFogFieldArrays? Field, LodSilhouetteFogResidual? Residual,
-        long Started, string Failure, bool Cancelled);
+        long Started, float ReachBlocks, bool Globe, bool Curtain, string Failure, bool Cancelled);
+
+    readonly record struct PendingSilhouetteFogRequest(
+        float ReachBlocks, Func<int, int, float> HeightAtGrid, bool Globe, bool Curtain,
+        bool FollowsTerrain);
+
+    /// <summary>One allocated Rgba16f fog texture and its physical backing capacity.</summary>
+    internal readonly record struct SilhouetteFogTextureSlot(
+        int Handle, int CapWidth, int CapHeight, long RetiredFrame = long.MinValue)
+    {
+        public bool IsValid => Handle != 0;
+        public long Bytes => (long)CapWidth * CapHeight * 8L;
+    }
+
+    /// <summary>
+    /// 2-slot FIFO pool of bucket-sized Rgba16f fog textures for TexSubImage2D reuse (0.5.4-dev.16).
+    /// Bucketed storage avoids fresh TexImage2D/DeleteTexture churn as tightly cropped seam-fog
+    /// bounds jitter during join and flight. Enforcing a minimum frame age before reuse guarantees
+    /// a retired or dissolved texture is never overwritten while still in flight on the GPU (G341).
+    /// </summary>
+    internal sealed class SilhouetteFogTexturePool
+    {
+        internal const int MaxSpares = 2;
+        internal const int BucketGranularity = 256;
+        internal const long MinReuseAgeFrames = 4;
+
+        readonly List<SilhouetteFogTextureSlot> spares = new(MaxSpares + 1);
+
+        public int SpareCount => spares.Count;
+
+        public long SpareBytes
+        {
+            get
+            {
+                long total = 0;
+                for (int i = 0; i < spares.Count; i++) total += spares[i].Bytes;
+                return total;
+            }
+        }
+
+        internal static int BucketEdge(int size)
+        {
+            int clamped = Math.Clamp(size, 2, LodSilhouetteFogVolume.MaxFieldTextureEdge);
+            int rounded = (clamped + BucketGranularity - 1) & ~(BucketGranularity - 1);
+            return Math.Min(LodSilhouetteFogVolume.MaxFieldTextureEdge, rounded);
+        }
+
+        internal static bool FitsBucket(int capWidth, int capHeight, int width, int height)
+        {
+            if (capWidth < width || capHeight < height) return false;
+            int bucketW = BucketEdge(width);
+            int bucketH = BucketEdge(height);
+            return capWidth <= bucketW * 2 && capHeight <= bucketH * 2;
+        }
+
+        public bool ContainsHandle(int handle)
+        {
+            if (handle == 0) return false;
+            for (int i = 0; i < spares.Count; i++)
+                if (spares[i].Handle == handle) return true;
+            return false;
+        }
+
+        /// <summary>Takes the oldest spare aged at least MinReuseAgeFrames whose capacity fits (width, height).</summary>
+        public bool TryTakeMatching(int width, int height, long currentFrame, out SilhouetteFogTextureSlot slot)
+        {
+            for (int i = 0; i < spares.Count; i++)
+            {
+                SilhouetteFogTextureSlot candidate = spares[i];
+                if (candidate.RetiredFrame != long.MinValue
+                    && currentFrame - candidate.RetiredFrame < MinReuseAgeFrames)
+                    continue;
+                if (FitsBucket(candidate.CapWidth, candidate.CapHeight, width, height))
+                {
+                    spares.RemoveAt(i);
+                    slot = candidate;
+                    return true;
+                }
+            }
+            slot = default;
+            return false;
+        }
+
+        /// <summary>Returns a retired texture to the tail of the FIFO pool, evicting the oldest if full.</summary>
+        public void Return(SilhouetteFogTextureSlot slot, long retiredFrame, Action<int> deleteTexture)
+        {
+            if (!slot.IsValid) return;
+            if (ContainsHandle(slot.Handle))
+                throw new InvalidOperationException(
+                    $"seam-fog texture handle {slot.Handle} returned to pool while already pooled");
+            spares.Add(slot with { RetiredFrame = retiredFrame });
+            while (spares.Count > MaxSpares)
+            {
+                SilhouetteFogTextureSlot evicted = spares[0];
+                spares.RemoveAt(0);
+                deleteTexture(evicted.Handle);
+            }
+        }
+
+        public void Clear(Action<int> deleteTexture)
+        {
+            for (int i = 0; i < spares.Count; i++)
+                if (spares[i].IsValid) deleteTexture(spares[i].Handle);
+            spares.Clear();
+        }
+    }
+
+    /// <summary>
+    /// Coalescing revision gate for seam-fog field builds (0.5.4-dev.16). While one background
+    /// build is running, newer seam-mask changes overwrite the pending request without running
+    /// Prepare synchronously every frame; Prepare runs once when the worker slot opens. Mode
+    /// switches drop/cancel only work owned by the outgoing mode without stranding the incoming one.
+    /// </summary>
+    internal struct SilhouetteFogBuildGate
+    {
+        public long BuildRevision { get; private set; }
+        public long PendingRevision { get; private set; }
+        public bool HasPending { get; private set; }
+        public bool PendingFollowsTerrain { get; private set; }
+        public bool BuildRunning { get; private set; }
+        public bool RunningFollowsTerrain { get; private set; }
+
+        /// <summary>Records a newer mask/settings request; returns true if an unstarted request was coalesced.</summary>
+        public bool Queue(bool followsTerrain)
+        {
+            bool coalesced = HasPending;
+            BuildRevision++;
+            PendingRevision = BuildRevision;
+            HasPending = true;
+            PendingFollowsTerrain = followsTerrain;
+            return coalesced;
+        }
+
+        /// <summary>Claims the pending request when the worker slot is free.</summary>
+        public bool TryTakePendingForStart(out long revision)
+        {
+            if (BuildRunning || !HasPending)
+            {
+                revision = 0;
+                return false;
+            }
+            HasPending = false;
+            BuildRunning = true;
+            RunningFollowsTerrain = PendingFollowsTerrain;
+            revision = PendingRevision;
+            return true;
+        }
+
+        /// <summary>Releases the worker slot and returns true only when this outcome is still newest.</summary>
+        public bool CompleteRunning(long outcomeRevision)
+        {
+            BuildRunning = false;
+            return outcomeRevision == BuildRevision && !HasPending;
+        }
+
+        /// <summary>
+        /// Drops pending work owned by the outgoing mode only, and returns true if the running
+        /// build also belongs to the outgoing mode (caller cancels its token while keeping the
+        /// task until harvested so scratch stays single-owner). Re-stamps PendingRevision when
+        /// work for the incoming mode is already pending so bumping BuildRevision never strands it.
+        /// </summary>
+        public bool DropForMode(bool outgoingFollowsTerrain, out bool droppedPending)
+        {
+            droppedPending = HasPending && PendingFollowsTerrain == outgoingFollowsTerrain;
+            if (droppedPending) HasPending = false;
+            bool cancelRunning = BuildRunning && RunningFollowsTerrain == outgoingFollowsTerrain;
+            if (cancelRunning)
+            {
+                BuildRevision++;
+                if (HasPending) PendingRevision = BuildRevision;
+            }
+            return cancelRunning;
+        }
+
+        /// <summary>Invalidates any running or pending build.</summary>
+        public void Cancel()
+        {
+            BuildRevision++;
+            HasPending = false;
+            BuildRunning = false;
+        }
+    }
 
     internal const double SilhouetteFogAfterOitOrder = 1.0;
 
@@ -45,6 +226,8 @@ public partial class LodTerrainRenderer
     IShaderProgram? silhouetteFogCompositeProg;
     IShaderProgram? silhouetteFogMaskProg;
     int silhouetteFogFieldTexture;
+    int silhouetteFogFieldCapWidth;
+    int silhouetteFogFieldCapHeight;
     int silhouetteFogVao;
     bool silhouetteFogVolumeFailed;
     int silhouetteFogFieldOriginX;
@@ -60,9 +243,21 @@ public partial class LodTerrainRenderer
     bool silhouetteFogGeometryDirty;
     Task<SilhouetteFogBuildOutcome>? silhouetteFogBuildTask;
     CancellationTokenSource? silhouetteFogBuildCancellation;
-    LodSilhouetteFogVolume.Prepared? silhouetteFogPendingBuild;
-    long silhouetteFogBuildRevision;
-    long silhouetteFogPendingRevision;
+    SilhouetteFogBuildGate silhouetteFogBuildGate;
+    PendingSilhouetteFogRequest? silhouetteFogPendingRequest;
+    readonly SilhouetteFogTexturePool silhouetteFogTexturePool = new();
+    long silhouetteFogLastPublishFrame = -1;
+    /// <summary>A/B switch (<c>.dlfog upload pool|fresh</c>): reuse bucketed fog textures via TexSubImage2D (default) or allocate fresh textures each publish.</summary>
+    public bool SilhouetteFogUseTexturePool { get; set; } = true;
+    internal long SilhouetteFogPublishes { get; private set; }
+    internal int SilhouetteFogLastUploadBytes { get; private set; }
+    internal bool SilhouetteFogLastHadResidual { get; private set; }
+    internal long SilhouetteFogPrepareRuns { get; private set; }
+    internal long SilhouetteFogQueueCoalesced { get; private set; }
+    internal long SilhouetteFogStaleDiscarded { get; private set; }
+    internal long SilhouetteFogTextureAllocations { get; private set; }
+    internal long SilhouetteFogTextureReuses { get; private set; }
+    internal long SilhouetteFogPeakTextureBytes { get; private set; }
     int silhouetteFogErrorChecksLeft = 240;
     bool silhouetteFogReportedPendingError;
     float silhouetteFogDriftBlocks;
@@ -96,6 +291,8 @@ public partial class LodTerrainRenderer
     LodSilhouetteFogVolume.Scratch? silhouetteFogScratch = new();
     readonly LodSilhouetteFogVolume.HalfPool silhouetteFogHalves = new();
     int silhouetteFogResidualTexture;
+    int silhouetteFogResidualCapWidth;
+    int silhouetteFogResidualCapHeight;
     long silhouetteFogResidualStarted;
     float silhouetteFogResidualMaxWeight;
 
@@ -337,35 +534,73 @@ public partial class LodTerrainRenderer
             return;
         }
 
-        try
+        // Mode/reach metadata is carried on the request and applied only when its field publishes
+        // so the field currently on screen never draws with the incoming mode's settings.
+        bool followsTerrain = curtain;
+        if (silhouetteFogBuildGate.Queue(followsTerrain)) SilhouetteFogQueueCoalesced++;
+        silhouetteFogPendingRequest = new PendingSilhouetteFogRequest(
+            reachBlocks, heightAtGrid, globe, curtain, followsTerrain);
+        silhouetteFogGeometryDirty = false;
+        // One transform at a time. While a build is running, newer seam-mask updates coalesce
+        // without tracing paths synchronously every frame; Prepare runs once the worker slot opens.
+        TryStartPendingSilhouetteFogBuild();
+    }
+
+    void DropPendingSilhouetteFogRequest(bool outgoingFollowsTerrain)
+    {
+        bool cancelRunning = silhouetteFogBuildGate.DropForMode(
+            outgoingFollowsTerrain, out bool droppedPending);
+        if (droppedPending)
         {
-            LodSilhouetteFogVolume.Prepared prepared = LodSilhouetteFogVolume.Prepare(
-                silhouetteSeamMask, heightAtGrid, SilhouetteFogSpillBlocks,
-                LodSilhouetteFogVolume.TexelBlocksForReach(
-                    reachBlocks, SilhouetteFogSpillBlocks));
-            silhouetteFogReachBlocks = reachBlocks;
-            silhouetteFogGlobe = globe;
-            silhouetteFogCurtain = curtain;
-            silhouetteFogPendingBuild = prepared;
-            silhouetteFogPendingRevision = ++silhouetteFogBuildRevision;
-            silhouetteFogGeometryDirty = false;
-            // One transform at a time. A moving visible window replaces the pending snapshot but
-            // does not repeatedly cancel the running job and starve publication under motion.
-            if (silhouetteFogBuildTask == null)
-                StartPendingSilhouetteFogBuild();
+            silhouetteFogPendingRequest = null;
+            if (!silhouetteFogBuildGate.HasPending) silhouetteFogGeometryDirty = true;
         }
-        catch (Exception e)
+        if (cancelRunning)
         {
-            StopSilhouetteFog(e.Message);
+            // Cancel the obsolete worker token while keeping silhouetteFogBuildTask until harvest
+            // so silhouetteFogScratch stays strictly single-owner.
+            try { silhouetteFogBuildCancellation?.Cancel(); }
+            catch (ObjectDisposedException) { }
         }
+    }
+
+    void TryStartPendingSilhouetteFogBuild()
+    {
+        // Stagger by 1 frame after a publish so a single frame never stacks fogupload + fogswap + fogprep.
+        if (!silhouetteFogBuildGate.HasPending || silhouetteFogBuildTask != null
+            || frameCounter == silhouetteFogLastPublishFrame)
+            return;
+        try { StartPendingSilhouetteFogBuild(); }
+        catch (Exception e) { StopSilhouetteFog(e.Message); }
     }
 
     void StartPendingSilhouetteFogBuild()
     {
-        LodSilhouetteFogVolume.Prepared? prepared = silhouetteFogPendingBuild;
-        if (prepared == null || silhouetteFogBuildTask != null) return;
-        long revision = silhouetteFogPendingRevision;
-        silhouetteFogPendingBuild = null;
+        if (!silhouetteFogBuildGate.HasPending || silhouetteFogBuildTask != null) return;
+        if (!SilhouetteFogEnabled || !silhouetteSeamMask.HasEdges)
+        {
+            ClearSilhouetteFogField();
+            silhouetteSeamMask.MarkUploaded();
+            return;
+        }
+        PendingSilhouetteFogRequest? pending = silhouetteFogPendingRequest;
+        if (pending == null || !silhouetteFogBuildGate.TryTakePendingForStart(out long revision)) return;
+        silhouetteFogPendingRequest = null;
+        PendingSilhouetteFogRequest request = pending.Value;
+        if (request.FollowsTerrain) terrainFogHeights.Clear();
+        LodSilhouetteFogVolume.Prepared prepared;
+        LodHitchMarks.Scope prepPart = LodHitchMarks.EnterPart(
+            HitchPrepareFarseerOther, HitchPrepareFarseerFogPrep, timeGpu: false);
+        try
+        {
+            // Read reach from the queued request (not silhouetteFogReachBlocks, which updates at publish).
+            prepared = LodSilhouetteFogVolume.Prepare(
+                silhouetteSeamMask, request.HeightAtGrid, SilhouetteFogSpillBlocks,
+                LodSilhouetteFogVolume.TexelBlocksForReach(
+                    request.ReachBlocks, SilhouetteFogSpillBlocks));
+            SilhouetteFogPrepareRuns++;
+        }
+        finally { prepPart.Leave(); }
         silhouetteFogBuildCancellation = new CancellationTokenSource();
         CancellationToken token = silhouetteFogBuildCancellation.Token;
         // What is on screen now is what the new field must let dissolve. Nothing is published
@@ -378,15 +613,19 @@ public partial class LodTerrainRenderer
             && fadingElapsed < silhouetteFogResidualMaxWeight ? silhouetteFogResidualLayer : null;
         float headStart = fadeSeconds > 0f ? silhouetteFogBuildSeconds / fadeSeconds : 0f;
         LodSilhouetteFogVolume.HalfPool halves = silhouetteFogHalves;
+        float requestReach = request.ReachBlocks;
+        bool requestGlobe = request.Globe;
+        bool requestCurtain = request.Curtain;
         silhouetteFogBuildTask = Task.Run(() =>
         {
             long allocationStart = LodHitchActivity.StartJob();
             LodSilhouetteFogVolume.Scratch? scratch = Interlocked.Exchange(ref silhouetteFogScratch, null);
+            LodSilhouetteFogFieldArrays? field = null;
             try
             {
                 // Bake the noise here, once, so the render thread only ever uploads it.
                 _ = LodSilhouetteFogNoise.Texels;
-                LodSilhouetteFogFieldArrays field = LodSilhouetteFogVolume.Build(
+                field = LodSilhouetteFogVolume.Build(
                     prepared, token, scratch, halves);
                 LodSilhouetteFogResidual? residual = LodSilhouetteFogVolume.BuildResidual(
                     field, shown, fading, fadingElapsed, headStart, prepared.SpillBlocks, token,
@@ -394,15 +633,23 @@ public partial class LodTerrainRenderer
                 // The float texels live in the scratch, which the next build overwrites.
                 // Nothing reads them after this; make a later reader fail loudly, not quietly.
                 if (scratch != null) field.Texels = Array.Empty<float>();
-                return new SilhouetteFogBuildOutcome(revision, field, residual, started, "", false);
+                return new SilhouetteFogBuildOutcome(
+                    revision, field, residual, started, requestReach, requestGlobe, requestCurtain,
+                    "", false);
             }
             catch (OperationCanceledException)
             {
-                return new SilhouetteFogBuildOutcome(revision, null, null, started, "", true);
+                halves.Return(field?.HalfTexels);
+                return new SilhouetteFogBuildOutcome(
+                    revision, null, null, started, requestReach, requestGlobe, requestCurtain,
+                    "", true);
             }
             catch (Exception e)
             {
-                return new SilhouetteFogBuildOutcome(revision, null, null, started, e.Message, false);
+                halves.Return(field?.HalfTexels);
+                return new SilhouetteFogBuildOutcome(
+                    revision, null, null, started, requestReach, requestGlobe, requestCurtain,
+                    e.Message, false);
             }
             finally
             {
@@ -419,29 +666,22 @@ public partial class LodTerrainRenderer
         silhouetteFogHalves.Return(outcome.Residual?.Layer.HalfTexels);
     }
 
-    /// <summary>Main/render thread. Publishes only the newest completed immutable field.</summary>
+    /// <summary>
+    /// Main/render thread. Harvests a finished background build and publishes it only if it is
+    /// still the newest revision. Starting any queued next build waits until after this frame's
+    /// seam-mask check so a mask update on the same frame supersedes an older pending request.
+    /// </summary>
     bool PublishSilhouetteFogVolume()
     {
         Task<SilhouetteFogBuildOutcome>? task = silhouetteFogBuildTask;
-        if (task == null)
-        {
-            try { StartPendingSilhouetteFogBuild(); }
-            catch (Exception e)
-            {
-                StopSilhouetteFog(e.Message);
-                return false;
-            }
-            return true;
-        }
-        if (!task.IsCompleted) return true;
+        if (task == null || !task.IsCompleted) return true;
 
         SilhouetteFogBuildOutcome outcome = task.GetAwaiter().GetResult();
         silhouetteFogBuildCancellation?.Dispose();
         silhouetteFogBuildCancellation = null;
         silhouetteFogBuildTask = null;
 
-        bool newest = outcome.Revision == silhouetteFogBuildRevision
-            && silhouetteFogPendingBuild == null;
+        bool newest = silhouetteFogBuildGate.CompleteRunning(outcome.Revision);
         if (newest && !outcome.Cancelled && outcome.Field == null)
         {
             StopSilhouetteFog(outcome.Failure);
@@ -451,7 +691,7 @@ public partial class LodTerrainRenderer
         {
             try
             {
-                PublishSilhouetteFogField(outcome.Field, outcome.Residual, outcome.Started);
+                PublishSilhouetteFogField(outcome);
             }
             catch (Exception e)
             {
@@ -461,78 +701,129 @@ public partial class LodTerrainRenderer
         }
         else
         {
+            if (!outcome.Cancelled && outcome.Field != null) SilhouetteFogStaleDiscarded++;
             ReturnUnshownSilhouetteFogArrays(outcome);
-        }
-        try { StartPendingSilhouetteFogBuild(); }
-        catch (Exception e)
-        {
-            StopSilhouetteFog(e.Message);
-            return false;
         }
         return true;
     }
 
-    void PublishSilhouetteFogField(LodSilhouetteFogFieldArrays arrays,
-        LodSilhouetteFogResidual? residual, long started)
+    void PublishSilhouetteFogField(SilhouetteFogBuildOutcome outcome)
     {
+        LodSilhouetteFogFieldArrays arrays = outcome.Field!;
+        LodSilhouetteFogResidual? residual = outcome.Residual;
+        long started = outcome.Started;
+        bool usePool = SilhouetteFogUseTexturePool;
         // What this publication takes off the screen. Read before anything is replaced.
         ushort[]? previousShown = silhouetteFogShownLayer?.HalfTexels;
         ushort[]? previousResidual = silhouetteFogResidualLayer?.HalfTexels;
-        int next = UploadSilhouetteFogField(arrays.HalfTexels, arrays.Width, arrays.Height);
-        int nextResidual = 0;
+
+        SilhouetteFogTextureSlot next = default;
+        SilhouetteFogTextureSlot nextResidual = default;
+        bool nextReused = false;
+        bool residualReused = false;
+        int newNoise = 0;
+
+        LodHitchMarks.Scope uploadPart = LodHitchMarks.EnterPart(
+            HitchPrepareFarseerOther, HitchPrepareFarseerFogUpload, timeGpu: false);
         try
         {
-            if (residual != null)
-                nextResidual = UploadSilhouetteFogField(residual.Layer.HalfTexels,
-                    residual.Layer.Width, residual.Layer.Height);
-            if (silhouetteFogNoiseTexture == 0)
-                silhouetteFogNoiseTexture = UploadSilhouetteFogNoise();
+            UploadSilhouetteFogBatch(
+                arrays, residual, usePool,
+                out next, out nextReused, out nextResidual, out residualReused, out newNoise);
         }
-        catch
-        {
-            GL.DeleteTexture(next);
-            if (nextResidual != 0) GL.DeleteTexture(nextResidual);
-            throw;
-        }
-        long now = Stopwatch.GetTimestamp();
-        float buildSeconds = (float)((now - started) / (double)Stopwatch.Frequency);
-        if (float.IsFinite(buildSeconds) && buildSeconds >= 0f)
-            silhouetteFogBuildSeconds = MathF.Min(0.5f,
-                silhouetteFogBuildSeconds + (buildSeconds - silhouetteFogBuildSeconds) * 0.25f);
-        DisposeSilhouetteFogResidual();
-        if (residual != null)
-        {
-            silhouetteFogResidualTexture = nextResidual;
-            silhouetteFogResidualLayer = residual.Layer;
-            silhouetteFogResidualMaxWeight = residual.MaxWeight;
-            silhouetteFogResidualStarted = started;
-        }
-        silhouetteFogShownLayer = arrays.Layer;
-        int old = silhouetteFogFieldTexture;
-        silhouetteFogFieldTexture = next;
-        silhouetteFogCoreBlocks = arrays.CoreBlocks;
-        silhouetteFogStaircaseDeviation = arrays.StaircaseDeviationBlocks;
-        silhouetteFogFieldOriginX = arrays.OriginBlockX;
-        silhouetteFogFieldOriginZ = arrays.OriginBlockZ;
-        silhouetteFogFieldWidth = arrays.Width;
-        silhouetteFogFieldHeight = arrays.Height;
-        silhouetteFogFieldTexelBlocks = arrays.TexelBlocks;
-        silhouetteFogMinGroundY = arrays.MinGroundY;
-        silhouetteFogMaxGroundY = arrays.MaxGroundY;
-        silhouetteFogBoundaryEdges = arrays.BoundaryEdges;
-        silhouetteSeamMask.MarkUploaded();
-        if (old != 0) GL.DeleteTexture(old);
+        finally { uploadPart.Leave(); }
 
-        // The textures hold copies; the replaced arrays were last read by the build that just
-        // finished, and the next build starts only after this returns.
-        silhouetteFogHalves.Return(previousShown);
-        silhouetteFogHalves.Return(previousResidual);
+        LodHitchMarks.Scope swapPart = LodHitchMarks.EnterPart(
+            HitchPrepareFarseerOther, HitchPrepareFarseerFogSwap, timeGpu: false);
+        try
+        {
+            if (newNoise != 0) silhouetteFogNoiseTexture = newNoise;
+            long now = Stopwatch.GetTimestamp();
+            float buildSeconds = (float)((now - started) / (double)Stopwatch.Frequency);
+            if (float.IsFinite(buildSeconds) && buildSeconds >= 0f)
+                silhouetteFogBuildSeconds = MathF.Min(0.5f,
+                    silhouetteFogBuildSeconds + (buildSeconds - silhouetteFogBuildSeconds) * 0.25f);
+
+            var oldFieldSlot = new SilhouetteFogTextureSlot(
+                silhouetteFogFieldTexture, silhouetteFogFieldCapWidth, silhouetteFogFieldCapHeight);
+            var oldResidualSlot = new SilhouetteFogTextureSlot(
+                silhouetteFogResidualTexture, silhouetteFogResidualCapWidth, silhouetteFogResidualCapHeight);
+
+            silhouetteFogResidualTexture = residual != null ? nextResidual.Handle : 0;
+            silhouetteFogResidualCapWidth = residual != null ? nextResidual.CapWidth : 0;
+            silhouetteFogResidualCapHeight = residual != null ? nextResidual.CapHeight : 0;
+            silhouetteFogResidualLayer = residual?.Layer;
+            silhouetteFogResidualMaxWeight = residual?.MaxWeight ?? 0f;
+            silhouetteFogResidualStarted = residual != null ? started : 0;
+
+            silhouetteFogShownLayer = arrays.Layer;
+            silhouetteFogFieldTexture = next.Handle;
+            silhouetteFogFieldCapWidth = next.CapWidth;
+            silhouetteFogFieldCapHeight = next.CapHeight;
+            silhouetteFogReachBlocks = outcome.ReachBlocks;
+            silhouetteFogGlobe = outcome.Globe;
+            silhouetteFogCurtain = outcome.Curtain;
+            silhouetteFogCoreBlocks = arrays.CoreBlocks;
+            silhouetteFogStaircaseDeviation = arrays.StaircaseDeviationBlocks;
+            silhouetteFogFieldOriginX = arrays.OriginBlockX;
+            silhouetteFogFieldOriginZ = arrays.OriginBlockZ;
+            silhouetteFogFieldWidth = arrays.Width;
+            silhouetteFogFieldHeight = arrays.Height;
+            silhouetteFogFieldTexelBlocks = arrays.TexelBlocks;
+            silhouetteFogMinGroundY = arrays.MinGroundY;
+            silhouetteFogMaxGroundY = arrays.MaxGroundY;
+            silhouetteFogBoundaryEdges = arrays.BoundaryEdges;
+            silhouetteSeamMask.MarkUploaded();
+
+            // Recycle or release replaced textures AFTER live handles are swapped so a handle
+            // is never simultaneously live and pooled.
+            RetireSilhouetteFogTexture(oldFieldSlot, usePool);
+            RetireSilhouetteFogTexture(oldResidualSlot, usePool);
+            if (!usePool && silhouetteFogTexturePool.SpareCount > 0)
+                silhouetteFogTexturePool.Clear(GL.DeleteTexture);
+
+            // The textures hold copies; the replaced arrays were last read by the build that just
+            // finished, and the next build starts only after this returns.
+            silhouetteFogHalves.Return(previousShown);
+            silhouetteFogHalves.Return(previousResidual);
+
+            silhouetteFogLastPublishFrame = frameCounter;
+            SilhouetteFogPublishes++;
+            long mainBytes = (long)arrays.Width * arrays.Height * 8L;
+            long residualBytes = residual != null
+                ? (long)residual.Layer.Width * residual.Layer.Height * 8L
+                : 0L;
+            SilhouetteFogLastUploadBytes = (int)Math.Min(int.MaxValue, mainBytes + residualBytes);
+            SilhouetteFogLastHadResidual = residual != null;
+            long liveBytes = next.Bytes + nextResidual.Bytes + silhouetteFogTexturePool.SpareBytes;
+            if (liveBytes > SilhouetteFogPeakTextureBytes) SilhouetteFogPeakTextureBytes = liveBytes;
+            if (!nextReused || (residual != null && !residualReused))
+            {
+                capi.Logger.Debug(
+                    "[Landscapes] seam-fog field published {0}x{1} (backing {2}x{3}, {4:0.1} KiB){5}; "
+                    + "pool {6} alloc / {7} reuse, peak {8:0.1} MiB.",
+                    arrays.Width, arrays.Height, next.CapWidth, next.CapHeight, mainBytes / 1024.0,
+                    residual != null
+                        ? $" + residual {residual.Layer.Width}x{residual.Layer.Height} (backing {nextResidual.CapWidth}x{nextResidual.CapHeight}, {residualBytes / 1024.0:0.1} KiB)"
+                        : "",
+                    SilhouetteFogTextureAllocations, SilhouetteFogTextureReuses,
+                    SilhouetteFogPeakTextureBytes / (1024.0 * 1024.0));
+            }
+        }
+        finally { swapPart.Leave(); }
+    }
+
+    void RetireSilhouetteFogTexture(SilhouetteFogTextureSlot slot, bool allowPool)
+    {
+        if (!slot.IsValid) return;
+        if (allowPool) silhouetteFogTexturePool.Return(slot, frameCounter, GL.DeleteTexture);
+        else GL.DeleteTexture(slot.Handle);
     }
 
     void CancelSilhouetteFogBuild()
     {
-        silhouetteFogBuildRevision++;
-        silhouetteFogPendingBuild = null;
+        silhouetteFogBuildGate.Cancel();
+        silhouetteFogPendingRequest = null;
         silhouetteFogBuildCancellation?.Cancel();
         silhouetteFogBuildCancellation?.Dispose();
         silhouetteFogBuildCancellation = null;
@@ -577,9 +868,23 @@ public partial class LodTerrainRenderer
         return (float)Math.Max(0.0, seconds / fadeSeconds);
     }
 
-    /// <summary>A half-float RGBA field texture: the fog field or its residual.</summary>
-    int UploadSilhouetteFogField(ushort[] halfTexels, int width, int height)
+    /// <summary>
+    /// Uploads main field, optional residual, and one-time 3D noise inside a single isolated GL
+    /// error check and state + pixel-unpack guard. Any failure rolls back borrowed/created textures
+    /// without touching the live displayed fog textures (Decision 48).
+    /// </summary>
+    void UploadSilhouetteFogBatch(
+        LodSilhouetteFogFieldArrays arrays, LodSilhouetteFogResidual? residual, bool usePool,
+        out SilhouetteFogTextureSlot next, out bool nextReused,
+        out SilhouetteFogTextureSlot nextResidual, out bool residualReused,
+        out int newNoise)
     {
+        next = default;
+        nextReused = false;
+        nextResidual = default;
+        residualReused = false;
+        newNoise = 0;
+
         if (!LodGlErrorIsolation.TryEstablishBaseline(
                 () => (int)GL.GetError(), out string advisory, out string baselineFailure))
             throw new InvalidOperationException(baselineFailure);
@@ -590,16 +895,96 @@ public partial class LodTerrainRenderer
                 "[Landscapes] {0} before seam-fog field upload; those errors came from an "
                 + "earlier renderer.", advisory);
         }
+
         LodGlStateSnapshot state = LodGlStateGuard.Capture(
             silhouetteFogStateApi, LodGlStateMask.Texture2DUnit0);
-        int texture = 0;
+        int prevUnpackBuffer = GL.GetInteger(GetPName.PixelUnpackBufferBinding);
+        int prevUnpackRowLength = GL.GetInteger(GetPName.UnpackRowLength);
+        int prevUnpackSkipPixels = GL.GetInteger(GetPName.UnpackSkipPixels);
+        int prevUnpackSkipRows = GL.GetInteger(GetPName.UnpackSkipRows);
+        int prevUnpackAlignment = GL.GetInteger(GetPName.UnpackAlignment);
         Exception? failure = null;
         try
         {
+            if (prevUnpackBuffer != 0) GL.BindBuffer(BufferTarget.PixelUnpackBuffer, 0);
+            if (prevUnpackRowLength != 0) GL.PixelStore(PixelStoreParameter.UnpackRowLength, 0);
+            if (prevUnpackSkipPixels != 0) GL.PixelStore(PixelStoreParameter.UnpackSkipPixels, 0);
+            if (prevUnpackSkipRows != 0) GL.PixelStore(PixelStoreParameter.UnpackSkipRows, 0);
+            if (prevUnpackAlignment != 4) GL.PixelStore(PixelStoreParameter.UnpackAlignment, 4);
+
             GL.ActiveTexture(TextureUnit.Texture0);
-            texture = GL.GenTexture();
-            if (texture == 0)
-                throw new InvalidOperationException("the seam-fog field texture was not created");
+            next = UploadSilhouetteFogTextureSlot(
+                arrays.HalfTexels, arrays.Width, arrays.Height, usePool, out nextReused);
+            if (residual != null)
+                nextResidual = UploadSilhouetteFogTextureSlot(
+                    residual.Layer.HalfTexels, residual.Layer.Width, residual.Layer.Height,
+                    usePool, out residualReused);
+            if (silhouetteFogNoiseTexture == 0)
+                newNoise = UploadSilhouetteFogNoiseBody();
+
+            ErrorCode uploadError = GL.GetError();
+            if (uploadError != ErrorCode.NoError)
+                throw new InvalidOperationException(
+                    "seam-fog field upload raised OpenGL " + uploadError);
+        }
+        catch (Exception e)
+        {
+            failure = e;
+        }
+        finally
+        {
+            if (prevUnpackAlignment != 4) GL.PixelStore(PixelStoreParameter.UnpackAlignment, prevUnpackAlignment);
+            if (prevUnpackSkipRows != 0) GL.PixelStore(PixelStoreParameter.UnpackSkipRows, prevUnpackSkipRows);
+            if (prevUnpackSkipPixels != 0) GL.PixelStore(PixelStoreParameter.UnpackSkipPixels, prevUnpackSkipPixels);
+            if (prevUnpackRowLength != 0) GL.PixelStore(PixelStoreParameter.UnpackRowLength, prevUnpackRowLength);
+            if (prevUnpackBuffer != 0) GL.BindBuffer(BufferTarget.PixelUnpackBuffer, prevUnpackBuffer);
+            if (!LodGlStateGuard.TryRestore(
+                    silhouetteFogStateApi, state, out string restoreFailure))
+                failure ??= new InvalidOperationException(
+                    "state restore after seam-fog field upload failed: " + restoreFailure);
+        }
+
+        if (failure == null) return;
+        RollbackSilhouetteFogTexture(next, nextReused);
+        RollbackSilhouetteFogTexture(nextResidual, residualReused);
+        if (newNoise != 0) GL.DeleteTexture(newNoise);
+        throw failure;
+    }
+
+    void RollbackSilhouetteFogTexture(SilhouetteFogTextureSlot slot, bool reused)
+    {
+        if (!slot.IsValid) return;
+        if (reused) silhouetteFogTexturePool.Return(slot, slot.RetiredFrame, GL.DeleteTexture);
+        else GL.DeleteTexture(slot.Handle);
+    }
+
+    /// <summary>
+    /// Uploads one half-float RGBA field or residual into either a reused bucketed spare texture
+    /// (via TexSubImage2D) or a newly allocated texture. Caller holds unit 0, pixel-unpack state,
+    /// and the batch GL.GetError() validation.
+    /// </summary>
+    SilhouetteFogTextureSlot UploadSilhouetteFogTextureSlot(
+        ushort[] halfTexels, int width, int height, bool usePool, out bool reused)
+    {
+        if (usePool && silhouetteFogTexturePool.TryTakeMatching(
+                width, height, frameCounter, out SilhouetteFogTextureSlot spare))
+        {
+            reused = true;
+            SilhouetteFogTextureReuses++;
+            GL.BindTexture(TextureTarget.Texture2D, spare.Handle);
+            GL.TexSubImage2D(TextureTarget.Texture2D, 0, 0, 0, width, height,
+                PixelFormat.Rgba, PixelType.HalfFloat, halfTexels);
+            return spare;
+        }
+
+        reused = false;
+        int capW = usePool ? SilhouetteFogTexturePool.BucketEdge(width) : width;
+        int capH = usePool ? SilhouetteFogTexturePool.BucketEdge(height) : height;
+        int texture = GL.GenTexture();
+        if (texture == 0)
+            throw new InvalidOperationException("the seam-fog field texture was not created");
+        try
+        {
             GL.BindTexture(TextureTarget.Texture2D, texture);
             GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter,
                 (int)TextureMinFilter.Linear);
@@ -612,39 +997,36 @@ public partial class LodTerrainRenderer
             // Half float keeps even the maximum bounded field compact. The worker already
             // converted it, so the render thread moves half the bytes and the driver converts
             // nothing.
-            GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba16f,
-                width, height, 0, PixelFormat.Rgba, PixelType.HalfFloat, halfTexels);
-            ErrorCode uploadError = GL.GetError();
-            if (uploadError != ErrorCode.NoError)
-                throw new InvalidOperationException(
-                    "seam-fog field upload raised OpenGL " + uploadError);
+            if (capW == width && capH == height)
+            {
+                GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba16f,
+                    capW, capH, 0, PixelFormat.Rgba, PixelType.HalfFloat, halfTexels);
+            }
+            else
+            {
+                GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba16f,
+                    capW, capH, 0, PixelFormat.Rgba, PixelType.HalfFloat, IntPtr.Zero);
+                GL.TexSubImage2D(TextureTarget.Texture2D, 0, 0, 0, width, height,
+                    PixelFormat.Rgba, PixelType.HalfFloat, halfTexels);
+            }
+            SilhouetteFogTextureAllocations++;
+            return new SilhouetteFogTextureSlot(texture, capW, capH);
         }
-        catch (Exception e)
+        catch
         {
-            failure = e;
+            GL.DeleteTexture(texture);
+            throw;
         }
-        finally
-        {
-            if (!LodGlStateGuard.TryRestore(
-                    silhouetteFogStateApi, state, out string restoreFailure))
-                failure ??= new InvalidOperationException(
-                    "state restore after seam-fog field upload failed: " + restoreFailure);
-        }
-        if (failure == null) return texture;
-        if (texture != 0) GL.DeleteTexture(texture);
-        throw failure;
     }
 
     /// <summary>
-    /// The baked tiling noise as a mipmapped 3D texture. Uploaded once, after the first field,
-    /// so the field upload's error baseline has already been taken on this frame.
+    /// The baked tiling noise as a mipmapped 3D texture. Uploaded once inside the first field
+    /// upload batch (unit 0 active, pixel-unpack state clean, and batch GL.GetError() follows).
     /// </summary>
-    int UploadSilhouetteFogNoise()
+    static int UploadSilhouetteFogNoiseBody()
     {
         byte[] texels = LodSilhouetteFogNoise.Texels;
         int size = LodSilhouetteFogNoise.Size;
-        int activeTexture = GL.GetInteger(GetPName.ActiveTexture);
-        GL.ActiveTexture(TextureUnit.Texture0);
         int previous = GL.GetInteger(GetPName.TextureBinding3D);
         int texture = 0;
         try
@@ -666,10 +1048,6 @@ public partial class LodTerrainRenderer
             GL.TexImage3D(TextureTarget.Texture3D, 0, PixelInternalFormat.Rgba8,
                 size, size, size, 0, PixelFormat.Rgba, PixelType.UnsignedByte, texels);
             GL.GenerateMipmap(GenerateMipmapTarget.Texture3D);
-            ErrorCode uploadError = GL.GetError();
-            if (uploadError != ErrorCode.NoError)
-                throw new InvalidOperationException(
-                    "seam-fog noise upload raised OpenGL " + uploadError);
             return texture;
         }
         catch
@@ -680,7 +1058,6 @@ public partial class LodTerrainRenderer
         finally
         {
             GL.BindTexture(TextureTarget.Texture3D, previous);
-            GL.ActiveTexture((TextureUnit)activeTexture);
         }
     }
 
@@ -775,9 +1152,9 @@ public partial class LodTerrainRenderer
         if (silhouetteFogVao == 0) silhouetteFogVao = GL.GenVertexArray();
 
         float residualElapsed = SilhouetteFogResidualElapsed(Stopwatch.GetTimestamp());
-        // Fully dissolved: free it, so the march stops looking for it.
+        // Fully dissolved: retire it (recycling to pool when enabled), so the march stops looking for it.
         if (silhouetteFogResidualTexture != 0 && residualElapsed >= silhouetteFogResidualMaxWeight)
-            DisposeSilhouetteFogResidual();
+            DisposeSilhouetteFogResidual(allowPool: SilhouetteFogUseTexturePool);
         bool residualActive = silhouetteFogResidualTexture != 0;
 
         bool checkErrors = silhouetteFogErrorChecksLeft > 0;
@@ -877,6 +1254,16 @@ public partial class LodTerrainRenderer
             p.Uniform("fieldWorldOriginZ", (float)silhouetteFogFieldOriginZ);
             p.Uniform("fieldWidth", (float)silhouetteFogFieldWidth);
             p.Uniform("fieldHeight", (float)silhouetteFogFieldHeight);
+            p.Uniform("fieldTextureSize",
+                (float)Math.Max(silhouetteFogFieldCapWidth, silhouetteFogFieldWidth),
+                (float)Math.Max(silhouetteFogFieldCapHeight, silhouetteFogFieldHeight));
+            p.Uniform("residualTextureSize",
+                residualActive
+                    ? (float)Math.Max(silhouetteFogResidualCapWidth, silhouetteFogFieldWidth)
+                    : (float)Math.Max(silhouetteFogFieldCapWidth, silhouetteFogFieldWidth),
+                residualActive
+                    ? (float)Math.Max(silhouetteFogResidualCapHeight, silhouetteFogFieldHeight)
+                    : (float)Math.Max(silhouetteFogFieldCapHeight, silhouetteFogFieldHeight));
             p.Uniform("fieldTexelBlocks", silhouetteFogFieldTexelBlocks);
             p.Uniform("fogResolutionScale", SilhouetteFogResolutionScale);
             p.Uniform("fogSampleCorner", sampleCorner);
@@ -1384,17 +1771,24 @@ public partial class LodTerrainRenderer
     {
         if (silhouetteFogFieldTexture != 0) GL.DeleteTexture(silhouetteFogFieldTexture);
         silhouetteFogFieldTexture = 0;
+        silhouetteFogFieldCapWidth = 0;
+        silhouetteFogFieldCapHeight = 0;
         silhouetteFogBoundaryEdges = 0;
         silhouetteFogShownLayer = null;
-        DisposeSilhouetteFogResidual();
+        DisposeSilhouetteFogResidual(allowPool: false);
+        silhouetteFogTexturePool.Clear(GL.DeleteTexture);
     }
 
-    void DisposeSilhouetteFogResidual()
+    void DisposeSilhouetteFogResidual(bool allowPool = false)
     {
-        if (silhouetteFogResidualTexture != 0) GL.DeleteTexture(silhouetteFogResidualTexture);
+        var slot = new SilhouetteFogTextureSlot(
+            silhouetteFogResidualTexture, silhouetteFogResidualCapWidth, silhouetteFogResidualCapHeight);
         silhouetteFogResidualTexture = 0;
+        silhouetteFogResidualCapWidth = 0;
+        silhouetteFogResidualCapHeight = 0;
         silhouetteFogResidualLayer = null;
         silhouetteFogResidualMaxWeight = 0f;
+        RetireSilhouetteFogTexture(slot, allowPool);
     }
 
     void ClearSilhouetteFogField()
@@ -1437,8 +1831,14 @@ public partial class LodTerrainRenderer
         silhouetteFogNoiseTexture = 0;
         silhouetteFogNoiseProgram = 0;
         silhouetteFogNoiseLocation = -1;
+        silhouetteFogFieldCapWidth = 0;
+        silhouetteFogFieldCapHeight = 0;
         silhouetteFogResidualTexture = 0;
+        silhouetteFogResidualCapWidth = 0;
+        silhouetteFogResidualCapHeight = 0;
         silhouetteFogResidualLayer = null;
         silhouetteFogShownLayer = null;
+        silhouetteFogPendingRequest = null;
+        silhouetteFogLastPublishFrame = -1;
     }
 }
