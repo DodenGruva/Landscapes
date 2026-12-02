@@ -1,8 +1,8 @@
-# Session 144 — Multi-Phase Performance Overhaul (0.5.4-dev.2 through 0.5.4-dev.11, In Progress)
+# Session 144 — Multi-Phase Performance Overhaul & Visual Polish (0.5.4-dev.2 through 0.5.4-dev.18, In Progress)
 
-**Date:** `2026-11-30` – `2026-12-01`
-**Branch/commit:** `main`, `0.5.4-dev.2` (`09eba08`) through `0.5.4-dev.11` (`5780e22`) *(following `0.5.4-dev.1` `8d1ceac`)*
-**Mod version:** `0.5.4-dev.11` *(in-progress checkpoint; session continuing)*
+**Date:** `2026-11-30` – `2026-12-02`
+**Branch/commit:** `main`, `0.5.4-dev.2` (`09eba08`) through `0.5.4-dev.18` (`189cc11`) *(following `0.5.4-dev.1` `8d1ceac`)*
+**Mod version:** `0.5.4-dev.18` *(in-progress checkpoint; session continuing)*
 **Assist protocol / blob / schema:** `1 / 5 / 6` *(backward-compatible with format 4 reads and 0.5.3 clients via `AssistHello.MaxBlobFormat` + background v5→v4 transcoding)*
 
 > Session records are Tier 3 history. Write narrative as needed, but preserve the four required tail sections so future harvesting remains mechanical. Other tracked docs (`STATUS.md`, `CHANGELOG.md`, `dev/GOTCHAS.md`, `dev/WIRE_HISTORY.md`, `dev/sessions/INDEX.md`, etc.) are intentionally left untouched until session close per owner instruction.
@@ -92,6 +92,39 @@ Work proceeded in three evidence-gated phases:
   - **Offline benchmark on 1,000 real L0–L6 sections** (`71c0c6af-b071-45a2-b44c-28c961edf2c4.db`, read-only): **1,000 / 1,000** bit-exact lossless; size **`69.45 MiB → 37.85 MiB` (45.5% smaller, 1.84×)**; encode **`3,772 µs → 640 µs` (5.90× faster, `278.7 → 58.2 KiB` alloc/section)**; decode **`2,486 µs → 528 µs` (4.71× faster)**; background v5→v4 transcode **`3.95 ms/section`**.
   - **Live RTX 3060 Ti test (`2026-12-01_12_29_22`):** Opened 1,157 format-4 rows cleanly, saved 59 new/updated format-5 rows during 3,223-block flight with 0 errors, merged 36 sections (`0 unreadable`), and owner confirmed terrain rendered normally after exiting and rejoining.
 
+### 6. Phase 4 — Ordered-Weather Group-Skip, Flying Hitch Elimination, Shadow/Cloud Fixes & Rain Lattice (`0.5.4-dev.12` – `0.5.4-dev.18`)
+
+1. **`0.5.4-dev.12` (`1e03a96`) — Ordered-weather `groupskip` A/B control, wet-group telemetry & cloud-walk parity:**
+   - Added `.dlclouds groupskip [auto|on|off]` live A/B toggle, wet-group telemetry, and exact `cloud_walk_group_jump` OpenGL parity checks across continuous/dropping cloud bases, pitched rays, and diagonal corners.
+2. **`0.5.4-dev.13` (`3aecc08`) — Incremental ring-slot readiness resync, shadow stagger, zero-LOH block table & `vh:prepare` sub-phase attribution:**
+   - Replaced full readiness-mask rebuilds with incremental ring-slot resync, staggered 3D and horizon shadow-map rebuilds by 1 frame during flight (`ShouldDeferHorizonShadowRefresh`), eliminated LOH allocations in block-table staging, and split `vh:prepare` into sub-phase hitch spans.
+3. **`0.5.4-dev.14` (`eb9a33a`) — Fix `dev.104` mid-range fine shadow regression & trim lossless fragment work:**
+   - Restored mid-range fine shadows regressed in `0.5.3-dev.104` and trimmed lossless fragment ALU work.
+4. **`0.5.4-dev.15` (`022aaaa`) — Dual-channel RG16 Horizon Shadow Map & calibrated `groupskip auto`:**
+   - Upgraded `lodhorizonshadow.fsh` to dual-channel `RG16` (`R = far ceiling t >= 48` for inside the 3D shadow box, `G = full ceiling` blended in across `400..480 m` and used past `480 m`) and calibrated `groupskip auto` wet-group cutoff.
+5. **`0.5.4-dev.16` (`c80141a`) — Bucketed seam-fog texture pool, lazy prepare & Farseer hitch attribution:**
+   - Added `SilhouetteFogTexturePool` (bucketed texture reuse with 4-frame reuse age), lazy `vh:prepare` work, and Farseer mask hitch attribution (`vh:prepare:farseer:mask`).
+6. **`0.5.4-dev.17` (`d18d578`) — Cloud/terrain shadow blend, tapered 2D-cylinder `vhSkipZ`, `t = 8.0` horizon crest & flat `byte[]` seam mask:**
+   - Unified cloud/terrain shadow blending across cached LOD, patched vanilla world shaders, and seam fog; tapered near-vanilla `vhSkipZ` on a 2D cylinder; moved `lodhorizonshadow.fsh` sweep start from `t = 16.0` to `t = 8.0`; flattened `LodSilhouetteSeamMask` to `byte[]` (live RX 9070 XT logs confirmed `vh:prepare:farseer:mask` dropped to **0 frames** in slowest 1% / worst across 16 minutes; 0 mod phase hitches `>=25/50/100ms`).
+   - Live RX 9070 XT `.dlframe 10 gpu` baseline (`frames-20261202-033648` / `033719`): median frame `3.28 / 3.08 ms`, `ScreenManager.Render` `2.952 / 2.719 ms`, `dl:ordered-weather` `0.583 / 0.610 ms`, `dl:weather half trace` `0.455 / 0.495 ms`.
+   - Owner live test on RX 9070 XT reported two visual issues: (a) faint concentric circles in heavy rain regions (`2026-12-01_21-28-03.png`), and (b) upper mountain slope still unshadowed until flying closer (`2026-12-01_21-38-11.png`, `Vintage Story_replay_2026.12.01-21.39.mp4`). Also confirmed >300 ms spikes in `.dlhitch` were all in `end` (`SwapBuffers`) / `finfr` (`FinalizeFrame`) during screenshots/ReLive saves (0 mod hitches).
+7. **`0.5.4-dev.18` (`189cc11`) — 3D LOD shadow map quadtree selector, rain lattice refinement & seam-fog pool budget:**
+   - **3D LOD shadow map (`LodShadowMap.cs`, `LodTerrainRenderer.LodShadowMap.cs`, `LodGpuSectionRecords.cs`):** Replaced the 5-pass `PopulateLodShadowBuilder` (which dropped 1–3 outer `L0` siblings whenever 1 inner `L0` drew under a straddling `L1`) with a zero-allocation, stack-staged top-down `L2 → L1 → L0` quadtree selector (`SelectSections<TSink>` + side-effect-free `CanAdd` / 16-bit `CanAddClusterMask` + `unresolvedSubCells` propagation) guaranteeing exact 1× coverage with zero holes and zero coarse-over-fine overlap; surfaced non-zero `LodShadowMapLastFallbacks` in `.dlclouds`.
+   - **Concentric rain rings (`lodprecipitationbody.fsh`, `FarRainChecks.cs`, `scripts/rain-curtain-check.py`):** Refined deterministic distance lattice from `18.0*k + 0.65*k^2` (`s < 84`) to `10.0*k + 0.25*k^2` (`s < 144`) via shared `fallLatticeT` / `fallLatticeIndex` helpers (zero screen-keyed dither, G348 / Decision 85 compliant; GPU probe rejected step-aware mip bias because it worsened radial ripple `0.0157 → 0.0235` and crushed streak RMS to `40.8%`). Added `storm_front_radial_p2p` (`old 0.01565 → new 0.00362`, 4.3× reduction) and unbroken `long_wet_span_tail` (`s < 84` mutation) OpenGL GPU regressions.
+   - **Seam-fog texture pool (`LodTerrainRenderer.SilhouetteFog.cs`):** Raised `MaxSpares` from `2` to `4` with `SpareByteBudget(liveBytes) = Clamp(liveBytes * 2, 18 MiB, 64 MiB)` and direct deletion of oversized retirees without evicting smaller spares.
+   - **Verification:** `33,045` assertions / 0 failures on both `1.22.0` and `1.22.7`; 0 Release warnings; all OpenGL GPU checks passed (`vanilla-shadow-check.py`, `seam-fog-cloud-check.py`, `lightning-bolt-cloud-check.py`, `rain-curtain-check.py --volume`); unanimous `[APPROVE]` (`ai-collab/phase4-dev18-review.md`, 5 rounds).
+   - **Live RX 9070 XT test (`2026-12-02` `00:30`–`00:38`, `viewDistance: 96`, `shadowMapQuality: 1`):**
+     - **Rain rings: SOLVED** — owner: *"The circles are gone from the rain areas. It looks good."*
+     - **Live `.dlframe 10 gpu` (`frames-20261202-063427` & `063453`, 3,065 & 3,287 frames) vs `dev.17`:**
+       - Overall frame median: **`3.27 ms`** (`p95 3.67`, `p99 4.19`, `max 12.76`) and **`3.03 ms`** (`p95 3.41`, `p99 3.69`, `max 7.01`) vs `dev.17`'s `3.28 / 3.08 ms`.
+       - `ScreenManager.Render` GPU median: **`2.866 ms`** and **`2.658 ms`** vs `dev.17`'s `2.952 / 2.719 ms`.
+       - `dl:ordered-weather` GPU median: **`0.681 ms`** and **`0.739 ms`** vs `dev.17`'s `0.583 / 0.610 ms`.
+       - `dl:weather half trace` GPU median: **`0.563 ms`** (`p95 0.614`) and **`0.610 ms`** (`p95 0.668`) vs `dev.17`'s `0.455 / 0.495 ms` (**`+0.108` to `+0.115 ms`**, `1.23–1.24×`, well under the `0.70 ms` budget).
+     - **Mountain shadow: STILL OPEN** (`Vintage Story_replay_2026.12.02-00.33.mp4`). Post-test analysis ruled out `vhSkipZ` (dev.17) and `SelectSections` straddling holes (dev.18) as the cause of this specific artifact and isolated the remaining strong suspect at the **`400..480 m` 3D-to-horizon shadow handoff**:
+       - `lodhorizonshadow.fsh` sweeps from `t = 8.0` with `climb = vhSunRise * (t + 4.0)` and `lodsurfacefinish.fsh` ramps `(vhHorizonRg.y - (yLevel + 1.0)) / 4.0`.
+       - On a convex mountain dome under a `35°–50°` sun (`vhSunRise ≈ 0.70–1.19`), offline simulation confirmed the upper 20–40 vertical blocks below the summit drop from **`3D_shadow = 1.00`** (inside `< 400 m`) to **`vhHorizonFullShadow = 0.00`** (past `> 480 m`) while the steeper lower slope remains `1.00`. Furthermore, away-facing vertical walls (`dot(normal, vhSun) < 0`) and 1-block staircase treads within `t < 8` blocks of a riser are 100% shadowed in the 3D map (`shade 0.95 → 0.50` on snow tops, `0.45 → 0.36` on walls) but unshadowed once `vhHorizonFullShadow` falls below `yLevel + 1.0`.
+       - **Important caveat before implementing another fix:** Full-res frames of `00.33.mp4` were not extractable (no `ffmpeg`/`cv2`), and exact camera-to-mountain distance / `.dlclouds` readout at the transition point have not yet been logged; verify first that the transition in-game actually occurs across `400..480 m` (or with a quick diagnostic toggle) before committing a third blind fix.
+
 ---
 
 ## Delivered
@@ -101,6 +134,13 @@ Work proceeded in three evidence-gated phases:
 - **`0.5.4-dev.9` (`5a2baba`):** Early-Z pre-passed cutout & outer-L0 color shaders + `.dlprepass earlyz [on|off]` A/B toggle (`dist/dodenslandscapes_0.5.4-dev.9.zip`, SHA-256 `A9135377FF3155E2F74B2A484E5D3EB30F0AA4A3C14CDD1B5D9B5BAC1FE8026C`). Live A/B-measured on RTX 3060 Ti (`0.0%` delta on NVIDIA 621.01).
 - **`0.5.4-dev.10` (`c53337b`):** Lossless ordered-weather `weatherGroups` skipping + wet-tile/group-skip telemetry + 3 OpenGL OIT regression fixtures (`dist/dodenslandscapes_0.5.4-dev.10.zip`, SHA-256 `28714554D270A33068DD451DC1189986403A044CEAA89EC98966EE01BA451A68`).
 - **`0.5.4-dev.11` (`5780e22`):** Native `libzstd` + SoA delta format v5 storage + `0.5.3` multiplayer server-assist transcoding + bounded scratch/context pools (`dist/dodenslandscapes_0.5.4-dev.11.zip`, 93 files, `DodensLandscapes.dll` only, 0 PDBs, SHA-256 `B37E2FAA894E4A030613D09652F05DDFBD8CB77A2EF3A1DD8AC64DD5D33BD9B4`). Offline-benchmarked on 1,000 real sections and live-verified on singleplayer save/rejoin on RTX 3060 Ti.
+- **`0.5.4-dev.12` (`1e03a96`):** Ordered-weather `groupskip` A/B control, wet-group telemetry, and cloud-walk group-jump parity (`dist/dodenslandscapes_0.5.4-dev.12.zip`, SHA-256 `A0CB206BCF96F301C3183FFC932FEFECCE39A65706B9AEBDAAC377E763BFCABB`).
+- **`0.5.4-dev.13` (`3aecc08`):** Incremental ring-slot readiness resync, 1-frame shadow stagger, zero-LOH block table, and `vh:prepare` sub-phase attribution (`dist/dodenslandscapes_0.5.4-dev.13.zip`, SHA-256 `6B1D6C622C220A93A5CF3DCB68F2FA16DF863990B82C37E64D60909A36E8B25B`).
+- **`0.5.4-dev.14` (`eb9a33a`):** Fix `dev.104` mid-range fine shadow regression and trim lossless fragment work (`dist/dodenslandscapes_0.5.4-dev.14.zip`, SHA-256 `2D7C098858998E2CB48D0D0B764D6C64F753BB9E7E8C466BD747D45E4C6C03AE`).
+- **`0.5.4-dev.15` (`022aaaa`):** Dual-channel RG16 horizon shadow map and calibrated `groupskip auto` (`dist/dodenslandscapes_0.5.4-dev.15.zip`, SHA-256 `DF120D4D0561AAE03D521B45A1FDE13AF1D9CAA1CE52D8E2F559F69F8E7814F5`).
+- **`0.5.4-dev.16` (`c80141a`):** Bucketed seam-fog texture pool, lazy prepare, and Farseer hitch attribution (`dist/dodenslandscapes_0.5.4-dev.16.zip`, SHA-256 `F279A4C91BECB17B316CD7E68D803E2B8F2FE668C5E89AD59A525271E573C996`).
+- **`0.5.4-dev.17` (`d18d578`):** Cloud/terrain shadow blend, tapered 2D-cylinder `vhSkipZ`, `t = 8.0` horizon crest, and flat `byte[]` seam mask (`dist/dodenslandscapes_0.5.4-dev.17.zip`, SHA-256 `7432F93A26F11E6046E806F749C4F28BAF40C1942559FAB006F3885136B14DBA`). Live-verified on RX 9070 XT (`vh:prepare:farseer:mask` 0 slow frames).
+- **`0.5.4-dev.18` (`189cc11`):** Zero-alloc staged 3D LOD shadow map quadtree selector (`SelectSections<TSink>` + `CanAddClusterMask`), deterministic `10*k + 0.25*k^2` rain lattice (`s < 144`), and budgeted 4-spare seam-fog texture pool (`dist/dodenslandscapes_0.5.4-dev.18.zip`, 93 entries, `DodensLandscapes.dll` only, 0 PDBs, SHA-256 `F110D1CEB939D7C7310A3803C97DF7B2D2BCFBCF8EAB4968C0411C4BCBA0C823`). Live-verified on RX 9070 XT (rain rings eliminated; `dl:weather half trace` `0.563 / 0.610 ms`, `+0.11 ms`, frame medians `3.27 / 3.03 ms`; mountain shadow still open).
 - **Session log:** `dev/sessions/SESSION_144.md`.
 
 ## Decisions
@@ -110,8 +150,13 @@ Work proceeded in three evidence-gated phases:
 - **Keep `SchemaVersion = "6"` and preserve mixed v4+v5 caches:** Avoids wiping existing player caches; new/updated sections upgrade lazily to format 5 while old format-4 sections remain readable. Server assist negotiates `AssistHello.MaxBlobFormat` (tag 7) and transcodes v5 → v4 on the background reader thread for `0.5.3` clients.
 - **Defer Phase 2A-2/2A-3 shader simplifications until live 3060 Ti measurements arrive:** Confirmed via `dev.9` A/B that NVIDIA already performs early-Z on pre-passed cutout/outer passes, so any future terrain GPU win must target visible-pixel fragment ALU/texture cost rather than overdraw.
 
+- **Keep deterministic rain lattice (`10*k + 0.25*k^2`, `s < 144`) over screen-space dither or step-aware mip bias (`dev.18`):** Respects G348 / Decision 85 (no screen-fixed grain) and real RX 9070 XT GPU probing proved step-aware mip bias worsened radial ripple (`0.0157 → 0.0235`) and crushed vertical streak sharpness to `40.8%` inside storms. Live RX 9070 XT confirmed rings are gone at only `+0.11 ms` (`0.563 / 0.610 ms`).
+- **Stage 3D LOD shadow map per-L2 subtrees using 16-bit cluster occupancy masks (`dev.18`):** Prevents both straddling-`L0` holes and coarse-over-fine double-cover (including sparse/empty/single-cluster `L2` quarters and box-edge clipped `L1`s) with zero heap allocations.
+
 ## Traps
 
+- **Mountain upper-slope shadow loss at `400..480 m` was NOT `vhSkipZ` (`dev.17`) or `SelectSections` straddling holes (`dev.18`):** Both were real bugs worth fixing, but the owner's mountain shadow artifact persisted in `Vintage Story_replay_2026.12.02-00.33.mp4`. Next investigation must verify the exact in-game distance/shader branch at the transition (strongest current suspect: `lodhorizonshadow.fsh` `t >= 8.0` + `vhSunRise * (t + 4.0)` + `(ceil - (yLevel + 1.0)) / 4.0` leaving upper convex slopes and away-facing vertical walls unshadowed once `vhHorizonBoxFade` hands off from the 3D shadow map across `400..480 m`).
+- **PowerShell double-quoted here-strings eat backticks (`` `0 `` → NUL):** When appending markdown to `ai-collab/` transcripts via PowerShell, always use single-quoted `@'...'@` here-strings so backticks are never interpreted as escape sequences.
 - **VTML angle brackets freeze chat redraws:** Raw `<placeholder>` or bare `>` anywhere in chat replies, `/help` descriptions, or VTML hover tooltips can wedge Vintage Story's chat widget for the rest of the session. Always use `[...]` for placeholders, escape literal `&`, `<`, `>` via `EscapeChatVtml` / `&gt;`, and let `StaticAssetChecks` validate strings through `VtmlParser.Tokenize`.
 - **Ordered-weather `weatherGroups` skipping must snap to the quadratic step lattice:** Cutting a march at raw wet/dry group boundaries or at `cloudFrom` alters step midpoints and `dt` (shifting OIT alpha); outward snapping to `T(k) = 18*k + 0.65*k^2` and carrying any straddling `[tEdge, to]` step across `cloudFrom` keeps `[0.0]` delta across all 6 OIT attachments.
 - **`ShouldUseWeatherGroupSkipping` 25% cutoff hides dry-sky skipping:** At `27.9%` wet (`72.1%` dry) in the live `dev.11` session, `ShouldUseWeatherGroupSkipping` stayed off because of `PrecipitatingTiles * 4 <= Width * Width`.
@@ -124,14 +169,11 @@ Work proceeded in three evidence-gated phases:
 ## Flagged and unverified
 
 ### Judgement calls awaiting human review
+- **Open bug — mountain upper-slope shadow disappearance when pulling back (`0.5.4-dev.16`–`dev.18`, `Vintage Story_replay_2026.12.02-00.33.mp4`):** Owner confirmed still unresolved in `dev.18`. Next step: confirm exact camera-to-mountain distance / active shadow branch at the pop point, then fix the `400..480 m` 3D-to-horizon handoff (horizon sweep `+4.0` bias / `t = 0..7` summit-cell self-shadowing / away-facing cliff shading, or any other confirmed branch) with a targeted GPU regression.
 - **Rollback to `0.5.3` on a DB containing v5 rows:** Rolling back to `0.5.3` on a world cache that already contains format-5 rows causes `0.5.3` to delete and recapture any visited format-5 row (logging a warning). Keep backups before downgrading, or set `VINTAGEHORIZONS_BLOB_FORMAT=4` when testing if clean rollback to `0.5.3` is needed.
-- **Next optimization target to pick:**
-  1. Ordered weather (`1.22 ms` half-trace): add `.dlclouds groupskip [auto|on|off]` and measure live A/B at ~28%+ wet to tune the `25%` cutoff.
-  2. Cutout color pass (`1.27 ms`): simplify visible-pixel fragment shading (since Early-Z proved it is not overdraw-bound on NVIDIA).
-  3. Flying 1% low hitches (`vh:prepare` accounted for 64/86 slowest 1% frames while flying 2,520 blocks, averaging `+12.2 ms`, worst `+34.5 ms`).
 
 ### Claims lacking full live evidence yet
-- **Ordered-weather group-skipping in-game GPU speedup (`dev.10`):** Proven 100% lossless (`0.0` delta across all 6 attachments) in the OpenGL harness, but live GPU speedup is **not yet measured** because the 27.9%-wet storm stayed above the 25% `group-skip` cutoff.
 - **Early-Z on non-NVIDIA GPUs (`dev.9`):** Measured `0.0%` delta on RTX 3060 Ti (driver 621.01); unmeasured on AMD/Intel drivers.
 - **Multiplayer `0.5.3` server-assist transcode load (`dev.11`):** Unit-tested and offline-benchmarked at `3.95 ms/section` on the background reader thread, but not yet load-tested with multiple live `0.5.3` clients connected simultaneously.
+- **RTX 3060 Ti live storm timing for `dev.18` rain lattice:** Live RX 9070 XT verified `dl:weather half trace` at `0.563 / 0.610 ms` (`+0.11 ms`); RTX 3060 Ti live storm capture not yet taken on `dev.18`.
 - **Documentation finalization:** `STATUS.md`, `CHANGELOG.md`, `dev/GOTCHAS.md`, `dev/WIRE_HISTORY.md` (format 5 + `AssistHello` field 7), `dev/TODO.md`, `dev/history/DONE.md`, `dev/sessions/INDEX.md`, and `dev/DocCheck.ps1` are deferred until session close per owner request.
