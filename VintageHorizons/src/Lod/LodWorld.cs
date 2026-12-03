@@ -735,7 +735,8 @@ public class LodWorld
     /// Freeze a bounded set of pending children for the mip worker. Dirty state is not
     /// cleared here: it is the durable rerun obligation until a matching result commits.
     /// </summary>
-    public List<MipJob> CreatePropagationJobs(long epoch, int maxSections)
+    public List<MipJob> CreatePropagationJobs(long epoch, int maxSections,
+        IReadOnlyDictionary<string, int>? wetLiquids = null)
     {
         var jobs = new List<MipJob>(maxSections);
         if (MipDirty.Count == 0 || maxSections <= 0) return jobs;
@@ -769,7 +770,7 @@ public class LodWorld
             mipInFlight[childKey] = revision;
             mipParentPins[parentKey] = mipParentPins.GetValueOrDefault(parentKey) + 1;
             jobs.Add(LodMip.CreateJob(epoch, childKey, revision, child,
-                KeySx(childKey) & 1, KeySz(childKey) & 1));
+                KeySx(childKey) & 1, KeySz(childKey) & 1, wetLiquids));
         }
 
         return jobs;

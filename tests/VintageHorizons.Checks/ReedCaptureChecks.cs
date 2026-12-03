@@ -33,37 +33,49 @@ public static class ReedCaptureChecks
         // 0: water 100-103 over a slab at 100. 1: one cell of water over a slab. 2: water over
         // soil. 3: a slab with no water. 4: water over a slab over a stone floor, no soil.
         // 5: flowing water 101-103 resting on one cell of still water over a slab.
+        // 6: one cell of water over soil. 7: one cell of flowing water over a slab.
+        // 8: a slab at the waterline over deeper water: water 98-100, soil below 98.
+        // 9: two slabs stacked in water at 99 and 100, soil below.
         static int SolidAt(int lx, int y) => lx switch
         {
-            0 or 1 => y == 100 ? Slab : y < 100 ? Soil : 0,
-            2 => y < 100 ? Soil : 0,
+            9 => y == 100 || y == 99 ? Slab : y < 99 ? Soil : 0,
+            0 or 1 or 7 => y == 100 ? Slab : y < 100 ? Soil : 0,
+            8 => y == 100 ? Slab : y < 98 ? Soil : 0,
+            2 or 6 => y < 100 ? Soil : 0,
             3 or 5 => y == 100 ? Slab : y < 100 ? Soil : 0,
             _ => y == 100 ? Slab : y < 100 ? Stone : 0,
         };
         static int FluidAt(int lx, int y) => lx switch
         {
             0 or 2 or 4 => y >= 100 && y <= 103 ? Water : 0,
-            1 => y == 100 ? Water : 0,
+            1 or 6 => y == 100 ? Water : 0,
             5 => y == 100 ? Water : y >= 101 && y <= 103 ? Flowing : 0,
+            7 => y == 100 ? Flowing : 0,
+            8 => y >= 98 && y <= 100 ? Water : 0,
+            9 => y == 99 || y == 100 ? Water : 0,
             _ => 0,
         };
 
         var chunks = new IWorldChunk?[4];
         for (int cy = 0; cy < chunks.Length; cy++) chunks[cy] = LayeredChunk.Create(cy, SolidAt, FluidAt);
         var rain = new ushort[32 * 32];
-        for (int lx = 0; lx <= 5; lx++) rain[lx] = (ushort)(lx is 1 or 3 ? 100 : 103);
+        for (int lx = 0; lx <= 9; lx++) rain[lx] = (ushort)(lx is 1 or 3 or 6 or 7 or 8 or 9 ? 100 : 103);
 
         var table = new byte[Flowing + 1];
         table[Water] = LodBlockPolicy.LiquidBit;
         table[Flowing] = LodBlockPolicy.LiquidBit;
         table[Slab] = LodBlockPolicy.SubmergedHalfBit;
-        CaptureResult? Capture(byte[]? slabs) => LodWorker.Capture(new CaptureJob
+        var wetVariants = new string?[Flowing + 1];
+        wetVariants[Water] = LodWetSlab.Prefix + "game:water-still-7";
+        wetVariants[Flowing] = LodWetSlab.Prefix + "game:water-d-3";
+        CaptureResult? Capture(byte[]? slabs, string?[]? wet = null) => LodWorker.Capture(new CaptureJob
         {
             Epoch = 1,
             SnowStateObserved = true,
             Chunks = chunks,
             RainMap = rain,
             SubmergedSlabs = slabs,
+            WetVariants = wet,
         });
         static bool Holds(CaptureResult? result, int lx, params ulong[] runs) =>
             result?.RunsByColumn[LodSection.ColumnIndex(lx, 0)]?.SequenceEqual(runs) == true;
@@ -84,6 +96,44 @@ public static class ReedCaptureChecks
         c.True(Holds(got, 4, LodSection.PackRun(Water, 104, 101), LodSection.PackRun(Slab, 101, 100),
                 LodSection.PackRun(Stone, 100, 1)),
             "a slab on a stone floor keeps its cell too");
+
+        c.True(got?.RunVariants == null,
+            "with no wet-slab table nothing carries a variant");
+
+        // At the waterline (owner, 2026-12-03): the slab takes the cell and names its water.
+        CaptureResult? wet = Capture(table, wetVariants);
+        static string? VariantAt(CaptureResult? result, int lx, int yTop) =>
+            result?.RunVariants != null
+            && result.RunVariants.TryGetValue(LodChiselStandIn.RunKey(LodSection.ColumnIndex(lx, 0), yTop), out string? v)
+                ? v : null;
+        c.True(Holds(wet, 1, LodSection.PackRun(Slab, 101, 100), LodSection.PackRun(Soil, 100, 1)),
+            "a slab at the waterline takes its cell from the water");
+        c.True(ReferenceEquals(VariantAt(wet, 1, 101), wetVariants[Water]),
+            "and carries its water as the table's own variant string");
+        c.True(Holds(wet, 7, LodSection.PackRun(Slab, 101, 100), LodSection.PackRun(Soil, 100, 1))
+                && ReferenceEquals(VariantAt(wet, 7, 101), wetVariants[Flowing]),
+            "flowing water at the waterline is named as that liquid");
+        c.True(Holds(wet, 8, LodSection.PackRun(Slab, 101, 100), LodSection.PackRun(Water, 100, 98),
+                LodSection.PackRun(Soil, 98, 1)) && ReferenceEquals(VariantAt(wet, 8, 101), wetVariants[Water]),
+            "a slab at the waterline over deeper water is found too, the water below it kept");
+        c.True(Holds(wet, 9, LodSection.PackRun(Slab, 101, 100), LodSection.PackRun(Slab, 100, 99),
+                LodSection.PackRun(Soil, 99, 1))
+                && ReferenceEquals(VariantAt(wet, 9, 101), wetVariants[Water]) && VariantAt(wet, 9, 100) == null,
+            "of two slabs stacked in water only the upper is at the waterline; the lower is the floor");
+        c.True(Holds(got, 8, LodSection.PackRun(Water, 101, 98), LodSection.PackRun(Soil, 98, 1)),
+            "without the wet-slab table that column is water, as before");
+        c.True(Holds(wet, 6, LodSection.PackRun(Water, 101, 100), LodSection.PackRun(Soil, 100, 1))
+                && VariantAt(wet, 6, 101) == null,
+            "one cell of water over plain ground is unchanged");
+        c.True(Holds(wet, 0, LodSection.PackRun(Water, 104, 101), LodSection.PackRun(Slab, 101, 100),
+                LodSection.PackRun(Soil, 100, 1)) && VariantAt(wet, 0, 101) == null,
+            "a slab under deep water is not marked wet: the water above fills its half");
+        c.True(Holds(wet, 5, LodSection.PackRun(Flowing, 104, 101), LodSection.PackRun(Slab, 101, 100),
+                LodSection.PackRun(Soil, 100, 1)) && VariantAt(wet, 5, 101) == null,
+            "nor one under split water");
+        c.True(Holds(wet, 3, LodSection.PackRun(Slab, 101, 100), LodSection.PackRun(Soil, 100, 1))
+                && VariantAt(wet, 3, 101) == null,
+            "a slab on dry land is never marked wet");
 
         CaptureResult? without = Capture(null);
         c.True(Holds(without, 0, LodSection.PackRun(Water, 104, 100), LodSection.PackRun(Soil, 100, 1)),
@@ -109,6 +159,17 @@ public static class ReedCaptureChecks
         byte[] built = LodBlockPolicy.SubmergedSlabTable(new Block?[] { water, stone, slab, null, cutReed }!);
         c.True(built.SequenceEqual(new byte[] { LodBlockPolicy.LiquidBit, 0, LodBlockPolicy.SubmergedHalfBit, 0, 0 }),
             "the table marks liquids and half-block terrain, not a cut reed");
+        water.Code = new AssetLocation("game", "saltwater-still-7");
+        slab.Code = new AssetLocation("game", "slab-sand");
+        string?[] variants = LodWetSlab.VariantTable(new Block?[] { water, stone, slab, null, cutReed }!, built);
+        c.True(variants.SequenceEqual(new[] { "wet:game:saltwater-still-7", null, null, null, null }),
+            "every liquid, and only a liquid, has a wet-slab variant naming its code");
+        water.Code = new AssetLocation("game", new string('w', 128 - "wet:game:".Length));
+        c.Eq("wet:game:" + new string('w', 119), LodWetSlab.VariantTable(new Block?[] { water }!, built)[0],
+            "a variant of exactly the store's cap is kept");
+        water.Code = new AssetLocation("game", new string('w', 129 - "wet:game:".Length));
+        c.Eq(null, LodWetSlab.VariantTable(new Block?[] { water }!, built)[0],
+            "a liquid named past the store's cap gets no variant: its slabs stay water, and the section stays readable");
 
         // The real table at work: a cut reed in water stays water, as it always was.
         static int ReedSolid(int lx, int y) => y == 100 ? 1 : y < 100 ? 2 : 0;

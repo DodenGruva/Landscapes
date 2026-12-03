@@ -515,6 +515,7 @@ public class LodPipeline
             Chisels = CollectChisels(refs, cx, cz),
             Reeds = Reeds,
             SubmergedSlabs = SubmergedSlabs,
+            WetVariants = WetVariants,
         });
         if (PreviewHeightsCaptured is { } heightsCaptured
             && refs[0]?.MapChunk?.WorldGenTerrainHeightMap is { Length: >= ChunkSize * ChunkSize } heights)
@@ -934,9 +935,10 @@ public class LodPipeline
     {
         int capacity = MaxMipBacklog - World.MipInFlightCount;
         if (capacity <= 0) return;
-
+        // A parent votes a wet slab as its liquid, which needs this world's liquid ids.
         foreach (MipJob job in World.CreatePropagationJobs(
-            worldEpoch, Math.Min(PropagationsPerTick, capacity)))
+            worldEpoch, Math.Min(PropagationsPerTick, capacity),
+            api.World.Blocks.Count > 0 ? WetLiquids : null))
         {
             Worker.EnqueueMip(job);
         }
@@ -1041,6 +1043,7 @@ public class LodPipeline
                 Chisels = CollectChisels(chunks, cx, cz),
                 Reeds = Reeds,
                 SubmergedSlabs = SubmergedSlabs,
+                WetVariants = WetVariants,
                 Foliage = CollectFoliage(chunks, cx, cz),
             });
         }
@@ -1052,6 +1055,18 @@ public class LodPipeline
     bool[] Reeds => reeds ??= LodBlockPolicy.ReedTable(api.World.Blocks);
     byte[]? submergedSlabs;
     byte[] SubmergedSlabs => submergedSlabs ??= LodBlockPolicy.SubmergedSlabTable(api.World.Blocks);
+    string?[]? wetVariants;
+    string?[] WetVariants
+    {
+        get
+        {
+            return wetVariants ??= LodWetSlab.VariantTable(api.World.Blocks, SubmergedSlabs);
+        }
+    }
+
+    // This pipeline's own, for its own world: handed to the jobs that read wet slabs (LodWetSlab).
+    IReadOnlyDictionary<string, int>? wetLiquids;
+    IReadOnlyDictionary<string, int> WetLiquids => wetLiquids ??= LodWetSlab.LiquidIds(WetVariants);
 
     /// <summary>
     /// Copy what the column's chiselled blocks are made of, on the thread creating the job
@@ -1233,7 +1248,7 @@ public class LodPipeline
                 if (variant != null)
                 {
                     // Few and far between, so the palette's own search answers these.
-                    pid = RegisterVariantEntry(section, blockId, variant);
+                    pid = RegisterVariantEntry(section, result.SectionKey, blockId, variant, col, runs[i]);
                 }
                 else if (!pidByBlockId.TryGetValue(blockId, out pid))
                 {
@@ -1378,16 +1393,34 @@ public class LodPipeline
             tintSlot, ResolveTextureSlot(block));
     }
 
-    int RegisterVariantEntry(LodSection section, int blockId, string variant)
+    int RegisterVariantEntry(LodSection section, long sectionKey, int blockId, string variant,
+        int col, ulong run)
     {
         (byte tintSlot, int color, ushort textureSlot) = VariantLookOf(blockId, variant);
-        return section.FindOrAddPaletteEntry(blockId, color,
+        int pid = section.FindOrAddPaletteEntry(blockId, color,
             LodBlockPolicy.FlagsFor(api.World.Blocks[blockId]), tintSlot, textureSlot, variant);
+        // A wet slab draws its liquid's entry over its top half, so the section must hold one
+        // even where the slab is its only water.
+        if (LodWetSlab.IsWet(variant)
+            && WetLiquids.TryGetValue(variant, out int liquid) && liquid > 0
+            && !section.Palette.Exists(e => e.BlockId == liquid && e.Variant == null))
+        {
+            RegisterPaletteEntry(section, sectionKey, liquid, col, run);
+        }
+        return pid;
     }
 
-    /// <summary>A variant's look; a server has no atlas, and stores no colour for anything.</summary>
+    /// <summary>
+    /// A variant's look; a server has no atlas, and stores no colour for anything. A wet slab
+    /// looks like any slab of its block (LodWetSlab).
+    /// </summary>
     (byte TintSlot, int Color, ushort TextureSlot) VariantLookOf(int blockId, string variant)
     {
+        if (LodWetSlab.IsWet(variant))
+        {
+            Block? block = blockId > 0 ? api.World.GetBlock(blockId) : null;
+            return block == null ? default : (tintSlotFor(block), stableColorFor(block), ResolveTextureSlot(block));
+        }
         if (VariantLook == null) return default;
         (byte tintSlot, int color, ushort textureSlot) = VariantLook(blockId, variant);
         return (tintSlot, color, TextureSlotsEnabled ? textureSlot : (ushort)0);

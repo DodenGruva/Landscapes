@@ -79,6 +79,7 @@ public static class Program
         ("pure", "benchmark routes", BenchRouteChecks.Run),
         ("pure", "mesher", MesherChecks.Run),
         ("pure", "glacier seam faces", GlacierSeamChecks.Run),
+        ("pure", "slabs at the waterline", WetSlabChecks.Run),
         ("pure", "server config", ConfigChecks.Run),
         ("pure", "lod mod deferral", DeferralChecks.Run),
         ("pure", "settings window", SettingsWindowChecks.Run),

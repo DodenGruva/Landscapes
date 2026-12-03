@@ -76,6 +76,15 @@ public class SectionSnapshot
     public bool IsSeeThroughInVanilla(int pid) =>
         (uint)pid < (uint)PaletteSeeThroughInVanilla.Length && PaletteSeeThroughInVanilla[pid];
 
+    /// <summary>
+    /// For a slab at the waterline (<see cref="LodWetSlab"/>), the palette entry of the liquid
+    /// filling its top half; -1 for every other entry, and empty where the section holds none.
+    /// Neighbours carry it too: it answers what covers a water wall. Read through <see cref="WetWater"/>.
+    /// </summary>
+    public short[] PaletteWetWater = Array.Empty<short>();
+
+    public int WetWater(int pid) => (uint)pid < (uint)PaletteWetWater.Length ? PaletteWetWater[pid] : -1;
+
     /// <summary>The colour a wall of this palette entry draws at, along X or along Z.</summary>
     public int WallColor(int pid, bool xWall)
     {
@@ -94,7 +103,7 @@ public class SectionSnapshot
         SnowStateObservedBits.LongLength, SnowCoveredBits.LongLength,
         PaletteColors.LongLength + PaletteWallXColors.LongLength + PaletteWallZColors.LongLength,
         PaletteFlags.LongLength + PaletteCrossedShapes.LongLength + PaletteCanopy.LongLength
-            + PaletteSeeThroughInVanilla.LongLength,
+            + PaletteSeeThroughInVanilla.LongLength + 2L * PaletteWetWater.LongLength,
         PaletteTintSlots.LongLength, PaletteTextureSlots.LongLength);
 
     public Span<ulong> ColumnRuns(int col) =>
@@ -131,11 +140,16 @@ public class SectionSnapshot
     /// Block ids the game draws see-through (<see cref="PaletteSeeThroughInVanilla"/>), at level 0;
     /// otherwise null. Neighbours need it too.
     /// </param>
+    /// <param name="wetLiquids">
+    /// The world's wet-slab liquids (<see cref="LodWetSlab.LiquidIds"/>), or null to draw every wet
+    /// slab dry. Neighbours need it too.
+    /// </param>
     public static SectionSnapshot Of(LodSection s, bool includeTextureSlots = true,
         System.Func<int, (int X, int Z)>? wallColors = null,
         System.Func<int, byte>? crossedShapes = null, bool[]? leafPlanes = null,
         bool[]? canopyWood = null, bool[]? resinLogs = null, bool[]? bushSheets = null,
-        bool[]? nonTerrainShadow = null, bool[]? seeThroughInVanilla = null)
+        bool[]? nonTerrainShadow = null, bool[]? seeThroughInVanilla = null,
+        IReadOnlyDictionary<string, int>? wetLiquids = null)
     {
         var colors = new int[s.Palette.Count];
         var flags = new byte[s.Palette.Count];
@@ -150,9 +164,20 @@ public class SectionSnapshot
             ? new byte[s.Palette.Count]
             : Array.Empty<byte>();
         bool[] seeThrough = Array.Empty<bool>();
+        short[] wetWater = Array.Empty<short>();
         for (int i = 0; i < s.Palette.Count; i++)
         {
             colors[i] = s.Palette[i].Color;
+            if (LodWetSlab.IsWet(s.Palette[i].Variant))
+            {
+                // Most sections hold no shore, so the array exists only where one does.
+                if (wetWater.Length == 0)
+                {
+                    wetWater = new short[s.Palette.Count];
+                    Array.Fill(wetWater, (short)-1);
+                }
+                wetWater[i] = (short)LodWetSlab.WaterEntryOf(s.Palette, s.Palette[i].Variant!, wetLiquids);
+            }
             if (seeThroughInVanilla != null
                 && (uint)s.Palette[i].BlockId < (uint)seeThroughInVanilla.Length
                 && seeThroughInVanilla[s.Palette[i].BlockId])
@@ -219,6 +244,7 @@ public class SectionSnapshot
             PaletteCrossedShapes = shapes,
             PaletteCanopy = canopy,
             PaletteSeeThroughInVanilla = seeThrough,
+            PaletteWetWater = wetWater,
         };
     }
 
@@ -277,6 +303,12 @@ public class CaptureJob
 
     /// <summary>Liquids and slabs by block id (<see cref="LodBlockPolicy.SubmergedSlabTable"/>), shared and read-only.</summary>
     public byte[]? SubmergedSlabs;
+
+    /// <summary>
+    /// The wet-slab variant of each liquid (<see cref="LodWetSlab.VariantTable"/>), shared and
+    /// read-only; null leaves a slab at the waterline as its water, as before 0.5.4-dev.26.
+    /// </summary>
+    public string?[]? WetVariants;
 
     /// <summary>
     /// What the column's fruit tree foliage is showing, copied where the job was created
@@ -952,6 +984,9 @@ public class LodWorker : IDisposable
                 string? currentVariant = null;
                 int runTop = 0;
                 bool complete = true;
+                // Whether the cell above held liquid as the game stores it, whatever the run made
+                // of it: a waterline slab keeps its cell but is still water to the cell below.
+                bool liquidAboveCell = false;
 
                 for (int y = startY; y >= 1; y--)
                 {
@@ -982,6 +1017,29 @@ public class LodWorker : IDisposable
                         }
                     }
 
+                    // The waterline: the first cell of liquid with no liquid resting on it. A slab
+                    // there shares its cell with the water's surface, and the game fills the slab's
+                    // top half with it. The slab takes the cell and carries its liquid as a variant,
+                    // which the mesher draws over that half (LodWetSlab, owner, 2026-12-03). Asked
+                    // once per surface, whatever lies below it.
+                    string? wetVariant = null;
+                    bool liquidHere = job.SubmergedSlabs is { } liquids && Has(liquids, blockId, LodBlockPolicy.LiquidBit);
+                    bool waterline = liquidHere && !liquidAboveCell;
+                    liquidAboveCell = liquidHere;
+                    if (waterline && job.WetVariants is { } wetVariants
+                        && job.SubmergedSlabs is { } surfaceTable
+                        && blockId < wetVariants.Length && wetVariants[blockId] is { } wet)
+                    {
+                        int solid = chunk.UnpackAndReadBlock(
+                            ((y % ChunkSize) * ChunkSize + lz) * ChunkSize + lx,
+                            BlockLayersAccess.Solid);
+                        if (Has(surfaceTable, solid, LodBlockPolicy.SubmergedHalfBit))
+                        {
+                            blockId = solid;
+                            wetVariant = wet;
+                        }
+                    }
+
                     // Only while the block is still the chisel that was read: one replaced
                     // since the job was created keeps whatever is there now.
                     int chisel = 0;
@@ -996,11 +1054,11 @@ public class LodWorker : IDisposable
 
                     // Two trees touching are two runs of one block. A block replaced since the job
                     // was created keeps whatever is there now.
-                    string? variant = job.Foliage != null
+                    string? variant = wetVariant ?? (job.Foliage != null
                         && job.Foliage.TryGetValue(LodChiselStandIn.IndexOf(lx, y, lz), out var foliage)
                         && foliage.BlockId == blockId
                             ? foliage.Variant
-                            : null;
+                            : null);
 
                     // A slab under water shares its cell with the water, and the read above
                     // answers the water, so the sea floor lost its slabs. Where a run of liquid
@@ -1008,12 +1066,14 @@ public class LodWorker : IDisposable
                     // the cell, drawn half a block tall like vanilla's (owner, 2026-12-03).
                     // Only while liquid stays above it, in this run or the one resting on it
                     // (flowing water splits a body into runs): a run holds one block per cell,
-                    // and the slab must not take a shallow shelf's only water.
+                    // and the slab must not take a shallow shelf's only water (the waterline
+                    // probe above gives that one to the slab, marked wet).
                     if (blockId != currentBlock && job.SubmergedSlabs is { } submerged
                         && Has(submerged, currentBlock, LodBlockPolicy.LiquidBit)
                         && (runTop > y + 2
                             || (runs.Count > 0 && LodSection.RunYBottom(runs[^1]) == runTop
-                                && Has(submerged, LodSection.RunPaletteId(runs[^1]), LodBlockPolicy.LiquidBit)))
+                                && (Has(submerged, LodSection.RunPaletteId(runs[^1]), LodBlockPolicy.LiquidBit)
+                                    || IsWetRun(runVariants, col, runs[^1]))))
                         && job.Chunks[(y + 1) / ChunkSize] is { Disposed: false } floorChunk)
                     {
                         int solid = floorChunk.UnpackAndReadBlock(
@@ -1087,6 +1147,12 @@ public class LodWorker : IDisposable
 
     static bool Has(byte[] table, int blockId, byte bit) =>
         blockId > 0 && blockId < table.Length && (table[blockId] & bit) != 0;
+
+    /// <summary>A waterline slab already recorded (LodWetSlab): its cell holds the water's surface.</summary>
+    static bool IsWetRun(Dictionary<int, string>? runVariants, int col, ulong run) =>
+        runVariants != null
+        && runVariants.TryGetValue(LodChiselStandIn.RunKey(col, LodSection.RunYTop(run)), out string? v)
+        && LodWetSlab.IsWet(v);
 
     static bool IsReed(CaptureJob job, int blockId) =>
         job.Reeds is { } reeds && blockId > 0 && blockId < reeds.Length && reeds[blockId];

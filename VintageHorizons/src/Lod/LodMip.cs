@@ -18,6 +18,12 @@ public sealed class MipJob
     public required ulong[] SnowCoveredBits;
     public required LodPaletteEntry[] Palette;
     public ushort[]? BlockLight;
+
+    /// <summary>
+    /// Each child palette entry's liquid entry where it is a wet slab (<see cref="LodWetSlab.WetToWater"/>),
+    /// resolved where the job was made; null with none.
+    /// </summary>
+    public int[]? WetToWater;
 }
 
 /// <summary>
@@ -58,15 +64,16 @@ public static class LodMip
     /// the edge mask against EdgeNone, which is the same conflation G138 records: a mip that
     /// rewrites only the parent's interior would have reported "nothing happened".
     /// </summary>
-    public static bool DownsampleIntoParent(LodSection child, LodSection parent, int qx, int qz)
+    public static bool DownsampleIntoParent(LodSection child, LodSection parent, int qx, int qz,
+        IReadOnlyDictionary<string, int>? wetLiquids = null)
     {
-        MipJob job = CreateJob(epoch: 0, childKey: 0, childRevision: 0, child, qx, qz);
+        MipJob job = CreateJob(epoch: 0, childKey: 0, childRevision: 0, child, qx, qz, wetLiquids);
         ApplyToParent(BuildResult(job), parent, out bool contentChanged);
         return contentChanged;
     }
 
     public static MipJob CreateJob(long epoch, long childKey, long childRevision,
-        LodSection child, int qx, int qz)
+        LodSection child, int qx, int qz, IReadOnlyDictionary<string, int>? wetLiquids = null)
     {
         return new MipJob
         {
@@ -82,6 +89,7 @@ public static class LodMip
             SnowCoveredBits = (ulong[])child.SnowCoveredBits.Clone(),
             Palette = child.Palette.ToArray(),
             BlockLight = child.BlockLight,
+            WetToWater = LodWetSlab.WetToWater(child.Palette, wetLiquids),
         };
     }
 
@@ -106,6 +114,12 @@ public static class LodMip
         // iteration.
         Span<int> colStart = stackalloc int[4];
         Span<int> colEnd = stackalloc int[4];
+
+        // A slab at the waterline is drawn half a block tall with its water over it, and only
+        // level 0 draws half blocks; a parent that took the slab whole would stand the shore
+        // ring as dry ground at the water's height. It votes as its water instead, the way the
+        // cache held it before 0.5.4-dev.26 (LodWetSlab).
+        int[]? wetToWater = job.WetToWater;
 
         for (int pz = 0; pz < half; pz++)
         {
@@ -141,7 +155,7 @@ public static class LodMip
 
                 int parentCol = LodSection.ColumnIndex(
                     job.Qx * half + px, job.Qz * half + pz);
-                batch[parentCol] = MergeColumns(job.Runs, colStart, colEnd, captured);
+                batch[parentCol] = MergeColumns(job.Runs, colStart, colEnd, captured, wetToWater);
                 if (brightest != 0)
                     (blockLight ??= new ushort[gs * gs])[parentCol] = brightest;
                 if (allCapturedSnowStatesObserved)
@@ -247,6 +261,15 @@ public static class LodMip
                     ppid = parent.FindOrAddPaletteEntry(
                         e.BlockId, e.Color, e.Flags, e.TintSlot, e.TextureSlot, e.Variant);
                     paletteMap[cpid] = ppid;
+                    // A wet slab only reaches a parent when its liquid was unknown; its liquid
+                    // still travels with it (LodWetSlab).
+                    foreach (int liquid in LodWetSlab.CompanionsOf(result.ChildPalette, cpid))
+                    {
+                        if (paletteMap[liquid] >= 0) continue;
+                        LodPaletteEntry w = result.ChildPalette[liquid];
+                        paletteMap[liquid] = parent.FindOrAddPaletteEntry(
+                            w.BlockId, w.Color, w.Flags, w.TintSlot, w.TextureSlot, w.Variant);
+                    }
                 }
                 merged[i] = LodSection.PackRun(ppid, LodSection.RunYTop(merged[i]), LodSection.RunYBottom(merged[i]));
             }
@@ -265,7 +288,8 @@ public static class LodMip
     /// is immutable once created (writes swap the whole array), which is the same property
     /// the worker snapshots rely on, so reading through it here needs no copy.
     /// </summary>
-    static ulong[] MergeColumns(ulong[] runs, ReadOnlySpan<int> colStart, ReadOnlySpan<int> colEnd, int count)
+    static ulong[] MergeColumns(ulong[] runs, ReadOnlySpan<int> colStart, ReadOnlySpan<int> colEnd, int count,
+        int[]? wetToWater)
     {
         var bounds = boundaries ??= new List<int>(64);
         bounds.Clear();
@@ -314,6 +338,8 @@ public static class LodMip
                     {
                         covering++;
                         int pid = LodSection.RunPaletteId(run);
+                        if (wetToWater != null && (uint)pid < (uint)wetToWater.Length && wetToWater[pid] >= 0)
+                            pid = wetToWater[pid];
                         // Cheap mode estimate over ≤4 values (Boyer–Moore style).
                         if (bestPidCount == 0) { bestPid = pid; bestPidCount = 1; }
                         else if (pid == bestPid) bestPidCount++;

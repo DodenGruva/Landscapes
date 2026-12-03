@@ -536,6 +536,14 @@ public class LodSection
                     id = FindOrAddPaletteEntry(e.BlockId, e.Color, e.Flags, e.TintSlot, e.TextureSlot,
                         e.Variant);
                     paletteMap[sourceId] = id;
+                    // A wet slab's liquid has no run of its own where the slab is the only water.
+                    foreach (int liquid in LodWetSlab.CompanionsOf(source.Palette, sourceId))
+                    {
+                        if (paletteMap[liquid] >= 0) continue;
+                        LodPaletteEntry w = source.Palette[liquid];
+                        paletteMap[liquid] = FindOrAddPaletteEntry(w.BlockId, w.Color, w.Flags,
+                            w.TintSlot, w.TextureSlot, w.Variant);
+                    }
                 }
                 remapped[i] = PackRun(id, RunYTop(runs[i]), RunYBottom(runs[i]));
             }

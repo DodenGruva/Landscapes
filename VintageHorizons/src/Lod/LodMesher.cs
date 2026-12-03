@@ -115,9 +115,12 @@ public static class LodMesher
         return (short)(cz * LodSection.GridSize + cx + 1);
     }
 
-    /// <summary>Half-block extent to whole blocks of water, clamped to the useful range.</summary>
+    /// <summary>
+    /// Half-block extent to whole blocks of water, clamped to the useful range. Half a block of
+    /// water - a slab at the waterline (LodWetSlab) - is still under water: the shallowest step.
+    /// </summary>
     static short SubmergedBlocks(int halfBlocks) =>
-        (short)Math.Clamp(halfBlocks / 2, 0, MaxSubmergedDepth);
+        (short)Math.Clamp(halfBlocks == 1 ? 1 : halfBlocks / 2, 0, MaxSubmergedDepth);
 
     /// <summary>
     /// A wall's depth, taken at its TOP - the shallowest, brightest end of it. One value per
@@ -271,6 +274,22 @@ public static class LodMesher
     /// </param>
     public static MeshResult BuildMesh(MeshJob job, bool pooledOutput = false)
     {
+        // Where this level draws no half blocks, a slab at the waterline is its water, whole, as
+        // the cache held it before 0.5.4-dev.26: drawn whole it would stand the shore ring as dry
+        // ground at the water's height. Neighbours too, since they answer what covers what.
+        if (LodWorld.KeyLevel(job.Key) >= job.HalfBlockLevels)
+        {
+            job.Self = WetAsWater(job.Self);
+            SectionSnapshot?[]? neighbours = null;
+            for (int d = 0; d < job.Neighbors.Length; d++)
+            {
+                if (job.Neighbors[d] is not { } nb || nb.PaletteWetWater.Length == 0) continue;
+                neighbours ??= (SectionSnapshot?[])job.Neighbors.Clone();
+                neighbours[d] = WetAsWater(nb);
+            }
+            if (neighbours != null) job.Neighbors = neighbours;
+        }
+
         // Before any buffer is touched, so the probe can borrow the same pooled buffers and
         // be completely finished with them before the real build starts clearing them.
         if (AuditEnabled && job.CaveCullReach > 0)
@@ -400,6 +419,11 @@ public static class LodMesher
                         // and taking a flower as the water surface would call the soil beneath
                         // it submerged - a whole meadow shaded for standing under a buttercup.
                         int rpid = LodSection.RunPaletteId(runs[r]);
+                        if (WetTop(self, runs, r, half, surfaceHalfOnly, cave, cx, cz) is int wetTop and >= 0)
+                        {
+                            waterSurface = wetTop;
+                            break;
+                        }
                         if ((self.PaletteFlags[rpid] & LodPaletteEntry.FlagWater) == 0) continue;
                         waterSurface = TopHalf(self, runs, r, half, surfaceHalfOnly, cave, cx, cz);
                         break;
@@ -413,7 +437,11 @@ public static class LodMesher
                         ulong run = runs[r];
                         if (IsSnowLayerRun(self, run)) continue;
                         if (IsThinRun(self, run) && !IsLeafPlaneRun(self, run)) continue;
-                        short top = (short)TopHalf(self, runs, r, half, surfaceHalfOnly, cave, cx, cz);
+                        // A slab at the waterline stands as high as its water, as it did when the
+                        // cache held it as water.
+                        int wetTop = WetTop(self, runs, r, half, surfaceHalfOnly, cave, cx, cz);
+                        short top = (short)(wetTop >= 0 ? wetTop
+                            : TopHalf(self, runs, r, half, surfaceHalfOnly, cave, cx, cz));
                         if (fineShadowTops && columnTops[col] < 0)
                             columnTops[col] = top;
                         int rpid = LodSection.RunPaletteId(run);
@@ -519,6 +547,13 @@ public static class LodMesher
                         && !IsSnowLayerRun(self, runs[r - 1])
                         && !IsCutoutRun(self, runs[r - 1], cutoutsCover)
                         && IsTranslucentRun(self, runs[r - 1]) == isTranslucent;
+                    // Water under a slab at the waterline meets that slab's own water: no surface
+                    // between them (LodWetSlab).
+                    if (!topCovered && isTranslucent && r > 0 && BottomHalf(runs[r - 1]) == yTop
+                        && self.WetWater(LodSection.RunPaletteId(runs[r - 1])) >= 0)
+                    {
+                        topCovered = true;
+                    }
                     // Ice above, on a chunk plane. Ground coverage is per column, and the ice's
                     // own top (or whatever lies on it) already marks this one.
                     if (topCovered && seamFaces && !isTranslucent && OnSeamPlaneHalf(yTop)
@@ -644,6 +679,58 @@ public static class LodMesher
                         yTop, sideBottom, pid, isTranslucent, solidCoverOnly, half, surfaceHalfOnly,
                         cutoutsCover, waterSurface, seamFaces);
                     if (step == 1 && self.IsResinLog(pid)) AddResinMarkers(opaque, cx, cz, run);
+
+                    // A slab at the waterline: its liquid fills the top half, as vanilla's does.
+                    // A surface at the cell's top, and walls over the top half that neighbours
+                    // cull as ever: water, a wet slab or ground beside it hides them.
+                    if (WetTop(self, runs, r, half, surfaceHalfOnly, cave, cx, cz) is int wetSurface and >= 0)
+                    {
+                        int wetPid = self.WetWater(pid);
+                        bool wetTopCovered = r > 0
+                            && BottomHalf(runs[r - 1]) == wetSurface
+                            && !IsThinRun(self, runs[r - 1])
+                            && !IsSnowLayerRun(self, runs[r - 1])
+                            && !IsCutoutRun(self, runs[r - 1], cutoutsCover)
+                            && IsTranslucentRun(self, runs[r - 1]);
+                        if (!wetTopCovered)
+                        {
+                            hf.Add(new HFace((short)cx, (short)cz, (short)wetSurface, (short)wetPid, false,
+                                true, false, false, 0, 0,
+                                SeamCellFor(cx, cz, job.WaterSeamStripBlocks, step, true)));
+                        }
+                        CollectSide(vf, job, self, cave, W, cx, cz, cx - 1, cz,
+                            wetSurface, yTop, wetPid, true, false, half, surfaceHalfOnly,
+                            cutoutsCover, waterSurface, seamFaces);
+                        CollectSide(vf, job, self, cave, E, cx, cz, cx + 1, cz,
+                            wetSurface, yTop, wetPid, true, false, half, surfaceHalfOnly,
+                            cutoutsCover, waterSurface, seamFaces);
+                        CollectSide(vf, job, self, cave, N, cx, cz, cx, cz - 1,
+                            wetSurface, yTop, wetPid, true, false, half, surfaceHalfOnly,
+                            cutoutsCover, waterSurface, seamFaces);
+                        CollectSide(vf, job, self, cave, S, cx, cz, cx, cz + 1,
+                            wetSurface, yTop, wetPid, true, false, half, surfaceHalfOnly,
+                            cutoutsCover, waterSurface, seamFaces);
+
+                        // A slab in the water beneath it, drawn half a block tall: the water fills
+                        // the half-block gap between the two, walled like any water.
+                        int floorTop = BottomHalf(run);
+                        if (r + 1 < runs.Length && UnderWater(self, runs, r + 1)
+                            && TopHalf(self, runs, r + 1, half, surfaceHalfOnly, cave, cx, cz) == floorTop - 1)
+                        {
+                            CollectSide(vf, job, self, cave, W, cx, cz, cx - 1, cz,
+                                floorTop, floorTop - 1, wetPid, true, false, half, surfaceHalfOnly,
+                                cutoutsCover, waterSurface, seamFaces);
+                            CollectSide(vf, job, self, cave, E, cx, cz, cx + 1, cz,
+                                floorTop, floorTop - 1, wetPid, true, false, half, surfaceHalfOnly,
+                                cutoutsCover, waterSurface, seamFaces);
+                            CollectSide(vf, job, self, cave, N, cx, cz, cx, cz - 1,
+                                floorTop, floorTop - 1, wetPid, true, false, half, surfaceHalfOnly,
+                                cutoutsCover, waterSurface, seamFaces);
+                            CollectSide(vf, job, self, cave, S, cx, cz, cx, cz + 1,
+                                floorTop, floorTop - 1, wetPid, true, false, half, surfaceHalfOnly,
+                                cutoutsCover, waterSurface, seamFaces);
+                        }
+                    }
                 }
             }
         }
@@ -1070,11 +1157,93 @@ public static class LodMesher
     /// A slab with water resting on it. Vanilla fills the slab's empty top half with the
     /// water, so to a water wall beside it the slab and the water are one: no thin sheet of
     /// water surface stands on the sea floor along each slab's edge.
+    ///
+    /// A slab at the waterline (<see cref="LodWetSlab"/>) holds its own water in that half, drawn
+    /// by <see cref="WetTop"/> wherever the slab is drawn half; drawn whole it covers the cell anyway.
     /// </summary>
     static bool UnderWater(SectionSnapshot s, Span<ulong> runs, int at) =>
-        at > 0 && LodBlockPolicy.IsTerrainHalf(s.PaletteFlags[LodSection.RunPaletteId(runs[at])])
-        && IsWaterRun(s, runs[at - 1])
-        && LodSection.RunYBottom(runs[at - 1]) == LodSection.RunYTop(runs[at]);
+        LodBlockPolicy.IsTerrainHalf(s.PaletteFlags[LodSection.RunPaletteId(runs[at])])
+        && (s.WetWater(LodSection.RunPaletteId(runs[at])) >= 0
+            || (at > 0 && (IsWaterRun(s, runs[at - 1]) || s.WetWater(LodSection.RunPaletteId(runs[at - 1])) >= 0)
+                && LodSection.RunYBottom(runs[at - 1]) == LodSection.RunYTop(runs[at])));
+
+    /// <summary>
+    /// The water surface over a slab at the waterline, in half blocks: the top of its cell, where
+    /// this level draws the slab half a block tall and no water run rests on it (that water fills
+    /// the half itself). -1 otherwise.
+    /// </summary>
+    static int WetTop(SectionSnapshot s, Span<ulong> runs, int at, bool half, bool surfaceHalfOnly,
+        LodCaveCull.Prepared cave, int cx, int cz)
+    {
+        ulong run = runs[at];
+        if (s.WetWater(LodSection.RunPaletteId(run)) < 0) return -1;
+        int cellTop = LodSection.RunYTop(run) * 2;
+        if (TopHalf(s, runs, at, half, surfaceHalfOnly, cave, cx, cz) != cellTop - 1) return -1;
+        if (at > 0 && IsWaterRun(s, runs[at - 1]) && BottomHalf(runs[at - 1]) == cellTop) return -1;
+        return cellTop;
+    }
+
+    /// <summary>
+    /// The snapshot with every wet slab's run turned into its liquid's (<see cref="LodWetSlab"/>), for
+    /// a level that draws no half blocks; the same instance where it holds none. The runs take the
+    /// liquid's own palette id, and a wet run touching a run of that liquid joins it, so the column
+    /// is the one run of water the cache held before 0.5.4-dev.26: numbered apart, or stacked as
+    /// two, the water would not merge into one surface or one wall (Sol, rounds 6-7: a 64 x 64
+    /// checkerboard drew 4,096 water tops where all water draws one; a row over deeper water drew
+    /// 192 walls instead of 2). Cave culling then reads those cells as water too, as it read them
+    /// before, and carries nothing from them. No run names a wet entry any more, so the palette is
+    /// shared as it is.
+    /// </summary>
+    static SectionSnapshot WetAsWater(SectionSnapshot s)
+    {
+        if (s.PaletteWetWater.Length == 0) return s;
+        var runs = new List<ulong>(s.Runs.Length);
+        int[] columnStart = new int[s.ColumnStart.Length];
+        for (int col = 0; col + 1 < s.ColumnStart.Length; col++)
+        {
+            columnStart[col] = runs.Count;
+            bool lastWet = false;
+            for (int i = s.ColumnStart[col]; i < s.ColumnStart[col + 1]; i++)
+            {
+                ulong run = s.Runs[i];
+                int water = s.WetWater(LodSection.RunPaletteId(run));
+                bool wet = water >= 0;
+                if (wet) run = LodSection.PackRun(water, LodSection.RunYTop(run), LodSection.RunYBottom(run));
+                int last = runs.Count - 1;
+                if ((wet || lastWet) && last >= columnStart[col]
+                    && LodSection.RunPaletteId(runs[last]) == LodSection.RunPaletteId(run)
+                    && LodSection.RunYBottom(runs[last]) == LodSection.RunYTop(run))
+                {
+                    // Runs go top down: the one above reaches down to this one's floor.
+                    runs[last] = LodSection.PackRun(LodSection.RunPaletteId(run),
+                        LodSection.RunYTop(runs[last]), LodSection.RunYBottom(run));
+                }
+                else
+                {
+                    runs.Add(run);
+                }
+                lastWet = wet;
+            }
+        }
+        columnStart[^1] = runs.Count;
+        return new SectionSnapshot
+        {
+            Runs = runs.ToArray(),
+            ColumnStart = columnStart,
+            Captured = s.Captured,
+            SnowStateObservedBits = s.SnowStateObservedBits,
+            SnowCoveredBits = s.SnowCoveredBits,
+            PaletteColors = s.PaletteColors,
+            PaletteFlags = s.PaletteFlags,
+            PaletteTintSlots = s.PaletteTintSlots,
+            PaletteTextureSlots = s.PaletteTextureSlots,
+            PaletteWallXColors = s.PaletteWallXColors,
+            PaletteWallZColors = s.PaletteWallZColors,
+            PaletteCrossedShapes = s.PaletteCrossedShapes,
+            PaletteCanopy = s.PaletteCanopy,
+            PaletteSeeThroughInVanilla = s.PaletteSeeThroughInVanilla,
+        };
+    }
 
     static bool HoldsHalf(SectionSnapshot s, Span<ulong> runs)
     {
@@ -1126,9 +1295,26 @@ public static class LodMesher
     static bool IsSurfaceHalfRun(SectionSnapshot s, Span<ulong> runs, int at)
     {
         if (!IsHalfRun(s, runs[at])) return false;
+        // A slab at the waterline is the water's surface wherever nothing rests on it: under a
+        // bridge or an overhang it keeps its half and its water, or a shore would turn into dry
+        // ground at the water's height beneath every overhang (LodWetSlab). A plant on it - a vine
+        // hanging to the water, a crossed plant, a crop or tall grass the game draws see-through -
+        // is not a lid either: only what the side walk counts as solid cover is. Cutouts are never
+        // a lid here, whatever `.dlcutout` says: that switch only adds faces sealed inside the
+        // cutout's cube, which would hide this slab's water top just the same.
+        if (s.WetWater(LodSection.RunPaletteId(runs[at])) >= 0)
+        {
+            return at == 0
+                || LodSection.RunYBottom(runs[at - 1]) != LodSection.RunYTop(runs[at])
+                || !CoversWall(s, runs[at - 1], solidCoverOnly: true, cutoutsCover: false)
+                || s.WetWater(LodSection.RunPaletteId(runs[at - 1])) >= 0;
+        }
         for (int i = 0; i < at; i++)
         {
-            if (!IsTranslucentRun(s, runs[i]) && !IsSnowLayerRun(s, runs[i])) return false;
+            // A slab at the waterline above (LodWetSlab) stands in water like the water itself:
+            // a slab under it, in that water, still shows its half-block top.
+            if (!IsTranslucentRun(s, runs[i]) && !IsSnowLayerRun(s, runs[i])
+                && s.WetWater(LodSection.RunPaletteId(runs[i])) < 0) return false;
         }
         return true;
     }
