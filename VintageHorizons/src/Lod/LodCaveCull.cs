@@ -41,6 +41,10 @@ namespace VintageHorizons;
 /// </summary>
 public static class LodCaveCull
 {
+    /// <summary>Materials cave fill never carries; LodMesher.FillCovers reads the same rule.</summary>
+    public const byte NoCarryFlags = LodPaletteEntry.FlagWater | LodPaletteEntry.FlagThin
+        | LodPaletteEntry.FlagSkip | LodPaletteEntry.FlagSnowLayer;
+
     /// <summary>
     /// How far the conservative surface envelope spreads, in world blocks. Reach 64 protects
     /// the owner's deep-overhang fixture while keeping the measured surface-only removal near
@@ -1005,8 +1009,7 @@ public static class LodCaveCull
             if (known[at])
             {
                 byte flags = paletteFlags[palette[at]];
-                if ((flags & (LodPaletteEntry.FlagWater | LodPaletteEntry.FlagThin
-                    | LodPaletteEntry.FlagSkip | LodPaletteEntry.FlagSnowLayer)) == 0) carried = palette[at];
+                if ((flags & NoCarryFlags) == 0) carried = palette[at];
             }
             else if (carried >= 0) palette[at] = carried;
         }
@@ -1017,8 +1020,7 @@ public static class LodCaveCull
             if (known[at])
             {
                 byte flags = paletteFlags[palette[at]];
-                if ((flags & (LodPaletteEntry.FlagWater | LodPaletteEntry.FlagThin
-                    | LodPaletteEntry.FlagSkip | LodPaletteEntry.FlagSnowLayer)) == 0) carried = palette[at];
+                if ((flags & NoCarryFlags) == 0) carried = palette[at];
             }
             else if (carried >= 0) palette[at] = carried;
         }

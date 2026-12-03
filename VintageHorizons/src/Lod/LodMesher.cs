@@ -401,7 +401,7 @@ public static class LodMesher
                         // it submerged - a whole meadow shaded for standing under a buttercup.
                         int rpid = LodSection.RunPaletteId(runs[r]);
                         if ((self.PaletteFlags[rpid] & LodPaletteEntry.FlagWater) == 0) continue;
-                        waterSurface = TopHalf(self, runs, r, half, surfaceHalfOnly);
+                        waterSurface = TopHalf(self, runs, r, half, surfaceHalfOnly, cave, cx, cz);
                         break;
                     }
                 }
@@ -413,7 +413,7 @@ public static class LodMesher
                         ulong run = runs[r];
                         if (IsSnowLayerRun(self, run)) continue;
                         if (IsThinRun(self, run) && !IsLeafPlaneRun(self, run)) continue;
-                        short top = (short)TopHalf(self, runs, r, half, surfaceHalfOnly);
+                        short top = (short)TopHalf(self, runs, r, half, surfaceHalfOnly, cave, cx, cz);
                         if (fineShadowTops && columnTops[col] < 0)
                             columnTops[col] = top;
                         int rpid = LodSection.RunPaletteId(run);
@@ -435,7 +435,7 @@ public static class LodMesher
                     if (IsSnowLayerRun(self, run)) continue;
                     // Half blocks from here down. A slab's run still ends on a whole-block
                     // boundary in storage; its SURFACE is half a block lower.
-                    int yTop = TopHalf(self, runs, r, half, surfaceHalfOnly);
+                    int yTop = TopHalf(self, runs, r, half, surfaceHalfOnly, cave, cx, cz);
                     int yBottom = BottomHalf(run);
                     int pid = LodSection.RunPaletteId(run);
                     bool isTranslucent = IsTranslucent(self.PaletteFlags[pid]);
@@ -564,13 +564,14 @@ public static class LodMesher
                     }
 
                     bool bottomCovered = r < runs.Length - 1
-                        && TopHalf(self, runs, r + 1, half, surfaceHalfOnly) == yBottom
+                        && TopHalf(self, runs, r + 1, half, surfaceHalfOnly, cave, cx, cz) == yBottom
                         && !IsThinRun(self, runs[r + 1])
                         && !IsSnowLayerRun(self, runs[r + 1])
                         && !IsCutoutRun(self, runs[r + 1], cutoutsCover)
                         && IsTranslucentRun(self, runs[r + 1]) == isTranslucent
                         && !(seamFaces && !isTranslucent && OnSeamPlaneHalf(yBottom)
-                            && SeeThroughCell(cave, self, runs[r + 1], cx, cz, yBottom / 2 - 1));
+                            && (SeeThroughCell(cave, self, runs[r + 1], cx, cz, yBottom / 2 - 1)
+                                || ShortInVanilla(cave, self, runs[r + 1], cx, cz, yBottom / 2 - 1)));
                     if (!bottomCovered && yBottom > 2 && !isTranslucent)
                     {
                         // A floor's own plane IS the run's bottom, so Y already carries it.
@@ -595,6 +596,24 @@ public static class LodMesher
                                     false, false, false, false, 0, 0, 0));
                             }
                             if (!cave.Fills(cx, cz, block - 1))
+                            {
+                                hf.Add(new HFace((short)cx, (short)cz, (short)plane, (short)pid,
+                                    true, false, false, false, 0, 0, 0));
+                            }
+                        }
+                    }
+
+                    // A real slab under cave fill in one run crossing a chunk plane: cave culling
+                    // carried the slab's palette id up a sealed pocket, so there is no run edge
+                    // at the plane, yet vanilla may own the slab, drawn half a block tall, and see
+                    // into the cache above. A floor at the plane over the slab's empty half.
+                    if (seamFaces && !isTranslucent && IsHalfRun(self, run) && !SeeThroughAtSeam(self, run))
+                    {
+                        int plane = (yBottom / SeamPlaneHalfBlocks + 1) * SeamPlaneHalfBlocks;
+                        for (; plane < yTop; plane += SeamPlaneHalfBlocks)
+                        {
+                            int block = plane / 2;
+                            if (cave.Fills(cx, cz, block) && !cave.Fills(cx, cz, block - 1))
                             {
                                 hf.Add(new HFace((short)cx, (short)cz, (short)plane, (short)pid,
                                     true, false, false, false, 0, 0, 0));
@@ -1026,6 +1045,25 @@ public static class LodMesher
     static bool SeeThroughCell(LodCaveCull.Prepared cave, SectionSnapshot self, ulong run, int cx, int cz, int y) =>
         SeeThroughAtSeam(self, run) && !cave.Fills(cx, cz, y);
 
+    /// <summary>
+    /// The cell at (cx, y, cz), the top of this run, is a slab, which vanilla always draws half a block tall
+    /// while this mesher may draw it whole (a slab under a tree or a plant is not a surface slab,
+    /// <see cref="IsSurfaceHalfRun"/>). Across a chunk plane vanilla may own the slab and the cache
+    /// the block beside or above it, and the cache's face over the slab's empty top half must exist,
+    /// or the eye passes through that half into the cache's hollow inside (owner's shots,
+    /// 2026-12-02: half-block holes over slab steps along the vanilla edge). A filled cave cell is
+    /// air in the game, not a slab.
+    /// </summary>
+    static bool ShortInVanilla(LodCaveCull.Prepared cave, SectionSnapshot self, ulong run, int cx, int cz, int y) =>
+        IsHalfRun(self, run) && !cave.Fills(cx, cz, y);
+
+    static bool HoldsHalf(SectionSnapshot s, Span<ulong> runs)
+    {
+        foreach (ulong run in runs)
+            if (IsHalfRun(s, run)) return true;
+        return false;
+    }
+
     static bool HoldsSeeThrough(SectionSnapshot s, Span<ulong> runs)
     {
         foreach (ulong run in runs)
@@ -1046,13 +1084,19 @@ public static class LodMesher
     /// This run's top surface, in half blocks. The single place slabs shorten, and the one
     /// switch that turns the whole behaviour off for a level.
     /// </summary>
+    ///
+    /// A run whose top cell is cave fill is whole: cave culling can carry a slab's palette id up
+    /// through a sealed pocket, but the fill is rock standing in for dark air, not a slab, and the
+    /// seam walk (CollectSideWithCaveCoverage) counts filled cells whole.
     static int TopHalf(SectionSnapshot s, Span<ulong> runs, int at, bool half,
-        bool surfaceOnly)
+        bool surfaceOnly, LodCaveCull.Prepared cave, int cx, int cz)
     {
         ulong run = runs[at];
-        return LodSection.RunYTop(run) * 2
+        int top = LodSection.RunYTop(run);
+        return top * 2
             - (half && IsHalfRun(s, runs[at])
-                && (!surfaceOnly || IsSurfaceHalfRun(s, runs, at)) ? 1 : 0);
+                && (!surfaceOnly || IsSurfaceHalfRun(s, runs, at))
+                && !cave.Fills(cx, cz, top - 1) ? 1 : 0);
     }
 
     /// <summary>
@@ -1164,12 +1208,24 @@ public static class LodMesher
         // makes the two sides of a cross-section cave agree without another flood pass.
         bool external = ncx < 0 || ncx >= LodSection.GridSize
             || ncz < 0 || ncz >= LodSection.GridSize;
-        // On a chunk plane beside ice, an internal neighbour is walked cell by cell too: cave
-        // culling may have merged filled air into its ice run, and that air still covers
-        // (Fills) where real ice does not.
-        bool cellByCell = external
-            || (seamPlane && cave.HasBoundaryCoverage && HoldsSeeThrough(nb!, neighborRuns));
-        if (cellByCell && cave.HasBoundaryCoverage && neighborRuns.Length > 0)
+        // On a chunk plane beside ice or a slab, an internal neighbour is walked cell by cell
+        // too, from its ORIGINAL runs with the filled cells laid over them, exactly as a
+        // section edge is. Cave culling may have merged filled air into the ice's or the
+        // slab's run, which moves the run's top (a slab's half-block strip would follow it
+        // up the filled pocket), while the filled air itself still covers.
+        if (!external && seamPlane && cave.HasBoundaryCoverage && job.Self.Captured[ncol])
+        {
+            Span<ulong> original = job.Self.ColumnRuns(ncol);
+            if (original.Length > 0
+                && (HoldsSeeThrough(job.Self, original) || HoldsHalf(job.Self, original)))
+            {
+                CollectSideWithCaveCoverage(vf, cave, original, job.Self, dir, fix, along,
+                    ncx, ncz, yTop, yBottom, pid, isTranslucent, solidCoverOnly, half,
+                    surfaceHalfOnly, cutoutsCover, waterSurface, seamPlane);
+                return;
+            }
+        }
+        if (external && cave.HasBoundaryCoverage && neighborRuns.Length > 0)
         {
             CollectSideWithCaveCoverage(vf, cave, neighborRuns, nb!, dir, fix, along,
                 ncx, ncz, yTop, yBottom, pid, isTranslucent, solidCoverOnly, half,
@@ -1189,7 +1245,13 @@ public static class LodMesher
             if (solidCoverOnly && IsTranslucentRun(nb!, neighborRuns[i])) continue;
             if (seamPlane && SeeThroughAtSeam(nb!, neighborRuns[i])) continue;
 
-            int nTop = TopHalf(nb!, neighborRuns, i, half, surfaceHalfOnly);
+            int nTop = TopHalf(nb!, neighborRuns, i, half, surfaceHalfOnly, cave, ncx, ncz);
+            // A slab covers only its lower half on a chunk plane, whatever this level draws:
+            // vanilla, which may own it, always draws it half a block tall (ShortInVanilla).
+            if (seamPlane && IsHalfRun(nb!, neighborRuns[i]))
+            {
+                nTop = LodSection.RunYTop(neighborRuns[i]) * 2 - 1;
+            }
             int nBottom = BottomHalf(neighborRuns[i]);
             if (nTop <= yBottom) break;
             if (nBottom >= cur) continue;
@@ -1250,22 +1312,21 @@ public static class LodMesher
             {
                 ulong run = neighborRuns[runAt];
                 if (LodSection.RunYTop(run) > y && LodSection.RunYBottom(run) <= y
-                    && !IsThinRun(neighbor, run)
-                    && !IsSnowLayerRun(neighbor, run)
-                    && !IsCutoutRun(neighbor, run, cutoutsCover)
-                    && (!solidCoverOnly || !IsTranslucentRun(neighbor, run))
+                    && CoversWall(neighbor, run, solidCoverOnly, cutoutsCover)
                     && !(seamPlane && SeeThroughAtSeam(neighbor, run)))
                 {
-                    coverTop = half && IsHalfRun(neighbor, run)
-                        && (!surfaceHalfOnly
-                            || IsSurfaceHalfRun(neighbor, neighborRuns, runAt))
+                    coverTop = IsHalfRun(neighbor, run)
                         && LodSection.RunYTop(run) == y + 1
+                        && ((half && (!surfaceHalfOnly
+                                || IsSurfaceHalfRun(neighbor, neighborRuns, runAt)))
+                            || seamPlane)
                         ? y * 2 + 1
                         : y * 2 + 2;
                 }
             }
 
-            if (coverTop < 0 && y >= columnBottom && y < columnTop && cave.Fills(ncx, ncz, y))
+            if (coverTop < 0 && y >= columnBottom && y < columnTop && cave.Fills(ncx, ncz, y)
+                && FillCovers(neighbor, neighborRuns, y, solidCoverOnly, cutoutsCover))
             {
                 coverTop = y * 2 + 2;
             }
@@ -1305,6 +1366,37 @@ public static class LodMesher
                 WallSubmerged(isTranslucent, waterSurface, openTop)));
         }
     }
+
+    /// <summary>
+    /// Whether a cave-filled cell at y covers a wall, judged by the material cave culling fills
+    /// it with (LodCaveCull's carry): the nearest run above that is not water, thin, skipped or a
+    /// snow layer, else the nearest such run below. A vine over a sealed pocket lends the fill its
+    /// palette, and the mesh draws that fill as a vine, which covers nothing.
+    /// </summary>
+    static bool FillCovers(SectionSnapshot s, Span<ulong> runs, int y, bool solidCoverOnly,
+        bool cutoutsCover)
+    {
+        int found = -1;
+        for (int i = 0; i < runs.Length; i++)
+        {
+            if ((s.PaletteFlags[LodSection.RunPaletteId(runs[i])] & LodCaveCull.NoCarryFlags) != 0) continue;
+            if (LodSection.RunYBottom(runs[i]) > y) { found = i; continue; }
+            if (found < 0) found = i;
+            break;
+        }
+        // No material to carry: cave culling leaves the cell empty.
+        if (found < 0) return false;
+        // Fill exists only in the cache, so vanilla's see-through ice does not matter here
+        // (fill carrying an ice palette is still solid: CaveFillIsNotIce).
+        return CoversWall(s, runs[found], solidCoverOnly, cutoutsCover);
+    }
+
+    /// <summary>Whether a neighbouring run's material hides a wall beside it (the walk's own test).</summary>
+    static bool CoversWall(SectionSnapshot s, ulong run, bool solidCoverOnly, bool cutoutsCover) =>
+        !IsThinRun(s, run)
+        && !IsSnowLayerRun(s, run)
+        && !IsCutoutRun(s, run, cutoutsCover)
+        && (!solidCoverOnly || !IsTranslucentRun(s, run));
 
     // ---- Emission primitives ----
 

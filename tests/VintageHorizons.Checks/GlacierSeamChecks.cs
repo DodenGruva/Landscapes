@@ -12,7 +12,7 @@ namespace VintageHorizons.Checks;
 /// </summary>
 public static class GlacierSeamChecks
 {
-    const int Packed = 0, Glacier = 1, Water = 2, GlacierSlab = 3;
+    const int Packed = 0, Glacier = 1, Water = 2, GlacierSlab = 3, Slab = 4, Grass = 5;
 
     public static void Run(Check c)
     {
@@ -27,6 +27,208 @@ public static class GlacierSeamChecks
         SnowCoveredSlab(c);
         WaterAndCoarseLevelsUnchanged(c);
         CoverageAndShadowsUnchanged(c);
+        SlabTopsOnThePlane(c);
+        SlabTopAtASectionEdge(c);
+        SlabTopThroughCaveCoverage(c);
+        FloorOverASlabOnAYPlane(c);
+        SlabUnderAFilledPocket(c);
+        FilledPocketUnderWaterOrSnow(c);
+        FloorOverASlabUnderAFilledPocket(c);
+        VineColouredFill(c);
+        LeafPlaneColouredFill(c);
+        PocketWithNothingToCarry(c);
+    }
+
+    /// <summary>
+    /// Sol's round-4 case: leaves drawn as crossed planes (no cutout flag) cap the pocket. The
+    /// fill takes their palette and is drawn as planes, so like the vine it covers nothing.
+    /// </summary>
+    static void LeafPlaneColouredFill(Check c)
+    {
+        SectionSnapshot ground = SlabPocket(pocket: null, higher: null, capFlags: LodPaletteEntry.FlagCrossed, groundTop: 43);
+        SectionSnapshot inside = SlabPocket(pocket: (31, 10), higher: (32, 10), capFlags: LodPaletteEntry.FlagCrossed, groundTop: 43);
+        SectionSnapshot?[] around = Around(ground);
+        c.True(LodCaveCull.Prepare(inside, around, 0, LodCaveCull.DefaultReach).Fills(31, 10, 42),
+            "the pocket under the leaf planes is filled");
+        c.Eq(1, WallsCovering(MeshSnap(inside, around, LodCaveCull.DefaultReach), 0, 32f, 10f, 40.5f, 45f, -1),
+            "inside: the wall stands over the leaf-coloured fill");
+
+        SectionSnapshot edgeSelf = SlabPocket(pocket: null, higher: (0, 10), capFlags: LodPaletteEntry.FlagCrossed, groundTop: 43);
+        SectionSnapshot?[] withPocket = Around(ground);
+        withPocket[0] = SlabPocket(pocket: (63, 10), higher: null, capFlags: LodPaletteEntry.FlagCrossed, groundTop: 43);
+        c.Eq(1, WallsCovering(MeshSnap(edgeSelf, withPocket, LodCaveCull.DefaultReach), 0, 0f, 10f, 40.5f, 45f, -1),
+            "and at the section edge");
+    }
+
+    /// <summary>
+    /// Sol's round-4 case: a neighbour column of nothing but thin cover, grass at 44 over grass
+    /// at 40, with a sealed pocket between. Cave culling has no material to carry and leaves
+    /// the pocket empty, so it covers nothing and the wall beside it stands.
+    /// </summary>
+    static void PocketWithNothingToCarry(Check c)
+    {
+        SectionSnapshot ground = SlabPocket(pocket: null, higher: null);
+        SectionSnapshot edgeSelf = SlabPocket(pocket: null, higher: (0, 10));
+        SectionSnapshot?[] withPocket = Around(ground);
+        withPocket[0] = SlabPocket(pocket: (63, 10), higher: null, slabFlags: LodPaletteEntry.FlagThin, floor: false);
+        LodCaveCull.Prepared prepared = LodCaveCull.Prepare(edgeSelf, withPocket, 0, LodCaveCull.DefaultReach);
+        c.True(prepared.HasBoundaryCoverage && prepared.Fills(-1, 10, 42), "the neighbour's pocket is dark");
+        c.True(WallsOverlapping(MeshSnap(edgeSelf, withPocket, LodCaveCull.DefaultReach), 0, 0f, 10f, 41f, 44f) > 0,
+            "the wall beside the empty pocket stands");
+    }
+
+    /// <summary>
+    /// Sol's round-3 case: a vine at 43 caps the pocket over the slab, so cave culling fills
+    /// 41-42 with the vine's palette and the mesh draws that fill as a vine, which covers
+    /// nothing. The higher column keeps its wall over the fill, inside a section and at its edge.
+    /// (SlabUnderAFilledPocket is the control: rock-coloured fill covers.)
+    /// </summary>
+    static void VineColouredFill(Check c)
+    {
+        SectionSnapshot ground = SlabPocket(pocket: null, higher: null, capFlags: LodPaletteEntry.FlagCutout, groundTop: 43);
+        SectionSnapshot inside = SlabPocket(pocket: (31, 10), higher: (32, 10), capFlags: LodPaletteEntry.FlagCutout, groundTop: 43);
+        SectionSnapshot?[] around = Around(ground);
+        c.True(LodCaveCull.Prepare(inside, around, 0, LodCaveCull.DefaultReach).Fills(31, 10, 42),
+            "the pocket under the vine is filled");
+        MeshResult m = MeshSnap(inside, around, LodCaveCull.DefaultReach);
+        c.Eq(1, WallsCovering(m, 0, 32f, 10f, 40.5f, 45f, -1), "inside: the wall stands over the vine-coloured fill and the vine");
+
+        SectionSnapshot edgeSelf = SlabPocket(pocket: null, higher: (0, 10), capFlags: LodPaletteEntry.FlagCutout, groundTop: 43);
+        SectionSnapshot?[] withPocket = Around(ground);
+        withPocket[0] = SlabPocket(pocket: (63, 10), higher: null, capFlags: LodPaletteEntry.FlagCutout, groundTop: 43);
+        MeshResult edge = MeshSnap(edgeSelf, withPocket, LodCaveCull.DefaultReach);
+        c.Eq(1, WallsCovering(edge, 0, 0f, 10f, 40.5f, 45f, -1), "and at the section edge");
+    }
+
+    /// <summary>
+    /// Sol's round-2 case: the pocket over the slab capped by water or a snow layer, so with
+    /// surface slabs only the merged slab-and-fill run counts as a surface slab. The fill is rock
+    /// standing in for dark air and is drawn whole, to y = 44, where the walk beside it already
+    /// counts it; drawn half, it left a half-block gap under the higher column's wall.
+    /// </summary>
+    static void FilledPocketUnderWaterOrSnow(Check c)
+    {
+        foreach (var (name, flags) in new[] { ("water", LodPaletteEntry.FlagWater), ("snow", LodPaletteEntry.FlagSnowLayer) })
+        {
+            SectionSnapshot ground = SlabPocket(pocket: null, higher: null, capFlags: flags);
+            SectionSnapshot onPlane = SlabPocket(pocket: (31, 10), higher: (32, 10), capFlags: flags);
+            SectionSnapshot?[] around = Around(ground);
+            c.True(LodCaveCull.Prepare(onPlane, around, 0, LodCaveCull.DefaultReach).Fills(31, 10, 43),
+                $"{name}: the pocket's top cell is filled");
+            MeshResult m = MeshSnap(onPlane, around, LodCaveCull.DefaultReach, halfLevels: 1, surfaceOnly: true);
+            c.Eq(0, TopsAt(m, 43.5f), $"{name}: the filled pocket is drawn whole, not half");
+            c.Eq(1, WallsCovering(m, 0, 32f, 10f, 44f, 46f, -1), $"{name}: the higher wall meets the fill's top");
+            c.Eq(0, WallsOverlapping(m, 0, 32f, 10f, 41f, 44f), $"{name}: and the fill still covers");
+
+            SectionSnapshot offPlane = SlabPocket(pocket: (40, 10), higher: (41, 10), capFlags: flags);
+            MeshResult off = MeshSnap(offPlane, around, LodCaveCull.DefaultReach, halfLevels: 1, surfaceOnly: true);
+            c.Eq(0, TopsAt(off, 43.5f), $"{name}: off the plane too");
+            c.Eq(0, WallsOverlapping(off, 0, 41f, 10f, 41f, 44f), $"{name}: off the plane the fill covers to 44");
+        }
+    }
+
+    /// <summary>
+    /// Sol's round-2 case: a slab at 63 under a grass-capped pocket 64-67. Cave culling merges the
+    /// slab and the fill into one run 63-67, so no run edge sits on the y = 64 plane, yet vanilla
+    /// may own the slab below and look up into the cache: a floor at 64. A slab at 60 under a
+    /// pocket 61-67 has fill on both sides of the plane and gets none.
+    /// </summary>
+    static void FloorOverASlabUnderAFilledPocket(Check c)
+    {
+        SectionSnapshot ground = SlabPocket(pocket: null, higher: null, slab: 63, groundTop: 67);
+        SectionSnapshot?[] around = Around(ground);
+        SectionSnapshot onPlane = SlabPocket(pocket: (10, 10), higher: null, slab: 63, groundTop: 67);
+        c.True(LodCaveCull.Prepare(onPlane, around, 0, LodCaveCull.DefaultReach).Fills(10, 10, 64),
+            "the pocket over the slab at 63 is filled");
+        c.Eq(1, BottomsAt(MeshSnap(onPlane, around, LodCaveCull.DefaultReach), 64f),
+            "a floor at y = 64 over the slab at 63");
+
+        SectionSnapshot deep = SlabPocket(pocket: (10, 10), higher: null, slab: 60, groundTop: 67);
+        SectionSnapshot?[] deepAround = Around(SlabPocket(pocket: null, higher: null, slab: 60, groundTop: 67));
+        c.Eq(0, BottomsAt(MeshSnap(deep, deepAround, LodCaveCull.DefaultReach), 64f),
+            "none where fill lies on both sides of the plane");
+    }
+
+    /// <summary>
+    /// Sol's case: a slab with a sealed pocket of air above it, capped by grass. Cave culling fills
+    /// the pocket with the slab's own palette id, so the slab's run reaches the pocket's top; walked
+    /// from that run, the half-block strip would follow it up to the pocket's top and the real
+    /// slab's strip would be lost. Inside a section and at its edge alike, the strip stays at the
+    /// real slab and the filled pocket covers.
+    /// </summary>
+    static void SlabUnderAFilledPocket(Check c)
+    {
+        SectionSnapshot ground = SlabPocket(pocket: null, higher: null);
+        SectionSnapshot inside = SlabPocket(pocket: (31, 10), higher: (32, 10));
+        SectionSnapshot?[] around = Around(ground);
+        LodCaveCull.Prepared prepared = LodCaveCull.Prepare(inside, around, 0, LodCaveCull.DefaultReach);
+        c.True(prepared.Fills(31, 10, 42), "the pocket over the slab really is filled");
+        MeshResult m = MeshSnap(inside, around, LodCaveCull.DefaultReach);
+        c.Eq(1, WallsCovering(m, 0, 32f, 10f, 40.5f, 41f, -1), "inside: the strip over the real slab is kept");
+        c.Eq(0, WallsOverlapping(m, 0, 32f, 10f, 41f, 44f), "and the filled pocket covers");
+        c.Eq(1, WallsCovering(m, 0, 32f, 10f, 44f, 46f, -1), "above the pocket the grass covers nothing");
+
+        SectionSnapshot edgeSelf = SlabPocket(pocket: null, higher: (0, 10));
+        SectionSnapshot?[] withPocket = Around(ground);
+        withPocket[0] = SlabPocket(pocket: (63, 10), higher: null);
+        MeshResult edge = MeshSnap(edgeSelf, withPocket, LodCaveCull.DefaultReach);
+        c.Eq(1, WallsCovering(edge, 0, 0f, 10f, 40.5f, 41f, -1), "at the section edge the same strip is kept");
+        c.Eq(0, WallsOverlapping(edge, 0, 0f, 10f, 41f, 44f), "and the neighbour's filled pocket covers");
+    }
+
+    /// <summary>
+    /// A slab under a tree or under grass is no surface slab, so the cache draws it a whole block
+    /// tall, while vanilla always draws it half. On a chunk plane vanilla may own the slab and the
+    /// cache the higher block beside it (owner's shots, 2026-12-02: half-block holes over slab
+    /// steps along the vanilla edge), so the cache's wall reaches down to the slab's half there.
+    /// </summary>
+    static void SlabTopsOnThePlane(Check c)
+    {
+        ulong[] high = { LodSection.PackRun(Packed, 43, 0) };
+        LodSection s = Section(
+            (31, 10, UnderTree()), (32, 10, high),
+            (31, 20, UnderGrass()), (32, 20, high),
+            (40, 10, UnderTree()), (41, 10, high));
+        MeshResult m = Mesh(s, seeThrough: false);
+        c.Eq(1, ExpandedWalls(m, 0, 32f, 10f, 40.5f, 43f, -1),
+            "on the chunk plane, the wall beside a slab under a tree reaches the slab's half-block top");
+        c.Eq(1, ExpandedWalls(m, 0, 32f, 20f, 40.5f, 43f, -1), "and beside a slab under grass");
+        c.Eq(1, ExpandedWalls(m, 0, 41f, 10f, 41f, 43f, -1),
+            "off the plane the cache's whole-block slab still covers its own top half");
+    }
+
+    static void SlabTopAtASectionEdge(Check c)
+    {
+        LodSection west = Section((63, 10, UnderTree()));
+        LodSection self = Section((0, 10, new[] { LodSection.PackRun(Packed, 43, 0) }));
+        MeshResult m = Mesh(self, seeThrough: false, west: (west, false));
+        c.Eq(1, ExpandedWalls(m, 0, 0f, 10f, 40.5f, 43f, -1),
+            "at a section edge the wall beside the neighbour's slab reaches its half-block top");
+    }
+
+    static void SlabTopThroughCaveCoverage(Check c)
+    {
+        SectionSnapshot self = Solid(43, cavity: (30, 30, 10, 20));
+        SectionSnapshot?[] neighbours = { WithSlabOnEdge(Solid(40)), Solid(43), Solid(43), Solid(43),
+            Solid(43), Solid(43), Solid(43), Solid(43) };
+        c.True(LodCaveCull.Prepare(self, neighbours, 0, LodCaveCull.DefaultReach).HasBoundaryCoverage,
+            "the fixture walls through cave culling's boundary coverage");
+        MeshResult m = MeshSnap(self, neighbours, LodCaveCull.DefaultReach);
+        c.True(ExpandedWallsSpanning(m, 0, 0f, 40.5f, 43f, -1) > 0,
+            "on the cave path the wall beside the neighbour's slabs reaches their half-block top");
+    }
+
+    /// <summary>A block resting on a slab whose top is y = 64: the block keeps its floor there.</summary>
+    static void FloorOverASlabOnAYPlane(Check c)
+    {
+        LodSection s = Section(
+            (10, 10, new[] { LodSection.PackRun(Packed, 70, 64), LodSection.PackRun(Slab, 64, 63),
+                LodSection.PackRun(Packed, 63, 0) }),
+            (20, 10, new[] { LodSection.PackRun(Packed, 70, 61), LodSection.PackRun(Slab, 61, 60),
+                LodSection.PackRun(Packed, 60, 0) }));
+        MeshResult m = Mesh(s, seeThrough: false);
+        c.Eq(1, BottomsAt(m, 64f), "the block on a slab keeps its floor on the y = 64 plane");
+        c.Eq(0, BottomsAt(m, 61f), "off the plane the whole-block slab under it still covers");
     }
 
     /// <summary>
@@ -302,6 +504,92 @@ public static class GlacierSeamChecks
 
     // ---- Fixtures ----
 
+    /// <summary>A slab 40-41 on packed ground with a tree block high above, so not a surface slab.</summary>
+    static ulong[] UnderTree() => new[]
+    {
+        LodSection.PackRun(Packed, 51, 50), LodSection.PackRun(Slab, 41, 40), LodSection.PackRun(Packed, 40, 0),
+    };
+
+    /// <summary>A slab 40-41 with grass growing on it.</summary>
+    static ulong[] UnderGrass() => new[]
+    {
+        LodSection.PackRun(Grass, 42, 41), LodSection.PackRun(Slab, 41, 40), LodSection.PackRun(Packed, 40, 0),
+    };
+
+    /// <summary>The section with slabs under a tree along its east edge (palette 1 is the slab here).</summary>
+    static SectionSnapshot WithSlabOnEdge(SectionSnapshot s)
+    {
+        int grid = LodSection.GridSize;
+        var runs = new List<ulong>();
+        var starts = new int[grid * grid + 1];
+        for (int col = 0; col < grid * grid; col++)
+        {
+            starts[col] = runs.Count;
+            if (col % grid == grid - 1)
+            {
+                runs.Add(LodSection.PackRun(0, 51, 50));
+                runs.Add(LodSection.PackRun(1, 41, 40));
+                runs.Add(LodSection.PackRun(0, 40, 0));
+                continue;
+            }
+            foreach (ulong run in s.ColumnRuns(col)) runs.Add(run);
+        }
+        starts[grid * grid] = runs.Count;
+        return new SectionSnapshot
+        {
+            Runs = runs.ToArray(),
+            ColumnStart = starts,
+            Captured = s.Captured,
+            PaletteColors = s.PaletteColors,
+            PaletteFlags = new byte[] { 0, LodPaletteEntry.FlagHalf },
+            PaletteTintSlots = s.PaletteTintSlots,
+            PaletteTextureSlots = s.PaletteTextureSlots,
+        };
+    }
+
+    /// <summary>
+    /// Grass at 44-45 on packed ground everywhere; in the pocket column, a sealed pocket 41-44
+    /// over a slab 40-41; one higher packed column. Palette: 0 packed, 1 slab, 2 grass.
+    /// </summary>
+    static SectionSnapshot SlabPocket((int X, int Z)? pocket, (int X, int Z)? higher,
+        byte capFlags = LodPaletteEntry.FlagThin, int slab = 40, int groundTop = 44,
+        byte slabFlags = LodPaletteEntry.FlagHalf, bool floor = true)
+    {
+        int grid = LodSection.GridSize;
+        var runs = new List<ulong>();
+        var starts = new int[grid * grid + 1];
+        int high = higher is { } h ? LodSection.ColumnIndex(h.X, h.Z) : -1;
+        int hole = pocket is { } p ? LodSection.ColumnIndex(p.X, p.Z) : -1;
+        for (int col = 0; col < grid * grid; col++)
+        {
+            starts[col] = runs.Count;
+            if (col == high)
+            {
+                runs.Add(LodSection.PackRun(0, groundTop + 2, 0));
+                continue;
+            }
+            runs.Add(LodSection.PackRun(2, groundTop + 1, groundTop));
+            if (col != hole)
+            {
+                runs.Add(LodSection.PackRun(0, groundTop, 0));
+                continue;
+            }
+            runs.Add(LodSection.PackRun(1, slab + 1, slab));
+            if (floor) runs.Add(LodSection.PackRun(0, slab, 0));
+        }
+        starts[grid * grid] = runs.Count;
+        return new SectionSnapshot
+        {
+            Runs = runs.ToArray(),
+            ColumnStart = starts,
+            Captured = Enumerable.Repeat(true, grid * grid).ToArray(),
+            PaletteColors = new[] { 0x00A9988A, 0x00A99881, 0x0040A040 },
+            PaletteFlags = new byte[] { 0, slabFlags, capFlags },
+            PaletteTintSlots = new byte[] { 0, 0, 0 },
+            PaletteTextureSlots = new ushort[] { 0, 0, 0 },
+        };
+    }
+
     static ulong[] IceOverPacked(int iceBottom, int iceTop) =>
         new[] { LodSection.PackRun(Glacier, iceTop, iceBottom), LodSection.PackRun(Packed, iceBottom, 0) };
 
@@ -312,6 +600,8 @@ public static class GlacierSeamChecks
         s.FindOrAddPaletteEntry(blockId: 2, color: 0x00A99880, flags: 0);
         s.FindOrAddPaletteEntry(blockId: 3, color: 0x00804020, flags: LodPaletteEntry.FlagWater);
         s.FindOrAddPaletteEntry(blockId: 4, color: 0x00A99881, flags: LodPaletteEntry.FlagHalf);
+        s.FindOrAddPaletteEntry(blockId: 5, color: 0x00A99882, flags: LodPaletteEntry.FlagHalf);
+        s.FindOrAddPaletteEntry(blockId: 6, color: 0x0040A040, flags: LodPaletteEntry.FlagThin);
         foreach (var (x, z, runs) in columns) s.SetColumn(LodSection.ColumnIndex(x, z), runs);
         return s;
     }
@@ -340,9 +630,12 @@ public static class GlacierSeamChecks
         });
     }
 
-    static MeshResult MeshSnap(SectionSnapshot self, SectionSnapshot?[] neighbours, int reach) =>
+    static MeshResult MeshSnap(SectionSnapshot self, SectionSnapshot?[] neighbours, int reach,
+        int halfLevels = 0, bool surfaceOnly = false) =>
         LodMesher.BuildMesh(new MeshJob
         {
+            HalfBlockLevels = halfLevels,
+            SurfaceHalfBlocksOnly = surfaceOnly,
             Key = LodWorld.SectionKey(0, 0, 0),
             Self = self,
             Neighbors = neighbours,
