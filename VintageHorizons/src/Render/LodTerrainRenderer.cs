@@ -717,6 +717,7 @@ public partial class LodTerrainRenderer : IRenderer
     bool[]? resinTable;
     bool[]? bushTable;
     bool[]? nonTerrainShadowTable;
+    bool[]? seeThroughGlacierTable;
 
     /// <summary>Slots serve seam blending and plant textures, so either keeps them alive.</summary>
     bool TextureSlotsWanted => blendPipelineEnabled || PlantTexturesEnabled;
@@ -3488,6 +3489,7 @@ public partial class LodTerrainRenderer : IRenderer
             ? bushTable ??= LodBlockPolicy.BushTable(capi.World.Blocks)
             : null;
         nonTerrainShadowTable ??= LodBlockPolicy.NonTerrainShadowTable(capi.World.Blocks);
+        seeThroughGlacierTable ??= LodBlockPolicy.SeeThroughGlacierIceTable(capi.World.Blocks);
 
         // Two budgets. Starting a background reload costs this thread almost nothing
         // (enqueue a key), whereas building a mesh snapshot is real work, so charging a
@@ -3536,9 +3538,12 @@ public partial class LodTerrainRenderer : IRenderer
             // measured at roughly half the saving. The corners are read for light only and
             // are never asked whether a side is covered.
             var neighborSections = new LodSection?[8];
+            // Glacier seam faces are a level-0 rule (LodMesher.SeeThroughAtSeam), so only level 0
+            // carries which blocks the game draws see-through, on itself and its four sides.
+            bool seeThroughHere = LodWorld.KeyLevel(best) == 0;
             long estimatedBytes = SectionSnapshot.EstimateRetainedBytes(
                 section, includeTextureSlots, includeWallColors: wallColors != null,
-                includeCrossedShapes: true);
+                includeCrossedShapes: true, includeSeeThroughInVanilla: seeThroughHere);
 
             // A neighbour that is absent from RAM is NOT automatically the edge of
             // explored space. HasDataSet is the question the mesher actually wants
@@ -3559,7 +3564,8 @@ public partial class LodTerrainRenderer : IRenderer
                 {
                     neighborSections[d] = nb;
                     estimatedBytes = SectionSnapshot.SaturatingAdd(
-                        estimatedBytes, SectionSnapshot.EstimateRetainedBytes(nb, includeTextureSlots));
+                        estimatedBytes, SectionSnapshot.EstimateRetainedBytes(nb, includeTextureSlots,
+                            includeSeeThroughInVanilla: seeThroughHere));
                 }
                 else if (world.HasDataSet.Contains(nk) && !world.LoadFailed.Contains(nk))
                 {
@@ -3591,19 +3597,23 @@ public partial class LodTerrainRenderer : IRenderer
             var neighbors = new SectionSnapshot?[neighborSections.Length];
             bool[]? leafPlanesHere = LodWorld.KeyLevel(best) == 0 ? leafPlanes : null;
             bool[]? bushSheetsHere = LodWorld.KeyLevel(best) == 0 ? bushSheets : null;
+            bool[]? seeThroughGlacier = seeThroughHere ? seeThroughGlacierTable : null;
             long contentRevision = world.ContentRevision(best);
             long renderRevision = world.RenderDirty.Revision(best);
             for (int d = 0; d < neighborSections.Length; d++)
             {
+                // The four sides answer what covers what; the corners are read for light only.
                 if (neighborSections[d] != null)
                     neighbors[d] = SectionSnapshot.Of(neighborSections[d]!, includeTextureSlots,
-                        leafPlanes: leafPlanesHere, canopyWood: fruitWoodTable, bushSheets: bushSheetsHere);
+                        leafPlanes: leafPlanesHere, canopyWood: fruitWoodTable, bushSheets: bushSheetsHere,
+                        seeThroughInVanilla: d < 4 ? seeThroughGlacier : null);
             }
 
             SectionSnapshot self = SectionSnapshot.Of(
                 section, includeTextureSlots, wallColors, crossedShapeOf, leafPlanesHere, fruitWoodTable,
                 LodWorld.KeyLevel(best) == 0 ? resinLogs : null, bushSheetsHere,
-                LodWorld.KeyLevel(best) <= LodShadowHeightField.Coarse.MaxLevel ? nonTerrainShadowTable : null);
+                LodWorld.KeyLevel(best) <= LodShadowHeightField.Coarse.MaxLevel ? nonTerrainShadowTable : null,
+                seeThroughGlacier);
             if (DistantLightsEnabled)
                 blockLightTiles.Set(best, section.BlockLight, capi.World.BlockLightLevels);
 

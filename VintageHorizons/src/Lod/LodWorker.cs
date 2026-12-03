@@ -64,6 +64,18 @@ public class SectionSnapshot
 
     public bool IsNonTerrainShadow(int pid) => (uint)pid < (uint)PaletteCanopy.Length && (PaletteCanopy[pid] & CanopySkipTerrainShadow) != 0;
 
+    /// <summary>
+    /// Which palette entries the game draws see-through while this mod draws them as solid cubes
+    /// (<see cref="LodBlockPolicy.IsSeeThroughGlacierIce"/>), at level 0 only; otherwise empty.
+    /// On a 32-block vanilla chunk plane such a block covers nothing, because vanilla may own the
+    /// chunk it stands in and draw it as ice the eye sees through (<see cref="LodMesher"/>).
+    /// Neighbours carry it too, since they answer what covers what.
+    /// </summary>
+    public bool[] PaletteSeeThroughInVanilla = Array.Empty<bool>();
+
+    public bool IsSeeThroughInVanilla(int pid) =>
+        (uint)pid < (uint)PaletteSeeThroughInVanilla.Length && PaletteSeeThroughInVanilla[pid];
+
     /// <summary>The colour a wall of this palette entry draws at, along X or along Z.</summary>
     public int WallColor(int pid, bool xWall)
     {
@@ -81,7 +93,8 @@ public class SectionSnapshot
         Runs.LongLength, ColumnStart.LongLength, Captured.LongLength,
         SnowStateObservedBits.LongLength, SnowCoveredBits.LongLength,
         PaletteColors.LongLength + PaletteWallXColors.LongLength + PaletteWallZColors.LongLength,
-        PaletteFlags.LongLength + PaletteCrossedShapes.LongLength + PaletteCanopy.LongLength,
+        PaletteFlags.LongLength + PaletteCrossedShapes.LongLength + PaletteCanopy.LongLength
+            + PaletteSeeThroughInVanilla.LongLength,
         PaletteTintSlots.LongLength, PaletteTextureSlots.LongLength);
 
     public Span<ulong> ColumnRuns(int col) =>
@@ -114,11 +127,15 @@ public class SectionSnapshot
     /// Like a leaf plane a bush then covers nothing, so neighbours need it too, and one with no
     /// texture slot stays a cube.
     /// </param>
+    /// <param name="seeThroughInVanilla">
+    /// Block ids the game draws see-through (<see cref="PaletteSeeThroughInVanilla"/>), at level 0;
+    /// otherwise null. Neighbours need it too.
+    /// </param>
     public static SectionSnapshot Of(LodSection s, bool includeTextureSlots = true,
         System.Func<int, (int X, int Z)>? wallColors = null,
         System.Func<int, byte>? crossedShapes = null, bool[]? leafPlanes = null,
         bool[]? canopyWood = null, bool[]? resinLogs = null, bool[]? bushSheets = null,
-        bool[]? nonTerrainShadow = null)
+        bool[]? nonTerrainShadow = null, bool[]? seeThroughInVanilla = null)
     {
         var colors = new int[s.Palette.Count];
         var flags = new byte[s.Palette.Count];
@@ -132,9 +149,18 @@ public class SectionSnapshot
         byte[] canopy = leafPlanes != null || resinLogs != null || bushSheets != null || nonTerrainShadow != null
             ? new byte[s.Palette.Count]
             : Array.Empty<byte>();
+        bool[] seeThrough = Array.Empty<bool>();
         for (int i = 0; i < s.Palette.Count; i++)
         {
             colors[i] = s.Palette[i].Color;
+            if (seeThroughInVanilla != null
+                && (uint)s.Palette[i].BlockId < (uint)seeThroughInVanilla.Length
+                && seeThroughInVanilla[s.Palette[i].BlockId])
+            {
+                // Most sections hold no glacier, so the array exists only where one does.
+                if (seeThrough.Length == 0) seeThrough = new bool[s.Palette.Count];
+                seeThrough[i] = true;
+            }
             flags[i] = s.Palette[i].Flags;
             slots[i] = s.Palette[i].TintSlot;
             if (includeTextureSlots) textureSlots[i] = s.Palette[i].TextureSlot;
@@ -192,15 +218,21 @@ public class SectionSnapshot
             PaletteWallZColors = wallZ,
             PaletteCrossedShapes = shapes,
             PaletteCanopy = canopy,
+            PaletteSeeThroughInVanilla = seeThrough,
         };
     }
 
+    /// <param name="includeSeeThroughInVanilla">
+    /// Whether the snapshot may carry <see cref="PaletteSeeThroughInVanilla"/>, a byte per entry.
+    /// </param>
     public static long EstimateRetainedBytes(LodSection s, bool includeTextureSlots = true,
-        bool includeWallColors = false, bool includeCrossedShapes = false) => EstimateRetainedBytes(
+        bool includeWallColors = false, bool includeCrossedShapes = false,
+        bool includeSeeThroughInVanilla = false) => EstimateRetainedBytes(
         s.Runs.LongLength, s.ColumnStart.LongLength, s.Captured.LongLength,
         s.SnowStateObservedBits.LongLength, s.SnowCoveredBits.LongLength,
         includeWallColors ? 3L * s.Palette.Count : s.Palette.Count,
-        includeCrossedShapes ? 2L * s.Palette.Count : s.Palette.Count, s.Palette.Count,
+        (includeCrossedShapes ? 2L * s.Palette.Count : s.Palette.Count)
+            + (includeSeeThroughInVanilla ? s.Palette.Count : 0), s.Palette.Count,
         includeTextureSlots ? s.Palette.Count : 0);
 
     static long EstimateRetainedBytes(long runs, long columnStarts, long captured,

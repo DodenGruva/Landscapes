@@ -349,7 +349,7 @@ public static class SlabField
         }
     }
 
-    static long Neighbour(long key, int side)
+    internal static long Neighbour(long key, int side)
     {
         int level = LodWorld.KeyLevel(key);
         int sx = LodWorld.KeySx(key);
@@ -363,7 +363,7 @@ public static class SlabField
         };
     }
 
-    sealed class CacheSections
+    internal sealed class CacheSections
     {
         readonly SqliteCommand cmd;
         readonly LodStore decoder = new(new CaptureLogger());
@@ -395,7 +395,7 @@ public static class SlabField
         public void Forget(long key) => loaded.Remove(key);
     }
 
-    static long[] KeysAtLevel(SqliteConnection conn, int level)
+    internal static long[] KeysAtLevel(SqliteConnection conn, int level)
     {
         var keys = new List<long>();
         using SqliteCommand cmd = conn.CreateCommand();
@@ -408,14 +408,16 @@ public static class SlabField
         return keys.ToArray();
     }
 
-    static string? NewestClientCache()
+    internal static string? NewestClientCache()
     {
         string root = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             "VintagestoryData", "ModData", "dodenslandscapes");
         if (!Directory.Exists(root)) return null;
         return Directory.EnumerateFiles(root, "*.db")
-            .Where(p => !p.EndsWith("-server.db", StringComparison.OrdinalIgnoreCase))
+            .Where(p => !p.EndsWith("-server.db", StringComparison.OrdinalIgnoreCase)
+                // Silhouette tiles live beside the cache in their own database (no Section table).
+                && !p.EndsWith("-silhouette.db", StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(File.GetLastWriteTimeUtc)
             .FirstOrDefault();
     }
@@ -424,7 +426,7 @@ public static class SlabField
     /// The owner's cache is not a test fixture. A snapshot beside it costs a file copy and
     /// removes any possibility of this tool writing to the only copy.
     /// </summary>
-    static string CopyForReading(string cache)
+    internal static string CopyForReading(string cache)
     {
         string dir = Path.Combine(
             Path.GetTempPath(), "vh-slabfield-" + Guid.NewGuid().ToString("N"));
@@ -440,7 +442,7 @@ public static class SlabField
 
     static double Share(long part, long whole) => whole > 0 ? part * 100.0 / whole : 0.0;
 
-    static string Delta(long before, long after)
+    internal static string Delta(long before, long after)
     {
         if (before == 0) return "no baseline";
         long change = after - before;

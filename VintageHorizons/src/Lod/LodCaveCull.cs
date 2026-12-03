@@ -315,8 +315,9 @@ public static class LodCaveCull
 
         /// <summary>
         /// Whether air at a column relative to the section was classified for filling.
-        /// The mesher asks only for x=-1/x=Grid or z=-1/z=Grid: the immediately adjacent
-        /// neighbour columns, which lie safely inside the same 3x3 classification window.
+        /// The mesher asks for x=-1/x=Grid or z=-1/z=Grid, the immediately adjacent neighbour
+        /// columns, and for the section's own columns beside glacier ice on a chunk plane
+        /// (LodMesher.SeeThroughCell); all lie inside the same 3x3 classification window.
         /// </summary>
         public bool Fills(int cx, int cz, int y)
         {
@@ -962,6 +963,7 @@ public static class LodCaveCull
             PaletteWallZColors = self.PaletteWallZColors,
             PaletteCrossedShapes = self.PaletteCrossedShapes,
             PaletteCanopy = self.PaletteCanopy,
+            PaletteSeeThroughInVanilla = self.PaletteSeeThroughInVanilla,
         };
     }
 

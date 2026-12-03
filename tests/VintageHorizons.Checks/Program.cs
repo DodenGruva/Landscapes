@@ -78,6 +78,7 @@ public static class Program
         ("pure", "distant lights", BlockLightChecks.Run),
         ("pure", "benchmark routes", BenchRouteChecks.Run),
         ("pure", "mesher", MesherChecks.Run),
+        ("pure", "glacier seam faces", GlacierSeamChecks.Run),
         ("pure", "server config", ConfigChecks.Run),
         ("pure", "lod mod deferral", DeferralChecks.Run),
         ("pure", "settings window", SettingsWindowChecks.Run),
@@ -146,6 +147,12 @@ public static class Program
         if (string.Equals(only, "slabfield", StringComparison.OrdinalIgnoreCase))
         {
             return SlabField.Run(args);
+        }
+
+        // And again: it prices the glacier seam faces (LodMesher.SeeThroughAtSeam).
+        if (string.Equals(only, "glacierfield", StringComparison.OrdinalIgnoreCase))
+        {
+            return GlacierSeamField.Run(args);
         }
 
         // And again: it reports what it costs to stop a crop hiding the terrain behind it.

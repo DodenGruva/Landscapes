@@ -124,12 +124,57 @@ public static class LodBlockPolicy
     /// transparent pass, so the near terrain shows it a good deal darker than its paint; a solid
     /// cube in its texture colour drew glaciers far too bright (owner's paired shots, 2026-12-02:
     /// vanilla about 0.64x ours while gravel matched). Packed glacier ice is opaque and lake ice
-    /// was not measured, so neither is included. Exact vanilla codes, and only while the block
-    /// still draws see-through.
+    /// was not measured, so neither is included. Only while the block still draws see-through.
+    ///
+    /// Also Terrain Slabs' half block (<c>terrainslabs:glacierice-game</c>, owner's world,
+    /// 2026-12-02), which wears the same pictures under its own code; missing it drew bright
+    /// steps along every glacier edge. It is named because its <c>glacier*</c> texture, once the
+    /// game bakes it, is one base with three alternates, which the general rule below cannot
+    /// yet compare face to face.
+    ///
+    /// Beyond those codes, any see-through block wearing one plain game glacier texture on every
+    /// face. Plain (IsBasic: no rotation, alpha, alternates or overlays) and one, not merely
+    /// glacier somewhere: the palette colour comes from one face, and a wall baked under another
+    /// atlas name keeps its own, unscaled colour, so only a block that wears the same picture
+    /// throughout dims evenly.
     /// </summary>
     public static bool IsSeeThroughGlacierIce(Block block) =>
         block.RenderPass == EnumChunkRenderPass.Transparent
-        && block.Code is { Domain: "game", Path: "glacierice" or "ice-glacier" };
+        && (block.Code is { Domain: "game", Path: "glacierice" or "ice-glacier" }
+                or { Domain: "terrainslabs", Path: "glacierice-game" }
+            || WearsOnlyGlacierIce(block));
+
+    const string GlacierTexturePrefix = "block/liquid/ice/glacier";
+
+    static bool WearsOnlyGlacierIce(Block block)
+    {
+        if (block.Textures == null || block.Textures.Count == 0) return false;
+        AssetLocation? shared = null;
+        foreach (CompositeTexture? texture in block.Textures.Values)
+        {
+            // IsBasic: no rotation, alpha, alternates or overlays. Any of those bakes the same
+            // base under another atlas name, and a face picker choosing it would colour the
+            // wall apart from the dimmed top.
+            if (texture?.Base is not { Domain: "game" } path
+                || !texture.IsBasic()
+                || !path.Path.StartsWith(GlacierTexturePrefix, StringComparison.Ordinal)
+                || (shared != null && !shared.Equals(path)))
+            {
+                return false;
+            }
+            shared = path;
+        }
+        return true;
+    }
+
+    /// <summary>Which block ids are <see cref="IsSeeThroughGlacierIce"/>, for the mesher's seam faces.</summary>
+    public static bool[] SeeThroughGlacierIceTable(IList<Block> blocks)
+    {
+        var table = new bool[blocks.Count];
+        for (int id = 0; id < table.Length; id++)
+            table[id] = blocks[id] is { } block && IsSeeThroughGlacierIce(block);
+        return table;
+    }
 
     /// <summary>
     /// A plant drawn as crossed planes at level 0: reeds, ferns and crops. A fern as a mat is half

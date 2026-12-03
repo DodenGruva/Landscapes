@@ -47,6 +47,88 @@ public static class PolicyChecks
         c.False(LodBlockPolicy.IsSeeThroughGlacierIce(new Block { RenderPass = EnumChunkRenderPass.Transparent }),
             "a block with no code is not glacier ice");
 
+        // Terrain Slabs 1.0.17 (owner's world): its half block of glacier ice is its own code,
+        // class BlockGlacierIceSlab, transparent, every face the game's glacier texture, and a
+        // bottom-half collision box. Missed by the code rule, it drew bright steps along glaciers.
+        Block slab = TexturedIce("terrainslabs", "glacierice-game", EnumChunkRenderPass.Transparent,
+            ("all", "game", "block/liquid/ice/glacier*"));
+        slab.CollisionBoxes = new[] { new Cuboidf(0f, 0f, 0f, 1f, 0.5f, 1f) };
+        c.True(LodBlockPolicy.IsSeeThroughGlacierIce(slab), "a slab mod's glacier ice half block is glacier ice");
+        c.Eq(LodPaletteEntry.FlagHalf, LodBlockPolicy.FlagsFor(slab), "and it still draws half a block tall");
+        c.Eq(Rgb(128, 152, 169), VintageHorizonsModSystem.TextureColorFor(slab, unchecked((int)0xFF405060),
+                new VintageHorizonsModSystem.TextureMean(183f, 217f, 241f, 179f / 255f)),
+            "at the same colour as the full block, which its walls share through the one texture");
+
+        // The slab as the game hands it over: texture collection bakes glacier* in place into
+        // glacier1 with the other three as alternates, on every face the loader expanded. That
+        // is no longer a plain texture, so the code has to carry it (Sol, review round 3).
+        Block baked = TexturedIce("terrainslabs", "glacierice-game", EnumChunkRenderPass.Transparent,
+            ("all", "game", "block/liquid/ice/glacier1"), ("up", "game", "block/liquid/ice/glacier1"),
+            ("north", "game", "block/liquid/ice/glacier1"));
+        foreach (CompositeTexture face in baked.Textures.Values)
+        {
+            face.Alternates = new[] { 2, 3, 4 }
+                .Select(n => new CompositeTexture(new AssetLocation("game", "block/liquid/ice/glacier" + n)))
+                .ToArray();
+        }
+        c.False(baked.Textures["all"].IsBasic(), "the fixture really is the baked form, alternates and all");
+        c.True(LodBlockPolicy.IsSeeThroughGlacierIce(baked), "the baked slab is glacier ice");
+        c.Eq(Rgb(128, 152, 169), VintageHorizonsModSystem.TextureColorFor(baked, unchecked((int)0xFF405060),
+                new VintageHorizonsModSystem.TextureMean(183f, 217f, 241f, 179f / 255f)),
+            "and its palette colour is dimmed like the full block's");
+        c.True(LodBlockPolicy.SeeThroughGlacierIceTable(new Block[] { baked })[0],
+            "and the seam table marks it");
+        Block bakedElsewhere = TexturedIce("othermod", "glacierslab", EnumChunkRenderPass.Transparent,
+            ("all", "game", "block/liquid/ice/glacier1"));
+        bakedElsewhere.Textures["all"].Alternates = baked.Textures["all"].Alternates;
+        c.False(LodBlockPolicy.IsSeeThroughGlacierIce(bakedElsewhere),
+            "another mod's baked glacier* is not compared yet, so it is left at its paint");
+        c.True(LodBlockPolicy.IsSeeThroughGlacierIce(TexturedIce("othermod", "glacierstep",
+                EnumChunkRenderPass.Transparent, ("all", "game", "block/liquid/ice/glacier1"),
+                ("up", "game", "block/liquid/ice/glacier1"), ("north", "game", "block/liquid/ice/glacier1"))),
+            "beyond the named codes, a block wearing one plain glacier picture on whichever faces the loader expanded");
+        c.False(LodBlockPolicy.IsSeeThroughGlacierIce(TexturedIce("othermod", "twoglaciers",
+                EnumChunkRenderPass.Transparent, ("up", "game", "block/liquid/ice/glacier1"),
+                ("sides", "game", "block/liquid/ice/glacier2"))),
+            "two different glacier pictures could leave the walls at their own, undimmed colour");
+        Block turned = TexturedIce("othermod", "turnedwalls", EnumChunkRenderPass.Transparent,
+            ("up", "game", "block/liquid/ice/glacier1"), ("sides", "game", "block/liquid/ice/glacier1"));
+        turned.Textures["sides"].Rotation = 90;
+        c.False(LodBlockPolicy.IsSeeThroughGlacierIce(turned),
+            "the same picture turned on the walls bakes under its own name, so it is not the one picture");
+        Block overlaid = TexturedIce("othermod", "overlaid", EnumChunkRenderPass.Transparent,
+            ("all", "game", "block/liquid/ice/glacier1"));
+        overlaid.Textures["all"].Alpha = 128;
+        c.False(LodBlockPolicy.IsSeeThroughGlacierIce(overlaid),
+            "nor is one drawn at another opacity");
+        c.False(LodBlockPolicy.IsSeeThroughGlacierIce(TexturedIce("terrainslabs", "packedglacierice-game",
+                EnumChunkRenderPass.Opaque, ("all", "game", "block/liquid/ice/packedglacier*"))),
+            "the packed glacier slab is opaque, and its texture is not glacier ice either");
+        c.False(LodBlockPolicy.IsSeeThroughGlacierIce(TexturedIce("othermod", "packedslab",
+                EnumChunkRenderPass.Transparent, ("all", "game", "block/liquid/ice/packedglacier1"))),
+            "packed glacier's texture is not glacier ice, see-through or not");
+        c.False(LodBlockPolicy.IsSeeThroughGlacierIce(TexturedIce("othermod", "mixed",
+                EnumChunkRenderPass.Transparent, ("up", "game", "block/liquid/ice/glacier1"),
+                ("sides", "game", "block/stone/rock/granite1"))),
+            "a block with glacier on one face only may take its colour from another");
+        c.False(LodBlockPolicy.IsSeeThroughGlacierIce(TexturedIce("othermod", "lakeslab",
+                EnumChunkRenderPass.Transparent, ("all", "game", "block/liquid/ice/lake*"))),
+            "lake ice's texture is not glacier ice");
+        c.False(LodBlockPolicy.IsSeeThroughGlacierIce(TexturedIce("othermod", "ownice",
+                EnumChunkRenderPass.Transparent, ("all", "othermod", "block/liquid/ice/glacier1"))),
+            "a mod's own picture at the same path is not the game's");
+        c.False(LodBlockPolicy.IsSeeThroughGlacierIce(TexturedIce("terrainslabs", "glacierice-game",
+                EnumChunkRenderPass.Opaque, ("all", "game", "block/liquid/ice/glacier*"))),
+            "and a glacier slab a mod made opaque draws as its paint");
+
+        bool[] table = LodBlockPolicy.SeeThroughGlacierIceTable(new Block[]
+        {
+            null!, IceBlock("game", "glacierice", EnumChunkRenderPass.Transparent), slab,
+            IceBlock("game", "packedglacierice", EnumChunkRenderPass.Opaque),
+        });
+        c.True(table.SequenceEqual(new[] { false, true, true, false }),
+            "the mesher's table marks both glaciers by id, and an empty id is nothing");
+
         // Vanilla 1.22.7's glacier1.png: every pixel alpha 179, colour 183, 217, 241.
         var glacier = new VintageHorizonsModSystem.TextureMean(183f, 217f, 241f, 179f / 255f);
         VintageHorizonsModSystem.TextureMean seen = VintageHorizonsModSystem.SeenThrough(glacier);
@@ -98,6 +180,16 @@ public static class PolicyChecks
         Code = new AssetLocation(domain, path),
         RenderPass = pass,
     };
+
+    static Block TexturedIce(string domain, string path, EnumChunkRenderPass pass,
+        params (string Face, string Domain, string Path)[] textures)
+    {
+        Block block = IceBlock(domain, path, pass);
+        block.Textures = new Dictionary<string, CompositeTexture>();
+        foreach (var (face, textureDomain, texturePath) in textures)
+            block.Textures[face] = new CompositeTexture(new AssetLocation(textureDomain, texturePath));
+        return block;
+    }
 
     /// <summary>
     /// Branchy leaves carry no colour map of their own - vanilla tints them inside their shape -

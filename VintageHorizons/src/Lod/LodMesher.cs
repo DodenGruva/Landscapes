@@ -336,6 +336,8 @@ public static class LodMesher
         // Whether a block the game draws see-through may still act as cover here. Off is the
         // fix; on is the established behaviour, kept switchable because the cost is geometry.
         bool cutoutsCover = job.CutoutBlocksCover;
+        // Ownership is a level-0 matter, and so are the faces that close it (SeeThroughAtSeam).
+        bool seamFaces = level == 0;
 
         var opaque = opaqueBuffers ??= new Buffers(pack: true);
         var water = waterBuffers ??= new Buffers(pack: false);
@@ -517,6 +519,13 @@ public static class LodMesher
                         && !IsSnowLayerRun(self, runs[r - 1])
                         && !IsCutoutRun(self, runs[r - 1], cutoutsCover)
                         && IsTranslucentRun(self, runs[r - 1]) == isTranslucent;
+                    // Ice above, on a chunk plane. Ground coverage is per column, and the ice's
+                    // own top (or whatever lies on it) already marks this one.
+                    if (topCovered && seamFaces && !isTranslucent && OnSeamPlaneHalf(yTop)
+                        && SeeThroughCell(cave, self, runs[r - 1], cx, cz, yTop / 2))
+                    {
+                        topCovered = false;
+                    }
                     // YBottom is carried for thin cover only, which is the one face that
                     // reads it (it sits a quarter block above its own base). A surface
                     // face is drawn at its own y whatever depth the run beneath it
@@ -559,7 +568,9 @@ public static class LodMesher
                         && !IsThinRun(self, runs[r + 1])
                         && !IsSnowLayerRun(self, runs[r + 1])
                         && !IsCutoutRun(self, runs[r + 1], cutoutsCover)
-                        && IsTranslucentRun(self, runs[r + 1]) == isTranslucent;
+                        && IsTranslucentRun(self, runs[r + 1]) == isTranslucent
+                        && !(seamFaces && !isTranslucent && OnSeamPlaneHalf(yBottom)
+                            && SeeThroughCell(cave, self, runs[r + 1], cx, cz, yBottom / 2 - 1));
                     if (!bottomCovered && yBottom > 2 && !isTranslucent)
                     {
                         // A floor's own plane IS the run's bottom, so Y already carries it.
@@ -567,19 +578,43 @@ public static class LodMesher
                             true, false, false, false, 0, 0, 0));
                     }
 
+                    // One run of ice crossing a chunk plane: capture merges identical blocks
+                    // across it, so there is no run edge there, yet vanilla may own one side and
+                    // be seen through into the other. A lid at the plane facing each side whose
+                    // cell is real ice, sealed inside the ice while both sides are cached. Cave
+                    // culling can merge filled air into the run, so each side is asked by cell.
+                    if (seamFaces && !isTranslucent && SeeThroughAtSeam(self, run))
+                    {
+                        int plane = (yBottom / SeamPlaneHalfBlocks + 1) * SeamPlaneHalfBlocks;
+                        for (; plane < yTop; plane += SeamPlaneHalfBlocks)
+                        {
+                            int block = plane / 2;
+                            if (!cave.Fills(cx, cz, block))
+                            {
+                                hf.Add(new HFace((short)cx, (short)cz, (short)plane, (short)pid,
+                                    false, false, false, false, 0, 0, 0));
+                            }
+                            if (!cave.Fills(cx, cz, block - 1))
+                            {
+                                hf.Add(new HFace((short)cx, (short)cz, (short)plane, (short)pid,
+                                    true, false, false, false, 0, 0, 0));
+                            }
+                        }
+                    }
+
                     bool solidCoverOnly = !isTranslucent;
                     CollectSide(vf, job, self, cave, W, cx, cz, cx - 1, cz,
                         yTop, yBottom, pid, isTranslucent, solidCoverOnly, half, surfaceHalfOnly,
-                        cutoutsCover, waterSurface);
+                        cutoutsCover, waterSurface, seamFaces);
                     CollectSide(vf, job, self, cave, E, cx, cz, cx + 1, cz,
                         yTop, yBottom, pid, isTranslucent, solidCoverOnly, half, surfaceHalfOnly,
-                        cutoutsCover, waterSurface);
+                        cutoutsCover, waterSurface, seamFaces);
                     CollectSide(vf, job, self, cave, N, cx, cz, cx, cz - 1,
                         yTop, yBottom, pid, isTranslucent, solidCoverOnly, half, surfaceHalfOnly,
-                        cutoutsCover, waterSurface);
+                        cutoutsCover, waterSurface, seamFaces);
                     CollectSide(vf, job, self, cave, S, cx, cz, cx, cz + 1,
                         yTop, yBottom, pid, isTranslucent, solidCoverOnly, half, surfaceHalfOnly,
-                        cutoutsCover, waterSurface);
+                        cutoutsCover, waterSurface, seamFaces);
                     if (step == 1 && self.IsResinLog(pid)) AddResinMarkers(opaque, cx, cz, run);
                 }
             }
@@ -957,6 +992,48 @@ public static class LodMesher
         && (s.PaletteFlags[LodSection.RunPaletteId(run)] & LodPaletteEntry.FlagCutout) != 0;
 
     /// <summary>
+    /// Vanilla's ownership cells are 32-block chunks on every axis (<see cref="VanillaReadinessMask"/>),
+    /// and sections are 64-aligned, so a face can sit between a vanilla-owned cell and a cached one
+    /// only on a section-local or world-Y multiple of 32 - in half blocks here, 64.
+    /// </summary>
+    const int SeamPlaneHalfBlocks = VanillaReadinessMask.ChunkBlocks * 2;
+
+    static bool OnSeamPlane(int blocks) => blocks % VanillaReadinessMask.ChunkBlocks == 0;
+
+    static bool OnSeamPlaneHalf(int halfBlocks) => halfBlocks % SeamPlaneHalfBlocks == 0;
+
+    /// <summary>
+    /// A block the game draws see-through - glacier ice - that this mod draws as a solid cube
+    /// (<see cref="SectionSnapshot.PaletteSeeThroughInVanilla"/>) covers nothing on a chunk plane.
+    ///
+    /// The cutout rule's reasoning (<see cref="IsCutoutRun"/>), held to the one place it is
+    /// needed. Ownership hides cached cells chunk by chunk, so beside a chunk vanilla owns the
+    /// eye looks through vanilla's ice into the next, cached chunk below its surface: into the
+    /// hollow inside of solid cached ground, out to far terrain or sky (owner's clip,
+    /// 2026-12-02). A face on the plane keeps drawing while either cell is cached
+    /// (lodownershiptest.fsh), so the cached cell's own face closes the view; while both are
+    /// cached it is sealed inside solid ice. Only on the plane: everywhere else ice keeps
+    /// covering, which keeps the cost to strips 1-3 blocks deep along the chunk grid.
+    /// </summary>
+    static bool SeeThroughAtSeam(SectionSnapshot s, ulong run) =>
+        s.IsSeeThroughInVanilla(LodSection.RunPaletteId(run));
+
+    /// <summary>
+    /// The cell at (cx, y, cz) of this section is ice the game draws see-through: in a marked run
+    /// and not cave air that cave culling filled. A filled cave takes a neighbouring block's
+    /// palette entry, which may be the ice's, but in the game it is dark air, not ice.
+    /// </summary>
+    static bool SeeThroughCell(LodCaveCull.Prepared cave, SectionSnapshot self, ulong run, int cx, int cz, int y) =>
+        SeeThroughAtSeam(self, run) && !cave.Fills(cx, cz, y);
+
+    static bool HoldsSeeThrough(SectionSnapshot s, Span<ulong> runs)
+    {
+        foreach (ulong run in runs)
+            if (SeeThroughAtSeam(s, run)) return true;
+        return false;
+    }
+
+    /// <summary>
     /// The block only fills the lower half of its cell (a terrain slab, a shallow snow
     /// layer). The flag is a property of the palette entry, so a run of them shortens once,
     /// at its top: two slabs cannot actually stack without air between them, and a run that
@@ -1029,9 +1106,18 @@ public static class LodMesher
     static void CollectSide(List<VFace> vf, MeshJob job, SectionSnapshot self,
         LodCaveCull.Prepared cave, int dir, int cx, int cz, int ncx, int ncz,
         int yTop, int yBottom, int pid, bool isTranslucent, bool solidCoverOnly, bool half,
-        bool surfaceHalfOnly, bool cutoutsCover, int waterSurface)
+        bool surfaceHalfOnly, bool cutoutsCover, int waterSurface, bool seamFaces)
     {
         var (nb, ncol) = NeighborColumn(job, self, ncx, ncz);
+
+        // The face lies on x = cx (west), cx + 1 (east), z = cz (north) or cz + 1 (south).
+        bool seamPlane = seamFaces && !isTranslucent && OnSeamPlane(dir switch
+        {
+            W => cx,
+            E => cx + 1,
+            N => cz,
+            _ => cz + 1,
+        });
 
         // The neighbour section is absent from RAM but the cache holds data for it, so
         // this is not the edge of explored space and there is nothing here to wall off.
@@ -1078,11 +1164,16 @@ public static class LodMesher
         // makes the two sides of a cross-section cave agree without another flood pass.
         bool external = ncx < 0 || ncx >= LodSection.GridSize
             || ncz < 0 || ncz >= LodSection.GridSize;
-        if (external && cave.HasBoundaryCoverage && neighborRuns.Length > 0)
+        // On a chunk plane beside ice, an internal neighbour is walked cell by cell too: cave
+        // culling may have merged filled air into its ice run, and that air still covers
+        // (Fills) where real ice does not.
+        bool cellByCell = external
+            || (seamPlane && cave.HasBoundaryCoverage && HoldsSeeThrough(nb!, neighborRuns));
+        if (cellByCell && cave.HasBoundaryCoverage && neighborRuns.Length > 0)
         {
             CollectSideWithCaveCoverage(vf, cave, neighborRuns, nb!, dir, fix, along,
                 ncx, ncz, yTop, yBottom, pid, isTranslucent, solidCoverOnly, half,
-                surfaceHalfOnly, cutoutsCover, waterSurface);
+                surfaceHalfOnly, cutoutsCover, waterSurface, seamPlane);
             return;
         }
 
@@ -1096,6 +1187,7 @@ public static class LodMesher
             if (IsSnowLayerRun(nb!, neighborRuns[i])) continue;
             if (IsCutoutRun(nb!, neighborRuns[i], cutoutsCover)) continue;
             if (solidCoverOnly && IsTranslucentRun(nb!, neighborRuns[i])) continue;
+            if (seamPlane && SeeThroughAtSeam(nb!, neighborRuns[i])) continue;
 
             int nTop = TopHalf(nb!, neighborRuns, i, half, surfaceHalfOnly);
             int nBottom = BottomHalf(neighborRuns[i]);
@@ -1127,7 +1219,7 @@ public static class LodMesher
         Span<ulong> neighborRuns, SectionSnapshot neighbor, int dir, short fix, short along,
         int ncx, int ncz, int yTop, int yBottom, int pid, bool isTranslucent,
         bool solidCoverOnly, bool half, bool surfaceHalfOnly, bool cutoutsCover,
-        int waterSurface)
+        int waterSurface, bool seamPlane)
     {
         // yTop/yBottom arrive in half blocks; the cave classification is per whole block,
         // so the walk stays on whole cells and each cell reports how much of itself it
@@ -1161,7 +1253,8 @@ public static class LodMesher
                     && !IsThinRun(neighbor, run)
                     && !IsSnowLayerRun(neighbor, run)
                     && !IsCutoutRun(neighbor, run, cutoutsCover)
-                    && (!solidCoverOnly || !IsTranslucentRun(neighbor, run)))
+                    && (!solidCoverOnly || !IsTranslucentRun(neighbor, run))
+                    && !(seamPlane && SeeThroughAtSeam(neighbor, run)))
                 {
                     coverTop = half && IsHalfRun(neighbor, run)
                         && (!surfaceHalfOnly
