@@ -20,7 +20,7 @@
 - **Slab steps at the vanilla edge (`dev.24`, decision 130, G429):** vanilla draws every slab half a block tall, the cache only surface slabs, so half-block holes opened along the edge. On chunk planes a slab now covers only its lower half, with cave fill handled cell by cell; +0.61% quads on the owner's cache, draw clusters unchanged. Owner-played: no more holes.
 - **Slabs under water and the wavy sand (`dev.25`, decisions 131-132, G430-G431):** capture reads liquid first, so slabs under water were never drawn; they are now read from the cell's solid layer. The sea floor's `sandwavy` tiles are laid by position with the engine's selector (`scripts/tile-selector-check.py`, 3,840/3,840 on both games). Owner-played: "Looks good."
 - **Slabs at the waterline (`dev.26`, decision 131, G432-G433):** a slab with water over its top half keeps the cell as a `wet:<liquid code>` palette variant in the existing variant tail (`dev/WIRE_HISTORY.md`), drawn as the half slab plus the water; as water where half blocks are off; voted as water by parents. Older versions draw it as a dry, untextured slab. Existing caches change on recapture. `WetSlabChecks` (65 assertions, every fix mutation-tested). Owner-played: "Excellent. This looks good."
-- **Open:** the dev.23 glacier checks, NVIDIA, issue 2's reply, and the review deferrals ([TODO](dev/TODO.md), "What Session 146 left open").
+- **Open:** NVIDIA, issue 2's reply, and the review deferrals ([TODO](dev/TODO.md), "What Session 146 left open").
 
 ## Previous checkpoints
 
@@ -28,8 +28,8 @@
 
 - **Glacier ice at its texture's opacity (`dev.21`, decision 127):** vanilla draws glacier ice see-through at 70% opacity; cached terrain drew it solid at full colour (owner's paired shots: vanilla about 0.64x ours). Its palette colour is now the texture mean scaled by coverage, for the two vanilla blocks and, since `dev.23`, a slab mod's glacier half block (named by code, since baking breaks a texture rule, G427).
 - **Raised `minbrightness` (`dev.22`, decision 128, G311, GitHub issue 2):** vanilla's level-0 block light is a `3/255` grey that `minbrightness` lifts; cached light now evaluates `applyLight`'s closed form per pixel, with dynamic-lights-off parity (owner's choice). `scripts/sky-light-check.py` compiles the real block in OpenGL against vanilla. Owner-played: *"Minbrightness matches great."*
-- **Glacier seam faces (`dev.23`, decision 129, G426, G428):** at the edge of vanilla's see-through ice the eye passed into the cached chunk's hollow inside. At level 0, glacier ice now covers nothing on a 32-block chunk plane; cave-filled cells are asked by cell and still cover. `GlacierSeamChecks` (74 assertions, every rule mutation-tested); `glacierfield` on the owner's cache: +0.11% quads over 657 sections, draw clusters, water and mesh time unchanged. **Unplayed.**
-- **Open:** the dev.23 in-game checks, the remaining glacier brightness gap, NVIDIA, and a reply to issue 2 ([TODO](dev/TODO.md), "What Session 146 left open").
+- **Glacier seam faces (`dev.23`, decision 129, G426, G428):** at the edge of vanilla's see-through ice the eye passed into the cached chunk's hollow inside. At level 0, glacier ice now covers nothing on a 32-block chunk plane; cave-filled cells are asked by cell and still cover. `GlacierSeamChecks` (74 assertions, every rule mutation-tested); `glacierfield` on the owner's cache: +0.11% quads over 657 sections, draw clusters, water and mesh time unchanged. Owner-played 2026-12-03: "it all looked good".
+- **Open:** NVIDIA, and a reply to issue 2 ([TODO](dev/TODO.md), "What Session 146 left open").
 
 [Session 146](dev/sessions/SESSION_146.md) records `0.5.4-dev.21` through `0.5.4-dev.26`.
 

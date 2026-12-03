@@ -111,8 +111,6 @@ decision 54), and the game's chunk thread rests when it has nothing to do (0.4.1
 
 ### What Session 146 left open (`0.5.4-dev.26`, session still open)
 
-- **Play dev.23 (glacier):** slab steps now match the full ice blocks; at the edge of vanilla's glacier ice nothing shows through into far ground or sky; a glacier far enough to draw coarse looks normal; low sun across a glacier whose chunks are both cached shows no new stripes or gaps.
-- **Glacier brightness after dev.21:** whether the remaining 0.70-against-0.64 gap to vanilla is visible; its cause is unexplained (the ice casts no shadow). Tune only if it still reads bright.
 - **NVIDIA:** dev.21-dev.26 not yet seen on the RTX 3060 Ti.
 - **Deferred by review:** stacked slab cells in one run at a chunk plane (dev.24, none found in the sample); per-face tiling, underside UV parity and the redundant final modulo in the band shader's tile selector (dev.25).
 - **GitHub issue 2:** fixed in dev.22; no reply posted. The owner replies himself; offer a draft.
@@ -215,10 +213,6 @@ in the git-ignored `notes/`). Distance haze and terrain shadows are done (Sessio
 
 ### Reported after 0.5.2
 
-- **Kapok leaves draw grey/purple at distance** (owner, 2026-11-06). They should be green. Not investigated: no screenshot,
-  world or distance recorded yet, and not known whether Dense Leaves, the leaf shape or the stored block colour is
-  involved. Start from the cache's stored colour for the kapok leaf blocks (decision 36, G180-G183, G328) before reading
-  shaders.
 - **Generate looks like it slows down mid-run** (owner, 2026-11-06; logs read, nothing changed). His run: 8,497-column
   circle, 47 tiles, queue target 120, world `71c0c6af` with Watersheds 7.0.4, TerraPrety, BetterRuins and others; stopped
   at 4,674 columns when he logged out (13:09-13:30, his own pause 13:28-13:29 excluded). Measured from the 5% steps and the

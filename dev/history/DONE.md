@@ -2,6 +2,11 @@
 
 > Tier 3: append-only completion history moved out of `dev/TODO.md`. Released player-visible behavior also belongs in `CHANGELOG.md`.
 
+## 2026-12-03 — Glacier checks and kapok leaves cleared by the owner
+
+- The dev.23 glacier checks (slab steps, the vanilla ice edge, coarse glaciers, low sun) and the remaining dev.21 brightness gap: owner, 2026-12-03, "it all looked good"; he raises it again if it needs work. [Session 146](../sessions/SESSION_146.md)
+- Kapok leaves reported grey/purple at distance after 0.5.2 (2026-11-06): owner, 2026-12-03, they render properly. Never investigated; nothing changed.
+
 ## 2026-12-02 — Raised minbrightness at night (0.5.4-dev.22)
 
 - Session 120's unplayed brightness floor was played at a raised `minbrightness` and found cyan beside vanilla's grey (GitHub issue 2). Replaced by `applyLight`'s closed form with the level-0 grey (decision 128, G311 rewritten); owner: "Minbrightness matches great." [Session 146](../sessions/SESSION_146.md)
