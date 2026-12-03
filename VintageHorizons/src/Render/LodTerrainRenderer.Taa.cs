@@ -319,7 +319,7 @@ public partial class LodTerrainRenderer
         program.AssetDomain = "dodenslandscapes";
         program.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         program.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram(name, program);
+        RegisterShader(name, program);
         return program;
     }
 

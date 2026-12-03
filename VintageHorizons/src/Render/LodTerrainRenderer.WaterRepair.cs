@@ -31,7 +31,7 @@ public partial class LodTerrainRenderer
         waterRepairProg.AssetDomain = "dodenslandscapes";
         waterRepairProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         waterRepairProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodwaterrepair", waterRepairProg);
+        RegisterShader("lodwaterrepair", waterRepairProg);
         waterRepairShaderOk = waterRepairProg.Compile();
         waterRepairFailed = false;
         waterRepairErrorChecksLeft = WaterRepairStartupErrorChecks;

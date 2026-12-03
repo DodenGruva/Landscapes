@@ -2656,7 +2656,7 @@ public static class SilhouetteChecks
                 && composite.Contains("if (fog.a < 0.002) discard;", StringComparison.Ordinal)
                 && silhouettePass.Contains("bool compositeOk = silhouetteFogCompositeProg.Compile();",
                     StringComparison.Ordinal)
-                && silhouettePass.Contains("RegisterFileShaderProgram(\"lodsilhouettefogcomposite\"",
+                && silhouettePass.Contains("RegisterShader(\"lodsilhouettefogcomposite\"",
                     StringComparison.Ordinal)
                 && fogPass.Contains("bool remember = SilhouetteFogMemory && SilhouetteFogHistoryUsable(projection, cam);",
                     StringComparison.Ordinal)
@@ -2754,7 +2754,7 @@ public static class SilhouetteChecks
                     StringComparison.Ordinal)
                 && fogPass.Contains("GL.DrawArrays(PrimitiveType.Triangles, 0, resolveVertices);", StringComparison.Ordinal)
                 && silhouettePass.Contains("bool maskOk = silhouetteFogMaskProg.Compile();", StringComparison.Ordinal)
-                && silhouettePass.Contains("RegisterFileShaderProgram(\"lodsilhouettefogmask\"", StringComparison.Ordinal)
+                && silhouettePass.Contains("RegisterShader(\"lodsilhouettefogmask\"", StringComparison.Ordinal)
                 && fogPass.Contains("p.BindTexture2D(\"fogTileMask\", silhouetteFogMaskTexture, 4);", StringComparison.Ordinal)
                 && fogPass.Contains("int textureUnit4 = GL.GetInteger(GetPName.TextureBinding2D);", StringComparison.Ordinal)
                 && fogPass.Contains("GL.BindTexture(TextureTarget.Texture2D, textureUnit4);", StringComparison.Ordinal),

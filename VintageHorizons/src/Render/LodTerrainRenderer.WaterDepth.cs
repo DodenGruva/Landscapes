@@ -151,7 +151,7 @@ public partial class LodTerrainRenderer
         waterDepthProg.AssetDomain = "dodenslandscapes";
         waterDepthProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         waterDepthProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodwaterdepth", waterDepthProg);
+        RegisterShader("lodwaterdepth", waterDepthProg);
         waterDepthShaderOk = waterDepthProg.Compile();
         if (waterDepthShaderOk) LodTerrainSamplerLayout.Configure(waterDepthProg);
         LoadWaterRepairShader();

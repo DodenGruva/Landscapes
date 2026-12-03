@@ -46,7 +46,7 @@ public partial class LodTerrainRenderer
         waterResolveProg.AssetDomain = "dodenslandscapes";
         waterResolveProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         waterResolveProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodwaterresolve", waterResolveProg);
+        RegisterShader("lodwaterresolve", waterResolveProg);
         waterResolveShaderOk = waterResolveProg.Compile();
         waterResolveFailed = false;
         if (!waterResolveShaderOk)

@@ -156,29 +156,29 @@ public partial class LodTerrainRenderer
         silhouetteProg.AssetDomain = "dodenslandscapes";
         silhouetteProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         silhouetteProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodsilhouette", silhouetteProg);
+        RegisterShader("lodsilhouette", silhouetteProg);
         silhouetteFogVolumeProg = capi.Shader.NewShaderProgram();
         silhouetteFogVolumeProg.AssetDomain = "dodenslandscapes";
         silhouetteFogVolumeProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         silhouetteFogVolumeProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodsilhouettefogvolume", silhouetteFogVolumeProg);
+        RegisterShader("lodsilhouettefogvolume", silhouetteFogVolumeProg);
         silhouetteFogUpsampleProg = capi.Shader.NewShaderProgram();
         silhouetteFogUpsampleProg.AssetDomain = "dodenslandscapes";
         silhouetteFogUpsampleProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         silhouetteFogUpsampleProg.FragmentShader =
             capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodsilhouettefogupsample", silhouetteFogUpsampleProg);
+        RegisterShader("lodsilhouettefogupsample", silhouetteFogUpsampleProg);
         silhouetteFogCompositeProg = capi.Shader.NewShaderProgram();
         silhouetteFogCompositeProg.AssetDomain = "dodenslandscapes";
         silhouetteFogCompositeProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         silhouetteFogCompositeProg.FragmentShader =
             capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodsilhouettefogcomposite", silhouetteFogCompositeProg);
+        RegisterShader("lodsilhouettefogcomposite", silhouetteFogCompositeProg);
         silhouetteFogMaskProg = capi.Shader.NewShaderProgram();
         silhouetteFogMaskProg.AssetDomain = "dodenslandscapes";
         silhouetteFogMaskProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         silhouetteFogMaskProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodsilhouettefogmask", silhouetteFogMaskProg);
+        RegisterShader("lodsilhouettefogmask", silhouetteFogMaskProg);
         bool terrainOk = silhouetteProg.Compile();
         bool fogOk = silhouetteFogVolumeProg.Compile();
         bool upsampleOk = silhouetteFogUpsampleProg.Compile();

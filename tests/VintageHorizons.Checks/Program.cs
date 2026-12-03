@@ -41,6 +41,7 @@ public static class Program
         ("pure", "phase timing", PhaseCostChecks.Run),
         ("pure", "hitch recorder", HitchRecorderChecks.Run),
         ("pure", "chunk thread rest", ChunkThreadRestChecks.Run),
+        ("pure", "shader table room", ShaderTableChecks.Run),
         ("pure", "engine map gate", EngineMapGateChecks.Run),
         ("pure", "far clouds", FarCloudsChecks.Run),
         ("pure", "far climate", FarClimateChecks.Run),

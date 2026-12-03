@@ -47,7 +47,7 @@ public partial class LodTerrainRenderer
         waterOitProg.AssetDomain = "dodenslandscapes";
         waterOitProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         waterOitProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodwateroit", waterOitProg);
+        RegisterShader("lodwateroit", waterOitProg);
         waterOitShaderOk = waterOitProg.Compile();
         if (waterOitShaderOk) LodTerrainSamplerLayout.Configure(waterOitProg);
         waterOitFailed = false;

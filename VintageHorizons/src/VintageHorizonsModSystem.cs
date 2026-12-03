@@ -449,6 +449,8 @@ public partial class VintageHorizonsModSystem : ModSystem
     public override void StartPre(ICoreAPI api)
     {
         if (api is not ICoreClientAPI client) return;
+        // Before any mod's StartClientSide or the engine's first shader reload registers a shader.
+        ShaderTableGrowth.Install(Mod.Logger);
         denseLeafAssets = new LodDenseLeafAssets(client);
         denseLeafAssets.Install();
     }
@@ -4554,6 +4556,11 @@ public partial class VintageHorizonsModSystem : ModSystem
                         : "[Landscapes] diagnostics window is on but could not open right now.");
             });
 
+        capi.ChatCommands.Create("dlshaderslots")
+            .WithDescription("Show the game's shader table: its size, the next slot a new shader gets, and "
+                + "whether Doden's Landscapes' guard that grows it is on. Read-only.")
+            .HandleWith(_ => TextCommandResult.Success(ShaderTableGrowth.Describe()));
+
         capi.ChatCommands.Create("dlinfo")
             .WithDescription("Doden's Landscapes status. Also written to the client log, which is the only "
                 + "copy long enough to read.")
@@ -7314,6 +7321,7 @@ public partial class VintageHorizonsModSystem : ModSystem
     {
         denseLeafAssets?.Dispose();
         denseLeafAssets = null;
+        Quietly(ShaderTableGrowth.Uninstall);
         if (capi == null) return;
 
         // The engine runs this on whichever thread is tearing the game down, and on the

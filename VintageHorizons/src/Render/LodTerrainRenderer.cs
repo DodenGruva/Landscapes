@@ -2609,6 +2609,16 @@ public partial class LodTerrainRenderer : IRenderer
         LoadShader();
     }
 
+    /// <summary>
+    /// Every Landscapes shader registers through here: the game's shader table is made big enough
+    /// first, even if the guard on the engine could not be installed (<see cref="Render.ShaderTableGrowth"/>).
+    /// </summary>
+    void RegisterShader(string name, IShaderProgram program)
+    {
+        Render.ShaderTableGrowth.EnsureRoom(name);
+        capi.Shader.RegisterFileShaderProgram(name, program);
+    }
+
     public bool LoadShader()
     {
         shaderLoadAttempts++;
@@ -2619,7 +2629,7 @@ public partial class LodTerrainRenderer : IRenderer
         prog.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         prog.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
 
-        capi.Shader.RegisterFileShaderProgram("lodterrain", prog);
+        RegisterShader("lodterrain", prog);
 
         // The shaders carry their own `const int TINT_SLOTS`, because this game version
         // exposes no way to inject a #define, and a mismatch decodes water as opaque and
@@ -2647,7 +2657,7 @@ public partial class LodTerrainRenderer : IRenderer
         indirectProg.AssetDomain = "dodenslandscapes";
         indirectProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         indirectProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodterrainindirect", indirectProg);
+        RegisterShader("lodterrainindirect", indirectProg);
         WarnIfIncludeMissing(indirectProg, "lodterrainindirect");
 
         // Same body again, with the packed input block enabled. Per-section attributes,
@@ -2657,7 +2667,7 @@ public partial class LodTerrainRenderer : IRenderer
         packedProg.AssetDomain = "dodenslandscapes";
         packedProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         packedProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodterrainpacked", packedProg);
+        RegisterShader("lodterrainpacked", packedProg);
         WarnIfIncludeMissing(packedProg, "lodterrainpacked");
 
         // Pre-passed cutout color variant with layout(early_fragment_tests) in; strictly for
@@ -2666,7 +2676,7 @@ public partial class LodTerrainRenderer : IRenderer
         packedEarlyZProg.AssetDomain = "dodenslandscapes";
         packedEarlyZProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         packedEarlyZProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodterrainpackedearlyz", packedEarlyZProg);
+        RegisterShader("lodterrainpackedearlyz", packedEarlyZProg);
         WarnIfIncludeMissing(packedEarlyZProg, "lodterrainpackedearlyz");
 
         // Lean depth-only pre-pass for packed opaque terrain (0.5.3-dev.56). Uses invariant
@@ -2675,7 +2685,7 @@ public partial class LodTerrainRenderer : IRenderer
         packedDepthProg.AssetDomain = "dodenslandscapes";
         packedDepthProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         packedDepthProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodterrainpackeddepth", packedDepthProg);
+        RegisterShader("lodterrainpackeddepth", packedDepthProg);
         WarnIfIncludeMissing(packedDepthProg, "lodterrainpackeddepth");
 
         // Lean outer-L0 shading and depth variants for L0 sections outside the vanilla readiness
@@ -2685,21 +2695,21 @@ public partial class LodTerrainRenderer : IRenderer
         packedOuterProg.AssetDomain = "dodenslandscapes";
         packedOuterProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         packedOuterProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodterrainpackedouter", packedOuterProg);
+        RegisterShader("lodterrainpackedouter", packedOuterProg);
         WarnIfIncludeMissing(packedOuterProg, "lodterrainpackedouter");
 
         packedOuterEarlyZProg = capi.Shader.NewShaderProgram();
         packedOuterEarlyZProg.AssetDomain = "dodenslandscapes";
         packedOuterEarlyZProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         packedOuterEarlyZProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodterrainpackedouterearlyz", packedOuterEarlyZProg);
+        RegisterShader("lodterrainpackedouterearlyz", packedOuterEarlyZProg);
         WarnIfIncludeMissing(packedOuterEarlyZProg, "lodterrainpackedouterearlyz");
 
         packedOuterDepthProg = capi.Shader.NewShaderProgram();
         packedOuterDepthProg.AssetDomain = "dodenslandscapes";
         packedOuterDepthProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         packedOuterDepthProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodterrainpackedouterdepth", packedOuterDepthProg);
+        RegisterShader("lodterrainpackedouterdepth", packedOuterDepthProg);
 
         // Pure-solid shading and depth variants for interior L1+ packed batches (0.5.3-dev.93).
         // Zero discard statements unlock full-rate Z-only rasterization and hardware Early-Z.
@@ -2707,14 +2717,14 @@ public partial class LodTerrainRenderer : IRenderer
         packedSolidProg.AssetDomain = "dodenslandscapes";
         packedSolidProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         packedSolidProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodterrainpackedsolid", packedSolidProg);
+        RegisterShader("lodterrainpackedsolid", packedSolidProg);
         WarnIfIncludeMissing(packedSolidProg, "lodterrainpackedsolid");
 
         packedSolidDepthProg = capi.Shader.NewShaderProgram();
         packedSolidDepthProg.AssetDomain = "dodenslandscapes";
         packedSolidDepthProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         packedSolidDepthProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodterrainpackedsoliddepth", packedSolidDepthProg);
+        RegisterShader("lodterrainpackedsoliddepth", packedSolidDepthProg);
         // The depth-pyramid reduction. It shares nothing with the terrain shaders - no
         // include, no tint constant, no vertex format - because it draws one attributeless
         // triangle and writes depth. A driver that refuses it costs the pyramid and
@@ -2723,7 +2733,7 @@ public partial class LodTerrainRenderer : IRenderer
         hzbProg.AssetDomain = "dodenslandscapes";
         hzbProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         hzbProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("hzbreduce", hzbProg);
+        RegisterShader("hzbreduce", hzbProg);
         hzbShaderOk = hzbProg.Compile();
         if (!hzbShaderOk)
             capi.Logger.Warning(

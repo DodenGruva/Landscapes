@@ -169,7 +169,7 @@ public partial class LodTerrainRenderer
         skyProg.AssetDomain = "dodenslandscapes";
         skyProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
         skyProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
-        capi.Shader.RegisterFileShaderProgram("lodsky", skyProg);
+        RegisterShader("lodsky", skyProg);
         skyShaderOk = skyProg.Compile();
         skyFailed = false;
         if (!skyShaderOk)
