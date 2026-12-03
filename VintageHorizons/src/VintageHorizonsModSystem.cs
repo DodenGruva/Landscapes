@@ -2392,6 +2392,18 @@ public partial class VintageHorizonsModSystem : ModSystem
             wallZPictures = Alternates(FaceTextureNamed(block.Textures, ZWallTextureNames)) ?? topPictures;
         }
 
+        // A cube whose pictures are tiles laid by position (CubeTesselator's hasTiles, which it
+        // asks before alternates): vanilla's wavy sea-floor sand, one ripple picture cut into
+        // sixteen. Only when the engine's six face entries are one tile set, stored once; a cube
+        // mixing tiled and plain faces keeps its plain textures.
+        if (!json && !topSoil && !leaves && block.HasTiles
+            && SharedTiles(block, out int tileWidth, out int tileTurn) is { } tiles)
+        {
+            return new LodBlockTextureRegistry.TextureVariation(
+                flags | LodBlockTextureRegistry.FlagTiled, tiles, tiles, tiles,
+                TileWidth: tileWidth, TileTurn: tileTurn);
+        }
+
         int choices = 0;
         int[]? quarters = null;
         if (json)
@@ -2409,6 +2421,57 @@ public partial class VintageHorizonsModSystem : ModSystem
         }
         return new LodBlockTextureRegistry.TextureVariation(
             flags, topPictures, wallXPictures, wallZPictures, choices, quarters);
+    }
+
+    /// <summary>
+    /// A cube's tiles in the engine's order (<c>Block.FastTextureVariants</c>, the entries
+    /// CubeTesselator reads), when all six faces share one set, with how many the picture is wide
+    /// and the texture's own turn in quarters, read from the first tile's name as
+    /// <c>GetTiledTexturesSelector</c> reads it; null otherwise, or if they cannot be drawn.
+    /// </summary>
+    TextureAtlasPosition[]? SharedTiles(Block block, out int width, out int turn)
+    {
+        if (SharedTileSet(block.FastTextureVariants, out width, out turn) is not { } tiles) return null;
+        var pictures = new TextureAtlasPosition[tiles.Length];
+        for (int i = 0; i < tiles.Length; i++)
+        {
+            int id = tiles[i]?.TextureSubId ?? -1;
+            if (!IsUsableFaceTexture(id)) return null;
+            pictures[i] = capi.BlockTextureAtlas.Positions[id];
+        }
+        return pictures;
+    }
+
+    /// <summary>
+    /// The one tile set all six of a cube's face entries share, laid out alike: the same pictures
+    /// in the same order, the same width and the same turn, since the selector reads both from
+    /// each face's own first tile. Null when any face differs or has none.
+    /// </summary>
+    public static BakedCompositeTexture[]? SharedTileSet(BakedCompositeTexture[][]? faces,
+        out int width, out int turn)
+    {
+        width = turn = 0;
+        if (faces == null || faces.Length != 6 || faces[4] is not { Length: >= 2 } tiles
+            || tiles[0] == null) return null;
+        width = tiles[0].TilesWidth;
+        turn = TileTurn(tiles[0]);
+        if (width < 1 || tiles.Length % width != 0 || turn is < 0 or > 3) return null;
+        foreach (BakedCompositeTexture[]? face in faces)
+        {
+            if (face == null || face.Length != tiles.Length || face[0] == null
+                || face[0].TilesWidth != width || TileTurn(face[0]) != turn) return null;
+            for (int i = 0; i < tiles.Length; i++)
+                if (face[i]?.TextureSubId != tiles[i]?.TextureSubId) return null;
+        }
+        return tiles;
+    }
+
+    /// <summary>A tile's turn in quarters, from its name's "@degrees" as GetTiledTexturesSelector reads it.</summary>
+    static int TileTurn(BakedCompositeTexture tile)
+    {
+        string path = tile.BakedName?.Path ?? "";
+        int at = path.IndexOf('@');
+        return at > 0 && int.TryParse(path.Substring(at + 1), out int degrees) ? degrees / 90 : 0;
     }
 
     /// <summary>A face texture's alternate pictures in the engine's order, or null if it has none.</summary>

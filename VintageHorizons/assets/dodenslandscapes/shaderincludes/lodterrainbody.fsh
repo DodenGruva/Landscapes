@@ -47,7 +47,32 @@ uint vhOaat(uint x)
     return x;
 }
 
-// Picture `index` of one face's run of alternates (start * 16 + count) in the pool under the
+// GameMath.Mod(int k, n) for a signed k. GLSL leaves % on a negative operand undefined, so
+// the remainder is taken on the bits as vhModSigned takes it.
+int vhModInt(int k, int n)
+{
+    return int(vhModSigned(uint(k), uint(n)));
+}
+
+// BakedCompositeTexture.GetTiledTexturesSelector: which of a tiled texture's pictures a face
+// at p wears. Side is the engine's tile side (0 north, 1 east, 2 south, 3 west, 4 up, 5 down),
+// turn the texture's own quarter turn, count the tiles, width how many the picture is wide.
+int vhTileSelector(int side, ivec3 p, int width, int count, int turn)
+{
+    int n = count / width;
+    int a = p.x, b = p.y, c = p.z;
+    if (side == 0) { a = p.x; b = p.z; c = p.y; }
+    else if (side == 1) { a = p.z; b = -p.x; c = p.y; }
+    else if (side == 2) { a = -p.x; b = p.z; c = p.y; }
+    else if (side == 3) { a = -p.z; b = -p.x; c = p.y; }
+    else if (side == 5) { c = -p.z; }
+    if (turn == 0) return vhModInt(-a + b, width) + width * vhModInt(-c, n);
+    if (turn == 1) return vhModInt(c + b, width) + width * vhModInt(a, n);
+    if (turn == 2) return vhModInt(a + b, width) + width * vhModInt(c, n);
+    return vhModInt(-c + b, width) + width * vhModInt(-a, n);
+}
+
+// Picture `index` of one face's run of alternates (start * 16 + count - 1) in the pool under the
 // twelve slot rows (LodBlockTextureRegistry.PoolRows).
 vec4 vhPoolPicture(int run, uint index)
 {
@@ -245,7 +270,7 @@ void main()
 
             // The picture the engine picks here, and how a JSON cube is turned.
             int vhRun = int((!vhWall ? vhVary.y : (vhAlongX ? vhVary.z : vhVary.w)) + 0.5);
-            uint vhPictures = uint(vhRun & 15);
+            uint vhPictures = vhRun > 0 ? uint(vhRun & 15) + 1u : 0u;
             if (vhJson)
             {
                 // JsonTesselator: MurmurHash3Mod over every variant, the height left out
@@ -273,6 +298,17 @@ void main()
                     if (vhPictures > 1u)
                         vhBlockRect = vhPoolPicture(vhRun, vhPick % vhPictures);
                 }
+            }
+            else if (vhPictures > 1u && (vhFlags & 16) != 0)
+            {
+                // CubeTesselator's tiles, asked before alternates: laid by position, the
+                // picture the selector names modulo the count (wavy sea-floor sand).
+                int vhTileInfo = int(texelFetch(blockTable, ivec2(vhBlockSlot, 11), 0).w + 0.5);
+                int vhSide = !vhWall ? (vhOutward ? 4 : 5)
+                    : (vhAlongX ? (vhOutward ? 1 : 3) : (vhOutward ? 2 : 0));
+                int vhTile = vhTileSelector(vhSide, vhBlock, max(vhTileInfo >> 2, 1),
+                    int(vhPictures), vhTileInfo & 3);
+                vhBlockRect = vhPoolPicture(vhRun, uint(vhModInt(vhTile, int(vhPictures))));
             }
             else if (vhPictures > 1u)
             {

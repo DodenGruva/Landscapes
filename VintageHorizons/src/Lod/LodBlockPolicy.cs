@@ -481,6 +481,36 @@ public static class LodBlockPolicy
     /// Deliberately not every block rain passes through: that is also tall grass, loose stones,
     /// torches and signs, and tall grass alone would raise every meadow by a block.
     /// </summary>
+    /// <summary>
+    /// Per block id, for capture to find a slab sharing its cell with water: <see cref="LiquidBit"/>
+    /// on a liquid, <see cref="SubmergedHalfBit"/> on a slab drawn half a block tall
+    /// (<see cref="LodPaletteEntry.FlagHalf"/> on ordinary terrain).
+    /// </summary>
+    public static byte[] SubmergedSlabTable(IList<Block> blocks)
+    {
+        var table = new byte[blocks.Count];
+        for (int id = 0; id < table.Length; id++)
+        {
+            if (blocks[id] is not { } block) continue;
+            byte flags = FlagsFor(block);
+            if ((flags & LodPaletteEntry.FlagWater) != 0) table[id] = LiquidBit;
+            else if (IsTerrainHalf(flags)) table[id] = SubmergedHalfBit;
+        }
+        return table;
+    }
+
+    /// <summary>
+    /// A half block drawn as a slab of ground: not water, cover, a skipped block, snow, or a plant
+    /// standing half a block tall as crossed planes (a cut reed). Capture recovers one under water
+    /// and the mesher lets the water fill its top half (LodMesher.UnderWater) by this one rule.
+    /// </summary>
+    public static bool IsTerrainHalf(byte flags) =>
+        (flags & LodPaletteEntry.FlagHalf) != 0
+        && (flags & (LodPaletteEntry.FlagWater | LodPaletteEntry.FlagThin | LodPaletteEntry.FlagSkip
+            | LodPaletteEntry.FlagSnowLayer | LodPaletteEntry.FlagCrossed | LodPaletteEntry.FlagCutout)) == 0;
+
+    public const byte LiquidBit = 1, SubmergedHalfBit = 2;
+
     public static bool[] ReedTable(IList<Block> blocks)
     {
         var table = new bool[blocks.Count];

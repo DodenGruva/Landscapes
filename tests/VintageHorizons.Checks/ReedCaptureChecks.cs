@@ -18,6 +18,112 @@ public static class ReedCaptureChecks
     {
         Capture(c);
         CrossedPlanes(c);
+        SubmergedSlabs(c);
+    }
+
+    /// <summary>
+    /// A slab on the sea floor shares its cell with the water, and the capture read answers the
+    /// water, so the floor lost its slabs (owner, 2026-12-03). Where a run of liquid ends, the slab
+    /// in its last cell takes the cell. Nothing else moves: not a slab above the water, not plain
+    /// sea floor, not a column read without the table.
+    /// </summary>
+    static void SubmergedSlabs(Check c)
+    {
+        const int Slab = 80, Stone = 90, Flowing = 95;
+        // 0: water 100-103 over a slab at 100. 1: one cell of water over a slab. 2: water over
+        // soil. 3: a slab with no water. 4: water over a slab over a stone floor, no soil.
+        // 5: flowing water 101-103 resting on one cell of still water over a slab.
+        static int SolidAt(int lx, int y) => lx switch
+        {
+            0 or 1 => y == 100 ? Slab : y < 100 ? Soil : 0,
+            2 => y < 100 ? Soil : 0,
+            3 or 5 => y == 100 ? Slab : y < 100 ? Soil : 0,
+            _ => y == 100 ? Slab : y < 100 ? Stone : 0,
+        };
+        static int FluidAt(int lx, int y) => lx switch
+        {
+            0 or 2 or 4 => y >= 100 && y <= 103 ? Water : 0,
+            1 => y == 100 ? Water : 0,
+            5 => y == 100 ? Water : y >= 101 && y <= 103 ? Flowing : 0,
+            _ => 0,
+        };
+
+        var chunks = new IWorldChunk?[4];
+        for (int cy = 0; cy < chunks.Length; cy++) chunks[cy] = LayeredChunk.Create(cy, SolidAt, FluidAt);
+        var rain = new ushort[32 * 32];
+        for (int lx = 0; lx <= 5; lx++) rain[lx] = (ushort)(lx is 1 or 3 ? 100 : 103);
+
+        var table = new byte[Flowing + 1];
+        table[Water] = LodBlockPolicy.LiquidBit;
+        table[Flowing] = LodBlockPolicy.LiquidBit;
+        table[Slab] = LodBlockPolicy.SubmergedHalfBit;
+        CaptureResult? Capture(byte[]? slabs) => LodWorker.Capture(new CaptureJob
+        {
+            Epoch = 1,
+            SnowStateObserved = true,
+            Chunks = chunks,
+            RainMap = rain,
+            SubmergedSlabs = slabs,
+        });
+        static bool Holds(CaptureResult? result, int lx, params ulong[] runs) =>
+            result?.RunsByColumn[LodSection.ColumnIndex(lx, 0)]?.SequenceEqual(runs) == true;
+
+        CaptureResult? got = Capture(table);
+        c.True(Holds(got, 0, LodSection.PackRun(Water, 104, 101), LodSection.PackRun(Slab, 101, 100),
+                LodSection.PackRun(Soil, 100, 1)),
+            "a slab under deep water keeps its cell, the water above it");
+        c.True(Holds(got, 1, LodSection.PackRun(Water, 101, 100), LodSection.PackRun(Soil, 100, 1)),
+            "a shallow shelf keeps its only cell of water: the slab may not take it");
+        c.True(Holds(got, 5, LodSection.PackRun(Flowing, 104, 101), LodSection.PackRun(Slab, 101, 100),
+                LodSection.PackRun(Soil, 100, 1)),
+            "water split into runs still counts as water above the slab");
+        c.True(Holds(got, 2, LodSection.PackRun(Water, 104, 100), LodSection.PackRun(Soil, 100, 1)),
+            "water over plain ground is unchanged");
+        c.True(Holds(got, 3, LodSection.PackRun(Slab, 101, 100), LodSection.PackRun(Soil, 100, 1)),
+            "a slab on dry land is unchanged");
+        c.True(Holds(got, 4, LodSection.PackRun(Water, 104, 101), LodSection.PackRun(Slab, 101, 100),
+                LodSection.PackRun(Stone, 100, 1)),
+            "a slab on a stone floor keeps its cell too");
+
+        CaptureResult? without = Capture(null);
+        c.True(Holds(without, 0, LodSection.PackRun(Water, 104, 100), LodSection.PackRun(Soil, 100, 1)),
+            "with no table the slab's cell is water, as it always was");
+
+        Block water = new() { BlockMaterial = EnumBlockMaterial.Water };
+        Block stone = new() { BlockMaterial = EnumBlockMaterial.Stone };
+        Block slab = new()
+        {
+            BlockMaterial = EnumBlockMaterial.Stone,
+            CollisionBoxes = new[] { new Vintagestory.API.MathTools.Cuboidf(0, 0, 0, 1, 0.5f, 1) },
+        };
+        Block cutReed = new BlockReeds
+        {
+            Code = new AssetLocation("game", "papyrus-harvested-free"),
+            BlockMaterial = EnumBlockMaterial.Plant,
+            CollisionBoxes = new[] { new Vintagestory.API.MathTools.Cuboidf(0, 0, 0, 1, 0.5f, 1) },
+        };
+        byte reedFlags = LodBlockPolicy.FlagsFor(cutReed);
+        c.True((reedFlags & (LodPaletteEntry.FlagCrossed | LodPaletteEntry.FlagHalf))
+                == (LodPaletteEntry.FlagCrossed | LodPaletteEntry.FlagHalf),
+            "a cut reed is a half-tall crossed plant to the policy");
+        byte[] built = LodBlockPolicy.SubmergedSlabTable(new Block?[] { water, stone, slab, null, cutReed }!);
+        c.True(built.SequenceEqual(new byte[] { LodBlockPolicy.LiquidBit, 0, LodBlockPolicy.SubmergedHalfBit, 0, 0 }),
+            "the table marks liquids and half-block terrain, not a cut reed");
+
+        // The real table at work: a cut reed in water stays water, as it always was.
+        static int ReedSolid(int lx, int y) => y == 100 ? 1 : y < 100 ? 2 : 0;
+        static int ReedFluid(int lx, int y) => y >= 100 && y <= 103 ? 0 + 3 : 0;
+        var reedChunks = new IWorldChunk?[4];
+        for (int cy = 0; cy < reedChunks.Length; cy++) reedChunks[cy] = LayeredChunk.Create(cy, ReedSolid, ReedFluid);
+        var reedRain = new ushort[32 * 32];
+        reedRain[0] = 103;
+        byte[] real = LodBlockPolicy.SubmergedSlabTable(new Block?[] { null, cutReed, stone, water }!);
+        CaptureResult? reedCapture = LodWorker.Capture(new CaptureJob
+        {
+            Epoch = 1, SnowStateObserved = true, Chunks = reedChunks, RainMap = reedRain, SubmergedSlabs = real,
+        });
+        c.True(Holds(reedCapture, 0, LodSection.PackRun(3, 104, 100), LodSection.PackRun(2, 100, 1)),
+            "a cut reed under water is not taken for a slab");
     }
 
     /// <summary>

@@ -88,8 +88,8 @@ public sealed class LodBlockTextureRegistry
     /// <summary>The uploaded table's height: every slot row, then the pool.</summary>
     public const int TableRows = RowsPerSlot + PoolRows;
 
-    /// <summary>At most this many alternates per face: the count shares a float with the start.</summary>
-    public const int MaxAlternates = 15;
+    /// <summary>At most this many alternates per face: the count less one shares a float with the start.</summary>
+    public const int MaxAlternates = 16;
 
     /// <summary>At most this many turned shapes: two bits each in one exact float.</summary>
     public const int MaxTurnedShapes = 11;
@@ -105,6 +105,13 @@ public sealed class LodBlockTextureRegistry
 
     /// <summary>Row 10 flag: a JSON block's choice hashes the height too (RandomizeAxes XYZ).</summary>
     public const int FlagHashHeight = 8;
+
+    /// <summary>
+    /// Row 10 flag: the pictures are tiles laid by position, not alternates picked by a hash
+    /// (CubeTesselator with <c>BakedCompositeTexture.GetTiledTexturesSelector</c>): vanilla's
+    /// wavy sea-floor sand is one ripple picture cut in sixteen, four blocks wide.
+    /// </summary>
+    public const int FlagTiled = 16;
 
     /// <summary>
     /// Where a block's colour texture is, and what that texture averages to. Supplied by the
@@ -157,10 +164,13 @@ public sealed class LodBlockTextureRegistry
     /// <param name="WallZ">Faces along Z.</param>
     /// <param name="Choices">A JSON block's count of variants the hash chooses among.</param>
     /// <param name="Quarters">Quarter turns of each of a JSON cube's shapes, in order, or null.</param>
+    /// <param name="TileWidth">With <see cref="FlagTiled"/>, how many tiles the picture is wide.</param>
+    /// <param name="TileTurn">With <see cref="FlagTiled"/>, the texture's own turn in quarters (its "@90").</param>
     public readonly record struct TextureVariation(
         int Flags,
         TextureAtlasPosition[]? Top = null, TextureAtlasPosition[]? WallX = null,
-        TextureAtlasPosition[]? WallZ = null, int Choices = 0, int[]? Quarters = null);
+        TextureAtlasPosition[]? WallZ = null, int Choices = 0, int[]? Quarters = null,
+        int TileWidth = 0, int TileTurn = 0);
 
     /// <summary>
     /// Row 9's alpha: above one, a crossed plane tiles this sheet once per block. Nothing reads
@@ -461,8 +471,9 @@ public sealed class LodBlockTextureRegistry
 
     /// <summary>
     /// Rows 10 and 11. Row 10: the flags, then for the top, X walls and Z walls each a pool start
-    /// times 16 plus a count, zero for a face that never varies. Row 11: how many variants a JSON
-    /// block's hash chooses among, how many shapes it has, and two bits of quarter turns per shape.
+    /// times 16 plus the count less one, zero for a face that never varies. Row 11: how many
+    /// variants a JSON block's hash chooses among, how many shapes it has, two bits of quarter
+    /// turns per shape, and for tiles the tile width times four plus the texture's turn.
     /// Every value is a whole number well under 2^24, so a float carries it exactly.
     /// </summary>
     void WriteVariation(int rowAt, TextureVariation variation)
@@ -473,17 +484,25 @@ public sealed class LodBlockTextureRegistry
         for (int i = 0; i < quarters.Length; i++) packedQuarters |= (quarters[i] & 3) << (2 * i);
 
         table[rowAt + 0] = variation.Flags;
-        table[rowAt + 1] = PoolRun(variation.Top);
-        table[rowAt + 2] = PoolRun(variation.WallX);
-        table[rowAt + 3] = PoolRun(variation.WallZ);
+        // Faces sharing one set of pictures share one run: a tiled cube's sixteen are stored
+        // once, and so are walls that fall back to the top's alternates.
+        float top = PoolRun(variation.Top);
+        float wallX = ReferenceEquals(variation.WallX, variation.Top) ? top : PoolRun(variation.WallX);
+        float wallZ = ReferenceEquals(variation.WallZ, variation.Top) ? top
+            : ReferenceEquals(variation.WallZ, variation.WallX) ? wallX : PoolRun(variation.WallZ);
+        table[rowAt + 1] = top;
+        table[rowAt + 2] = wallX;
+        table[rowAt + 3] = wallZ;
         table[rowAt + 4] = Math.Max(variation.Choices, 0);
         table[rowAt + 5] = quarters.Length;
         table[rowAt + 6] = packedQuarters;
-        table[rowAt + 7] = 0f;
+        table[rowAt + 7] = (variation.Flags & FlagTiled) != 0
+            ? Math.Max(variation.TileWidth, 1) * 4 + (variation.TileTurn & 3)
+            : 0f;
     }
 
     /// <summary>
-    /// One face's alternates into the pool, as start * 16 + count; zero when there are none to
+    /// One face's alternates into the pool, as start * 16 + count - 1; zero when there are none to
     /// take. All or nothing: a face with a picture on another atlas page, too many pictures or no
     /// room left keeps its one texture, which is how it drew before.
     /// </summary>
@@ -505,7 +524,7 @@ public sealed class LodBlockTextureRegistry
             pool[at + 2] = picture.x2;
             pool[at + 3] = picture.y2;
         }
-        return start * 16 + alternates.Length;
+        return start * 16 + alternates.Length - 1;
     }
 
     /// <summary>

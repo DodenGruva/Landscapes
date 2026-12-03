@@ -37,6 +37,130 @@ public static class GlacierSeamChecks
         VineColouredFill(c);
         LeafPlaneColouredFill(c);
         PocketWithNothingToCarry(c);
+        SlabUnderWater(c);
+    }
+
+    /// <summary>
+    /// A slab on the sea floor (captured since dev.25) is drawn half a block tall under its
+    /// water, and vanilla fills its empty top half with the water. The water beside it builds
+    /// no sheet of surface over that half, off a chunk plane and on one; the slab still shows
+    /// its half-block step to the deeper floor beside it.
+    /// </summary>
+    static void SlabUnderWater(Check c)
+    {
+        ulong[] onSlab = { LodSection.PackRun(Water, 104, 101), LodSection.PackRun(Slab, 101, 100),
+            LodSection.PackRun(Packed, 100, 0) };
+        ulong[] deeper = { LodSection.PackRun(Water, 104, 100), LodSection.PackRun(Packed, 100, 0) };
+        LodSection s = Section((10, 10, onSlab), (11, 10, deeper), (31, 20, onSlab), (32, 20, deeper));
+        MeshResult m = Mesh(s, seeThrough: false);
+        c.Eq(2, TopsAt(m, 100.5f), "both slabs are drawn half a block tall under the water");
+        c.Eq(0, WaterWallsOverlapping(m, 0, 11f, 10f, 100.5f, 101f), "no water sheet over the slab's top half");
+        c.Eq(0, WaterWallsOverlapping(m, 0, 32f, 20f, 100.5f, 101f), "nor on a chunk plane");
+        c.True(WallsOverlapping(m, 0, 11f, 10f, 100f, 100.5f) > 0, "the slab's step to the deeper floor stays");
+
+        ulong[] dry = { LodSection.PackRun(Slab, 101, 100), LodSection.PackRun(Packed, 100, 0) };
+        MeshResult dryBeside = Mesh(Section((10, 10, dry), (11, 10, deeper)), seeThrough: false);
+        c.True(WaterWallsOverlapping(dryBeside, 0, 11f, 10f, 100.5f, 101f) > 0,
+            "water beside a dry slab still walls the slab's open half");
+
+        // Its own water reaches down to the slab's top where nothing covers it: beside bare ground
+        // below the water (a cliff edge, a section not yet captured), and beside a dry slab over
+        // its open half. Beside ground as tall as the water, nothing shows.
+        ulong[] low = { LodSection.PackRun(Packed, 100, 0) };
+        ulong[] tall = { LodSection.PackRun(Packed, 105, 0) };
+        MeshResult exposed = Mesh(Section((10, 10, onSlab), (11, 10, low), (10, 20, onSlab), (11, 20, dry),
+            (10, 30, onSlab), (11, 30, tall)), seeThrough: false);
+        c.Eq(1, WaterWallsCovering(exposed, 0, 11f, 10f, 100.5f, 104f), "water on a slab walls down to the slab's top over bare ground");
+        c.Eq(1, WaterWallsCovering(exposed, 0, 11f, 20f, 100.5f, 104f), "and beside a dry slab over its open half");
+        c.Eq(0, WaterWallsOverlapping(exposed, 0, 11f, 30f, 100f, 105f), "beside tall ground it is covered");
+
+        // At a section edge, where the wall is walked through cave culling's boundary coverage.
+        SectionSnapshot self = Flooded(raised: (0, 20));
+        SectionSnapshot?[] neighbours = Around(Flooded());
+        neighbours[0] = Flooded(slabs: new[] { (63, 10), (63, 20) });
+        c.True(LodCaveCull.Prepare(self, neighbours, 0, LodCaveCull.DefaultReach).HasBoundaryCoverage,
+            "the edge fixture walls through boundary coverage");
+        MeshResult edge = MeshSnap(self, neighbours, LodCaveCull.DefaultReach, halfLevels: 1, surfaceOnly: true);
+        c.Eq(0, WaterWallsOverlapping(edge, 0, 0f, 10f, 100.5f, 101f), "at a section edge no water sheet either");
+        c.Eq(1, WallsCovering(edge, 0, 0f, 20f, 100.5f, 102f, -1),
+            "and the raised floor beside the slab still walls down to its half-block top");
+    }
+
+    /// <summary>
+    /// Water 100-104 on packed ground everywhere; slab columns hold water 101-104 over a slab at
+    /// 100; a raised column has packed ground to 102 under its water. Palette: 0 packed, 1 slab,
+    /// 2 water.
+    /// </summary>
+    static SectionSnapshot Flooded((int X, int Z)[]? slabs = null, (int X, int Z)? raised = null)
+    {
+        int grid = LodSection.GridSize;
+        var runs = new List<ulong>();
+        var starts = new int[grid * grid + 1];
+        var slabColumns = new HashSet<int>((slabs ?? Array.Empty<(int, int)>()).Select(p => LodSection.ColumnIndex(p.Item1, p.Item2)));
+        int high = raised is { } r ? LodSection.ColumnIndex(r.X, r.Z) : -1;
+        for (int col = 0; col < grid * grid; col++)
+        {
+            starts[col] = runs.Count;
+            if (col == high)
+            {
+                runs.Add(LodSection.PackRun(2, 104, 102));
+                runs.Add(LodSection.PackRun(0, 102, 0));
+            }
+            else if (slabColumns.Contains(col))
+            {
+                runs.Add(LodSection.PackRun(2, 104, 101));
+                runs.Add(LodSection.PackRun(1, 101, 100));
+                runs.Add(LodSection.PackRun(0, 100, 0));
+            }
+            else
+            {
+                runs.Add(LodSection.PackRun(2, 104, 100));
+                runs.Add(LodSection.PackRun(0, 100, 0));
+            }
+        }
+        starts[grid * grid] = runs.Count;
+        return new SectionSnapshot
+        {
+            Runs = runs.ToArray(),
+            ColumnStart = starts,
+            Captured = Enumerable.Repeat(true, grid * grid).ToArray(),
+            PaletteColors = new[] { 0x00A9988A, 0x00A99881, 0x00804020 },
+            PaletteFlags = new byte[] { 0, LodPaletteEntry.FlagHalf, LodPaletteEntry.FlagWater },
+            PaletteTintSlots = new byte[] { 0, 0, 0 },
+            PaletteTextureSlots = new ushort[] { 0, 0, 0 },
+        };
+    }
+
+    static int WaterWallsCovering(MeshResult m, int axis, float plane, float along, float low, float high)
+    {
+        if (m.WaterXyz is not { } xyz) return 0;
+        int other = axis == 0 ? 2 : 0;
+        int found = 0;
+        for (int q = 0; q < m.WaterVertexCount / 4; q++)
+        {
+            int at = q * 12;
+            if (!OnPlane(xyz, at, axis, plane)) continue;
+            Range(xyz, at, other, out float a0, out float a1);
+            Range(xyz, at, 1, out float y0, out float y1);
+            if (a0 <= along + 0.001f && a1 >= along + 0.999f && Near(y0, low) && Near(y1, high)) found++;
+        }
+        return found;
+    }
+
+    static int WaterWallsOverlapping(MeshResult m, int axis, float plane, float along, float low, float high)
+    {
+        if (m.WaterXyz is not { } xyz) return 0;
+        int other = axis == 0 ? 2 : 0;
+        int found = 0;
+        for (int q = 0; q < m.WaterVertexCount / 4; q++)
+        {
+            int at = q * 12;
+            if (!OnPlane(xyz, at, axis, plane)) continue;
+            Range(xyz, at, other, out float a0, out float a1);
+            Range(xyz, at, 1, out float y0, out float y1);
+            if (a0 <= along + 0.001f && a1 >= along + 0.999f && y0 < high - 0.001f && y1 > low + 0.001f) found++;
+        }
+        return found;
     }
 
     /// <summary>

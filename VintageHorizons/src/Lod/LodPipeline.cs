@@ -514,6 +514,7 @@ public class LodPipeline
             RainMap = (ushort[])rainMap.Clone(),
             Chisels = CollectChisels(refs, cx, cz),
             Reeds = Reeds,
+            SubmergedSlabs = SubmergedSlabs,
         });
         if (PreviewHeightsCaptured is { } heightsCaptured
             && refs[0]?.MapChunk?.WorldGenTerrainHeightMap is { Length: >= ChunkSize * ChunkSize } heights)
@@ -1039,6 +1040,7 @@ public class LodPipeline
                 RainMap = (ushort[])rainMap.Clone(),
                 Chisels = CollectChisels(chunks, cx, cz),
                 Reeds = Reeds,
+                SubmergedSlabs = SubmergedSlabs,
                 Foliage = CollectFoliage(chunks, cx, cz),
             });
         }
@@ -1048,6 +1050,8 @@ public class LodPipeline
     // both get the same answer, and nothing writes to it afterwards.
     bool[]? reeds;
     bool[] Reeds => reeds ??= LodBlockPolicy.ReedTable(api.World.Blocks);
+    byte[]? submergedSlabs;
+    byte[] SubmergedSlabs => submergedSlabs ??= LodBlockPolicy.SubmergedSlabTable(api.World.Blocks);
 
     /// <summary>
     /// Copy what the column's chiselled blocks are made of, on the thread creating the job

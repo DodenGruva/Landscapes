@@ -275,6 +275,9 @@ public class CaptureJob
     /// <summary>Block ids that are reeds (<see cref="LodBlockPolicy.ReedTable"/>), shared and read-only.</summary>
     public bool[]? Reeds;
 
+    /// <summary>Liquids and slabs by block id (<see cref="LodBlockPolicy.SubmergedSlabTable"/>), shared and read-only.</summary>
+    public byte[]? SubmergedSlabs;
+
     /// <summary>
     /// What the column's fruit tree foliage is showing, copied where the job was created
     /// (LodFruitTrees.Collect), by column-local index; null when it has none.
@@ -999,6 +1002,37 @@ public class LodWorker : IDisposable
                             ? foliage.Variant
                             : null;
 
+                    // A slab under water shares its cell with the water, and the read above
+                    // answers the water, so the sea floor lost its slabs. Where a run of liquid
+                    // ends, the solid half of its last cell is asked once: a slab there takes
+                    // the cell, drawn half a block tall like vanilla's (owner, 2026-12-03).
+                    // Only while liquid stays above it, in this run or the one resting on it
+                    // (flowing water splits a body into runs): a run holds one block per cell,
+                    // and the slab must not take a shallow shelf's only water.
+                    if (blockId != currentBlock && job.SubmergedSlabs is { } submerged
+                        && Has(submerged, currentBlock, LodBlockPolicy.LiquidBit)
+                        && (runTop > y + 2
+                            || (runs.Count > 0 && LodSection.RunYBottom(runs[^1]) == runTop
+                                && Has(submerged, LodSection.RunPaletteId(runs[^1]), LodBlockPolicy.LiquidBit)))
+                        && job.Chunks[(y + 1) / ChunkSize] is { Disposed: false } floorChunk)
+                    {
+                        int solid = floorChunk.UnpackAndReadBlock(
+                            (((y + 1) % ChunkSize) * ChunkSize + lz) * ChunkSize + lx,
+                            BlockLayersAccess.Solid);
+                        if (Has(submerged, solid, LodBlockPolicy.SubmergedHalfBit))
+                        {
+                            if (runTop > y + 2)
+                            {
+                                AddRun(runs, currentBlock, runTop, y + 2, col, currentChisel, currentVariant,
+                                    ref standInOriginals, ref runVariants);
+                            }
+                            currentBlock = solid;
+                            currentChisel = 0;
+                            currentVariant = null;
+                            runTop = y + 2;
+                        }
+                    }
+
                     if (blockId != currentBlock || !ReferenceEquals(variant, currentVariant))
                     {
                         if (currentBlock != 0)
@@ -1050,6 +1084,9 @@ public class LodWorker : IDisposable
             ChiselsWithoutMaterial = chiselsWithoutMaterial,
         };
     }
+
+    static bool Has(byte[] table, int blockId, byte bit) =>
+        blockId > 0 && blockId < table.Length && (table[blockId] & bit) != 0;
 
     static bool IsReed(CaptureJob job, int blockId) =>
         job.Reeds is { } reeds && blockId > 0 && blockId < reeds.Length && reeds[blockId];

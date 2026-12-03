@@ -16,8 +16,47 @@ public static class BandTextureVariationChecks
     public static void Run(Check c)
     {
         ShaderHashesMatchTheGame(c);
+        ShaderTilesMatchTheGame(c);
         RegistryWritesVariationRows(c);
         SandTurnsAreQuarterTurns(c);
+        TiledFacesMustAgree(c);
+    }
+
+    /// <summary>
+    /// A cube's six face entries are one tile set only when they agree in pictures, order, width
+    /// and turn: the selector reads width and turn from each face's own first tile, so the same
+    /// pictures laid at another width are another layout.
+    /// </summary>
+    static void TiledFacesMustAgree(Check c)
+    {
+        static BakedCompositeTexture[] Set(int width = 4, string turn = "")
+        {
+            var set = new BakedCompositeTexture[16];
+            for (int i = 0; i < set.Length; i++)
+                set[i] = new BakedCompositeTexture
+                {
+                    TextureSubId = 100 + i, TilesWidth = width,
+                    BakedName = new AssetLocation("game", "block/stone/sand/wavy/claystone" + (i + 1) + turn),
+                };
+            return set;
+        }
+        static BakedCompositeTexture[][] Faces(System.Func<int, BakedCompositeTexture[]?> face) =>
+            Enumerable.Range(0, 6).Select(i => face(i)!).ToArray();
+
+        BakedCompositeTexture[] one = Set();
+        c.True(VintageHorizonsModSystem.SharedTileSet(Faces(_ => one), out int w, out int t) == one && w == 4 && t == 0,
+            "six faces sharing one set are one set, four wide");
+        c.True(VintageHorizonsModSystem.SharedTileSet(Faces(i => i == 2 ? Set() : one), out _, out _) != null,
+            "faces with equal sets but their own arrays agree");
+        c.True(VintageHorizonsModSystem.SharedTileSet(Faces(i => i == 2 ? Set(width: 8) : one), out _, out _) == null,
+            "the same pictures at another width are refused");
+        c.True(VintageHorizonsModSystem.SharedTileSet(Faces(i => i == 1 ? Set(turn: "@90") : one), out _, out _) == null,
+            "and at another turn");
+        c.True(VintageHorizonsModSystem.SharedTileSet(Faces(i => i == 5 ? null : one), out _, out _) == null,
+            "a face without tiles is refused");
+        BakedCompositeTexture[] turned = Set(turn: "@180");
+        c.True(VintageHorizonsModSystem.SharedTileSet(Faces(_ => turned), out _, out int half) != null && half == 2,
+            "a set turned alike keeps its turn");
     }
 
     public static void RunWiring(Check c)
@@ -44,6 +83,24 @@ public static class BandTextureVariationChecks
         c.True(body.Contains("vhAcross = sectionLocal.xz;", StringComparison.Ordinal)
             && !body.Contains("? terrainPos.xz", StringComparison.Ordinal),
             "the band's tile coordinate is section-local, not the rounded world position");
+        string[] tileLines =
+        {
+            "if (side == 0) { a = p.x; b = p.z; c = p.y; }",
+            "else if (side == 1) { a = p.z; b = -p.x; c = p.y; }",
+            "else if (side == 2) { a = -p.x; b = p.z; c = p.y; }",
+            "else if (side == 3) { a = -p.z; b = -p.x; c = p.y; }",
+            "else if (side == 5) { c = -p.z; }",
+            "if (turn == 0) return vhModInt(-a + b, width) + width * vhModInt(-c, n);",
+            "if (turn == 1) return vhModInt(c + b, width) + width * vhModInt(a, n);",
+            "if (turn == 2) return vhModInt(a + b, width) + width * vhModInt(c, n);",
+            "return vhModInt(-c + b, width) + width * vhModInt(-a, n);",
+        };
+        c.True(tileLines.All(line => body.Contains(line, StringComparison.Ordinal)),
+            "the shader's tile selector is the transcription held to the game above");
+        c.True(body.Contains("uint vhPictures = vhRun > 0 ? uint(vhRun & 15) + 1u : 0u;", StringComparison.Ordinal),
+            "the shader reads a run's count less one");
+        c.True(body.Contains("(vhFlags & " + LodBlockTextureRegistry.FlagTiled + ") != 0", StringComparison.Ordinal),
+            "the shader asks the tiled flag");
         c.True(body.Contains("0.10 * (n - 0.5) * (1.0 - vhTextureShown)", StringComparison.Ordinal),
             "the stand-in noise gives way where the real texture shows");
     }
@@ -94,6 +151,59 @@ public static class BandTextureVariationChecks
         }
     }
 
+    static int ModInt(int k, int n)
+    {
+        int r = k % n;
+        return r < 0 ? r + n : r;
+    }
+
+    static int TileSelector(int side, int px, int py, int pz, int width, int count, int turn)
+    {
+        int n = count / width;
+        int a = px, b = py, c = pz;
+        if (side == 0) { a = px; b = pz; c = py; }
+        else if (side == 1) { a = pz; b = -px; c = py; }
+        else if (side == 2) { a = -px; b = pz; c = py; }
+        else if (side == 3) { a = -pz; b = -px; c = py; }
+        else if (side == 5) { c = -pz; }
+        if (turn == 0) return ModInt(-a + b, width) + width * ModInt(-c, n);
+        if (turn == 1) return ModInt(c + b, width) + width * ModInt(a, n);
+        if (turn == 2) return ModInt(a + b, width) + width * ModInt(c, n);
+        return ModInt(-c + b, width) + width * ModInt(-a, n);
+    }
+
+    /// <summary>
+    /// Wavy sea-floor sand is tiled: one picture cut into pieces and laid by position
+    /// (BakedCompositeTexture.GetTiledTexturesSelector). The shader's transcription, then
+    /// GameMath.Mod over the count as CubeTesselator takes it, is held to the game's own method on
+    /// every face side and texture turn, at positions near and far, negative included.
+    /// </summary>
+    static void ShaderTilesMatchTheGame(Check c)
+    {
+        var random = new Random(20261203);
+        int matched = 0, tried = 0;
+        foreach ((int width, int count) in new[] { (4, 16), (2, 4), (3, 9), (4, 8) })
+        {
+            foreach (int turn in new[] { 0, 1, 2, 3 })
+            {
+                var tiles = new BakedCompositeTexture[count];
+                string name = "block/stone/sand/wavy/claystone1" + (turn == 0 ? "" : "@" + turn * 90);
+                for (int i = 0; i < count; i++)
+                    tiles[i] = new BakedCompositeTexture { BakedName = new AssetLocation("game", name), TilesWidth = width };
+                for (int i = 0; i < 2000; i++)
+                {
+                    int x = random.Next(-3_000_000, 3_000_000), y = random.Next(-64, 1024), z = random.Next(-3_000_000, 3_000_000);
+                    int side = i % 6;
+                    int game = GameMath.Mod(BakedCompositeTexture.GetTiledTexturesSelector(tiles, side, x, y, z), count);
+                    int ours = ModInt(TileSelector(side, x, y, z, width, count, turn), count);
+                    tried++;
+                    if (game == ours) matched++;
+                }
+            }
+        }
+        c.Eq(tried, matched, "the shader's tile picked by position is the game's at every side, turn and position tried");
+    }
+
     static void ShaderHashesMatchTheGame(Check c)
     {
         var random = new Random(20261121);
@@ -123,6 +233,7 @@ public static class BandTextureVariationChecks
         };
         TextureAtlasPosition[] rock = { Rect(0.1f), Rect(0.2f), Rect(0.3f), Rect(0.4f) };
         TextureAtlasPosition[] mixedPages = { Rect(0.5f), Rect(0.6f, page: 1) };
+        TextureAtlasPosition[] ripple = Enumerable.Range(0, 16).Select(i => Rect(0.01f * i)).ToArray();
         var registry = new LodBlockTextureRegistry(block => block.BlockId switch
         {
             1 => new(rock[0], null, 0x00102030, 0x00102030, Variation: new(0, rock, rock, rock)),
@@ -130,6 +241,10 @@ public static class BandTextureVariationChecks
                 LodBlockTextureRegistry.FlagJsonTop | LodBlockTextureRegistry.FlagHashHeight,
                 Choices: 4, Quarters: new[] { 0, 1, 2, 3 })),
             3 => new(rock[0], null, 0x00102030, 0x00102030, Variation: new(0, mixedPages)),
+            6 => new(rock[0], null, 0x00102030, 0x00102030, Variation: new(0, rock,
+                new[] { Rect(0.7f), Rect(0.71f) }, new[] { Rect(0.8f), Rect(0.81f) })),
+            5 => new(rock[0], null, 0x00102030, 0x00102030, Variation: new(LodBlockTextureRegistry.FlagTiled,
+                ripple, ripple, ripple, TileWidth: 4, TileTurn: 1)),
             _ => new(rock[0], null, 0x00102030, 0x00102030),
         });
 
@@ -142,12 +257,16 @@ public static class BandTextureVariationChecks
         int sand = registry.SlotFor(new Block { BlockId = 2 }, 0x00AABBCC);
         int odd = registry.SlotFor(new Block { BlockId = 3 }, 0x00AABBCC);
         int plain = registry.SlotFor(new Block { BlockId = 4 }, 0x00AABBCC);
+        int faced = registry.SlotFor(new Block { BlockId = 6 }, 0x00AABBCC);
+        int wavy = registry.SlotFor(new Block { BlockId = 5 }, 0x00AABBCC);
         IReadOnlyList<float> t = registry.Table;
         IReadOnlyList<float> pool = registry.Pool;
 
-        c.Eq(0f * 16 + 4, t[stone * f + 41], "the top's four pictures start the pool");
-        c.Eq(4f * 16 + 4, t[stone * f + 42], "each wall axis takes a run of its own");
-        c.Eq(8f * 16 + 4, t[stone * f + 43], "and the other axis another");
+        c.Eq(0f * 16 + 3, t[stone * f + 41], "the top's four pictures start the pool (count less one)");
+        c.Eq(0f * 16 + 3, t[stone * f + 42], "walls wearing the top's pictures share its run");
+        c.Eq(0f * 16 + 3, t[stone * f + 43], "on both axes");
+        c.Eq(8f * 16 + 1, t[faced * f + 42], "a wall with pictures of its own takes its own run");
+        c.Eq(10f * 16 + 1, t[faced * f + 43], "and the other axis another");
         c.Eq(0.3f, pool[2 * 4], "the pool keeps the engine's order");
         c.Eq((float)(LodBlockTextureRegistry.FlagJsonTop | LodBlockTextureRegistry.FlagHashHeight),
             t[sand * f + 40], "a JSON cube carries its flags");
@@ -158,7 +277,12 @@ public static class BandTextureVariationChecks
         c.Eq(1, registry.AlternatesRefused, "and is counted");
         for (int i = 40; i < 48; i++)
             c.Eq(0f, t[plain * f + i], "a block that never varies leaves its variation rows empty");
-        c.Eq(12, registry.AlternatesAccepted, "only the accepted pictures fill the pool");
+        c.Eq(12f * 16 + 15, t[wavy * f + 41], "sixteen tiles fit one run");
+        c.Eq(t[wavy * f + 41], t[wavy * f + 42], "and every face of a tiled cube shares it");
+        c.Eq(t[wavy * f + 41], t[wavy * f + 43], "on both wall axes");
+        c.Eq((float)LodBlockTextureRegistry.FlagTiled, t[wavy * f + 40], "a tiled block carries the tiled flag");
+        c.Eq(4f * 4 + 1, t[wavy * f + 47], "and its tile width and the texture's turn");
+        c.Eq(28, registry.AlternatesAccepted, "only the accepted pictures fill the pool, shared runs once");
     }
 
     static void SandTurnsAreQuarterTurns(Check c)

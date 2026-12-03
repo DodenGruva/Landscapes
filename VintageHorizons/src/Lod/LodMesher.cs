@@ -622,17 +622,26 @@ public static class LodMesher
                     }
 
                     bool solidCoverOnly = !isTranslucent;
+                    // Water resting on a slab drawn half a block tall fills the slab's empty top
+                    // half, as vanilla's does, so its side walls reach down to the slab's top;
+                    // neighbours decide as ever which parts of that show (UnderWater).
+                    int sideBottom = yBottom;
+                    if (r + 1 < runs.Length && IsWaterRun(self, run) && UnderWater(self, runs, r + 1)
+                        && TopHalf(self, runs, r + 1, half, surfaceHalfOnly, cave, cx, cz) == yBottom - 1)
+                    {
+                        sideBottom = yBottom - 1;
+                    }
                     CollectSide(vf, job, self, cave, W, cx, cz, cx - 1, cz,
-                        yTop, yBottom, pid, isTranslucent, solidCoverOnly, half, surfaceHalfOnly,
+                        yTop, sideBottom, pid, isTranslucent, solidCoverOnly, half, surfaceHalfOnly,
                         cutoutsCover, waterSurface, seamFaces);
                     CollectSide(vf, job, self, cave, E, cx, cz, cx + 1, cz,
-                        yTop, yBottom, pid, isTranslucent, solidCoverOnly, half, surfaceHalfOnly,
+                        yTop, sideBottom, pid, isTranslucent, solidCoverOnly, half, surfaceHalfOnly,
                         cutoutsCover, waterSurface, seamFaces);
                     CollectSide(vf, job, self, cave, N, cx, cz, cx, cz - 1,
-                        yTop, yBottom, pid, isTranslucent, solidCoverOnly, half, surfaceHalfOnly,
+                        yTop, sideBottom, pid, isTranslucent, solidCoverOnly, half, surfaceHalfOnly,
                         cutoutsCover, waterSurface, seamFaces);
                     CollectSide(vf, job, self, cave, S, cx, cz, cx, cz + 1,
-                        yTop, yBottom, pid, isTranslucent, solidCoverOnly, half, surfaceHalfOnly,
+                        yTop, sideBottom, pid, isTranslucent, solidCoverOnly, half, surfaceHalfOnly,
                         cutoutsCover, waterSurface, seamFaces);
                     if (step == 1 && self.IsResinLog(pid)) AddResinMarkers(opaque, cx, cz, run);
                 }
@@ -1057,6 +1066,16 @@ public static class LodMesher
     static bool ShortInVanilla(LodCaveCull.Prepared cave, SectionSnapshot self, ulong run, int cx, int cz, int y) =>
         IsHalfRun(self, run) && !cave.Fills(cx, cz, y);
 
+    /// <summary>
+    /// A slab with water resting on it. Vanilla fills the slab's empty top half with the
+    /// water, so to a water wall beside it the slab and the water are one: no thin sheet of
+    /// water surface stands on the sea floor along each slab's edge.
+    /// </summary>
+    static bool UnderWater(SectionSnapshot s, Span<ulong> runs, int at) =>
+        at > 0 && LodBlockPolicy.IsTerrainHalf(s.PaletteFlags[LodSection.RunPaletteId(runs[at])])
+        && IsWaterRun(s, runs[at - 1])
+        && LodSection.RunYBottom(runs[at - 1]) == LodSection.RunYTop(runs[at]);
+
     static bool HoldsHalf(SectionSnapshot s, Span<ulong> runs)
     {
         foreach (ulong run in runs)
@@ -1252,6 +1271,10 @@ public static class LodMesher
             {
                 nTop = LodSection.RunYTop(neighborRuns[i]) * 2 - 1;
             }
+            if (isTranslucent && UnderWater(nb!, neighborRuns, i))
+            {
+                nTop = LodSection.RunYTop(neighborRuns[i]) * 2;
+            }
             int nBottom = BottomHalf(neighborRuns[i]);
             if (nTop <= yBottom) break;
             if (nBottom >= cur) continue;
@@ -1317,6 +1340,7 @@ public static class LodMesher
                 {
                     coverTop = IsHalfRun(neighbor, run)
                         && LodSection.RunYTop(run) == y + 1
+                        && !(isTranslucent && UnderWater(neighbor, neighborRuns, runAt))
                         && ((half && (!surfaceHalfOnly
                                 || IsSurfaceHalfRun(neighbor, neighborRuns, runAt)))
                             || seamPlane)
