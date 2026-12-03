@@ -393,6 +393,8 @@ public static class SlabField
         }
 
         public void Forget(long key) => loaded.Remove(key);
+        public int Count => loaded.Count;
+        public void Clear() => loaded.Clear();
     }
 
     internal static long[] KeysAtLevel(SqliteConnection conn, int level)

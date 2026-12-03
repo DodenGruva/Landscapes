@@ -10,6 +10,7 @@ layout(std430, binding = 0) readonly buffer VhPackedQuads { uint vhPackedWords[]
 
 uniform mat4 vhLightMatrix;
 uniform vec3 vhSunDir;
+#include lodsubblock.vsh
 
 void main()
 {
@@ -43,6 +44,8 @@ void main()
     float vhX1 = float((vhGeometry >> 7u) & 127u) * vhStep;
     float vhZ0 = float((vhGeometry >> 14u) & 127u) * vhStep;
     float vhZ1 = float((vhGeometry >> 21u) & 127u) * vhStep;
+    uint vhSubBlock = vhSubBlockProfile(vhFace, vhGeometry, vhHeights);
+    vhSubBlockInset(vhFace, vhSubBlock, vhX0, vhX1, vhY0, vhY1, vhZ0, vhZ1);
 
     vec3 pos;
     if (vhFace == 0u || vhFace >= 6u)

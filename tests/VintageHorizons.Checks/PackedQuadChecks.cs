@@ -118,11 +118,13 @@ public static class PackedQuadChecks
         foreach (LodPackedFace face in Enum.GetValues<LodPackedFace>())
         {
             var words = new uint[LodPackedQuadFormat.WordsPerQuad];
-            LodPackedQuadFormat.Encode(words, face, 1, 2, 3, 4, 5, 6, 0, 0, textureSlot: 1);
+            // A cap is flat; every other face spans 3..4.
+            float y1 = face is LodPackedFace.Top or LodPackedFace.Bottom ? 3 : 4;
+            LodPackedQuadFormat.Encode(words, face, 1, 2, 3, y1, 5, 6, 0, 0, textureSlot: 1);
             LodPackedQuadFormat.DecodeVertex(words, 0, 0, 1,
                 out float x, out float y, out float z, out _);
             var reference = new uint[LodPackedQuadFormat.WordsPerQuad];
-            LodPackedQuadFormat.Encode(reference, face, 1, 2, 3, 4, 5, 6, 0, 0);
+            LodPackedQuadFormat.Encode(reference, face, 1, 2, 3, y1, 5, 6, 0, 0);
             LodPackedQuadFormat.DecodeVertex(reference, 0, 0, 1,
                 out float rx, out float ry, out float rz, out _);
             c.Eq(rx, x, $"{face} X is unchanged by the textured flag");
@@ -321,7 +323,7 @@ public static class PackedQuadChecks
 
         // And the same value, through the encoder the shader actually decodes.
         var words = new uint[LodPackedQuadFormat.WordsPerQuad];
-        LodPackedQuadFormat.Encode(words, LodPackedFace.Top, 0, 1, 0, 1, 0, 1, stored, 0);
+        LodPackedQuadFormat.Encode(words, LodPackedFace.Top, 0, 1, 0, 0, 0, 1, stored, 0);
         c.Eq((uint)(red * 255f), words[2] & 0xFFu,
             "the packed word's low byte is the same channel the table calls red");
         c.Eq((uint)(green * 255f), (words[2] >> 8) & 0xFFu,
@@ -640,6 +642,13 @@ public static class PackedQuadChecks
         c.Throws<ArgumentException>(() => LodPackedQuadFormat.Encode(
             words, LodPackedFace.Top, 0, 1, 2, 1, 0, 1, 0, 0),
             "inverted height ranges are refused");
+        // Sol: a cap's y1 carries a sub-block's number, so a cap at two heights would be misread.
+        c.Throws<ArgumentException>(() => LodPackedQuadFormat.Encode(
+            words, LodPackedFace.Top, 0, 1, 0, 1, 0, 1, 0, 0),
+            "a top at two heights is refused");
+        c.Throws<ArgumentException>(() => LodPackedQuadFormat.Encode(
+            words, LodPackedFace.Bottom, 0, 1, 0, 1, 0, 1, 0, 0),
+            "and so is a bottom");
     }
 
     static void AssertMatchesExpanded(Check c, MeshResult mesh, int columnBlocks, string what)

@@ -88,6 +88,16 @@ internal static class LodPackedQuadFormat
     public const int LeafShadeShift = 20;
     public const int MaximumLeafShade = 15;
 
+    /// <summary>
+    /// A face drawn smaller than its cell (<see cref="LodSubBlockProfiles"/>, 0.5.4) carries its
+    /// box's number in a field the face never reads for position: a West face's x1 (it lies at x0),
+    /// an East face's x0, a North face's z1, a South face's z0, as 64 + the number (65..127, never a
+    /// coordinate, which stops at 64); a Top or Bottom face's y1 (it lies at y0, so the two are
+    /// equal on every other cap) as y0 XOR the number, which no height can be mistaken for (Sol).
+    /// Every record without one is exactly as before.
+    /// </summary>
+    const int ProfileFieldBase = MaximumGridCoordinate;
+
     /// <summary>True when this quad's word 2 is a block texture slot rather than a colour.</summary>
     public static bool IsTextured(uint geometry) => (geometry & TexturedFlag) != 0;
 
@@ -115,10 +125,11 @@ internal static class LodPackedQuadFormat
         int z1,
         int color,
         byte alpha,
-        int textureSlot = 0)
+        int textureSlot = 0,
+        int profile = 0)
     {
         Span<uint> words = stackalloc uint[WordsPerQuad];
-        Encode(words, face, x0, x1, y0, y1, z0, z1, color, alpha, textureSlot);
+        Encode(words, face, x0, x1, y0, y1, z0, z1, color, alpha, textureSlot, profile);
         destination.Add(words[0]);
         destination.Add(words[1]);
         destination.Add(words[2]);
@@ -135,7 +146,8 @@ internal static class LodPackedQuadFormat
         int z1,
         int color,
         byte alpha,
-        int textureSlot = 0)
+        int textureSlot = 0,
+        int profile = 0)
     {
         if (textureSlot < 0 || textureSlot > MaximumTextureSlot)
             throw new ArgumentOutOfRangeException(nameof(textureSlot));
@@ -149,6 +161,28 @@ internal static class LodPackedQuadFormat
         ushort qy0 = Quarter(y0, nameof(y0));
         ushort qy1 = Quarter(y1, nameof(y1));
         if (qy1 < qy0) throw new ArgumentException("packed quad has an inverted Y range");
+        // A cap is flat: its y1 is free to carry a sub-block number only because a cap's two
+        // heights are always one (Sol: unequal heights 0 and 4 would read as box 4).
+        if (face is LodPackedFace.Top or LodPackedFace.Bottom && qy0 != qy1)
+            throw new ArgumentException("a packed top or bottom must lie at one height");
+
+        if (profile != 0)
+        {
+            if (profile < 0 || profile >= LodSubBlockProfiles.Count)
+                throw new ArgumentOutOfRangeException(nameof(profile));
+            switch (face)
+            {
+                case LodPackedFace.West when x0 == x1: x1 = ProfileFieldBase + profile; break;
+                case LodPackedFace.East when x0 == x1: x0 = ProfileFieldBase + profile; break;
+                case LodPackedFace.North when z0 == z1: z1 = ProfileFieldBase + profile; break;
+                case LodPackedFace.South when z0 == z1: z0 = ProfileFieldBase + profile; break;
+                case LodPackedFace.Top or LodPackedFace.Bottom when qy0 == qy1:
+                    qy1 = (ushort)(qy0 ^ profile);
+                    break;
+                default:
+                    throw new ArgumentException($"a {face} face cannot carry a sub-block profile here", nameof(profile));
+            }
+        }
 
         destination[0] = (uint)x0 << X0Shift
             | (uint)x1 << X1Shift
@@ -196,13 +230,16 @@ internal static class LodPackedQuadFormat
         uint heights = source[offset + 1];
         color = source[offset + 2];
 
-        float x0 = Field(geometry, X0Shift) * columnBlocks;
-        float x1 = Field(geometry, X1Shift) * columnBlocks;
-        float z0 = Field(geometry, Z0Shift) * columnBlocks;
-        float z1 = Field(geometry, Z1Shift) * columnBlocks;
-        float y0 = (heights & 0xFFFFu) * 0.25f;
-        float y1 = (heights >> 16) * 0.25f;
         LodPackedFace face = (LodPackedFace)((geometry >> FaceShift) & 7u);
+        int profile = Profile(geometry, heights);
+        (int gx0, int gx1, int gz0, int gz1, uint qy0, uint qy1) = PlainFields(geometry, heights, profile);
+        float x0 = gx0 * columnBlocks;
+        float x1 = gx1 * columnBlocks;
+        float z0 = gz0 * columnBlocks;
+        float z1 = gz1 * columnBlocks;
+        float y0 = qy0 * 0.25f;
+        float y1 = qy1 * 0.25f;
+        if (profile != 0) Inset(face, LodSubBlockProfiles.Get(profile), ref x0, ref x1, ref y0, ref y1, ref z0, ref z1);
         int corner = emittedVertex switch { 0 => 0, 1 => 1, 2 => 2, 3 => 0, 4 => 2, _ => 3 };
 
         (x, y, z) = face switch
@@ -249,6 +286,76 @@ internal static class LodPackedQuadFormat
             },
             _ => throw new InvalidOperationException("packed quad has an unknown face"),
         };
+    }
+
+    /// <summary>The sub-block box number a face carries, or 0 (<see cref="ProfileFieldBase"/>).</summary>
+    public static int Profile(uint geometry, uint heights)
+    {
+        int field = (LodPackedFace)((geometry >> FaceShift) & 7u) switch
+        {
+            LodPackedFace.West => Field(geometry, X1Shift),
+            LodPackedFace.East => Field(geometry, X0Shift),
+            LodPackedFace.North => Field(geometry, Z1Shift),
+            LodPackedFace.South => Field(geometry, Z0Shift),
+            LodPackedFace.Top or LodPackedFace.Bottom =>
+                ProfileFieldBase + (int)((heights ^ (heights >> 16)) & 0xFFFFu),
+            _ => 0,
+        };
+        return field > ProfileFieldBase && field - ProfileFieldBase < LodSubBlockProfiles.Count
+            ? field - ProfileFieldBase : 0;
+    }
+
+    /// <summary>The record's coordinates with any profile tag replaced by the value it stands in for.</summary>
+    public static (int X0, int X1, int Z0, int Z1, uint Y0, uint Y1) PlainFields(
+        uint geometry, uint heights, int profile)
+    {
+        int x0 = Field(geometry, X0Shift), x1 = Field(geometry, X1Shift);
+        int z0 = Field(geometry, Z0Shift), z1 = Field(geometry, Z1Shift);
+        uint y0 = heights & 0xFFFFu, y1 = heights >> 16;
+        if (profile != 0)
+        {
+            switch ((LodPackedFace)((geometry >> FaceShift) & 7u))
+            {
+                case LodPackedFace.West: x1 = x0; break;
+                case LodPackedFace.East: x0 = x1; break;
+                case LodPackedFace.North: z1 = z0; break;
+                case LodPackedFace.South: z0 = z1; break;
+                default: y1 = y0; break;
+            }
+        }
+        return (x0, x1, z0, z1, y0, y1);
+    }
+
+    /// <summary>
+    /// Moves a whole-cell face in to its box, as <c>vhSubBlockInset</c> in
+    /// <c>shaderincludes/lodsubblock.vsh</c> does on the GPU: X and Z ends by the box's margins (a
+    /// merged span only ever runs along an axis the box fills); Y the same way when the box fills Y,
+    /// otherwise clamped inside the face's own cell, since a wall the mesher cut short beside a slab
+    /// starts part-way up it.
+    /// </summary>
+    public static void Inset(LodPackedFace face, LodSubBlockProfiles.Box box,
+        ref float x0, ref float x1, ref float y0, ref float y1, ref float z0, ref float z1)
+    {
+        x0 += box.MinX / 16f;
+        x1 -= (16 - box.MaxX) / 16f;
+        z0 += box.MinZ / 16f;
+        z1 -= (16 - box.MaxZ) / 16f;
+        if (face == LodPackedFace.Top)
+        {
+            y0 -= (16 - box.MaxY) / 16f;
+            y1 = y0;
+        }
+        else if (face == LodPackedFace.Bottom)
+        {
+            y0 += box.MinY / 16f;
+            y1 = y0;
+        }
+        else if (!box.FullY)
+        {
+            float cell = MathF.Floor(y0);
+            y0 = Math.Max(y0, cell + box.MinY / 16f);
+            y1 = Math.Max(y0, Math.Min(y1, cell + box.MaxY / 16f));
+        }
     }
 
     public static LodPackedFace FaceOf(ReadOnlySpan<uint> source, int quad) =>

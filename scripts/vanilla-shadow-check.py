@@ -192,7 +192,10 @@ try:
     # 1. Compile and link every real patched vanilla world shader in SHADOWQUALITY 2, 1, 0 and SSBO modes,
     # plus our packed 3D LOD shadow map shader (lodshadowmap.vsh/.fsh).
     mod_shaders = repo / "VintageHorizons/assets/dodenslandscapes/shaders"
-    gl.program((mod_shaders / "lodshadowmap.vsh").read_text(encoding="utf-8"),
+    # Our shadow vertex shader includes lodsubblock.vsh (sub-blocks, 0.5.4); the engine expands
+    # includes from our own shaderincludes as it does the game's.
+    mod_includes = load_includes(repo / "VintageHorizons/assets/dodenslandscapes")
+    gl.program(expand_includes((mod_shaders / "lodshadowmap.vsh").read_text(encoding="utf-8"), mod_includes),
                (mod_shaders / "lodshadowmap.fsh").read_text(encoding="utf-8"))
     compiled = 1
     for name in targets:

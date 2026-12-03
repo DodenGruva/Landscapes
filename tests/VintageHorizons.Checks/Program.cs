@@ -42,6 +42,7 @@ public static class Program
         ("pure", "hitch recorder", HitchRecorderChecks.Run),
         ("pure", "chunk thread rest", ChunkThreadRestChecks.Run),
         ("pure", "shader table room", ShaderTableChecks.Run),
+        ("pure", "sub-blocks", SubBlockChecks.Run),
         ("pure", "engine map gate", EngineMapGateChecks.Run),
         ("pure", "far clouds", FarCloudsChecks.Run),
         ("pure", "far climate", FarClimateChecks.Run),
@@ -149,6 +150,12 @@ public static class Program
         if (string.Equals(only, "slabfield", StringComparison.OrdinalIgnoreCase))
         {
             return SlabField.Run(args);
+        }
+
+        // And again: it prices sub-blocks (LodSubBlockProfiles) against whole cells.
+        if (string.Equals(only, "subblockfield", StringComparison.OrdinalIgnoreCase))
+        {
+            return SubBlockField.Run(args);
         }
 
         // And again: it prices the glacier seam faces (LodMesher.SeeThroughAtSeam).

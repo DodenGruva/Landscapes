@@ -85,6 +85,16 @@ public class SectionSnapshot
 
     public int WetWater(int pid) => (uint)pid < (uint)PaletteWetWater.Length ? PaletteWetWater[pid] : -1;
 
+    /// <summary>
+    /// Each palette entry's sub-block boxes (<see cref="LodSubBlockProfiles.Pack"/>): the box or two
+    /// a level-0 cell of it draws instead of a whole cube, and whether coarser levels leave it out.
+    /// Empty where the section holds none. Neighbours carry it too: a sub-block covers nothing.
+    /// Read through <see cref="SubBlock"/>.
+    /// </summary>
+    public ushort[] PaletteSubBlock = Array.Empty<ushort>();
+
+    public ushort SubBlock(int pid) => (uint)pid < (uint)PaletteSubBlock.Length ? PaletteSubBlock[pid] : (ushort)0;
+
     /// <summary>The colour a wall of this palette entry draws at, along X or along Z.</summary>
     public int WallColor(int pid, bool xWall)
     {
@@ -103,7 +113,8 @@ public class SectionSnapshot
         SnowStateObservedBits.LongLength, SnowCoveredBits.LongLength,
         PaletteColors.LongLength + PaletteWallXColors.LongLength + PaletteWallZColors.LongLength,
         PaletteFlags.LongLength + PaletteCrossedShapes.LongLength + PaletteCanopy.LongLength
-            + PaletteSeeThroughInVanilla.LongLength + 2L * PaletteWetWater.LongLength,
+            + PaletteSeeThroughInVanilla.LongLength + 2L * PaletteWetWater.LongLength
+            + 2L * PaletteSubBlock.LongLength,
         PaletteTintSlots.LongLength, PaletteTextureSlots.LongLength);
 
     public Span<ulong> ColumnRuns(int col) =>
@@ -144,12 +155,16 @@ public class SectionSnapshot
     /// The world's wet-slab liquids (<see cref="LodWetSlab.LiquidIds"/>), or null to draw every wet
     /// slab dry. Neighbours need it too.
     /// </param>
+    /// <param name="subBlocks">
+    /// A block id's sub-block boxes (<see cref="LodBlockPolicy.SubBlockTable"/>), or null to draw
+    /// every block whole. Neighbours need it too.
+    /// </param>
     public static SectionSnapshot Of(LodSection s, bool includeTextureSlots = true,
         System.Func<int, (int X, int Z)>? wallColors = null,
         System.Func<int, byte>? crossedShapes = null, bool[]? leafPlanes = null,
         bool[]? canopyWood = null, bool[]? resinLogs = null, bool[]? bushSheets = null,
         bool[]? nonTerrainShadow = null, bool[]? seeThroughInVanilla = null,
-        IReadOnlyDictionary<string, int>? wetLiquids = null)
+        IReadOnlyDictionary<string, int>? wetLiquids = null, ushort[]? subBlocks = null)
     {
         var colors = new int[s.Palette.Count];
         var flags = new byte[s.Palette.Count];
@@ -165,9 +180,17 @@ public class SectionSnapshot
             : Array.Empty<byte>();
         bool[] seeThrough = Array.Empty<bool>();
         short[] wetWater = Array.Empty<short>();
+        ushort[] subBlock = Array.Empty<ushort>();
         for (int i = 0; i < s.Palette.Count; i++)
         {
             colors[i] = s.Palette[i].Color;
+            if (subBlocks != null && (uint)s.Palette[i].BlockId < (uint)subBlocks.Length
+                && subBlocks[s.Palette[i].BlockId] != 0)
+            {
+                // Most sections hold none, so the array exists only where one does.
+                if (subBlock.Length == 0) subBlock = new ushort[s.Palette.Count];
+                subBlock[i] = subBlocks[s.Palette[i].BlockId];
+            }
             if (LodWetSlab.IsWet(s.Palette[i].Variant))
             {
                 // Most sections hold no shore, so the array exists only where one does.
@@ -245,6 +268,7 @@ public class SectionSnapshot
             PaletteCanopy = canopy,
             PaletteSeeThroughInVanilla = seeThrough,
             PaletteWetWater = wetWater,
+            PaletteSubBlock = subBlock,
         };
     }
 

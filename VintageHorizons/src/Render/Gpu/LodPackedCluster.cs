@@ -86,7 +86,8 @@ internal sealed class LodPackedClusterBuilder
         int columnBlocks,
         int color,
         byte alpha,
-        int textureSlot = 0)
+        int textureSlot = 0,
+        int profile = 0)
     {
         if (columnBlocks <= 0) throw new ArgumentOutOfRangeException(nameof(columnBlocks));
         if (x0 < 0 || x1 < x0 || x1 > LodSection.GridSize
@@ -116,10 +117,25 @@ internal sealed class LodPackedClusterBuilder
                 LodPackedQuadFormat.Append(
                     cells[cell], face,
                     splitX0, splitX1, y0, y1, splitZ0, splitZ1,
-                    color, alpha, textureSlot);
-                bounds[cell].Include(
-                    splitX0 * columnBlocks, y0, splitZ0 * columnBlocks,
-                    splitX1 * columnBlocks, y1, splitZ1 * columnBlocks);
+                    color, alpha, textureSlot, profile);
+                // A sub-block face is drawn moved in toward its own cell (LodSubBlockProfiles), so
+                // the bounds take in the cell it moves into, never the plane alone.
+                float minX = splitX0 * columnBlocks, maxX = splitX1 * columnBlocks;
+                float minZ = splitZ0 * columnBlocks, maxZ = splitZ1 * columnBlocks;
+                float minY = y0, maxY = y1;
+                if (profile != 0)
+                {
+                    switch (face)
+                    {
+                        case LodPackedFace.West: maxX = minX + columnBlocks; break;
+                        case LodPackedFace.East: minX = maxX - columnBlocks; break;
+                        case LodPackedFace.North: maxZ = minZ + columnBlocks; break;
+                        case LodPackedFace.South: minZ = maxZ - columnBlocks; break;
+                        case LodPackedFace.Top: minY = y0 - 1f; break;
+                        case LodPackedFace.Bottom: maxY = y0 + 1f; break;
+                    }
+                }
+                bounds[cell].Include(minX, minY, minZ, maxX, maxY, maxZ);
             }
         }
     }

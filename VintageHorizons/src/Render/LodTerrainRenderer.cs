@@ -714,6 +714,7 @@ public partial class LodTerrainRenderer : IRenderer
 
     bool[]? leafTable;
     bool[]? fruitWoodTable;
+    ushort[]? subBlockTable;
     bool[]? resinTable;
     bool[]? bushTable;
     bool[]? nonTerrainShadowTable;
@@ -1119,6 +1120,13 @@ public partial class LodTerrainRenderer : IRenderer
     public bool CutoutBlocksCover { get; set; }
 
     /// <summary>
+    /// Level 0 draws fruit trunks, boulders, palisades and ruin slabs at their own size
+    /// (LodSubBlockProfiles, 0.5.4). On by default; `.dlsubblocks off` draws them whole, exactly as
+    /// before, for a side-by-side look and the vertex total.
+    /// </summary>
+    public bool SubBlocksEnabled { get; set; } = true;
+
+    /// <summary>
     /// Darken submerged ground and deep water by the water standing above it. Changing it
     /// re-meshes every resident section. See `.dlwater depth`.
     ///
@@ -1465,11 +1473,13 @@ public partial class LodTerrainRenderer : IRenderer
     /// Rebuild every resident mesh. Cave culling decides what geometry EXISTS rather than
     /// what is drawn, so flipping it changes nothing until the meshes are made again - and
     /// a switch whose effect only arrives on the next relog cannot be A/B'd by a person.
+    /// A section whose first mesh is still being built is marked too, so the revision check
+    /// throws that result away rather than publishing it under the old setting (Sol).
     /// </summary>
     public int RemeshAll()
     {
         int queued = 0;
-        foreach (long key in opaqueSections.Concat(waterMeshes.Keys).Distinct().ToArray())
+        foreach (long key in opaqueSections.Concat(waterMeshes.Keys).Concat(meshJobInFlight).Distinct().ToArray())
         {
             world.RenderDirty.Add(key);
             queued++;
@@ -3494,6 +3504,9 @@ public partial class LodTerrainRenderer : IRenderer
             ? leafTable ??= LodBlockPolicy.LeafTable(capi.World.Blocks)
             : null;
         fruitWoodTable ??= LodBlockPolicy.FruitWoodTable(capi.World.Blocks);
+        ushort[]? subBlocks = SubBlocksEnabled
+            ? subBlockTable ??= LodBlockPolicy.SubBlockTable(capi.World.Blocks)
+            : null;
         bool[]? resinLogs = ForageMarkersEnabled
             ? resinTable ??= LodBlockPolicy.ResinTable(capi.World.Blocks)
             : null;
@@ -3615,6 +3628,8 @@ public partial class LodTerrainRenderer : IRenderer
             bool[]? leafPlanesHere = LodWorld.KeyLevel(best) == 0 ? leafPlanes : null;
             bool[]? bushSheetsHere = LodWorld.KeyLevel(best) == 0 ? bushSheets : null;
             bool[]? seeThroughGlacier = seeThroughHere ? seeThroughGlacierTable : null;
+            // Level 0 only, on itself and its sides: coarser levels draw these blocks whole.
+            ushort[]? subBlocksHere = LodWorld.KeyLevel(best) == 0 ? subBlocks : null;
             long contentRevision = world.ContentRevision(best);
             long renderRevision = world.RenderDirty.Revision(best);
             for (int d = 0; d < neighborSections.Length; d++)
@@ -3623,14 +3638,15 @@ public partial class LodTerrainRenderer : IRenderer
                 if (neighborSections[d] != null)
                     neighbors[d] = SectionSnapshot.Of(neighborSections[d]!, includeTextureSlots,
                         leafPlanes: leafPlanesHere, canopyWood: fruitWoodTable, bushSheets: bushSheetsHere,
-                        seeThroughInVanilla: d < 4 ? seeThroughGlacier : null, wetLiquids: wetLiquidTable);
+                        seeThroughInVanilla: d < 4 ? seeThroughGlacier : null, wetLiquids: wetLiquidTable,
+                        subBlocks: d < 4 ? subBlocksHere : null);
             }
 
             SectionSnapshot self = SectionSnapshot.Of(
                 section, includeTextureSlots, wallColors, crossedShapeOf, leafPlanesHere, fruitWoodTable,
                 LodWorld.KeyLevel(best) == 0 ? resinLogs : null, bushSheetsHere,
                 LodWorld.KeyLevel(best) <= LodShadowHeightField.Coarse.MaxLevel ? nonTerrainShadowTable : null,
-                seeThroughGlacier, wetLiquidTable);
+                seeThroughGlacier, wetLiquidTable, subBlocksHere);
             if (DistantLightsEnabled)
                 blockLightTiles.Set(best, section.BlockLight, capi.World.BlockLightLevels);
 

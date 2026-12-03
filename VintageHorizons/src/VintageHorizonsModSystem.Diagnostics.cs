@@ -149,6 +149,7 @@ public partial class VintageHorizonsModSystem
         Entry(lines, ".dlnear", Number(renderer.NearSuppressionBlocks, "0") + " blocks");
         Entry(lines, ".dlslabs", HalfBlockMode(renderer));
         Entry(lines, ".dlcutout", renderer.CutoutBlocksCover);
+        Entry(lines, ".dlsubblocks", renderer.SubBlocksEnabled);
 
         Heading(lines, ".VHBAND");
         Entry(lines, ".dlband", renderer.BandEnabled);

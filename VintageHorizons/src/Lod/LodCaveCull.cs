@@ -969,6 +969,7 @@ public static class LodCaveCull
             PaletteCanopy = self.PaletteCanopy,
             PaletteSeeThroughInVanilla = self.PaletteSeeThroughInVanilla,
             PaletteWetWater = self.PaletteWetWater,
+            PaletteSubBlock = self.PaletteSubBlock,
         };
     }
 

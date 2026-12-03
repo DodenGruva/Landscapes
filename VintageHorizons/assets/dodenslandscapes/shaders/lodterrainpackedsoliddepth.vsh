@@ -31,6 +31,7 @@ const int TINT_SLOTS = 64;
 
 #include vertexflagbits.ash
 #include vertexwarp.vsh
+#include lodsubblock.vsh
 
 void main()
 {
@@ -48,6 +49,8 @@ void main()
     uint vhFace = (vhGeometry >> 28u) & 7u;
     float vhY0 = float(vhHeights & 65535u) * 0.25;
     float vhY1 = float(vhHeights >> 16u) * 0.25;
+    uint vhSubBlock = vhSubBlockProfile(vhFace, vhGeometry, vhHeights);
+    vhSubBlockInset(vhFace, vhSubBlock, vhX0, vhX1, vhY0, vhY1, vhZ0, vhZ1);
 
     float vhSinkY = int(vhColor >> 24u) / TINT_SLOTS != 1 ? bandSinkBlocks : 0.0;
     float vhPlaneY = vhRecordOrigin.y + vhY0 - vhSinkY;

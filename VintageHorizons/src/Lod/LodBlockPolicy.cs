@@ -340,6 +340,89 @@ public static class LodBlockPolicy
     }
 
     /// <summary>
+    /// Each block id's sub-block boxes (<see cref="LodSubBlockProfiles"/>), 0 for a block drawn whole.
+    /// </summary>
+    public static ushort[] SubBlockTable(IList<Block> blocks)
+    {
+        var table = new ushort[blocks.Count];
+        for (int id = 0; id < table.Length; id++)
+            table[id] = blocks[id] is { } block ? SubBlockOf(block) : (ushort)0;
+        return table;
+    }
+
+    /// <summary>
+    /// The box or two a level-0 cell of this block draws instead of a whole cube, 0 for none
+    /// (0.5.4). Only blocks visibly smaller than their cell whose shape is worth a pixel at cached
+    /// distances:
+    /// <list type="bullet">
+    /// <item>a fruit tree's wood, every cell of it, as its 6/16 stem: the slim trunk is how the eye
+    /// knows a fruit tree. Horizontal branches look the same in the palette (their direction is in
+    /// the block entity) and sit inside the canopy.</item>
+    /// <item>a loose boulder, as a low box.</item>
+    /// <item>a palisade, as stakes along the edge its collision box takes, a post at a corner, or for
+    /// an outside corner both edges.</item>
+    /// <item>any block whose one collision box is the top half or a side half of its cell: the slabs
+    /// in ruin walls. Bottom slabs keep their own rule (<see cref="LodPaletteEntry.FlagHalf"/>).</item>
+    /// </list>
+    /// Level 0 only; coarser levels draw them whole, as before.
+    /// </summary>
+    public static ushort SubBlockOf(Block block)
+    {
+        if (block is BlockFruitTreeBranch) return LodSubBlockProfiles.Pack(LodSubBlockProfiles.FruitPole);
+        string? path = block.Code?.Path;
+        if (path?.StartsWith("looseboulders-", StringComparison.Ordinal) == true)
+            return LodSubBlockProfiles.Pack(LodSubBlockProfiles.Boulder);
+
+        Cuboidf[]? boxes = block.CollisionBoxes;
+        if (boxes == null || boxes.Length == 0) boxes = block.SelectionBoxes;
+        if (boxes == null || boxes.Length == 0) return 0;
+
+        if (path?.StartsWith("palisadewall-", StringComparison.Ordinal) == true)
+        {
+            // The top row's stakes stand about half a block, carved tips above (Sol: 10/16); the
+            // collision box is the whole cell.
+            bool halfTop = path.Contains("-halftop-", StringComparison.Ordinal);
+            int first = 0, second = 0;
+            foreach (Cuboidf box in boxes)
+            {
+                int profile = LodSubBlockProfiles.Find(Sixteenths(box));
+                if (profile is < LodSubBlockProfiles.StripWest or > LodSubBlockProfiles.LegEastFromSouth) profile = 0;
+                if (profile != 0 && halfTop) profile += LodSubBlockProfiles.HalfTopOffset;
+                if (profile == 0 || profile == first || profile == second) continue;
+                if (first == 0) first = profile;
+                else if (second == 0) second = profile;
+            }
+            return first == 0 ? (ushort)0 : LodSubBlockProfiles.Pack(first, second);
+        }
+
+        // The slabs ruins are built of, in the top half or against a side (Sol: these families only
+        // for now). Bottom slabs keep their own rule (FlagHalf).
+        if (boxes.Length != 1 || !SubBlockSlabFamilies.Any(prefix => path?.StartsWith(prefix, StringComparison.Ordinal) == true))
+            return 0;
+        // An ordinary opaque cube by every other rule: not liquid, a plant, ice drawn see-through,
+        // a bottom slab or anything else with a rule of its own.
+        const byte OwnRules = LodPaletteEntry.FlagWater | LodPaletteEntry.FlagHalf | LodPaletteEntry.FlagCutout
+            | LodPaletteEntry.FlagSkip | LodPaletteEntry.FlagThin | LodPaletteEntry.FlagSnowLayer
+            | LodPaletteEntry.FlagCrossed;
+        if ((FlagsFor(block) & OwnRules) != 0 || block.BlockMaterial == EnumBlockMaterial.Leaves) return 0;
+        int slab = LodSubBlockProfiles.Find(Sixteenths(boxes[0]));
+        return slab is >= LodSubBlockProfiles.UpperSlab and <= LodSubBlockProfiles.SlabSouth
+            ? LodSubBlockProfiles.Pack(slab)
+            : (ushort)0;
+    }
+
+    static readonly string[] SubBlockSlabFamilies =
+        { "cobblestoneslab-", "plankslab-", "stonebrickslab-", "brickslabs-" };
+
+    /// <summary>A collision box rounded to sixteenths of its cell and clamped inside it.</summary>
+    static LodSubBlockProfiles.Box Sixteenths(Cuboidf box)
+    {
+        static byte S(float v) => (byte)Math.Clamp((int)MathF.Round(v * 16f), 0, 16);
+        return new(S(Math.Min(box.X1, box.X2)), S(Math.Min(box.Y1, box.Y2)), S(Math.Min(box.Z1, box.Z2)),
+            S(Math.Max(box.X1, box.X2)), S(Math.Max(box.Y1, box.Y2)), S(Math.Max(box.Z1, box.Z2)));
+    }
+
+    /// <summary>
     /// Blocks excluded from the coarse bare-earth terrain shadow height field: foliage, plants,
     /// snow layers, fire/meta, fruit tree branches, and naturally grown tree trunks (via the
     /// engine's <c>treeFellingGroupCode</c> attribute, with code-prefix fallbacks). Trees and

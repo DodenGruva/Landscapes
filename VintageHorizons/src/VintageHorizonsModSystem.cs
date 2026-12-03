@@ -6542,6 +6542,32 @@ public partial class VintageHorizonsModSystem : ModSystem
                     + ".dlcutout again for the vertex total.");
             });
 
+        // Sub-blocks (0.5.4): an A/B for the look and the vertex total, like .dlcutout.
+        capi.ChatCommands.Create("dlsubblocks")
+            .WithDescription("Draw fruit trunks, boulders, palisades and ruin slabs at their own size in "
+                + "distant terrain (on, the default), or as whole blocks as before (off). Changing it "
+                + "rebuilds distant terrain.")
+            .WithArgs(capi.ChatCommands.Parsers.OptionalBool("on"))
+            .HandleWith(args =>
+            {
+                if (renderer == null)
+                    return TextCommandResult.Success("[Landscapes] the distant-terrain renderer did not start; the client log says why.");
+
+                if (args.Parsers[0].IsMissing)
+                    return TextCommandResult.Success(
+                        $"[Landscapes] smaller-than-a-block shapes: {(renderer.SubBlocksEnabled ? "on" : "off - drawn as whole blocks")} "
+                        + $"| live geometry {renderer.LiveOpaqueVertices:n0} opaque vertices over "
+                        + $"{renderer.MeshCount} meshes. Read the vertex total on each setting after the "
+                        + "rebuild settles to see the cost.");
+
+                renderer.SubBlocksEnabled = (bool)args[0];
+                int queued = renderer.RemeshAll();
+                return TextCommandResult.Success(
+                    $"[Landscapes] smaller-than-a-block shapes: {(renderer.SubBlocksEnabled ? "on" : "off - drawn as whole blocks")}. "
+                    + $"Rebuilding {queued} distant sections - give it a few seconds, then read "
+                    + ".dlsubblocks again for the vertex total.");
+            });
+
         // The live toggle the aggregate bound was funded with. Unlike the retired staging
         // switches this selects nothing half-built: both sides are shipping renderers, and
         // the whole point of the item is a comparison somebody has to be able to make from

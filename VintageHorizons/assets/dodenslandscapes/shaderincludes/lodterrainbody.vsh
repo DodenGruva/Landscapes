@@ -1,4 +1,5 @@
 #include lodvertexinputs.vsh
+#include lodsubblock.vsh
 void main()
 {
 #ifdef VH_PACKED
@@ -20,6 +21,8 @@ void main()
 #endif
     float vhY0 = float(vhHeights & 65535u) * 0.25;
     float vhY1 = float(vhHeights >> 16u) * 0.25;
+    uint vhSubBlock = vhSubBlockProfile(vhFace, vhGeometry, vhHeights);
+    vhSubBlockInset(vhFace, vhSubBlock, vhX0, vhX1, vhY0, vhY1, vhZ0, vhZ1);
 
     // vhRecordOrigin is camera-relative. Bottom/Top normals point toward -Y/+Y; West/North
     // normals point toward negative X/Z; East/South normals point positive. A camera on the

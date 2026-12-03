@@ -206,10 +206,11 @@ public static class LodMesher
     /// </summary>
     readonly record struct HFace(short Cx, short Cz, short Y, short Pid, bool Bottom,
         bool Water, bool Thin, bool SnowCovered, short YBottom, short Submerged, short SeamCell,
-        bool LeafTop = false);
+        bool LeafTop = false, byte Profile = 0);
 
     /// <summary>One exposed wall segment on a column edge. YTop and YBottom are half blocks.</summary>
-    readonly record struct VFace(byte Dir, short Fixed, short Along, short YTop, short YBottom, short Pid, bool Water, short Submerged);
+    readonly record struct VFace(byte Dir, short Fixed, short Along, short YTop, short YBottom, short Pid, bool Water,
+        short Submerged, byte Profile = 0);
 
     /// <summary>A pass's finished output: rented when the result is pooled, exact otherwise.</summary>
     static T[] Output<T>(List<T> list, bool pooled) =>
@@ -274,6 +275,8 @@ public static class LodMesher
     /// </param>
     public static MeshResult BuildMesh(MeshJob job, bool pooledOutput = false)
     {
+        // Every job works its sub-block columns out afresh (HoldsSubBlock).
+        subBlockColumnsOf = null;
         // Where this level draws no half blocks, a slab at the waterline is its water, whole, as
         // the cache held it before 0.5.4-dev.26: drawn whole it would stand the shore ring as dry
         // ground at the water's height. Neighbours too, since they answer what covers what.
@@ -437,6 +440,9 @@ public static class LodMesher
                         ulong run = runs[r];
                         if (IsSnowLayerRun(self, run)) continue;
                         if (IsThinRun(self, run) && !IsLeafPlaneRun(self, run)) continue;
+                        // A trunk, a boulder or a row of stakes fills a sliver of its column; the
+                        // ground under it is the top. A slab in the top half is a whole top.
+                        if (IsSubBlockRun(self, run) && !SubBlockFullTop(self, run)) continue;
                         // A slab at the waterline stands as high as its water, as it did when the
                         // cache held it as water.
                         int wetTop = WetTop(self, runs, r, half, surfaceHalfOnly, cave, cx, cz);
@@ -469,6 +475,19 @@ public static class LodMesher
                     bool isTranslucent = IsTranslucent(self.PaletteFlags[pid]);
 
                     bool isThin = (self.PaletteFlags[pid] & LodPaletteEntry.FlagThin) != 0;
+
+                    // Smaller than its cell in the game: drawn as its own box, covering only what
+                    // that box touches (LodSubBlockProfiles). A fruit tree's wood is its slim trunk
+                    // only from the ground up; the rest of it draws as before (Sol: the same block
+                    // is also a sideways branch).
+                    if (step == 1 && self.SubBlock(pid) != 0
+                        && (LodSubBlockProfiles.First(self.SubBlock(pid)) != LodSubBlockProfiles.FruitPole
+                            || StandsOnGround(self, runs, r, half, surfaceHalfOnly, cave, cx, cz)))
+                    {
+                        CollectSubBlock(job, self, cave, hf, vf, opaqueTopColumns, runs, r, cx, cz, half,
+                            surfaceHalfOnly, cutoutsCover, waterSurface, seamFaces, r == snowSurfaceRun);
+                        continue;
+                    }
 
                     if (self.IsBushSheet(pid))
                     {
@@ -546,6 +565,9 @@ public static class LodMesher
                         && !IsThinRun(self, runs[r - 1])
                         && !IsSnowLayerRun(self, runs[r - 1])
                         && !IsCutoutRun(self, runs[r - 1], cutoutsCover)
+                        && (!IsSubBlockRun(self, runs[r - 1])
+                            || SubBlockCapCovers(self, cave, runs[r - 1], cx, cz, yTop / 2, fromAbove: true,
+                                seamFaces, 0, 16, 0, 16))
                         && IsTranslucentRun(self, runs[r - 1]) == isTranslucent;
                     // Water under a slab at the waterline meets that slab's own water: no surface
                     // between them (LodWetSlab).
@@ -603,6 +625,9 @@ public static class LodMesher
                         && !IsThinRun(self, runs[r + 1])
                         && !IsSnowLayerRun(self, runs[r + 1])
                         && !IsCutoutRun(self, runs[r + 1], cutoutsCover)
+                        && (!IsSubBlockRun(self, runs[r + 1])
+                            || SubBlockCapCovers(self, cave, runs[r + 1], cx, cz, yBottom / 2 - 1, fromAbove: false,
+                                seamFaces, 0, 16, 0, 16))
                         && IsTranslucentRun(self, runs[r + 1]) == isTranslucent
                         && !(seamFaces && !isTranslucent && OnSeamPlaneHalf(yBottom)
                             && (SeeThroughCell(cave, self, runs[r + 1], cx, cz, yBottom / 2 - 1)
@@ -691,6 +716,7 @@ public static class LodMesher
                             && !IsThinRun(self, runs[r - 1])
                             && !IsSnowLayerRun(self, runs[r - 1])
                             && !IsCutoutRun(self, runs[r - 1], cutoutsCover)
+                            && !IsSubBlockRun(self, runs[r - 1])
                             && IsTranslucentRun(self, runs[r - 1]);
                         if (!wetTopCovered)
                         {
@@ -848,6 +874,8 @@ public static class LodMesher
             if (c != 0) return c;
             c = a.LeafTop.CompareTo(b.LeafTop);
             if (c != 0) return c;
+            c = a.Profile.CompareTo(b.Profile);
+            if (c != 0) return c;
             c = a.Cz.CompareTo(b.Cz);
             return c != 0 ? c : a.Cx.CompareTo(b.Cx);
         });
@@ -868,7 +896,8 @@ public static class LodMesher
                 && faces[end].YBottom == first.YBottom
                 && faces[end].Submerged == first.Submerged
                 && faces[end].SeamCell == first.SeamCell
-                && faces[end].LeafTop == first.LeafTop)
+                && faces[end].LeafTop == first.LeafTop
+                && faces[end].Profile == first.Profile)
             {
                 end++;
             }
@@ -886,6 +915,11 @@ public static class LodMesher
                 self.PaletteTintSlots[first.Pid], first.SnowCovered);
             int textureSlot = TextureSlotFor(self, first.Pid, step, emitTextureSlots,
                 first.Submerged, absorption);
+            // A sub-block's top or floor joins its neighbour's only along an axis its box fills:
+            // a palisade's along its length, two trunks never.
+            LodSubBlockProfiles.Box box = LodSubBlockProfiles.Get(first.Profile);
+            bool mergeX = first.Profile == 0 || box.FullX;
+            bool mergeZ = first.Profile == 0 || box.FullZ;
 
             for (int i = start; i < end; i++)
             {
@@ -895,10 +929,10 @@ public static class LodMesher
 
                 // Extend width along +X, then height along +Z while the full row matches.
                 int wRect = 1;
-                while (cx + wRect < gs && grid[cz * gs + cx + wRect] == stamp) wRect++;
+                while (mergeX && cx + wRect < gs && grid[cz * gs + cx + wRect] == stamp) wRect++;
 
                 int hRect = 1;
-                while (cz + hRect < gs)
+                while (mergeZ && cz + hRect < gs)
                 {
                     bool rowOk = true;
                     for (int dx = 0; dx < wRect; dx++)
@@ -944,12 +978,12 @@ public static class LodMesher
                 else if (first.Bottom)
                 {
                     AddQuad(buf, LodPackedFace.Bottom, step, color, alpha,
-                        x0, y, z0, x1, y, z0, x1, y, z1, x0, y, z1, textureSlot);
+                        x0, y, z0, x1, y, z0, x1, y, z1, x0, y, z1, textureSlot, profile: first.Profile);
                 }
                 else
                 {
                     AddQuad(buf, LodPackedFace.Top, step, color, alpha,
-                        x0, y, z0, x0, y, z1, x1, y, z1, x1, y, z0, textureSlot);
+                        x0, y, z0, x0, y, z1, x1, y, z1, x1, y, z0, textureSlot, profile: first.Profile);
                 }
             }
 
@@ -977,6 +1011,8 @@ public static class LodMesher
             c = a.Pid.CompareTo(b.Pid);
             if (c != 0) return c;
             c = a.Submerged.CompareTo(b.Submerged);
+            if (c != 0) return c;
+            c = a.Profile.CompareTo(b.Profile);
             return c != 0 ? c : a.Along.CompareTo(b.Along);
         });
 
@@ -986,12 +1022,16 @@ public static class LodMesher
             VFace seg = faces[i];
             int alongEnd = seg.Along + 1;
             int j = i + 1;
-            while (j < faces.Count)
+            // A sub-block's wall joins the next cell's only where its box runs the full length.
+            LodSubBlockProfiles.Box box = LodSubBlockProfiles.Get(seg.Profile);
+            bool merges = seg.Profile == 0 || (seg.Dir is W or E ? box.FullZ : box.FullX);
+            while (merges && j < faces.Count)
             {
                 VFace next = faces[j];
                 if (next.Dir != seg.Dir || next.Fixed != seg.Fixed || next.YTop != seg.YTop
                     || next.YBottom != seg.YBottom || next.Pid != seg.Pid
-                    || next.Submerged != seg.Submerged || next.Along != alongEnd)
+                    || next.Submerged != seg.Submerged || next.Profile != seg.Profile
+                    || next.Along != alongEnd)
                 {
                     break;
                 }
@@ -1022,29 +1062,41 @@ public static class LodMesher
             float yTop = seg.YTop * 0.5f;
             float yBottom = seg.YBottom * 0.5f;
 
+            // What cover left of a part-height box's wall may lie wholly outside the box: nothing
+            // would be drawn, so emit nothing (the vertex stage would collapse it to a line).
+            if (seg.Profile != 0 && !box.FullY)
+            {
+                float cell = MathF.Floor(yBottom);
+                if (MathF.Max(yBottom, cell + box.MinY / 16f) >= MathF.Min(yTop, cell + box.MaxY / 16f) - 0.0001f)
+                {
+                    i = j;
+                    continue;
+                }
+            }
+
             if (seg.Dir == W)
             {
                 AddQuad(buf, LodPackedFace.West, step, color, alpha,
                     fixedCoord, yBottom, a0, fixedCoord, yBottom, a1,
-                    fixedCoord, yTop, a1, fixedCoord, yTop, a0, textureSlot);
+                    fixedCoord, yTop, a1, fixedCoord, yTop, a0, textureSlot, profile: seg.Profile);
             }
             else if (seg.Dir == E)
             {
                 AddQuad(buf, LodPackedFace.East, step, color, alpha,
                     fixedCoord, yBottom, a0, fixedCoord, yTop, a0,
-                    fixedCoord, yTop, a1, fixedCoord, yBottom, a1, textureSlot);
+                    fixedCoord, yTop, a1, fixedCoord, yBottom, a1, textureSlot, profile: seg.Profile);
             }
             else if (seg.Dir == N)
             {
                 AddQuad(buf, LodPackedFace.North, step, color, alpha,
                     a0, yBottom, fixedCoord, a0, yTop, fixedCoord,
-                    a1, yTop, fixedCoord, a1, yBottom, fixedCoord, textureSlot);
+                    a1, yTop, fixedCoord, a1, yBottom, fixedCoord, textureSlot, profile: seg.Profile);
             }
             else
             {
                 AddQuad(buf, LodPackedFace.South, step, color, alpha,
                     a0, yBottom, fixedCoord, a1, yBottom, fixedCoord,
-                    a1, yTop, fixedCoord, a0, yTop, fixedCoord, textureSlot);
+                    a1, yTop, fixedCoord, a0, yTop, fixedCoord, textureSlot, profile: seg.Profile);
             }
 
             i = j;
@@ -1242,6 +1294,7 @@ public static class LodMesher
             PaletteCrossedShapes = s.PaletteCrossedShapes,
             PaletteCanopy = s.PaletteCanopy,
             PaletteSeeThroughInVanilla = s.PaletteSeeThroughInVanilla,
+            PaletteSubBlock = s.PaletteSubBlock,
         };
     }
 
@@ -1355,7 +1408,7 @@ public static class LodMesher
     static void CollectSide(List<VFace> vf, MeshJob job, SectionSnapshot self,
         LodCaveCull.Prepared cave, int dir, int cx, int cz, int ncx, int ncz,
         int yTop, int yBottom, int pid, bool isTranslucent, bool solidCoverOnly, bool half,
-        bool surfaceHalfOnly, bool cutoutsCover, int waterSurface, bool seamFaces)
+        bool surfaceHalfOnly, bool cutoutsCover, int waterSurface, bool seamFaces, byte profile = 0)
     {
         var (nb, ncol) = NeighborColumn(job, self, ncx, ncz);
 
@@ -1418,15 +1471,18 @@ public static class LodMesher
         // section edge is. Cave culling may have merged filled air into the ice's or the
         // slab's run, which moves the run's top (a slab's half-block strip would follow it
         // up the filled pocket), while the filled air itself still covers.
-        if (!external && seamPlane && cave.HasBoundaryCoverage && job.Self.Captured[ncol])
+        // So is any internal neighbour holding a sub-block (Sol): a filled cell merged into its run
+        // covers as a cube, while the real cells cover only what their box does.
+        if (!external && cave.HasBoundaryCoverage && job.Self.Captured[ncol])
         {
             Span<ulong> original = job.Self.ColumnRuns(ncol);
             if (original.Length > 0
-                && (HoldsSeeThrough(job.Self, original) || HoldsHalf(job.Self, original)))
+                && ((seamPlane && (HoldsSeeThrough(job.Self, original) || HoldsHalf(job.Self, original)))
+                    || HoldsSubBlock(job.Self, ncol)))
             {
                 CollectSideWithCaveCoverage(vf, cave, original, job.Self, dir, fix, along,
                     ncx, ncz, yTop, yBottom, pid, isTranslucent, solidCoverOnly, half,
-                    surfaceHalfOnly, cutoutsCover, waterSurface, seamPlane);
+                    surfaceHalfOnly, cutoutsCover, waterSurface, seamPlane, profile);
                 return;
             }
         }
@@ -1434,34 +1490,50 @@ public static class LodMesher
         {
             CollectSideWithCaveCoverage(vf, cave, neighborRuns, nb!, dir, fix, along,
                 ncx, ncz, yTop, yBottom, pid, isTranslucent, solidCoverOnly, half,
-                surfaceHalfOnly, cutoutsCover, waterSurface, seamPlane);
+                surfaceHalfOnly, cutoutsCover, waterSurface, seamPlane, profile);
             return;
         }
 
         int cur = yTop;
 
+        // This face's width in sixteenths of its cell, which a neighbouring sub-block must span.
+        LodSubBlockProfiles.Box own = profile == 0 ? FullCell : LodSubBlockProfiles.Get(profile);
+        (int along0, int along1) = dir is W or E ? (own.MinZ, own.MaxZ) : (own.MinX, own.MaxX);
+
         for (int i = 0; i < neighborRuns.Length && cur > yBottom; i++)
         {
-            // A mat never covers anything; beyond that, solid faces are only culled by
-            // solid neighbours so terrain stays visible through water.
-            if (IsThinRun(nb!, neighborRuns[i])) continue;
-            if (IsSnowLayerRun(nb!, neighborRuns[i])) continue;
-            if (IsCutoutRun(nb!, neighborRuns[i], cutoutsCover)) continue;
-            if (solidCoverOnly && IsTranslucentRun(nb!, neighborRuns[i])) continue;
-            if (seamPlane && SeeThroughAtSeam(nb!, neighborRuns[i])) continue;
+            int nTop, nBottom;
+            if (IsSubBlockRun(nb!, neighborRuns[i]))
+            {
+                // Smaller than its cell: it hides only what its box touches and spans (Sol), and on
+                // a chunk plane nothing, since vanilla may own it and its stakes stand apart.
+                if (seamPlane || !SubBlockSideCover(nb!, neighborRuns[i], dir, along0, along1,
+                        own.MinY, own.MaxY, out nTop, out nBottom))
+                    continue;
+            }
+            else
+            {
+                // A mat never covers anything; beyond that, solid faces are only culled by
+                // solid neighbours so terrain stays visible through water.
+                if (IsThinRun(nb!, neighborRuns[i])) continue;
+                if (IsSnowLayerRun(nb!, neighborRuns[i])) continue;
+                if (IsCutoutRun(nb!, neighborRuns[i], cutoutsCover)) continue;
+                if (solidCoverOnly && IsTranslucentRun(nb!, neighborRuns[i])) continue;
+                if (seamPlane && SeeThroughAtSeam(nb!, neighborRuns[i])) continue;
 
-            int nTop = TopHalf(nb!, neighborRuns, i, half, surfaceHalfOnly, cave, ncx, ncz);
-            // A slab covers only its lower half on a chunk plane, whatever this level draws:
-            // vanilla, which may own it, always draws it half a block tall (ShortInVanilla).
-            if (seamPlane && IsHalfRun(nb!, neighborRuns[i]))
-            {
-                nTop = LodSection.RunYTop(neighborRuns[i]) * 2 - 1;
+                nTop = TopHalf(nb!, neighborRuns, i, half, surfaceHalfOnly, cave, ncx, ncz);
+                // A slab covers only its lower half on a chunk plane, whatever this level draws:
+                // vanilla, which may own it, always draws it half a block tall (ShortInVanilla).
+                if (seamPlane && IsHalfRun(nb!, neighborRuns[i]))
+                {
+                    nTop = LodSection.RunYTop(neighborRuns[i]) * 2 - 1;
+                }
+                if (isTranslucent && UnderWater(nb!, neighborRuns, i))
+                {
+                    nTop = LodSection.RunYTop(neighborRuns[i]) * 2;
+                }
+                nBottom = BottomHalf(neighborRuns[i]);
             }
-            if (isTranslucent && UnderWater(nb!, neighborRuns, i))
-            {
-                nTop = LodSection.RunYTop(neighborRuns[i]) * 2;
-            }
-            int nBottom = BottomHalf(neighborRuns[i]);
             if (nTop <= yBottom) break;
             if (nBottom >= cur) continue;
 
@@ -1469,7 +1541,7 @@ public static class LodMesher
             if (coverTop < cur)
             {
                 vf.Add(new VFace((byte)dir, fix, along, (short)cur, (short)coverTop, (short)pid, isTranslucent,
-                    WallSubmerged(isTranslucent, waterSurface, cur)));
+                    WallSubmerged(isTranslucent, waterSurface, cur), profile));
             }
             cur = Math.Max(nBottom, yBottom);
         }
@@ -1477,7 +1549,7 @@ public static class LodMesher
         if (cur > yBottom)
         {
             vf.Add(new VFace((byte)dir, fix, along, (short)cur, (short)yBottom, (short)pid, isTranslucent,
-                WallSubmerged(isTranslucent, waterSurface, cur)));
+                WallSubmerged(isTranslucent, waterSurface, cur), profile));
         }
     }
 
@@ -1490,8 +1562,11 @@ public static class LodMesher
         Span<ulong> neighborRuns, SectionSnapshot neighbor, int dir, short fix, short along,
         int ncx, int ncz, int yTop, int yBottom, int pid, bool isTranslucent,
         bool solidCoverOnly, bool half, bool surfaceHalfOnly, bool cutoutsCover,
-        int waterSurface, bool seamPlane)
+        int waterSurface, bool seamPlane, byte profile = 0)
     {
+        LodSubBlockProfiles.Box own = profile == 0 ? FullCell : LodSubBlockProfiles.Get(profile);
+        (int along0, int along1) = dir is W or E ? (own.MinZ, own.MaxZ) : (own.MinX, own.MaxX);
+
         // yTop/yBottom arrive in half blocks; the cave classification is per whole block,
         // so the walk stays on whole cells and each cell reports how much of itself it
         // covers. Only a neighbouring slab's own top cell covers a half.
@@ -1520,7 +1595,16 @@ public static class LodMesher
             if (runAt < neighborRuns.Length)
             {
                 ulong run = neighborRuns[runAt];
+                // A sub-block hides what its box touches, from the cell's floor up; a box that
+                // starts higher up (a slab in the top half) is left uncounted here.
                 if (LodSection.RunYTop(run) > y && LodSection.RunYBottom(run) <= y
+                    && IsSubBlockRun(neighbor, run) && !seamPlane)
+                {
+                    var (lo, hi) = LodSubBlockProfiles.SideCover(
+                        neighbor.SubBlock(LodSection.RunPaletteId(run)), dir, along0, along1, own.MinY, own.MaxY);
+                    if (lo == 0 && hi > 0) coverTop = y * 2 + hi;
+                }
+                else if (LodSection.RunYTop(run) > y && LodSection.RunYBottom(run) <= y
                     && CoversWall(neighbor, run, solidCoverOnly, cutoutsCover)
                     && !(seamPlane && SeeThroughAtSeam(neighbor, run)))
                 {
@@ -1555,7 +1639,7 @@ public static class LodMesher
                 {
                     vf.Add(new VFace((byte)dir, fix, along,
                         (short)openTop, (short)cellTop, (short)pid, isTranslucent,
-                        WallSubmerged(isTranslucent, waterSurface, openTop)));
+                        WallSubmerged(isTranslucent, waterSurface, openTop), profile));
                     openTop = -1;
                 }
                 continue;
@@ -1565,7 +1649,7 @@ public static class LodMesher
             if (openTop < 0) openTop = cellTop;
             vf.Add(new VFace((byte)dir, fix, along,
                 (short)openTop, (short)openBottom, (short)pid, isTranslucent,
-                WallSubmerged(isTranslucent, waterSurface, openTop)));
+                WallSubmerged(isTranslucent, waterSurface, openTop), profile));
             openTop = -1;
         }
 
@@ -1573,7 +1657,7 @@ public static class LodMesher
         {
             vf.Add(new VFace((byte)dir, fix, along,
                 (short)openTop, (short)yBottom, (short)pid, isTranslucent,
-                WallSubmerged(isTranslucent, waterSurface, openTop)));
+                WallSubmerged(isTranslucent, waterSurface, openTop), profile));
         }
     }
 
@@ -1598,15 +1682,279 @@ public static class LodMesher
         if (found < 0) return false;
         // Fill exists only in the cache, so vanilla's see-through ice does not matter here
         // (fill carrying an ice palette is still solid: CaveFillIsNotIce).
-        return CoversWall(s, runs[found], solidCoverOnly, cutoutsCover);
+        // Fill carrying a sub-block's palette entry is drawn as a whole cube (CollectSubBlock).
+        return CoversWall(s, runs[found], solidCoverOnly, cutoutsCover, subBlocksCover: true);
     }
 
     /// <summary>Whether a neighbouring run's material hides a wall beside it (the walk's own test).</summary>
-    static bool CoversWall(SectionSnapshot s, ulong run, bool solidCoverOnly, bool cutoutsCover) =>
+    static bool CoversWall(SectionSnapshot s, ulong run, bool solidCoverOnly, bool cutoutsCover,
+        bool subBlocksCover = false) =>
         !IsThinRun(s, run)
         && !IsSnowLayerRun(s, run)
         && !IsCutoutRun(s, run, cutoutsCover)
+        && (subBlocksCover || !IsSubBlockRun(s, run))
         && (!solidCoverOnly || !IsTranslucentRun(s, run));
+
+    // ---- Sub-blocks (LodSubBlockProfiles) ----
+
+    static readonly LodSubBlockProfiles.Box FullCell = new(0, 0, 0, 16, 16, 16);
+
+    /// <summary>
+    /// Whether column <paramref name="col"/> of <paramref name="s"/> holds a sub-block. Asked for
+    /// every wall beside an internal column, so the answer for a whole section is worked out once
+    /// per thread and kept while the same snapshot is being meshed.
+    /// </summary>
+    static bool HoldsSubBlock(SectionSnapshot s, int col)
+    {
+        if (s.PaletteSubBlock.Length == 0) return false;
+        if (!ReferenceEquals(subBlockColumnsOf, s))
+        {
+            subBlockColumns ??= new ulong[LodSection.GridSize * LodSection.GridSize / 64];
+            Array.Clear(subBlockColumns);
+            for (int c = 0; c < LodSection.GridSize * LodSection.GridSize; c++)
+            {
+                if (!s.Captured[c]) continue;
+                foreach (ulong run in s.ColumnRuns(c))
+                {
+                    if (!IsSubBlockRun(s, run)) continue;
+                    subBlockColumns[c >> 6] |= 1UL << (c & 63);
+                    break;
+                }
+            }
+            subBlockColumnsOf = s;
+        }
+        return (subBlockColumns![col >> 6] & (1UL << (col & 63))) != 0;
+    }
+
+    [ThreadStatic] static SectionSnapshot? subBlockColumnsOf;
+    [ThreadStatic] static ulong[]? subBlockColumns;
+
+    /// <summary>A run whose block this level draws as a box smaller than its cell.</summary>
+    static bool IsSubBlockRun(SectionSnapshot s, ulong run) => s.SubBlock(LodSection.RunPaletteId(run)) != 0;
+
+    /// <summary>A sub-block whose box fills its cell's top plane: a slab in the top half.</summary>
+    static bool SubBlockFullTop(SectionSnapshot s, ulong run) =>
+        LodSubBlockProfiles.CapCover(s.SubBlock(LodSection.RunPaletteId(run)), top: true, 0, 16, 0, 16);
+
+    /// <summary>
+    /// The interval, in half blocks, that a neighbouring sub-block run hides of a wall facing
+    /// <paramref name="dir"/> and spanning <paramref name="along0"/>..<paramref name="along1"/>
+    /// sixteenths: its whole run where its box fills its height, one cell's part where the run is
+    /// one cell, and nothing for a part-height box in a taller run (left whole, never a hole).
+    /// </summary>
+    static bool SubBlockSideCover(SectionSnapshot s, ulong run, int dir, int along0, int along1,
+        int ownMinY, int ownMaxY, out int top, out int bottom)
+    {
+        top = bottom = 0;
+        var (lo, hi) = LodSubBlockProfiles.SideCover(s.SubBlock(LodSection.RunPaletteId(run)), dir, along0, along1,
+            ownMinY, ownMaxY);
+        if (lo >= hi) return false;
+        int runTop = LodSection.RunYTop(run) * 2, runBottom = BottomHalf(run);
+        if (lo == 0 && hi == 2) (top, bottom) = (runTop, runBottom);
+        else if (runTop - runBottom == 2) (top, bottom) = (runBottom + hi, runBottom + lo);
+        else return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Whether the sub-block run beside a cap hides it: the cap at the floor (<paramref name="fromAbove"/>)
+    /// or top of cell <paramref name="cell"/> of that run, over the footprint given in sixteenths. A
+    /// cave-filled cell is drawn whole and hides it; on a chunk plane nothing does, since vanilla may
+    /// own the cell (Sol).
+    /// </summary>
+    static bool SubBlockCapCovers(SectionSnapshot s, LodCaveCull.Prepared cave, ulong run, int cx, int cz,
+        int cell, bool fromAbove, bool seamFaces, int x0, int x1, int z0, int z1)
+    {
+        int plane = fromAbove ? cell * 2 : cell * 2 + 2;
+        if (seamFaces && OnSeamPlaneHalf(plane)) return false;
+        if (cave.Fills(cx, cz, cell)) return true;
+        return LodSubBlockProfiles.CapCover(s.SubBlock(LodSection.RunPaletteId(run)), top: !fromAbove,
+            x0, x1, z0, z1);
+    }
+
+    /// <summary>
+    /// A fruit tree's wood standing on the ground: the stem and the wood straight above it, which
+    /// the game draws as a slim pole, followed down through touching fruit-wood runs (a stem and a
+    /// branch are separate blocks, so one trunk may be several runs; Sol). Wood anywhere else may
+    /// be a sideways branch.
+    /// </summary>
+    static bool StandsOnGround(SectionSnapshot s, Span<ulong> runs, int r, bool half, bool surfaceHalfOnly,
+        LodCaveCull.Prepared cave, int cx, int cz)
+    {
+        for (; r + 1 < runs.Length; r++)
+        {
+            if (TopHalf(s, runs, r + 1, half, surfaceHalfOnly, cave, cx, cz) != BottomHalf(runs[r])) return false;
+            ulong below = runs[r + 1];
+            if (LodSubBlockProfiles.First(s.SubBlock(LodSection.RunPaletteId(below))) != LodSubBlockProfiles.FruitPole)
+                return CoversWall(s, below, solidCoverOnly: true, cutoutsCover: true);
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// A run of a block the game draws smaller than its cell. Each of its boxes draws its own faces
+    /// at the cell's grid lines, tagged with the box's number, and the vertex stage moves them in
+    /// (LodPackedQuadFormat.Inset). A face is left out only where what touches it really hides it.
+    /// Cells cave culling has filled are rock standing in for dark air under the same palette entry:
+    /// they draw as whole cubes and cover as rock does (Sol).
+    /// </summary>
+    static void CollectSubBlock(MeshJob job, SectionSnapshot self, LodCaveCull.Prepared cave,
+        List<HFace> hf, List<VFace> vf, Span<ulong> opaqueTopColumns, Span<ulong> runs, int r,
+        int cx, int cz, bool half, bool surfaceHalfOnly, bool cutoutsCover, int waterSurface,
+        bool seamFaces, bool snowSurface)
+    {
+        ulong run = runs[r];
+        ushort packed = self.SubBlock(LodSection.RunPaletteId(run));
+        int runBottom = LodSection.RunYBottom(run);
+        for (int y = LodSection.RunYTop(run) - 1; y >= runBottom;)
+        {
+            bool filled = cave.Fills(cx, cz, y);
+            int segTop = y + 1;
+            while (y >= runBottom && cave.Fills(cx, cz, y) == filled) y--;
+            int segBottom = y + 1;
+            if (filled)
+            {
+                CollectBox(job, self, cave, hf, vf, opaqueTopColumns, runs, r, cx, cz, 0, segTop, segBottom,
+                    half, surfaceHalfOnly, cutoutsCover, waterSurface, seamFaces, snowSurface);
+                continue;
+            }
+            CollectBox(job, self, cave, hf, vf, opaqueTopColumns, runs, r, cx, cz,
+                LodSubBlockProfiles.First(packed), segTop, segBottom,
+                half, surfaceHalfOnly, cutoutsCover, waterSurface, seamFaces, snowSurface);
+            if (LodSubBlockProfiles.Second(packed) != 0)
+            {
+                CollectBox(job, self, cave, hf, vf, opaqueTopColumns, runs, r, cx, cz,
+                    LodSubBlockProfiles.Second(packed), segTop, segBottom,
+                    half, surfaceHalfOnly, cutoutsCover, waterSurface, seamFaces, snowSurface);
+            }
+        }
+    }
+
+    /// <summary>
+    /// One box of a sub-block run over cells <paramref name="segBottom"/>..<paramref name="segTop"/>
+    /// (whole blocks), or the whole cell for profile 0. A box that fills its cell's height draws
+    /// the span as one; any other draws cell by cell, since the vertex stage places its top and
+    /// floor within one cell.
+    /// </summary>
+    static void CollectBox(MeshJob job, SectionSnapshot self, LodCaveCull.Prepared cave,
+        List<HFace> hf, List<VFace> vf, Span<ulong> opaqueTopColumns, Span<ulong> runs, int r,
+        int cx, int cz, int profile, int segTop, int segBottom, bool half, bool surfaceHalfOnly,
+        bool cutoutsCover, int waterSurface, bool seamFaces, bool snowSurface)
+    {
+        ulong run = runs[r];
+        int pid = LodSection.RunPaletteId(run);
+        ushort packed = self.SubBlock(pid);
+        int runTop = LodSection.RunYTop(run), runBottom = LodSection.RunYBottom(run);
+        LodSubBlockProfiles.Box box = profile == 0 ? FullCell : LodSubBlockProfiles.Get(profile);
+        // A palisade's stakes stand apart in the game, so where vanilla owns the cells on one side
+        // of a horizontal chunk plane its gaps show the cached strip's end: cut a tall run there and
+        // give each part its cap (Sol).
+        bool capsAtPlanes = seamFaces && LodSubBlockProfiles.IsPalisade(profile);
+        // A filled cell is air in vanilla, which may own it across a chunk plane, so it hides no
+        // real sub-block's cap there (Sol); filled cubes among themselves keep hiding theirs.
+        bool fillGuard = seamFaces && profile != 0;
+        for (int top = segTop; top > segBottom;)
+        {
+            int bottom = !box.FullY ? top - 1
+                : capsAtPlanes ? Math.Max(segBottom, (top - 1) / VanillaReadinessMask.ChunkBlocks * VanillaReadinessMask.ChunkBlocks)
+                : segBottom;
+            int topHalf = top * 2, bottomHalf = bottom * 2;
+
+            // The top: hidden only by what rests on it across the whole of the box.
+            bool topHidden = false;
+            if (box.TouchesTop)
+            {
+                if (top < runTop)
+                {
+                    // A filled cell above is judged as fill alone, never by the profile it inherited (Sol).
+                    topHidden = cave.Fills(cx, cz, top)
+                        ? !(fillGuard && OnSeamPlaneHalf(topHalf))
+                        : !(capsAtPlanes && OnSeamPlaneHalf(topHalf))
+                            && LodSubBlockProfiles.CapCover(packed, top: false, box.MinX, box.MaxX, box.MinZ, box.MaxZ);
+                }
+                else if (r > 0 && BottomHalf(runs[r - 1]) == topHalf)
+                {
+                    ulong above = runs[r - 1];
+                    topHidden = IsSubBlockRun(self, above)
+                        ? SubBlockCapCovers(self, cave, above, cx, cz, top, fromAbove: true, seamFaces,
+                            box.MinX, box.MaxX, box.MinZ, box.MaxZ)
+                        : !IsThinRun(self, above) && !IsSnowLayerRun(self, above)
+                            && !IsCutoutRun(self, above, cutoutsCover) && !IsTranslucentRun(self, above)
+                            && !(seamFaces && OnSeamPlaneHalf(topHalf) && SeeThroughCell(cave, self, above, cx, cz, top));
+                }
+            }
+            if (!topHidden)
+            {
+                short submerged = job.WaterAbsorption == null || waterSurface == short.MinValue
+                    ? (short)0 : SubmergedBlocks(waterSurface - topHalf);
+                hf.Add(new HFace((short)cx, (short)cz, (short)topHalf, (short)pid, false, false, false,
+                    snowSurface && top == runTop, 0, submerged, 0, Profile: (byte)profile));
+                if (box.TouchesTop && box.FullX && box.FullZ)
+                {
+                    int col = LodSection.ColumnIndex(cx, cz);
+                    opaqueTopColumns[col >> 6] |= 1UL << (col & 63);
+                }
+            }
+
+            // The floor, likewise; never at the bottom of the world.
+            bool bottomHidden = false;
+            if (box.TouchesBottom)
+            {
+                if (bottom > runBottom)
+                {
+                    bottomHidden = cave.Fills(cx, cz, bottom - 1)
+                        ? !(fillGuard && OnSeamPlaneHalf(bottomHalf))
+                        : !(capsAtPlanes && OnSeamPlaneHalf(bottomHalf))
+                            && LodSubBlockProfiles.CapCover(packed, top: true, box.MinX, box.MaxX, box.MinZ, box.MaxZ);
+                }
+                else if (r + 1 < runs.Length
+                    && TopHalf(self, runs, r + 1, half, surfaceHalfOnly, cave, cx, cz) == bottomHalf)
+                {
+                    ulong below = runs[r + 1];
+                    bottomHidden = IsSubBlockRun(self, below)
+                        ? SubBlockCapCovers(self, cave, below, cx, cz, bottom - 1, fromAbove: false, seamFaces,
+                            box.MinX, box.MaxX, box.MinZ, box.MaxZ)
+                        : !IsThinRun(self, below) && !IsSnowLayerRun(self, below)
+                            && !IsCutoutRun(self, below, cutoutsCover) && !IsTranslucentRun(self, below)
+                            && !(seamFaces && OnSeamPlaneHalf(bottomHalf)
+                                && (SeeThroughCell(cave, self, below, cx, cz, bottom - 1)
+                                    || ShortInVanilla(cave, self, below, cx, cz, bottom - 1)));
+                }
+            }
+            if (!bottomHidden && bottomHalf > 2)
+            {
+                hf.Add(new HFace((short)cx, (short)cz, (short)bottomHalf, (short)pid, true, false, false,
+                    false, 0, 0, 0, Profile: (byte)profile));
+            }
+
+            // The sides: one on the cell's edge meets the neighbour and is cut where it is hidden;
+            // one inside the cell faces open air.
+            for (int dir = W; dir <= S; dir++)
+            {
+                bool onEdge = dir switch
+                {
+                    W => box.TouchesWest,
+                    E => box.TouchesEast,
+                    N => box.TouchesNorth,
+                    _ => box.TouchesSouth,
+                };
+                if (onEdge)
+                {
+                    int ncx = dir == W ? cx - 1 : dir == E ? cx + 1 : cx;
+                    int ncz = dir == N ? cz - 1 : dir == S ? cz + 1 : cz;
+                    CollectSide(vf, job, self, cave, dir, cx, cz, ncx, ncz, topHalf, bottomHalf, pid,
+                        false, true, half, surfaceHalfOnly, cutoutsCover, waterSurface, seamFaces, (byte)profile);
+                }
+                else
+                {
+                    vf.Add(new VFace((byte)dir, (short)(dir is W or E ? cx : cz), (short)(dir is W or E ? cz : cx),
+                        (short)topHalf, (short)bottomHalf, (short)pid, false,
+                        WallSubmerged(false, waterSurface, topHalf), (byte)profile));
+                }
+            }
+            top = bottom;
+        }
+    }
 
     // ---- Emission primitives ----
 
@@ -2051,21 +2399,35 @@ public static class LodMesher
     static void AddQuad(Buffers buf, LodPackedFace face, int columnBlocks, int color, byte alpha,
         float x0, float y0, float z0, float x1, float y1, float z1,
         float x2, float y2, float z2, float x3, float y3, float z3,
-        int textureSlot = 0, int leafShade = 0)
+        int textureSlot = 0, int leafShade = 0, int profile = 0)
     {
         buf.QuadCount++;
         float minY = Math.Min(Math.Min(y0, y1), Math.Min(y2, y3));
         float maxY = Math.Max(Math.Max(y0, y1), Math.Max(y2, y3));
+        // The record holds the face's own plane; the vertex stage moves a sub-block's in, and a
+        // sub-block's top is drawn lower than its cell's (LodSubBlockProfiles).
+        float planeMinY = minY, planeMaxY = maxY;
+        if (profile != 0 && face == LodPackedFace.Top) minY -= 1f;
         if (minY < buf.MinY) buf.MinY = minY;
         if (maxY > buf.MaxY) buf.MaxY = maxY;
 
         if (buf.EmitExpanded)
         {
+            // The expanded stream has no vertex stage of its own to move a sub-block's face, so
+            // its corners move here, exactly as the packed decoders move theirs. Copies: the
+            // packed record below is written from the face's own plane.
+            float ex0 = x0, ey0 = y0, ez0 = z0, ex1 = x1, ey1 = y1, ez1 = z1;
+            float ex2 = x2, ey2 = y2, ez2 = z2, ex3 = x3, ey3 = y3, ez3 = z3;
+            if (profile != 0)
+            {
+                InsetCorners(face, profile, ref ex0, ref ey0, ref ez0, ref ex1, ref ey1, ref ez1,
+                    ref ex2, ref ey2, ref ez2, ref ex3, ref ey3, ref ez3);
+            }
             int baseVert = buf.Xyz.Count / 3;
-            AddVert(buf, color, alpha, textureSlot, x0, y0, z0);
-            AddVert(buf, color, alpha, textureSlot, x1, y1, z1);
-            AddVert(buf, color, alpha, textureSlot, x2, y2, z2);
-            AddVert(buf, color, alpha, textureSlot, x3, y3, z3);
+            AddVert(buf, color, alpha, textureSlot, ex0, ey0, ez0);
+            AddVert(buf, color, alpha, textureSlot, ex1, ey1, ez1);
+            AddVert(buf, color, alpha, textureSlot, ex2, ey2, ez2);
+            AddVert(buf, color, alpha, textureSlot, ex3, ey3, ez3);
             buf.Indices.Add(baseVert);
             buf.Indices.Add(baseVert + 1);
             buf.Indices.Add(baseVert + 2);
@@ -2089,14 +2451,44 @@ public static class LodMesher
             if (buf.EmitFlatPacked)
             {
                 LodPackedQuadFormat.Append(
-                    buf.Packed, face, gx0, gx1, minY, maxY, gz0, gz1, color, alpha, packedSlot);
+                    buf.Packed, face, gx0, gx1, planeMinY, planeMaxY, gz0, gz1, color, alpha, packedSlot,
+                    profile);
             }
             if (buf.EmitClusteredPacked)
             {
                 buf.ClusteredPacked!.Append(
-                    face, gx0, gx1, minY, maxY, gz0, gz1, columnBlocks, color, alpha, packedSlot);
+                    face, gx0, gx1, planeMinY, planeMaxY, gz0, gz1, columnBlocks, color, alpha, packedSlot,
+                    profile);
             }
         }
+    }
+
+    /// <summary>
+    /// A whole-cell quad's corners moved in to its sub-block box, as
+    /// <see cref="LodPackedQuadFormat.Inset"/> moves a packed face's: the quad's bounding ranges
+    /// shrink, and each corner keeps its side of each range.
+    /// </summary>
+    static void InsetCorners(LodPackedFace face, int profile,
+        ref float x0, ref float y0, ref float z0, ref float x1, ref float y1, ref float z1,
+        ref float x2, ref float y2, ref float z2, ref float x3, ref float y3, ref float z3)
+    {
+        float minX = Math.Min(Math.Min(x0, x1), Math.Min(x2, x3)), maxX = Math.Max(Math.Max(x0, x1), Math.Max(x2, x3));
+        float minY = Math.Min(Math.Min(y0, y1), Math.Min(y2, y3)), maxY = Math.Max(Math.Max(y0, y1), Math.Max(y2, y3));
+        float minZ = Math.Min(Math.Min(z0, z1), Math.Min(z2, z3)), maxZ = Math.Max(Math.Max(z0, z1), Math.Max(z2, z3));
+        float nx0 = minX, nx1 = maxX, ny0 = minY, ny1 = maxY, nz0 = minZ, nz1 = maxZ;
+        LodPackedQuadFormat.Inset(face, LodSubBlockProfiles.Get(profile),
+            ref nx0, ref nx1, ref ny0, ref ny1, ref nz0, ref nz1);
+        // A face's own plane (min == max on its axis) moves the way its face points.
+        if (minX == maxX && face == LodPackedFace.East) nx0 = nx1;
+        if (minZ == maxZ && face == LodPackedFace.South) nz0 = nz1;
+        static float Move(float v, float min, float max, float nMin, float nMax) =>
+            v <= min ? nMin : v >= max ? nMax : v;
+        x0 = Move(x0, minX, maxX, nx0, nx1); x1 = Move(x1, minX, maxX, nx0, nx1);
+        x2 = Move(x2, minX, maxX, nx0, nx1); x3 = Move(x3, minX, maxX, nx0, nx1);
+        y0 = Move(y0, minY, maxY, ny0, ny1); y1 = Move(y1, minY, maxY, ny0, ny1);
+        y2 = Move(y2, minY, maxY, ny0, ny1); y3 = Move(y3, minY, maxY, ny0, ny1);
+        z0 = Move(z0, minZ, maxZ, nz0, nz1); z1 = Move(z1, minZ, maxZ, nz0, nz1);
+        z2 = Move(z2, minZ, maxZ, nz0, nz1); z3 = Move(z3, minZ, maxZ, nz0, nz1);
     }
 
     /// <summary>
