@@ -447,10 +447,11 @@ uniform int lightDayBoost;
 // sky light" and cancelled that factor as if it were 1. It is not: `bMax` renormalisation
 // cancels the ambient colour's own mean, not the sun level, so the level survives and
 // multiplies the pixel. Open sky is not level 31 either - it is the world's `sunBrightness`,
-// 22 in the base game, which is 0.806 on the engine's ramp and 206/255 = 0.808 once the
-// engine has quantised it into the vertex byte the shader actually reads.
+// 22 in the base game, which is 0.806 on the server's ramp. The world metadata packet hands
+// the client that ramp cut to sixty-fourths (0.797), and the vertex byte the shader actually
+// reads makes it 203/255.
 //
-// So every cached surface was 1/0.808 = 1.24x too bright, at every hour, on every block.
+// So every cached surface was 1/0.796 = 1.26x too bright, at every hour, on every block.
 // Measured on a flat two-block test patch at the seam: cached granite gravel came out 1.39x
 // vanilla's, of which 1.07x was the stored colour and the remaining 1.29x was this.
 //
@@ -460,11 +461,14 @@ uniform int lightDayBoost;
 // was never either.
 uniform float sunLightLevel;
 
-// The game's minbrightness setting ("Light up all caves" in applyLight), reduced to the one
-// factor it comes to on sky-lit ground with no block light. Worked out on the CPU because
-// every input is a uniform, and the game's own MINBRIGHT define reaches vertex shaders only.
-// Exactly 1.0 at the default setting; see LodTerrainRenderer.BrightnessFloorScale.
-uniform float brightnessFloorScale;
+// applyLight's terms for sky-lit ground with no block light (LodTerrainRenderer.VanillaSkyLight):
+// the block brightness (the level-0 grey raised to minbrightness, "Light up all caves", when
+// dynamic lights are on), the level-0 grey itself, and the contrast (1.05 with dynamic lights,
+// 1.0 without). From the CPU, because the game's MINBRIGHT and DYNLIGHTS defines reach vertex
+// shaders only.
+uniform float vhBlockBrightness;
+uniform float vhLevel0Grey;
+uniform float vhLightContrast;
 
 // 1 mixes the far dissolve band toward the sky the engine actually draws. Every engine
 // shader that calls getSkyColorAt passes SkyDaylight, not DayLightStrength; the two

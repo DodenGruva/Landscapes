@@ -893,35 +893,72 @@ public partial class LodTerrainRenderer : IRenderer
     ///
     /// Quantised the way the engine quantises it. The float in `SunLightLevels` is not what
     /// reaches the shader - `ColorUtil.LightUtil` bakes it into the vertex's alpha byte
-    /// first, so level 22 arrives as 206/255 rather than 0.806. Matching the rounding costs
-    /// nothing and keeps this exact instead of nearly right.
+    /// first. The base game's level 22 is 0.806 on the server, reaches the client cut to
+    /// sixty-fourths by the world metadata packet (0.796875), and arrives as 203/255. `LightUtil` truncates
+    /// (`(byte)(level * 255.999f)`), so this does too: rounding put a custom 1/8 entry at
+    /// 32/255 where the game has 31. `applyLight` then raises the level to 0.001.
     /// </summary>
     float SunLightLevel()
     {
         float[]? levels = capi.World.SunLightLevels;
         if (levels == null || levels.Length == 0) return 1f;
         float level = levels[GameMath.Clamp(capi.World.SunBrightness, 0, levels.Length - 1)];
-        return GameMath.Clamp(MathF.Round(level * 255f) / 255f, 0f, 1f);
+        return Math.Max(0.001f, VertexLightByte(level));
     }
 
     /// <summary>
-    /// What the game's `minbrightness` setting multiplies a cached surface's light by.
-    ///
-    /// `applyLight` raises `bBlock` to the setting before it mixes the light colours. With no
-    /// block light that mix and its `bMax` renormalisation reduce to scaling the sun light up
-    /// until its mean reaches the floor, so the hue survives: night stays blue. Adding the
-    /// difference to every channel instead would land on the same brightness in a greyer
-    /// colour than the terrain beside it.
-    ///
-    /// The floor sits in the branch of `applyLight` that handles dynamic lights, so with
-    /// `maxDynamicLights` at 0 the game never applies it and neither does this.
+    /// A light ramp value as a terrain vertex carries it: `ColorUtil.LightUtil` stores each
+    /// ramp entry as `(byte)(level * 255.999f)`, and the shader reads that byte back over 255.
     /// </summary>
-    internal static float BrightnessFloorScale(Vec3f ambient, float sunLevel, float minBrightness,
-        int maxDynamicLights)
+    internal static float VertexLightByte(float level) =>
+        (byte)(GameMath.Clamp(level, 0f, 1f) * 255.999f) / 255f;
+
+    /// <summary>
+    /// The block light colour a vanilla vertex with no block light carries: level 0 of the
+    /// world's block light ramp, a neutral grey. 3/255 in the base game, whose ramp starts at
+    /// 0.016 and reaches the client cut to sixty-fourths; read from the world, never assumed.
+    /// </summary>
+    float Level0BlockLight()
     {
-        if (maxDynamicLights <= 0) return 1f;
-        float sunMean = sunLevel * (ambient.R + ambient.G + ambient.B) / 3f;
-        return sunMean > 0f ? Math.Max(1f, minBrightness / sunMean) : 1f;
+        float[]? levels = capi.World.BlockLightLevels;
+        return levels == null || levels.Length == 0 ? 0f : VertexLightByte(levels[0]);
+    }
+
+    /// <summary>
+    /// `applyLight`'s block brightness for ground with no block light: the level-0 grey, raised
+    /// to the game's `minbrightness` ("Light up all caves"). The floor sits in the branch of
+    /// `applyLight` that handles dynamic lights, so with `maxDynamicLights` at 0 there is none.
+    /// </summary>
+    internal static float VanillaBlockBrightness(float level0Grey, float minBrightness, int maxDynamicLights) =>
+        maxDynamicLights > 0 ? Math.Max(minBrightness, level0Grey) : level0Grey;
+
+    /// <summary>
+    /// `applyLight`'s contrast: 1.05 in the branch with dynamic lights, none in
+    /// `applyLightWithoutPointLight`, which the game takes when `maxDynamicLights` is 0.
+    /// </summary>
+    internal static float VanillaLightContrast(int maxDynamicLights) => maxDynamicLights > 0 ? 1.05f : 1f;
+
+    /// <summary>
+    /// The light vanilla gives sky-lit ground with no block light, no glow and no point light:
+    /// `applyLight` with the block light colour at the neutral level-0 grey. Its colour mix and
+    /// its renormalisation to the brighter of sun and block come to
+    /// `contrast * max(s, b) * (2sS + bc) / (2s^2 + bc)`, where S is the sky light (sun level
+    /// times ambient), s its mean, c the grey and b the block brightness. The shader evaluates the
+    /// same expression per pixel (`lodsurfacefinish.fsh`), on the ambient it blends by distance.
+    ///
+    /// The grey is what keeps vanilla neutral as `minbrightness` rises: the floor weights it into
+    /// the mix, so a raised night turns grey. Before 0.5.4-dev.22 this was read as zero, which made
+    /// the floor scale the blue night up unchanged, and distant ground went cyan beside vanilla's
+    /// grey (issue 2). Black, where vanilla's own arithmetic divides by zero.
+    /// </summary>
+    internal static Vec3f VanillaSkyLight(Vec3f sky, float blockBrightness, float level0Grey, float contrast)
+    {
+        float s = (sky.X + sky.Y + sky.Z) / 3f;
+        float grey = blockBrightness * level0Grey;
+        float denominator = 2f * s * s + grey;
+        if (!(denominator > 0f)) return new Vec3f();
+        float scale = contrast * Math.Max(s, blockBrightness) / denominator;
+        return new Vec3f((2f * s * sky.X + grey) * scale, (2f * s * sky.Y + grey) * scale, (2f * s * sky.Z + grey) * scale);
     }
 
     /// <summary>
@@ -7525,8 +7562,14 @@ public partial class LodTerrainRenderer : IRenderer
         // no branch of its own on the GPU side.
         float sunLevel = LightSunLevel ? SunLightLevel() : 1f;
         prog.Uniform("sunLightLevel", sunLevel);
-        prog.Uniform("brightnessFloorScale", BrightnessFloorScale(seamAmbient,
-            sunLevel, capi.Settings.Float["minbrightness"], capi.Settings.Int["maxDynamicLights"]));
+        // applyLight's block brightness, level-0 grey and contrast (VanillaSkyLight); the shader
+        // mixes them with the sky light per pixel.
+        int dynamicLights = capi.Settings.Int["maxDynamicLights"];
+        float level0Grey = Level0BlockLight();
+        prog.Uniform("vhBlockBrightness", VanillaBlockBrightness(level0Grey,
+            capi.Settings.Float["minbrightness"], dynamicLights));
+        prog.Uniform("vhLevel0Grey", level0Grey);
+        prog.Uniform("vhLightContrast", VanillaLightContrast(dynamicLights));
         prog.Uniform("lightSkyDayLight", LightSkyDayLight ? 1 : 0);
         prog.Uniform("skyDayLight", SkyDayLight());
         prog.Uniform("silhouetteEnabled", SilhouetteFadeTargetActive ? 1 : 0);

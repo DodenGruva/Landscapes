@@ -1799,9 +1799,9 @@ public static class StaticAssetChecks
         // a check that agrees with the bug is worse than no check.
         // dev.19: the ambient is vanilla's at the seam and the steady one (without the player's own
         // weather) beyond it; the term itself is unchanged.
-        c.True(fragment.Contains("1.05 * sunLightLevel * vhAmbient", StringComparison.Ordinal)
+        c.True(fragment.Contains("vec3 vhSky = sunLightLevel * vhAmbient;", StringComparison.Ordinal)
                 && fragment.Contains("vec3 vhAmbient = mix(rgbaAmbientIn, vhSteadyAmbient, vhSteady);", StringComparison.Ordinal),
-            "the light colour is vanilla's ambient times its contrast constant and the sun light level");
+            "the sky light is vanilla's ambient times the sun light level");
 
         // fogandlight.fsh applyFogAndShadowFromBrightness, verbatim, with the shared seam shadow intensity.
         c.True(fragment.Contains("1.0 + max(0.0, mix(vhSeamShadowIntensity, vhSteadyShadowIntensity, vhSteady) * 2.0 - 1.66) / 1.5",
@@ -1835,84 +1835,165 @@ public static class StaticAssetChecks
     }
 
     /// <summary>
-    /// `applyLight` in fogandlight.vsh with the game's minbrightness floor, for the case a LOD
-    /// section is in: sky light, no block light, no glow, no point light. Written out in full
-    /// because <see cref="LodTerrainRenderer.BrightnessFloorScale"/> is a reduction of it, and
-    /// a reduction is what this shader has got wrong before (the sun level, above).
+    /// `applyLight` in fogandlight.vsh (the branch with dynamic lights), transcribed line by line
+    /// for sky-lit ground: no glow, no point light, no night vision, no glitch. The block light
+    /// colour is the vertex's level-0 grey, not black: reading it as black (G311) is what drew a
+    /// raised night cyan beside vanilla's grey, and the old check agreed with that mistake.
     /// </summary>
-    static (float R, float G, float B) GameLightWithFloor(Vec3f ambient, float sunLevel, float floor)
+    static (float R, float G, float B) GameApplyLight(Vec3f ambient, float sunAlpha, float grey, float minBright)
     {
-        float sunR = sunLevel * ambient.R, sunG = sunLevel * ambient.G, sunB = sunLevel * ambient.B;
+        float contrast = 1.05f;
+        float a = Math.Max(0.001f, sunAlpha);
+        float sunR = a * ambient.X, sunG = a * ambient.Y, sunB = a * ambient.Z;
         float bSun = (sunR + sunG + sunB) / 3f;
-        float bBlock = Math.Max(floor, 0f);
-
-        // The block light colour is zero, so it only dilutes the mix.
-        float mix = 2f * bSun / (2f * bSun + bBlock);
-        float r = sunR * mix, g = sunG * mix, b = sunB * mix;
-
-        float fix = Math.Max(bSun, bBlock) / ((r + g + b) / 3f);
-        return (r * fix * 1.05f, g * fix * 1.05f, b * fix * 1.05f);
+        float bBlock = (grey + grey + grey) / 3f;
+        float bPoint = 0f, bGlow = 0f;
+        bBlock /= 1f;
+        bBlock = Math.Max(minBright, bBlock);
+        float div = 2f * bSun + bBlock + bPoint;
+        float r = (2f * bSun * sunR + bBlock * grey) / div;
+        float g = (2f * bSun * sunG + bBlock * grey) / div;
+        float b = (2f * bSun * sunB + bBlock * grey) / div;
+        float bMax = Math.Max(bGlow, Math.Max(bPoint, Math.Max(bSun, bBlock)));
+        float fix = bMax / ((r + g + b) / 3f);
+        r *= fix; g *= fix; b *= fix;
+        float glow = 1f + bGlow / 4f;
+        return (r * glow * contrast, g * glow * contrast, b * glow * contrast);
     }
 
     /// <summary>
-    /// The floor is the only light term the checks can run rather than read, since there is no
-    /// GLSL compiler here. It lives in C# and the shader only multiplies by it, so the number
-    /// is compared with the game's own arithmetic, and the shader with a text pin. An unset
-    /// uniform reads as zero, which on this factor would be black terrain rather than a
-    /// correction quietly missing.
+    /// `applyLightWithoutPointLight` in fogandlight.vsh, which `applyLight` returns through when
+    /// `maxDynamicLights` is 0: the same mix with no minbrightness floor and no contrast.
+    /// </summary>
+    static (float R, float G, float B) GameApplyLightWithoutPointLight(Vec3f ambient, float sunAlpha, float grey)
+    {
+        float a = Math.Max(0.001f, sunAlpha);
+        float sunR = a * ambient.X, sunG = a * ambient.Y, sunB = a * ambient.Z;
+        float bSun = (sunR + sunG + sunB) / 3f;
+        float bBlock = (grey + grey + grey) / 3f;
+        float bGlow = 0f;
+        float r = (2f * bSun * sunR + bBlock * grey) / (2f * bSun + bBlock);
+        float g = (2f * bSun * sunG + bBlock * grey) / (2f * bSun + bBlock);
+        float b = (2f * bSun * sunB + bBlock * grey) / (2f * bSun + bBlock);
+        float fix = Math.Max(bGlow, Math.Max(bSun, bBlock)) / ((r + g + b) / 3f);
+        return (r * fix, g * fix, b * fix);
+    }
+
+    /// <summary>What the shader computes for sky-lit ground, through the renderer's own helpers.</summary>
+    static Vec3f OurSkyLight(Vec3f ambient, float sunLevel, float grey, float minBright, int dynamicLights) =>
+        LodTerrainRenderer.VanillaSkyLight(new Vec3f(sunLevel * ambient.X, sunLevel * ambient.Y, sunLevel * ambient.Z),
+            LodTerrainRenderer.VanillaBlockBrightness(grey, minBright, dynamicLights), grey,
+            LodTerrainRenderer.VanillaLightContrast(dynamicLights));
+
+    static bool Near(Vec3f ours, (float R, float G, float B) game) =>
+        Math.Abs(ours.X - game.R) <= 1e-5f + 1e-4f * Math.Abs(game.R)
+        && Math.Abs(ours.Y - game.G) <= 1e-5f + 1e-4f * Math.Abs(game.G)
+        && Math.Abs(ours.Z - game.B) <= 1e-5f + 1e-4f * Math.Abs(game.B);
+
+    /// <summary>
+    /// The sky light is the one light term the checks can run rather than read, since there is no
+    /// GLSL compiler here: the C# mirror is compared with the game's own arithmetic, and the shader
+    /// with text pins on the same expression. An unset uniform reads as zero, which on the contrast
+    /// would be black terrain rather than a correction quietly missing.
     /// </summary>
     static void BrightnessFloor(Check c)
     {
         string fragment = ShaderBody("fsh");
         string renderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
             "src", "Render", "LodTerrainRenderer.cs"));
+        string lightning = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons",
+            "src", "Render", "LodTerrainRenderer.Lightning.cs"));
 
-        Vec3f night = new(0.04f, 0.05f, 0.09f);
-        c.Eq(1f, LodTerrainRenderer.BrightnessFloorScale(night, 1f, 0f, 10),
-            "the default setting leaves every surface exactly as it was");
-        c.Eq(1f, LodTerrainRenderer.BrightnessFloorScale(night, 1f, -0.5f, 10),
-            "a negative setting is no floor, as it is in the game's max()");
-        c.Eq(1f, LodTerrainRenderer.BrightnessFloorScale(night, 1f, 0.2f, 0),
-            "with dynamic lights off the game skips the floor, so this does too");
-        c.Eq(1f, LodTerrainRenderer.BrightnessFloorScale(new Vec3f(0.9f, 0.9f, 0.9f), 1f, 0.2f, 10),
-            "light already above the floor is untouched");
-        c.True(float.IsFinite(LodTerrainRenderer.BrightnessFloorScale(new Vec3f(), 1f, 0.2f, 10)),
-            "a black ambient colour cannot divide by zero");
+        // The bytes a vertex carries. 0.016 is the base game's block light level 0; the world
+        // metadata packet cuts it to sixty-fourths (0.015625) before the client sees it.
+        float baseGrey = LodTerrainRenderer.VertexLightByte(0.015625f);
+        c.Eq(3f / 255f, baseGrey, "the base game's level-0 block light reaches a vertex as 3/255");
+        c.Eq(203f / 255f, LodTerrainRenderer.VertexLightByte(0.796875f),
+            "the base game's sun level 22 (0.806, cut to sixty-fourths for the client) reaches a vertex as 203/255");
+        c.Eq(31f / 255f, LodTerrainRenderer.VertexLightByte(0.125f), "a custom 1/8 ramp entry truncates to 31/255, as LightUtil does");
+        c.Eq(0f, LodTerrainRenderer.VertexLightByte(-0.5f), "a negative ramp entry is no light, not a wrapped byte");
+        c.Eq(1f, LodTerrainRenderer.VertexLightByte(1f), "a full ramp entry is 255/255");
 
-        bool matchesGame = true;
-        foreach (Vec3f ambient in new[] { night, new Vec3f(0.3f, 0.35f, 0.6f), new Vec3f(0.9f, 0.6f, 0.3f),
-                                          new Vec3f(1f, 1f, 1f), new Vec3f(0.01f, 0.01f, 0.02f) })
+        c.Eq(baseGrey, LodTerrainRenderer.VanillaBlockBrightness(baseGrey, 0f, 10), "the default setting leaves the grey as the block brightness");
+        c.Eq(baseGrey, LodTerrainRenderer.VanillaBlockBrightness(baseGrey, -0.5f, 10), "a negative setting is no floor, as in the game's max()");
+        c.Eq(0.3f, LodTerrainRenderer.VanillaBlockBrightness(baseGrey, 0.3f, 10), "with dynamic lights the setting raises the block brightness");
+        c.Eq(baseGrey, LodTerrainRenderer.VanillaBlockBrightness(baseGrey, 0.3f, 0), "with dynamic lights off the game skips the floor, so this does too");
+        c.Eq(1.05f, LodTerrainRenderer.VanillaLightContrast(10), "the branch with dynamic lights has the 1.05 contrast");
+        c.Eq(1f, LodTerrainRenderer.VanillaLightContrast(0), "applyLightWithoutPointLight has none");
+
+        bool matchesGame = true, matchesWithout = true;
+        string firstMiss = "";
+        foreach (Vec3f ambient in new[] { new Vec3f(0.04f, 0.05f, 0.09f), new Vec3f(0.3f, 0.35f, 0.6f),
+                                          new Vec3f(0.9f, 0.6f, 0.3f), new Vec3f(1f, 1f, 1f), new Vec3f(0.01f, 0.01f, 0.02f) })
         {
-            foreach (float sunLevel in new[] { 0.05f, 0.4f, 206f / 255f, 1f })
+            foreach (float sunLevel in new[] { 0.001f, 31f / 255f, 0.4f, 203f / 255f, 206f / 255f, 1f })
             {
-                foreach (float floor in new[] { 0f, 0.02f, 0.1f, 0.2f, 0.5f, 1f })
+                foreach (float grey in new[] { 0f, baseGrey, 10f / 255f })
                 {
-                    float scale = LodTerrainRenderer.BrightnessFloorScale(ambient, sunLevel, floor, 10);
-                    (float r, float g, float b) = GameLightWithFloor(ambient, sunLevel, floor);
-                    matchesGame &= Math.Abs(1.05f * sunLevel * ambient.R * scale - r) <= 1e-5f
-                        && Math.Abs(1.05f * sunLevel * ambient.G * scale - g) <= 1e-5f
-                        && Math.Abs(1.05f * sunLevel * ambient.B * scale - b) <= 1e-5f;
+                    foreach (float floor in new[] { 0f, 0.02f, 0.3f, 0.6f, 1f })
+                    {
+                        Vec3f ours = OurSkyLight(ambient, sunLevel, grey, floor, 10);
+                        if (!Near(ours, GameApplyLight(ambient, sunLevel, grey, floor)))
+                        {
+                            matchesGame = false;
+                            firstMiss = $"ambient {ambient}, sun {sunLevel}, grey {grey}, floor {floor}";
+                        }
+                    }
+                    matchesWithout &= Near(OurSkyLight(ambient, sunLevel, grey, 0.6f, 0),
+                        GameApplyLightWithoutPointLight(ambient, sunLevel, grey));
                 }
             }
         }
-        c.True(matchesGame, "the factor gives the game's light across night, dusk and day colours");
+        c.True(matchesGame, $"the sky light is applyLight's across night, dusk and day, every floor and grey {firstMiss}");
+        c.True(matchesWithout, "with dynamic lights off it is applyLightWithoutPointLight's, floor and contrast both absent");
 
-        float nightScale = LodTerrainRenderer.BrightnessFloorScale(night, 1f, 0.2f, 10);
-        c.True(Math.Abs(night.B * nightScale / (night.R * nightScale) - night.B / night.R) < 1e-5f,
-            "a floored night keeps its blue instead of drifting toward grey");
+        // Issue 2: at minbrightness 1 on a night ambient vanilla's blue/red is about 1.26; the old
+        // hue-keeping scale held it at 2.25, the cyan beside vanilla's grey.
+        Vec3f night = new(0.04f, 0.05f, 0.09f);
+        Vec3f dark = OurSkyLight(night, 203f / 255f, baseGrey, 0f, 10);
+        Vec3f raised = OurSkyLight(night, 203f / 255f, baseGrey, 1f, 10);
+        c.True(raised.Z / raised.X < 1.3f && raised.Z / raised.X > 1.2f,
+            $"a night raised to minbrightness 1 turns near-neutral as vanilla's does (blue/red {raised.Z / raised.X:0.###})");
+        c.True(dark.Z / dark.X > 2f, "the same night at the default setting keeps its blue");
+        c.True(Math.Abs((dark.X + dark.Y + dark.Z) / 3f - 1.05f * (203f / 255f) * (night.X + night.Y + night.Z) / 3f) < 0.002f,
+            "at the default setting the grey barely changes the night's brightness");
 
-        c.True(fragment.Contains("uniform float brightnessFloorScale;", StringComparison.Ordinal),
-            "the fragment shader declares the floor");
-        c.True(fragment.Contains("1.05 * sunLightLevel * vhAmbient * brightnessFloorScale",
-                StringComparison.Ordinal),
-            "the floor scales the vanilla light term, before the daylight boost");
-        c.True(fragment.Contains(": clamp(sunColor * dayLight, 0.02, 1.0);", StringComparison.Ordinal),
+        Vec3f black = LodTerrainRenderer.VanillaSkyLight(new Vec3f(), 1f, 0f, 1.05f);
+        c.True(black.X == 0f && black.Y == 0f && black.Z == 0f, "black sky with no grey is finite black even with a floor");
+        Vec3f greyOnly = LodTerrainRenderer.VanillaSkyLight(new Vec3f(), 0.3f, baseGrey, 1.05f);
+        c.True(Math.Abs(greyOnly.X - 0.315f) < 1e-5f && greyOnly.X == greyOnly.Z,
+            "black sky with the grey is the floor in neutral grey, as vanilla gives a cave");
+
+        // The lamp blend's handling of this sky term (no cyan rim as a lamp's light fades to nothing)
+        // is checked on the shader itself in OpenGL: scripts/sky-light-check.py.
+        c.True(fragment.Contains("uniform float vhBlockBrightness;", StringComparison.Ordinal)
+                && fragment.Contains("uniform float vhLevel0Grey;", StringComparison.Ordinal)
+                && fragment.Contains("uniform float vhLightContrast;", StringComparison.Ordinal),
+            "the fragment shader declares the block brightness, the grey and the contrast");
+        c.False(fragment.Contains("brightnessFloorScale", StringComparison.Ordinal), "the hue-keeping floor scale is gone");
+        c.True(fragment.Contains("float vhGrey = vhBlockBrightness * vhLevel0Grey;", StringComparison.Ordinal)
+                && fragment.Contains("float vhMixWeight = 2.0 * vhSkyMean * vhSkyMean + vhGrey;", StringComparison.Ordinal)
+                && fragment.Contains("vhLightContrast * max(vhSkyMean, vhBlockBrightness) * (2.0 * vhSkyMean * vhSky + vec3(vhGrey)) / vhMixWeight",
+                    StringComparison.Ordinal)
+                && fragment.Contains("light = vhMixWeight > 0.0", StringComparison.Ordinal),
+            "the shader's sky light is VanillaSkyLight's expression, black where its weight is zero");
+        c.True(fragment.Contains("vec3 light = clamp(sunColor * dayLight, 0.02, 1.0);", StringComparison.Ordinal),
             "the comparison-only sunColor path stays without it");
-        c.True(renderer.Contains("prog.Uniform(\"brightnessFloorScale\", BrightnessFloorScale(",
-                StringComparison.Ordinal)
-            && renderer.Contains("capi.Settings.Float[\"minbrightness\"]", StringComparison.Ordinal)
-            && renderer.Contains("capi.Settings.Int[\"maxDynamicLights\"]", StringComparison.Ordinal),
-            "the renderer uploads the factor from the game's own two settings");
+        int skyAt = fragment.IndexOf("vec3 vhSky = sunLightLevel * vhAmbient;", StringComparison.Ordinal);
+        int lampAt = fragment.IndexOf("float vhSunLevel = (light.r + light.g + light.b) / 3.0;", StringComparison.Ordinal);
+        c.True(skyAt >= 0 && lampAt > skyAt, "the Distant Lights blend takes the corrected sky light as its sun term");
+        c.True(renderer.Contains("prog.Uniform(\"vhBlockBrightness\", VanillaBlockBrightness(", StringComparison.Ordinal)
+                && renderer.Contains("prog.Uniform(\"vhLevel0Grey\", level0Grey);", StringComparison.Ordinal)
+                && renderer.Contains("prog.Uniform(\"vhLightContrast\", VanillaLightContrast(dynamicLights));", StringComparison.Ordinal)
+                && renderer.Contains("capi.Settings.Float[\"minbrightness\"]", StringComparison.Ordinal)
+                && renderer.Contains("capi.Settings.Int[\"maxDynamicLights\"]", StringComparison.Ordinal)
+                && renderer.Contains("capi.World.BlockLightLevels;", StringComparison.Ordinal),
+            "the renderer uploads the terms from the game's own two settings and the world's block light ramp");
+        c.True(lightning.Contains("VanillaSkyLight(", StringComparison.Ordinal),
+            "the lightning ground glow divides by the same sky light the terrain draws with");
+        foreach ((string variant, HashSet<string> names) in FarCloudShadowChecks.UniformsByProgram())
+            foreach (string uniform in new[] { "vhBlockBrightness", "vhLevel0Grey", "vhLightContrast" })
+                c.True(names.Contains(uniform), $"{variant} declares {uniform}");
     }
 
     /// <summary>

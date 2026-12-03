@@ -1,11 +1,14 @@
-    // Vanilla's light term, derived by reading applyLight in fogandlight.vsh for the
-    // case a LOD section is in: sky light, no baked block light, no glow. Every scale
-    // factor there cancels except the contrast constant and the sun light level, leaving
-    // the pixel multiplied by 1.05 * lightColor.a * ambientColor. The ambient colour
-    // already carries the sunset hue, the night blue, and the scene-brightness dimming,
-    // so nothing here has to re-derive any of them; sunLightLevel is the sun level, and
-    // the comment on it says why treating it as 1 was worth 24% brightness everywhere.
-    // brightnessFloorScale is the game's minbrightness setting as a factor on that term.
+    // Vanilla's light term, applyLight in fogandlight.vsh for the case a LOD section is in:
+    // sky light, no glow, no point light, and block light at level 0, which is not black but
+    // a faint neutral grey (vhLevel0Grey, 3/255 in the base game). The sky light is the sun
+    // level times the ambient colour, which already carries the sunset hue, the night blue and
+    // the scene-brightness dimming; sunLightLevel's comment says why treating the level as 1
+    // was worth 24% brightness everywhere. applyLight mixes sky and grey by brightness, with
+    // the grey's weight raised to minbrightness, then renormalises to the brighter of the two:
+    // contrast * max(s, b) * (2sS + bc) / (2s^2 + bc). On a bright sky the grey vanishes and this
+    // is contrast * S; as minbrightness lifts a dark night, the grey turns it neutral, as it
+    // does on vanilla's ground. Taking the grey as zero (until 0.5.4-dev.22) kept that night
+    // blue and drew distant ground cyan beside vanilla's grey (issue 2).
     // dev.19: the game's ambient colour and shadow intensity describe the weather where the player
     // stands, so a storm overhead dimmed every mountain to the horizon (owner). At the vanilla edge
     // ground takes them as vanilla's does; over vhSteadySpan blocks beyond it, the steady values
@@ -13,9 +16,18 @@
     float vhHorizDist = length(worldPos.xz);
     float vhSteady = smoothstep(vhSteadyFrom, vhSteadyFrom + vhSteadySpan, vhHorizDist);
     vec3 vhAmbient = mix(rgbaAmbientIn, vhSteadyAmbient, vhSteady);
-    vec3 light = lightAmbientColor == 1
-        ? 1.05 * sunLightLevel * vhAmbient * brightnessFloorScale
-        : clamp(sunColor * dayLight, 0.02, 1.0);
+    vec3 light = clamp(sunColor * dayLight, 0.02, 1.0);
+    if (lightAmbientColor == 1)
+    {
+        vec3 vhSky = sunLightLevel * vhAmbient;
+        float vhSkyMean = (vhSky.r + vhSky.g + vhSky.b) / 3.0;
+        float vhGrey = vhBlockBrightness * vhLevel0Grey;
+        float vhMixWeight = 2.0 * vhSkyMean * vhSkyMean + vhGrey;
+        // Black where vanilla's own arithmetic would divide by zero (black sky, no grey).
+        light = vhMixWeight > 0.0
+            ? vhLightContrast * max(vhSkyMean, vhBlockBrightness) * (2.0 * vhSkyMean * vhSky + vec3(vhGrey)) / vhMixWeight
+            : vec3(0.0);
+    }
     // Vanilla ground receives this factor through applyFogAndShadowWithNormal. Liquid calls
     // getBrightnessFromShadowMap directly and never applies the daylight multiplier, so
     // sharing ground's boost made cached water up to 22.7% brighter at the handoff.

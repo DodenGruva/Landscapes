@@ -726,7 +726,7 @@ public static class TerrainShadowChecks
         string finish = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes",
             "shaderincludes", "lodsurfacefinish.fsh"));
         c.True(finish.Contains("vec3 vhAmbient = mix(rgbaAmbientIn, vhSteadyAmbient, vhSteady);", StringComparison.Ordinal)
-                && finish.Contains("1.05 * sunLightLevel * vhAmbient * brightnessFloorScale", StringComparison.Ordinal),
+                && finish.Contains("vec3 vhSky = sunLightLevel * vhAmbient;", StringComparison.Ordinal),
             "the shader lights far ground with the steady light and the seam with the game's own");
         string[] uniforms = ["vhSteadyAmbient", "vhSeamShadowIntensity", "vhSteadyShadowIntensity", "vhSteadyFrom", "vhSteadySpan"];
         foreach ((string variant, HashSet<string> names) in FarCloudShadowChecks.UniformsByProgram())

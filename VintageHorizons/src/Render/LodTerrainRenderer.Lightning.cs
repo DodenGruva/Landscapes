@@ -450,16 +450,19 @@ public partial class LodTerrainRenderer
 
     /// <summary>
     /// One over the light distant terrain has at the seam, where vanilla hands over to it (the terrain
-    /// shader's 1.05 * sunLightLevel * ambient * brightness floor): a vanilla pixel divided by it is its
-    /// texture again, for ground the sky lights. At most 30, for the darkest nights (dev.90).
+    /// shader's sky light, VanillaSkyLight): a vanilla pixel divided by it is its texture again, for
+    /// ground the sky lights. At most 30, for the darkest nights (dev.90).
     /// </summary>
     float GroundFlashPerLight()
     {
         float sun = LightSunLevel ? SunLightLevel() : 1f;
-        float floor = BrightnessFloorScale(seamAmbient, sun, capi.Settings.Float["minbrightness"],
-            capi.Settings.Int["maxDynamicLights"]);
-        float ambient = 0.299f * seamAmbient.X + 0.587f * seamAmbient.Y + 0.114f * seamAmbient.Z;
-        return 1f / Math.Max(1f / 30f, 1.05f * sun * ambient * floor);
+        int dynamicLights = capi.Settings.Int["maxDynamicLights"];
+        float level0Grey = Level0BlockLight();
+        Vintagestory.API.MathTools.Vec3f light = VanillaSkyLight(new(sun * seamAmbient.X, sun * seamAmbient.Y, sun * seamAmbient.Z),
+            VanillaBlockBrightness(level0Grey, capi.Settings.Float["minbrightness"], dynamicLights),
+            level0Grey, VanillaLightContrast(dynamicLights));
+        float luminance = 0.299f * light.X + 0.587f * light.Y + 0.114f * light.Z;
+        return 1f / Math.Max(1f / 30f, luminance);
     }
 
     /// <summary>
