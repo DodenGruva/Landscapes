@@ -5797,20 +5797,25 @@ and failures never do.
 
 **Found:** 2026-10-30, Session 120.
 
-### G311 - The game's minbrightness scales the sun term, in vertex shaders only
+### G311 - The game's minbrightness scales the sun term and mixes in a level-0 grey, in vertex shaders only
 
 **Trigger:** matching the game's brightness on distant terrain.
 
-**Trap:** adding grey to the final light looks right and shifts the hue, so dark blue nights turn grey. The
-game floors `bBlock` before mixing (`fogandlight.vsh` line 130), which with no block light is
-`1.05 * S * max(1, M / mean(S))`. That line sits in the `DYNLIGHTS > 0` branch only, and `#define MINBRIGHT`
-reaches vertex shaders only, so a fragment stage cannot read it.
+**Trap:** `applyLight` (`fogandlight.vsh`) mixes the vertex's block-light colour into the sky light, and at block
+light level 0 that colour is a neutral grey of `3/255`, not black. `minbrightness` floors the block term and so
+raises the grey's weight: a lifted night turns grey. Treating it as black and scaling the blue night up (the
+0.5.2 `BrightnessFloorScale`) drew cached ground cyan (GitHub issue 2). Adding grey to the final light shifts the
+hue by day instead. The floor sits in the `DYNLIGHTS > 0` branch only; `applyLightWithoutPointLight` has no floor
+and no 1.05 contrast; `#define MINBRIGHT` reaches vertex shaders only; and the sun level reaches the client as
+`203/255`, not `206` (the world metadata packet truncates the light ramp to sixty-fourths).
 
-**Safer action:** `LodTerrainRenderer.BrightnessFloorScale` works out the factor on the CPU, returning 1 with
-dynamic lights off, and `StaticAssetChecks.BrightnessFloor` holds it to a transcription of `applyLight`. To see
-it in game, raise `minbrightness` in `clientsettings.json` with the game closed; there is no slider.
+**Safer action:** the surface shader evaluates the closed form `contrast * max(s, b) * (2sS + bc) / (2s^2 + bc)`
+per pixel from `vhBlockBrightness`, `vhLevel0Grey` and `vhLightContrast` (decision 128). Hold changes to the C#
+transcriptions of both vanilla functions in `StaticAssetChecks` and to `scripts/sky-light-check.py REPO GAME`,
+which compiles the real block in OpenGL against vanilla on both games. To see it in game, raise `minbrightness`
+in `clientsettings.json` with the game closed; there is no slider.
 
-**Found:** 2026-10-30, Session 120 (reviewing pull request 1).
+**Found:** 2026-10-30, Session 120 (reviewing pull request 1); the grey 2026-12-02, Session 146 (0.5.4-dev.22).
 
 ### G312 - Capture starts at the rain map, so it misses whatever rain falls through
 
@@ -7326,3 +7331,46 @@ while saving and restoring `ActiveTexture` (decision 119).
 **Safer action:** run the `edgeY` (`cellY - 1`) 8-cell corner check in `lodownershiptest.fsh` for ground only (`ownershipBand != 1`, keeping water semantics intact), and in `CanSkipSectionByPublishedMask` check `[baseX - 1 .. baseX + edgeCells]` × `[baseZ - 1 .. baseZ + edgeCells]` across all `cy` accepting `mask.IsReady(cell) || (readiness.State(cell) == VanillaReadinessState.VanillaReady && readiness.IsMaskExcluded(cell))`.
 
 **Found:** 2026-12-02, 0.5.4-dev.20, Session 145.
+
+### G426 - A block vanilla draws see-through shows the cache's hollow inside across the chunk hand-over
+
+**Trigger:** vanilla glacier ice (or any block vanilla draws see-through) at the edge of the vanilla-owned area.
+
+**Trap:** cached faces between two solid cells are never meshed, and vanilla hides cached terrain per 32-block
+chunk. Where vanilla draws the ice and the next chunk is cached, the eye passes through vanilla's ice into the
+cached chunk's inside, which has no faces, and sees far ground or sky (owner's clip, 2026-12-02).
+
+**Safer action:** at level 0, a cached cell keeps its face on a 32-block chunk plane when the cell beyond is a
+block vanilla draws see-through (`LodMesher.SeeThroughAtSeam`, `SectionSnapshot.PaletteSeeThroughInVanilla`,
+decision 129): walls on X/Z planes, tops and floors on Y planes, and lids inside one run crossing a Y plane, since
+capture merges identical blocks across it. Check with `GlacierSeamChecks` and price with `glacierfield`.
+
+**Found:** 2026-12-02, 0.5.4-dev.22, Session 146 (fixed in dev.23).
+
+### G427 - Texture collection bakes a wildcard texture into one base plus alternates
+
+**Trigger:** choosing blocks by their textures, for example a mod's block wearing the game's `glacier*`.
+
+**Trap:** the game bakes a block's texture dictionary in place: `glacier*` becomes `glacier1` with the other three
+as alternates. A rule that passes on the block definition (`IsBasic()`, or one shared base path) fails on the live
+block, and a check built from the unbaked form passes anyway. Dev.23's slab rule did exactly this until review.
+
+**Safer action:** build the baked form in checks (base plus `Alternates`) and assert that it really is baked, or
+name the block by code (decision 127).
+
+**Found:** 2026-12-02, 0.5.4-dev.23 review, Session 146.
+
+### G428 - Cave culling fills sealed air with a neighbouring palette id, which may be a marked one
+
+**Trigger:** a mesher rule keyed on a run's palette entry (a flag, a table such as the see-through marks).
+
+**Trap:** cave culling fills dark sealed air with carried material (from below, then above overwriting) and
+merges it into the run, so a cave under glacier ice becomes "ice" by palette. Rules keyed on the run then treat
+the cave as real ice: a seam wall down its depth and lids inside it. Keeping such ids out of the fill changes fill
+materials elsewhere and still left the lids wrong.
+
+**Safer action:** ask `LodCaveCull.Prepared.Fills(cx, cz, y)` about the actual cell (it answers for internal
+columns as well as the edges), and walk an internal neighbour cell by cell where the rule applies
+(`LodMesher.SeeThroughCell`). Hold both an ice-only fill and a mixed fill, at an internal plane and at a section edge.
+
+**Found:** 2026-12-02, 0.5.4-dev.23 review, Session 146.

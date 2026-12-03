@@ -4,6 +4,8 @@
 
 ## Start here
 
+Read [Session 146](sessions/SESSION_146.md) for **0.5.4-dev.21-dev.23** (`64c961f`, session still open; fast checks `33,244` assertions, `0` failures on `1.22.0` and `1.22.7`; copy-installed in both local Mods profiles, not pushed): distant glacier ice at its texture's opacity (dev.21, decision 127), cached light from `applyLight`'s closed form with the level-0 grey so a raised `minbrightness` no longer turns cached ground cyan (dev.22, decision 128, G311; owner: "Minbrightness matches great"), and dev.23's slab-mod glacier half blocks plus glacier seam faces on level-0 chunk planes (decision 129, G426-G428). Open items under **"What Session 146 left open"** below.
+
 Read [Session 145](sessions/SESSION_145.md) for **0.5.4-dev.20** (`f6b57b3`, fast checks `33,089` assertions, `0` failures on `1.22.0` and `1.22.7`, 14-variant OpenGL ownership shader/pixel verification passing; copy-installed in both local Mods profiles, not pushed): fixes see-through 1-block L-shaped vertical hillside seam holes while keeping zero overlap (`OverlapMarginBlocks = 0`) via `VanillaChunkBoundsPatch` (Harmony unification on `ChunkRenderer.AddTesselatedChunk` + `TesselatedChunk.MergeIfEqual`, `.dlexact spherepatch [on|off]`), tri-state full-pool `ReadDrawBounds` (`Unavailable | Exact | Split`), `DrawsGround` LOD 1 gating, same-frame `Before/0.994` upload refreshes, ground-only `edgeY` plane checks in `lodownershiptest.fsh`, and `±1 X/Z` halo + ready-air-cell gating in `CanSkipSectionByPublishedMask` (decision 126, G424–G425). Owner verified visually on RX 9070 XT (*"Looks good, I don't see any holes like before."*). Open follow-up under **"What Session 145 left open"** below: `.dlexact audit` still reported non-zero `hidden with nothing drawing` counts (`122` at `96` render distance, `12` at `32` render distance).
 Read [Session 144](sessions/SESSION_144.md) for **0.5.4-dev.19** (`e64004c`; `dev.1`–`dev.19`, fast checks `33,047`
 assertions, 0 failures on `1.22.0` and `1.22.7`, all 5 OpenGL GPU suites passing; copy-installed in both local Mods
@@ -106,6 +108,14 @@ login, and made Generate's Settings button unpause the game; it carries Session 
 fast tier passes (27,056 assertions at 0.5.2-dev.52). Session 118 built the ModDB page (private tooling in `notes/moddb/`, G297). The stutter while exploring
 is solved for him by the all-cores garbage collector, an opt-in switch on General (0.4.134, settled
 decision 54), and the game's chunk thread rests when it has nothing to do (0.4.132, settled decision 53).
+
+### What Session 146 left open (`0.5.4-dev.23`, session still open)
+
+- **Play dev.23 (glacier):** slab steps now match the full ice blocks; at the edge of vanilla's glacier ice nothing shows through into far ground or sky; a glacier far enough to draw coarse looks normal; low sun across a glacier whose chunks are both cached shows no new stripes or gaps.
+- **Glacier brightness after dev.21:** whether the remaining 0.70-against-0.64 gap to vanilla is visible; its cause is unexplained (the ice casts no shadow). Tune only if it still reads bright.
+- **NVIDIA:** dev.21-dev.23 not yet seen on the RTX 3060 Ti.
+- **GitHub issue 2:** fixed in dev.22; no reply posted. The owner replies himself; offer a draft.
+- **Not covered:** lake ice (alpha 149, same pattern, never measured); another mod's wildcard glacier texture after baking (G427) stays at its paint.
 
 ### What Session 145 left open (`0.5.4-dev.20`)
 
@@ -382,10 +392,6 @@ in the git-ignored `notes/`). Distance haze and terrain shadows are done (Sessio
 - **Never run together:** the lock (decision 65) with the real silhouette builder and a connected player on
   an Algernon-only world. Headless runs called the same sampling code with the builder's tile pattern and
   stayed clean. Akekho's setup is the final check; look for silence in his next report.
-- **Unplayed:** the brightness floor at a raised `minbrightness` (with the game closed, set it in
-  `clientsettings.json`, for example 0.3; there is no slider, and set it back after). Look at night where near
-  land meets far land. The shader change has not been compiled here, and the owner's dev.2 session log was not
-  checked for shader errors. Farseer silhouettes do not take the floor, so they will read darker.
 - **Waiting on players:** whether crystalkiori's generator now starts (a failing disk was not ruled out; that
   player's log was never seen), and replies to Akekho, crystalkiori, Case_Hardened and davidkiraly on the page.
 - **Pull request 1:** the owner declines it himself with a note. Its author is credited in `f874186` and the

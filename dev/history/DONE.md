@@ -2,6 +2,10 @@
 
 > Tier 3: append-only completion history moved out of `dev/TODO.md`. Released player-visible behavior also belongs in `CHANGELOG.md`.
 
+## 2026-12-02 — Raised minbrightness at night (0.5.4-dev.22)
+
+- Session 120's unplayed brightness floor was played at a raised `minbrightness` and found cyan beside vanilla's grey (GitHub issue 2). Replaced by `applyLight`'s closed form with the level-0 grey (decision 128, G311 rewritten); owner: "Minbrightness matches great." [Session 146](../sessions/SESSION_146.md)
+
 ## 2026-12-02 — Multi-phase performance overhaul, native `libzstd` storage v5, rain-ring & upper-mountain shadow fixes (0.5.4-dev.1–dev.19)
 
 - **Phase 1 CPU, VRAM, GL & storage concurrency (`0.5.4-dev.1`–`dev.7`, decision 122):** Fixed vertical-face Z-fighting on vanilla range entry (`dev.1`, `8d1ceac`), retired dead expanded `MeshRef` and flat-packed duplicate GPU streams (~6.8× less geometry VRAM per mesh), pooled `ClusteredPacked` staging buffers for zero-copy GL uploads, stripped redundant steady-frame `GL.Get*` readbacks/queries, skipped zero-apron Farseer scans/remeshes, released SQLite `transactionLock` during section decompression (`DeleteSectionIfMatching`), and removed dead cave-culling buffers. Live RTX 3060 Ti A/B (`0.5.3` vs `dev.7`–`dev.11`): stationary 1% low `57–61 -> 70 -> 119–134 FPS`, flying `145/48 -> 162–166/53–54 FPS`.
