@@ -15,6 +15,13 @@ first.
 - **Fixed vertical hillside terrain seam holes (`0.5.4-dev.20`):** Eliminated see-through 1-block L-shaped chunk-edge holes on sloped and tree-covered hillsides while keeping zero overlap by unifying centre and edge chunk draw spheres during vanilla partial re-tesselations (`VanillaChunkBoundsPatch`, `.dlexact spherepatch [on|off]`), scanning all centre/edge draw pools, requiring solid-ground LOD 1 draw range, refreshing uploaded chunk spheres on the same frame, and adding a ground-only vertical chunk-plane (`edgeY`) ownership check.
 - **Distant glacier ice matches vanilla's (`0.5.4-dev.21`, `dev.23`):** Glacier ice is see-through in the game, and cached terrain drew it as a solid block in its full colour, far too bright. It is now drawn at its texture's own opacity, a slab mod's glacier half blocks included. At the edge of vanilla's glacier ice you no longer see through it into distant ground or sky.
 - **Raised minbrightness matches vanilla at night (`0.5.4-dev.22`, GitHub issue 2):** Cached ground no longer turns cyan beside vanilla's grey when `minbrightness` is raised. With dynamic lights off, cached light now follows the game's formula for that setting too (about 5% dimmer than before).
+- **No more half-block holes along the vanilla edge over slab steps (`0.5.4-dev.24`).** Vanilla always draws a slab half a block tall, while distant terrain drew a slab under a tree or grass whole, so where the two met a wall was missing.
+- **Slabs in water keep their shape (`0.5.4-dev.25`, `dev.26`).** Slab steps under water, and slabs at the water's surface with water over their top half, used to show as flat sea floor or a full block of water. Areas already cached change when they are captured again (walk there or `/dlrefresh`). An older version of the mod reading such a cache shows these spots as dry, untextured slabs.
+- **Sea-floor sand ripples match vanilla's (`0.5.4-dev.25`).** The wavy sand is a tiled pattern laid by position; distant terrain showed its first piece on every block.
+
+## [0.5.4-dev.26] - 2026-12-03
+
+Private test checkpoints `0.5.4-dev.24` (`c985a5e`), `dev.25` (`951b7bd`) and `dev.26` (`181ea2e`): chunk-plane slab cover and floors with cave fill handled by cell (decision 130, +0.61% quads); slabs under liquid recovered from the cell's solid layer, tiled cubes' pieces in the alternate pool with the engine's selector (`scripts/tile-selector-check.py`, decision 132); waterline slabs kept with a `wet:<liquid code>` palette variant in the existing variant tail (`LodWetSlab`, `WetSlabChecks`, decision 131). Verified with `33,399` fast-check assertions (`0` failures on `1.22.0` and `1.22.7`); dev.24-dev.25 owner-played. [Session 146](dev/sessions/SESSION_146.md)
 
 ## [0.5.4-dev.23] - 2026-12-02
 

@@ -7374,3 +7374,68 @@ columns as well as the edges), and walk an internal neighbour cell by cell where
 (`LodMesher.SeeThroughCell`). Hold both an ice-only fill and a mixed fill, at an internal plane and at a section edge.
 
 **Found:** 2026-12-02, 0.5.4-dev.23 review, Session 146.
+
+### G429 - The cache draws a non-surface slab whole, vanilla draws every slab half
+
+**Trigger:** a cover or floor rule at the vanilla edge, where one side of a face is vanilla's and the other the cache's.
+
+**Trap:** with `SurfaceHalfBlocksOnly`, a slab under a tree, grass or another block is a full cube in the cache, so it
+"covers" the whole wall beside it. Where vanilla owns that slab, it draws half a block, and the cache's missing wall
+over the slab's empty top half is a half-block hole along the edge (dev.24).
+
+**Safer action:** on 32-block chunk planes, judge a slab by vanilla's shape: it covers only its lower half, and a
+block resting on it keeps its floor at a Y plane. Cave fill carrying a slab's id is drawn whole (decision 130).
+
+**Found:** 2026-12-03, 0.5.4-dev.24, Session 146.
+
+### G430 - Capture reads liquid first, so a block sharing its cell with liquid vanishes
+
+**Trigger:** anything the game keeps in one cell with a liquid, in two layers: a slab under water or at the waterline.
+
+**Trap:** capture reads `BlockLayersAccess.FluidOrSolid`, which returns the liquid, and a run holds one block per
+cell, so the slab is lost and the shore becomes flat floor or a full block of water. It has always been so; it is
+not a regression.
+
+**Safer action:** read `BlockLayersAccess.Solid` once where a liquid run ends, or at the waterline cell. Keep a
+second material as a palette variant (`wet:<liquid code>`, decision 131) and keep any variant within
+`LodStore.MaxVariantBytes` (128 bytes): a longer one makes the whole section unreadable on load.
+
+**Found:** 2026-12-03, 0.5.4-dev.25 and dev.26, Session 146.
+
+### G431 - Tiled cubes lay their pieces by position
+
+**Trigger:** a block whose texture is a tiled layout, such as vanilla's sea-floor `sandwavy-*` (16 pieces, 4 wide).
+
+**Trap:** reading the block's texture once gives piece 1 on every block; far off it reads as a "rotated" or wrong
+ripple pattern against vanilla's.
+
+**Safer action:** carry the pieces and pick one with the engine's `GetTiledTexturesSelector`, with a modulo that is
+safe for negative coordinates, and check the shader's selector against the game's formula on the GPU
+(`scripts/tile-selector-check.py`).
+
+**Found:** 2026-12-03, 0.5.4-dev.25, Session 146.
+
+### G432 - "Something rests on it" must use the side walk's own cover test
+
+**Trigger:** a rule that changes a block's drawing when another run sits on top of it (the waterline slab's water).
+
+**Trap:** treating any run above as a lid turned a wet slab into dry ground under a bridge with air between, under a
+hanging vine, a crossed plant or a cutout crop. Each was found separately in review.
+
+**Safer action:** only a run directly touching the top counts, and only if `CoversWall(..., solidCoverOnly: true,
+cutoutsCover: false)` says it covers. Hold a bridge, a vine and a cutout in fixtures, with cave culling on and off.
+
+**Found:** 2026-12-03, 0.5.4-dev.26 review, Session 146.
+
+### G433 - Ids dressed alike but numbered apart split the greedy merge
+
+**Trigger:** making one palette entry draw as another (a wet slab drawn as its water where half blocks are off).
+
+**Trap:** copying the other entry's colour, flags and texture leaves two palette ids, and two stacked runs of one
+material stay two runs. Greedy merging compares ids and vertical spans, so a checkerboard of wet slabs and water drew
+4,096 water tops for one, and a row over deeper water 192 walls for 2.
+
+**Safer action:** repack the runs with the other entry's id and join touching runs of the same id
+(`LodMesher.WetAsWater`). Pin it with vertex counts against the plain-material fixture.
+
+**Found:** 2026-12-03, 0.5.4-dev.26 review, Session 146.

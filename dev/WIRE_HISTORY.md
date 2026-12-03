@@ -309,6 +309,13 @@ palette entry per variant. Older format-4 readers stop before it and ignore it. 
 variants, an index past the palette or an oversized string refuses the blob. The blob travels unchanged over the wire.
 Terrain-run meaning does not change, so blob format and schema meaning remain 4/6.
 
+**A slab at the waterline as a palette variant (0.5.4-dev.26, Session 146).** A new value in that tail: a slab whose
+top half holds a liquid has the variant `wet:<liquid code>` (`LodWetSlab`), and the section keeps a plain palette entry
+for that liquid beside it, even when no run uses it. Both formats 4 and 5 carry it unchanged, so blob format and schema
+remain 5/6. A liquid code that would make the variant longer than 128 bytes is never marked (the cell stays water),
+since a longer string refuses the whole blob. Readers before dev.26 ignore the meaning and draw the cell as a dry,
+untextured slab; a world reading such a cache needs no purge. Existing rows change only when recaptured.
+
 **Append-only block light within format 4 (0.5.2-dev.21, Session 122).** A fourth tail follows the variants: a `ushort`
 count of lit columns, then a `ushort` column and a `ushort` value for each (`LodBlockLight`: level in bits 0-4, hue in 5-10,
 saturation from 11 up, the game's own numbers). A section with none spends two bytes. Older format-4 readers stop before
