@@ -21,7 +21,7 @@ first.
 
 ## [0.5.4-dev.26] - 2026-12-03
 
-Private test checkpoints `0.5.4-dev.24` (`c985a5e`), `dev.25` (`951b7bd`) and `dev.26` (`181ea2e`): chunk-plane slab cover and floors with cave fill handled by cell (decision 130, +0.61% quads); slabs under liquid recovered from the cell's solid layer, tiled cubes' pieces in the alternate pool with the engine's selector (`scripts/tile-selector-check.py`, decision 132); waterline slabs kept with a `wet:<liquid code>` palette variant in the existing variant tail (`LodWetSlab`, `WetSlabChecks`, decision 131). Verified with `33,399` fast-check assertions (`0` failures on `1.22.0` and `1.22.7`); dev.24-dev.25 owner-played. [Session 146](dev/sessions/SESSION_146.md)
+Private test checkpoints `0.5.4-dev.24` (`c985a5e`), `dev.25` (`951b7bd`) and `dev.26` (`181ea2e`): chunk-plane slab cover and floors with cave fill handled by cell (decision 130, +0.61% quads); slabs under liquid recovered from the cell's solid layer, tiled cubes' pieces in the alternate pool with the engine's selector (`scripts/tile-selector-check.py`, decision 132); waterline slabs kept with a `wet:<liquid code>` palette variant in the existing variant tail (`LodWetSlab`, `WetSlabChecks`, decision 131). Verified with `33,399` fast-check assertions (`0` failures on `1.22.0` and `1.22.7`); dev.24-dev.26 owner-played. [Session 146](dev/sessions/SESSION_146.md)
 
 ## [0.5.4-dev.23] - 2026-12-02
 

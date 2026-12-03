@@ -114,7 +114,6 @@ decision 54), and the game's chunk thread rests when it has nothing to do (0.4.1
 - **Play dev.23 (glacier):** slab steps now match the full ice blocks; at the edge of vanilla's glacier ice nothing shows through into far ground or sky; a glacier far enough to draw coarse looks normal; low sun across a glacier whose chunks are both cached shows no new stripes or gaps.
 - **Glacier brightness after dev.21:** whether the remaining 0.70-against-0.64 gap to vanilla is visible; its cause is unexplained (the ice casts no shadow). Tune only if it still reads bright.
 - **NVIDIA:** dev.21-dev.26 not yet seen on the RTX 3060 Ti.
-- **Waterline slabs in play (dev.26):** a `/dlrefresh`ed shoreline against vanilla (the half step under the water), shore foam along a half-block-deep edge. The owner approved the build; whether he played it is not recorded.
 - **Deferred by review:** stacked slab cells in one run at a chunk plane (dev.24, none found in the sample); per-face tiling, underside UV parity and the redundant final modulo in the band shader's tile selector (dev.25).
 - **GitHub issue 2:** fixed in dev.22; no reply posted. The owner replies himself; offer a draft.
 - **Not covered:** lake ice (alpha 149, same pattern, never measured); another mod's wildcard glacier texture after baking (G427) stays at its paint.

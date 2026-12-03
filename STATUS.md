@@ -4,7 +4,7 @@
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
 **Status date:** `2026-12-03`
-**Mod version:** `0.5.4-dev.26` ([Session 146](dev/sessions/SESSION_146.md), commit `181ea2e`, session still open), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, not pushed; dev.22, dev.24 and dev.25 owner-played, dev.26 approved by the owner, dev.23 unplayed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
+**Mod version:** `0.5.4-dev.26` ([Session 146](dev/sessions/SESSION_146.md), commit `181ea2e`, session still open), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, not pushed; dev.22 and dev.24-dev.26 owner-played, dev.23 unplayed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
@@ -19,8 +19,8 @@
 
 - **Slab steps at the vanilla edge (`dev.24`, decision 130, G429):** vanilla draws every slab half a block tall, the cache only surface slabs, so half-block holes opened along the edge. On chunk planes a slab now covers only its lower half, with cave fill handled cell by cell; +0.61% quads on the owner's cache, draw clusters unchanged. Owner-played: no more holes.
 - **Slabs under water and the wavy sand (`dev.25`, decisions 131-132, G430-G431):** capture reads liquid first, so slabs under water were never drawn; they are now read from the cell's solid layer. The sea floor's `sandwavy` tiles are laid by position with the engine's selector (`scripts/tile-selector-check.py`, 3,840/3,840 on both games). Owner-played: "Looks good."
-- **Slabs at the waterline (`dev.26`, decision 131, G432-G433):** a slab with water over its top half keeps the cell as a `wet:<liquid code>` palette variant in the existing variant tail (`dev/WIRE_HISTORY.md`), drawn as the half slab plus the water; as water where half blocks are off; voted as water by parents. Older versions draw it as a dry, untextured slab. Existing caches change on recapture. `WetSlabChecks` (65 assertions, every fix mutation-tested). Owner: "Excellent. This looks good."
-- **Open:** the dev.26 shoreline and foam in play, the dev.23 glacier checks, NVIDIA, issue 2's reply, and the review deferrals ([TODO](dev/TODO.md), "What Session 146 left open").
+- **Slabs at the waterline (`dev.26`, decision 131, G432-G433):** a slab with water over its top half keeps the cell as a `wet:<liquid code>` palette variant in the existing variant tail (`dev/WIRE_HISTORY.md`), drawn as the half slab plus the water; as water where half blocks are off; voted as water by parents. Older versions draw it as a dry, untextured slab. Existing caches change on recapture. `WetSlabChecks` (65 assertions, every fix mutation-tested). Owner-played: "Excellent. This looks good."
+- **Open:** the dev.23 glacier checks, NVIDIA, issue 2's reply, and the review deferrals ([TODO](dev/TODO.md), "What Session 146 left open").
 
 ## Previous checkpoints
 
