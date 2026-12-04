@@ -2,6 +2,10 @@
 
 > Tier 3: append-only completion history moved out of `dev/TODO.md`. Released player-visible behavior also belongs in `CHANGELOG.md`.
 
+## 2026-12-03 — The game's shader table guarded (0.5.4-dev.27)
+
+- A player's crash from the game's 100-name shader table (`dev/PLAYER_REPORTS.md`, item 1), earlier dropped by the owner as unguarded: the table now grows before any mod's registration overflows it (decision 133, G434, [Session 146](../sessions/SESSION_146.md)). Not reproduced in game with a real shader-heavy mod list.
+
 ## 2026-12-03 — Glacier checks and kapok leaves cleared by the owner
 
 - The dev.23 glacier checks (slab steps, the vanilla ice edge, coarse glaciers, low sun) and the remaining dev.21 brightness gap: owner, 2026-12-03, "it all looked good"; he raises it again if it needs work. [Session 146](../sessions/SESSION_146.md)

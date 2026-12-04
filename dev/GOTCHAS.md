@@ -7439,3 +7439,48 @@ material stay two runs. Greedy merging compares ids and vertical spans, so a che
 (`LodMesher.WetAsWater`). Pin it with vertex counts against the plain-material fixture.
 
 **Found:** 2026-12-03, 0.5.4-dev.26 review, Session 146.
+
+### G434 - The game's named-shader table holds 100 names, and mods share 50
+
+**Trigger:** registering a named shader program (`ShaderRegistry.RegisterShaderProgram`) when other mods register
+many too.
+
+**Trap:** the engine keeps named shaders in two fixed arrays of 100 and starts mods at slot 50. The 101st name throws
+`IndexOutOfRangeException` inside whichever mod registers it, so the crash carries the last mod's name, often ours (34
+names, fog and Farseer last). An overflowing registration has already advanced the counter when it throws.
+
+**Safer action:** grow both arrays before the write (`ShaderTableGrowth`, decision 133), for every mod's registration,
+and never shrink a table another mod has already enlarged.
+
+**Found:** 2026-12-03, 0.5.4-dev.27, Session 146 (player report, `dev/PLAYER_REPORTS.md` item 1).
+
+### G435 - A const array indexed per vertex costs AMD scratch memory on every vertex
+
+**Trigger:** a global `const` array in a vertex shader indexed by a per-vertex value (dev.28's sub-block boxes,
+`const ivec3[40]`).
+
+**Trap:** AMD's compiler copies the array into scratch memory for every vertex of the program, plain faces included.
+On the owner's RX 9070 XT the packed pre-pass went from 0.22 to 11.8 ms and the game from about 300 to 50 FPS;
+offline, 16M packed vertices took 14.1-14.6 ms against 0.69. The checks and compile tests all passed.
+
+**Safer action:** use a `switch` returning packed bits (`vhSubBlockBox`); `SubBlockChecks` refuses const arrays in
+the include. Time any new vertex code offline before a build (a GL 4.3 context from the game's `glfw3.dll`,
+rasterizer discard, timer queries).
+
+**Found:** 2026-12-03, 0.5.4-dev.28 (owner's report), fixed in dev.29, Session 146.
+
+### G436 - `Entity.CameraPos` is the feet; the view is drawn from the eye
+
+**Trigger:** any shader test that decides which side of the camera something is on, measured from record origins
+(`relX, -camPos.Y, relZ` with `camPos = Entity.CameraPos`).
+
+**Trap:** `CameraPos` is the interpolated entity position, the feet. The game's `CameraMatrixOrigin` adds
+`LocalEyePos` (plus 0.2 forward in first person, or the pull-back in third person). Measured from the feet, every
+cached top between the feet and the eye counts as facing away: the ground one block above where the player stands
+vanished, following the player's height. Positions are right either way, because the view matrix carries the eye.
+
+**Safer action:** subtract the eye offset from the inverted view matrix (`vhEyeOffset`, decision 135) in every
+camera-side test, colour and depth alike. A/B with `.dlbackface off`. What made the old test show from 0.5.4-dev.28
+on, after months without it, is not known (Session 146, section 12).
+
+**Found:** 2026-12-03, 0.5.4-dev.29 (owner narrowed it with `.dlbackface`), fixed in dev.30, Session 146.

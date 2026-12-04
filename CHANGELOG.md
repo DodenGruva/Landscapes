@@ -18,6 +18,13 @@ first.
 - **No more half-block holes along the vanilla edge over slab steps (`0.5.4-dev.24`).** Vanilla always draws a slab half a block tall, while distant terrain drew a slab under a tree or grass whole, so where the two met a wall was missing.
 - **Slabs in water keep their shape (`0.5.4-dev.25`, `dev.26`).** Slab steps under water, and slabs at the water's surface with water over their top half, used to show as flat sea floor or a full block of water. Areas already cached change when they are captured again (walk there or `/dlrefresh`). An older version of the mod reading such a cache shows these spots as dry, untextured slabs.
 - **Sea-floor sand ripples match vanilla's (`0.5.4-dev.25`).** The wavy sand is a tiled pattern laid by position; distant terrain showed its first piece on every block.
+- **No crash when many mods add shaders (`0.5.4-dev.27`).** The game has room for only 100 named shaders, half of them for mods, and crashed on the next one; with a shader-heavy mod list the crash often named this mod. The table now grows before any mod's shader would overflow it.
+- **Small blocks keep their shape in distant terrain (`0.5.4-dev.28`, `dev.29`).** Up close in the cached terrain, fruit-tree trunks are slim poles, boulders are low stones, palisades are stakes and posts, and raised or sideways slabs of cobblestone, plank, stone brick and brick sit where they are, instead of all being full cubes. About 0.8% more faces; `.dlsubblocks off` shows the old look. dev.28 cost AMD cards most of their frame rate (300 to 50 FPS on the owner's); dev.29 removed that cost.
+- **No more missing ground one block above your feet (`0.5.4-dev.30`).** Cached ground one block higher than where you stand could vanish, following your height. Back faces were judged from your feet instead of your eyes; they are now judged from the eye, in first and third person.
+
+## [0.5.4-dev.30] - 2026-12-03
+
+Private test checkpoints `0.5.4-dev.27` (`470749f`), `dev.28` (`aec33c2`), `dev.29` (`1822a0c`) and `dev.30` (`2fdeaa0`): the game's named-shader table grows before any registration overflows it (`ShaderTableGrowth`, `.dlshaderslots`, `ShaderTableChecks`, decision 133); level-0 sub-blocks with the box number in a field the face never reads for position (`LodSubBlockProfiles`, `lodsubblock.vsh`, `.dlsubblocks`, `SubBlockChecks`, `subblockfield`, decision 134; +0.79% quads); the sub-block table as a `switch` instead of const arrays that cost AMD scratch memory per vertex (dev.29); packed camera-side tests measured from the eye (`vhEyeOffset`, decision 135). Verified with `33,533` fast-check assertions (`0` failures on `1.22.0` and `1.22.7`); all four owner-played. [Session 146](dev/sessions/SESSION_146.md)
 
 ## [0.5.4-dev.26] - 2026-12-03
 

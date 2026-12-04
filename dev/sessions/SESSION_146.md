@@ -1,8 +1,8 @@
-# Session 146 — Glacier ice at vanilla's opacity, the minbrightness grey, and slabs at the vanilla edge and in water
+# Session 146 — Glacier ice at vanilla's opacity, the minbrightness grey, slabs at the vanilla edge and in water, the shader table, and sub-blocks
 
-**Date:** `2026-12-02..03` (session still open; later work is added below)
-**Branch/commit:** `main` (`82fc3cf` dev.21, `1c7fa47` dev.22, `64c961f` dev.23, `c985a5e` dev.24, `951b7bd` dev.25, `181ea2e` dev.26)
-**Mod version:** `0.5.4-dev.26`
+**Date:** `2026-12-02..03`
+**Branch/commit:** `main` (`82fc3cf` dev.21, `1c7fa47` dev.22, `64c961f` dev.23, `c985a5e` dev.24, `951b7bd` dev.25, `181ea2e` dev.26, `470749f` dev.27, `aec33c2` dev.28, `1822a0c` dev.29, `2fdeaa0` dev.30)
+**Mod version:** `0.5.4-dev.30`
 **Assist protocol / blob / schema:** `1 / 5 / 6`
 
 > Session records are Tier 3 history. Write narrative as needed, but preserve the four required tail sections so future harvesting remains mechanical.
@@ -17,6 +17,9 @@ Three owner reports, each designed and reviewed with ChatGPT (`gpt-6.2-sol`) thr
 4. **Half-block holes along the vanilla edge** (screenshots and a video, 2026-12-02; he confirmed they sit on the vanilla/cache boundary), over slab steps (dev.24).
 5. **After dev.24** (2026-12-03): slab steps under water drew as flat sea floor, and the sea-floor sand's ripple pattern looked "rotated" against vanilla's (dev.25).
 6. **After dev.25** ("Looks good. We're missing one thing though", 2026-12-03): a slab at the water's surface, with water only in its top half, drew as a full block of water (dev.26).
+7. **A player's crash** (`dev/PLAYER_REPORTS.md`, item 1): the game's named-shader table overflowed with a shader-heavy mod list, and the crash carried our name (dev.27).
+8. **Sub-blocks** (owner, 2026-12-03): blocks smaller than a cell should draw at their own size at about the same face count; "Build it with that scope" (dev.28).
+9. **After dev.28** (2026-12-03): the sub-blocks looked good, but the frame rate fell from about 300 to 50 FPS and ground went missing, depending on how high he stood (dev.29, dev.30).
 
 Out of scope: lake ice (alpha 149, same pattern, never measured), packed glacier ice (opaque, already right), and the 0.70-against-0.64 gap left after dev.21 (section 1).
 
@@ -91,6 +94,40 @@ Sol's seven rounds (`ai-collab/wet-surface-slabs.md`):
 
 Verification: `WetSlabChecks` (65 assertions: the shore faces, over deeper water, stacked, at a section edge, half blocks off with the checkerboard and the deep-water row, under a bridge, a vine and a crop with and without cave culling, parents, merges, both storage formats, an unknown liquid) and `ReedCaptureChecks` capture columns (waterline over soil, flowing water, over deeper water, stacked, the 128/129-byte cap). Every fix was mutation-tested: removing it fails at least one assertion. There is no frequency measurement, because existing caches stored these cells as water.
 
+### 9. Room in the game's shader table (dev.27)
+
+The game keeps named shaders in two fixed arrays of 100, leaves mods slots 50-99, and throws `IndexOutOfRangeException` in `ShaderRegistry.RegisterShaderProgram` on the 101st name (G434). Our fog and Farseer programs register last, so a player with a shader-heavy mod list saw the crash under our name; we register 34 names. `ShaderTableGrowth` doubles both arrays, before the engine writes, whenever the slot a registration needs is missing. It runs as a Harmony prefix on the engine's named registration (every mod), installed in `StartPre`, and as the same room check in our own `RegisterShader` helper, which still works if the prefix cannot be applied. It never shrinks a table or touches the name map or counter, so a table another mod already enlarged is left alone. `.dlshaderslots` shows the table read-only. Sol's four rounds (`ai-collab/shader-cap.md`): 34 names, not 25; a preflight, because an overflowing registration has already advanced the counter; a failed removal must not double the hook; a readout without Harmony. New `ShaderTableChecks`. Owner-played with no visible change; the crash itself was not reproduced in game.
+
+### 10. Sub-blocks (dev.28)
+
+Level 0 now draws blocks the game shows smaller than their cell at their own size, instead of as whole cubes (decision 134):
+- fruit-tree trunks standing on the ground (a 6/16 pole, stem and branch blocks alike);
+- loose boulders (14/16 square, 6/16 tall);
+- palisade stakes (strips, corner posts, both legs of an outside corner, half-tops at 10/16);
+- upper and sideways slabs of cobblestone, plank, stone brick and brick.
+
+Coarser levels are unchanged. A face keeps its whole-cell grid coordinates and carries a box number in a field it never reads for position: a side face's redundant coordinate as 64 + the number, a cap's `y1` as `y0 XOR` the number. Every packed decoder (colour, the three depth passes, the shadow map) moves the face in to its box before the back-face test, and the expanded stream does the same on copies of its corners. Faces merge only along an axis the box fills. Cover is by actual contact, exact to the face's own box height. On a chunk plane a sub-block hides nothing, palisade runs are capped at horizontal chunk planes, and a cave-filled cell is judged as fill alone. The encoder now enforces that a cap lies at one height. `.dlsubblocks on|off` remeshes everything, in-flight first meshes included.
+
+Cost on the owner's cache (`subblockfield`, 3,000 level-0 sections holding or bordering one): quads +0.79%, packed bytes +0.77%, draw clusters unchanged, mesh time +1.0%. Sol's six rounds (`ai-collab/sub-blocks.md`): scope, the XOR cap tag, contact cover, per-cell cave fill, stem-to-branch trunks, half-top joins, seam caps, exclusive fill cover, the in-flight remesh, and chisel stand-ins kept as slabs. Owner: "The sub blocks look good".
+
+### 11. dev.28's frame rate (dev.29)
+
+The owner's frame rate fell from about 300 to 50 FPS (RX 9070 XT); his `.dlframe` showed pass 1's pre-pass at 11.8 ms against 0.22. `lodsubblock.vsh` held the boxes as two global `const ivec3[40]` arrays indexed by each vertex's box number. AMD's compiler copies such an array into scratch memory for every vertex, plain faces included, so every packed pass paid it (G435). Timed offline on his GPU (a GL 4.3 context from the game's `glfw3.dll`, rasterizer discard, timer queries, 16M packed vertices): 0.69 ms without the include, 14.1-14.6 ms with dev.28's, 0.69 ms with the fix. The boxes now come from `vhSubBlockBox`, a `switch` returning min and max X, Y, Z in five bits each. `SubBlockChecks.TableMatchesShader` decodes each case against `LodSubBlockProfiles` and refuses any const array in the include. Owner: "Performance is back."
+
+### 12. Missing ground one block above the feet (dev.30)
+
+After dev.29 the owner narrowed the second report himself:
+- the missing tops are on blocks one higher than the one he stands on, and move with his height;
+- `.dlsubblocks off` makes no difference;
+- `.dlpaint on` does not turn the hole pink, so the readiness mask is not hiding our ground there;
+- `.dlbackface off` fixes it, and turning it back on brings the hole back.
+
+Cause: the packed vertex shaders' back-face tests measured from `Entity.CameraPos`, the player's feet, while the game draws the view from the eye (G436). Record origins are `relX, -camPos.Y, relZ`; the decompiled `PlayerCamera` and `Camera` show the view matrix (`CameraMatrixOrigin`) adding `LocalEyePos`, plus 0.2 forward in first person or the pull-back in third. So every cached top between the feet and the eye counted as facing away and was dropped by the pre-pass and the colour pass alike. In the hole a later reflection effect showed a mirrored scene. Offline on his GPU, the real shaders (game and mod includes expanded, transform feedback on `gl_Position`): a top one block above the feet is culled with the eye at the feet and drawn with it at 1.62; a top two blocks up stays culled.
+
+Fix (decision 135): `LodTerrainRenderer.EyeOffset()` inverts `CameraMatrixOriginf` and uploads its translation as `vhEyeOffset` beside every `packedBackfaceCull` upload (colour, solid, outer and packed depth). The four packed vertex bodies form `vhEyeRel = vhRecordOrigin.xyz - vhEyeOffset` and use it for every which-side-of-the-camera test: the back-face tests, the flat leaf-plane distance and grazing reject, the thin-plane distance, the marker's to-camera vector, the flat-plane corner flip, the crossed-plane swap and the vine offset. Positions still come from `vhRecordOrigin`, so nothing moves, and colour and depth stay identical. `StaticAssetChecks` holds the four definitions, the declarations and an upload beside each `packedBackfaceCull` upload; putting the feet-based line back in one depth shader fails it. Sol: [APPROVE]. Owner: "It's fixed."
+
+**What exposed it in dev.28 is not found.** The test line dates from `0.5.3-dev.56` (`fa236c6`), and dev.27's and dev.28's shaders give identical results on the owner's GPU. But the owner plays with vanilla drawing 32 blocks and regularly stands right beside cached ground (vanilla sometimes leaves an adjacent chunk unloaded, which he uses for close-up shots). He saw no such hole from 0.5.3-dev.56 to dev.27, and tested dev.27 again at the time with no hole. So something dev.28 changed made it show. Ruled out offline: the game version, driver and render paths (identical in every session log); the explored-land sweep and vanilla readiness (alike in the dev.27 sessions); the shader math for plain faces. Not ruled out: anything in how dev.28 builds or stores ordinary faces (the packed record's tag fields, the flat-cap rule in the encoder, cluster bounds, the mesher's sort and merge keys). The owner chose to leave it here (2026-12-03). An in-game A/B in the sandbox, at a one-block step with vanilla at 32 blocks, dev.27 against dev.29, was offered and not run.
+
 ---
 
 ## Delivered
@@ -101,8 +138,12 @@ Verification: `WetSlabChecks` (65 assertions: the shore faces, over deeper water
 - **`0.5.4-dev.24` (`c985a5e`):** chunk-plane slab cover and floors, cave fill drawn whole with a floor for a real slab under it, one carry rule shared by cave culling and the mesher (`LodMesher`, `LodCaveCull`); `GlacierSeamChecks` slab cases (111 seam checks). 33,281 assertions, 0 failures on both games. `dist/dodenslandscapes_0.5.4-dev.24.zip` (1,179,320 bytes, 93 entries, SHA-256 `ac342585…701e`). Owner-played: no more holes.
 - **`0.5.4-dev.25` (`951b7bd`):** the under-liquid slab probe (`LodWorker`, `LodBlockPolicy.IsTerrainHalf`), water over a slab's top half (`LodMesher`); tiled cubes in the alternate pool (`LodBlockTextureRegistry`, `VintageHorizonsModSystem`) and the engine's tile selector in `lodterrainbody.fsh`; new `scripts/tile-selector-check.py`; `ReedCaptureChecks`, `BandTextureVariationChecks` and `GlacierSeamChecks` cases. 33,319 assertions, 0 failures on both games. `dist/dodenslandscapes_0.5.4-dev.25.zip` (1,181,518 bytes, 93 entries, SHA-256 `1f65ad96…45e0`). Owner-played: "Looks good."
 - **`0.5.4-dev.26` (`181ea2e`):** new `LodWetSlab`; the waterline probe and `CaptureJob.WetVariants` (`LodWorker`); per-pipeline tables (`LodPipeline`, `LodTerrainRenderer`); `SectionSnapshot.PaletteWetWater` (copied by cave culling); merge and mip companions (`LodSection`, `LodMip`, `LodWorld`); the mesher's wet slab, `WetTop`, lid rule and `WetAsWater`; new `WetSlabChecks` (pure suite). 33,399 assertions, 0 failures on both games, Release 0 warnings. `dist/dodenslandscapes_0.5.4-dev.26.zip` (1,184,799 bytes, 93 entries, SHA-256 `7fe5f615…434e`). Owner-played: "Excellent. This looks good."
-- All six copy-installed in both local Mods folders (older zips kept), committed locally on `main`, not pushed.
-- **Documentation:** this record, the index row, `CHANGELOG.md`, `GOTCHAS.md` (G311 rewritten, G426-G433), `ARCHITECTURE.md` (decisions 127-132), `WIRE_HISTORY.md` (the `wet:` variant), `TODO.md`, `STATUS.md`.
+- **`0.5.4-dev.27` (`470749f`):** new `ShaderTableGrowth` (Harmony prefix and `RegisterShader` preflight), `.dlshaderslots`; new `ShaderTableChecks`. 33,439 assertions, 0 failures on both games. `dist/dodenslandscapes_0.5.4-dev.27.zip` (1,186,868 bytes, 93 entries, SHA-256 `5eb1dea8…25b8`). Owner-played: no issue.
+- **`0.5.4-dev.28` (`aec33c2`):** new `LodSubBlockProfiles` and `lodsubblock.vsh`; `LodBlockPolicy.SubBlockTable`; `SectionSnapshot.PaletteSubBlock` (copied by cave culling); the mesher's sub-block boxes and contact cover; tag fields in `LodPackedQuadFormat` and cluster bounds; `.dlsubblocks`; new `SubBlockChecks` and `subblockfield`. 33,523 assertions, 0 failures on both games. `dist/dodenslandscapes_0.5.4-dev.28.zip` (1,195,943 bytes, 94 entries, SHA-256 `ee08ca5c…de40`). Owner-played: sub-blocks look good; frame rate and ground broken.
+- **`0.5.4-dev.29` (`1822a0c`):** `vhSubBlockBox` switch in place of the const arrays; `SubBlockChecks.TableMatchesShader`. 0 failures on both games. `dist/dodenslandscapes_0.5.4-dev.29.zip` (1,196,573 bytes, 94 entries, SHA-256 `6bf214ef…2afb`). Owner-played: frame rate back.
+- **`0.5.4-dev.30` (`2fdeaa0`):** `vhEyeOffset` and `vhEyeRel` in `lodvertexinputs.vsh`, `lodterrainbody.vsh` and the three packed depth vertex shaders; `LodTerrainRenderer.EyeOffset()` and its four uploads; `StaticAssetChecks` cases. 33,533 assertions, 0 failures on both games. `dist/dodenslandscapes_0.5.4-dev.30.zip` (1,197,521 bytes, 94 entries, SHA-256 `b28adb16…fca3`). Owner-played: "It's fixed."
+- All ten copy-installed in both local Mods folders (older zips kept), committed locally on `main`, not pushed.
+- **Documentation:** this record, the index row, `CHANGELOG.md`, `GOTCHAS.md` (G311 rewritten, G426-G436), `ARCHITECTURE.md` (decisions 127-135), `WIRE_HISTORY.md` (the `wet:` variant), `TODO.md`, `STATUS.md`.
 
 ## Decisions
 
@@ -112,6 +153,9 @@ Verification: `WetSlabChecks` (65 assertions: the shore faces, over deeper water
 - **Decision 130 — on a chunk plane a slab covers only its lower half.** A block resting on a slab whose top is a Y plane keeps its floor; cave fill is drawn whole and covers only when its carried material would. Rejected: drawing every slab half (changes all cached terrain, not only the edge), an overlap apron. Deferred: stacked slab cells in one run.
 - **Decision 131 — a slab sharing its cell with liquid keeps its half block.** Under liquid (dev.25) it takes the cell outright; at the waterline (dev.26) it takes the cell with a `wet:<liquid code>` palette variant and its liquid's entry beside it, drawn as the half slab plus the liquid over its top half, as the liquid where half blocks are not drawn, and voted as the liquid by parents. Owner chose this (option A). Rejected: guessing water from the neighbours (B), leaving it (C), a format change. Older mod versions draw such a cell as a dry, untextured slab.
 - **Decision 132 — tiled cubes wear the engine's piece.** Pieces ride in the alternate pool (count less one) and the band shader copies `GetTiledTexturesSelector`; only cubes whose six faces share one layout. Deferred: per-face tiling and underside UV parity.
+- **Decision 133 — the game's shader table grows to fit every mod.** Both fixed arrays double before the engine writes past them, for every mod's registration, never shrinking and never touching the name map or counter.
+- **Decision 134 — level 0 draws sub-blocks at their own size.** Fruit trunks on the ground, boulders, palisades and four slab materials; the box number rides in a field the face never reads for position, and every packed decoder applies it before the back-face test. Coarser levels stay whole. Chiselled blocks keep drawing as the slab's box (mixed materials).
+- **Decision 135 — every which-side-of-the-camera test in the packed shaders measures from the eye.** Record origins stay relative to `Entity.CameraPos` (the feet); the eye comes from the inverted view matrix as `vhEyeOffset`. Positions are untouched.
 
 ## Traps
 
@@ -124,6 +168,9 @@ Verification: `WetSlabChecks` (65 assertions: the shore faces, over deeper water
 - **G431:** `sandwavy-*` and other tiled cubes lay their pieces by position; reading one texture gives piece 1 everywhere. Copy the engine's selector and check it on the GPU.
 - **G432:** "is something resting on it" must use the side walk's cover test; a bridge across air, a vine, a crossed plant or a cutout is not a lid.
 - **G433:** palette ids dressed alike but numbered apart, or stacked runs of one material, split the greedy merge. Repack to one id and join touching runs.
+- **G434:** the game's named-shader table holds 100 names, mods get 50, and the 101st throws in whoever registers it. Grow it before the write.
+- **G435:** a global const array indexed per vertex goes to scratch memory on AMD, about 20x the vertex cost, for every vertex of the program. Use a `switch` and time new vertex code offline.
+- **G436:** `Entity.CameraPos` is the player's feet; the view is drawn from the eye. A camera-side test measured from record origins must subtract the eye offset.
 
 ## Flagged and unverified
 
@@ -132,7 +179,9 @@ Verification: `WetSlabChecks` (65 assertions: the shore faces, over deeper water
 - **dev.26:** owner-played ("Excellent. This looks good."). Not checked: a world reopened on an older mod version (expected: dry, untextured slabs there).
 - **Deferred by review:** stacked slab cells at the chunk plane (dev.24); per-face tiling, underside UV parity and the redundant shader modulo (dev.25).
 - **dev.21 played only together with dev.22:** the owner's glacier verdict came with the dev.23 reports. Whether the remaining 0.70-against-0.64 gap is visible is unconfirmed, and its cause is unexplained.
-- **NVIDIA:** none of dev.21-dev.26 has been seen on the RTX 3060 Ti.
+- **NVIDIA:** none of dev.21-dev.30 has been seen on the RTX 3060 Ti.
+- **What exposed the feet-based back-face test in dev.28 is unknown** (section 12). The owner chose to leave it (2026-12-03); the sandbox A/B (dev.27 against dev.29 at a one-block step, vanilla at 32 blocks) is the way in if it is picked up.
+- **Not human-tested:** dev.30 in third person and beside a cached wall; the shader-table crash (dev.27) with a real shader-heavy mod list; sub-block shadows at low sun.
 - **GitHub issue 2:** fixed in dev.22, no reply yet; the owner replies himself (a draft can be offered).
 - **The general glacier texture rule** does not handle another mod's wildcard glacier textures after baking; such blocks stay at their paint.
-- **`dev/DocCheck.ps1`:** 14,752 checks, 2 failures (2026-12-03), both pre-existing: two git-ignored files under `notes/` (`rain-weather-dev23/live-test/packet-probe/results.txt`, `rain-weather-dev25/checks-1.22.0.txt`) hold a personal Windows path. The check reads every file on disk, ignored ones included; nothing tracked is affected. The source-file count in `STATUS.md` was corrected to 198 (`LodWetSlab.cs`).
+- **`dev/DocCheck.ps1`:** 14,767 checks, 2 failures (2026-12-03, after dev.30), both pre-existing: two git-ignored files under `notes/` (`rain-weather-dev23/live-test/packet-probe/results.txt`, `rain-weather-dev25/checks-1.22.0.txt`) hold a personal Windows path. The check reads every file on disk, ignored ones included; nothing tracked is affected. The source-file count in `STATUS.md` is now 200 (`LodWetSlab.cs`, `ShaderTableGrowth.cs`, `LodSubBlockProfiles.cs`).

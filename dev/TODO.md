@@ -4,7 +4,7 @@
 
 ## Start here
 
-Read [Session 146](sessions/SESSION_146.md) for **0.5.4-dev.21-dev.26** (`181ea2e`, session still open; fast checks `33,399` assertions, `0` failures on `1.22.0` and `1.22.7`; copy-installed in both local Mods profiles, not pushed): distant glacier ice at its texture's opacity (dev.21, decision 127), cached light from `applyLight`'s closed form with the level-0 grey so a raised `minbrightness` no longer turns cached ground cyan (dev.22, decision 128, G311; owner: "Minbrightness matches great"), dev.23's slab-mod glacier half blocks plus glacier seam faces on level-0 chunk planes (decision 129, G426-G428), slab steps at the vanilla edge (dev.24, decision 130, G429; owner: no more holes), slabs under water and the wavy sea-floor sand tiles (dev.25, decisions 131-132, G430-G431; owner: "Looks good"), and slabs at the waterline as a `wet:` palette variant (dev.26, decision 131, G432-G433). Open items under **"What Session 146 left open"** below.
+Read [Session 146](sessions/SESSION_146.md) for **0.5.4-dev.21-dev.30** (`2fdeaa0`; fast checks `33,533` assertions, `0` failures on `1.22.0` and `1.22.7`; copy-installed in both local Mods profiles, not pushed): distant glacier ice at its texture's opacity (dev.21, decision 127), cached light from `applyLight`'s closed form with the level-0 grey so a raised `minbrightness` no longer turns cached ground cyan (dev.22, decision 128, G311; owner: "Minbrightness matches great"), dev.23's slab-mod glacier half blocks plus glacier seam faces on level-0 chunk planes (decision 129, G426-G428), slab steps at the vanilla edge (dev.24, decision 130, G429; owner: no more holes), slabs under water and the wavy sea-floor sand tiles (dev.25, decisions 131-132, G430-G431; owner: "Looks good"), and slabs at the waterline as a `wet:` palette variant (dev.26, decision 131, G432-G433). Open items under **"What Session 146 left open"** below. dev.27-dev.30: the game's shader table grows to fit every mod (decision 133, G434), level-0 sub-blocks (decision 134; dev.29 removed their AMD per-vertex cost, G435), and packed back-face tests measured from the eye, not the feet (decision 135, G436; owner: "It's fixed.").
 
 Read [Session 145](sessions/SESSION_145.md) for **0.5.4-dev.20** (`f6b57b3`, fast checks `33,089` assertions, `0` failures on `1.22.0` and `1.22.7`, 14-variant OpenGL ownership shader/pixel verification passing; copy-installed in both local Mods profiles, not pushed): fixes see-through 1-block L-shaped vertical hillside seam holes while keeping zero overlap (`OverlapMarginBlocks = 0`) via `VanillaChunkBoundsPatch` (Harmony unification on `ChunkRenderer.AddTesselatedChunk` + `TesselatedChunk.MergeIfEqual`, `.dlexact spherepatch [on|off]`), tri-state full-pool `ReadDrawBounds` (`Unavailable | Exact | Split`), `DrawsGround` LOD 1 gating, same-frame `Before/0.994` upload refreshes, ground-only `edgeY` plane checks in `lodownershiptest.fsh`, and `±1 X/Z` halo + ready-air-cell gating in `CanSkipSectionByPublishedMask` (decision 126, G424–G425). Owner verified visually on RX 9070 XT (*"Looks good, I don't see any holes like before."*). Open follow-up under **"What Session 145 left open"** below: `.dlexact audit` still reported non-zero `hidden with nothing drawing` counts (`122` at `96` render distance, `12` at `32` render distance).
 Read [Session 144](sessions/SESSION_144.md) for **0.5.4-dev.19** (`e64004c`; `dev.1`–`dev.19`, fast checks `33,047`
@@ -109,9 +109,11 @@ fast tier passes (27,056 assertions at 0.5.2-dev.52). Session 118 built the ModD
 is solved for him by the all-cores garbage collector, an opt-in switch on General (0.4.134, settled
 decision 54), and the game's chunk thread rests when it has nothing to do (0.4.132, settled decision 53).
 
-### What Session 146 left open (`0.5.4-dev.26`, session still open)
+### What Session 146 left open (`0.5.4-dev.30`)
 
-- **NVIDIA:** dev.21-dev.26 not yet seen on the RTX 3060 Ti.
+- **NVIDIA:** dev.21-dev.30 not yet seen on the RTX 3060 Ti.
+- **What exposed the feet-based back-face test in dev.28 (parked by the owner, 2026-12-03):** the test dates from 0.5.3-dev.56 and dev.27's and dev.28's shaders behave alike, yet the owner, with vanilla at 32 blocks and often standing beside cached ground, never saw the hole before dev.28. dev.30 fixed the hole; the trigger is unknown ([Session 146](sessions/SESSION_146.md), section 12, G436). Way in: a sandbox A/B at a one-block step with vanilla at 32 blocks, dev.27 against dev.29 (ask before launching); suspects are dev.28's changes to ordinary faces (packed tag fields, the flat-cap rule, cluster bounds, mesher sort and merge keys).
+- **Not human-tested:** dev.30 in third person beside a cached wall; the shader-table growth (dev.27) with a real shader-heavy mod list; sub-block shadows at low sun.
 - **Deferred by review:** stacked slab cells in one run at a chunk plane (dev.24, none found in the sample); per-face tiling, underside UV parity and the redundant final modulo in the band shader's tile selector (dev.25).
 - **GitHub issue 2:** fixed in dev.22; no reply posted. The owner replies himself; offer a draft.
 - **Not covered:** lake ice (alpha 149, same pattern, never measured); another mod's wildcard glacier texture after baking (G427) stays at its paint.
@@ -393,8 +395,6 @@ in the git-ignored `notes/`). Distance haze and terrain shadows are done (Sessio
   changelog, and for nothing wider. Do not merge, close or comment on it. Local `backup/before-credit-split` keeps
   the pre-split history and is never pushed; delete it once the owner is happy.
 - **Reports to others, the owner's call:** Anego about G307 and the map layers, Algernon about the race (G306).
-  Dropped by the owner: the Sheydermod crash and its 100-slot shader table (still unguarded; diagnosis in
-  `dev/PLAYER_REPORTS.md`, item 1).
 - **At release:** the changelog's `[0.5.2-dev.N]` sections fold into the release entry, the disclaimer about 1.22.0
   goes on the mod page, and modinfo's description is checked again. dev.1 to dev.7 are not pushed.
 

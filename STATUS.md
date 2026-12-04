@@ -4,25 +4,32 @@
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
 **Status date:** `2026-12-03`
-**Mod version:** `0.5.4-dev.26` ([Session 146](dev/sessions/SESSION_146.md), commit `181ea2e`, session still open), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, not pushed; dev.22 and dev.24-dev.26 owner-played, dev.23 unplayed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
+**Mod version:** `0.5.4-dev.30` ([Session 146](dev/sessions/SESSION_146.md), commit `2fdeaa0`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, not pushed; every Session 146 build owner-played except dev.23. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
-**Source files:** `198` C# files under `VintageHorizons/src`
+**Source files:** `200` C# files under `VintageHorizons/src`
 **Assist protocol:** `1` (feature bit 3 and append-only far-climate pair since `0.5.3-dev.6`; `AssistHello.MaxBlobFormat` field 7 since `0.5.4-dev.11`)
 **Blob format:** `5` (native `libzstd` SoA delta format since `0.5.4-dev.11`; backward-compatible format-4 reads and background v5->v4 transcoding for `0.5.3` assist clients)
 **Database schema:** `6` (column fingerprints carry their own rule version, now `2`)
 
 ## Current result
 
-**0.5.4-dev.24-dev.26 (`c985a5e`, `951b7bd`, `181ea2e`, Session 146, still open): slabs at the vanilla edge and in water.** Verified with `33,399` fast-check assertions and `0` failures on both `1.22.0` and `1.22.7`, `0` Release warnings, packaged (`dist/dodenslandscapes_0.5.4-dev.26.zip`, `93` entries, `1,184,799` bytes, SHA-256 `7fe5f61590997dfbc06e3578f2b9648d00021e7abb8c57ded1d0a7a0be5a434e`), copy-installed in both local Mods profiles, not pushed. All three designed and code-reviewed with ChatGPT Sol to `[APPROVE]`.
+**0.5.4-dev.27-dev.30 (`470749f`, `aec33c2`, `1822a0c`, `2fdeaa0`, Session 146): the shader table, sub-blocks, and ground one block above the feet.** Verified with `33,533` fast-check assertions and `0` failures on both `1.22.0` and `1.22.7`, packaged (`dist/dodenslandscapes_0.5.4-dev.30.zip`, `94` entries, `1,197,521` bytes, SHA-256 `b28adb16679cc589dd6f64a5470e6b936394458333b994a72b52d0ec9a97fca3`), copy-installed in both local Mods profiles, not pushed. Each designed and reviewed with ChatGPT Sol to `[APPROVE]`.
+
+- **The game's shader table (`dev.27`, decision 133, G434):** the game holds 100 named shaders, 50 for mods, and crashed on the next; the table now grows before any mod's registration overflows it. Owner-played with no visible change; the crash was not reproduced in game.
+- **Sub-blocks (`dev.28`-`dev.29`, decision 134, G435):** level 0 draws fruit trunks, boulders, palisades and four slab materials at their own size (+0.79% quads, mesh time +1.0% on the owner's cache). dev.28's const box arrays cost AMD scratch memory per vertex (300 to 50 FPS); dev.29's `switch` measured 14.1 to 0.69 ms per 16M vertices offline. Owner: "The sub blocks look good", "Performance is back."
+- **Ground one block above the feet (`dev.30`, decision 135, G436):** the packed back-face tests measured from `Entity.CameraPos`, the feet, not the eye, so cached tops one block above the player vanished. They now subtract the eye offset from the inverted view matrix. Proven offline on the owner's GPU with the real shaders; owner: "It's fixed." What made the old test show from dev.28 on is not found; parked by the owner.
+- **Open:** the dev.28 trigger, NVIDIA, third person beside a cached wall ([TODO](dev/TODO.md), "What Session 146 left open").
+
+## Previous checkpoints
+
+**0.5.4-dev.24-dev.26 (`c985a5e`, `951b7bd`, `181ea2e`, Session 146): slabs at the vanilla edge and in water.** Verified with `33,399` fast-check assertions and `0` failures on both `1.22.0` and `1.22.7`, `0` Release warnings, packaged (`dist/dodenslandscapes_0.5.4-dev.26.zip`, `93` entries, `1,184,799` bytes, SHA-256 `7fe5f61590997dfbc06e3578f2b9648d00021e7abb8c57ded1d0a7a0be5a434e`), copy-installed in both local Mods profiles, not pushed. All three designed and code-reviewed with ChatGPT Sol to `[APPROVE]`.
 
 - **Slab steps at the vanilla edge (`dev.24`, decision 130, G429):** vanilla draws every slab half a block tall, the cache only surface slabs, so half-block holes opened along the edge. On chunk planes a slab now covers only its lower half, with cave fill handled cell by cell; +0.61% quads on the owner's cache, draw clusters unchanged. Owner-played: no more holes.
 - **Slabs under water and the wavy sand (`dev.25`, decisions 131-132, G430-G431):** capture reads liquid first, so slabs under water were never drawn; they are now read from the cell's solid layer. The sea floor's `sandwavy` tiles are laid by position with the engine's selector (`scripts/tile-selector-check.py`, 3,840/3,840 on both games). Owner-played: "Looks good."
 - **Slabs at the waterline (`dev.26`, decision 131, G432-G433):** a slab with water over its top half keeps the cell as a `wet:<liquid code>` palette variant in the existing variant tail (`dev/WIRE_HISTORY.md`), drawn as the half slab plus the water; as water where half blocks are off; voted as water by parents. Older versions draw it as a dry, untextured slab. Existing caches change on recapture. `WetSlabChecks` (65 assertions, every fix mutation-tested). Owner-played: "Excellent. This looks good."
 - **Open:** NVIDIA, issue 2's reply, and the review deferrals ([TODO](dev/TODO.md), "What Session 146 left open").
-
-## Previous checkpoints
 
 **0.5.4-dev.21-dev.23 (`82fc3cf`, `1c7fa47`, `64c961f`, Session 146): glacier ice matches vanilla, and raised `minbrightness` matches at night.** Verified with `33,244` fast-check assertions and `0` failures on both `1.22.0` and `1.22.7` (the checks' game DLLs confirmed per run), `0` Release warnings, packaged (`dist/dodenslandscapes_0.5.4-dev.23.zip`, `93` entries, `1,179,018` bytes, SHA-256 `f82f0284b8435ae388021247a2e5fd2bde709e22e88942ebfd3e40e18e04c347`), copy-installed in both local Mods profiles, not pushed. All three designed and code-reviewed with ChatGPT Sol to `[APPROVE]`.
 
@@ -31,7 +38,7 @@
 - **Glacier seam faces (`dev.23`, decision 129, G426, G428):** at the edge of vanilla's see-through ice the eye passed into the cached chunk's hollow inside. At level 0, glacier ice now covers nothing on a 32-block chunk plane; cave-filled cells are asked by cell and still cover. `GlacierSeamChecks` (74 assertions, every rule mutation-tested); `glacierfield` on the owner's cache: +0.11% quads over 657 sections, draw clusters, water and mesh time unchanged. Owner-played 2026-12-03: "it all looked good".
 - **Open:** NVIDIA, and a reply to issue 2 ([TODO](dev/TODO.md), "What Session 146 left open").
 
-[Session 146](dev/sessions/SESSION_146.md) records `0.5.4-dev.21` through `0.5.4-dev.26`.
+[Session 146](dev/sessions/SESSION_146.md) records `0.5.4-dev.21` through `0.5.4-dev.30`.
 
 **0.5.4-dev.20 (`f6b57b3`, Session 145): Vertical hillside terrain seam holes fixed while keeping zero overlap (`OverlapMarginBlocks = 0`).** Verified with `33,089` fast-check assertions and `0` failures on both `1.22.0` and `1.22.7`, `0` Release warnings, all 14 ownership shader variants + 7 GPU pixel assertions passing in real OpenGL on both installs, packaged (`dist/dodenslandscapes_0.5.4-dev.20.zip`, `93` entries, `1,177,740` bytes, `DodensLandscapes.dll` only, `0` `.pdb`s, SHA-256 `9CCA7BD5AB18EE1C010473831E12DC18FDF0BD37995EC2E03C56A1460F01C2B0`), and copy-installed in both local Mods profiles.
 
