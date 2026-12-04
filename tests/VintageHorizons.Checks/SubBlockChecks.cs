@@ -68,15 +68,21 @@ public static class SubBlockChecks
         var count = Regex.Match(include, @"const int VH_SUBBLOCK_COUNT = (\d+);");
         c.True(count.Success && int.Parse(count.Groups[1].Value) == LodSubBlockProfiles.Count,
             "the shader's table holds as many boxes as LodSubBlockProfiles");
-        int[][] mins = Vectors(include, "vhSubBlockMin"), maxs = Vectors(include, "vhSubBlockMax");
-        bool same = mins.Length == LodSubBlockProfiles.Count && maxs.Length == LodSubBlockProfiles.Count;
+        var boxes = Regex.Matches(include, @"case (\d+)u: return (\d+)u;")
+            .ToDictionary(m => int.Parse(m.Groups[1].Value), m => uint.Parse(m.Groups[2].Value));
+        bool same = boxes.Count == LodSubBlockProfiles.Count;
         for (int i = 1; same && i < LodSubBlockProfiles.Count; i++)
         {
             var b = LodSubBlockProfiles.Get(i);
-            same = mins[i].SequenceEqual(new int[] { b.MinX, b.MinY, b.MinZ })
-                && maxs[i].SequenceEqual(new int[] { b.MaxX, b.MaxY, b.MaxZ });
+            same = boxes.TryGetValue(i, out uint v)
+                && new[] { v & 31, v >> 5 & 31, v >> 10 & 31, v >> 15 & 31, v >> 20 & 31, v >> 25 & 31 }
+                    .SequenceEqual(new[] { b.MinX, b.MinY, b.MinZ, b.MaxX, b.MaxY, b.MaxZ }.Select(n => (uint)n));
         }
         c.True(same, "every box in the shader's table is LodSubBlockProfiles' box of the same number");
+        // 0.5.4-dev.28 held the table as constant arrays indexed per vertex; AMD's compiler copies
+        // those into scratch memory for every vertex, and FPS fell from about 300 to 50.
+        c.True(!Regex.IsMatch(include, @"const\s+\w+\s+\w+\s*\["),
+            "the shader's table is no constant array (per-vertex indexing goes to scratch memory)");
         c.True(LodSubBlockProfiles.Count - 1 <= LodSubBlockProfiles.MaximumId, "every number fits a packed face");
         var five = new[] { "lodterrainpackeddepth.vsh", "lodterrainpackedouterdepth.vsh", "lodterrainpackedsoliddepth.vsh",
             "lodshadowmap.vsh" }.Select(f => Path.Combine("shaders", f)).Append(Path.Combine("shaderincludes", "lodterrainbody.vsh"));
@@ -91,16 +97,6 @@ public static class SubBlockChecks
                     && (backface < 0 || inset < backface) && (position < 0 || inset < position),
                 $"{Path.GetFileName(f)} moves sub-block faces in before any backface test or position");
         }
-    }
-
-    static int[][] Vectors(string src, string name)
-    {
-        int at = src.IndexOf("const ivec3 " + name, StringComparison.Ordinal);
-        int end = src.IndexOf(");", at, StringComparison.Ordinal);
-        string body = src[src.IndexOf("](", at, StringComparison.Ordinal)..end];
-        return Regex.Matches(body, @"ivec3\((\d+), (\d+), (\d+)\)")
-            .Select(m => new[] { int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value), int.Parse(m.Groups[3].Value) })
-            .ToArray();
     }
 
     static void RecordRoundTrip(Check c)

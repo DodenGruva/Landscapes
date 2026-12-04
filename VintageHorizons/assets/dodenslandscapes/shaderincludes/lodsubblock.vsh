@@ -9,88 +9,57 @@
 // The table is LodSubBlockProfiles, in sixteenths of a block; a check compares the two entry by
 // entry. Numbers are only ever appended.
 const int VH_SUBBLOCK_COUNT = 40;
-const ivec3 vhSubBlockMin[VH_SUBBLOCK_COUNT] = ivec3[VH_SUBBLOCK_COUNT](
-    ivec3(0, 0, 0),
-    ivec3(5, 0, 5),
-    ivec3(1, 0, 1),
-    ivec3(0, 0, 0),
-    ivec3(12, 0, 0),
-    ivec3(0, 0, 0),
-    ivec3(0, 0, 12),
-    ivec3(0, 0, 0),
-    ivec3(12, 0, 0),
-    ivec3(0, 0, 12),
-    ivec3(12, 0, 12),
-    ivec3(4, 0, 0),
-    ivec3(0, 0, 0),
-    ivec3(4, 0, 12),
-    ivec3(0, 0, 12),
-    ivec3(0, 0, 4),
-    ivec3(0, 0, 0),
-    ivec3(12, 0, 4),
-    ivec3(12, 0, 0),
-    ivec3(0, 0, 0),
-    ivec3(12, 0, 0),
-    ivec3(0, 0, 0),
-    ivec3(0, 0, 12),
-    ivec3(0, 0, 0),
-    ivec3(12, 0, 0),
-    ivec3(0, 0, 12),
-    ivec3(12, 0, 12),
-    ivec3(4, 0, 0),
-    ivec3(0, 0, 0),
-    ivec3(4, 0, 12),
-    ivec3(0, 0, 12),
-    ivec3(0, 0, 4),
-    ivec3(0, 0, 0),
-    ivec3(12, 0, 4),
-    ivec3(12, 0, 0),
-    ivec3(0, 8, 0),
-    ivec3(0, 0, 0),
-    ivec3(8, 0, 0),
-    ivec3(0, 0, 0),
-    ivec3(0, 0, 8));
-const ivec3 vhSubBlockMax[VH_SUBBLOCK_COUNT] = ivec3[VH_SUBBLOCK_COUNT](
-    ivec3(16, 16, 16),
-    ivec3(11, 16, 11),
-    ivec3(15, 6, 15),
-    ivec3(4, 16, 16),
-    ivec3(16, 16, 16),
-    ivec3(16, 16, 4),
-    ivec3(16, 16, 16),
-    ivec3(4, 16, 4),
-    ivec3(16, 16, 4),
-    ivec3(4, 16, 16),
-    ivec3(16, 16, 16),
-    ivec3(16, 16, 4),
-    ivec3(12, 16, 4),
-    ivec3(16, 16, 16),
-    ivec3(12, 16, 16),
-    ivec3(4, 16, 16),
-    ivec3(4, 16, 12),
-    ivec3(16, 16, 16),
-    ivec3(16, 16, 12),
-    ivec3(4, 10, 16),
-    ivec3(16, 10, 16),
-    ivec3(16, 10, 4),
-    ivec3(16, 10, 16),
-    ivec3(4, 10, 4),
-    ivec3(16, 10, 4),
-    ivec3(4, 10, 16),
-    ivec3(16, 10, 16),
-    ivec3(16, 10, 4),
-    ivec3(12, 10, 4),
-    ivec3(16, 10, 16),
-    ivec3(12, 10, 16),
-    ivec3(4, 10, 16),
-    ivec3(4, 10, 12),
-    ivec3(16, 10, 16),
-    ivec3(16, 10, 12),
-    ivec3(16, 16, 16),
-    ivec3(8, 16, 16),
-    ivec3(16, 16, 16),
-    ivec3(16, 16, 8),
-    ivec3(16, 16, 16));
+// The box, min X Y Z then max X Y Z in five bits each. A switch, not an indexed constant array:
+// AMD's compiler copies a constant array indexed by a per-vertex value into scratch memory for
+// every vertex, whether or not the face is a sub-block, and that made every packed pass about ten
+// times dearer in the vertex stage (0.5.4-dev.28: 300 to 50 FPS on an RX 9070 XT).
+uint vhSubBlockBox(uint profile)
+{
+    switch (profile)
+    {
+        case 0u: return 554172416u; // min 0 0 0, max 16 16 16
+        case 1u: return 386241541u; // min 5 0 5, max 11 16 11
+        case 2u: return 510100481u; // min 1 0 1, max 15 6 15
+        case 3u: return 553779200u; // min 0 0 0, max 4 16 16
+        case 4u: return 554172428u; // min 12 0 0, max 16 16 16
+        case 5u: return 151519232u; // min 0 0 0, max 16 16 4
+        case 6u: return 554184704u; // min 0 0 12, max 16 16 16
+        case 7u: return 151126016u; // min 0 0 0, max 4 16 4
+        case 8u: return 151519244u; // min 12 0 0, max 16 16 4
+        case 9u: return 553791488u; // min 0 0 12, max 4 16 16
+        case 10u: return 554184716u; // min 12 0 12, max 16 16 16
+        case 11u: return 151519236u; // min 4 0 0, max 16 16 4
+        case 12u: return 151388160u; // min 0 0 0, max 12 16 4
+        case 13u: return 554184708u; // min 4 0 12, max 16 16 16
+        case 14u: return 554053632u; // min 0 0 12, max 12 16 16
+        case 15u: return 553783296u; // min 0 0 4, max 4 16 16
+        case 16u: return 419561472u; // min 0 0 0, max 4 16 12
+        case 17u: return 554176524u; // min 12 0 4, max 16 16 16
+        case 18u: return 419954700u; // min 12 0 0, max 16 16 12
+        case 19u: return 547487744u; // min 0 0 0, max 4 10 16
+        case 20u: return 547880972u; // min 12 0 0, max 16 10 16
+        case 21u: return 145227776u; // min 0 0 0, max 16 10 4
+        case 22u: return 547893248u; // min 0 0 12, max 16 10 16
+        case 23u: return 144834560u; // min 0 0 0, max 4 10 4
+        case 24u: return 145227788u; // min 12 0 0, max 16 10 4
+        case 25u: return 547500032u; // min 0 0 12, max 4 10 16
+        case 26u: return 547893260u; // min 12 0 12, max 16 10 16
+        case 27u: return 145227780u; // min 4 0 0, max 16 10 4
+        case 28u: return 145096704u; // min 0 0 0, max 12 10 4
+        case 29u: return 547893252u; // min 4 0 12, max 16 10 16
+        case 30u: return 547762176u; // min 0 0 12, max 12 10 16
+        case 31u: return 547491840u; // min 0 0 4, max 4 10 16
+        case 32u: return 413270016u; // min 0 0 0, max 4 10 12
+        case 33u: return 547885068u; // min 12 0 4, max 16 10 16
+        case 34u: return 413663244u; // min 12 0 0, max 16 10 12
+        case 35u: return 554172672u; // min 0 8 0, max 16 16 16
+        case 36u: return 553910272u; // min 0 0 0, max 8 16 16
+        case 37u: return 554172424u; // min 8 0 0, max 16 16 16
+        case 38u: return 285736960u; // min 0 0 0, max 16 16 8
+        case 39u: return 554180608u; // min 0 0 8, max 16 16 16
+        default: return 0u;
+    }
+}
 
 // The box number this face carries, or 0 for a whole cell.
 uint vhSubBlockProfile(uint face, uint geometry, uint heights)
@@ -117,8 +86,11 @@ void vhSubBlockInset(uint face, uint profile, inout float x0, inout float x1, in
     else if (face == 5u) z0 = z1;
     else y1 = y0;
 
-    vec3 lo = vec3(vhSubBlockMin[profile]) / 16.0;
-    vec3 hi = vec3(16 - vhSubBlockMax[profile]) / 16.0;
+    uint vhBox = vhSubBlockBox(profile);
+    ivec3 vhBoxMin = ivec3(vhBox & 31u, (vhBox >> 5u) & 31u, (vhBox >> 10u) & 31u);
+    ivec3 vhBoxMax = ivec3((vhBox >> 15u) & 31u, (vhBox >> 20u) & 31u, (vhBox >> 25u) & 31u);
+    vec3 lo = vec3(vhBoxMin) / 16.0;
+    vec3 hi = vec3(16 - vhBoxMax) / 16.0;
     x0 += lo.x;
     x1 -= hi.x;
     z0 += lo.z;
@@ -137,6 +109,6 @@ void vhSubBlockInset(uint face, uint profile, inout float x0, inout float x1, in
     {
         float cell = floor(y0);
         y0 = max(y0, cell + lo.y);
-        y1 = max(y0, min(y1, cell + float(vhSubBlockMax[profile].y) / 16.0));
+        y1 = max(y0, min(y1, cell + float(vhBoxMax.y) / 16.0));
     }
 }
