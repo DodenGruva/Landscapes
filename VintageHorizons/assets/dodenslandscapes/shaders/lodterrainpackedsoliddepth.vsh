@@ -25,6 +25,8 @@ uniform float vhTaaStartPixels;
 uniform float vhTaaFullPixels;
 
 uniform int packedBackfaceCull;
+// The eye the view is drawn from, relative to the game's CameraPos (the player's feet).
+uniform vec3 vhEyeOffset;
 uniform float bandSinkBlocks;
 
 const int TINT_SLOTS = 64;
@@ -53,14 +55,18 @@ void main()
     vhSubBlockInset(vhFace, vhSubBlock, vhX0, vhX1, vhY0, vhY1, vhZ0, vhZ1);
 
     float vhSinkY = int(vhColor >> 24u) / TINT_SLOTS != 1 ? bandSinkBlocks : 0.0;
-    float vhPlaneY = vhRecordOrigin.y + vhY0 - vhSinkY;
+    // vhRecordOrigin is relative to the game's CameraPos, the player's feet; the eye the view is
+    // drawn from stands vhEyeOffset away (eye height, plus the third-person pull-back). Every
+    // which-side-of-the-camera test measures from the eye, or tops between feet and eye vanish.
+    vec3 vhEyeRel = vhRecordOrigin.xyz - vhEyeOffset;
+    float vhPlaneY = vhEyeRel.y + vhY0 - vhSinkY;
     bool vhNoWarpY = glitchWaviness <= 0.1 && (perceptionEffectId != 2 || perceptionEffectIntensity <= 0.0);
     bool vhBackface = packedBackfaceCull != 0
         && ((vhNoWarpY && ((vhFace == 0u && vhPlaneY <= 0.0) || (vhFace == 1u && vhPlaneY >= 0.0)))
-            || (vhFace == 2u && vhRecordOrigin.x + vhX0 <= 0.0)
-            || (vhFace == 3u && vhRecordOrigin.x + vhX1 >= 0.0)
-            || (vhFace == 4u && vhRecordOrigin.z + vhZ0 <= 0.0)
-            || (vhFace == 5u && vhRecordOrigin.z + vhZ1 >= 0.0));
+            || (vhFace == 2u && vhEyeRel.x + vhX0 <= 0.0)
+            || (vhFace == 3u && vhEyeRel.x + vhX1 >= 0.0)
+            || (vhFace == 4u && vhEyeRel.z + vhZ0 <= 0.0)
+            || (vhFace == 5u && vhEyeRel.z + vhZ1 >= 0.0));
     if (vhBackface)
     {
         gl_Position = vec4(2.0, 0.0, 0.0, 1.0);

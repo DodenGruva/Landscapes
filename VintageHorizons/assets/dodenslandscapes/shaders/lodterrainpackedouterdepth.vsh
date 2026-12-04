@@ -25,6 +25,8 @@ uniform float vhTaaStartPixels;
 uniform float vhTaaFullPixels;
 
 uniform int packedBackfaceCull;
+// The eye the view is drawn from, relative to the game's CameraPos (the player's feet).
+uniform vec3 vhEyeOffset;
 uniform int plantTextureEnabled;
 uniform int markerMinimum;
 uniform float bandSinkBlocks;
@@ -60,14 +62,18 @@ void main()
     vhSubBlockInset(vhFace, vhSubBlock, vhX0, vhX1, vhY0, vhY1, vhZ0, vhZ1);
 
     float vhSinkY = bandSinkBlocks;
-    float vhPlaneY = vhRecordOrigin.y + vhY0 - vhSinkY;
+    // vhRecordOrigin is relative to the game's CameraPos, the player's feet; the eye the view is
+    // drawn from stands vhEyeOffset away (eye height, plus the third-person pull-back). Every
+    // which-side-of-the-camera test measures from the eye, or tops between feet and eye vanish.
+    vec3 vhEyeRel = vhRecordOrigin.xyz - vhEyeOffset;
+    float vhPlaneY = vhEyeRel.y + vhY0 - vhSinkY;
     bool vhNoWarpY = glitchWaviness <= 0.1 && (perceptionEffectId != 2 || perceptionEffectIntensity <= 0.0);
     bool vhBackface = packedBackfaceCull != 0
         && ((vhNoWarpY && ((vhFace == 0u && vhPlaneY <= 0.0) || (vhFace == 1u && vhPlaneY >= 0.0)))
-            || (vhFace == 2u && vhRecordOrigin.x + vhX0 <= 0.0)
-            || (vhFace == 3u && vhRecordOrigin.x + vhX1 >= 0.0)
-            || (vhFace == 4u && vhRecordOrigin.z + vhZ0 <= 0.0)
-            || (vhFace == 5u && vhRecordOrigin.z + vhZ1 >= 0.0));
+            || (vhFace == 2u && vhEyeRel.x + vhX0 <= 0.0)
+            || (vhFace == 3u && vhEyeRel.x + vhX1 >= 0.0)
+            || (vhFace == 4u && vhEyeRel.z + vhZ0 <= 0.0)
+            || (vhFace == 5u && vhEyeRel.z + vhZ1 >= 0.0));
     if (vhBackface)
     {
         gl_Position = vec4(2.0, 0.0, 0.0, 1.0);
@@ -79,7 +85,7 @@ void main()
     {
         if (vhY0 == vhY1)
         {
-            vec3 vhFlatRel = vhRecordOrigin.xyz + vec3((vhX0 + vhX1) * 0.5, vhY0 - vhSinkY, (vhZ0 + vhZ1) * 0.5);
+            vec3 vhFlatRel = vhEyeRel + vec3((vhX0 + vhX1) * 0.5, vhY0 - vhSinkY, (vhZ0 + vhZ1) * 0.5);
             float vhFlatDist = length(vhFlatRel);
             if (vhFlatDist > 32.0 && abs(vhFlatRel.y) < 0.16 * vhFlatDist)
             {
@@ -89,7 +95,7 @@ void main()
         }
         else if (vhX0 != vhX1 && vhZ0 != vhZ1)
         {
-            vec2 vhMidRel = vhRecordOrigin.xz + vec2((vhX0 + vhX1) * 0.5, (vhZ0 + vhZ1) * 0.5);
+            vec2 vhMidRel = vhEyeRel.xz + vec2((vhX0 + vhX1) * 0.5, (vhZ0 + vhZ1) * 0.5);
             uint vhThinHash = uint(int(vhX0) * 7 + int(vhZ0) * 13
                 + vhRecordMask.x * 31 + vhRecordMask.y * 61) & 31u;
             float vhThinDist = 352.0 + float(vhThinHash) * 4.0;
@@ -145,7 +151,7 @@ void main()
     {
         bool vhMarkerSheet = (vhGeometry & 0x80000000u) != 0u;
         vec3 vhMarkerCentre = vec3(vhX0 + 0.5, (vhY0 + vhY1) * 0.5, vhZ0 + 0.5);
-        vec3 vhToCamera = -(vhRecordOrigin.xyz + vhMarkerCentre);
+        vec3 vhToCamera = -(vhEyeRel + vhMarkerCentre);
         float vhMarkerDistance = max(length(vhToCamera), 0.001);
         vhToCamera /= vhMarkerDistance;
         if (vhFace == 7u) vhMarkerCentre += vhToCamera * 0.75;
@@ -162,7 +168,7 @@ void main()
     }
     else if (vhFace >= 6u && vhY0 == vhY1)
     {
-        uint vhFlatCorner = vhRecordOrigin.y + vhY0 > 0.0 ? (4u - vhLogicalCorner) % 4u : vhLogicalCorner;
+        uint vhFlatCorner = vhEyeRel.y + vhY0 > 0.0 ? (4u - vhLogicalCorner) % 4u : vhLogicalCorner;
         vertexPositionIn = vhFlatCorner == 0u ? vec3(vhX0, vhY0, vhZ0)
             : vhFlatCorner == 1u ? vec3(vhX0, vhY0, vhZ1)
             : vhFlatCorner == 2u ? vec3(vhX1, vhY0, vhZ1)
@@ -175,7 +181,7 @@ void main()
         vec2 vhPlaneB = vec2(vhX1, vhFace == 6u ? vhZ1 : vhZ0);
         vec2 vhPlaneMiddle = (vhPlaneA + vhPlaneB) * 0.5;
         vec2 vhPlaneAlong = vhPlaneB - vhPlaneA;
-        if (dot(vec2(-vhPlaneAlong.y, vhPlaneAlong.x), -(vhRecordOrigin.xz + vhPlaneA)) < 0.0)
+        if (dot(vec2(-vhPlaneAlong.y, vhPlaneAlong.x), -(vhEyeRel.xz + vhPlaneA)) < 0.0)
         {
             vec2 vhPlaneSwap = vhPlaneA;
             vhPlaneA = vhPlaneB;
@@ -188,8 +194,8 @@ void main()
             ? vec3(vhPlaneEnd.x, vhY0, vhPlaneEnd.y)
             : vec3(mix(vhPlaneEnd.x, vhPlaneMiddle.x, vhPlaneNarrow), vhY1,
                 mix(vhPlaneEnd.y, vhPlaneMiddle.y, vhPlaneNarrow));
-        if (vhX0 == vhX1) vertexPositionIn.x += vhRecordOrigin.x + vhX0 < 0.0 ? 0.06 : -0.06;
-        else if (vhZ0 == vhZ1) vertexPositionIn.z += vhRecordOrigin.z + vhZ0 < 0.0 ? 0.06 : -0.06;
+        if (vhX0 == vhX1) vertexPositionIn.x += vhEyeRel.x + vhX0 < 0.0 ? 0.06 : -0.06;
+        else if (vhZ0 == vhZ1) vertexPositionIn.z += vhEyeRel.z + vhZ0 < 0.0 ? 0.06 : -0.06;
         vhPlaneUv = vec2(vhPlaneFarEnd != (vhFace == 7u) ? 1.0 : 0.0, vhLogicalCorner < 2u ? 1.0 : 0.0);
     }
     else

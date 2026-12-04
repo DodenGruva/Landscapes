@@ -51,6 +51,8 @@ uniform float vhTaaFullPixels;
 // global Y warping: the warp never changes which side of its X/Z plane the camera occupies.
 // It follows the ordinary back-face switch so `.dlbackface off` remains a complete escape.
 uniform int packedBackfaceCull;
+// The eye the view is drawn from, relative to the game's CameraPos (the player's feet).
+uniform vec3 vhEyeOffset;
 
 // The Plant Textures setting. Off, a crossed plane drops its slot here and draws plain, narrowing
 // toward its top, so the setting takes effect at once with nothing to remesh.

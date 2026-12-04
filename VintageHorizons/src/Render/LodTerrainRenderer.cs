@@ -7509,6 +7509,7 @@ public partial class LodTerrainRenderer : IRenderer
         // Keeping it tied to the established switch makes `.dlbackface off` disable both
         // the early exact rejection and OpenGL's later winding rejection together.
         prog.Uniform("packedBackfaceCull", OpaqueBackfaceCulling ? 1 : 0);
+        prog.Uniform("vhEyeOffset", EyeOffset());
         // Distant anti-aliasing's nudge. Declared in the shared vertex inputs, because the water
         // programs receive this same upload and the engine throws on a name a program never
         // declared; only the terrain body reads them. A zero scale is "off" in the shader. The
@@ -8603,6 +8604,7 @@ public partial class LodTerrainRenderer : IRenderer
         target.UniformMatrix("viewMatrix", rapi.CameraMatrixOriginf);
         target.UniformMatrix("projectionMatrix", rapi.CurrentProjectionMatrix);
         target.Uniform("packedBackfaceCull", OpaqueBackfaceCulling ? 1 : 0);
+        target.Uniform("vhEyeOffset", EyeOffset());
         target.Uniform("vhTaaBlockScale", taaActiveThisFrame ? taaBlockScale : 0f);
         target.Uniform("vhTaaJitterX", taaJitterX);
         target.Uniform("vhTaaJitterY", taaJitterY);
@@ -8623,6 +8625,7 @@ public partial class LodTerrainRenderer : IRenderer
         target.UniformMatrix("viewMatrix", rapi.CameraMatrixOriginf);
         target.UniformMatrix("projectionMatrix", rapi.CurrentProjectionMatrix);
         target.Uniform("packedBackfaceCull", OpaqueBackfaceCulling ? 1 : 0);
+        target.Uniform("vhEyeOffset", EyeOffset());
         target.Uniform("vhTaaBlockScale", taaActiveThisFrame ? taaBlockScale : 0f);
         target.Uniform("vhTaaJitterX", taaJitterX);
         target.Uniform("vhTaaJitterY", taaJitterY);
@@ -9272,6 +9275,23 @@ public partial class LodTerrainRenderer : IRenderer
 
     readonly bool[] prepassColorMask = new bool[4];
     readonly Vec3f prepassPlayerPos = new();
+    readonly float[] eyeInverseView = new float[16];
+    readonly Vec3f eyeOffset = new();
+
+    /// <summary>
+    /// The eye the view is drawn from, relative to <c>Entity.CameraPos</c>, which every record
+    /// origin is measured from. CameraPos is the player's feet; the game's view matrix adds the eye
+    /// height (and in third person the pull-back), so the packed shaders' which-side-of-the-camera
+    /// tests subtract this. Without it they measured from the feet and dropped every cached top
+    /// between the feet and the eye (owner, 0.5.4-dev.29). Read from the view matrix itself, so
+    /// every camera mode is right.
+    /// </summary>
+    Vec3f EyeOffset()
+    {
+        if (Mat4f.Invert(eyeInverseView, capi.Render.CameraMatrixOriginf) == null) eyeOffset.Set(0f, 0f, 0f);
+        else eyeOffset.Set(eyeInverseView[12], eyeInverseView[13], eyeInverseView[14]);
+        return eyeOffset;
+    }
 
     void ApplyPackedDepthUniforms(IShaderProgram target, float viewDistance)
     {
@@ -9281,6 +9301,7 @@ public partial class LodTerrainRenderer : IRenderer
         target.Uniform("viewDistance", viewDistance);
         target.Uniform("farViewDistance", TerrainFadeDistance);
         target.Uniform("packedBackfaceCull", OpaqueBackfaceCulling ? 1 : 0);
+        target.Uniform("vhEyeOffset", EyeOffset());
 
         target.Uniform("vhTaaBlockScale", taaActiveThisFrame ? taaBlockScale : 0f);
         target.Uniform("vhTaaJitterX", taaJitterX);

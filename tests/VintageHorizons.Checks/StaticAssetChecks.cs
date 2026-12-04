@@ -1213,15 +1213,37 @@ public static class StaticAssetChecks
         c.True(renderer.Contains(
                 "prog.Uniform(\"packedBackfaceCull\", OpaqueBackfaceCulling ? 1 : 0);",
                 StringComparison.Ordinal)
-            && vertex.Contains("vhFace == 2u && vhRecordOrigin.x + vhX0 <= 0.0",
+            && vertex.Contains("vhFace == 2u && vhEyeRel.x + vhX0 <= 0.0",
                 StringComparison.Ordinal)
-            && vertex.Contains("vhFace == 3u && vhRecordOrigin.x + vhX1 >= 0.0",
+            && vertex.Contains("vhFace == 3u && vhEyeRel.x + vhX1 >= 0.0",
                 StringComparison.Ordinal)
-            && vertex.Contains("vhFace == 4u && vhRecordOrigin.z + vhZ0 <= 0.0",
+            && vertex.Contains("vhFace == 4u && vhEyeRel.z + vhZ0 <= 0.0",
                 StringComparison.Ordinal)
-            && vertex.Contains("vhFace == 5u && vhRecordOrigin.z + vhZ1 >= 0.0",
+            && vertex.Contains("vhFace == 5u && vhEyeRel.z + vhZ1 >= 0.0",
                 StringComparison.Ordinal),
             "the packed shader rejects each vertical orientation only from its back side");
+
+        // Record origins are measured from the game's CameraPos, the player's feet; the view is
+        // drawn from the eye above it. Until 0.5.4-dev.30 the back-face tests measured from the
+        // feet and dropped every cached top between the feet and the eye (owner's video).
+        string assets = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes");
+        foreach (string file in new[] { "shaderincludes/lodterrainbody.vsh", "shaders/lodterrainpackeddepth.vsh",
+            "shaders/lodterrainpackedouterdepth.vsh", "shaders/lodterrainpackedsoliddepth.vsh" })
+        {
+            string src = File.ReadAllText(Path.Combine(assets, file));
+            int at = src.IndexOf("bool vhBackface", StringComparison.Ordinal);
+            int end = at < 0 ? -1 : src.IndexOf("if (vhBackface)", at, StringComparison.Ordinal);
+            c.True(src.Contains("vec3 vhEyeRel = vhRecordOrigin.xyz - vhEyeOffset;", StringComparison.Ordinal)
+                    && src.Contains("float vhPlaneY = vhEyeRel.y + vhY0", StringComparison.Ordinal)
+                    && end > at && !src[at..end].Contains("vhRecordOrigin", StringComparison.Ordinal),
+                $"{Path.GetFileName(file)} tests back faces from the eye, not the feet");
+        }
+        foreach (string file in new[] { "shaderincludes/lodvertexinputs.vsh", "shaders/lodterrainpackeddepth.vsh",
+            "shaders/lodterrainpackedouterdepth.vsh", "shaders/lodterrainpackedsoliddepth.vsh" })
+            c.True(File.ReadAllText(Path.Combine(assets, file)).Contains("uniform vec3 vhEyeOffset;", StringComparison.Ordinal),
+                $"{Path.GetFileName(file)} declares the eye offset it is sent");
+        c.Eq(Occurrences(renderer, "Uniform(\"packedBackfaceCull\""), Occurrences(renderer, "Uniform(\"vhEyeOffset\", EyeOffset());"),
+            "every program sent the back-face switch is sent the eye offset too");
         c.True(renderer.Contains("int halfBlockLevels = NearHalfBlockLevels;",
                 StringComparison.Ordinal)
             && renderer.Contains("SurfaceHalfBlocksOnly { get; set; } = true;",
