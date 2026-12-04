@@ -174,12 +174,24 @@ public static class LodFruitTrees
     /// the same split the game makes: only leaf elements name a colour map. A tree with no leaves
     /// is untinted throughout, which <see cref="LodModelParts.TryCompose"/> answers with false.
     /// </summary>
+    /// <param name="evergreenBloom">
+    /// For an evergreen, how much of its block the blossom picture covers; null for a tree that
+    /// drops its leaves. An evergreen flowers in leaf: the game draws its blossoms over tinted
+    /// leaves, and they cover a few percent of the block for breadfruit and pomegranate, about a
+    /// third for olive and orange (vanilla 1.22.7 largeblossom.png). Drawn like a deciduous tree's
+    /// bloom it was pale where the game's is green.
+    /// </param>
     public static IEnumerable<LodModelParts.Part> PartsOf(EnumFoliageState state,
         (float R, float G, float B) leaf, (float R, float G, float B) blossom,
-        (float R, float G, float B) fruit, (float R, float G, float B) bark)
+        (float R, float G, float B) fruit, (float R, float G, float B) bark, float? evergreenBloom = null)
     {
         switch (state)
         {
+            case EnumFoliageState.Flowering when evergreenBloom is { } bloom:
+                float share = Math.Clamp(bloom, 0f, 1f);
+                yield return new(leaf.R, leaf.G, leaf.B, 1f - share, true);
+                yield return new(blossom.R, blossom.G, blossom.B, share, false);
+                break;
             case EnumFoliageState.Flowering:
                 yield return new(blossom.R, blossom.G, blossom.B, 1f - BranchShareInBloom, false);
                 yield return new(bark.R, bark.G, bark.B, BranchShareInBloom, false);

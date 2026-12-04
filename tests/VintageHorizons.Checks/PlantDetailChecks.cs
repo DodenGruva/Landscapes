@@ -725,6 +725,13 @@ public static class PlantDetailChecks
         c.True(Parts(EnumFoliageState.Plain).All(part => part.Tinted), "a tree in leaf takes the whole tint");
         c.False(Parts(EnumFoliageState.Flowering).Any(part => part.Tinted),
             "a tree in blossom shows no leaves, so nothing on it does");
+        var evergreenBloom = LodFruitTrees.PartsOf(EnumFoliageState.Flowering, leaf, blossom, fruit, bark, 0.3f).ToList();
+        c.True(evergreenBloom.Count == 2 && evergreenBloom[0].Tinted && Math.Abs(evergreenBloom[0].Weight - 0.7f) < 1e-5f
+                && !evergreenBloom[1].Tinted && Math.Abs(evergreenBloom[1].Weight - 0.3f) < 1e-5f,
+            "an evergreen in bloom keeps its tinted leaves, its blossoms taking the share their picture covers");
+        c.True(LodFruitTrees.PartsOf(EnumFoliageState.Ripe, leaf, blossom, fruit, bark, 0.3f)
+                .SequenceEqual(Parts(EnumFoliageState.Ripe)),
+            "and outside bloom an evergreen is drawn as any tree");
         c.False(Parts(EnumFoliageState.DormantNoLeaves).Any(part => part.Tinted)
                 || Parts(EnumFoliageState.Dead).Any(part => part.Tinted),
             "nor does a bare or dead one");
@@ -768,6 +775,16 @@ public static class PlantDetailChecks
             "the unknown trunk is every species' bark averaged, about 94, 78, 55");
         c.True(LodFruitTrees.MeanBark(Array.Empty<(float, float, float)>()) == null,
             "and with no bark to average there is no answer");
+
+        string look = Source("VintageHorizonsModSystem.cs");
+        c.True(look.Contains("if (flowering && !evergreen && bloom != null)", StringComparison.Ordinal)
+                && look.Contains("sheet = props.GetOrLoadTexture(capi, BlossomSheet);", StringComparison.Ordinal)
+                && look.Contains("evergreen ? bloom?.Coverage ?? 0f : null", StringComparison.Ordinal),
+            "a deciduous tree in bloom is cut from its blossom picture, and an evergreen's bloom is a share of its leaves");
+        string reserved = Source("Render", "LodDenseLeafAssets.cs");
+        c.True(reserved.Contains("\"/largeblossom.png\"", StringComparison.Ordinal)
+                && reserved.Contains(".Concat(fruitPictures))", StringComparison.Ordinal),
+            "the blossom pictures are reserved before the atlas is built, with the barks");
 
         string trees = Source("Lod", "LodFruitTrees.cs");
         c.True(trees.Contains("entity is not BlockEntityFruitTreePart part", StringComparison.Ordinal)

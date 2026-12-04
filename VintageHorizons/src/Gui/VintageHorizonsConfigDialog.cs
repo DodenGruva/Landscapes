@@ -551,9 +551,10 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     internal static readonly VisualRow[] PlantRows =
     {
         new("fruit-tree-colors", "Fruit Tree Colors",
-            "Draws each fruit tree in its own species' colors: in leaf, in blossom, in fruit or bare. "
+            "Draws each fruit tree in its own species' colors: in leaf, in blossom or in fruit. "
             + "A tree shows what it was doing when it was last loaded, so one you left in blossom "
-            + "stays in blossom until you see it again. Off draws every fruit tree in plain leaf color.",
+            + "stays in blossom until you see it again. Off draws every fruit tree in plain leaf color. "
+            + "Bare and dead trees show only their trunk and branches either way.",
             "Minimal",
             v => v.FruitTreeColors,
             (v, on) => v with { FruitTreeColors = on }),

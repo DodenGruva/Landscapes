@@ -1905,13 +1905,38 @@ public partial class VintageHorizonsModSystem : ModSystem
             ? AssetTextureMean(texture.Base)
             : null;
 
-    (float R, float G, float B)? AssetTextureMean(AssetLocation texture)
+    (float R, float G, float B)? AssetTextureMean(AssetLocation texture) =>
+        AssetTexture(texture) is { } mean ? (mean.R, mean.G, mean.B) : null;
+
+    /// <summary>A species' texture by its name, with how much of the picture it covers; null where it cannot be read.</summary>
+    TextureMean? FoliageTexture(Vintagestory.GameContent.DynFoliageProperties props, string name) =>
+        props.Textures.TryGetValue(name, out CompositeTexture? texture) && texture?.Base != null
+            ? AssetTexture(texture.Base)
+            : null;
+
+    TextureMean? AssetTexture(AssetLocation texture)
     {
         TexturePixels? pixels = ReadTexturePixels(texture.Clone()
             .WithPathPrefixOnce("textures/").WithPathAppendixOnce(".png"));
         if (pixels == null) return null;
         TextureMean mean = RegionMean(pixels.Argb, pixels.Width, pixels.Height, null, 0, 0);
-        return mean.Coverage > 0f ? (mean.R, mean.G, mean.B) : null;
+        return mean.Coverage > 0f ? mean : null;
+    }
+
+    /// <summary>
+    /// Whether the game grows this species as an evergreen: the cycle type its branch block's
+    /// fruit tree properties give it (vanilla: mango, olive, orange, breadfruit, lychee and
+    /// pomegranate). Read once per look, which is once per species and state.
+    /// </summary>
+    bool FruitEvergreen(Vintagestory.GameContent.BlockFruitTreeFoliage foliage, string treeType)
+    {
+        foreach (Block block in capi.World.Blocks)
+        {
+            if (block is not Vintagestory.GameContent.BlockFruitTreeBranch || FruitFoliageFor(block) != foliage) continue;
+            string? cycle = block.Attributes?["fruittreeProperties"]?[treeType]?["cycleType"]?.AsString();
+            if (cycle != null) return string.Equals(cycle, "Evergreen", StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
     }
 
     /// <summary>
@@ -1936,25 +1961,38 @@ public partial class VintageHorizonsModSystem : ModSystem
             state = namedState;
         }
 
-        var look = ReadFruitLook(foliage, foliage.foliageProps[treeType], key, state);
+        var look = ReadFruitLook(foliage, treeType, foliage.foliageProps[treeType], key, state);
         fruitLooks[key] = look;
         return look;
     }
 
+    /// <summary>
+    /// A species' look in one state. Its leaves are cut from the leaf sheet, except a deciduous
+    /// tree in bloom, which wears its species' blossom picture instead (0.5.4-dev.36): the game
+    /// draws that tree as blossoms and twigs with no leaves, and cut from the leaf sheet it was a
+    /// full crown painted in blossom colour. The blossom pictures are reserved before the atlas
+    /// is built (LodDenseLeafAssets), as the barks are.
+    /// </summary>
     (byte TintSlot, int Color, ushort TextureSlot) ReadFruitLook(
-        Vintagestory.GameContent.BlockFruitTreeFoliage foliage,
+        Vintagestory.GameContent.BlockFruitTreeFoliage foliage, string treeType,
         Vintagestory.GameContent.DynFoliageProperties props, string key,
         Vintagestory.GameContent.EnumFoliageState state)
     {
-        const string SheetName = "largeleaves-plain";
+        const string LeafSheet = "largeleaves-plain";
+        const string BlossomSheet = "largeblossom";
 
         (float R, float G, float B) Mean(string name, (float R, float G, float B) otherwise) =>
             FoliageTextureMean(props, name) ?? otherwise;
 
-        (float R, float G, float B) leaf = Mean(SheetName, (159f, 159f, 159f));
+        (float R, float G, float B) leaf = Mean(LeafSheet, (159f, 159f, 159f));
+        TextureMean? bloom = FoliageTexture(props, BlossomSheet);
+        (float R, float G, float B) blossom = bloom is { } bm ? (bm.R, bm.G, bm.B) : leaf;
+        bool flowering = state == Vintagestory.GameContent.EnumFoliageState.Flowering;
+        bool evergreen = flowering && FruitEvergreen(foliage, treeType);
         var parts = LodFruitTrees.PartsOf(state, leaf,
-            Mean("largeblossom", leaf), Mean(state == Vintagestory.GameContent.EnumFoliageState.Ripe
-                ? "fruit-ripe" : "fruit-fruiting", leaf), Mean("bark", leaf)).ToList();
+            blossom, Mean(state == Vintagestory.GameContent.EnumFoliageState.Ripe
+                ? "fruit-ripe" : "fruit-fruiting", leaf), Mean("bark", leaf),
+            evergreen ? bloom?.Coverage ?? 0f : null).ToList();
 
         byte tintSlot = (byte)LodTintRegistry.SlotNone;
         float r, g, b;
@@ -1975,8 +2013,19 @@ public partial class VintageHorizonsModSystem : ModSystem
         }
 
         int color = PackMean(new TextureMean(r, g, b, 1f));
-        TextureAtlasPosition? sheet = props.GetOrLoadTexture(capi, SheetName);
-        int mean = PackMean(new TextureMean(leaf.R, leaf.G, leaf.B, 1f));
+        TextureAtlasPosition? sheet = null;
+        (float R, float G, float B) sheetMean = leaf;
+        if (flowering && !evergreen && bloom != null)
+        {
+            sheet = props.GetOrLoadTexture(capi, BlossomSheet);
+            sheetMean = blossom;
+        }
+        if (sheet == null)
+        {
+            sheet = props.GetOrLoadTexture(capi, LeafSheet);
+            sheetMean = leaf;
+        }
+        int mean = PackMean(new TextureMean(sheetMean.R, sheetMean.G, sheetMean.B, 1f));
         int slot = sheet == null ? LodBlockTextureRegistry.NoSlot : blockTextures.SlotForVariant(
             foliage, key, color, new LodBlockTextureRegistry.BlockTexture(sheet, null, mean, mean));
         return (tintSlot, color, (ushort)slot);
