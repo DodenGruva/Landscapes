@@ -38,10 +38,11 @@ internal enum EnumSilhouetteYield
 /// work while an explicit job holds that authority, or while the engine is generating real
 /// chunks for someone (settled decision 39). With no requesting player it registers no tick work.
 ///
-/// Every probe and preview is served by the engine's one world-generation thread. Previews stop
-/// for the rest of the session if that thread stops answering (<see cref="LodGenerationStallWatch"/>)
-/// or if the server logs errors while previews are being generated
-/// (<see cref="LodWorldgenErrorBrake"/>); the log and chat say which.
+/// Every probe and preview is served by the engine's one world-generation thread. New work pauses
+/// while that thread is silent on work it owes and resumes once it answers again
+/// (<see cref="LodPreviewAdmission"/>); nothing planned is dropped (<see cref="LodPreviewQueue"/>).
+/// Previews stop for the rest of the session if the server logs errors while previews are being
+/// generated (<see cref="LodWorldgenErrorBrake"/>); the log and chat say so.
 /// </summary>
 internal sealed class LodSilhouetteBuilder
 {
@@ -83,7 +84,6 @@ internal sealed class LodSilhouetteBuilder
     public const int SoftTileCap = 2048;
 
     const double TickWorkBudgetMs = 1.0;
-    const long StuckPeekTimeoutMs = 300_000;
     const long StatusLogIntervalMs = 30_000;
     const int MaxSkipsPerProbe = 4096;
 
@@ -154,7 +154,6 @@ internal sealed class LodSilhouetteBuilder
 
     enum EnumProbeStep { Probed, Exhausted, Paused }
 
-    readonly record struct PeekInFlight(int Cx, int Cz, long IssuedMs, bool Reissued = false);
     readonly record struct AcceleratorResult(int TileX, int TileZ, int FallbackCx, int FallbackCz,
         int[]? Heights, string? Error);
 
@@ -164,14 +163,22 @@ internal sealed class LodSilhouetteBuilder
     readonly Dictionary<long, LodSilhouetteTile> tiles = new();
     readonly HashSet<long> attempted = new();
     readonly HashSet<long> claimedTiles = new();
-    readonly Queue<(int Cx, int Cz)> pendingPeeks = new();
-    readonly Dictionary<long, PeekInFlight> peeksInFlight = new();
+    readonly LodPreviewQueue previews = new();
+    /// <summary>
+    /// Existence checks waiting for ordinary admission: accelerator fallbacks and refinements, and
+    /// previews that expired once (with <c>Retries</c> 1). Claims are held.
+    /// </summary>
+    readonly Queue<LodPreviewCandidate> deferredProbes = new();
+    readonly List<(int Cx, int Cz)> released = new();
+    readonly List<(int Cx, int Cz)> retries = new();
+    readonly List<LodPreviewCandidate> recheck = new();
+    readonly List<long> retiredAttempts = new();
     readonly HashSet<long> acceleratorInFlight = new();
     readonly ConcurrentQueue<AcceleratorResult> acceleratorResults = new();
-    readonly List<long> stale = new();
     readonly LodTickAllowance previewAllowance = new();
     readonly LodTickAllowance tileSendAllowance = new();
-    readonly LodGenerationStallWatch generatorWatch = new();
+    readonly LodPreviewAdmission admission = new();
+    ChunkThreadRest.Counts? countsAtAnswer;
     readonly LodWorldgenErrorBrake errorBrake;
     LogEntryDelegate? logWatcher;
     int probesInFlight;
@@ -194,7 +201,7 @@ internal sealed class LodSilhouetteBuilder
     readonly HashSet<long> dirtyTiles = new();
     readonly List<long> evictable = new();
 
-    public int Probed, Existing, Peeked, Landed, Empty, TimedOut, Reissued, TilesSent;
+    public int Probed, Existing, Peeked, Landed, Empty, TilesSent;
     readonly int[] yieldTicks = new int[Enum.GetValues<EnumSilhouetteYield>().Length];
     public int ManifestsSent, TilesRequested, TilesRefused, TilesRetryable;
     public int AcceleratorTilesIssued, AcceleratorTilesLanded, AcceleratorCells, AcceleratorFailures,
@@ -418,7 +425,7 @@ internal sealed class LodSilhouetteBuilder
         sapi.Event.UnregisterGameTickListener(listenerId);
         listening = false;
         if (logWatcher != null) sapi.Logger.EntryAdded -= logWatcher;
-        pendingPeeks.Clear();
+        ReleaseWaitingWork();
         loadWanted.Clear();
         LogStatus("idle, no player is asking");
     }
@@ -428,8 +435,9 @@ internal sealed class LodSilhouetteBuilder
         long now = sapi.World.ElapsedMilliseconds;
         PumpStore();
         PumpAccelerators();
-        WatchGenerator(now);
+        // The brake first, so a recovery check is never sent on the tick it trips.
         BrakeOnErrors();
+        WatchGenerator(now);
         ExpireStuckPeeks(now);
         foreach (Demand demand in demands.Values) Recentre(demand, force: false);
         IssueWork(now);
@@ -458,7 +466,7 @@ internal sealed class LodSilhouetteBuilder
     bool TileHasHeights(long key) => tiles.TryGetValue(key, out LodSilhouetteTile? tile) && tile.KnownCells > 0;
 
     /// <summary>Main thread: the preview count the error brake watches follows the in-flight set.</summary>
-    void PeeksChanged() => errorBrake.SetPreviewsOutstanding(peeksInFlight.Count);
+    void PeeksChanged() => errorBrake.SetPreviewsOutstanding(previews.InFlightCount);
 
     void TakeStoredIndex()
     {
@@ -539,25 +547,50 @@ internal sealed class LodSilhouetteBuilder
     }
 
     /// <summary>
-    /// When the world-generation thread stops answering, nothing the builder does can restart
-    /// it, so it stops adding work and says what it was waiting for. In 0.4.77 the only symptom
-    /// was a hang when the player left the world. When the thread is visibly still working, the
-    /// silence was a lost request instead (<see cref="LodGenerationStallWatch"/>): ask again.
+    /// Pause new work while the world-generation thread is silent on work it owes, and reopen
+    /// once it is heard from again (<see cref="LodPreviewAdmission"/>). Nothing outstanding is
+    /// cancelled and nothing planned is dropped. No chat: previews come back by themselves, and
+    /// the log line says what the thread was doing.
     /// </summary>
     void WatchGenerator(long now)
     {
-        long? passes = ChunkThreadRest.Installed ? ChunkThreadRest.Read().Passes : null;
-        LodGeneratorVerdict verdict = generatorWatch.Tick(now, peeksInFlight.Count > 0 || probesInFlight > 0, passes);
-        if (verdict == LodGeneratorVerdict.Lost)
+        switch (admission.Tick(now))
         {
-            ReissueLostPeeks(now);
-            return;
+            case LodAdmissionEvent.Paused:
+                LogAdmission(admission.Pauses, "Horizon silhouettes: the world generator has not answered for {0} s "
+                    + "(pause {1} this session), so new previews and probes wait {2} s before trying again; "
+                    + "nothing is cancelled. {3}",
+                    (now - admission.SilentSinceMs) / 1000, admission.Pauses, admission.CooldownMs / 1000,
+                    DescribeGeneratorWait(now));
+                break;
+            case LodAdmissionEvent.CheckDue:
+                if (!errorBrake.Tripped) SubmitRecoveryCheck(now);
+                break;
+            case LodAdmissionEvent.CheckTimedOut:
+                LogAdmission(admission.ChecksTimedOut, "Horizon silhouettes: the world generator has not answered a "
+                    + "recovery check for {0} s either; the next try waits {1} s. {2}",
+                    LodPreviewAdmission.SilenceMs / 1000, admission.CooldownMs / 1000, DescribeGeneratorWait(now));
+                break;
+            case LodAdmissionEvent.Reopened:
+                LogAdmission(admission.Reopens, "Horizon silhouettes: the world generator is answering again; "
+                    + "previews resume after a {0} s pause.", (now - admission.PausedAtMs) / 1000);
+                RecheckHeldPreviews();
+                break;
         }
-        if (verdict != LodGeneratorVerdict.Stalled) return;
-        pendingPeeks.Clear();
+    }
 
+    /// <summary>The first few admission lines go to the main log, the rest to the debug log.</summary>
+    void LogAdmission(int occurrence, string format, params object[] args)
+    {
+        if (occurrence <= 5) logger.Notification(format, args);
+        else logger.Detail(format, args);
+    }
+
+    /// <summary>What the builder is waiting on, for the pause lines: an observation, not a cause.</summary>
+    string DescribeGeneratorWait(long now)
+    {
         var waiting = new List<string>();
-        foreach (PeekInFlight peek in peeksInFlight.Values.OrderBy(p => p.IssuedMs))
+        foreach (LodPreviewAttempt peek in previews.InFlight.OrderBy(p => p.IssuedMs))
         {
             waiting.Add($"{peek.Cx},{peek.Cz} (blocks {peek.Cx * LodSilhouetteTile.ChunkBlocks},"
                 + $"{peek.Cz * LodSilhouetteTile.ChunkBlocks}, waiting {(now - peek.IssuedMs) / 1000} s)");
@@ -565,69 +598,53 @@ internal sealed class LodSilhouetteBuilder
         string last = lastLandedMs < 0
             ? "none this session"
             : $"chunk {lastLandedCx},{lastLandedCz}, {(now - lastLandedMs) / 1000} s ago";
-        logger.Warning(
-            "Horizon silhouettes: the world generator has not answered for {0} s, with {1} previews "
-            + "and {2} existence checks outstanding. Previews stop for the rest of this session; "
-            + "tiles already built stay. A world-generation thread that stops answering also stops "
-            + "new chunks arriving, and leaving the world then hangs while the game waits for it. "
-            + "Previews still waiting, oldest first (chunk x,z): {3}. Last preview that came back: {4}.",
-            (now - generatorWatch.SilentSinceMs) / 1000, peeksInFlight.Count, probesInFlight,
-            waiting.Count == 0 ? "none" : string.Join("; ", waiting), last);
-        foreach (Demand demand in demands.Values)
+        string thread = "chunk thread passes not visible (rest not installed)";
+        if (ChunkThreadRest.Installed)
         {
-            demand.Player.SendMessage(GlobalConstants.GeneralChatGroup,
-                "[Landscapes] The world generator stopped answering horizon silhouette previews, "
-                + "so they are stopped for this session. If leaving the world now hangs, this is why; "
-                + "the server log has the details.", EnumChatType.Notification);
+            ChunkThreadRest.Counts counts = ChunkThreadRest.Read();
+            thread = countsAtAnswer is ChunkThreadRest.Counts before && before.Epoch == counts.Epoch
+                ? $"chunk thread since the last answer: {counts.Passes - before.Passes} passes, "
+                    + $"{counts.PassesWithWork - before.PassesWithWork} of them generating"
+                : $"chunk thread: {counts.Passes} passes this session";
         }
+        return $"Previews out, oldest first (chunk x,z): {(waiting.Count == 0 ? "none" : string.Join("; ", waiting))}; "
+            + $"{probesInFlight} existence checks out; game chunks generating: "
+            + $"{sapi.WorldManager.CurrentGeneratingChunkCount}; {thread}; last preview that came back: {last}.";
     }
 
     /// <summary>
-    /// The thread kept working through the silence, so the previews still out were dropped, most
-    /// likely by the engine's first tick after a pause. Each is asked for once more; one lost a
-    /// second time is given up, like a timed-out preview, and its tile may be tried again later.
-    /// A late answer to the first request is harmless: the second finds nothing left to land.
+    /// One existence check at the first asking player's own column. Either answer shows the
+    /// world-generation thread is turning over again; the result itself is not used.
     /// </summary>
-    void ReissueLostPeeks(long now)
+    void SubmitRecoveryCheck(long now)
     {
-        // Only existence checks were out: those cannot be named again, and the engine has no
-        // pause gate on them, so there is nothing to re-ask.
-        if (peeksInFlight.Count == 0) return;
-        var lost = peeksInFlight.Values.ToList();
-        int asked = 0, given = 0;
-        foreach (PeekInFlight peek in lost)
+        int cx = 0, cz = 0;
+        if (demandOrder.Count > 0 && demands.TryGetValue(demandOrder[0], out Demand? demand))
         {
-            if (peek.Reissued)
-            {
-                peeksInFlight.Remove(LodColumnMap.Key(peek.Cx, peek.Cz));
-                claimedTiles.Remove(TileKeyOfChunk(peek.Cx, peek.Cz));
-                TimedOut++;
-                given++;
-                continue;
-            }
-            Reissued++;
-            asked++;
-            IssuePeek(peek.Cx, peek.Cz, now, reissue: true);
+            EntityPos? pos = demand.Player.Entity?.Pos;
+            double x = pos?.X ?? demand.CentreX, z = pos?.Z ?? demand.CentreZ;
+            cx = (int)Math.Floor(x / LodSilhouetteTile.ChunkBlocks);
+            cz = (int)Math.Floor(z / LodSilhouetteTile.ChunkBlocks);
         }
-        PeeksChanged();
-        if (generatorWatch.LostVerdicts > 5) return;
-        logger.Notification(
-            "Horizon silhouettes: {0} previews went unanswered for {1} s while the world-generation "
-            + "thread kept working, so they were lost rather than stuck (the game drops a preview "
-            + "waiting across a pause). Asked again for {2}; gave up on {3} lost twice.{4}",
-            lost.Count, LodGenerationStallWatch.DefaultSilenceMs / 1000, asked, given,
-            generatorWatch.LostVerdicts == 5 ? " Further occurrences this session are not logged." : "");
+        admission.CheckSubmitted(now);
+        sapi.WorldManager.TestMapChunkExists(cx, cz, _ =>
+            sapi.Event.EnqueueMainThreadTask(() =>
+            {
+                long answeredMs = sapi.World.ElapsedMilliseconds;
+                admission.CheckAnswered(answeredMs);
+                NoteThreadAtAnswer();
+            }, "vh-silhouette-recovery-check"));
     }
 
     /// <summary>
     /// Stop previews for the session once the server has logged a few errors while they were
     /// being generated (<see cref="LodWorldgenErrorBrake"/>). Tiles already built and captured
-    /// heights stay.
+    /// heights stay; planned positions are released.
     /// </summary>
     void BrakeOnErrors()
     {
         if (!errorBrake.Tick()) return;
-        pendingPeeks.Clear();
+        ReleaseWaitingWork();
         logger.Warning(
             "Horizon silhouettes: the server logged {0} errors while silhouette previews were being "
             + "generated, so previews stop for the rest of this session; tiles already built and "
@@ -644,15 +661,48 @@ internal sealed class LodSilhouetteBuilder
     }
 
     /// <summary>Main thread: a probe or a preview came back from the world-generation thread.</summary>
-    void GeneratorAnswered()
+    void GeneratorAnswered(long sequence)
     {
-        long now = sapi.World.ElapsedMilliseconds;
-        generatorWatch.Answered(now);
-        if (generatorWatch.LateAnswers != 1) return;
-        logger.Notification(
-            "Horizon silhouettes: the world generator answered again {0} s after previews were "
-            + "stopped, so it was slow rather than stuck. Previews stay off for this session.",
-            (now - generatorWatch.StalledAtMs) / 1000);
+        admission.Answered(sequence, sapi.World.ElapsedMilliseconds);
+        NoteThreadAtAnswer();
+    }
+
+    void NoteThreadAtAnswer()
+    {
+        if (ChunkThreadRest.Installed) countsAtAnswer = ChunkThreadRest.Read();
+    }
+
+    /// <summary>
+    /// A planned position will not be previewed after all: let go of its tile and forget that
+    /// it was tried, so discovery may offer it again.
+    /// </summary>
+    void ReleaseCandidate(int cx, int cz)
+    {
+        claimedTiles.Remove(TileKeyOfChunk(cx, cz));
+        attempted.Remove(LodColumnMap.Key(cx, cz));
+    }
+
+    /// <summary>
+    /// A "missing" answer held through a pause may be stale: the game may have generated the
+    /// column meanwhile. Each waiting preview is checked for existence again before it is sent,
+    /// once: a candidate checked since a pause is not checked again on the next reopening.
+    /// </summary>
+    void RecheckHeldPreviews()
+    {
+        recheck.Clear();
+        previews.TakeUnchecked(recheck);
+        foreach (LodPreviewCandidate held in recheck) deferredProbes.Enqueue(held);
+        recheck.Clear();
+    }
+
+    /// <summary>Release every planned position not yet handed to the engine.</summary>
+    void ReleaseWaitingWork()
+    {
+        released.Clear();
+        previews.DrainPending(released);
+        while (deferredProbes.TryDequeue(out LodPreviewCandidate probe)) released.Add((probe.Cx, probe.Cz));
+        foreach ((int cx, int cz) in released) ReleaseCandidate(cx, cz);
+        released.Clear();
     }
 
     void IssueAccelerator(int tileX, int tileZ, int fallbackCx, int fallbackCz)
@@ -747,12 +797,20 @@ internal sealed class LodSilhouetteBuilder
         }
     }
 
+    /// <summary>
+    /// An accelerator asks for an engine preview: a fallback for a tile it could not fill
+    /// (<paramref name="onlyIfEmpty"/>), or a coastline refinement. Either waits, claim kept, for
+    /// an ordinary existence check that <see cref="IssueWork"/> sends under the same gates as
+    /// discovery, so nothing reaches the engine on a tick that pauses admission or trips the brake.
+    /// A refinement is skipped while paused, since its tile already has heights.
+    /// </summary>
     bool QueuePreview(int cx, int cz, bool onlyIfEmpty)
     {
-        if (generatorWatch.Stalled || errorBrake.Tripped) return false;
+        if (errorBrake.Tripped) return false;
+        if (!admission.IsOpen && !onlyIfEmpty) return false;
         long tileKey = TileKeyOfChunk(cx, cz);
         if (onlyIfEmpty && TileHasHeights(tileKey) || !claimedTiles.Add(tileKey)) return false;
-        Probe(cx, cz);
+        deferredProbes.Enqueue(new LodPreviewCandidate(cx, cz));
         return true;
     }
 
@@ -798,6 +856,13 @@ internal sealed class LodSilhouetteBuilder
 
     static bool Covers(Demand demand, LodSilhouetteTile tile) => CoversTile(demand, tile.TileX, tile.TileZ);
 
+    bool AnyDemandCovers(long tileKey)
+    {
+        foreach (Demand demand in demands.Values)
+            if (CoversTile(demand, LodWorld.KeySx(tileKey), LodWorld.KeySz(tileKey))) return true;
+        return false;
+    }
+
     /// <summary>The tile's nearest point lies within the reach plus the one-tile margin.</summary>
     static bool CoversTile(Demand demand, int tileX, int tileZ)
     {
@@ -822,27 +887,36 @@ internal sealed class LodSilhouetteBuilder
             return;
         }
 
-        bool previewsAvailable = !generatorWatch.Stalled && !errorBrake.Tripped;
+        bool previewsAvailable = admission.IsOpen && !errorBrake.Tripped;
         // Only previews spend the rate: they are the worldgen cost. Probes are existence reads,
-        // bounded by their own in-flight cap and by the short queue of empty positions. A stopped
-        // generator does not stop the independent accelerator path.
+        // bounded by their own in-flight cap and by the short queue of empty positions. A paused
+        // or stopped generator does not stop the independent accelerator path.
         int allowance = previewAllowance.Available(now, previewsPerSecond);
         var budget = new LodWorkBudget(TickWorkBudgetMs);
         int peeks = 0;
-        while (previewsAvailable && peeks < allowance && pendingPeeks.Count > 0
-            && peeksInFlight.Count < MaxPeeksInFlight && !budget.Expired)
+        while (previewsAvailable && peeks < allowance && previews.PendingCount > 0
+            && previews.InFlightCount < MaxPeeksInFlight && !budget.Expired
+            && previews.TryIssueNext(now, admission.Issued(), out LodPreviewAttempt attempt))
         {
-            (int cx, int cz) = pendingPeeks.Dequeue();
-            IssuePeek(cx, cz, now);
+            IssuePeek(attempt);
             peeks++;
         }
         previewAllowance.Spend(peeks);
 
+        // Accelerator requests, once-expired previews and previews held through a pause are
+        // checked before discovery goes on, under the same probe and backlog limits.
+        int probes = 0;
+        while (previewsAvailable && probes < MaxProbeIssuesPerTick && probesInFlight < MaxProbesInFlight
+            && previews.PendingCount < MaxPeeksInFlight && !budget.Expired
+            && deferredProbes.TryDequeue(out LodPreviewCandidate deferred))
+        {
+            Probe(deferred);
+            probes++;
+        }
+
         // Then probe further out, players in turn.
-        int probes = 0, idle = 0;
-        while (probes < MaxProbeIssuesPerTick && idle < demandOrder.Count
-            && probesInFlight < MaxProbesInFlight && pendingPeeks.Count < MaxPeeksInFlight
-            && !budget.Expired)
+        int idle = 0;
+        while (probes < MaxProbeIssuesPerTick && idle < demandOrder.Count && !budget.Expired)
         {
             Demand demand = demands[demandOrder[nextDemand++ % demandOrder.Count]];
             if (ProbeNext(demand, previewsAvailable) == EnumProbeStep.Probed)
@@ -903,8 +977,11 @@ internal sealed class LodSilhouetteBuilder
             // Without an accelerator this preserves P2's one-preview-per-region rule. With one,
             // an older sparse stored tile is completed at the accepted 64-block spacing.
             if (!useAccelerator && TileHasHeights(tileKey)) continue;
+            // The engine's caps bind only engine probes, so a full preview queue during a pause
+            // never holds up the independent accelerator.
             if (useAccelerator && acceleratorInFlight.Count >= MaxAcceleratorJobsInFlight
-                || !useAccelerator && !previewsAvailable)
+                || !useAccelerator && (!previewsAvailable || probesInFlight >= MaxProbesInFlight
+                    || previews.PendingCount >= MaxPeeksInFlight))
             {
                 demand.SpiralIndex--;
                 return EnumProbeStep.Paused;
@@ -925,10 +1002,14 @@ internal sealed class LodSilhouetteBuilder
         return EnumProbeStep.Exhausted;
     }
 
-    void Probe(int cx, int cz)
+    void Probe(int cx, int cz) => Probe(new LodPreviewCandidate(cx, cz));
+
+    void Probe(LodPreviewCandidate candidate)
     {
+        int cx = candidate.Cx, cz = candidate.Cz;
         probesInFlight++;
         Probed++;
+        long sequence = admission.Issued();
         long tileKey = TileKeyOfChunk(cx, cz);
         sapi.WorldManager.TestMapChunkExists(cx, cz, exists =>
         {
@@ -936,7 +1017,7 @@ internal sealed class LodSilhouetteBuilder
             sapi.Event.EnqueueMainThreadTask(() =>
             {
                 probesInFlight--;
-                GeneratorAnswered();
+                GeneratorAnswered(sequence);
                 if (exists)
                 {
                     // Existing terrain is never previewed: its heights arrive when the server
@@ -945,27 +1026,34 @@ internal sealed class LodSilhouetteBuilder
                     Existing++;
                     claimedTiles.Remove(tileKey);
                 }
-                else if (!generatorWatch.Stalled && !errorBrake.Tripped)
+                else if (listening && !errorBrake.Tripped && AnyDemandCovers(tileKey))
                 {
-                    pendingPeeks.Enqueue((cx, cz));
+                    // Kept through a pause: it is checked again and previewed once admission reopens.
+                    previews.Enqueue(candidate);
+                }
+                else
+                {
+                    // Nobody asking covers it any more, or previews are stopped: let it go.
+                    ReleaseCandidate(cx, cz);
                 }
             }, "vh-silhouette-probe");
         });
     }
 
-    void IssuePeek(int cx, int cz, long now, bool reissue = false)
+    void IssuePeek(LodPreviewAttempt attempt)
     {
-        peeksInFlight[LodColumnMap.Key(cx, cz)] = new PeekInFlight(cx, cz, now, reissue);
         PeeksChanged();
-        if (!reissue) Peeked++;
+        Peeked++;
+        int cx = attempt.Cx, cz = attempt.Cz;
+        long number = attempt.Attempt;
         sapi.WorldManager.PeekChunkColumn(cx, cz, new ChunkPeekOptions
         {
             UntilPass = EnumWorldGenPass.Terrain,
-            OnGenerated = columns => OnPeeked(cx, cz, columns),
+            OnGenerated = columns => OnPeeked(cx, cz, number, columns),
         });
     }
 
-    void OnPeeked(int cx, int cz, Dictionary<Vec2i, IServerChunk[]>? columns)
+    void OnPeeked(int cx, int cz, long attempt, Dictionary<Vec2i, IServerChunk[]>? columns)
     {
         // Copy on whatever thread this is, then publish on the main thread.
         ushort[]? heights = null;
@@ -986,21 +1074,28 @@ internal sealed class LodSilhouetteBuilder
             }
             forestMap = map?.MapRegion?.ForestMap != null;
         }
-        sapi.Event.EnqueueMainThreadTask(() => Land(cx, cz, heights, zeros, forestMap),
+        sapi.Event.EnqueueMainThreadTask(() => Land(cx, cz, attempt, heights, zeros, forestMap),
             "vh-silhouette-peeked");
     }
 
-    void Land(int cx, int cz, ushort[]? heights, int zeros, bool forestMap)
+    void Land(int cx, int cz, long attempt, ushort[]? heights, int zeros, bool forestMap)
     {
         // Even a preview already given up on shows the generator is still answering.
-        GeneratorAnswered();
-        // A callback after its timeout has already been counted.
-        if (!peeksInFlight.Remove(LodColumnMap.Key(cx, cz))) return;
-        PeeksChanged();
+        GeneratorAnswered(attempt);
         (int tileX, int tileZ) = LodSilhouetteTile.TileOfChunk(cx, cz);
         long key = LodSilhouetteTile.KeyOf(tileX, tileZ);
-        // The tile's one preview is over. With heights it needs no other; without, another may try.
-        claimedTiles.Remove(key);
+        if (previews.TryLand(cx, cz, attempt))
+        {
+            PeeksChanged();
+            // The tile's one preview is over. With heights it needs no other; without, another may try.
+            claimedTiles.Remove(key);
+        }
+        else if (heights == null)
+        {
+            // An expired or replaced attempt: its retry owns the tile's claim.
+            return;
+        }
+        // A late answer from an expired attempt still carries good heights; keep them.
         lastLandedMs = sapi.World.ElapsedMilliseconds;
         lastLandedCx = cx;
         lastLandedCz = cz;
@@ -1036,22 +1131,32 @@ internal sealed class LodSilhouetteBuilder
             if (Covers(demand, tile)) demand.Queued.Add(key);
     }
 
+    /// <summary>
+    /// A preview unanswered for five minutes is checked for existence again and, if the column is
+    /// still missing, previewed once more, all through ordinary admission (the engine drops a
+    /// preview that waits across a pause, G273); a second expiry lets the position go, so
+    /// discovery may offer it again.
+    /// </summary>
     void ExpireStuckPeeks(long now)
     {
-        if (peeksInFlight.Count == 0) return;
-        stale.Clear();
-        foreach (KeyValuePair<long, PeekInFlight> entry in peeksInFlight)
-            if (now - entry.Value.IssuedMs > StuckPeekTimeoutMs) stale.Add(entry.Key);
-        if (stale.Count == 0) return;
-        foreach (long key in stale)
-        {
-            if (peeksInFlight.Remove(key, out PeekInFlight peek))
-                claimedTiles.Remove(TileKeyOfChunk(peek.Cx, peek.Cz));
-        }
+        if (previews.InFlightCount == 0) return;
+        released.Clear();
+        retries.Clear();
+        retiredAttempts.Clear();
+        int expired = previews.Expire(now, retries, released, retiredAttempts);
+        if (expired == 0) return;
+        foreach (long attempt in retiredAttempts) admission.Retired(attempt);
         PeeksChanged();
-        TimedOut += stale.Count;
-        logger.Warning("Horizon silhouettes: {0} previews never called back and were given up on "
-            + "({1} total). Those positions stay without heights this session.", stale.Count, TimedOut);
+        foreach ((int cx, int cz) in released) ReleaseCandidate(cx, cz);
+        // Checked again first: the player may have explored the column meanwhile.
+        foreach ((int cx, int cz) in retries)
+            deferredProbes.Enqueue(new LodPreviewCandidate(cx, cz, Retries: 1, Checked: true));
+        if (!listening || errorBrake.Tripped) ReleaseWaitingWork();
+        logger.Notification("Horizon silhouettes: {0} previews never called back within {1} min; {2} "
+            + "will be asked for once more and {3} were let go ({4} retried, {5} let go this session).",
+            expired, LodPreviewQueue.ExpiryMs / 60_000, expired - released.Count, released.Count,
+            previews.Retried, previews.GivenUp);
+        released.Clear();
     }
 
     /// <summary>
@@ -1298,12 +1403,12 @@ internal sealed class LodSilhouetteBuilder
         string text = string.Format(culture,
             "{0} player(s), {1} tiles in memory; heights from {2} loaded or previewed columns ({3} "
             + "matched their rain heights, like an old save's copy or bare ground); {4} lattice probes ({5} already hold terrain); previews {6} "
-            + "issued, {7} landed, {8} without heights, {9} timed out, {10} in flight, {11} asked again "
-            + "after being lost; held {12} ticks for a generation job, {13} for the game's own chunks, "
+            + "issued, {7} landed, {8} without heights, {9} let go after two expiries, {10} in flight, {11} asked "
+            + "again after expiring; held {12} ticks for a generation job, {13} for the game's own chunks, "
             + "{14} for server load, {15} for the distant-terrain cache; "
             + "{16} tile messages sent ({17:0.0} KB)",
             demands.Count, tiles.Count, CapturedColumns, RainColumns, Probed, Existing, Peeked, Landed,
-            Empty, TimedOut, peeksInFlight.Count, Reissued,
+            Empty, previews.GivenUp, previews.InFlightCount, previews.Retried,
             yieldTicks[(int)EnumSilhouetteYield.GenerationJob],
             yieldTicks[(int)EnumSilhouetteYield.EngineChunks],
             yieldTicks[(int)EnumSilhouetteYield.ServerLoad],
@@ -1348,11 +1453,12 @@ internal sealed class LodSilhouetteBuilder
             text += string.Format(culture, "; {0} server errors logged during previews so far",
                 errorBrake.ErrorsDuringPreviews);
         }
-        if (!generatorWatch.Stalled) return text;
+        if (admission.Pauses == 0) return text;
         return text + string.Format(culture,
-            "; STOPPED for this session: the world generator went silent for {0} s ({1} answers came "
-            + "back later)", (generatorWatch.StalledAtMs - generatorWatch.SilentSinceMs) / 1000,
-            generatorWatch.LateAnswers);
+            "; previews {0}: paused {1} times for a silent world generator, {2} recovery checks ({3} unanswered "
+            + "in time), {4} pending",
+            admission.IsOpen ? "open" : "PAUSED", admission.Pauses, admission.ChecksSent, admission.ChecksTimedOut,
+            previews.PendingCount + deferredProbes.Count);
     }
 
     void LogStatus(string phase) =>

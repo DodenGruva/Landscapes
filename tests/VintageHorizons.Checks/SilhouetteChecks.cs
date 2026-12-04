@@ -38,7 +38,7 @@ public static class SilhouetteChecks
         SeamFogNoise(c);
         ClientSettingsArithmetic(c);
         FeatureGate(c);
-        GeneratorStallWatch(c);
+        PreviewAdmission(c);
         TileMergeAndSnapshot(c);
         WorldgenErrorBrake(c);
         HeightComparisonArithmetic(c);
@@ -1046,7 +1046,7 @@ public static class SilhouetteChecks
         c.True(Regex.IsMatch(builder, @"void StopListening\(\)[\s\S]*?sapi\.Logger\.EntryAdded -= logWatcher;")
                 && Regex.IsMatch(builder, @"public void Dispose\(\)[\s\S]*?sapi\.Logger\.EntryAdded -= logWatcher;"),
             "and stops reading it when nobody asks, and at shutdown");
-        c.True(builder.Contains("bool previewsAvailable = !generatorWatch.Stalled && !errorBrake.Tripped;",
+        c.True(builder.Contains("bool previewsAvailable = admission.IsOpen && !errorBrake.Tripped;",
                 StringComparison.Ordinal)
                 && builder.Contains("while (previewsAvailable && peeks < allowance", StringComparison.Ordinal),
             "a tripped brake stops probes and previews while the independent accelerator may continue");
@@ -1399,107 +1399,217 @@ public static class SilhouetteChecks
     }
 
     /// <summary>
-    /// The 0.4.77 hang: the world-generation thread stopped answering previews and never came
-    /// back. The watch must declare that once, after 20 s, and never charge the generator for
-    /// silence it did not owe: nothing outstanding, or the builder itself not ticking.
+    /// Silence from the world-generation thread pauses new preview work and never stops it for
+    /// the session (0.5.4-dev.31). Players on heavy modpacks saw previews stop at every login:
+    /// one chunk-thread tick serves one preview, then up to 30 generation steps, so a healthy
+    /// tick can outlast the 20 s window.
     /// </summary>
-    static void GeneratorStallWatch(Check c)
+    static void PreviewAdmission(Check c)
     {
         long t;
-        var idle = new LodGenerationStallWatch();
-        for (t = 0; t < 60_000; t += 50) idle.Tick(t, workOutstanding: false);
-        c.False(idle.Stalled, "silence with nothing asked of the generator is not a stall");
+        var idle = new LodPreviewAdmission();
+        for (t = 0; t < 60_000; t += 50) idle.Tick(t);
+        c.True(idle.IsOpen && idle.Pauses == 0, "silence with nothing asked of the generator is not a pause");
 
-        var answering = new LodGenerationStallWatch();
+        var answering = new LodPreviewAdmission();
+        long asked = answering.Issued();
         for (t = 0; t < 120_000; t += 50)
         {
-            if (t % 15_000 == 0) answering.Answered(t);
-            answering.Tick(t, workOutstanding: true);
+            if (t % 15_000 == 0 && t > 0) { answering.Answered(asked, t); asked = answering.Issued(); }
+            answering.Tick(t);
         }
-        c.False(answering.Stalled, "a generator that answers every 15 s is never declared stuck");
+        c.Eq(0, answering.Pauses, "a generator that answers every 15 s never pauses admission");
 
-        var silent = new LodGenerationStallWatch();
-        int declared = 0;
-        for (t = 0; t <= 60_000; t += 50)
-            if (silent.Tick(t, workOutstanding: true) == LodGeneratorVerdict.Stalled) declared++;
-        c.Eq(1, declared, "a stall is declared exactly once");
-        c.Eq(LodGenerationStallWatch.DefaultSilenceMs, silent.StalledAtMs,
-            "after 20 s of silence with work outstanding, and not before");
-        c.Eq(0L, silent.SilentSinceMs, "the silence counts from when the generator last owed nothing");
-        silent.Answered(t);
-        c.Eq(1, silent.LateAnswers, "an answer after the declaration counts as late");
-        c.True(silent.Stalled, "a late answer does not lift the stall: previews stay off for the session");
+        // A heavy modpack: four previews out, one answered per 21 s chunk-thread tick.
+        var heavy = new LodPreviewAdmission();
+        var batch = new long[4];
+        for (int i = 0; i < 4; i++) batch[i] = heavy.Issued();
+        int paused = 0, checks = 0, reopened = 0;
+        long reopenedAt = -1;
+        for (t = 0; t <= 200_000; t += 50)
+        {
+            if (t > 0 && t % 21_000 == 0 && t / 21_000 <= 4) heavy.Answered(batch[t / 21_000 - 1], t);
+            LodAdmissionEvent e = heavy.Tick(t);
+            if (e == LodAdmissionEvent.Paused) paused++;
+            if (e == LodAdmissionEvent.CheckDue) checks++;
+            if (e == LodAdmissionEvent.Reopened && reopenedAt < 0) { reopened++; reopenedAt = t; }
+        }
+        c.Eq(1, paused, "a 21 s tick pauses admission once; the rest of that batch is exempt after reopening");
+        c.Eq(LodPreviewAdmission.SilenceMs, heavy.PausedAtMs, "after 20 s of silence, not before");
+        c.Eq(1, reopened, "and admission reopens");
+        c.Eq(0, checks, "answers during the cooldown make a recovery check unnecessary");
+        c.Eq(LodPreviewAdmission.SilenceMs + LodPreviewAdmission.BaseCooldownMs, reopenedAt,
+            "admission reopens when the 30 s cooldown ends");
+        c.True(heavy.IsOpen && heavy.OutstandingCount == 0, "previews are not stopped for the session");
 
-        var gap = new LodGenerationStallWatch();
-        for (t = 0; t <= 15_000; t += 50) gap.Tick(t, workOutstanding: true);
+        // Sol's P1: one preview of a batch answers, then the generator freezes in ordinary
+        // generation with no new work submitted. The rest of the batch is still owed.
+        var frozen = new LodPreviewAdmission();
+        long one = frozen.Issued();
+        for (int i = 0; i < 3; i++) frozen.Issued();
+        LodAdmissionEvent last = LodAdmissionEvent.None;
+        for (t = 0; t <= 60_000 && last == LodAdmissionEvent.None; t += 50)
+        {
+            if (t == 5_000) frozen.Answered(one, t);
+            last = frozen.Tick(t);
+        }
+        c.Eq(LodAdmissionEvent.Paused, last, "one answer does not excuse the others in the batch");
+        c.Eq(25_000L, frozen.PausedAtMs, "the pause comes 20 s after that answer");
+
+        // G273: the only preview out was dropped by the engine; nothing else is asked. The
+        // recovery check reopens admission, and the dropped preview no longer holds it shut.
+        var dropped = new LodPreviewAdmission();
+        dropped.Issued();
+        var events = new List<(long, LodAdmissionEvent)>();
+        for (t = 0; t <= 600_000; t += 50)
+        {
+            LodAdmissionEvent e = dropped.Tick(t);
+            if (e != LodAdmissionEvent.None) events.Add((t, e));
+            if (e == LodAdmissionEvent.CheckDue) dropped.CheckSubmitted(t);
+            if (dropped.CheckOutstanding && t >= 50_100) dropped.CheckAnswered(t);
+        }
+        c.Eq(1, dropped.Pauses, "a dropped preview pauses admission once, not every cooldown");
+        c.Eq(1, dropped.ChecksSent, "one recovery check");
+        c.True(events.Count == 3 && events[0].Item2 == LodAdmissionEvent.Paused
+                && events[1] == (50_000, LodAdmissionEvent.CheckDue)
+                && events[2].Item2 == LodAdmissionEvent.Reopened && events[2].Item1 <= 50_150,
+            "pause at 20 s, check when the cooldown ends at 50 s, reopen as soon as it answers");
+        c.True(dropped.IsOpen && dropped.OutstandingCount == 1,
+            "the dropped preview, still outstanding, does not hold admission shut");
+        long fresh = dropped.Issued();
+        for (; t <= 625_000; t += 50) dropped.Tick(t);
+        c.Eq(2, dropped.Pauses, "but work submitted after reopening is owed again");
+        dropped.Answered(fresh, t);
+
+        // A recovery check that is never answered is charged once, and no second one is sent.
+        var deaf = new LodPreviewAdmission();
+        deaf.Issued();
+        int timedOut = 0;
+        for (t = 0; t <= 1_200_000; t += 50)
+        {
+            LodAdmissionEvent e = deaf.Tick(t);
+            if (e == LodAdmissionEvent.CheckDue) deaf.CheckSubmitted(t);
+            if (e == LodAdmissionEvent.CheckTimedOut) timedOut++;
+        }
+        c.Eq(1, deaf.ChecksSent, "at most one recovery check is outstanding across cooldowns");
+        c.Eq(1, timedOut, "an unanswered check is charged once");
+        c.Eq(1, deaf.FailedRecoveries, "one failed recovery");
+        c.Eq(2 * LodPreviewAdmission.BaseCooldownMs, deaf.CooldownMs, "which doubles the cooldown");
+        c.False(deaf.IsOpen, "with nothing heard, admission stays paused");
+        deaf.CheckAnswered(t);
+        LodAdmissionEvent late = LodAdmissionEvent.None;
+        for (; t <= 1_201_000 && late == LodAdmissionEvent.None; t += 50) late = deaf.Tick(t);
+        c.Eq(LodAdmissionEvent.Reopened, late, "its late answer reopens admission");
+
+        // Failed recoveries are forgiven after five minutes open.
+        long forgiveAt = t + LodPreviewAdmission.ForgiveAfterOpenMs;
+        for (; t <= forgiveAt + 100; t += 50) deaf.Tick(t);
+        c.Eq(0, deaf.FailedRecoveries, "five minutes open resets the cooldown to 30 s");
+
+        var retiring = new LodPreviewAdmission();
+        long expired = retiring.Issued();
+        retiring.Retired(expired);
+        for (t = 0; t <= 60_000; t += 50) retiring.Tick(t);
+        c.True(retiring.IsOpen && retiring.OutstandingCount == 0, "a preview the builder gave up on is not owed");
+
+        var gap = new LodPreviewAdmission();
+        gap.Issued();
+        for (t = 0; t <= 15_000; t += 50) gap.Tick(t);
         t += 6_000; // a save or a hitch: the builder itself did not run
-        for (; t <= 40_000; t += 50) gap.Tick(t, workOutstanding: true);
-        c.False(gap.Stalled, "a gap between builder ticks restarts the count instead of charging the generator");
-        for (; t <= 42_000; t += 50) gap.Tick(t, workOutstanding: true);
-        c.True(gap.Stalled, "silence after the gap still counts");
+        for (; t <= 40_000; t += 50) gap.Tick(t);
+        c.True(gap.IsOpen, "a gap between builder ticks restarts the count instead of charging the generator");
+        for (; t <= 42_000; t += 50) gap.Tick(t);
+        c.False(gap.IsOpen, "silence after the gap still counts");
 
-        // 2026-10-07: the engine dropped one preview across a pause while its chunk thread went on
-        // making hundreds of passes a second. That is lost work, not a stuck thread.
-        var alive = new LodGenerationStallWatch();
-        long passes = 0;
-        int lost = 0, stalled = 0;
-        for (t = 0; t <= 65_000; t += 50)
-        {
-            passes += 13; // about 260 passes a second
-            LodGeneratorVerdict verdict = alive.Tick(t, workOutstanding: true, passes);
-            if (verdict == LodGeneratorVerdict.Lost) lost++;
-            if (verdict == LodGeneratorVerdict.Stalled) stalled++;
-        }
-        c.Eq(0, stalled, "silence while the thread keeps making passes is never declared a stall");
-        c.Eq(3, lost, "it is reported as lost once per 20 s of silence, so the builder asks again each time");
-        c.Eq(3, alive.LostVerdicts, "and counted");
+        // The queue: identity, one retry after expiry, then the position is let go.
+        var queue = new LodPreviewQueue();
+        queue.Enqueue(new LodPreviewCandidate(3, 4));
+        c.True(queue.TryIssueNext(0, 1, out LodPreviewAttempt first), "a waiting candidate is issued");
+        var givenUp = new List<(int, int)>();
+        var recheck = new List<(int, int)>();
+        c.Eq(0, queue.Expire(LodPreviewQueue.ExpiryMs, recheck, givenUp), "not expired at exactly five minutes");
+        c.Eq(1, queue.Expire(LodPreviewQueue.ExpiryMs + 1, recheck, givenUp), "expired after");
+        c.True(givenUp.Count == 0 && recheck.Count == 1 && recheck[0] == (3, 4) && queue.PendingCount == 0
+                && queue.Retried == 1,
+            "a first expiry is handed back to be checked for existence again, not previewed straight away");
+        queue.Enqueue(new LodPreviewCandidate(3, 4, Retries: 1, Checked: true)); // checked: still missing
+        c.True(queue.TryIssueNext(400_000, 2, out LodPreviewAttempt retry) && retry.Retries == 1
+                && retry.Attempt != first.Attempt, "the retry is a new attempt of the same candidate");
+        c.False(queue.TryLand(3, 4, first.Attempt), "the first attempt's late callback does not land the retry");
+        c.Eq(1, queue.InFlightCount, "the retry is still in flight");
+        queue.Expire(400_000 + LodPreviewQueue.ExpiryMs + 1, recheck, givenUp);
+        c.True(givenUp.Count == 1 && givenUp[0] == (3, 4) && queue.PendingCount == 0 && queue.GivenUp == 1,
+            "a second expiry is terminal and handed back for release");
 
-        var frozen = new LodGenerationStallWatch();
-        LodGeneratorVerdict last = LodGeneratorVerdict.Fine;
-        for (t = 0; t <= 20_000 && last == LodGeneratorVerdict.Fine; t += 50)
-            last = frozen.Tick(t, workOutstanding: true, threadPasses: 5_000);
-        c.Eq(LodGeneratorVerdict.Stalled, last, "a thread whose pass count stands still is still a stall (bodanboys)");
-        c.Eq(LodGenerationStallWatch.DefaultSilenceMs, frozen.StalledAtMs, "declared after the same 20 s");
+        queue.Enqueue(new LodPreviewCandidate(5, 6));
+        queue.Enqueue(new LodPreviewCandidate(7, 8));
+        c.True(queue.TryIssueNext(0, 3, out LodPreviewAttempt landed) && queue.TryLand(5, 6, landed.Attempt),
+            "an answer for the attempt in flight lands");
+        var drained = new List<(int, int)>();
+        queue.DrainPending(drained);
+        c.True(drained.Count == 1 && drained[0] == (7, 8) && queue.PendingCount == 0,
+            "draining hands every waiting candidate back for release");
 
-        var creeping = new LodGenerationStallWatch();
-        last = LodGeneratorVerdict.Fine;
-        passes = 0;
-        for (t = 0; t <= 20_000 && last == LodGeneratorVerdict.Fine; t += 50)
-        {
-            if (t % 1_000 == 0) passes++; // stuck inside long passes: a few over 20 s
-            last = creeping.Tick(t, workOutstanding: true, passes);
-        }
-        c.Eq(LodGeneratorVerdict.Stalled, last,
-            $"fewer than {LodGenerationStallWatch.AlivePasses} passes in the silence is not proof of life");
-
-        var resumed = new LodGenerationStallWatch();
-        passes = 0;
-        for (t = 0; t <= 10_000; t += 50) resumed.Tick(t, workOutstanding: true, passes += 13);
-        resumed.Answered(t);
-        last = LodGeneratorVerdict.Fine;
-        for (; t <= 31_000 && last == LodGeneratorVerdict.Fine; t += 50)
-            last = resumed.Tick(t, workOutstanding: true, passes); // the thread freezes after the answer
-        c.Eq(LodGeneratorVerdict.Stalled, last,
-            "passes made before the generator last answered do not excuse a silence after it");
+        // Sol: with a generator that answers existence checks only every 25 s, re-checking on
+        // every reopening could keep a candidate cycling between check and queue forever.
+        queue.Enqueue(new LodPreviewCandidate(1, 1));
+        queue.Enqueue(new LodPreviewCandidate(2, 2, Checked: true));
+        var recheckOnReopen = new List<LodPreviewCandidate>();
+        queue.TakeUnchecked(recheckOnReopen);
+        c.True(recheckOnReopen.Count == 1 && recheckOnReopen[0] == new LodPreviewCandidate(1, 1, 0, true)
+                && queue.PendingCount == 1, "reopening re-checks only candidates not checked since a pause");
+        queue.Enqueue(recheckOnReopen[0]); // its check answered "missing" during the next pause
+        recheckOnReopen.Clear();
+        queue.TakeUnchecked(recheckOnReopen);
+        c.True(recheckOnReopen.Count == 0 && queue.PendingCount == 2,
+            "a candidate already re-checked stays queued for its preview on the next reopening");
+        c.True(queue.TryIssueNext(0, 10, out LodPreviewAttempt sent) && sent.Cx == 2
+                && queue.TryIssueNext(0, 11, out LodPreviewAttempt sentToo) && sentToo.Cx == 1,
+            "and both are previewed in order");
     }
 
     static void GeneratorSilenceStopsTheBuilder(Check c)
     {
         string builder = Source("src", "Silhouette", "LodSilhouetteBuilder.cs");
-        c.Eq(2, Regex.Matches(builder, @"\bGeneratorAnswered\(\);").Count,
-            "both the probe callback and the preview landing tell the watch the generator answered");
-        c.True(builder.Contains("bool previewsAvailable = !generatorWatch.Stalled && !errorBrake.Tripped;",
+        c.True(builder.Contains("GeneratorAnswered(sequence);", StringComparison.Ordinal)
+                && builder.Contains("GeneratorAnswered(attempt);", StringComparison.Ordinal),
+            "both the probe callback and the preview landing tell admission the generator answered");
+        c.True(builder.Contains("bool previewsAvailable = admission.IsOpen && !errorBrake.Tripped;",
                 StringComparison.Ordinal)
                 && builder.Contains("ProbeNext(demand, previewsAvailable)", StringComparison.Ordinal),
-            "a stuck generator stops probes and previews while the independent accelerator may continue");
+            "a paused generator holds probes and previews while the independent accelerator may continue");
         c.True(Regex.IsMatch(builder, @"void Tick\(\)\s*\{[^}]*WatchGenerator\(now\);"),
             "the builder watches the generator on every tick");
-        c.True(builder.Contains("ChunkThreadRest.Installed ? ChunkThreadRest.Read().Passes : null", StringComparison.Ordinal),
-            "the watch is shown the chunk thread's own pass count, and nothing when the rest is not installed");
-        c.True(Regex.IsMatch(builder, @"verdict == LodGeneratorVerdict\.Lost\)\s*\{\s*ReissueLostPeeks\(now\);"),
-            "lost previews are asked for again instead of stopping previews");
-        c.True(Regex.IsMatch(builder, @"if \(peek\.Reissued\)\s*\{[^}]*TimedOut\+\+;"),
-            "a preview lost twice is given up rather than asked for forever");
+        Match watch = Regex.Match(builder, @"void WatchGenerator\(long now\)(.*?)\n    \}", RegexOptions.Singleline);
+        c.True(watch.Success && !watch.Groups[1].Value.Contains("SendMessage", StringComparison.Ordinal)
+                && !watch.Groups[1].Value.Contains("Clear()", StringComparison.Ordinal),
+            "a pause posts nothing in chat and drops no planned work");
+        c.True(Regex.IsMatch(builder, @"else if \(listening && !errorBrake\.Tripped && AnyDemandCovers\(tileKey\)\)\s*\{[^}]*previews\.Enqueue\(candidate\);"),
+            "a missing column found during a pause is kept for previewing after it");
+        Match queuePreview = Regex.Match(builder, @"bool QueuePreview\(int cx, int cz, bool onlyIfEmpty\)(.*?)\n    \}",
+            RegexOptions.Singleline);
+        c.True(queuePreview.Success && !Regex.IsMatch(queuePreview.Groups[1].Value, @"\bProbe\(")
+                && queuePreview.Groups[1].Value.Contains("deferredProbes.Enqueue(new LodPreviewCandidate(cx, cz));",
+                    StringComparison.Ordinal),
+            "an accelerator request never reaches the engine directly: it waits for IssueWork's gates");
+        c.True(builder.Contains("deferredProbes.Enqueue(new LodPreviewCandidate(cx, cz, Retries: 1, Checked: true));",
+                StringComparison.Ordinal)
+                && builder.Contains("previews.Enqueue(candidate);", StringComparison.Ordinal),
+            "an expired preview is checked for existence again before it is previewed once more");
+        c.True(Regex.IsMatch(builder, @"case LodAdmissionEvent\.Reopened:(?:(?!break;)[\s\S])*RecheckHeldPreviews\(\);"),
+            "previews held through a pause are checked for existence again on reopening");
+        c.True(Regex.IsMatch(builder,
+                @"&& previews\.PendingCount < MaxPeeksInFlight && !budget\.Expired\s+&& deferredProbes\.TryDequeue"),
+            "deferred checks share the preview backlog limit, so optional coast work cannot crowd out new tiles");
+        c.True(builder.Contains("attempted.Remove(LodColumnMap.Key(cx, cz));", StringComparison.Ordinal),
+            "a released position can be discovered again");
+        c.True(Regex.IsMatch(builder, @"BrakeOnErrors\(\);\s*WatchGenerator\(now\);")
+                && builder.Contains("if (!errorBrake.Tripped) SubmitRecoveryCheck(now);", StringComparison.Ordinal),
+            "no recovery check is sent once the error brake has tripped, nor on the tick it trips");
+        c.True(builder.Contains("while (probes < MaxProbeIssuesPerTick && idle < demandOrder.Count && !budget.Expired)",
+                StringComparison.Ordinal)
+                && builder.Contains("|| previews.PendingCount >= MaxPeeksInFlight))", StringComparison.Ordinal),
+            "a full preview queue holds only engine probes, never the accelerator");
     }
 
     static ushort[] HeightMap(Func<int, int, int> height)
