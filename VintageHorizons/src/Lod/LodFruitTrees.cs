@@ -16,6 +16,13 @@ namespace VintageHorizons;
 ///
 /// A variant says what was true when the column was last captured. The game cannot say what an
 /// unloaded tree is doing, so a tree seen in blossom keeps its blossom until it is seen again.
+///
+/// The trunk and branches are one block for every species too, and their entity holds the same
+/// species. Their variant (<see cref="WoodVariantOf"/>) names only the species and whether the
+/// tree is dead: bark does not change with the season. Before 0.5.4-dev.34 every trunk drew one
+/// colour, and that colour was the cut end's (<c>treetrunk.png</c>), not the bark the sides wear:
+/// owner's paired shots 2026-12-03 19:52, a grey and a dark red-brown trunk in vanilla against
+/// two pale ones here.
 /// </summary>
 public static class LodFruitTrees
 {
@@ -37,6 +44,41 @@ public static class LodFruitTrees
         _ => "plain",
     };
 
+    /// <summary>
+    /// A trunk's or branch's variant: its species, and dead or not. Every living state is "plain",
+    /// so one tree's wood is one run however its leaves are doing.
+    /// </summary>
+    public static string WoodVariantOf(string treeType, EnumFoliageState state) =>
+        VariantOf(treeType, state == EnumFoliageState.Dead ? EnumFoliageState.Dead : EnumFoliageState.Plain);
+
+    /// <summary>
+    /// The mean of vanilla 1.22.7's twelve <c>bark.png</c> files (<see cref="MeanBark"/>): what a
+    /// trunk draws when the barks cannot be read, and what a server stores on a trunk's variant.
+    /// </summary>
+    public static readonly (float R, float G, float B) FallbackBark = (94f, 78f, 55f);
+
+    /// <summary><see cref="FallbackBark"/> as a palette colour: opaque, red in the low byte.</summary>
+    public static readonly int FallbackBarkColor = unchecked((int)0xFF000000) | 55 << 16 | 78 << 8 | 94;
+
+    /// <summary>
+    /// The colour of a trunk whose species is not known - captured before trunks carried one, or
+    /// with Fruit Tree Colors off: the plain mean of every species' bark, so no one tree is favoured.
+    /// Null when there is none to average.
+    /// </summary>
+    public static (float R, float G, float B)? MeanBark(IEnumerable<(float R, float G, float B)> barks)
+    {
+        float r = 0f, g = 0f, b = 0f;
+        int n = 0;
+        foreach (var bark in barks)
+        {
+            r += bark.R;
+            g += bark.G;
+            b += bark.B;
+            n++;
+        }
+        return n == 0 ? null : (r / n, g / n, b / n);
+    }
+
     /// <summary>The species and state a variant names; false for one this build cannot read.</summary>
     public static bool TryParse(string variant, out string treeType, out EnumFoliageState state)
     {
@@ -56,7 +98,7 @@ public static class LodFruitTrees
     }
 
     /// <summary>
-    /// Every fruit tree foliage block's variant in a column, by LodChiselStandIn.IndexOf. Call where
+    /// Every fruit tree foliage and wood block's variant in a column, by LodChiselStandIn.IndexOf. Call where
     /// the capture job is created, never on the worker: a chunk's block-entity dictionary belongs
     /// to the thread that owns the chunk. A dormant tree the game has not set up yet has no species
     /// and is left out, so it keeps the block's own look. Null when the column has none.
@@ -77,12 +119,16 @@ public static class LodFruitTrees
 
             foreach (BlockEntity entity in entities.Values)
             {
-                if (entity is not BlockEntityFruitTreeFoliage foliage || foliage.Pos == null) continue;
-                if (string.IsNullOrEmpty(foliage.TreeType)) continue;
+                if (entity is not BlockEntityFruitTreePart part || part.Pos == null) continue;
+                if (string.IsNullOrEmpty(part.TreeType)) continue;
+                string variant;
+                if (part is BlockEntityFruitTreeFoliage) variant = VariantOf(part.TreeType, part.FoliageState);
+                else if (part is BlockEntityFruitTreeBranch) variant = WoodVariantOf(part.TreeType, part.FoliageState);
+                else continue;
 
-                int lx = foliage.Pos.X - baseX;
-                int lz = foliage.Pos.Z - baseZ;
-                int y = foliage.Pos.Y;
+                int lx = part.Pos.X - baseX;
+                int lz = part.Pos.Z - baseZ;
+                int y = part.Pos.Y;
                 if (lx < 0 || lx >= ChunkSize || lz < 0 || lz >= ChunkSize || y / ChunkSize != cy) continue;
 
                 // The id the worker will read here, so a block replaced since does not match.
@@ -91,7 +137,7 @@ public static class LodFruitTrees
                 if (blockId <= 0) continue;
 
                 (found ??= new Dictionary<int, (int, string)>())[LodChiselStandIn.IndexOf(lx, y, lz)] =
-                    (blockId, VariantOf(foliage.TreeType, foliage.FoliageState));
+                    (blockId, variant);
             }
         }
         return found;

@@ -1421,10 +1421,21 @@ public class LodPipeline
             Block? block = blockId > 0 ? api.World.GetBlock(blockId) : null;
             return block == null ? default : (tintSlotFor(block), stableColorFor(block), ResolveTextureSlot(block));
         }
-        if (VariantLook == null) return default;
+        if (VariantLook == null) return ServerVariantLook(blockId > 0 ? api.World.GetBlock(blockId) : null);
         (byte tintSlot, int color, ushort textureSlot) = VariantLook(blockId, variant);
         return (tintSlot, color, TextureSlotsEnabled ? textureSlot : (ushort)0);
     }
+
+    /// <summary>
+    /// What a server, which has no atlas, stores for a variant: nothing for foliage, which every
+    /// client since variants resolves itself, but every species' mean bark on a trunk. A 0.5.3
+    /// client asks its foliage resolver about a trunk's variant, gets no colour back, and keeps the
+    /// stored one, which as zero drew the trunk black (Sol, review of 0.5.4-dev.34).
+    /// </summary>
+    internal static (byte TintSlot, int Color, ushort TextureSlot) ServerVariantLook(Block? block) =>
+        block != null && LodBlockPolicy.IsFruitWood(block)
+            ? ((byte)LodTintRegistry.SlotNone, LodFruitTrees.FallbackBarkColor, (ushort)0)
+            : default;
 
     /// <summary>
     /// Put every resident entry with a variant back through its look: the Fruit Tree Colors switch

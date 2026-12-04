@@ -52,6 +52,12 @@ internal sealed class LodDenseLeafAssets : IDisposable
     // mean as the composition gave it: unshaded, so the lower layers keep their shade.
     readonly Dictionary<string, AssetLocation> bushByFolder = new(StringComparer.Ordinal);
     readonly Dictionary<string, int> bushMeans = new(StringComparer.Ordinal);
+
+    // Every fruit tree species' bark picture (…/fruittree/<species>/bark), which distant trunks wear
+    // near the vanilla edge since 0.5.4-dev.34. They are the game's own pictures, but the game only
+    // loads a species' textures when a tree first needs them, after the atlas is built, which on
+    // a two-page atlas is page two (G343; Sol, review of dev.34). Reserved first, they are not.
+    readonly List<AssetLocation> fruitBarks = new();
     MethodBase? patched;
 
     /// <summary>A packed bush picture's mean, 0xAARRGGBB, or null for a picture this did not make.</summary>
@@ -123,6 +129,26 @@ internal sealed class LodDenseLeafAssets : IDisposable
         }
 
         MakeBushPictures();
+        FindFruitBarks();
+    }
+
+    /// <summary>Every fruit tree species' bark picture, by the folder vanilla keeps them in.</summary>
+    void FindFruitBarks()
+    {
+        try
+        {
+            foreach (AssetLocation location in capi.Assets.GetLocations("textures/block/", null))
+            {
+                if (!location.Path.EndsWith("/bark.png", StringComparison.Ordinal)
+                    || !location.Path.Contains("/fruittree/", StringComparison.Ordinal)) continue;
+                fruitBarks.Add(new AssetLocation(location.Domain,
+                    location.Path["textures/".Length..^".png".Length]));
+            }
+        }
+        catch (Exception e)
+        {
+            capi.Logger.Warning("[Landscapes] Could not list fruit tree barks: {0}", e.Message);
+        }
     }
 
     /// <summary>
@@ -192,7 +218,7 @@ internal sealed class LodDenseLeafAssets : IDisposable
     /// </summary>
     void ReserveFirst(BlockTextureAtlasManager atlas)
     {
-        foreach (AssetLocation texture in denseBySource.Values.Concat(bushByFolder.Values))
+        foreach (AssetLocation texture in denseBySource.Values.Concat(bushByFolder.Values).Concat(fruitBarks))
             atlas.GetOrAddTextureLocation(new AssetLocationAndSource(texture));
     }
 
@@ -222,8 +248,8 @@ internal sealed class LodDenseLeafAssets : IDisposable
             given++;
         }
         capi.Logger.Notification("[Landscapes] Dense Leaves: {0} pictures made, {1} leaf blocks given one; "
-            + "bush sheets: {2} pictures made, {3} bush blocks given one.",
-            denseBySource.Count, given, bushByFolder.Count, bushes);
+            + "bush sheets: {2} pictures made, {3} bush blocks given one; {4} fruit tree barks reserved.",
+            denseBySource.Count, given, bushByFolder.Count, bushes, fruitBarks.Count);
     }
 
     /// <summary>

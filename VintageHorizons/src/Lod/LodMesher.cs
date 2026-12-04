@@ -497,7 +497,7 @@ public static class LodMesher
 
                     if (self.IsCanopyWood(pid))
                     {
-                        int canopy = CanopyStart(job, self, cx, cz, run);
+                        int canopy = CanopyStart(job, self, cx, cz, runs, r);
                         if (canopy * 2 <= yBottom) continue;
                         yTop = Math.Min(yTop, canopy * 2);
                     }
@@ -2149,16 +2149,35 @@ public static class LodMesher
     /// beside it, or the run's top if none has. From there up it draws nothing. Foliage hides the
     /// game's thin branches, but planes do not hide a whole block of wood, which stood as a black
     /// slot down the middle of the tree.
+    ///
+    /// A trunk can be several touching runs: the stem and branch blocks, or since 0.5.4-dev.34 a
+    /// tree whose wood carries its species beside a block that has none yet. The search starts at
+    /// the foot of that stack, so foliage that stopped the wood below stops this run too (Sol,
+    /// review of dev.34); the answer is then at or under this run's bottom, and it draws nothing.
+    /// The runs below follow in the column's top-down order; the walk stops at a gap, at anything
+    /// but wood, and at a run that does not move the foot down, which a damaged blob of zero
+    /// height could otherwise hold forever (Sol, round 2).
     /// </summary>
-    static int CanopyStart(MeshJob job, SectionSnapshot self, int cx, int cz, ulong run)
+    static int CanopyStart(MeshJob job, SectionSnapshot self, int cx, int cz, Span<ulong> runs, int r)
     {
+        ulong run = runs[r];
+        int foot = LodSection.RunYBottom(run);
+        for (int below = r + 1; below < runs.Length; below++)
+        {
+            ulong next = runs[below];
+            int nextBottom = LodSection.RunYBottom(next);
+            if (LodSection.RunYTop(next) != foot || nextBottom >= foot
+                || !self.IsCanopyWood(LodSection.RunPaletteId(next))) break;
+            foot = nextBottom;
+        }
+
         (SectionSnapshot? snap, int col) west = NeighborColumn(job, self, cx - 1, cz);
         (SectionSnapshot? snap, int col) east = NeighborColumn(job, self, cx + 1, cz);
         (SectionSnapshot? snap, int col) north = NeighborColumn(job, self, cx, cz - 1);
         (SectionSnapshot? snap, int col) south = NeighborColumn(job, self, cx, cz + 1);
 
         int top = LodSection.RunYTop(run);
-        for (int y = LodSection.RunYBottom(run); y < top; y++)
+        for (int y = foot; y < top; y++)
         {
             if (LeafAt(west.snap, west.col, y) || LeafAt(east.snap, east.col, y)
                 || LeafAt(north.snap, north.col, y) || LeafAt(south.snap, south.col, y))

@@ -570,6 +570,54 @@ public static class PlantDetailChecks
             LodPackedQuadFormat.FaceOf(trimmed.PackedOpaqueQuads, q) == LodPackedFace.Top
             && (trimmed.PackedOpaqueQuads[q * LodPackedQuadFormat.WordsPerQuad + 1] & 0xFFFFu) * 0.25f == 100f);
         c.True(groundKeepsItsTop, "the ground under a trunk trimmed away keeps its top");
+
+        // One trunk as two touching runs - its stem and branch blocks, or wood with and without a
+        // species - with foliage beside it at 104 only. The cut-off belongs to the stack: the upper
+        // run must not stand up again at 106 (Sol, review of 0.5.4-dev.34).
+        LodSection split = Fixtures.Section(
+            (LodSection.ColumnIndex(10, 10), new[] { LodSection.PackRun(2, 110, 106), LodSection.PackRun(1, 106, 100) }),
+            (LodSection.ColumnIndex(9, 10), new[] { LodSection.PackRun(0, 105, 104) }));
+        split.Palette.Clear();
+        split.Palette.Add(new LodPaletteEntry { BlockId = Leaf, Color = 0x336633, TextureSlot = 7 });
+        split.Palette.Add(new LodPaletteEntry { BlockId = Stone, Color = 0x222211 });
+        split.Palette.Add(new LodPaletteEntry { BlockId = Stone, Color = 0x331100, Variant = "cherry:plain" });
+        MeshResult splitMesh = LodMesher.BuildMesh(new MeshJob
+        {
+            Key = 0,
+            Self = SectionSnapshot.Of(split, crossedShapes: _ => LodBlockPolicy.CrossedShapeByFlags,
+                leafPlanes: Leaves, canopyWood: wood),
+            Neighbors = new SectionSnapshot?[4],
+            EmitTextureSlots = true,
+            LeafShape = LodLeafShape.Planes,
+        });
+        float splitTop = 0f;
+        for (int q = 0; q < splitMesh.PackedOpaqueQuadCount; q++)
+        {
+            if (LodPackedQuadFormat.FaceOf(splitMesh.PackedOpaqueQuads, q) >= LodPackedFace.DiagonalRising) continue;
+            splitTop = Math.Max(splitTop, (splitMesh.PackedOpaqueQuads[q * LodPackedQuadFormat.WordsPerQuad + 1] >> 16) * 0.25f);
+        }
+        c.Eq(104f, splitTop, "a trunk in two touching runs stops at its foliage, and the upper run stays trimmed");
+
+        // A damaged blob can hold a run of no height inside the trunk. The walk down must end
+        // there, not find it again for ever (Sol, round 2 of the dev.34 review).
+        LodSection damaged = Fixtures.Section(
+            (LodSection.ColumnIndex(10, 10), new[]
+            {
+                LodSection.PackRun(2, 110, 106), LodSection.PackRun(1, 106, 106), LodSection.PackRun(1, 106, 100),
+            }),
+            (LodSection.ColumnIndex(9, 10), new[] { LodSection.PackRun(0, 105, 104) }));
+        damaged.Palette.Clear();
+        damaged.Palette.AddRange(split.Palette);
+        var build = System.Threading.Tasks.Task.Run(() => LodMesher.BuildMesh(new MeshJob
+        {
+            Key = 0,
+            Self = SectionSnapshot.Of(damaged, crossedShapes: _ => LodBlockPolicy.CrossedShapeByFlags,
+                leafPlanes: Leaves, canopyWood: wood),
+            Neighbors = new SectionSnapshot?[4],
+            EmitTextureSlots = true,
+            LeafShape = LodLeafShape.Planes,
+        }));
+        c.True(build.Wait(TimeSpan.FromSeconds(10)), "a trunk holding a run of no height still meshes");
     }
 
     static void SwitchedOffPlants(Check c)
@@ -692,6 +740,37 @@ public static class PlantDetailChecks
         c.True(ReferenceEquals(LodFruitTrees.VariantOf("pear", EnumFoliageState.Ripe),
                 LodFruitTrees.VariantOf("pear", EnumFoliageState.Ripe)),
             "one tree's blocks share one string, which is how capture compares them");
+
+        // A trunk names its species and only whether it is dead (0.5.4-dev.34): bark does not follow
+        // the season, so one tree's wood stays one run whatever its leaves do.
+        c.True(ReferenceEquals(LodFruitTrees.WoodVariantOf("cherry", EnumFoliageState.Flowering),
+                LodFruitTrees.VariantOf("cherry", EnumFoliageState.Plain))
+                && ReferenceEquals(LodFruitTrees.WoodVariantOf("cherry", EnumFoliageState.Ripe),
+                    LodFruitTrees.WoodVariantOf("cherry", EnumFoliageState.DormantNoLeaves)),
+            "a living trunk is plain in every season");
+        c.True(LodFruitTrees.TryParse(LodFruitTrees.WoodVariantOf("pear", EnumFoliageState.Dead),
+                out string deadType, out EnumFoliageState deadState)
+                && deadType == "pear" && deadState == EnumFoliageState.Dead,
+            "and a dead one says so");
+
+        // Vanilla 1.22.7's twelve bark.png means: the unknown trunk's colour is their plain mean.
+        (float, float, float)[] barks =
+        {
+            (128f, 115f, 67f), (84f, 72f, 62f), (120f, 114f, 91f), (84f, 72f, 62f), (128f, 115f, 67f),
+            (110f, 95f, 74f), (88f, 79f, 63f), (88f, 80f, 72f), (58f, 27f, 4f), (120f, 114f, 91f),
+            (58f, 27f, 4f), (58f, 27f, 4f),
+        };
+        var mean = LodFruitTrees.MeanBark(barks);
+        c.True(mean is { } m && Math.Abs(m.R - 93.7f) < 0.1f && Math.Abs(m.G - 78.1f) < 0.1f
+                && Math.Abs(m.B - 55.1f) < 0.1f,
+            "the unknown trunk is every species' bark averaged, about 94, 78, 55");
+        c.True(LodFruitTrees.MeanBark(Array.Empty<(float, float, float)>()) == null,
+            "and with no bark to average there is no answer");
+
+        string trees = Source("Lod", "LodFruitTrees.cs");
+        c.True(trees.Contains("entity is not BlockEntityFruitTreePart part", StringComparison.Ordinal)
+                && trees.Contains("part is BlockEntityFruitTreeBranch) variant = WoodVariantOf(", StringComparison.Ordinal),
+            "capture records a species on the wood as well as the leaves");
     }
 
     static void Wiring(Check c)
@@ -729,12 +808,31 @@ public static class PlantDetailChecks
                 && mod.Contains("|| renderer.CropShapesEnabled != v.CropShapesOn", StringComparison.Ordinal),
             "a shape switch re-meshes, since it decides what geometry exists");
 
-        c.True(mod.Contains("if (LodBlockPolicy.IsFruitWood(block)) return FruitWoodColor;", StringComparison.Ordinal)
+        c.True(mod.Contains("if (LodBlockPolicy.IsFruitWood(block)) return FruitWoodLook(block, null).Color;",
+                    StringComparison.Ordinal)
+                && mod.Contains("VariantLook = FruitTreeLook,", StringComparison.Ordinal)
+                && mod.Contains("LodBlockPolicy.IsFruitWood(block) ? FruitWoodLook(block, variant)", StringComparison.Ordinal)
                 && mod.Contains("if (LodBlockPolicy.IsFruitWood(block)) return LodTintRegistry.SlotNone;",
                     StringComparison.Ordinal)
                 && mod.Contains("LodBlockPolicy.IsFruitFoliage(block) || LodBlockPolicy.IsFruitWood(block)",
                     StringComparison.Ordinal),
-            "a fruit tree's wood takes its one bark colour and no plant tint, wherever a colour is asked for");
+            "a fruit tree's wood takes its species' bark, or every bark's mean, and no plant tint, wherever a colour is asked for");
+
+        // Fruit tree looks hold texture slots; leaving a world clears the registry that gave them
+        // out, so the looks must go with it (Sol, review of 0.5.4-dev.34).
+        int registryCleared = mod.IndexOf("blockTextures.Clear();", StringComparison.Ordinal);
+        int looksCleared = registryCleared < 0 ? -1
+            : mod.IndexOf("ClearFruitLooks();", registryCleared, StringComparison.Ordinal);
+        c.True(looksCleared > registryCleared
+                && mod.IndexOf('}', registryCleared) > looksCleared,
+            "the fruit tree looks are cleared in the same block that clears the texture registry");
+        int clearBody = mod.IndexOf("void ClearFruitLooks()", StringComparison.Ordinal);
+        string body = clearBody < 0 ? "" : mod.Substring(clearBody, Math.Min(240, mod.Length - clearBody));
+        c.True(registryCleared >= 0 && looksCleared > registryCleared
+                && body.Contains("fruitLooks.Clear();", StringComparison.Ordinal)
+                && body.Contains("fruitWoodLooks.Clear();", StringComparison.Ordinal)
+                && body.Contains("fruitBarkMeans.Clear();", StringComparison.Ordinal),
+            "leaving a world forgets every fruit tree look along with the texture slots they held");
 
         c.True(LodBlockPolicy.HasNoLookOfItsOwn(new BlockMicroBlock())
                 && LodBlockPolicy.HasNoLookOfItsOwn(new BlockMultiblock())

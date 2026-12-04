@@ -21,6 +21,8 @@ public static class StoreChecks
         AFailedLookupIsNotRemembered(c);
         AColourlessCacheIsRepaired(c);
         AStoredColourIsRefreshedFromTheLiveBlock(c);
+        AServedTrunkKeepsABarkColourOnAnOlderClient(c);
+        ImportedFruitTreesKeepTheirSpecies(c);
         DisposingTheOfferReaderReleasesItsFileHandle(c);
         AStoreRewriteGetsANewRowid(c);
         SiblingMergeRecordsFollowTheirSections(c);
@@ -303,6 +305,87 @@ public static class StoreChecks
         store.ResolvePendingPalette(section, _ => { calls++; return 99; });
         c.Eq(2, calls, "a code that resolved is answered from cache and not looked up again");
         c.Eq(42, section.Palette[0].BlockId, "keeping the id it first resolved to");
+    }
+
+    static void AServedTrunkKeepsABarkColourOnAnOlderClient(Check c)
+    {
+        // What a server stores on a trunk's variant (0.5.4-dev.34): every species' mean bark, where
+        // foliage keeps the zero every client since variants resolves for itself.
+        var stored = LodPipeline.ServerVariantLook(new Vintagestory.GameContent.BlockFruitTreeBranch());
+        c.Eq(LodFruitTrees.FallbackBarkColor, stored.Color, "a server stores a bark colour on a trunk's variant");
+        c.True(LodPipeline.ServerVariantLook(new Vintagestory.GameContent.BlockFruitTreeFoliage()) == default,
+            "and nothing on foliage, as before");
+
+        // Served as a format-4 row, read by a 0.5.3 client: its block answer is the one trunk colour,
+        // and its variant resolver, built for foliage, answers a trunk with nothing. Zero keeps what
+        // is stored, so the stored colour is what it draws (Sol, review of dev.34: black trunks).
+        LodSection section = Fixtures.SolidSection();
+        LodPaletteEntry e = section.Palette[0];
+        e.Color = stored.Color;
+        e.Variant = "cherry:plain";
+        section.Palette[0] = e;
+        LodSaveSnapshot snap = Fixtures.Snapshot(section, codes: new[] { "game:fruittree-branch" });
+        snap.PaletteVariants = new string?[] { "cherry:plain" };
+        LodSection? back = new LodStore(null!).DeserializeForeign(LodStore.Serialize(snap), null);
+        c.True(back != null && back.Palette[0].Variant == "cherry:plain", "the trunk's variant is served");
+
+        var legacy = new LodStore(null!)
+        {
+            ClassifyBlock = _ => ((byte)0, (byte)0, unchecked((int)0xFF435C74), (ushort)0),
+            ClassifyVariant = (_, _) => default,
+        };
+        if (back != null) legacy.ResolvePendingPalette(back, _ => 7);
+        c.Eq(LodFruitTrees.FallbackBarkColor, back?.Palette[0].Color ?? 0,
+            "and an older client draws it in bark, not black");
+    }
+
+    /// <summary>
+    /// An imported section is recoloured from the live blocks; a fruit tree's variant must keep
+    /// its own look through that, or every species draws alike (Sol, review of 0.5.4-dev.34). This
+    /// runs the real pass (RecolorForeignPalette) with the lookups handed in. Texture slots are
+    /// zero throughout: the colour must not depend on them.
+    /// </summary>
+    static void ImportedFruitTreesKeepTheirSpecies(Check c)
+    {
+        const int Trunk = 10, Foliage = 11, Slab = 12, Stone = 13;
+        int bark = LodFruitTrees.FallbackBarkColor;
+        int leafPlain = unchecked((int)0xFF55AA55), stoneColor = unchecked((int)0xFF808080);
+        int cherry = unchecked((int)0xFF3E4854), apple = unchecked((int)0xFF041B3A);
+        int cherryBloom = unchecked((int)0xFFD0B0F0), slabColor = unchecked((int)0xFF607080);
+
+        var section = new LodSection();
+        int cherryTrunk = section.FindOrAddPaletteEntry(Trunk, 0, 0, variant: "cherry:plain");
+        int appleTrunk = section.FindOrAddPaletteEntry(Trunk, 0, 0, variant: "redapple:plain");
+        int plainTrunk = section.FindOrAddPaletteEntry(Trunk, 0, 0);
+        int bloom = section.FindOrAddPaletteEntry(Foliage, 0, 0, variant: "cherry:flowering");
+        int wet = section.FindOrAddPaletteEntry(Slab, 0, 0, variant: "wet:game:water-still-7");
+        int stone = section.FindOrAddPaletteEntry(Stone, 0, 0);
+        int unknown = section.FindOrAddPaletteEntry(0, 0, 0);
+
+        int Stable(int id) => id switch
+        {
+            Trunk => bark, Foliage => leafPlain, Slab => slabColor, _ => stoneColor,
+        };
+        int Variant(int id, string v) => (id, v) switch
+        {
+            (Trunk, "cherry:plain") => cherry,
+            (Trunk, "redapple:plain") => apple,
+            (Foliage, "cherry:flowering") => cherryBloom,
+            (Slab, _) => cherry, // whatever a wet slab's variant might answer, it is not asked
+            _ => 0,
+        };
+
+        int uncolored = VintageHorizonsModSystem.RecolorForeignPalette(section, Stable, Variant);
+
+        c.Eq(cherry, section.Palette[cherryTrunk].Color, "an imported cherry trunk keeps cherry bark");
+        c.Eq(apple, section.Palette[appleTrunk].Color, "and an apple trunk beside it keeps apple bark");
+        c.Eq(bark, section.Palette[plainTrunk].Color, "a trunk with no species takes every bark's mean");
+        c.Eq(cherryBloom, section.Palette[bloom].Color, "foliage keeps its species and season");
+        c.Eq(slabColor, section.Palette[wet].Color, "a wet slab looks like its block");
+        c.Eq(stoneColor, section.Palette[stone].Color, "an ordinary block takes its stable colour");
+        c.Eq(LodPaletteRepair.UnknownBlockColor, section.Palette[unknown].Color, "an unknown block is grey");
+        c.Eq(1, uncolored, "and is counted");
+        c.True(section.Palette.All(e => e.TextureSlot == 0), "with no texture slot anywhere");
     }
 
     /// <summary>

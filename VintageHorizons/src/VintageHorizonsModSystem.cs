@@ -655,7 +655,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                         ? 0 : StableColorOf(block)),
             textureSlotsEnabled: config.BlendPipeline || startupVisuals.PlantTexturesOn)
         {
-            VariantLook = (blockId, variant) => FruitFoliageLook(capi.World.Blocks[blockId], variant),
+            VariantLook = FruitTreeLook,
         };
         pipeline.TrackPhaseAllocations = allocationTelemetryEnabled;
 
@@ -1495,8 +1495,20 @@ public partial class VintageHorizonsModSystem : ModSystem
     /// atlas and stored 0 for every one of them (DESIGN.md §10.4). Block ids are already
     /// resolved from codes by the deserializer, so this only needs the atlas.
     /// </summary>
-    void RecolorForeignSection(LodSection section)
+    void RecolorForeignSection(LodSection section) =>
+        uncoloredForeignEntries += RecolorForeignPalette(section,
+            blockId => StableColorOf(capi.World.Blocks[blockId]),
+            (blockId, variant) => FruitTreeLook(blockId, variant).Color);
+
+    /// <summary>
+    /// The recolouring itself, with the live lookups handed in so checks run the real pass:
+    /// <paramref name="stableColor"/> by block id, and <paramref name="variantColor"/> for an
+    /// entry's variant (0 for none). Returns how many entries had no block to colour from.
+    /// </summary>
+    internal static int RecolorForeignPalette(LodSection section, System.Func<int, int> stableColor,
+        System.Func<int, string, int> variantColor)
     {
+        int uncolored = 0;
         for (int i = 0; i < section.Palette.Count; i++)
         {
             LodPaletteEntry entry = section.Palette[i];
@@ -1514,7 +1526,7 @@ public partial class VintageHorizonsModSystem : ModSystem
             {
                 entry.Color = LodPaletteRepair.UnknownBlockColor;
                 section.Palette[i] = entry;
-                uncoloredForeignEntries++;
+                uncolored++;
                 continue;
             }
 
@@ -1523,9 +1535,31 @@ public partial class VintageHorizonsModSystem : ModSystem
             // at all - its materials live in a block entity this path has no position to
             // read, the section having come from a server or a peek - so it takes the
             // same neutral grey an unidentifiable block gets.
-            entry.Color = StableColorOf(capi.World.Blocks[entry.BlockId]);
+            //
+            // A fruit tree's variant keeps its own look: the species' bark on a trunk, the
+            // species and season on foliage. The block's stable colour is what a tree with no
+            // variant draws, and painting it over every imported tree drew every species alike
+            // (Sol, review of 0.5.4-dev.34). A wet slab looks like its block.
+            int look = entry.Variant != null && !LodWetSlab.IsWet(entry.Variant)
+                ? variantColor(entry.BlockId, entry.Variant)
+                : 0;
+            entry.Color = look != 0 ? look : stableColor(entry.BlockId);
             section.Palette[i] = entry;
         }
+        return uncolored;
+    }
+
+    /// <summary>
+    /// What a fruit tree's palette variant looks like (LodFruitTrees), for the pipeline's variant
+    /// looks and for imported sections alike: a trunk's bark or foliage's species and season.
+    /// Anything else answers nothing.
+    /// </summary>
+    (byte TintSlot, int Color, ushort TextureSlot) FruitTreeLook(int blockId, string variant)
+    {
+        Block block = capi.World.Blocks[blockId];
+        return LodBlockPolicy.IsFruitWood(block) ? FruitWoodLook(block, variant)
+            : LodBlockPolicy.IsFruitFoliage(block) ? FruitFoliageLook(block, variant)
+            : default;
     }
 
     /// <summary>
@@ -1601,7 +1635,7 @@ public partial class VintageHorizonsModSystem : ModSystem
     int StableColorOf(Block block)
     {
         if (LodBlockPolicy.IsFruitFoliage(block)) return FruitFoliageLook(block, null).Color;
-        if (LodBlockPolicy.IsFruitWood(block)) return FruitWoodColor;
+        if (LodBlockPolicy.IsFruitWood(block)) return FruitWoodLook(block, null).Color;
         if (LodBlockPolicy.HasNoLookOfItsOwn(block)) return StructureWoodColor;
         block = AppearanceOf(block);
         if (stableColorByBlockId.TryGetValue(block.BlockId, out int cached)) return cached;
@@ -1741,11 +1775,6 @@ public partial class VintageHorizonsModSystem : ModSystem
     readonly BlockPos colorProbePos = new(0, 0, 0);
 
     /// <summary>Tint slot for a block, with the untinted share its colour carries.</summary>
-    /// <summary>
-    /// The brown of the game's fruit tree trunks. Every species but olive is within a few shades of
-    /// it, and a trunk's block does not say which species it is.
-    /// </summary>
-    static readonly int FruitWoodColor = PackMean(new TextureMean(116f, 92f, 67f, 1f));
 
     /// <summary>
     /// What a structure's HasNoLookOfItsOwn blocks draw as: the game's rotten beam, the commonest
@@ -1775,6 +1804,115 @@ public partial class VintageHorizonsModSystem : ModSystem
     bool fruitTreeColors = true;
 
     readonly Dictionary<string, (byte TintSlot, int Color, ushort TextureSlot)> fruitLooks = new();
+
+    readonly Dictionary<(int BlockId, string Key), (byte TintSlot, int Color, ushort TextureSlot)> fruitWoodLooks = new();
+
+    /// <summary>
+    /// A fruit tree trunk's or branch's look (LodFruitTrees.WoodVariantOf): its species' bark, in
+    /// colour and, near the vanilla edge, as its texture; a dead tree's the game's dead-tree bark.
+    /// With no variant - a tree captured before trunks carried one, or the switch off - the mean of
+    /// every species' bark and no texture, since no one bark is right. Never tinted: the game tints
+    /// only leaf elements.
+    /// </summary>
+    (byte TintSlot, int Color, ushort TextureSlot) FruitWoodLook(Block wood, string? variant)
+    {
+        string key = fruitTreeColors && variant != null ? variant : "";
+        if (fruitWoodLooks.TryGetValue((wood.BlockId, key), out var known)) return known;
+        var look = ReadFruitWoodLook(wood, key);
+        fruitWoodLooks[(wood.BlockId, key)] = look;
+        return look;
+    }
+
+    (byte TintSlot, int Color, ushort TextureSlot) ReadFruitWoodLook(Block wood, string key)
+    {
+        byte untinted = (byte)LodTintRegistry.SlotNone;
+        var foliage = FruitFoliageFor(wood);
+        var props = foliage?.foliageProps;
+        (byte, int, ushort) Unknown() =>
+            (untinted, FruitBarkMeanColor(foliage), (ushort)LodBlockTextureRegistry.NoSlot);
+
+        if (key.Length == 0 || props == null
+            || !LodFruitTrees.TryParse(key, out string treeType, out var state)
+            || !props.TryGetValue(treeType, out var species))
+        {
+            return Unknown();
+        }
+
+        // A dead tree wears the game's aged bark on every face (vanilla redirects bark and trunk
+        // to "deadtree"); a picture that cannot be read or placed keeps its species' own.
+        TextureAtlasPosition? sheet = null;
+        (float R, float G, float B)? bark = null;
+        if (state == Vintagestory.GameContent.EnumFoliageState.Dead
+            && wood.Textures != null && wood.Textures.TryGetValue("deadtree", out CompositeTexture? dead)
+            && dead?.Base != null && dead.Baked != null)
+        {
+            bark = AssetTextureMean(dead.Base);
+            ITextureAtlasAPI atlas = capi.BlockTextureAtlas;
+            int subId = dead.Baked.TextureSubId;
+            if (bark != null && subId >= 0 && subId < atlas.Positions.Length
+                && !ReferenceEquals(atlas.Positions[subId], atlas.UnknownTexturePosition))
+            {
+                sheet = atlas.Positions[subId];
+            }
+        }
+        if (bark == null)
+        {
+            bark = FoliageTextureMean(species, "bark");
+            sheet = bark == null ? null : species.GetOrLoadTexture(capi, "bark");
+        }
+        if (bark is not { } b) return Unknown();
+
+        int color = PackMean(new TextureMean(b.R, b.G, b.B, 1f));
+        int slot = sheet == null ? LodBlockTextureRegistry.NoSlot : blockTextures.SlotForVariant(
+            wood, key, color, new LodBlockTextureRegistry.BlockTexture(sheet, null, color, color));
+        // Whether the bark could be shown is decided by the atlas page it landed on, which only
+        // the game knows; the log says, so a two-page install can be judged from its log (G343).
+        Mod.Logger.Debug("[Landscapes] Fruit tree bark {0}: colour {1:X6}, atlas page {2}, texture slot {3}.",
+            key, color & 0xFFFFFF, sheet?.atlasNumber.ToString() ?? "none", slot);
+        return (untinted, color, (ushort)slot);
+    }
+
+    readonly Dictionary<int, int> fruitBarkMeans = new();
+
+    /// <summary>
+    /// The colour of a trunk whose species is not known: every species' bark averaged
+    /// (LodFruitTrees.MeanBark), once per foliage block; the vanilla figure when there is none.
+    /// </summary>
+    int FruitBarkMeanColor(Vintagestory.GameContent.BlockFruitTreeFoliage? foliage)
+    {
+        if (foliage?.foliageProps == null) return LodFruitTrees.FallbackBarkColor;
+        if (fruitBarkMeans.TryGetValue(foliage.BlockId, out int known)) return known;
+        var mean = LodFruitTrees.MeanBark(foliage.foliageProps.Where(p => p.Key != "base")
+            .Select(p => FoliageTextureMean(p.Value, "bark"))
+            .Where(m => m.HasValue).Select(m => m!.Value));
+        int color = mean is { } m ? PackMean(new TextureMean(m.R, m.G, m.B, 1f)) : LodFruitTrees.FallbackBarkColor;
+        fruitBarkMeans[foliage.BlockId] = color;
+        return color;
+    }
+
+    /// <summary>The game's fruit tree foliage block a wood block names (its <c>foliageBlock</c>), whose species hold the barks.</summary>
+    Vintagestory.GameContent.BlockFruitTreeFoliage? FruitFoliageFor(Block wood)
+    {
+        string? code = wood.Attributes?["foliageBlock"]?.AsString();
+        if (string.IsNullOrEmpty(code)) return null;
+        return capi.World.GetBlock(AssetLocation.Create(code, wood.Code?.Domain ?? "game"))
+            as Vintagestory.GameContent.BlockFruitTreeFoliage;
+    }
+
+    /// <summary>The mean of one of a species' textures by its name, or null where it cannot be read.</summary>
+    (float R, float G, float B)? FoliageTextureMean(Vintagestory.GameContent.DynFoliageProperties props, string name) =>
+        props.Textures.TryGetValue(name, out CompositeTexture? texture) && texture?.Base != null
+            ? AssetTextureMean(texture.Base)
+            : null;
+
+    (float R, float G, float B)? AssetTextureMean(AssetLocation texture)
+    {
+        TexturePixels? pixels = ReadTexturePixels(texture.Clone()
+            .WithPathPrefixOnce("textures/").WithPathAppendixOnce(".png"));
+        if (pixels == null) return null;
+        TextureMean mean = RegionMean(pixels.Argb, pixels.Width, pixels.Height, null, 0, 0);
+        return mean.Coverage > 0f ? (mean.R, mean.G, mean.B) : null;
+    }
 
     /// <summary>
     /// A fruit tree's look: a variant's species and state, or with no variant - a tree captured
@@ -1810,16 +1948,8 @@ public partial class VintageHorizonsModSystem : ModSystem
     {
         const string SheetName = "largeleaves-plain";
 
-        (float R, float G, float B) Mean(string name, (float R, float G, float B) otherwise)
-        {
-            if (!props.Textures.TryGetValue(name, out CompositeTexture? texture) || texture?.Base == null)
-                return otherwise;
-            TexturePixels? pixels = ReadTexturePixels(texture.Base.Clone()
-                .WithPathPrefixOnce("textures/").WithPathAppendixOnce(".png"));
-            if (pixels == null) return otherwise;
-            TextureMean mean = RegionMean(pixels.Argb, pixels.Width, pixels.Height, null, 0, 0);
-            return mean.Coverage > 0f ? (mean.R, mean.G, mean.B) : otherwise;
-        }
+        (float R, float G, float B) Mean(string name, (float R, float G, float B) otherwise) =>
+            FoliageTextureMean(props, name) ?? otherwise;
 
         (float R, float G, float B) leaf = Mean(SheetName, (159f, 159f, 159f));
         var parts = LodFruitTrees.PartsOf(state, leaf,
@@ -4118,6 +4248,16 @@ public partial class VintageHorizonsModSystem : ModSystem
         renderer.ResetBlockTextureStateForWorld();
         blockTextures.Clear();
         textureMeans.Clear();
+        // Fruit tree looks hold texture slots from the registry just cleared; the next world hands
+        // those numbers to other pictures (Sol, review of 0.5.4-dev.34).
+        ClearFruitLooks();
+    }
+
+    void ClearFruitLooks()
+    {
+        fruitLooks.Clear();
+        fruitWoodLooks.Clear();
+        fruitBarkMeans.Clear();
     }
 
     /// <summary>
