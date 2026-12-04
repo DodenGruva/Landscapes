@@ -169,8 +169,20 @@ internal sealed class LodSilhouetteBuilder
     /// previews that expired once (with <c>Retries</c> 1). Claims are held.
     /// </summary>
     readonly Queue<LodPreviewCandidate> deferredProbes = new();
+    /// <summary>
+    /// Optional coastline refinements of accelerator tiles, probed only with the budget discovery
+    /// leaves; kept through a pause, since an accelerator tile never asks for one again.
+    /// </summary>
+    readonly Queue<LodPreviewCandidate> coastProbes = new();
+    readonly List<LodPreviewCandidate> droppedRetries = new();
+    readonly List<LodPreviewCandidate> laterRetries = new();
+    /// <summary>
+    /// Candidates the engine dropped <see cref="LodPreviewQueue.MaxDrops"/> times, waiting until
+    /// their time to be checked again (oldest first), so a player standing still still gets them.
+    /// </summary>
+    readonly Queue<(long DueMs, LodPreviewCandidate Candidate)> delayedProbes = new();
     readonly List<(int Cx, int Cz)> released = new();
-    readonly List<(int Cx, int Cz)> retries = new();
+    readonly List<LodPreviewCandidate> retries = new();
     readonly List<LodPreviewCandidate> recheck = new();
     readonly List<long> retiredAttempts = new();
     readonly HashSet<long> acceleratorInFlight = new();
@@ -701,6 +713,9 @@ internal sealed class LodSilhouetteBuilder
         released.Clear();
         previews.DrainPending(released);
         while (deferredProbes.TryDequeue(out LodPreviewCandidate probe)) released.Add((probe.Cx, probe.Cz));
+        while (coastProbes.TryDequeue(out LodPreviewCandidate coast)) released.Add((coast.Cx, coast.Cz));
+        while (delayedProbes.TryDequeue(out (long DueMs, LodPreviewCandidate Candidate) later))
+            released.Add((later.Candidate.Cx, later.Candidate.Cz));
         foreach ((int cx, int cz) in released) ReleaseCandidate(cx, cz);
         released.Clear();
     }
@@ -802,15 +817,16 @@ internal sealed class LodSilhouetteBuilder
     /// (<paramref name="onlyIfEmpty"/>), or a coastline refinement. Either waits, claim kept, for
     /// an ordinary existence check that <see cref="IssueWork"/> sends under the same gates as
     /// discovery, so nothing reaches the engine on a tick that pauses admission or trips the brake.
-    /// A refinement is skipped while paused, since its tile already has heights.
+    /// Both are kept through a pause: an accelerator tile never asks again. Refinements wait in
+    /// their own queue, behind fallbacks and discovery.
     /// </summary>
     bool QueuePreview(int cx, int cz, bool onlyIfEmpty)
     {
         if (errorBrake.Tripped) return false;
-        if (!admission.IsOpen && !onlyIfEmpty) return false;
         long tileKey = TileKeyOfChunk(cx, cz);
         if (onlyIfEmpty && TileHasHeights(tileKey) || !claimedTiles.Add(tileKey)) return false;
-        deferredProbes.Enqueue(new LodPreviewCandidate(cx, cz));
+        if (onlyIfEmpty) deferredProbes.Enqueue(new LodPreviewCandidate(cx, cz));
+        else coastProbes.Enqueue(new LodPreviewCandidate(cx, cz));
         return true;
     }
 
@@ -928,6 +944,20 @@ internal sealed class LodSilhouetteBuilder
             {
                 idle++;
             }
+        }
+
+        // Coastline refinements last, with what is left; one nobody's reach covers is let go.
+        while (previewsAvailable && probes < MaxProbeIssuesPerTick && probesInFlight < MaxProbesInFlight
+            && previews.PendingCount < MaxPeeksInFlight && !budget.Expired
+            && coastProbes.TryDequeue(out LodPreviewCandidate coast))
+        {
+            if (!AnyDemandCovers(TileKeyOfChunk(coast.Cx, coast.Cz)))
+            {
+                ReleaseCandidate(coast.Cx, coast.Cz);
+                continue;
+            }
+            Probe(coast);
+            probes++;
         }
     }
 
@@ -1082,6 +1112,8 @@ internal sealed class LodSilhouetteBuilder
     {
         // Even a preview already given up on shows the generator is still answering.
         GeneratorAnswered(attempt);
+        // Even an empty or stale answer proves every older preview of ours has left the engine.
+        RetireDroppedBefore(attempt);
         (int tileX, int tileZ) = LodSilhouetteTile.TileOfChunk(cx, cz);
         long key = LodSilhouetteTile.KeyOf(tileX, tileZ);
         if (previews.TryLand(cx, cz, attempt))
@@ -1132,6 +1164,36 @@ internal sealed class LodSilhouetteBuilder
     }
 
     /// <summary>
+    /// Older previews still in flight when a younger one comes back were dropped by the engine
+    /// (G273: one dequeued in the first chunk-thread tick after a pause gets no callback). Each is
+    /// checked for existence again and previewed once more at once, instead of holding its slot
+    /// until expiry; <see cref="LodPreviewQueue.MaxDrops"/> bounds the repeats.
+    /// </summary>
+    void RetireDroppedBefore(long landedAttempt)
+    {
+        droppedRetries.Clear();
+        laterRetries.Clear();
+        released.Clear();
+        retiredAttempts.Clear();
+        int dropped = previews.TakeDropped(landedAttempt, droppedRetries, laterRetries, released, retiredAttempts);
+        if (dropped == 0) return;
+        foreach (long attempt in retiredAttempts) admission.Retired(attempt);
+        PeeksChanged();
+        foreach ((int cx, int cz) in released) ReleaseCandidate(cx, cz);
+        foreach (LodPreviewCandidate retry in droppedRetries) deferredProbes.Enqueue(retry);
+        long dueMs = sapi.World.ElapsedMilliseconds + LodPreviewQueue.ExpiryMs;
+        foreach (LodPreviewCandidate later in laterRetries) delayedProbes.Enqueue((dueMs, later));
+        if (!listening || errorBrake.Tripped) ReleaseWaitingWork();
+        LogAdmission(previews.Dropped, "Horizon silhouettes: {0} previews were dropped by the engine (a younger "
+            + "one came back first); {1} will be asked for again at once, {2} in {3} min, and {4} were let go "
+            + "({5} dropped this session).", dropped, droppedRetries.Count, laterRetries.Count,
+            LodPreviewQueue.ExpiryMs / 60_000, released.Count, previews.Dropped);
+        droppedRetries.Clear();
+        laterRetries.Clear();
+        released.Clear();
+    }
+
+    /// <summary>
     /// A preview unanswered for five minutes is checked for existence again and, if the column is
     /// still missing, previewed once more, all through ordinary admission (the engine drops a
     /// preview that waits across a pause, G273); a second expiry lets the position go, so
@@ -1139,6 +1201,16 @@ internal sealed class LodSilhouetteBuilder
     /// </summary>
     void ExpireStuckPeeks(long now)
     {
+        // Candidates dropped too often come back for one more check once their wait is over,
+        // while someone's reach still covers them.
+        while (delayedProbes.TryPeek(out (long DueMs, LodPreviewCandidate Candidate) later) && later.DueMs <= now)
+        {
+            delayedProbes.Dequeue();
+            if (AnyDemandCovers(TileKeyOfChunk(later.Candidate.Cx, later.Candidate.Cz)))
+                deferredProbes.Enqueue(later.Candidate);
+            else
+                ReleaseCandidate(later.Candidate.Cx, later.Candidate.Cz);
+        }
         if (previews.InFlightCount == 0) return;
         released.Clear();
         retries.Clear();
@@ -1149,8 +1221,7 @@ internal sealed class LodSilhouetteBuilder
         PeeksChanged();
         foreach ((int cx, int cz) in released) ReleaseCandidate(cx, cz);
         // Checked again first: the player may have explored the column meanwhile.
-        foreach ((int cx, int cz) in retries)
-            deferredProbes.Enqueue(new LodPreviewCandidate(cx, cz, Retries: 1, Checked: true));
+        foreach (LodPreviewCandidate retry in retries) deferredProbes.Enqueue(retry);
         if (!listening || errorBrake.Tripped) ReleaseWaitingWork();
         logger.Notification("Horizon silhouettes: {0} previews never called back within {1} min; {2} "
             + "will be asked for once more and {3} were let go ({4} retried, {5} let go this session).",
@@ -1458,7 +1529,7 @@ internal sealed class LodSilhouetteBuilder
             "; previews {0}: paused {1} times for a silent world generator, {2} recovery checks ({3} unanswered "
             + "in time), {4} pending",
             admission.IsOpen ? "open" : "PAUSED", admission.Pauses, admission.ChecksSent, admission.ChecksTimedOut,
-            previews.PendingCount + deferredProbes.Count);
+            previews.PendingCount + deferredProbes.Count + coastProbes.Count + delayedProbes.Count);
     }
 
     void LogStatus(string phase) =>

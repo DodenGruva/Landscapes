@@ -657,7 +657,7 @@ public static class SilhouetteChecks
     {
         MessageOrderMatches(c);
         PreviewsNeverReachCapture(c);
-        GeneratorSilenceStopsTheBuilder(c);
+        GeneratorSilencePausesTheBuilder(c);
         CapturedHeightsReachTiles(c);
         StoreKeepsTilesAcrossSessions(c);
         ClientTilesPersistAcrossRejoin(c);
@@ -1526,11 +1526,11 @@ public static class SilhouetteChecks
         queue.Enqueue(new LodPreviewCandidate(3, 4));
         c.True(queue.TryIssueNext(0, 1, out LodPreviewAttempt first), "a waiting candidate is issued");
         var givenUp = new List<(int, int)>();
-        var recheck = new List<(int, int)>();
+        var recheck = new List<LodPreviewCandidate>();
         c.Eq(0, queue.Expire(LodPreviewQueue.ExpiryMs, recheck, givenUp), "not expired at exactly five minutes");
         c.Eq(1, queue.Expire(LodPreviewQueue.ExpiryMs + 1, recheck, givenUp), "expired after");
-        c.True(givenUp.Count == 0 && recheck.Count == 1 && recheck[0] == (3, 4) && queue.PendingCount == 0
-                && queue.Retried == 1,
+        c.True(givenUp.Count == 0 && recheck.Count == 1 && recheck[0] == new LodPreviewCandidate(3, 4, 1, true)
+                && queue.PendingCount == 0 && queue.Retried == 1,
             "a first expiry is handed back to be checked for existence again, not previewed straight away");
         queue.Enqueue(new LodPreviewCandidate(3, 4, Retries: 1, Checked: true)); // checked: still missing
         c.True(queue.TryIssueNext(400_000, 2, out LodPreviewAttempt retry) && retry.Retries == 1
@@ -1566,9 +1566,77 @@ public static class SilhouetteChecks
         c.True(queue.TryIssueNext(0, 10, out LodPreviewAttempt sent) && sent.Cx == 2
                 && queue.TryIssueNext(0, 11, out LodPreviewAttempt sentToo) && sentToo.Cx == 1,
             "and both are previewed in order");
+
+        // dev.32: the engine serves our previews first in, first out, so a younger one coming
+        // back proves every older one still in flight was dropped (G273).
+        var fifo = new LodPreviewQueue();
+        fifo.Enqueue(new LodPreviewCandidate(10, 0));
+        fifo.Enqueue(new LodPreviewCandidate(11, 0, Retries: 1));
+        fifo.Enqueue(new LodPreviewCandidate(12, 0));
+        fifo.Enqueue(new LodPreviewCandidate(13, 0));
+        fifo.TryIssueNext(0, 100, out _);
+        fifo.TryIssueNext(0, 101, out _);
+        fifo.TryIssueNext(0, 102, out _);
+        fifo.TryIssueNext(0, 103, out _);
+        c.True(fifo.TryLand(10, 0, 100), "the oldest lands normally");
+        var dropRetry = new List<LodPreviewCandidate>();
+        var dropLater = new List<LodPreviewCandidate>();
+        var dropGivenUp = new List<(int, int)>();
+        var dropRetired = new List<long>();
+        c.Eq(0, fifo.TakeDropped(100, dropRetry, dropLater, dropGivenUp, dropRetired), "nothing older than the oldest");
+        c.Eq(2, fifo.TakeDropped(103, dropRetry, dropLater, dropGivenUp, dropRetired),
+            "attempt 103 landing proves 101 and 102 were dropped");
+        c.True(dropRetired.Count == 2 && dropRetired.Contains(101) && dropRetired.Contains(102)
+                && fifo.InFlightCount == 1 && fifo.TryLand(13, 0, 103),
+            "only the older attempts are retired; the landing one is untouched");
+        c.True(dropRetry.Count == 2 && dropRetry.All(r => r.Checked && r.Drops == 1)
+                && dropRetry.Exists(r => r.Cx == 11 && r.Retries == 1) && dropGivenUp.Count == 0,
+            "a drop is retried at once, keeping the expiry retry and counting the drop");
+
+        // A stale (expired, then re-issued) answer also proves ordering, for lower numbers only.
+        var stale = new LodPreviewQueue();
+        stale.Enqueue(new LodPreviewCandidate(20, 0));
+        stale.Enqueue(new LodPreviewCandidate(21, 0));
+        stale.TryIssueNext(0, 5, out _);
+        stale.TryIssueNext(0, 9, out _);
+        dropRetry.Clear(); dropRetired.Clear();
+        c.True(!stale.TryLand(30, 0, 7) && stale.TakeDropped(7, dropRetry, dropLater, dropGivenUp, dropRetired) == 1
+                && dropRetired.Count == 1 && dropRetired[0] == 5 && stale.InFlightCount == 1,
+            "a stale answer retires only attempts older than itself");
+
+        // Sol: a player standing still through repeated drops still gets the tile. Three quick
+        // drops send the candidate for one delayed re-check; only three more let it go.
+        var stubborn = new LodPreviewQueue();
+        var candidate = new LodPreviewCandidate(40, 0);
+        int delayedAt = 0, letGo = 0;
+        long number = 1;
+        for (int i = 0; i < 2 * LodPreviewQueue.MaxDrops + 1 && letGo == 0; i++)
+        {
+            stubborn.Enqueue(candidate);
+            stubborn.Enqueue(new LodPreviewCandidate(41, i));
+            stubborn.TryIssueNext(0, number++, out _);
+            stubborn.TryIssueNext(0, number, out _);
+            dropRetry.Clear(); dropLater.Clear(); dropGivenUp.Clear();
+            stubborn.TryLand(41, i, number);
+            stubborn.TakeDropped(number++, dropRetry, dropLater, dropGivenUp, dropRetired);
+            if (dropGivenUp.Count > 0) letGo = i + 1;
+            else if (dropLater.Count > 0) { delayedAt = i + 1; candidate = dropLater[0]; }
+            else candidate = dropRetry[0];
+        }
+        c.Eq(LodPreviewQueue.MaxDrops, delayedAt, "the third quick drop schedules a delayed re-check, not a release");
+        c.Eq(2 * LodPreviewQueue.MaxDrops, letGo, "only three more drops after it let the position go");
+
+        // An expiry keeps the drop count, so the cap holds across one.
+        var mixed = new LodPreviewQueue();
+        mixed.Enqueue(new LodPreviewCandidate(50, 0, Drops: 2));
+        mixed.TryIssueNext(0, 1, out _);
+        var expiredRetry = new List<LodPreviewCandidate>();
+        mixed.Expire(LodPreviewQueue.ExpiryMs + 1, expiredRetry, dropGivenUp);
+        c.True(expiredRetry.Count == 1 && expiredRetry[0].Drops == 2 && expiredRetry[0].Retries == 1,
+            "an expiry retry keeps the candidate's drop count");
     }
 
-    static void GeneratorSilenceStopsTheBuilder(Check c)
+    static void GeneratorSilencePausesTheBuilder(Check c)
     {
         string builder = Source("src", "Silhouette", "LodSilhouetteBuilder.cs");
         c.True(builder.Contains("GeneratorAnswered(sequence);", StringComparison.Ordinal)
@@ -1592,15 +1660,35 @@ public static class SilhouetteChecks
                 && queuePreview.Groups[1].Value.Contains("deferredProbes.Enqueue(new LodPreviewCandidate(cx, cz));",
                     StringComparison.Ordinal),
             "an accelerator request never reaches the engine directly: it waits for IssueWork's gates");
-        c.True(builder.Contains("deferredProbes.Enqueue(new LodPreviewCandidate(cx, cz, Retries: 1, Checked: true));",
+        c.True(builder.Contains("foreach (LodPreviewCandidate retry in retries) deferredProbes.Enqueue(retry);",
                 StringComparison.Ordinal)
                 && builder.Contains("previews.Enqueue(candidate);", StringComparison.Ordinal),
             "an expired preview is checked for existence again before it is previewed once more");
+        c.True(Regex.IsMatch(builder, @"&& later\.DueMs <= now\)\s*\{\s*delayedProbes\.Dequeue\(\);\s*"
+                + @"if \(AnyDemandCovers\(TileKeyOfChunk\(later\.Candidate\.Cx, later\.Candidate\.Cz\)\)\)\s*"
+                + @"deferredProbes\.Enqueue\(later\.Candidate\);"),
+            "a candidate dropped three times is checked again once its wait is over, while someone still needs it");
         c.True(Regex.IsMatch(builder, @"case LodAdmissionEvent\.Reopened:(?:(?!break;)[\s\S])*RecheckHeldPreviews\(\);"),
             "previews held through a pause are checked for existence again on reopening");
         c.True(Regex.IsMatch(builder,
-                @"&& previews\.PendingCount < MaxPeeksInFlight && !budget\.Expired\s+&& deferredProbes\.TryDequeue"),
+                @"&& previews\.PendingCount < MaxPeeksInFlight && !budget\.Expired\s+&& deferredProbes\.TryDequeue")
+                && Regex.IsMatch(builder,
+                @"&& previews\.PendingCount < MaxPeeksInFlight && !budget\.Expired\s+&& coastProbes\.TryDequeue"),
             "deferred checks share the preview backlog limit, so optional coast work cannot crowd out new tiles");
+        int discovery = builder.IndexOf("// Then probe further out, players in turn.", StringComparison.Ordinal);
+        int coastDrain = builder.IndexOf("&& coastProbes.TryDequeue", StringComparison.Ordinal);
+        int requiredDrain = builder.IndexOf("&& deferredProbes.TryDequeue", StringComparison.Ordinal);
+        c.True(requiredDrain > 0 && discovery > requiredDrain && coastDrain > discovery,
+            "required deferred checks first, then discovery, then coastline refinements with what is left");
+        Match queueCoast = Regex.Match(builder, @"bool QueuePreview\(int cx, int cz, bool onlyIfEmpty\)(.*?)\n    \}",
+            RegexOptions.Singleline);
+        c.True(queueCoast.Success && !queueCoast.Groups[1].Value.Contains("admission.IsOpen", StringComparison.Ordinal)
+                && queueCoast.Groups[1].Value.Contains("else coastProbes.Enqueue(new LodPreviewCandidate(cx, cz));",
+                    StringComparison.Ordinal),
+            "a coastline refinement asked for during a pause is kept, not lost for good");
+        c.True(Regex.IsMatch(builder,
+                @"GeneratorAnswered\(attempt\);\s*(//[^\n]*\n\s*)*RetireDroppedBefore\(attempt\);[\s\S]*?else if \(heights == null\)"),
+            "every answer, even an empty or stale one, retires older dropped previews before anything returns early");
         c.True(builder.Contains("attempted.Remove(LodColumnMap.Key(cx, cz));", StringComparison.Ordinal),
             "a released position can be discovered again");
         c.True(Regex.IsMatch(builder, @"BrakeOnErrors\(\);\s*WatchGenerator\(now\);")
