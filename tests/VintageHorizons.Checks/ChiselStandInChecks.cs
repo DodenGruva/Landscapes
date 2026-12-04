@@ -246,16 +246,32 @@ public static class ChiselStandInChecks
     public class ProxyChunk : DispatchProxy
     {
         System.Func<int, int>? blockAt;
+        System.Func<int, int>? fluidAt;
         Dictionary<BlockPos, BlockEntity>? entities;
 
+        /// <param name="fluidAt">
+        /// The fluid layer, or null for none: then every layer answers <paramref name="blockAt"/>.
+        /// With one, the solid layer answers the block and any other the fluid where there is one,
+        /// as the game does.
+        /// </param>
         public static IWorldChunk Create(int chunkY, System.Func<int, int, int, int> blockAt,
-            Dictionary<BlockPos, BlockEntity> entities)
+            Dictionary<BlockPos, BlockEntity> entities, System.Func<int, int, int, int>? fluidAt = null)
         {
             IWorldChunk chunk = DispatchProxy.Create<IWorldChunk, ProxyChunk>();
             var proxy = (ProxyChunk)(object)chunk;
             proxy.entities = entities;
             proxy.blockAt = index => blockAt(index % 32, chunkY * 32 + index / (32 * 32), index / 32 % 32);
+            if (fluidAt != null)
+                proxy.fluidAt = index => fluidAt(index % 32, chunkY * 32 + index / (32 * 32), index / 32 % 32);
             return chunk;
+        }
+
+        int Read(int index, int layer)
+        {
+            int solid = blockAt!(index);
+            if (fluidAt == null || layer == BlockLayersAccess.Solid) return solid;
+            int fluid = fluidAt(index);
+            return fluid != 0 ? fluid : solid;
         }
 
         /// <summary>Its out parameter has to be given a value, or the proxy unboxes a null.</summary>
@@ -267,7 +283,7 @@ public static class ChiselStandInChecks
 
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => targetMethod?.Name switch
         {
-            nameof(IWorldChunk.UnpackAndReadBlock) => blockAt!((int)args![0]!),
+            nameof(IWorldChunk.UnpackAndReadBlock) => Read((int)args![0]!, (int)args![1]!),
             nameof(IWorldChunk.Unpack_AndReadLight) => NoLight(args!),
             "get_" + nameof(IWorldChunk.Disposed) => false,
             "get_" + nameof(IWorldChunk.BlockEntities) => entities,

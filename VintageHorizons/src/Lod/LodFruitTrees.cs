@@ -52,6 +52,17 @@ public static class LodFruitTrees
         VariantOf(treeType, state == EnumFoliageState.Dead ? EnumFoliageState.Dead : EnumFoliageState.Plain);
 
     /// <summary>
+    /// Whether a crown in this state is recorded as nothing. The game draws a bare or dead tree's
+    /// foliage block as a few twigs, a quarter to a third of the block (sticks1-3.png), and the
+    /// trunk and ground show through. Drawn as a crown it was a solid brown blob where vanilla
+    /// shows a bare tree (owner, 2026-12-04). Recorded as air, nothing has to learn that it covers
+    /// nothing: the mesher, the coarse levels' vote, cover and a server's sections all agree, and
+    /// the wood the crown stopped (LodMesher.CanopyStart) draws again.
+    /// </summary>
+    public static bool ShowsNoCrown(EnumFoliageState state) =>
+        state is EnumFoliageState.DormantNoLeaves or EnumFoliageState.Dead;
+
+    /// <summary>
     /// The mean of vanilla 1.22.7's twelve <c>bark.png</c> files (<see cref="MeanBark"/>): what a
     /// trunk draws when the barks cannot be read, and what a server stores on a trunk's variant.
     /// </summary>
@@ -98,15 +109,19 @@ public static class LodFruitTrees
     }
 
     /// <summary>
-    /// Every fruit tree foliage and wood block's variant in a column, by LodChiselStandIn.IndexOf. Call where
+    /// Every fruit tree foliage and wood block's variant in a column, by LodChiselStandIn.IndexOf;
+    /// a null variant is a crown with no leaves (<see cref="ShowsNoCrown"/>), which capture
+    /// records as air. The id is the block's solid layer: where water has spread into a crown's
+    /// cell, capture reads the water there, the ids differ, and the water keeps its cell (Sol,
+    /// review of dev.35). Call where
     /// the capture job is created, never on the worker: a chunk's block-entity dictionary belongs
     /// to the thread that owns the chunk. A dormant tree the game has not set up yet has no species
     /// and is left out, so it keeps the block's own look. Null when the column has none.
     /// </summary>
-    public static Dictionary<int, (int BlockId, string Variant)>? Collect(
+    public static Dictionary<int, (int BlockId, string? Variant)>? Collect(
         IWorldChunk?[] chunks, int chunkX, int chunkZ)
     {
-        Dictionary<int, (int, string)>? found = null;
+        Dictionary<int, (int, string?)>? found = null;
         int baseX = chunkX * ChunkSize;
         int baseZ = chunkZ * ChunkSize;
 
@@ -121,8 +136,11 @@ public static class LodFruitTrees
             {
                 if (entity is not BlockEntityFruitTreePart part || part.Pos == null) continue;
                 if (string.IsNullOrEmpty(part.TreeType)) continue;
-                string variant;
-                if (part is BlockEntityFruitTreeFoliage) variant = VariantOf(part.TreeType, part.FoliageState);
+                string? variant;
+                if (part is BlockEntityFruitTreeFoliage)
+                {
+                    variant = ShowsNoCrown(part.FoliageState) ? null : VariantOf(part.TreeType, part.FoliageState);
+                }
                 else if (part is BlockEntityFruitTreeBranch) variant = WoodVariantOf(part.TreeType, part.FoliageState);
                 else continue;
 
@@ -133,10 +151,10 @@ public static class LodFruitTrees
 
                 // The id the worker will read here, so a block replaced since does not match.
                 int blockId = chunk.UnpackAndReadBlock(
-                    ((y % ChunkSize) * ChunkSize + lz) * ChunkSize + lx, BlockLayersAccess.FluidOrSolid);
+                    ((y % ChunkSize) * ChunkSize + lz) * ChunkSize + lx, BlockLayersAccess.Solid);
                 if (blockId <= 0) continue;
 
-                (found ??= new Dictionary<int, (int, string)>())[LodChiselStandIn.IndexOf(lx, y, lz)] =
+                (found ??= new Dictionary<int, (int, string?)>())[LodChiselStandIn.IndexOf(lx, y, lz)] =
                     (blockId, variant);
             }
         }

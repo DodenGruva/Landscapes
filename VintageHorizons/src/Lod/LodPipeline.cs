@@ -1094,7 +1094,7 @@ public class LodPipeline
     /// Copy what the column's fruit trees are showing (LodFruitTrees.Collect). A failure costs the
     /// column its variants, never its capture: its trees then keep the block's own look.
     /// </summary>
-    Dictionary<int, (int BlockId, string Variant)>? CollectFoliage(IWorldChunk?[] chunks, int cx, int cz)
+    Dictionary<int, (int BlockId, string? Variant)>? CollectFoliage(IWorldChunk?[] chunks, int cx, int cz)
     {
         try
         {

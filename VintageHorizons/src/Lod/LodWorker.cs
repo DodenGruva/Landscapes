@@ -336,9 +336,10 @@ public class CaptureJob
 
     /// <summary>
     /// What the column's fruit tree foliage is showing, copied where the job was created
-    /// (LodFruitTrees.Collect), by column-local index; null when it has none.
+    /// (LodFruitTrees.Collect), by column-local index; null when it has none. A null variant is a
+    /// crown with no leaves, which capture records as air.
     /// </summary>
-    public Dictionary<int, (int BlockId, string Variant)>? Foliage;
+    public Dictionary<int, (int BlockId, string? Variant)>? Foliage;
 }
 
 /// <summary>Runs carry raw BLOCK ids (not palette ids); the main thread remaps on apply.</summary>
@@ -1078,11 +1079,16 @@ public class LodWorker : IDisposable
 
                     // Two trees touching are two runs of one block. A block replaced since the job
                     // was created keeps whatever is there now.
-                    string? variant = wetVariant ?? (job.Foliage != null
+                    string? variant = wetVariant;
+                    if (variant == null && job.Foliage != null
                         && job.Foliage.TryGetValue(LodChiselStandIn.IndexOf(lx, y, lz), out var foliage)
-                        && foliage.BlockId == blockId
-                            ? foliage.Variant
-                            : null);
+                        && foliage.BlockId == blockId)
+                    {
+                        variant = foliage.Variant;
+                        // A bare or dead crown is a few twigs in the game, and is recorded as
+                        // nothing (LodFruitTrees.ShowsNoCrown): the wood and ground under it show.
+                        if (variant == null) blockId = 0;
+                    }
 
                     // A slab under water shares its cell with the water, and the read above
                     // answers the water, so the sea floor lost its slabs. Where a run of liquid
