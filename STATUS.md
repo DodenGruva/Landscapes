@@ -3,17 +3,29 @@
 > Tier 2: current state and verification evidence. Historical measurements and development
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
-**Status date:** `2026-12-03`
-**Mod version:** `0.5.4-dev.30` ([Session 146](dev/sessions/SESSION_146.md), commit `2fdeaa0`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, not pushed; every Session 146 build owner-played except dev.23. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
+**Status date:** `2026-12-04`
+**Mod version:** `0.5.4-dev.34` ([Session 148](dev/sessions/SESSION_148.md), commit `604e11f`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, unplayed, not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
-**Source files:** `200` C# files under `VintageHorizons/src`
+**Source files:** `201` C# files under `VintageHorizons/src`
 **Assist protocol:** `1` (feature bit 3 and append-only far-climate pair since `0.5.3-dev.6`; `AssistHello.MaxBlobFormat` field 7 since `0.5.4-dev.11`)
 **Blob format:** `5` (native `libzstd` SoA delta format since `0.5.4-dev.11`; backward-compatible format-4 reads and background v5->v4 transcoding for `0.5.3` assist clients)
 **Database schema:** `6` (column fingerprints carry their own rule version, now `2`)
 
 ## Current result
+
+**0.5.4-dev.33-dev.34 (`02ddc3f`, `604e11f`, Session 148): lake ice and fruit tree trunks.** Verified with `33,604` fast-check assertions and `0` failures on both `1.22.0` and `1.22.7`, packaged (`dist/dodenslandscapes_0.5.4-dev.34.zip`, `94` entries, `1,203,739` bytes, SHA-256 `4da28748d9ab8e56753583a31f4ab876459585254fc5583888de7c2ed84574f3`), copy-installed in both local Mods profiles, reviewed with Sol (dev.33 one round, dev.34 five), unplayed, not pushed.
+
+- **Lake ice at its texture's opacity (`dev.33`, decision 136):** vanilla draws lake ice see-through at 149/255; cached terrain drew it solid at full colour (owner's shots: vanilla's ice about 92/110/110 against ours 145/156/155). Its palette colour is now the texture mean scaled by coverage, 98/108/114, like glacier ice; the glacier seam rule is not extended. Expected to read slightly greyer than vanilla's.
+- **Fruit tree trunks in their species' bark (`dev.34`, decision 137, G437-G441):** every trunk drew 116/92/67, the cut end's colour, for every species. Capture now records the species from the trunk's block entity as a palette variant (`species:plain|dead`); a trunk draws its species' bark colour and, in the seam band, its texture, aged bark when dead, every species' bark averaged when unknown. Servers store the average for older clients; barks are reserved before texture collection for two-page atlases; imported sections keep fruit tree variant colours (foliage too, which had been losing species and season). Existing caches change on recapture.
+- **Open:** play both; the bark texture on a two-page atlas; a 0.5.3 client against a dev.34 server ([TODO](dev/TODO.md), "What Session 148 left open").
+
+[Session 148](dev/sessions/SESSION_148.md) records `0.5.4-dev.33` and `0.5.4-dev.34`.
+
+## Previous checkpoints
+
+**0.5.4-dev.31-dev.32 (`cd750d8`, `cd85eb6`, Session 147): Farseer previews pause and resume.** Record pending: [Session 147](dev/sessions/SESSION_147.md) is a placeholder until that session writes it.
 
 **0.5.4-dev.27-dev.30 (`470749f`, `aec33c2`, `1822a0c`, `2fdeaa0`, Session 146): the shader table, sub-blocks, and ground one block above the feet.** Verified with `33,533` fast-check assertions and `0` failures on both `1.22.0` and `1.22.7`, packaged (`dist/dodenslandscapes_0.5.4-dev.30.zip`, `94` entries, `1,197,521` bytes, SHA-256 `b28adb16679cc589dd6f64a5470e6b936394458333b994a72b52d0ec9a97fca3`), copy-installed in both local Mods profiles, not pushed. Each designed and reviewed with ChatGPT Sol to `[APPROVE]`.
 
@@ -21,8 +33,6 @@
 - **Sub-blocks (`dev.28`-`dev.29`, decision 134, G435):** level 0 draws fruit trunks, boulders, palisades and four slab materials at their own size (+0.79% quads, mesh time +1.0% on the owner's cache). dev.28's const box arrays cost AMD scratch memory per vertex (300 to 50 FPS); dev.29's `switch` measured 14.1 to 0.69 ms per 16M vertices offline. Owner: "The sub blocks look good", "Performance is back."
 - **Ground one block above the feet (`dev.30`, decision 135, G436):** the packed back-face tests measured from `Entity.CameraPos`, the feet, not the eye, so cached tops one block above the player vanished. They now subtract the eye offset from the inverted view matrix. Proven offline on the owner's GPU with the real shaders; owner: "It's fixed." What made the old test show from dev.28 on is not found; parked by the owner.
 - **Open:** the dev.28 trigger, NVIDIA, third person beside a cached wall ([TODO](dev/TODO.md), "What Session 146 left open").
-
-## Previous checkpoints
 
 **0.5.4-dev.24-dev.26 (`c985a5e`, `951b7bd`, `181ea2e`, Session 146): slabs at the vanilla edge and in water.** Verified with `33,399` fast-check assertions and `0` failures on both `1.22.0` and `1.22.7`, `0` Release warnings, packaged (`dist/dodenslandscapes_0.5.4-dev.26.zip`, `93` entries, `1,184,799` bytes, SHA-256 `7fe5f61590997dfbc06e3578f2b9648d00021e7abb8c57ded1d0a7a0be5a434e`), copy-installed in both local Mods profiles, not pushed. All three designed and code-reviewed with ChatGPT Sol to `[APPROVE]`.
 

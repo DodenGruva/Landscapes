@@ -316,6 +316,13 @@ remain 5/6. A liquid code that would make the variant longer than 128 bytes is n
 since a longer string refuses the whole blob. Readers before dev.26 ignore the meaning and draw the cell as a dry,
 untextured slab; a world reading such a cache needs no purge. Existing rows change only when recaptured.
 
+**A fruit tree's wood as a palette variant (0.5.4-dev.34, Session 148).** Another use of that tail: fruit tree wood
+(`BlockFruitTreeBranch`) carries `<species>:plain` or `<species>:dead`, the foliage spelling, read from its block entity.
+Both formats 4 and 5 carry it unchanged, so blob format and schema remain 5/6. A server stores every species' mean bark
+as the entry's colour, where it stores 0 elsewhere: readers before dev.34 resolve variants as foliage, get no colour for
+wood, and keep the stored one, so they draw the trunk in that average rather than black. Readers from dev.34 resolve
+the species' bark. Existing rows change only when recaptured.
+
 **Append-only block light within format 4 (0.5.2-dev.21, Session 122).** A fourth tail follows the variants: a `ushort`
 count of lit columns, then a `ushort` column and a `ushort` value for each (`LodBlockLight`: level in bits 0-4, hue in 5-10,
 saturation from 11 up, the game's own numbers). A section with none spends two bytes. Older format-4 readers stop before

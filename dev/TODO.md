@@ -4,6 +4,8 @@
 
 ## Start here
 
+Read [Session 148](sessions/SESSION_148.md) for **0.5.4-dev.33-dev.34** (`604e11f`; fast checks `33,604` assertions, `0` failures on `1.22.0` and `1.22.7`; copy-installed in both local Mods profiles, unplayed, not pushed): distant lake ice at its texture's opacity (dev.33, decision 136) and fruit tree trunks in their species' bark, textured near the edge (dev.34, decision 137, G437-G441). Open items under **"What Session 148 left open"** below. [Session 147](sessions/SESSION_147.md) (`0.5.4-dev.31`-`dev.32`, Farseer previews pause and resume) is a placeholder until that session writes its record.
+
 Read [Session 146](sessions/SESSION_146.md) for **0.5.4-dev.21-dev.30** (`2fdeaa0`; fast checks `33,533` assertions, `0` failures on `1.22.0` and `1.22.7`; copy-installed in both local Mods profiles, not pushed): distant glacier ice at its texture's opacity (dev.21, decision 127), cached light from `applyLight`'s closed form with the level-0 grey so a raised `minbrightness` no longer turns cached ground cyan (dev.22, decision 128, G311; owner: "Minbrightness matches great"), dev.23's slab-mod glacier half blocks plus glacier seam faces on level-0 chunk planes (decision 129, G426-G428), slab steps at the vanilla edge (dev.24, decision 130, G429; owner: no more holes), slabs under water and the wavy sea-floor sand tiles (dev.25, decisions 131-132, G430-G431; owner: "Looks good"), and slabs at the waterline as a `wet:` palette variant (dev.26, decision 131, G432-G433). Open items under **"What Session 146 left open"** below. dev.27-dev.30: the game's shader table grows to fit every mod (decision 133, G434), level-0 sub-blocks (decision 134; dev.29 removed their AMD per-vertex cost, G435), and packed back-face tests measured from the eye, not the feet (decision 135, G436; owner: "It's fixed.").
 
 Read [Session 145](sessions/SESSION_145.md) for **0.5.4-dev.20** (`f6b57b3`, fast checks `33,089` assertions, `0` failures on `1.22.0` and `1.22.7`, 14-variant OpenGL ownership shader/pixel verification passing; copy-installed in both local Mods profiles, not pushed): fixes see-through 1-block L-shaped vertical hillside seam holes while keeping zero overlap (`OverlapMarginBlocks = 0`) via `VanillaChunkBoundsPatch` (Harmony unification on `ChunkRenderer.AddTesselatedChunk` + `TesselatedChunk.MergeIfEqual`, `.dlexact spherepatch [on|off]`), tri-state full-pool `ReadDrawBounds` (`Unavailable | Exact | Split`), `DrawsGround` LOD 1 gating, same-frame `Before/0.994` upload refreshes, ground-only `edgeY` plane checks in `lodownershiptest.fsh`, and `±1 X/Z` halo + ready-air-cell gating in `CanSkipSectionByPublishedMask` (decision 126, G424–G425). Owner verified visually on RX 9070 XT (*"Looks good, I don't see any holes like before."*). Open follow-up under **"What Session 145 left open"** below: `.dlexact audit` still reported non-zero `hidden with nothing drawing` counts (`122` at `96` render distance, `12` at `32` render distance).
@@ -109,6 +111,13 @@ fast tier passes (27,056 assertions at 0.5.2-dev.52). Session 118 built the ModD
 is solved for him by the all-cores garbage collector, an opt-in switch on General (0.4.134, settled
 decision 54), and the game's chunk thread rests when it has nothing to do (0.4.132, settled decision 53).
 
+### What Session 148 left open (`0.5.4-dev.34`)
+
+- **Not human-tested:** dev.33 and dev.34. Lake ice: does distant ice still stand out white, or read too grey beside vanilla's (expected about 85/91/91 against 92/110/110)? If too grey, blend a water tint (agreed with Sol). Fruit trunks: different species in different barks, close to vanilla's (the owner's 2026-12-03 19:52 pair); bark texture at the vanilla edge; no trunk standing above its foliage or drawn black.
+- **Two-page atlas:** the bark reservation is source-traced only (the owner's atlas is one page). On the RTX 3060 Ti machine, read `client-debug.log` for `Fruit tree bark <variant>: ... atlas page N, texture slot S` and the startup line's "fruit tree barks reserved".
+- **Not tried live:** a 0.5.3 client against a dev.34 server (expected: trunks in the bark average, held by a fixture).
+- **Mod fruit trees** with bark outside a `fruittree` folder are not reserved early; on a two-page atlas they may keep only their colour.
+
 ### What Session 146 left open (`0.5.4-dev.30`)
 
 - **NVIDIA:** dev.21-dev.30 not yet seen on the RTX 3060 Ti.
@@ -116,7 +125,7 @@ decision 54), and the game's chunk thread rests when it has nothing to do (0.4.1
 - **Not human-tested:** dev.30 in third person beside a cached wall; the shader-table growth (dev.27) with a real shader-heavy mod list; sub-block shadows at low sun.
 - **Deferred by review:** stacked slab cells in one run at a chunk plane (dev.24, none found in the sample); per-face tiling, underside UV parity and the redundant final modulo in the band shader's tile selector (dev.25).
 - **GitHub issue 2:** fixed in dev.22; no reply posted. The owner replies himself; offer a draft.
-- **Not covered:** lake ice (alpha 149, same pattern, never measured); another mod's wildcard glacier texture after baking (G427) stays at its paint.
+- **Not covered:** another mod's wildcard glacier texture after baking (G427) stays at its paint. (Lake ice: built in dev.33, Session 148.)
 
 ### What Session 145 left open (`0.5.4-dev.20`)
 

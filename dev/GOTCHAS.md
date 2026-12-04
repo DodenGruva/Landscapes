@@ -6245,7 +6245,8 @@ decision 81). To find a stall inside 'vh:lod', time its parts with `LodHitchMark
 
 ### G343 - A picture added after the atlas is built goes to page two on a fresh install
 
-**Trigger:** inserting a picture into the block atlas at run time (`InsertTexture`): dense leaves, bush sheets, layered crops.
+**Trigger:** inserting a picture into the block atlas at run time (`InsertTexture`): dense leaves, bush sheets, layered crops;
+or a game picture the game itself loads on demand, such as a fruit tree species' bark (`GetOrLoadTexture`, Session 148).
 
 **Trap:** the game puts it on the first page with room. A fresh install's 4096 x 2048 atlas is two pages with the first full,
 so it lands on the second, which textured terrain cannot read (one page only), and the feature silently does nothing: 0 dense
@@ -6254,7 +6255,8 @@ runs after the atlas is built, too late to join it.
 
 **Safer action:** make the picture at `AssetsLoaded` as an asset of this mod, name it on its blocks in a prefix on
 `BlockTextureAtlasManager.CollectTextures`, and register it there before any block's texture so it opens the first page
-(`LodDenseLeafAssets`, decision 80). Test with the atlas at 4096 x 2048.
+(`LodDenseLeafAssets`, decision 80). A game picture loaded on demand needs only the reservation (the fruit tree barks,
+decision 137). Test with the atlas at 4096 x 2048.
 
 **Found:** 2026-11-03, Session 125 (dev.50-dev.51).
 
@@ -7484,3 +7486,71 @@ camera-side test, colour and depth alike. A/B with `.dlbackface off`. What made 
 on, after months without it, is not known (Session 146, section 12).
 
 **Found:** 2026-12-03, 0.5.4-dev.29 (owner narrowed it with `.dlbackface`), fixed in dev.30, Session 146.
+
+### G437 - A fruit tree trunk's colour is its bark, and its entity names the species
+
+**Trigger:** colouring fruit tree wood (`BlockFruitTreeBranch`), or any block whose shape wears more than one texture.
+
+**Trap:** the wood drew one colour for every species, 116/92/67, which is `treetrunk.png`, the cut end (10 faces of the
+branch shape); the sides wear `bark.png` (26 faces), from 58/27/4 for apples to 128/115/67 for olive. It was chosen
+because "a trunk's block does not say which species it is", but `BlockEntityFruitTreeBranch` is a
+`BlockEntityFruitTreePart` and carries `TreeType` and `FoliageState`, as the foliage entity does.
+
+**Safer action:** take a block's colour from the texture its visible faces wear (count the shape's faces), and read a
+fruit tree's species from its part entity at capture (`LodFruitTrees.Collect`, decision 137). Same family as the
+redwood log wall (0.4.143).
+
+**Found:** 2026-12-04, Session 148 (owner's paired shots), fixed in 0.5.4-dev.34.
+
+### G438 - An older client keeps a stored colour it cannot resolve, and a server stores 0
+
+**Trigger:** a new kind of palette variant, or any entry whose colour the client works out on load.
+
+**Trap:** a server has no atlas and stores colour 0 for every entry. `LodStore.Reclassify` keeps the stored colour when
+the client's answer is 0, which is right for a positional colour. A 0.5.3 client resolves every variant with its
+foliage-only resolver, which answers a trunk's variant with nothing, so a trunk served by a dev.34 server would have
+drawn black.
+
+**Safer action:** for a variant an older client cannot resolve, store a plausible non-zero colour server-side
+(`LodPipeline.ServerVariantLook`) and hold it with a fixture that reads the served row under the old rules
+(`StoreChecks.AServedTrunkKeepsABarkColourOnAnOlderClient`).
+
+**Found:** 2026-12-04, Session 148 (Sol, review of dev.34).
+
+### G439 - Imported sections are recoloured after their palette is resolved
+
+**Trigger:** anything that gives a palette entry a colour of its own beyond its block's: variants, positional colours.
+
+**Trap:** sections from a server or a sibling cache go through `ResolvePendingPalette` and then the recolour pass, which
+painted every entry with its block's stable colour. Every imported fruit tree lost its species and season, leaves since
+Session 121 and trunks with dev.34.
+
+**Safer action:** the recolour pass (`RecolorForeignPalette`) asks a non-wet variant's look first; a new colour source
+must be asked there too, and checked by running the real pass (`StoreChecks.ImportedFruitTreesKeepTheirSpecies`).
+
+**Found:** 2026-12-04, Session 148 (Sol, review of dev.34).
+
+### G440 - A look cache that holds texture slots outlives the registry that gave them out
+
+**Trigger:** caching a look (colour, tint, texture slot) per block or variant.
+
+**Trap:** leaving a world clears `LodBlockTextureRegistry`, and the next world hands the same slot numbers to other
+pictures. The fruit tree look caches kept theirs, so a tree could draw another picture, or none, in the next world.
+
+**Safer action:** clear every cache that holds a slot beside `blockTextures.Clear()` (`ClearFruitLooks`).
+
+**Found:** 2026-12-04, Session 148 (Sol, review of dev.34).
+
+### G441 - A variant splits one material into touching runs, and a damaged run can have no height
+
+**Trigger:** a mesher rule that judges a single run of one material, such as the fruit wood canopy cut-off.
+
+**Trap:** runs split where the palette entry changes, so one trunk can be two runs (stem and branch blocks, or wood with
+and without a species). The cut-off scanned only its own run, so the upper run could stand above the foliage again. A
+walk over the runs below that restarts from the column held forever on a zero-height run, which a damaged blob can
+hold.
+
+**Safer action:** carry the decision across touching runs of the same kind, walking `runs[r+1..]` in the column's
+top-down order and stopping at a gap, a run that does not move the foot, or a different kind (`LodMesher.CanopyStart`).
+
+**Found:** 2026-12-04, Session 148 (Sol, review of dev.34).
