@@ -25,8 +25,9 @@ public static class PolicyChecks
     /// <summary>
     /// Glacier ice is drawn see-through by the game and as a solid cube here, so its distant
     /// colour is its texture's at the texture's own opacity (owner's paired shots, 2026-12-02).
-    /// Both forms - the mountain layer and the block a player places after breaking it - and
-    /// nothing else: packed glacier ice is opaque, and lake ice was not measured.
+    /// Both forms - the mountain layer and the block a player places after breaking it. Packed
+    /// glacier ice is opaque; lake ice is dimmed the same way (owner's shots, 2026-12-04) but is
+    /// not glacier for the seam table.
     /// </summary>
     static void SeeThroughGlacierIce(Check c)
     {
@@ -39,7 +40,25 @@ public static class PolicyChecks
         c.False(IsGlacier("game", "ice-packedglacier", EnumChunkRenderPass.Opaque),
             "so does placed packed glacier ice");
         c.False(IsGlacier("game", "lakeice", EnumChunkRenderPass.Transparent),
-            "lake ice is left alone until a paired shot measures it");
+            "lake ice is not glacier ice for the seam table");
+        c.True(LodBlockPolicy.IsSeeThroughIce(IceBlock("game", "lakeice", EnumChunkRenderPass.Transparent)),
+            "but it is see-through ice for its colour");
+        c.True(LodBlockPolicy.IsSeeThroughIce(IceBlock("game", "glacierice", EnumChunkRenderPass.Transparent)),
+            "as glacier ice is");
+        c.False(LodBlockPolicy.IsSeeThroughIce(IceBlock("game", "lakeice", EnumChunkRenderPass.Opaque)),
+            "a lake ice block a mod made opaque draws as its paint");
+        c.False(LodBlockPolicy.IsSeeThroughIce(IceBlock("othermod", "lakeice", EnumChunkRenderPass.Transparent)),
+            "another mod's block of the same name is not assumed to be vanilla's");
+        c.False(LodBlockPolicy.IsSeeThroughIce(IceBlock("game", "packedglacierice", EnumChunkRenderPass.Opaque)),
+            "packed glacier ice is not see-through ice");
+        Block bakedLake = TexturedIce("game", "lakeice", EnumChunkRenderPass.Transparent,
+            ("all", "game", "block/liquid/ice/lake1"));
+        bakedLake.Textures["all"].Alternates = new[] { 2, 3 }
+            .Select(n => new CompositeTexture(new AssetLocation("game", "block/liquid/ice/lake" + n)))
+            .ToArray();
+        c.True(LodBlockPolicy.IsSeeThroughIce(bakedLake), "lake ice as the game bakes it, alternates and all");
+        c.False(LodBlockPolicy.SeeThroughGlacierIceTable(new Block[] { bakedLake })[0],
+            "and the seam table still leaves it out");
         c.False(IsGlacier("game", "glacierice", EnumChunkRenderPass.Opaque),
             "a glacier block a mod made opaque draws as its paint");
         c.False(IsGlacier("othermod", "glacierice", EnumChunkRenderPass.Transparent),
@@ -153,9 +172,12 @@ public static class PolicyChecks
             "packed glacier ice keeps its texture colour");
         c.Eq(Rgb(182, 216, 241), PaletteColor("ice-packedglacier", EnumChunkRenderPass.Opaque, packed),
             "as does placed packed glacier ice");
+        // Vanilla 1.22.7's lake1.png: every pixel alpha 149, mean colour about 168, 184, 195.
         var lake = new VintageHorizonsModSystem.TextureMean(168f, 184f, 195f, 149f / 255f);
-        c.Eq(Rgb(168, 184, 195), PaletteColor("lakeice", EnumChunkRenderPass.Transparent, lake),
-            "lake ice keeps its unscaled colour until it is measured");
+        c.Eq(Rgb(98, 108, 114), PaletteColor("lakeice", EnumChunkRenderPass.Transparent, lake),
+            "lake ice is stored at its texture's opacity, about 0.58x its paint");
+        c.Eq(Rgb(168, 184, 195), PaletteColor("lakeice", EnumChunkRenderPass.Opaque, lake),
+            "unless a mod made it opaque");
 
         const int sampled = unchecked((int)0xFF405060);
         c.Eq(sampled, PaletteColor("glacierice", EnumChunkRenderPass.Transparent, null),

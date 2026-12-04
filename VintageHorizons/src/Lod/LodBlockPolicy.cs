@@ -123,8 +123,9 @@ public static class LodBlockPolicy
     /// textures). Its texture is 70% opaque on every pixel and the game draws it in the
     /// transparent pass, so the near terrain shows it a good deal darker than its paint; a solid
     /// cube in its texture colour drew glaciers far too bright (owner's paired shots, 2026-12-02:
-    /// vanilla about 0.64x ours while gravel matched). Packed glacier ice is opaque and lake ice
-    /// was not measured, so neither is included. Only while the block still draws see-through.
+    /// vanilla about 0.64x ours while gravel matched). Packed glacier ice is opaque, so it is not
+    /// included; lake ice is coloured the same way (<see cref="IsSeeThroughIce"/>) but is not
+    /// glacier for the seam. Only while the block still draws see-through.
     ///
     /// Also Terrain Slabs' half block (<c>terrainslabs:glacierice-game</c>, owner's world,
     /// 2026-12-02), which wears the same pictures under its own code; missing it drew bright
@@ -143,6 +144,20 @@ public static class LodBlockPolicy
         && (block.Code is { Domain: "game", Path: "glacierice" or "ice-glacier" }
                 or { Domain: "terrainslabs", Path: "glacierice-game" }
             || WearsOnlyGlacierIce(block));
+
+    /// <summary>
+    /// Ice the game draws see-through and this mod as a solid cube, so its stored colour is its
+    /// texture's at the texture's own opacity: glacier ice (<see cref="IsSeeThroughGlacierIce"/>)
+    /// and lake ice (<c>game:lakeice</c>, every pixel 58% opaque). Owner's shots, 2026-12-04:
+    /// vanilla's lake ice about 92, 110, 110 against our full-colour cubes' 145, 156, 155 in the
+    /// same frame. Lake ice is one block over water, so the glacier's seam rule (faces kept on
+    /// level-0 chunk planes inside ice runs) has nothing to close and stays glacier-only.
+    /// Named because <c>lake*</c> bakes into alternates (G426-G428), which a texture test rejects.
+    /// </summary>
+    public static bool IsSeeThroughIce(Block block) =>
+        IsSeeThroughGlacierIce(block)
+        || (block.RenderPass == EnumChunkRenderPass.Transparent
+            && block.Code is { Domain: "game", Path: "lakeice" });
 
     const string GlacierTexturePrefix = "block/liquid/ice/glacier";
 

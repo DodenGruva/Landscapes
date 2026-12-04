@@ -2647,17 +2647,17 @@ public partial class VintageHorizonsModSystem : ModSystem
     /// <summary>
     /// The colour <see cref="StableColorOf"/> settles on from what it read: the texture's exact
     /// mean where it has one that covers anything, packed opaque, at its own opacity for
-    /// see-through glacier ice; otherwise the colour sampled from the atlas, unchanged, for the
-    /// placeholder repair to judge. Pulled out so checks can hold the real decision.
+    /// see-through glacier and lake ice; otherwise the colour sampled from the atlas, unchanged,
+    /// for the placeholder repair to judge. Pulled out so checks can hold the real decision.
     /// </summary>
     internal static int TextureColorFor(Block block, int sampled, TextureMean? exact) =>
         exact is { Coverage: > 0f } mean
-            ? PackMean(LodBlockPolicy.IsSeeThroughGlacierIce(block) ? SeenThrough(mean) : mean)
+            ? PackMean(LodBlockPolicy.IsSeeThroughIce(block) ? SeenThrough(mean) : mean)
             : sampled;
 
     /// <summary>
     /// A see-through texture's colour at its own opacity, for a block the game draws see-through
-    /// and this mod as a solid cube (<see cref="LodBlockPolicy.IsSeeThroughGlacierIce"/>). Only
+    /// and this mod as a solid cube (<see cref="LodBlockPolicy.IsSeeThroughIce"/>). Only
     /// the stored colour changes: the seam band draws <c>colour * (texel / mean)</c> against the
     /// texture's own, unscaled mean, so it darkens with this and must not be darkened again.
     /// </summary>
