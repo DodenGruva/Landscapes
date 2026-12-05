@@ -165,35 +165,39 @@ public class SectionSnapshot
         bool[]? canopyWood = null, bool[]? resinLogs = null, bool[]? bushSheets = null,
         bool[]? nonTerrainShadow = null, bool[]? seeThroughInVanilla = null,
         IReadOnlyDictionary<string, int>? wetLiquids = null, ushort[]? subBlocks = null,
-        System.Func<LodPaletteEntry, LodPaletteEntry?>? seasonal = null)
+        ISeasonalLooks? seasonal = null)
     {
-        var colors = new int[s.Palette.Count];
-        var flags = new byte[s.Palette.Count];
-        var slots = new byte[s.Palette.Count];
+        // A distant fruit tree's crown in the season's look (LodFruitSeasonView), asked per slot:
+        // the vanilla chunk column it stands in and whether that run was seen there, as each was
+        // seen on its own day or not at all. Its stand-in is classified in place of the captured
+        // entry, so look, twig flags and cover agree. Where one entry's slots disagree, the others
+        // get copies of it, and their runs point at those (0.5.4-dev.42).
+        LodPaletteEntry[] palette = SeasonalPalette(s, seasonal, out ulong[] runs);
+        int count = palette.Length;
+        var colors = new int[count];
+        var flags = new byte[count];
+        var slots = new byte[count];
         var textureSlots = includeTextureSlots
-            ? new ushort[s.Palette.Count]
+            ? new ushort[count]
             : Array.Empty<ushort>();
-        int[] wallX = wallColors != null ? new int[s.Palette.Count] : Array.Empty<int>();
-        int[] wallZ = wallColors != null ? new int[s.Palette.Count] : Array.Empty<int>();
-        byte[] shapes = crossedShapes != null ? new byte[s.Palette.Count] : Array.Empty<byte>();
+        int[] wallX = wallColors != null ? new int[count] : Array.Empty<int>();
+        int[] wallZ = wallColors != null ? new int[count] : Array.Empty<int>();
+        byte[] shapes = crossedShapes != null ? new byte[count] : Array.Empty<byte>();
         byte[] canopy = leafPlanes != null || resinLogs != null || bushSheets != null || nonTerrainShadow != null
-            ? new byte[s.Palette.Count]
+            ? new byte[count]
             : Array.Empty<byte>();
         bool[] seeThrough = Array.Empty<bool>();
         short[] wetWater = Array.Empty<short>();
         ushort[] subBlock = Array.Empty<ushort>();
-        for (int i = 0; i < s.Palette.Count; i++)
+        for (int i = 0; i < count; i++)
         {
-            // A distant fruit tree's crown in the season's look (LodFruitSeasonView): its stand-in
-            // is classified in place of the captured entry, so look, twig flags and cover agree.
-            LodPaletteEntry entry = s.Palette[i];
-            if (seasonal != null && entry.Variant != null && seasonal(entry) is LodPaletteEntry season) entry = season;
+            LodPaletteEntry entry = palette[i];
             colors[i] = entry.Color;
             if (subBlocks != null && (uint)entry.BlockId < (uint)subBlocks.Length
                 && subBlocks[entry.BlockId] != 0)
             {
                 // Most sections hold none, so the array exists only where one does.
-                if (subBlock.Length == 0) subBlock = new ushort[s.Palette.Count];
+                if (subBlock.Length == 0) subBlock = new ushort[count];
                 subBlock[i] = FruitWoodBox(subBlocks[entry.BlockId], entry.Variant);
             }
             if (LodWetSlab.IsWet(entry.Variant))
@@ -201,7 +205,7 @@ public class SectionSnapshot
                 // Most sections hold no shore, so the array exists only where one does.
                 if (wetWater.Length == 0)
                 {
-                    wetWater = new short[s.Palette.Count];
+                    wetWater = new short[count];
                     Array.Fill(wetWater, (short)-1);
                 }
                 wetWater[i] = (short)LodWetSlab.WaterEntryOf(s.Palette, entry.Variant!, wetLiquids);
@@ -211,7 +215,7 @@ public class SectionSnapshot
                 && seeThroughInVanilla[entry.BlockId])
             {
                 // Most sections hold no glacier, so the array exists only where one does.
-                if (seeThrough.Length == 0) seeThrough = new bool[s.Palette.Count];
+                if (seeThrough.Length == 0) seeThrough = new bool[count];
                 seeThrough[i] = true;
             }
             flags[i] = entry.Flags;
@@ -266,7 +270,7 @@ public class SectionSnapshot
         }
         return new SectionSnapshot
         {
-            Runs = s.Runs,
+            Runs = runs,
             ColumnStart = s.ColumnStart,
             Captured = (bool[])s.Captured.Clone(),
             SnowStateObservedBits = (ulong[])s.SnowStateObservedBits.Clone(),
@@ -283,6 +287,85 @@ public class SectionSnapshot
             PaletteWetWater = wetWater,
             PaletteSubBlock = subBlock,
         };
+    }
+
+    /// <summary>
+    /// The palette a snapshot classifies: the section's own, each crown entry as the season shows it
+    /// in its first slot, and a copy of an entry for each other slot that shows it otherwise, with
+    /// those slots' runs repointed in a copy of the runs. With no season, or none that differs
+    /// between quadrants, the section's own palette and runs (the runs shared, as before).
+    /// </summary>
+    internal static LodPaletteEntry[] SeasonalPalette(LodSection s, ISeasonalLooks? seasonal, out ulong[] runs)
+    {
+        runs = s.Runs;
+        int n = s.Palette.Count;
+        var palette = new LodPaletteEntry[n];
+        s.Palette.CopyTo(palette);
+        if (seasonal == null) return palette;
+
+        // Which slots each entry with a variant stands in: only those are asked.
+        int[]? standsIn = null;
+        for (int i = 0; i < n; i++)
+        {
+            if (palette[i].Variant == null) continue;
+            standsIn ??= new int[n];
+        }
+        if (standsIn == null) return palette;
+        for (int column = 0; column < LodSection.GridSize * LodSection.GridSize; column++)
+        {
+            for (int j = s.ColumnStart[column]; j < s.ColumnStart[column + 1]; j++)
+            {
+                int pid = LodSection.RunPaletteId(s.Runs[j]);
+                if ((uint)pid < (uint)n && palette[pid].Variant != null)
+                    standsIn[pid] |= 1 << seasonal.SlotOf(palette[pid], column, s.Runs[j]);
+            }
+        }
+
+        List<LodPaletteEntry>? copies = null;
+        int[]? copyOf = null;
+        for (int i = 0; i < n; i++)
+        {
+            LodPaletteEntry captured = palette[i];
+            if (captured.Variant == null || standsIn[i] == 0) continue;
+            bool first = true;
+            LodPaletteEntry shown = captured;
+            for (int slot = 0; slot < ISeasonalLooks.Slots; slot++)
+            {
+                if ((standsIn[i] & (1 << slot)) == 0) continue;
+                LodPaletteEntry here = seasonal.Resolve(captured, slot) ?? captured;
+                if (first)
+                {
+                    shown = here;
+                    first = false;
+                }
+                else if (here.BlockId != shown.BlockId || !string.Equals(here.Variant, shown.Variant, StringComparison.Ordinal))
+                {
+                    copyOf ??= new int[n * ISeasonalLooks.Slots];
+                    copies ??= new List<LodPaletteEntry>();
+                    copyOf[i * ISeasonalLooks.Slots + slot] = n + copies.Count + 1;   // 0 means none
+                    copies.Add(here);
+                }
+            }
+            palette[i] = shown;
+        }
+        if (copies == null) return palette;
+
+        runs = (ulong[])s.Runs.Clone();
+        for (int column = 0; column < LodSection.GridSize * LodSection.GridSize; column++)
+        {
+            for (int j = s.ColumnStart[column]; j < s.ColumnStart[column + 1]; j++)
+            {
+                int pid = LodSection.RunPaletteId(runs[j]);
+                if ((uint)pid >= (uint)n || s.Palette[pid].Variant == null) continue;
+                int copy = copyOf![pid * ISeasonalLooks.Slots + seasonal.SlotOf(s.Palette[pid], column, s.Runs[j])];
+                if (copy == 0) continue;
+                runs[j] = LodSection.PackRun(copy - 1, LodSection.RunYTop(runs[j]), LodSection.RunYBottom(runs[j]));
+            }
+        }
+        var all = new LodPaletteEntry[n + copies.Count];
+        palette.CopyTo(all, 0);
+        copies.CopyTo(all, n);
+        return all;
     }
 
     /// <summary>
@@ -342,6 +425,8 @@ public class CaptureJob
     public long Epoch;
     public int Cx, Cz;
     public bool SnowStateObserved;
+    /// <summary>The in-game day the chunks were read, for an observed capture (LodSeenDays); NaN otherwise.</summary>
+    public double ObservedDay = double.NaN;
     public required IWorldChunk?[] Chunks; // indexed by chunkY
     public required ushort[] RainMap;      // copied on the main thread
 
@@ -379,6 +464,7 @@ public class CaptureResult
     public long SectionKey;
     public int Cx, Cz;
     public bool SnowStateObserved;
+    public double ObservedDay = double.NaN;
     public required ulong[]?[] RunsByColumn; // GridSize² entries, only this chunk column's 16×16 filled
     public long EstimatedBytes;
     public long ReadyAtMilliseconds;
@@ -1194,6 +1280,7 @@ public class LodWorker : IDisposable
             Cx = job.Cx,
             Cz = job.Cz,
             SnowStateObserved = job.SnowStateObserved,
+            ObservedDay = job.ObservedDay,
             RunsByColumn = batch,
             EstimatedBytes = estimatedBytes,
             ReadyAtMilliseconds = Environment.TickCount64,
@@ -1258,4 +1345,20 @@ public class LodWorker : IDisposable
         mipSignal.Dispose();
         meshSignal.Dispose();
     }
+}
+
+/// <summary>
+/// The season's looks for a level-0 section being copied for meshing (LodFruitSeasonView,
+/// 0.5.4-dev.42). A run takes its look from its slot: the vanilla chunk column it stands in, and
+/// whether this client saw that very run there (LodSeenDays), as quadrant * 2 + seen.
+/// </summary>
+public interface ISeasonalLooks
+{
+    public const int Slots = 8;
+
+    /// <summary>The slot of one run of an entry with a variant, in a column of the section.</summary>
+    int SlotOf(LodPaletteEntry entry, int column, ulong run);
+
+    /// <summary>What an entry shows in a slot, or null to keep it as captured.</summary>
+    LodPaletteEntry? Resolve(LodPaletteEntry entry, int slot);
 }

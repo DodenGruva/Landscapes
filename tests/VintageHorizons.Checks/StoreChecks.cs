@@ -34,6 +34,7 @@ public static class StoreChecks
         LoadSectionUnlocksDuringDeserializeAndGuardsCorruptDelete(c);
         PurgeKeepsMatchingData(c);
         ColumnFingerprintsSurviveAReopen(c);
+        SeenDaysSurviveAReopenAndGoWithAnOldFormat(c);
         FormatV5RoundTripAndEdgeCases(c);
         FormatV5HostileBlobsAreRejected(c);
         AssistBlobReaderTranscodesV5ForLegacyClients(c);
@@ -81,6 +82,69 @@ public static class StoreChecks
             c.False(reopened.LoadColumnFingerprints().ContainsKey(LodColumnMap.Key(100, 200)),
                 "the forgotten column is the one that went");
             reopened.Dispose();
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { /* a temp directory */ }
+        }
+    }
+
+    /// <summary>
+    /// The days cached looks were seen (LodSeenDays, 0.5.4-dev.42) are a new table, like the
+    /// fingerprints: an existing cache gains it empty, the rows survive a reopen with their exact
+    /// day, a NaN day deletes one look, a whole-section row sits beside its looks, and a purge of
+    /// an older format takes them with the sections they describe.
+    /// </summary>
+    static void SeenDaysSurviveAReopenAndGoWithAnOldFormat(Check c)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "vh-seenday-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string path = Path.Combine(dir, "cache.db");
+            long a = LodWorld.SectionKey(0, 8000, 7990), b = LodWorld.SectionKey(0, 3, 4);
+            var store = new LodStore(new CaptureLogger());
+            c.True(store.Open(path), "seen days: a cache opens with the table");
+            c.Eq(0, store.LoadSeenDays().Count, "a new cache remembers no sighting");
+            ulong[] runs = { 7, 0x0000FFF0000ABCDEUL, 0xFEEDFACECAFEBEEFUL };
+            store.SaveSeenDays(new List<(long, int, string, double, ulong[])>
+            {
+                (a, 0, "cherry:flowering", 1234.567, runs),
+                (a, 3, "cherry:flowering", 1200.25, new ulong[] { 7 }),
+                (a, 0, LodSeenDays.WholeColumn, 1234.6, Array.Empty<ulong>()),
+                (b, 1, "pear:ripe", 3.0, new ulong[] { 9 }),
+            });
+            store.SaveSeenDays(new List<(long, int, string, double, ulong[])> { (a, 0, "cherry:flowering", 1300.125, runs) });
+            store.Dispose();
+
+            var reopened = new LodStore(new CaptureLogger());
+            c.True(reopened.Open(path), "the cache reopens");
+            var seen = new LodSeenDays();
+            seen.Load(reopened.LoadSeenDays());
+            c.True(seen.TryGet(a, 0, "cherry:flowering", out var flowering) && flowering.Day == 1300.125
+                    && flowering.Runs.AsSpan().SequenceEqual(runs),
+                $"a sighting survives a reopen with its latest day and every run it names, in order ({flowering.Day})");
+            c.True(seen.TryGet(a, 3, "cherry:flowering", out var other) && other.Day == 1200.25
+                    && seen.TryGet(b, 1, "pear:ripe", out var ripe) && ripe.Day == 3.0,
+                "each look in each chunk column keeps its own day");
+            c.True(seen.TryGet(a, 0, LodSeenDays.WholeColumn, out var whole) && whole.Day == 1234.6 && whole.Runs.Length == 0,
+                "a whole-column day sits beside its looks, bound to no runs, ready for stamping all terrain");
+            reopened.SaveSeenDays(new List<(long, int, string, double, ulong[])> { (b, 1, "pear:ripe", double.NaN, Array.Empty<ulong>()) });
+            c.Eq(3, reopened.LoadSeenDays().Count, "a NaN day deletes exactly its look");
+            reopened.Dispose();
+
+            var editOptions = new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder { DataSource = path, Pooling = false };
+            using (var conn = new Microsoft.Data.Sqlite.SqliteConnection(editOptions.ToString()))
+            {
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "UPDATE Meta SET Value='1' WHERE Key='FormatVersion'";
+                cmd.ExecuteNonQuery();
+            }
+            var stale = new LodStore(new CaptureLogger());
+            c.True(stale.Open(path), "an older format opens");
+            c.Eq(0, stale.LoadSeenDays().Count, "and its sightings go with its sections");
+            stale.Dispose();
         }
         finally
         {

@@ -665,6 +665,12 @@ public partial class VintageHorizonsModSystem : ModSystem
         pipeline.RepairUncoloredPalette = section =>
             LodPaletteRepair.Fill(section, AtlasColorOf) + RepairPlaceholderEntries(section);
         pipeline.RecolorForeignSection = RecolorForeignSection;
+        pipeline.CaptureObserved = NoteSighting;
+        pipeline.ForeignContentChanged = (key, section) =>
+        {
+            if (LodSightings.Validate(seenDays, key, section, IsFruitFoliageId, SaveSighting))
+                renderer.FruitSeason?.Restamped(key);
+        };
         renderer = new LodTerrainRenderer(
             capi, pipeline.World, pipeline.Worker, tints, () => pipeline.WorldEpoch,
             blockTextures)
@@ -1037,7 +1043,11 @@ public partial class VintageHorizonsModSystem : ModSystem
 
     void OnChunkDirty(Vec3i chunkCoord, IWorldChunk chunk, EnumChunkDirtyReason reason)
     {
-        pipeline.QueueColumn(chunkCoord.X, chunkCoord.Z);
+        // A column with a seen fruit tree goes ahead of the rest: a crown that changes while the
+        // game draws it must reach the cache before the game can stop drawing it (Sol, round 21).
+        long key = LodWorld.SectionKey(0, chunkCoord.X >> 1, chunkCoord.Z >> 1);
+        pipeline.QueueColumn(chunkCoord.X, chunkCoord.Z,
+            urgent: seenDays.HasColumn(key, LodSeenDays.QuadrantOf(chunkCoord.X, chunkCoord.Z)));
     }
 
     void OnGameTick(float dt)
@@ -1065,6 +1075,7 @@ public partial class VintageHorizonsModSystem : ModSystem
 
         LodPhaseStart tickStart = LodPhaseCost.Start(allocationTelemetryEnabled);
         ReportFillIn();
+        RefreshSightings();
 
         LodPhaseStart phaseStart = LodPhaseCost.Start(allocationTelemetryEnabled);
         PumpServerAssist();
@@ -3624,6 +3635,12 @@ public partial class VintageHorizonsModSystem : ModSystem
         // learning that still worked within a session hid it completely.
         renderer.ClimateStorage = pipeline.StorageThread;
         renderer.TextureSlotSourceReady = pipeline.TextureSlotsPrepared;
+        // Before the first meshing reads them: a tree drawn before its sighting is known would
+        // take the season's estimate and then change to what was seen.
+        seenDays.Clear();
+        seenDays.Load(pipeline.LoadSeenDays());
+        sightingRefreshStep = long.MinValue;
+        renderer.FruitSeason?.Reset();
         joinClock.Restart();
         joinStallReported = false;
         nextMilestone = 0;
@@ -4334,6 +4351,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         // The season display's places and stand-in entries belong to the world just left, and its
         // entries hold texture slots from the registry just cleared (Sol, round 15).
         renderer.FruitSeason?.Reset();
+        seenDays.Clear();
     }
 
     void ClearFruitLooks()
@@ -7459,6 +7477,58 @@ public partial class VintageHorizonsModSystem : ModSystem
     /// Distant fruit trees in the season's look (0.5.4-dev.40, LodFruitSeasonView): each species'
     /// average traits from the game's own fruit tree branch block, the first that defines it.
     /// </summary>
+    /// <summary>The day each cached look was last seen (0.5.4-dev.42); the world's, while one is open.</summary>
+    readonly LodSeenDays seenDays = new();
+
+    /// <summary>
+    /// A capture of loaded chunks was applied: each living fruit tree crown it recorded in that
+    /// chunk column was seen today (LodSightings). A look already seen within the root's step, in
+    /// the same runs, keeps its day, so standing by a tree writes once per step, not once per
+    /// capture. Only crowns today (owner, 2026-12-05); stamping LodSeenDays.WholeColumn here is all
+    /// it takes to record every sighting.
+    /// </summary>
+    void NoteSighting(long key, int chunkX, int chunkZ, double day,
+        IReadOnlyCollection<(int BlockId, string Variant)> looks, bool[] captured)
+    {
+        // A capture with no crown still counts: it forgets the sightings its column no longer holds.
+        int quadrant = LodSeenDays.QuadrantOf(chunkX, chunkZ);
+        if (double.IsNaN(day) || LodWorld.KeyLevel(key) != 0 || (looks.Count == 0 && !seenDays.HasColumn(key, quadrant))
+            || !pipeline.World.Sections.TryGetValue(key, out LodSection? section)) return;
+        if (LodSightings.Note(seenDays, key, quadrant, section, day,
+                IsFruitFoliageId, LodFruitSeason.StepDays, SaveSighting, column => captured[column]))
+            renderer.FruitSeason?.Restamped(key);
+    }
+
+    long sightingRefreshStep = long.MinValue;
+
+    /// <summary>
+    /// Once per root step: every sighted chunk column the game still has loaded is seen again, so a
+    /// crown's hold starts when its column is let go, not at its last capture (Sol, round 20). A
+    /// loaded column's crowns are recaptured whenever they change, so what is cached is what the
+    /// game draws.
+    /// </summary>
+    void RefreshSightings()
+    {
+        if (capi == null || seenDays.ColumnCount == 0) return;
+        double day = capi.World.Calendar?.TotalDays ?? double.NaN;
+        if (double.IsNaN(day)) return;
+        long step = (long)Math.Floor(day / LodFruitSeason.StepDays);
+        if (step == sightingRefreshStep) return;
+        sightingRefreshStep = step;
+        IBlockAccessor blocks = capi.World.BlockAccessor;
+        foreach (long key in LodSightings.Refresh(seenDays,
+                     k => pipeline.World.Sections.TryGetValue(k, out LodSection? s) ? s : null,
+                     (cx, cz) => blocks.GetMapChunk(cx, cz) != null,
+                     day, IsFruitFoliageId, SaveSighting))
+            renderer.FruitSeason?.Restamped(key);
+    }
+
+    void SaveSighting(long key, int quadrant, string look, double day, ulong[] runs) =>
+        pipeline.StorageThread?.SaveSeenDay(key, quadrant, look, day, runs);
+
+    bool IsFruitFoliageId(int blockId) =>
+        blockId > 0 && capi?.World.GetBlock(blockId) is Block block && LodBlockPolicy.IsFruitFoliage(block);
+
     LodFruitSeasonView CreateFruitSeason(LodTerrainRenderer terrain, LodPipeline lodPipeline)
     {
         // Read when first asked, once a section with a crown is being drawn: a block's traits are
@@ -7495,7 +7565,8 @@ public partial class VintageHorizonsModSystem : ModSystem
                 return (uint)id < (uint)foliage!.Length && foliage[id];
             },
             key => lodWorld.Sections.ContainsKey(key),
-            key => lodWorld.RenderDirty.Add(key));
+            key => lodWorld.RenderDirty.Add(key),
+            seenDays.Of);
     }
 
     /// <summary>

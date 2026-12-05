@@ -160,6 +160,16 @@ public class LodStore : SQLiteDBConnection
                     Version INTEGER NOT NULL,
                     PRIMARY KEY (Detail, SX, SZ)
                 );
+                CREATE TABLE IF NOT EXISTS SeenDay (
+                    Detail INTEGER NOT NULL,
+                    SX INTEGER NOT NULL,
+                    SZ INTEGER NOT NULL,
+                    Quadrant INTEGER NOT NULL,
+                    Look TEXT NOT NULL,
+                    Day REAL NOT NULL,
+                    Runs BLOB NOT NULL,
+                    PRIMARY KEY (Detail, SX, SZ, Quadrant, Look)
+                );
                 DROP TABLE IF EXISTS Region;
                 DROP TABLE IF EXISTS Region2;";
             cmd.ExecuteNonQuery();
@@ -367,13 +377,15 @@ public class LodStore : SQLiteDBConnection
         // leaving them behind after deleting the sections they describe would make the sweep
         // skip terrain it no longer has, permanently, with nothing to notice it.
         //
+        // So do the days its looks were seen (LodSeenDays): they describe the deleted sections.
+        //
         // So do both halves of the server-sync record. A client's owed sections and its caught-up
         // version describe copies this purge just deleted. A server's generation names a lineage
         // of rows that no longer exists, and a client still holding that name would take the
         // rebuilt cache's versions as a continuation of the old one's.
         using var cmd = sqliteConn.CreateCommand();
         cmd.CommandText = "DELETE FROM Section; DELETE FROM SiblingMerge; DELETE FROM ColumnFingerprint; "
-            + "DELETE FROM AssistOwed; "
+            + "DELETE FROM AssistOwed; DELETE FROM SeenDay; "
             + "DELETE FROM Meta WHERE Key IN ('AssistGeneration', 'AssistVersion', 'SectionGeneration'); "
             + "INSERT OR REPLACE INTO Meta (Key, Value) VALUES ('FormatVersion', '" + SchemaVersion + "');";
         cmd.ExecuteNonQuery();
@@ -423,6 +435,84 @@ public class LodStore : SQLiteDBConnection
         {
             logger.Warning("[Landscapes] could not store remembered climate at {0},{1}: {2}",
                 px, pz, e.Message);
+        }
+    }
+
+    /// <summary>
+    /// Every day a look in a cached chunk column was last seen, with the runs it was seen in (eight
+    /// bytes a run, LodSeenDays.Pack)
+    /// (LodSeenDays, 0.5.4-dev.42). An older cache gains the
+    /// table empty, and a look with no day is drawn as before; so, as for the fingerprints, a new
+    /// table and no format bump. Read once at world start; a few hundred rows today.
+    /// </summary>
+    public List<(long Key, int Quadrant, string Look, double Day, ulong[] Runs)> LoadSeenDays()
+    {
+        var found = new List<(long, int, string, double, ulong[])>();
+        try
+        {
+            lock (transactionLock)
+            {
+                using var cmd = sqliteConn.CreateCommand();
+                cmd.CommandText = "SELECT Detail, SX, SZ, Quadrant, Look, Day, Runs FROM SeenDay";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    found.Add((LodWorld.SectionKey(reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2)),
+                        reader.GetInt32(3), reader.GetString(4), reader.GetDouble(5), LodSeenDays.Unpack(reader[6] as byte[])));
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            logger.Warning("[Landscapes] could not read the days cached looks were seen, so distant "
+                + "fruit trees show the season's estimate until seen again: {0}", e.Message);
+            found.Clear();
+        }
+        return found;
+    }
+
+    /// <summary>
+    /// Write sightings in one transaction; a NaN day deletes the look. Called on the storage
+    /// thread. A failure is logged and dropped: the look is drawn by the season's estimate until
+    /// it is seen again, which is how a cache with no record behaves.
+    /// </summary>
+    public void SaveSeenDays(IReadOnlyList<(long Key, int Quadrant, string Look, double Day, ulong[] Runs)> rows)
+    {
+        if (rows.Count == 0) return;
+        try
+        {
+            lock (transactionLock)
+            {
+                using SqliteTransaction transaction = sqliteConn.BeginTransaction();
+                using var upsert = sqliteConn.CreateCommand();
+                upsert.Transaction = transaction;
+                upsert.CommandText = "INSERT OR REPLACE INTO SeenDay (Detail, SX, SZ, Quadrant, Look, Day, Runs) "
+                    + "VALUES (@d, @x, @z, @q, @look, @day, @runs)";
+                using var delete = sqliteConn.CreateCommand();
+                delete.Transaction = transaction;
+                delete.CommandText = "DELETE FROM SeenDay WHERE Detail=@d AND SX=@x AND SZ=@z AND Quadrant=@q AND Look=@look";
+                foreach (var (key, quadrant, look, day, runs) in rows)
+                {
+                    SqliteCommand cmd = double.IsNaN(day) ? delete : upsert;
+                    cmd.Parameters.Clear();
+                    cmd.Parameters.AddWithValue("@d", LodWorld.KeyLevel(key));
+                    cmd.Parameters.AddWithValue("@x", LodWorld.KeySx(key));
+                    cmd.Parameters.AddWithValue("@z", LodWorld.KeySz(key));
+                    cmd.Parameters.AddWithValue("@q", quadrant);
+                    cmd.Parameters.AddWithValue("@look", look);
+                    if (!double.IsNaN(day))
+                    {
+                        cmd.Parameters.AddWithValue("@day", day);
+                        cmd.Parameters.Add("@runs", SqliteType.Blob).Value = LodSeenDays.Pack(runs);
+                    }
+                    cmd.ExecuteNonQuery();
+                }
+                transaction.Commit();
+            }
+        }
+        catch (Exception e)
+        {
+            logger.Warning("[Landscapes] could not store {0} days cached looks were seen: {1}", rows.Count, e.Message);
         }
     }
 

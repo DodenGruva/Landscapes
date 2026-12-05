@@ -468,7 +468,7 @@ public partial class LodTerrainRenderer
                 // A fruit tree's crown as it is drawn now (LodFruitSeasonView): bare twigs pass.
                 if ((uint)palette < (uint)section.Palette.Count
                     && ((FruitSeason != null && level == 0
-                            ? FruitSeason.FlagsOf(key, section, world.ContentRevision(key), palette)
+                            ? FruitSeason.FlagsOf(key, section, world.ContentRevision(key), palette, column, run)
                             : section.Palette[palette].Flags)
                         & (LodPaletteEntry.FlagThin | LodPaletteEntry.FlagSkip)) != 0) continue;
                 return LodSection.RunYTop(run);

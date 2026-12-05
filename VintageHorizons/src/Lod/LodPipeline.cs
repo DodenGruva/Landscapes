@@ -238,8 +238,7 @@ public class LodPipeline
     public int ChiselCollectErrors => Volatile.Read(ref chiselCollectErrors);
     int chiselCollectErrors;
 
-    readonly ConcurrentDictionary<long, byte> queuedColumns = new();
-    readonly ConcurrentQueue<long> pendingColumns = new();
+    readonly LodColumnQueue columnQueue = new();
     readonly BlockPos paletteSamplePos = new(0, 0, 0);
 
     /// <summary>
@@ -252,7 +251,7 @@ public class LodPipeline
     public bool Persisting => store != null;
     public int CachedSectionsLoaded { get; private set; }
     public int ColumnsCaptured { get; private set; }
-    public int PendingColumns => pendingColumns.Count;
+    public int PendingColumns => columnQueue.Count;
     public int CaptureBacklogTotal => PendingColumns + CaptureBacklog;
     public long CaptureDropsUnloaded { get; private set; }
     public int CaptureErrors => Volatile.Read(ref Worker.CaptureErrors);
@@ -364,6 +363,25 @@ public class LodPipeline
     /// </summary>
     public System.Func<int, string, (byte TintSlot, int Color, ushort TextureSlot)>? VariantLook { get; set; }
 
+    /// <summary>
+    /// Called after every capture of loaded chunks is applied, with the section, the chunk column,
+    /// the in-game day the chunks were read, each (block, variant) the capture recorded and which of
+    /// the section's columns it read: a sighting (LodSeenDays, 0.5.4-dev.42). Every observed capture calls it, looks or none, so a
+    /// caller that one day stamps all terrain needs nothing more from here. Owning thread.
+    /// </summary>
+    public System.Action<long, int, int, double, IReadOnlyCollection<(int BlockId, string Variant)>, bool[]>? CaptureObserved { get; set; }
+
+    /// <summary>The columns of the section the observed capture read (the worker skips one it cannot).</summary>
+    readonly bool[] observedColumns = new bool[LodSection.GridSize * LodSection.GridSize];
+
+    /// <summary>
+    /// Called when a copy from elsewhere (a server or a sibling cache) changed a resident section,
+    /// or became it: whatever was seen there may no longer stand (LodSightings.Validate). Owning
+    /// thread.
+    /// </summary>
+    public System.Action<long, LodSection>? ForeignContentChanged { get; set; }
+    readonly HashSet<(int, string)> observedLooks = new();
+
     public LodPipeline(ICoreAPI api, ILogger logger, LodPaletteDescriber describePalette,
         LodTintSlotResolver? tintSlotFor = null, LodStableColorResolver? stableColorFor = null,
         LodTextureSlotResolver? textureSlotFor = null, bool textureSlotsEnabled = true)
@@ -430,11 +448,12 @@ public class LodPipeline
     }
 
     /// <summary>Note a chunk column as needing (re)capture. Safe from any thread.</summary>
-    public void QueueColumn(int cx, int cz)
-    {
-        long key = ((long)cz << 32) | (uint)cx;
-        if (queuedColumns.TryAdd(key, 0)) pendingColumns.Enqueue(key);
-    }
+    public void QueueColumn(int cx, int cz) => QueueColumn(cx, cz, urgent: false);
+
+    public void QueueColumn(int cx, int cz, bool urgent) =>
+        columnQueue.Add(((long)cz << 32) | (uint)cx, urgent);
+
+    bool TryTakeColumn(out long key) => columnQueue.TryTake(out key);
 
     /// <summary>
     /// Whether this exact chunk's authoritative capture is already in the durable L0 row.
@@ -455,7 +474,7 @@ public class LodPipeline
     /// column must never be recorded while one is outstanding: the cache is about to change.
     /// </summary>
     internal bool IsColumnQueued(int cx, int cz) =>
-        queuedColumns.ContainsKey(((long)cz << 32) | (uint)cx);
+        columnQueue.Contains(((long)cz << 32) | (uint)cx);
 
     internal bool IsChunkAwaitingPersistence(int cx, int cz) =>
         World.SaveDirty.Contains(LodWorldGenSections.KeyForChunk(cx, cz));
@@ -464,6 +483,10 @@ public class LodPipeline
     /// Column fingerprints this cache has proved it captured. Empty when there is no store,
     /// which reads as "assume every column changed" - the behaviour before fingerprints.
     /// </summary>
+    /// <summary>Every remembered sighting (LodSeenDays); empty without a store.</summary>
+    public List<(long Key, int Quadrant, string Look, double Day, ulong[] Runs)> LoadSeenDays() =>
+        store?.LoadSeenDays() ?? new List<(long, int, string, double, ulong[])>();
+
     public Dictionary<long, ulong> LoadColumnFingerprints() =>
         store?.LoadColumnFingerprints() ?? new Dictionary<long, ulong>();
 
@@ -853,6 +876,7 @@ public class LodPipeline
                     // Persist it: re-fetching a mean 45.9 KB a section every session is not
                     // an option, so a foreign section becomes local cache data after adoption.
                     World.MarkChanged(result.Key);
+                    ForeignContentChanged?.Invoke(result.Key, section);
                     Remote.MarkInstalled(result.Key);
                     NoteForeignMerged(result);
                     ForeignSectionsInstalled++;
@@ -890,6 +914,7 @@ public class LodPipeline
         if (merged.ContentChanged)
         {
             World.MarkChanged(result.Key, merged.TouchedEdges);
+            ForeignContentChanged?.Invoke(result.Key, held);
             if (merged.SnowStateChanged) World.NoteSnowStateObservationChanged();
         }
         else if (merged.SnowStateChanged)
@@ -1010,9 +1035,8 @@ public class LodPipeline
         int chunkYCount = api.World.BlockAccessor.MapSizeY / ChunkSize;
 
         int scheduleBudget = Math.Min(CaptureSchedulesPerTick, capacity);
-        for (int n = 0; n < scheduleBudget && pendingColumns.TryDequeue(out long key); n++)
+        for (int n = 0; n < scheduleBudget && TryTakeColumn(out long key); n++)
         {
-            queuedColumns.TryRemove(key, out _);
             int cx = (int)(key & 0xFFFFFFFF);
             int cz = (int)(key >> 32);
 
@@ -1038,6 +1062,7 @@ public class LodPipeline
                 // Loaded client/server chunks contain the actual snow layers and
                 // snow-covered block variants that vanilla is drawing.
                 SnowStateObserved = true,
+                ObservedDay = api.World.Calendar?.TotalDays ?? double.NaN,
                 Chunks = chunks,
                 RainMap = (ushort[])rainMap.Clone(),
                 Chisels = CollectChisels(chunks, cx, cz),
@@ -1249,6 +1274,7 @@ public class LodPipeline
                 {
                     // Few and far between, so the palette's own search answers these.
                     pid = RegisterVariantEntry(section, result.SectionKey, blockId, variant, col, runs[i]);
+                    if (result.SnowStateObserved) observedLooks.Add((blockId, variant));
                 }
                 else if (!pidByBlockId.TryGetValue(blockId, out pid))
                 {
@@ -1355,7 +1381,12 @@ public class LodPipeline
         {
             SnowStateCaptured?.Invoke(result.Cx, result.Cz,
                 snowObservedColumns, snowCoveredColumns);
+            if (CaptureObserved != null)
+                for (int col = 0; col < observedColumns.Length; col++) observedColumns[col] = batch[col] != null;
+            try { CaptureObserved?.Invoke(result.SectionKey, result.Cx, result.Cz, result.ObservedDay, observedLooks, observedColumns); }
+            finally { observedLooks.Clear(); }
         }
+        observedLooks.Clear();
 
         // Owning-thread completion for jobs that keep real engine columns resident
         // until capture has actually consumed them. This is intentionally after every
@@ -1738,8 +1769,7 @@ public class LodPipeline
             store = null;
         }
 
-        queuedColumns.Clear();
-        pendingColumns.Clear();
+        columnQueue.Clear();
         Remote.Clear();
         saveRetries.Clear();
         persistenceCheckpointKeys.Clear();
@@ -1770,5 +1800,81 @@ public class LodPipeline
     {
         Close();
         Worker.Dispose();
+    }
+}
+
+/// <summary>
+/// Chunk columns waiting for capture, in order, each once. A column queued urgent goes ahead of
+/// the rest (0.5.4-dev.42): a change the cached copy must match the moment the game stops drawing
+/// it, such as a seen fruit tree changing its look, then waits behind no backlog. Queued both
+/// ways, it is captured once, at the earlier place.
+/// </summary>
+public sealed class LodColumnQueue
+{
+    // One node per queued column, in one list or the other: promotion moves it, so however often a
+    // column is noticed, promoted or taken, the queue holds exactly the columns waiting (Sol,
+    // rounds 22 and 23).
+    readonly object gate = new();
+    readonly Dictionary<long, (LinkedListNode<long> Node, bool Urgent)> queued = new();
+    readonly LinkedList<long> pending = new();
+    readonly LinkedList<long> urgent = new();
+
+    public int Count
+    {
+        get { lock (gate) return queued.Count; }
+    }
+
+    /// <summary>Entries held: always exactly the columns queued.</summary>
+    public int Entries
+    {
+        get { lock (gate) return pending.Count + urgent.Count; }
+    }
+
+    public void Add(long key, bool isUrgent)
+    {
+        lock (gate)
+        {
+            if (queued.TryGetValue(key, out var held))
+            {
+                if (!isUrgent || held.Urgent) return;
+                pending.Remove(held.Node);
+                urgent.AddLast(held.Node);
+                queued[key] = (held.Node, true);
+                return;
+            }
+            queued[key] = ((isUrgent ? urgent : pending).AddLast(key), isUrgent);
+        }
+    }
+
+    public bool TryTake(out long key)
+    {
+        lock (gate)
+        {
+            LinkedList<long> from = urgent.Count > 0 ? urgent : pending;
+            if (from.First is not LinkedListNode<long> first)
+            {
+                key = 0;
+                return false;
+            }
+            from.RemoveFirst();
+            key = first.Value;
+            queued.Remove(key);
+            return true;
+        }
+    }
+
+    public bool Contains(long key)
+    {
+        lock (gate) return queued.ContainsKey(key);
+    }
+
+    public void Clear()
+    {
+        lock (gate)
+        {
+            queued.Clear();
+            pending.Clear();
+            urgent.Clear();
+        }
     }
 }

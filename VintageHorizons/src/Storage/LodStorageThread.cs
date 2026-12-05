@@ -83,6 +83,9 @@ public class LodStorageThread : IDisposable
     readonly ConcurrentQueue<long> climateLoadRequests = new();
     readonly ConcurrentQueue<LodClimateLoadResult> climateLoadResults = new();
     readonly ConcurrentQueue<(long Key, byte[] Data)> climateSaves = new();
+    // Days cached looks were seen (LodSeenDays): a few rows whenever a loaded chunk with fruit
+    // trees is captured, written together.
+    readonly ConcurrentQueue<(long Key, int Quadrant, string Look, double Day, ulong[] Runs)> seenDaySaves = new();
 
     readonly ConcurrentQueue<LodForeignDecodeJob> foreignRequests = new();
     readonly ConcurrentQueue<LodForeignDecodeResult> foreignResults = new();
@@ -111,6 +114,21 @@ public class LodStorageThread : IDisposable
     }
 
     public int PendingClimateWrites => climateSaves.Count;
+
+    /// <summary>Queue one sighting for writing; a NaN day deletes the look.</summary>
+    public void SaveSeenDay(long key, int quadrant, string look, double day, ulong[] runs)
+    {
+        seenDaySaves.Enqueue((key, quadrant, look, day, runs));
+        signal.Set();
+    }
+
+    void WriteSeenDays()
+    {
+        if (seenDaySaves.IsEmpty) return;
+        var rows = new List<(long, int, string, double, ulong[])>();
+        while (seenDaySaves.TryDequeue(out var row)) rows.Add(row);
+        store.SaveSeenDays(rows);
+    }
 
     public void RequestLoad(long key)
     {
@@ -354,6 +372,12 @@ public class LodStorageThread : IDisposable
                     LodClimateMemory.PatchZOf(climateSave.Key), climateSave.Data);
             }
 
+            if (!seenDaySaves.IsEmpty)
+            {
+                didWork = true;
+                WriteSeenDays();
+            }
+
             if (!siblingMergeSaves.IsEmpty)
             {
                 didWork = true;
@@ -382,6 +406,7 @@ public class LodStorageThread : IDisposable
                 LodClimateMemory.PatchXOf(last.Key), LodClimateMemory.PatchZOf(last.Key),
                 last.Data);
         }
+        WriteSeenDays();
         WriteSiblingMerges();
         if (TryTakePendingSaveBatch(out List<LodSaveSnapshot> finalBatch)) WriteBatch(finalBatch);
         // After the final section batch: a settle is only ever queued once its section is

@@ -56,6 +56,48 @@ public static class FruitSeasonChecks
         c.True(bloom >= 0 && Math.Abs(bloom / (double)DaysPerYear - 0.2) <= 0.125 + 1.0 / DaysPerYear,
             $"and blossoms near its time of year (day {bloom} of {DaysPerYear})");
 
+        // Carried on from what was seen (0.5.4-dev.42): the game's root started in the seen state on
+        // the seen day, against the replay given the same, for every look and through the year.
+        foreach (EnumFoliageState look in new[] { EnumFoliageState.DormantNoLeaves, EnumFoliageState.Plain,
+                     EnumFoliageState.Flowering, EnumFoliageState.Fruiting, EnumFoliageState.Ripe })
+        {
+            for (int month = 0; month < 12; month++)
+            {
+                double seenDay = 2 * DaysPerYear + month * 9 + 1.0 / 3.0;
+                SeededAgreesWithTheGame(c, $"a cherry seen {look} in month {month + 1}", cherry, cold, look, seenDay);
+            }
+        }
+        SeededAgreesWithTheGame(c, "a mango seen in flower", mango, tropical, EnumFoliageState.Flowering, 2 * DaysPerYear + 30);
+
+        bool kept = true;
+        foreach (EnumFoliageState look in Enum.GetValues<EnumFoliageState>())
+        {
+            if (look == EnumFoliageState.Dead) continue;
+            var seen = new LodFruitSeason.Seen(look, 250.2);
+            foreach (double after in new[] { 0.0, 0.1, 0.33 })
+            {
+                EnumFoliageState shown = LodFruitSeason.FoliageOf(
+                    LodFruitSeason.Replay(cherry, cold, 250.2 + after, DaysPerYear, HoursPerDay, seen));
+                kept &= shown == LodFruitSeason.FoliageOf(LodFruitSeason.RootStateOf(look));
+            }
+            kept &= LodFruitSeason.FoliageOf(LodFruitSeason.Replay(cherry, cold, 240, DaysPerYear, HoursPerDay, seen))
+                == LodFruitSeason.FoliageOf(LodFruitSeason.RootStateOf(look));
+        }
+        c.True(kept, "a crown is drawn as it was seen until the next step after it, and as seen when the clock is behind");
+        // Seen bare, it is taken as chilled: on the first warm day (15 degrees, short of the 20 that
+        // wakes an unchilled tree into plain leaf) it blossoms, as nearly every real tree would.
+        Func spring = day => day < 400 ? 2f : 16f;
+        c.Eq(EnumFruitTreeState.DormantVernalized, LodFruitSeason.RootStateOf(EnumFoliageState.DormantNoLeaves),
+            "a crown seen bare starts chilled");
+        c.Eq(EnumFoliageState.Flowering, LodFruitSeason.FoliageOf(LodFruitSeason.Replay(cherry, spring, 401,
+                DaysPerYear, HoursPerDay, new LodFruitSeason.Seen(EnumFoliageState.DormantNoLeaves, 390))),
+            "and blossoms on the first warm day after");
+        c.Eq(EnumFoliageState.Plain, LodFruitSeason.FoliageOf(LodFruitSeason.RootStateOf(EnumFoliageState.Plain)),
+            "a crown seen in leaf starts in leaf");
+        c.Eq(LodFruitSeason.Replay(cherry, cold, 500, DaysPerYear, HoursPerDay),
+            LodFruitSeason.Replay(cherry, cold, 500, DaysPerYear, HoursPerDay, new LodFruitSeason.Seen(EnumFoliageState.Flowering, 300)),
+            "one seen longer ago than the replay reaches is replayed whole");
+
         c.Eq(EnumFoliageState.DormantNoLeaves, LodFruitSeason.FoliageOf(EnumFruitTreeState.DormantVernalized),
             "a chilled dormant tree is bare, as the game draws it");
         c.Eq(EnumFoliageState.Plain, LodFruitSeason.FoliageOf(EnumFruitTreeState.EnterDormancy),
@@ -123,6 +165,53 @@ public static class FruitSeasonChecks
         }
         c.Eq(0, disagree, $"{name}: the replay is the game's root, day by day{first}");
         c.True(late <= lateDays / 50, $"{name}: starting a year and a half back forgets the start ({late} of {lateDays} later days differ)");
+    }
+
+    /// <summary>
+    /// The game's root put in the state a crown was seen in, on the day it was seen (its last tick,
+    /// its last change and its last check all then), stepped day by day beside the seeded replay
+    /// for as long as the replay keeps the seed: the same state every day.
+    /// </summary>
+    static void SeededAgreesWithTheGame(Check c, string name, LodFruitSeason.Traits traits, Func temperature,
+        EnumFoliageState look, double seenDay)
+    {
+        MethodInfo? tick = typeof(FruitTreeRootBH).GetMethod("onRootTick", BindingFlags.Instance | BindingFlags.NonPublic);
+        if (tick == null) { c.True(false, "the installed game still has the fruit tree root's tick"); return; }
+
+        var world = new SeasonWorld { Temperature = temperature };
+        var trunk = new BlockEntityFruitTreeBranch { Pos = new BlockPos(100, 120, 100), TreeType = "x" };
+        var root = new FruitTreeRootBH(trunk, null!) { Api = SeasonWorld.Api(world), LastRootTickTotalDays = seenDay };
+        trunk.Api = root.Api;
+        var props = new FruitTreeProperties
+        {
+            CycleType = traits.Evergreen ? EnumTreeCycleType.Evergreen : EnumTreeCycleType.Deciduous,
+            EnterDormancyTemp = traits.EnterDormancyTemp,
+            VernalizationHours = traits.VernalizationHours,
+            VernalizationTemp = traits.VernalizationTemp,
+            FloweringDays = traits.FloweringDays,
+            FruitingDays = traits.FruitingDays,
+            RipeDays = traits.RipeDays,
+            BlossomAtYearRel = traits.BlossomAtYearRel,
+            DieBelowTemp = -1000f,
+            vernalizedHours = traits.VernalizationHours + 1,
+            State = LodFruitSeason.RootStateOf(look),
+            lastStateChangeTotalDays = seenDay,
+            lastCheckAtTotalDays = seenDay,
+        };
+        root.propsByType["x"] = props;
+
+        var seen = new LodFruitSeason.Seen(look, seenDay);
+        int disagree = 0;
+        string first = "";
+        int last = (int)(seenDay + LodFruitSeason.ReplayYears * DaysPerYear) - 1;
+        for (int day = (int)seenDay + 1; day <= last; day++)
+        {
+            world.TotalDays = day;
+            tick.Invoke(root, new object[] { 1f });
+            EnumFruitTreeState ours = LodFruitSeason.Replay(traits, temperature, day, DaysPerYear, HoursPerDay, seen);
+            if (ours != props.State && disagree++ == 0) first = $" (first on day {day}: game {props.State}, replay {ours})";
+        }
+        c.Eq(0, disagree, $"{name}: carried on as the game's root carries on{first}");
     }
 
     /// <summary>

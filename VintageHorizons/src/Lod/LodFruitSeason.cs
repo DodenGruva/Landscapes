@@ -63,18 +63,44 @@ public static class LodFruitSeason
     /// game; it is asked once per day, oldest first.
     /// </summary>
     public static EnumFruitTreeState Replay(Traits t, Func<int, float> temperatureOnDay,
-        double nowTotalDays, double daysPerYear, double hoursPerDay)
+        double nowTotalDays, double daysPerYear, double hoursPerDay) =>
+        Replay(t, temperatureOnDay, nowTotalDays, daysPerYear, hoursPerDay, null);
+
+    /// <summary>
+    /// A crown seen in a state on a day: the machine carried on from there, so a tree drawn the
+    /// moment its chunk unloads is drawn as it was seen (owner, 2026-12-05: walking away from a
+    /// tree must never change it; walking up to one may). The state is taken as having begun on
+    /// that day, so a blossom seen is held at least its full time.
+    /// </summary>
+    public readonly record struct Seen(EnumFoliageState State, double Day);
+
+    /// <summary>
+    /// <see cref="Replay(Traits, Func{int, float}, double, double, double)"/> from what was seen:
+    /// the machine starts in the seen state on the seen day and runs to now. With nothing seen,
+    /// or seen so long ago that a whole replay would forget it anyway, the replay from a year and
+    /// a half back. Seen later than now (the clock was turned back), the seen state.
+    /// </summary>
+    public static EnumFruitTreeState Replay(Traits t, Func<int, float> temperatureOnDay,
+        double nowTotalDays, double daysPerYear, double hoursPerDay, Seen? seen)
     {
         // On a fixed grid of steps, so when the view happens to refresh cannot move a change of
         // state (Sol, round 14); the game's own grid starts where the tree was planted.
         double start = Math.Max(0.0, Math.Floor((nowTotalDays - ReplayYears * daysPerYear) / StepDays) * StepDays);
         var state = EnumFruitTreeState.Empty;
+        double lastStateChange = start;
+        if (seen is Seen from && from.State != EnumFoliageState.Dead && from.Day >= start)
+        {
+            state = RootStateOf(from.State);
+            // The first step of the grid at or after the day it was seen. Seen later than now, the
+            // loop below takes no step and the seen state stands.
+            start = Math.Ceiling(from.Day / StepDays - 1e-9) * StepDays;
+            lastStateChange = from.Day;
+        }
         // The game never resets a tree's winter chill, and gives a wild tree a random head start of
         // up to twice what it needs (GenRandomVernalizedHours): after its first winter every
         // dormancy counts as chilled. A tree no one has seen for a year is in that settled state.
         double vernalizedHours = t.VernalizationHours + 1;
-        double lastStateChange = start;
-        double lastCheck = start;
+        double lastCheck = lastStateChange;
         int day = int.MinValue;
         float temp = 0f;
 
@@ -136,6 +162,21 @@ public static class LodFruitSeason
         }
         return state;
     }
+
+    /// <summary>
+    /// The root state a crown seen in a look starts from. Bare is taken as chilled: by the time a
+    /// tree stands bare its chill is nearly always complete (it starts with up to twice what it
+    /// needs and never loses it). Leaves are a tree at rest; the rest are themselves.
+    /// </summary>
+    public static EnumFruitTreeState RootStateOf(EnumFoliageState look) => look switch
+    {
+        EnumFoliageState.DormantNoLeaves => EnumFruitTreeState.DormantVernalized,
+        EnumFoliageState.Flowering => EnumFruitTreeState.Flowering,
+        EnumFoliageState.Fruiting => EnumFruitTreeState.Fruiting,
+        EnumFoliageState.Ripe => EnumFruitTreeState.Ripe,
+        EnumFoliageState.Dead => EnumFruitTreeState.Dead,
+        _ => EnumFruitTreeState.Empty,
+    };
 
     /// <summary>
     /// What the crown shows in a root state, as <c>BlockEntityFruitTreePart</c> maps it; a picked

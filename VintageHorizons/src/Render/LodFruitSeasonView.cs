@@ -25,6 +25,14 @@ namespace VintageHorizons;
 /// and spread over frames by <see cref="Work"/>. A section asks; until its place is ready it shows
 /// what was captured. One place per section, so a crown that moves or goes leaves no work behind
 /// (Sol, round 16).
+///
+/// A crown this client saw carries on from what it saw (0.5.4-dev.42, LodSeenDays): its state on
+/// the day of the sighting, run forward to now, and held unchanged for at least
+/// <see cref="SeenHoldDays"/> after it (owner, 2026-12-05: walking away from a tree must never
+/// change it; walking up to one may). Sightings are per vanilla chunk column, and a loaded column
+/// is seen for as long as it stays loaded, so the hold starts when the game lets it go (Sol, round
+/// 20). One never seen, from a cache older than the record, takes the season's estimate
+/// (decision A).
 /// </summary>
 internal sealed class LodFruitSeasonView
 {
@@ -37,6 +45,36 @@ internal sealed class LodFruitSeasonView
     /// <summary>Height bands, in blocks: one temperature series for every tree in one.</summary>
     public const int BandBlocks = 8;
 
+    /// <summary>
+    /// How long a crown keeps exactly its seen look after the sighting, in game days. The replay
+    /// uses a species' average timings and a real tree draws its own, so one could be due to move a
+    /// step before its real tree would; inside this hold none can, so walking away never changes a
+    /// tree. Past it, a change is the season moving on.
+    /// </summary>
+    public const double SeenHoldDays = 1.0;
+
+    /// <summary>
+    /// What one crown's season is worked out from: its species, and the state and day it was seen
+    /// in, or Plain and NaN for one never seen, which takes the season's estimate.
+    /// </summary>
+    readonly record struct Crown(string Species, EnumFoliageState Seen, double Day)
+    {
+        public bool Dated => !double.IsNaN(Day);
+    }
+
+    /// <summary>A section's living crowns, read once per content revision and sighting.</summary>
+    sealed class Crowns
+    {
+        public required int Identity;
+        public required long Revision;
+        public required int Y;
+        /// <summary>By slot (quadrant * 2 + seen) and variant.</summary>
+        public required Dictionary<(int Slot, string Variant), Crown> ByVariant;
+        /// <summary>The sightings the runs were tested against, by quadrant and variant.</summary>
+        public required Dictionary<(int Quadrant, string Variant), LodSeenDays.Sighting> Sightings;
+        public required HashSet<Crown> All;
+    }
+
     readonly RealClimate realClimate;
     readonly NoonTemperature noon;
     readonly Func<string, LodFruitSeason.Traits?> traitsOf;
@@ -44,6 +82,13 @@ internal sealed class LodFruitSeasonView
     readonly Func<int, bool> isFoliage;
     readonly Func<long, bool> isResident;
     readonly Action<long> remesh;
+    readonly SeenOf? seenOf;
+
+    /// <summary>
+    /// The day a look in a chunk column (section and quadrant) was seen, if it still stands in the
+    /// runs it was seen in (LodSeenDays.DayOf); NaN otherwise.
+    /// </summary>
+    public delegate LodSeenDays.Sighting? SeenOf(long key, int quadrant, string look);
 
     public bool Enabled { get; set; } = true;
 
@@ -64,9 +109,9 @@ internal sealed class LodFruitSeasonView
         public byte Temperature, Rainfall;
         public readonly Dictionary<int, float> Noon = new();
         public int FilledFrom = int.MaxValue, FilledThrough = int.MinValue;
-        public readonly Dictionary<string, EnumFoliageState> States = new(StringComparer.Ordinal);
+        public readonly Dictionary<Crown, EnumFoliageState> States = new();
         public long StatesTick = long.MinValue;
-        public readonly HashSet<string> Species = new(StringComparer.Ordinal);
+        public Crowns? Held;
         public bool Queued;
     }
 
@@ -79,7 +124,8 @@ internal sealed class LodFruitSeasonView
 
     /// <summary>Places whose climate is asked again per frame.</summary>
     public const int RechecksPerFrame = 8;
-    readonly Dictionary<long, (int Identity, long Revision, int Y, string[]? Species)> sectionCrowns = new();
+    readonly Dictionary<long, Crowns?> sectionCrowns = new();
+    readonly Dictionary<long, (int Identity, long Revision)> sectionsWithout = new();
 
     /// <summary>Sections whose crowns are remembered before the record starts again.</summary>
     const int MaxSectionsRemembered = 65536;
@@ -99,8 +145,10 @@ internal sealed class LodFruitSeasonView
 
     public LodFruitSeasonView(RealClimate realClimate, NoonTemperature noon,
         Func<string, LodFruitSeason.Traits?> traitsOf, Func<int, string, LodPaletteEntry> entryOf,
-        Func<int, bool> isFoliage, Func<long, bool> isResident, Action<long> remesh)
+        Func<int, bool> isFoliage, Func<long, bool> isResident, Action<long> remesh,
+        SeenOf? seenOf = null)
     {
+        this.seenOf = seenOf;
         this.realClimate = realClimate;
         this.noon = noon;
         this.traitsOf = traitsOf;
@@ -149,36 +197,81 @@ internal sealed class LodFruitSeasonView
         rechecks.Clear();
         recheckAt = 0;
         entries.Clear();
-        if (!keepSections) sectionCrowns.Clear();
+        sectionCrowns.Clear();
+        if (!keepSections) sectionsWithout.Clear();
         if (showed) Changed?.Invoke();
+    }
+
+    /// <summary>
+    /// A section's looks were seen again (LodSeenDays): its crowns are read afresh at the next
+    /// meshing, and a section whose season was showing is drawn again, so a tree just seen shows
+    /// what was seen.
+    /// </summary>
+    public void Restamped(long key)
+    {
+        sectionCrowns.Remove(key);
+        sectionsWithout.Remove(key);
+        if (places.TryGetValue(key, out Place? place) && place.States.Count > 0)
+        {
+            RemeshAll(place);
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>Whether a variant names a living fruit tree crown the season may move.</summary>
+    public static bool IsLivingCrown(string? variant)
+    {
+        if (variant == null) return false;
+        if (LodFruitTwigs.IsTwigs(variant)) return LodFruitTwigs.SpeciesOf(variant) != null;
+        return LodFruitTrees.AxisOf(variant) == '\0' && LodFruitTrees.TryParse(variant, out _, out EnumFoliageState state)
+            && state != EnumFoliageState.Dead;
     }
 
     /// <summary>
     /// The season's stand-in for each entry of a level-0 section about to be meshed, or null where
     /// none differs or nothing can be said yet. Owning thread: looks come from the atlas.
     /// </summary>
-    public Func<LodPaletteEntry, LodPaletteEntry?>? ResolverFor(long key, LodSection section, long contentRevision)
+    public ISeasonalLooks? ResolverFor(long key, LodSection section, long contentRevision)
     {
         if (!Enabled || LodWorld.KeyLevel(key) != 0) return null;
         Place? place = PlaceOf(key, section, contentRevision);
-        if (place == null) return null;
-        return entry => Effective(place, entry);
+        if (place?.Held == null) return null;
+        return new Looks(this, place, place.Held);
+    }
+
+    /// <summary>One section's looks for one copy (SectionSnapshot.Of).</summary>
+    sealed class Looks(LodFruitSeasonView view, Place place, Crowns crowns) : ISeasonalLooks
+    {
+        public int SlotOf(LodPaletteEntry entry, int column, ulong run) => SlotIn(crowns, entry, column, run);
+
+        public LodPaletteEntry? Resolve(LodPaletteEntry entry, int slot) => view.Effective(place, entry, slot);
+    }
+
+    static int SlotIn(Crowns crowns, LodPaletteEntry entry, int column, ulong run)
+    {
+        int quadrant = LodSeenDays.QuadrantOfColumn(column);
+        bool seen = entry.Variant != null && crowns.Sightings.TryGetValue((quadrant, entry.Variant), out var sighting)
+            && sighting.Holds(column, run);
+        return quadrant * 2 + (seen ? 1 : 0);
     }
 
     /// <summary>The flags an entry draws with now, for readers that take a section as it is (the fog's heights).</summary>
-    public byte FlagsOf(long key, LodSection section, long contentRevision, int pid)
+    public byte FlagsOf(long key, LodSection section, long contentRevision, int pid, int column, ulong run)
     {
         LodPaletteEntry entry = section.Palette[pid];
         if (!Enabled || LodWorld.KeyLevel(key) != 0 || entry.Variant == null) return entry.Flags;
         Place? place = PlaceOf(key, section, contentRevision);
-        return place != null && Effective(place, entry) is LodPaletteEntry season ? season.Flags : entry.Flags;
+        return place?.Held != null && Effective(place, entry, SlotIn(place.Held, entry, column, run)) is LodPaletteEntry season
+            ? season.Flags : entry.Flags;
     }
 
     /// <summary>What a captured crown entry shows in its place's season, or null to keep it.</summary>
-    LodPaletteEntry? Effective(Place place, LodPaletteEntry entry)
+    LodPaletteEntry? Effective(Place place, LodPaletteEntry entry, int slot)
     {
-        if (!TryCrown(entry, out string species, out EnumFoliageState captured, out int direction)) return null;
-        if (!place.States.TryGetValue(species, out EnumFoliageState season)) return null;
+        if (entry.Variant == null || place.Held == null
+            || !place.Held.ByVariant.TryGetValue((slot, entry.Variant), out Crown crown)
+            || !TryCrown(entry, out string species, out _, out int direction)) return null;
+        if (!place.States.TryGetValue(crown, out EnumFoliageState season)) return null;
         string variant = season == EnumFoliageState.DormantNoLeaves
             ? LodFruitTwigs.VariantOf(direction, species)
             : LodFruitTrees.VariantOf(species, season);
@@ -223,22 +316,30 @@ internal sealed class LodFruitSeasonView
     /// </summary>
     Place? PlaceOf(long key, LodSection section, long contentRevision)
     {
-        // What a section holds is read once per content revision of that section object: the fog
-        // asks for every run, and a cleared world starts its revisions again at zero. The palette
-        // first: most terrain holds no fruit tree, and its runs are never read (Sol, round 15).
+        // What a section holds is read once per content revision of that section object, and again
+        // after a sighting (Restamped): the fog asks for every run, and a cleared world starts its
+        // revisions again at zero. The palette first: most terrain holds no fruit tree, and its
+        // runs are never read (Sol, round 15).
         int identity = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(section);
-        if (!sectionCrowns.TryGetValue(key, out var crowns) || crowns.Revision != contentRevision
-            || crowns.Identity != identity)
+        if (sectionsWithout.TryGetValue(key, out var without) && without.Revision == contentRevision
+            && without.Identity == identity)
+            return null;
+        if (!sectionCrowns.TryGetValue(key, out Crowns? crowns) || crowns == null
+            || crowns.Revision != contentRevision || crowns.Identity != identity)
         {
             if (sectionCrowns.Count >= MaxSectionsRemembered) sectionCrowns.Clear();
-            string[]? held = SpeciesIn(section);
-            sectionCrowns[key] = crowns = (identity, contentRevision, held == null ? int.MaxValue : LowestCrown(section), held);
-        }
-        if (crowns.Species == null || crowns.Y == int.MaxValue)
-        {
-            // Its last crown is gone: so is its place, and whatever it was working on.
-            if (places.Remove(key, out Place? gone)) Withdraw(gone);
-            return null;
+            if (sectionsWithout.Count >= MaxSectionsRemembered) sectionsWithout.Clear();
+            crowns = Read(key, section, identity, contentRevision);
+            if (crowns == null)
+            {
+                sectionCrowns.Remove(key);
+                sectionsWithout[key] = (identity, contentRevision);
+                // Its last crown is gone: so is its place, and whatever it was working on.
+                if (places.Remove(key, out Place? gone)) Withdraw(gone);
+                return null;
+            }
+            sectionsWithout.Remove(key);
+            sectionCrowns[key] = crowns;
         }
         int band = Math.Max(0, crowns.Y) / BandBlocks;
         if (!places.TryGetValue(key, out Place? place) || place.Band != band)
@@ -252,14 +353,21 @@ internal sealed class LodFruitSeasonView
             rechecks.Add(place);
             Recheck(place);
         }
-        bool newSpecies = false;
-        foreach (string s in crowns.Species) newSpecies |= place.Species.Add(s);
-        if (newSpecies)
+        if (!ReferenceEquals(place.Held, crowns))
         {
-            // A species this place has not replayed yet: its section shows what was captured
-            // until the next turn of the work queue says what it should be.
-            place.StatesTick = long.MinValue;
-            Enqueue(place);
+            // Crowns read afresh: states for crowns no longer held go, and one not yet worked out
+            // shows what was captured until the work queue says what it should be.
+            place.Held = crowns;
+            bool newCrown = false;
+            foreach (Crown crown in crowns.All) newCrown |= !place.States.ContainsKey(crown);
+            List<Crown>? gone = null;
+            foreach (Crown crown in place.States.Keys) if (!crowns.All.Contains(crown)) (gone ??= new List<Crown>()).Add(crown);
+            if (gone != null) foreach (Crown crown in gone) place.States.Remove(crown);
+            if (newCrown)
+            {
+                place.StatesTick = long.MinValue;
+                Enqueue(place);
+            }
         }
         return place.Known ? place : null;
     }
@@ -327,28 +435,79 @@ internal sealed class LodFruitSeasonView
         return false;
     }
 
-    /// <summary>The species of the living crowns in a section, or null where it holds none.</summary>
-    string[]? SpeciesIn(LodSection section)
+    /// <summary>
+    /// A section's living crowns, each with what it was seen as and when (LodSeenDays), or null
+    /// where it holds none.
+    /// </summary>
+    Crowns? Read(long key, LodSection section, int identity, long revision)
     {
-        HashSet<string>? species = null;
-        foreach (LodPaletteEntry e in section.Palette)
-            if (TryCrown(e, out string s, out _, out _)) (species ??= new HashSet<string>(StringComparer.Ordinal)).Add(s);
-        return species?.ToArray();
-    }
-
-    int LowestCrown(LodSection section)
-    {
+        // The palette first: most terrain holds no fruit tree, and its runs are never read (Sol,
+        // rounds 15 and 21).
+        bool[]? crown = null;
+        for (int pid = 0; pid < section.Palette.Count; pid++)
+        {
+            if (!TryCrown(section.Palette[pid], out _, out _, out _)) continue;
+            crown ??= new bool[section.Palette.Count];
+            crown[pid] = true;
+        }
+        if (crown == null) return null;
+        // The sightings of each crown look, per quadrant, then each run's slot: a run this client
+        // saw in its column carries on from that sighting, any other takes the estimate.
+        var sightings = new Dictionary<(int, string), LodSeenDays.Sighting>();
+        if (seenOf != null)
+        {
+            for (int pid = 0; pid < crown.Length; pid++)
+            {
+                if (!crown[pid]) continue;
+                string variant = section.Palette[pid].Variant!;
+                for (int quadrant = 0; quadrant < 4; quadrant++)
+                    if (seenOf(key, quadrant, variant) is LodSeenDays.Sighting held && held.Runs.Length > 0)
+                        sightings[(quadrant, variant)] = held;
+            }
+        }
+        var probe = new Crowns
+        {
+            Identity = identity, Revision = revision, Y = 0,
+            ByVariant = new Dictionary<(int, string), Crown>(), Sightings = sightings, All = new HashSet<Crown>(),
+        };
         int lowest = int.MaxValue;
+        int[]? standsIn = null;
         for (int column = 0; column < LodSection.GridSize * LodSection.GridSize; column++)
         {
             foreach (ulong run in section.ColumnRuns(column))
             {
                 int pid = LodSection.RunPaletteId(run);
-                if ((uint)pid < (uint)section.Palette.Count && TryCrown(section.Palette[pid], out _, out _, out _))
-                    lowest = Math.Min(lowest, LodSection.RunYBottom(run));
+                if ((uint)pid >= (uint)crown.Length || !crown[pid]) continue;
+                lowest = Math.Min(lowest, LodSection.RunYBottom(run));
+                standsIn ??= new int[section.Palette.Count];
+                standsIn[pid] |= 1 << SlotIn(probe, section.Palette[pid], column, run);
             }
         }
-        return lowest;
+        if (standsIn == null) return null;
+        var byVariant = new Dictionary<(int, string), Crown>();
+        for (int pid = 0; pid < standsIn.Length; pid++)
+        {
+            if (standsIn[pid] == 0) continue;
+            LodPaletteEntry e = section.Palette[pid];
+            TryCrown(e, out string species, out EnumFoliageState seenAs, out _);
+            for (int slot = 0; slot < ISeasonalLooks.Slots; slot++)
+            {
+                if ((standsIn[pid] & (1 << slot)) == 0) continue;
+                byVariant[(slot, e.Variant!)] = (slot & 1) == 1
+                    && sightings.TryGetValue((slot >> 1, e.Variant!), out var held)
+                    ? new Crown(species, seenAs, held.Day)
+                    : new Crown(species, EnumFoliageState.Plain, double.NaN);
+            }
+        }
+        return new Crowns
+        {
+            Identity = identity,
+            Revision = revision,
+            Y = lowest,
+            ByVariant = byVariant,
+            Sightings = sightings,
+            All = new HashSet<Crown>(byVariant.Values),
+        };
     }
 
     void Enqueue(Place place)
@@ -450,14 +609,12 @@ internal sealed class LodFruitSeasonView
             place.StatesTick = tick;
             Replays++;
             bool changed = false;
-            foreach (string species in place.Species)
+            foreach (Crown crown in place.Held?.All ?? (IEnumerable<Crown>)Array.Empty<Crown>())
             {
-                if (traitsOf(species) is not LodFruitSeason.Traits traits) continue;
-                EnumFoliageState state = LodFruitSeason.FoliageOf(LodFruitSeason.Replay(traits,
-                    day => place.Noon.TryGetValue(day, out float t) ? t : 0f,
-                    totalDays, daysPerYear, hoursPerDay));
-                if (place.States.TryGetValue(species, out EnumFoliageState was) && was == state) continue;
-                place.States[species] = state;
+                if (traitsOf(crown.Species) is not LodFruitSeason.Traits traits) continue;
+                EnumFoliageState state = StateOf(crown, traits, place);
+                if (place.States.TryGetValue(crown, out EnumFoliageState was) && was == state) continue;
+                place.States[crown] = state;
                 changed = true;
             }
             if (changed)
@@ -466,6 +623,19 @@ internal sealed class LodFruitSeasonView
                 Changed?.Invoke();
             }
         }
+    }
+
+    /// <summary>
+    /// What a crown shows now: as seen within the hold after its sighting, carried on from the
+    /// sighting after that, and the season's estimate for one never seen.
+    /// </summary>
+    EnumFoliageState StateOf(Crown crown, LodFruitSeason.Traits traits, Place place)
+    {
+        if (crown.Dated && totalDays < crown.Day + SeenHoldDays && totalDays >= crown.Day) return crown.Seen;
+        LodFruitSeason.Seen? seen = crown.Dated ? new LodFruitSeason.Seen(crown.Seen, crown.Day) : null;
+        return LodFruitSeason.FoliageOf(LodFruitSeason.Replay(traits,
+            day => place.Noon.TryGetValue(day, out float t) ? t : 0f,
+            totalDays, daysPerYear, hoursPerDay, seen));
     }
 
     void RemeshAll(Place place)
