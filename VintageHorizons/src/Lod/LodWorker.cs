@@ -189,7 +189,7 @@ public class SectionSnapshot
             {
                 // Most sections hold none, so the array exists only where one does.
                 if (subBlock.Length == 0) subBlock = new ushort[s.Palette.Count];
-                subBlock[i] = subBlocks[s.Palette[i].BlockId];
+                subBlock[i] = FruitWoodBox(subBlocks[s.Palette[i].BlockId], s.Palette[i].Variant);
             }
             if (LodWetSlab.IsWet(s.Palette[i].Variant))
             {
@@ -269,6 +269,23 @@ public class SectionSnapshot
             PaletteSeeThroughInVanilla = seeThrough,
             PaletteWetWater = wetWater,
             PaletteSubBlock = subBlock,
+        };
+    }
+
+    /// <summary>
+    /// A fruit tree's wood takes the box its captured shape names (LodFruitTrees.AxisOf): a bar
+    /// along X or Z, or a pole wherever it stands. Without one it keeps the legacy pole, which the
+    /// mesher draws only from the ground up.
+    /// </summary>
+    internal static ushort FruitWoodBox(ushort packed, string? variant)
+    {
+        if (LodSubBlockProfiles.First(packed) != LodSubBlockProfiles.FruitPole) return packed;
+        return LodFruitTrees.AxisOf(variant) switch
+        {
+            'x' => LodSubBlockProfiles.Pack(LodSubBlockProfiles.FruitBarX),
+            'z' => LodSubBlockProfiles.Pack(LodSubBlockProfiles.FruitBarZ),
+            'y' => LodSubBlockProfiles.Pack(LodSubBlockProfiles.FruitStem),
+            _ => packed,
         };
     }
 

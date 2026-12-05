@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Vintagestory.API.Common;
 using Vintagestory.API.Config;
+using Vintagestory.API.MathTools;
 using Vintagestory.GameContent;
 
 namespace VintageHorizons;
@@ -51,6 +52,57 @@ public static class LodFruitTrees
     public static string WoodVariantOf(string treeType, EnumFoliageState state) =>
         VariantOf(treeType, state == EnumFoliageState.Dead ? EnumFoliageState.Dead : EnumFoliageState.Plain);
 
+    static readonly ConcurrentDictionary<(string, char), string> WoodShapes = new();
+
+    /// <summary>
+    /// A trunk's or branch's variant with the way the game draws it (0.5.4-dev.37): "cherry:plain:x"
+    /// for a sideways branch growing along X, ":z" along Z, ":y" for a stem or an upright branch
+    /// (<see cref="WoodAxisOf"/>). The look is the same for every axis (<see cref="LookKey"/>); the
+    /// axis picks the box level 0 draws (LodSubBlockProfiles.FruitBarX). Before it, every branch off
+    /// the ground drew as a whole cube, which with the crown gone in winter stood as a chunky knot
+    /// either side of the trunk where vanilla shows thin bars (owner's shots, 2026-12-04 19:18).
+    /// </summary>
+    public static string WoodVariantOf(string treeType, EnumFoliageState state, char axis) =>
+        axis is not ('x' or 'y' or 'z')
+            ? WoodVariantOf(treeType, state)
+            : WoodShapes.GetOrAdd((WoodVariantOf(treeType, state), axis), key => key.Item1 + ":" + key.Item2);
+
+    /// <summary>
+    /// The axis the game draws a fruit tree part along, or '\0' where it is not one of its bars or
+    /// poles: a cutting, or a part whose shape vanilla would not pick (BlockEntityFruitTreeBranch
+    /// .GenMeshes: "stem", "branch-ud", "branch-n|e|s|w").
+    /// </summary>
+    public static char WoodAxisOf(EnumTreePartType partType, BlockFacing? growthDir) => partType switch
+    {
+        EnumTreePartType.Stem => 'y',
+        EnumTreePartType.Branch when growthDir != null => growthDir.Axis switch
+        {
+            EnumAxis.X => 'x',
+            EnumAxis.Z => 'z',
+            _ => 'y',
+        },
+        _ => '\0',
+    };
+
+    /// <summary>
+    /// The axis a wood variant carries (<see cref="WoodVariantOf(string, EnumFoliageState, char)"/>),
+    /// or '\0'. Only a fruit tree's wood variant, "species:plain|dead:x|y|z", has one: a wet slab's
+    /// "wet:domain:x" names a liquid, whose code may end the same way, even "wet:plain:x" (Sol, review of dev.37).
+    /// </summary>
+    public static char AxisOf(string? variant)
+    {
+        if (variant is not { Length: > 2 } || variant[^2] != ':' || variant[^1] is not ('x' or 'y' or 'z')
+            || LodWetSlab.IsWet(variant)) return '\0';
+        int stateColon = variant.LastIndexOf(':', variant.Length - 3);
+        if (stateColon <= 0 || variant.IndexOf(':') != stateColon) return '\0';
+        ReadOnlySpan<char> state = variant.AsSpan(stateColon + 1, variant.Length - 3 - stateColon);
+        return state.SequenceEqual("plain") || state.SequenceEqual("dead") ? variant[^1] : '\0';
+    }
+
+    /// <summary>A variant without its axis: what its look is keyed and resolved by.</summary>
+    public static string LookKey(string variant) =>
+        AxisOf(variant) == '\0' ? variant : variant.Substring(0, variant.Length - 2);
+
     /// <summary>
     /// Whether a crown in this state is recorded as nothing. The game draws a bare or dead tree's
     /// foliage block as a few twigs, a quarter to a third of the block (sticks1-3.png), and the
@@ -95,6 +147,7 @@ public static class LodFruitTrees
     {
         treeType = "";
         state = EnumFoliageState.Plain;
+        variant = LookKey(variant);
         int colon = variant.LastIndexOf(':');
         if (colon <= 0) return false;
         treeType = variant.Substring(0, colon);
@@ -141,7 +194,10 @@ public static class LodFruitTrees
                 {
                     variant = ShowsNoCrown(part.FoliageState) ? null : VariantOf(part.TreeType, part.FoliageState);
                 }
-                else if (part is BlockEntityFruitTreeBranch) variant = WoodVariantOf(part.TreeType, part.FoliageState);
+                else if (part is BlockEntityFruitTreeBranch)
+                {
+                    variant = WoodVariantOf(part.TreeType, part.FoliageState, WoodAxisOf(part.PartType, part.GrowthDir));
+                }
                 else continue;
 
                 int lx = part.Pos.X - baseX;

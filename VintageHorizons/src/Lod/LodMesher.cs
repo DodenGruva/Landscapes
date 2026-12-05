@@ -486,6 +486,11 @@ public static class LodMesher
                     {
                         CollectSubBlock(job, self, cave, hf, vf, opaqueTopColumns, runs, r, cx, cz, half,
                             surfaceHalfOnly, cutoutsCover, waterSurface, seamFaces, r == snowSurfaceRun);
+                        if (LodSubBlockProfiles.First(self.SubBlock(pid)) == LodSubBlockProfiles.FruitStem)
+                        {
+                            CollectFruitJoins(job, self, cave, hf, vf, opaqueTopColumns, runs, r, cx, cz, half,
+                                surfaceHalfOnly, cutoutsCover, waterSurface, seamFaces);
+                        }
                         continue;
                     }
 
@@ -1785,10 +1790,52 @@ public static class LodMesher
         {
             if (TopHalf(s, runs, r + 1, half, surfaceHalfOnly, cave, cx, cz) != BottomHalf(runs[r])) return false;
             ulong below = runs[r + 1];
-            if (LodSubBlockProfiles.First(s.SubBlock(LodSection.RunPaletteId(below))) != LodSubBlockProfiles.FruitPole)
+            if (!LodSubBlockProfiles.IsFruitWood(LodSubBlockProfiles.First(s.SubBlock(LodSection.RunPaletteId(below)))))
                 return CoversWall(s, below, solidCoverOnly: true, cutoutsCover: true);
         }
         return false;
+    }
+
+    /// <summary>
+    /// The stubs the game draws on a fruit tree's pole toward the branches growing out of it
+    /// (LodSubBlockProfiles.FruitJoinWest): cell by cell, wherever the neighbour at the same height
+    /// is a bar along the way to this pole. Vanilla reads the pole's SideGrowth; a bar beside a pole
+    /// is the same thing, since a branch grows straight out of the block it starts at.
+    /// </summary>
+    static void CollectFruitJoins(MeshJob job, SectionSnapshot self, LodCaveCull.Prepared cave,
+        List<HFace> hf, List<VFace> vf, Span<ulong> opaqueTopColumns, Span<ulong> runs, int r,
+        int cx, int cz, bool half, bool surfaceHalfOnly, bool cutoutsCover, int waterSurface, bool seamFaces)
+    {
+        ulong run = runs[r];
+        (SectionSnapshot? snap, int col) west = NeighborColumn(job, self, cx - 1, cz);
+        (SectionSnapshot? snap, int col) east = NeighborColumn(job, self, cx + 1, cz);
+        (SectionSnapshot? snap, int col) north = NeighborColumn(job, self, cx, cz - 1);
+        (SectionSnapshot? snap, int col) south = NeighborColumn(job, self, cx, cz + 1);
+        for (int y = LodSection.RunYBottom(run); y < LodSection.RunYTop(run); y++)
+        {
+            if (cave.Fills(cx, cz, y)) continue;
+            for (int dir = 0; dir < 4; dir++)
+            {
+                var (snap, col) = dir switch { 0 => west, 1 => east, 2 => north, _ => south };
+                int bar = dir < 2 ? LodSubBlockProfiles.FruitBarX : LodSubBlockProfiles.FruitBarZ;
+                if (FruitBoxAt(snap, col, y) != bar) continue;
+                CollectBox(job, self, cave, hf, vf, opaqueTopColumns, runs, r, cx, cz,
+                    LodSubBlockProfiles.FruitJoinWest + dir, y + 1, y,
+                    half, surfaceHalfOnly, cutoutsCover, waterSurface, seamFaces, snowSurface: false);
+            }
+        }
+    }
+
+    /// <summary>The first box of whatever stands in a column at height y, or 0.</summary>
+    static int FruitBoxAt(SectionSnapshot? s, int col, int y)
+    {
+        if (s == null || col < 0 || !s.Captured[col]) return 0;
+        foreach (ulong run in s.ColumnRuns(col))
+        {
+            if (LodSection.RunYTop(run) <= y || LodSection.RunYBottom(run) > y) continue;
+            return LodSubBlockProfiles.First(s.SubBlock(LodSection.RunPaletteId(run)));
+        }
+        return 0;
     }
 
     /// <summary>

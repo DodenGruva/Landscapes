@@ -8,7 +8,7 @@
 //
 // The table is LodSubBlockProfiles, in sixteenths of a block; a check compares the two entry by
 // entry. Numbers are only ever appended.
-const int VH_SUBBLOCK_COUNT = 40;
+const int VH_SUBBLOCK_COUNT = 47;
 // The box, min X Y Z then max X Y Z in five bits each. A switch, not an indexed constant array:
 // AMD's compiler copies a constant array indexed by a per-vertex value into scratch memory for
 // every vertex, whether or not the face is a sub-block, and that made every packed pass about ten
@@ -57,6 +57,13 @@ uint vhSubBlockBox(uint profile)
         case 37u: return 554172424u; // min 8 0 0, max 16 16 16
         case 38u: return 285736960u; // min 0 0 0, max 16 16 8
         case 39u: return 554180608u; // min 0 0 8, max 16 16 16
+        case 40u: return 344463488u; // min 0 4 6, max 16 8 10
+        case 41u: return 545587334u; // min 6 4 0, max 10 8 16
+        case 42u: return 386241541u; // min 5 0 5, max 11 16 11
+        case 43u: return 344103040u; // min 0 4 6, max 5 8 10
+        case 44u: return 344463499u; // min 11 4 6, max 16 8 10
+        case 45u: return 176488582u; // min 6 4 0, max 10 8 5
+        case 46u: return 545598598u; // min 6 4 11, max 10 8 16
         default: return 0u;
     }
 }

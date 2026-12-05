@@ -20,10 +20,10 @@ public sealed class MipJob
     public ushort[]? BlockLight;
 
     /// <summary>
-    /// Each child palette entry's liquid entry where it is a wet slab (<see cref="LodWetSlab.WetToWater"/>),
-    /// resolved where the job was made; null with none.
+    /// The child palette entry each entry votes as in the coarse vote (<see cref="LodMip.VoteAs"/>),
+    /// or -1 for itself; resolved where the job was made; null with none.
     /// </summary>
-    public int[]? WetToWater;
+    public int[]? VoteAs;
 }
 
 /// <summary>
@@ -89,8 +89,56 @@ public static class LodMip
             SnowCoveredBits = (ulong[])child.SnowCoveredBits.Clone(),
             Palette = child.Palette.ToArray(),
             BlockLight = child.BlockLight,
-            WetToWater = LodWetSlab.WetToWater(child.Palette, wetLiquids),
+            VoteAs = VoteAs(child.Palette, wetLiquids),
         };
+    }
+
+    /// <summary>
+    /// Which entry each child palette entry votes as when four columns merge into one, -1 for
+    /// itself; null when every entry votes as itself. A wet slab votes as its water
+    /// (<see cref="LodWetSlab.WetToWater"/>). A fruit tree's wood votes as the first entry of its
+    /// block with the same look (LodFruitTrees.LookKey): since 0.5.4-dev.37 its variant carries the
+    /// axis the game draws it along, which only level 0 uses, and one tree's wood split by axis
+    /// could lose a cell it holds three columns of to the one stone beside it (Sol, review of
+    /// dev.37). The parent takes the variant without the axis (ApplyToParent).
+    /// </summary>
+    public static int[]? VoteAs(IReadOnlyList<LodPaletteEntry> palette, IReadOnlyDictionary<string, int>? wetLiquids)
+    {
+        int[]? map = LodWetSlab.WetToWater(palette, wetLiquids);
+
+        // One tree's wood is one look however it is split: by axis, and against wood captured before
+        // axes, which carries the look alone. Each look votes as one entry, chosen the same whatever
+        // order the palette was filled in: its axis-free entry where it has one, else its first
+        // (Sol, review of dev.37).
+        Dictionary<(int, string), int>? looks = null;
+        for (int i = 0; i < palette.Count; i++)
+        {
+            if (LodFruitTrees.AxisOf(palette[i].Variant) == '\0') continue;
+            var key = (palette[i].BlockId, LodFruitTrees.LookKey(palette[i].Variant!));
+            looks ??= new Dictionary<(int, string), int>();
+            if (!looks.ContainsKey(key)) looks[key] = i;
+        }
+        if (looks == null) return map;
+        for (int i = 0; i < palette.Count; i++)
+        {
+            if (palette[i].Variant is not { } plain || LodFruitTrees.AxisOf(plain) != '\0') continue;
+            var key = (palette[i].BlockId, plain);
+            if (looks.TryGetValue(key, out int first) && LodFruitTrees.AxisOf(palette[first].Variant) != '\0')
+                looks[key] = i;
+        }
+        for (int i = 0; i < palette.Count; i++)
+        {
+            if (palette[i].Variant is not { } variant || (map != null && map[i] >= 0)) continue;
+            if (!looks.TryGetValue((palette[i].BlockId, LodFruitTrees.LookKey(variant)), out int voter) || voter == i)
+                continue;
+            if (map == null)
+            {
+                map = new int[palette.Count];
+                Array.Fill(map, -1);
+            }
+            map[i] = voter;
+        }
+        return map;
     }
 
     /// <summary>
@@ -119,7 +167,7 @@ public static class LodMip
         // level 0 draws half blocks; a parent that took the slab whole would stand the shore
         // ring as dry ground at the water's height. It votes as its water instead, the way the
         // cache held it before 0.5.4-dev.26 (LodWetSlab).
-        int[]? wetToWater = job.WetToWater;
+        int[]? wetToWater = job.VoteAs;
 
         for (int pz = 0; pz < half; pz++)
         {
@@ -258,8 +306,10 @@ public static class LodMip
                 if (ppid < 0)
                 {
                     LodPaletteEntry e = result.ChildPalette[cpid];
+                    // A fruit tree's wood keeps its look and loses its axis (VoteAs).
+                    string? variant = LodFruitTrees.AxisOf(e.Variant) == '\0' ? e.Variant : LodFruitTrees.LookKey(e.Variant!);
                     ppid = parent.FindOrAddPaletteEntry(
-                        e.BlockId, e.Color, e.Flags, e.TintSlot, e.TextureSlot, e.Variant);
+                        e.BlockId, e.Color, e.Flags, e.TintSlot, e.TextureSlot, variant);
                     paletteMap[cpid] = ppid;
                     // A wet slab only reaches a parent when its liquid was unknown; its liquid
                     // still travels with it (LodWetSlab).

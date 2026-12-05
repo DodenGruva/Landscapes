@@ -72,6 +72,30 @@ internal static class LodSubBlockProfiles
     public const int SlabNorth = 38;
     public const int SlabSouth = 39;
 
+    /// <summary>
+    /// A fruit tree's wood by the shape the game gives it (0.5.4-dev.37, LodFruitTrees.WoodAxisOf):
+    /// a sideways branch is <c>branch-hor</c>'s 4/16 bar along the way it grows, at 4..8 sixteenths
+    /// up its cell; a stem or an upright branch is <c>branch-ver</c>'s 6/16 pole, wherever it stands.
+    /// <see cref="FruitPole"/> stays for wood captured before its shape was known, which is a pole
+    /// only from the ground up.
+    /// </summary>
+    public const int FruitBarX = 40;
+    public const int FruitBarZ = 41;
+    public const int FruitStem = 42;
+
+    /// <summary>
+    /// The stub the game draws on a pole toward a branch growing out of it (<c>branch-ver</c>'s
+    /// branch-w/e/n/s at its rotations): from the pole's side to the cell's edge, at the bar's
+    /// height, so a bar meets the pole instead of stopping 5/16 short of it (Sol).
+    /// </summary>
+    public const int FruitJoinWest = 43;
+    public const int FruitJoinEast = 44;
+    public const int FruitJoinNorth = 45;
+    public const int FruitJoinSouth = 46;
+
+    /// <summary>Any box a fruit tree's wood is drawn with, the legacy pole included.</summary>
+    public static bool IsFruitWood(int id) => id == FruitPole || id is >= FruitBarX and <= FruitJoinSouth;
+
     /// <summary>The first half-top palisade box: each is its full-height twin plus this.</summary>
     public const int HalfTopOffset = StripWestHalfTop - StripWest;
 
@@ -120,6 +144,13 @@ internal static class LodSubBlockProfiles
         new(8, 0, 0, 16, 16, 16),       // 37 ... east side
         new(0, 0, 0, 16, 16, 8),        // 38 ... north side
         new(0, 0, 8, 16, 16, 16),       // 39 ... south side
+        new(0, 4, 6, 16, 8, 10),        // 40 fruit tree branch along X, branch-hor's 4/16 bar
+        new(6, 4, 0, 10, 8, 16),        // 41 ... along Z
+        new(5, 0, 5, 11, 16, 11),       // 42 fruit tree stem or upright branch, wherever it stands
+        new(0, 4, 6, 5, 8, 10),         // 43 the pole's stub toward a branch to the west
+        new(11, 4, 6, 16, 8, 10),       // 44 ... east
+        new(6, 4, 0, 10, 8, 5),         // 45 ... north
+        new(6, 4, 11, 10, 8, 16),       // 46 ... south
     };
 
     public static int Count => boxes.Length;

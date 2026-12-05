@@ -18,6 +18,7 @@ public static class MipChecks
         MajorityOccupancy(c);
         RunMerging(c);
         PaletteRemap(c);
+        FruitWoodVotesAsOneTree(c);
         WorkerBoundary(c);
         SnowStateProvenance(c);
         FinestResidentSnowStateWins(c);
@@ -187,6 +188,78 @@ public static class MipChecks
         c.Eq(LodPaletteEntry.FlagWater, parent.Palette[pid].Flags, "flags survive the remap");
         c.Eq((byte)7, parent.Palette[pid].TintSlot, "tint slot survives the remap");
         c.Eq(999, parent.Palette[0].BlockId, "the parent's existing palette entry is undisturbed");
+    }
+
+    /// <summary>
+    /// A fruit tree's wood carries the axis the game draws it along (0.5.4-dev.37), which only
+    /// level 0 uses: three columns of one tree's wood beside one of stone are still wood at the
+    /// parent, and the parent's entry has no axis (Sol, review of dev.37).
+    /// </summary>
+    static void FruitWoodVotesAsOneTree(Check c)
+    {
+        var child = new LodSection();
+        int stone = child.FindOrAddPaletteEntry(blockId: 1, color: 0x00808080, flags: 0);
+        int pole = child.FindOrAddPaletteEntry(blockId: 50, color: 0x00402010, flags: 0, variant: "cherry:plain:y");
+        int bar = child.FindOrAddPaletteEntry(blockId: 50, color: 0x00402010, flags: 0, variant: "cherry:plain:x");
+        int[] order = { pole, bar, stone, bar };
+        int[] cols = { LodSection.ColumnIndex(0, 0), LodSection.ColumnIndex(1, 0), LodSection.ColumnIndex(0, 1), LodSection.ColumnIndex(1, 1) };
+        for (int i = 0; i < 4; i++)
+            child.SetColumn(cols[i], new[] { LodSection.PackRun(order[i], 11, 10), LodSection.PackRun(stone, 10, 0) });
+
+        var parent = new LodSection();
+        LodMip.DownsampleIntoParent(child, parent, 0, 0);
+        ulong top = parent.ColumnRuns(LodSection.ColumnIndex(0, 0)).ToArray()[0];
+        LodPaletteEntry won = parent.Palette[LodSection.RunPaletteId(top)];
+        c.True(LodSection.RunYTop(top) == 11 && won.BlockId == 50,
+            "three columns of one tree's wood, split by axis, outvote one of stone");
+        c.Eq("cherry:plain", won.Variant, "the parent keeps the wood's look without its axis");
+        c.False(parent.Palette.Any(e => e.Variant != null && LodFruitTrees.AxisOf(e.Variant) != '\0'),
+            "no axis reaches a coarse level");
+
+        // Wood captured before axes beside wood captured after: one look, whichever entered the
+        // palette first (Sol, round 7).
+        foreach (bool axisFirst in new[] { true, false })
+        {
+            var mixed = new LodSection();
+            int rock = mixed.FindOrAddPaletteEntry(blockId: 1, color: 0x00808080, flags: 0);
+            int a = mixed.FindOrAddPaletteEntry(blockId: 50, color: 0x00402010, flags: 0,
+                variant: axisFirst ? "cherry:plain:y" : "cherry:plain");
+            int b = mixed.FindOrAddPaletteEntry(blockId: 50, color: 0x00402010, flags: 0,
+                variant: axisFirst ? "cherry:plain" : "cherry:plain:y");
+            int withAxis = axisFirst ? a : b, without = axisFirst ? b : a;
+            int[] cells = { withAxis, without, rock, without };
+            for (int i = 0; i < 4; i++)
+                mixed.SetColumn(cols[i], new[] { LodSection.PackRun(cells[i], 11, 10), LodSection.PackRun(rock, 10, 0) });
+            var mixedParent = new LodSection();
+            LodMip.DownsampleIntoParent(mixed, mixedParent, 0, 0);
+            ulong mixedTop = mixedParent.ColumnRuns(LodSection.ColumnIndex(0, 0)).ToArray()[0];
+            LodPaletteEntry mixedWon = mixedParent.Palette[LodSection.RunPaletteId(mixedTop)];
+            c.True(LodSection.RunYTop(mixedTop) == 11 && mixedWon.BlockId == 50 && mixedWon.Variant == "cherry:plain",
+                $"wood with and without an axis votes as one tree ({(axisFirst ? "axis" : "no axis")} entered first)");
+        }
+
+        // A wet slab's liquid code may end like an axis; it is no fruit wood and keeps its own vote.
+        var wet = new List<LodPaletteEntry>
+        {
+            new() { BlockId = 60, Variant = "wet:example:x" },
+            new() { BlockId = 60, Variant = "wet:example:z" },
+        };
+        int[]? wetVotes = LodMip.VoteAs(wet, null);
+        c.True(wetVotes == null || wetVotes.All(v => v < 0), "two wet slabs whose liquids end in :x and :z vote apart");
+
+        // Even a liquid whose domain is "plain", which reads like a living tree's wood (Sol, round 8):
+        // the parent keeps the slab's whole variant.
+        var plainWet = new LodSection();
+        int ground = plainWet.FindOrAddPaletteEntry(blockId: 1, color: 0x00808080, flags: 0);
+        plainWet.FindOrAddPaletteEntry(blockId: 60, color: 0x00606060, flags: 0, variant: "wet:plain:x");
+        int slab = plainWet.FindOrAddPaletteEntry(blockId: 60, color: 0x00606060, flags: 0, variant: "wet:plain:z");
+        foreach (int col in cols)
+            plainWet.SetColumn(col, new[] { LodSection.PackRun(slab, 11, 10), LodSection.PackRun(ground, 10, 0) });
+        var plainWetParent = new LodSection();
+        LodMip.DownsampleIntoParent(plainWet, plainWetParent, 0, 0);
+        ulong slabTop = plainWetParent.ColumnRuns(LodSection.ColumnIndex(0, 0)).ToArray()[0];
+        c.Eq("wet:plain:z", plainWetParent.Palette[LodSection.RunPaletteId(slabTop)].Variant,
+            "a wet slab whose liquid's domain is plain keeps its liquid at the parent");
     }
 
     static void WorkerBoundary(Check c)

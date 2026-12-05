@@ -1816,7 +1816,8 @@ public partial class VintageHorizonsModSystem : ModSystem
     /// </summary>
     (byte TintSlot, int Color, ushort TextureSlot) FruitWoodLook(Block wood, string? variant)
     {
-        string key = fruitTreeColors && variant != null ? variant : "";
+        // The axis a branch carries (LodFruitTrees.WoodVariantOf) changes its box, not its bark.
+        string key = fruitTreeColors && variant != null ? LodFruitTrees.LookKey(variant) : "";
         if (fruitWoodLooks.TryGetValue((wood.BlockId, key), out var known)) return known;
         var look = ReadFruitWoodLook(wood, key);
         fruitWoodLooks[(wood.BlockId, key)] = look;

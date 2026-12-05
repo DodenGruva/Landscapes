@@ -762,6 +762,38 @@ public static class PlantDetailChecks
                 && deadType == "pear" && deadState == EnumFoliageState.Dead,
             "and a dead one says so");
 
+        // Its axis (0.5.4-dev.37) picks the box level 0 draws; the look is the same without it.
+        string barX = LodFruitTrees.WoodVariantOf("cherry", EnumFoliageState.Ripe, 'x');
+        c.Eq("cherry:plain:x", barX, "a branch growing along X names its axis after its species and state");
+        c.True(ReferenceEquals(barX, LodFruitTrees.WoodVariantOf("cherry", EnumFoliageState.Plain, 'x')),
+            "one string for every block of that branch");
+        c.True(ReferenceEquals(LodFruitTrees.WoodVariantOf("cherry", EnumFoliageState.Plain, '\0'),
+                LodFruitTrees.WoodVariantOf("cherry", EnumFoliageState.Plain)),
+            "a part with no axis keeps the variant it always had");
+        c.True(LodFruitTrees.AxisOf(barX) == 'x' && LodFruitTrees.AxisOf("cherry:plain") == '\0'
+                && LodFruitTrees.AxisOf(null) == '\0' && LodFruitTrees.AxisOf("cherry:flowering") == '\0',
+            "the axis reads back, and a variant without one has none");
+        c.True(LodFruitTrees.AxisOf("wet:example:x") == '\0' && LodFruitTrees.AxisOf("wet:plain:x") == '\0'
+                && LodFruitTrees.AxisOf("cherry:ripe:x") == '\0'
+                && LodFruitTrees.AxisOf("a:b:plain:x") == '\0' && LodFruitTrees.AxisOf("pear:dead:z") == 'z',
+            "only a fruit tree's wood variant carries an axis: a liquid code ending in :x is no axis");
+        c.True(LodFruitTrees.LookKey(barX) == "cherry:plain"
+                && LodFruitTrees.LookKey("cherry:dead:z") == "cherry:dead"
+                && LodFruitTrees.LookKey("cherry:ripe") == "cherry:ripe",
+            "the look is keyed without the axis");
+        c.True(LodFruitTrees.TryParse("pear:dead:y", out string axisType, out EnumFoliageState axisState)
+                && axisType == "pear" && axisState == EnumFoliageState.Dead,
+            "a variant with an axis still reads as its species and state");
+        c.True(LodFruitTrees.WoodAxisOf(EnumTreePartType.Stem, BlockFacing.UP) == 'y'
+                && LodFruitTrees.WoodAxisOf(EnumTreePartType.Branch, BlockFacing.UP) == 'y'
+                && LodFruitTrees.WoodAxisOf(EnumTreePartType.Branch, BlockFacing.EAST) == 'x'
+                && LodFruitTrees.WoodAxisOf(EnumTreePartType.Branch, BlockFacing.WEST) == 'x'
+                && LodFruitTrees.WoodAxisOf(EnumTreePartType.Branch, BlockFacing.NORTH) == 'z'
+                && LodFruitTrees.WoodAxisOf(EnumTreePartType.Branch, BlockFacing.SOUTH) == 'z'
+                && LodFruitTrees.WoodAxisOf(EnumTreePartType.Cutting, BlockFacing.UP) == '\0'
+                && LodFruitTrees.WoodAxisOf(EnumTreePartType.Leaves, BlockFacing.UP) == '\0',
+            "the axis is vanilla's shape: a stem or upright branch a pole, a sideways branch along its growth");
+
         // Vanilla 1.22.7's twelve bark.png means: the unknown trunk's colour is their plain mean.
         (float, float, float)[] barks =
         {
@@ -788,8 +820,9 @@ public static class PlantDetailChecks
 
         string trees = Source("Lod", "LodFruitTrees.cs");
         c.True(trees.Contains("entity is not BlockEntityFruitTreePart part", StringComparison.Ordinal)
-                && trees.Contains("part is BlockEntityFruitTreeBranch) variant = WoodVariantOf(", StringComparison.Ordinal),
-            "capture records a species on the wood as well as the leaves");
+                && trees.Contains("variant = WoodVariantOf(part.TreeType, part.FoliageState, WoodAxisOf(part.PartType, part.GrowthDir));",
+                    StringComparison.Ordinal),
+            "capture records a species on the wood as well as the leaves, and the axis the game draws it along");
     }
 
     /// <summary>

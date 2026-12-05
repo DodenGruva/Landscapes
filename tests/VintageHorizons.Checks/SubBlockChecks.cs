@@ -16,7 +16,7 @@ public static class SubBlockChecks
     const int RockId = 1, FruitId = 2, BoulderId = 3, StripNId = 4, StripWId = 5, CornerId = 6,
         UpperId = 7, SideWId = 8, HalfId = 9, WaterId = 10, BranchId = 11, HalfTopNId = 12;
     const int Rock = 0, Fruit = 1, Boulder = 2, StripN = 3, StripW = 4, Corner = 5, Upper = 6, SideW = 7,
-        Half = 8, Water = 9, Branch = 10, HalfTopN = 11;
+        Half = 8, Water = 9, Branch = 10, HalfTopN = 11, BarX = 12, BarZ = 13, Stem = 14, OldWood = 15;
 
     static readonly ushort[] Table = BuildTable();
 
@@ -50,6 +50,7 @@ public static class SubBlockChecks
         CaveFilledCell(c);
         CaveFillBesideAWall(c);
         StemAndBranch(c);
+        FruitBranchBars(c);
         HalfTopWall(c);
         PalisadeAcrossAYPlane(c);
         ChiselledSlab(c);
@@ -196,6 +197,11 @@ public static class SubBlockChecks
         s.FindOrAddPaletteEntry(blockId: WaterId, color: 0x00804020, flags: LodPaletteEntry.FlagWater);
         s.FindOrAddPaletteEntry(blockId: BranchId, color: 0x00402011, flags: 0);
         s.FindOrAddPaletteEntry(blockId: HalfTopNId, color: 0x00604023, flags: 0);
+        // A fruit tree's wood as 0.5.4-dev.37 captures it, with the axis the game draws it along.
+        s.FindOrAddPaletteEntry(blockId: BranchId, color: 0x00402012, flags: 0, variant: "cherry:plain:x");
+        s.FindOrAddPaletteEntry(blockId: BranchId, color: 0x00402012, flags: 0, variant: "cherry:plain:z");
+        s.FindOrAddPaletteEntry(blockId: BranchId, color: 0x00402012, flags: 0, variant: "cherry:plain:y");
+        s.FindOrAddPaletteEntry(blockId: BranchId, color: 0x00402012, flags: 0, variant: "cherry:plain");
         foreach (var (x, z, runs) in columns) s.SetColumn(LodSection.ColumnIndex(x, z), runs);
         return s;
     }
@@ -433,6 +439,60 @@ public static class SubBlockChecks
             c.True(In(q, 10, 10).Any(x => x.Profile == LodSubBlockProfiles.FruitPole && x.Face == LodPackedFace.Top && Near(x.Y0, 107)),
                 "the branch block above the stem keeps the slim top" + mode);
         }
+    }
+
+    /// <summary>
+    /// A fruit tree's wood by its captured axis (0.5.4-dev.37): sideways branches are the game's
+    /// 4/16 bars, a stem is the pole wherever it stands, and the pole grows a stub toward each bar
+    /// beside it, as vanilla's branch-ver does.
+    /// </summary>
+    static void FruitBranchBars(Check c)
+    {
+        c.Eq(LodSubBlockProfiles.Pack(LodSubBlockProfiles.FruitBarX),
+            SectionSnapshot.FruitWoodBox(LodSubBlockProfiles.Pack(LodSubBlockProfiles.FruitPole), "cherry:plain:x"),
+            "wood growing along X is the bar along X");
+        c.Eq(LodSubBlockProfiles.Pack(LodSubBlockProfiles.FruitPole),
+            SectionSnapshot.FruitWoodBox(LodSubBlockProfiles.Pack(LodSubBlockProfiles.FruitPole), "cherry:plain"),
+            "wood captured before its axis keeps the legacy pole");
+        c.Eq(LodSubBlockProfiles.Pack(LodSubBlockProfiles.Boulder),
+            SectionSnapshot.FruitWoodBox(LodSubBlockProfiles.Pack(LodSubBlockProfiles.Boulder), "cherry:plain:x"),
+            "an axis on anything but fruit wood changes nothing");
+
+        // A stem 100..104 on the ground; at 103 a branch two blocks east, at 102 one block south;
+        // a stem standing on a branch, off the ground, at (20, 20).
+        LodSection s = Fixture(
+            (10, 10, On(Stem, 104)),
+            (11, 10, new[] { LodSection.PackRun(BarX, 104, 103), LodSection.PackRun(Rock, 100, 0) }),
+            (12, 10, new[] { LodSection.PackRun(BarX, 104, 103), LodSection.PackRun(Rock, 100, 0) }),
+            (10, 11, new[] { LodSection.PackRun(BarZ, 103, 102), LodSection.PackRun(Rock, 100, 0) }),
+            (20, 20, new[] { LodSection.PackRun(Stem, 112, 110), LodSection.PackRun(Rock, 100, 0) }),
+            (24, 24, new[] { LodSection.PackRun(OldWood, 106, 105), LodSection.PackRun(Rock, 100, 0) }));
+        List<Quad> q = Quads(Mesh(s));
+
+        c.False(In(q, 11, 10, 13).Any(x => x.Profile == 0 && x.Y1 > 100.001f), "a branch is never a whole cube");
+        c.True(q.Any(x => x.Profile == LodSubBlockProfiles.FruitBarX && x.Face == LodPackedFace.Top
+                && Near(x.Y0, 103.5f) && Near(x.X0, 11) && Near(x.X1, 13) && Near(x.Z0, 10.375f) && Near(x.Z1, 10.625f)),
+            "two bars along X are one 4/16 top at 8/16 up their cells, end to end");
+        c.True(q.Any(x => x.Profile == LodSubBlockProfiles.FruitBarZ && x.Face == LodPackedFace.West
+                && Near(x.X0, 10.375f) && Near(x.Y0, 102.25f) && Near(x.Y1, 102.5f) && Near(x.Z0, 11) && Near(x.Z1, 12)),
+            "a bar along Z runs the length of its cell, 4/16 to 8/16 up");
+
+        var joins = q.Where(x => x.Profile >= LodSubBlockProfiles.FruitJoinWest && x.Profile <= LodSubBlockProfiles.FruitJoinSouth).ToList();
+        c.True(joins.Any(x => x.Profile == LodSubBlockProfiles.FruitJoinEast && x.Face == LodPackedFace.Top
+                && Near(x.Y0, 103.5f) && Near(x.X0, 10.6875f) && Near(x.X1, 11)),
+            "the stem grows a stub from its side to the branch east of it, at the branch's height");
+        c.True(joins.Any(x => x.Profile == LodSubBlockProfiles.FruitJoinSouth && x.Face == LodPackedFace.Top
+                && Near(x.Y0, 102.5f) && Near(x.Z0, 10.6875f) && Near(x.Z1, 11)),
+            "and to the branch south of it, at that one's height");
+        c.False(joins.Any(x => x.Profile is LodSubBlockProfiles.FruitJoinWest or LodSubBlockProfiles.FruitJoinNorth),
+            "and none where no branch grows");
+        c.False(joins.Any(x => x.Y1 > 104.001f || (x.Profile == LodSubBlockProfiles.FruitJoinEast && x.Y0 < 103.249f)),
+            "a stub only at the height of its branch");
+
+        c.True(In(q, 20, 20).Any(x => x.Profile == LodSubBlockProfiles.FruitStem && x.Face == LodPackedFace.Top && Near(x.Y0, 112)),
+            "a stem whose axis is known is the pole off the ground too");
+        c.False(In(q, 20, 20).Any(x => x.Profile == 0 && x.Y1 > 100.001f), "with no cube left of it");
+        c.False(In(q, 24, 24).Any(x => x.Profile != 0), "wood with no axis, off the ground, keeps its cube as before");
     }
 
     /// <summary>Half-top stakes side by side hide each other's ends: a straight wall is five quads (Sol: was 19).</summary>
