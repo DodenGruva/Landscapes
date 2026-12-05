@@ -291,10 +291,15 @@ public sealed class LodBlockTextureRegistry
     /// The slot for what one block id is showing when it can show several (LodPaletteEntry.Variant).
     /// Asked once per variant, the caller holding the texture this block's own resolver cannot name.
     /// </summary>
-    public int SlotForVariant(Block block, string variant, int stableColor, BlockTexture texture)
+    /// <param name="onePicture">
+    /// Whether a crossed plane wears the picture once, as a plant does, even though the block is
+    /// leaves: a bare fruit tree crown's twigs (LodFruitTwigs) are the game's one card each.
+    /// </param>
+    public int SlotForVariant(Block block, string variant, int stableColor, BlockTexture texture,
+        bool onePicture = false)
     {
         if (slotByVariant.TryGetValue((block.BlockId, variant), out int existing)) return existing;
-        int slot = Allocate(block, texture, stableColor);
+        int slot = Allocate(block, texture, stableColor, onePicture);
         slotByVariant[(block.BlockId, variant)] = slot;
         return slot;
     }
@@ -388,7 +393,7 @@ public sealed class LodBlockTextureRegistry
     }
 
     /// <summary>A new slot's rows, or <see cref="NoSlot"/> with the reason counted.</summary>
-    int Allocate(Block block, BlockTexture resolved, int stableColor)
+    int Allocate(Block block, BlockTexture resolved, int stableColor, bool onePicture = false)
     {
         TextureAtlasPosition? position = resolved.Position;
         if (position == null)
@@ -458,8 +463,8 @@ public sealed class LodBlockTextureRegistry
         WriteWall(at + 24, at, resolved.WallZ);
         WriteWallColor(at + 32, resolved.WallX, stableColor);
         WriteWallColor(at + 36, resolved.WallZ, stableColor);
-        if (block.BlockMaterial == EnumBlockMaterial.Leaves || block is Vintagestory.GameContent.BlockVines
-            || LodBlockPolicy.IsBerryBush(block))
+        if (!onePicture && (block.BlockMaterial == EnumBlockMaterial.Leaves || block is Vintagestory.GameContent.BlockVines
+            || LodBlockPolicy.IsBerryBush(block)))
         {
             table[at + 39] = TilesOnPlanes;
         }

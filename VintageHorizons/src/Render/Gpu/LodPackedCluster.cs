@@ -75,6 +75,21 @@ internal sealed class LodPackedClusterBuilder
         Array.Clear(bounds);
     }
 
+    /// <summary>
+    /// One of a bare fruit tree crown's twig cards in cell (x, z) at height y (LodFruitTwigs,
+    /// LodPackedQuadFormat.EncodeTwig). The vertex stage places it, reaching up to
+    /// LodFruitTwigs.Reach past its cell, so the bounds take that in.
+    /// </summary>
+    public void AppendTwig(int x, int z, int y, int code, byte alpha, int textureSlot)
+    {
+        if (x < 0 || x >= LodSection.GridSize || z < 0 || z >= LodSection.GridSize)
+            throw new ArgumentOutOfRangeException(nameof(x), "twig card lies outside its section");
+        int cell = (z / ColumnsPerCell) * SubdivisionsPerAxis + x / ColumnsPerCell;
+        LodPackedQuadFormat.AppendTwig(cells[cell], x, z, y, code, alpha, textureSlot);
+        float reach = LodFruitTwigs.Reach;
+        bounds[cell].Include(x - reach, y - reach, z - reach, x + 1 + reach, y + 1 + reach, z + 1 + reach);
+    }
+
     public void Append(
         LodPackedFace face,
         int x0,

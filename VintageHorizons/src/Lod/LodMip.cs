@@ -93,6 +93,9 @@ public static class LodMip
         };
     }
 
+    /// <summary>What <see cref="VoteAs"/> gives an entry the vote passes over as air.</summary>
+    public const int Abstains = -2;
+
     /// <summary>
     /// Which entry each child palette entry votes as when four columns merge into one, -1 for
     /// itself; null when every entry votes as itself. A wet slab votes as its water
@@ -105,6 +108,19 @@ public static class LodMip
     public static int[]? VoteAs(IReadOnlyList<LodPaletteEntry> palette, IReadOnlyDictionary<string, int>? wetLiquids)
     {
         int[]? map = LodWetSlab.WetToWater(palette, wetLiquids);
+
+        // A bare crown's twigs (LodFruitTwigs) are drawn at level 0 only and are air to the vote:
+        // no slice boundary and no voice (Sol).
+        for (int i = 0; i < palette.Count; i++)
+        {
+            if (!LodFruitTwigs.IsTwigs(palette[i].Variant)) continue;
+            if (map == null)
+            {
+                map = new int[palette.Count];
+                Array.Fill(map, -1);
+            }
+            map[i] = Abstains;
+        }
 
         // One tree's wood is one look however it is split: by axis, and against wood captured before
         // axes, which carries the look alone. Each look votes as one entry, chosen the same whatever
@@ -331,6 +347,12 @@ public static class LodMip
         return contentEdges | snowStateEdges;
     }
 
+    static bool Abstaining(ulong run, int[]? voteAs)
+    {
+        int pid = LodSection.RunPaletteId(run);
+        return voteAs != null && (uint)pid < (uint)voteAs.Length && voteAs[pid] == Abstains;
+    }
+
     /// <summary>
     /// Merge up to four columns' runs into one, majority-occupancy per slice.
     ///
@@ -351,6 +373,7 @@ public static class LodMip
         {
             foreach (ulong run in runs.AsSpan(colStart[c], colEnd[c] - colStart[c]))
             {
+                if (Abstaining(run, wetToWater)) continue;
                 bounds.Add(LodSection.RunYTop(run));
                 bounds.Add(LodSection.RunYBottom(run));
             }
@@ -386,6 +409,7 @@ public static class LodMip
                 {
                     if (LodSection.RunYBottom(run) <= mid && mid < LodSection.RunYTop(run))
                     {
+                        if (Abstaining(run, wetToWater)) break;
                         covering++;
                         int pid = LodSection.RunPaletteId(run);
                         if (wetToWater != null && (uint)pid < (uint)wetToWater.Length && wetToWater[pid] >= 0)

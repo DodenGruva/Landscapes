@@ -213,7 +213,15 @@ public class SectionSnapshot
             slots[i] = s.Palette[i].TintSlot;
             if (includeTextureSlots) textureSlots[i] = s.Palette[i].TextureSlot;
             if (wallColors != null) (wallX[i], wallZ[i]) = wallColors(s.Palette[i].BlockId);
-            if (bushSheets != null && includeTextureSlots && textureSlots[i] != 0
+            int twigs = LodFruitTwigs.DirectionOf(s.Palette[i].Variant);
+            if (twigs >= 0)
+            {
+                // A bare crown's twigs (LodFruitTwigs): cards at level 0, air to every other
+                // reader. Ahead of the leaf test, which knows only the foliage block's id.
+                flags[i] = LodBlockPolicy.VariantFlags(flags[i], s.Palette[i].Variant);
+                if (crossedShapes != null) shapes[i] = (byte)(LodBlockPolicy.CrossedShapeTwigs + twigs);
+            }
+            else if (bushSheets != null && includeTextureSlots && textureSlots[i] != 0
                 && (uint)s.Palette[i].BlockId < (uint)bushSheets.Length && bushSheets[s.Palette[i].BlockId])
             {
                 flags[i] |= LodPaletteEntry.FlagCrossed;
@@ -1102,8 +1110,8 @@ public class LodWorker : IDisposable
                         && foliage.BlockId == blockId)
                     {
                         variant = foliage.Variant;
-                        // A bare or dead crown is a few twigs in the game, and is recorded as
-                        // nothing (LodFruitTrees.ShowsNoCrown): the wood and ground under it show.
+                        // A bare or dead crown is a few twigs in the game (LodFruitTwigs), and
+                        // a variant-less one, which no capture makes since 0.5.4-dev.38, nothing.
                         if (variant == null) blockId = 0;
                     }
 

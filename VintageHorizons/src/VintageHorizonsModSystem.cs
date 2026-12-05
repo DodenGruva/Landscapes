@@ -1924,6 +1924,34 @@ public partial class VintageHorizonsModSystem : ModSystem
         return mean.Coverage > 0f ? mean : null;
     }
 
+    readonly Dictionary<int, (byte TintSlot, int Color, ushort TextureSlot)> fruitTwigLooks = new();
+
+    /// <summary>The game's twig picture for every fruit tree (LodFruitTwigs); untinted, as its cards are.</summary>
+    static readonly AssetLocation FruitTwigPicture = new("game", "block/plant/fruittree/sticks1");
+
+    /// <summary>
+    /// A bare fruit tree crown's twigs (LodFruitTwigs): the game's <c>sticks1.png</c> for every
+    /// species and season, whether or not Fruit Tree Colors is on, since twigs are the crown's
+    /// shape, not its colour. The game's twig element names no colour map, so neither does this.
+    /// The picture is worn once per card, as a plant wears its sheet, not tiled as leaves are.
+    /// </summary>
+    (byte TintSlot, int Color, ushort TextureSlot) FruitTwigLook(Block foliage)
+    {
+        if (fruitTwigLooks.TryGetValue(foliage.BlockId, out var known)) return known;
+        byte untinted = (byte)LodTintRegistry.SlotNone;
+        TextureMean? mean = AssetTexture(FruitTwigPicture);
+        int color = mean is { } m ? PackMean(new TextureMean(m.R, m.G, m.B, 1f)) : LodFruitTrees.FallbackBarkColor;
+        TextureAtlasPosition? sheet = mean == null ? null : capi.BlockTextureAtlas[FruitTwigPicture];
+        int slot = sheet == null ? LodBlockTextureRegistry.NoSlot : blockTextures.SlotForVariant(
+            foliage, LodFruitTwigs.Prefix, color, new LodBlockTextureRegistry.BlockTexture(sheet, null, color, color),
+            onePicture: true);
+        Mod.Logger.Debug("[Landscapes] Fruit tree twigs: colour {0:X6}, atlas page {1}, texture slot {2}.",
+            color & 0xFFFFFF, sheet?.atlasNumber.ToString() ?? "none", slot);
+        var look = (untinted, color, (ushort)slot);
+        fruitTwigLooks[foliage.BlockId] = look;
+        return look;
+    }
+
     /// <summary>
     /// Whether the game grows this species as an evergreen: the cycle type its branch block's
     /// fruit tree properties give it (vanilla: mango, olive, orange, breadfruit, lychee and
@@ -1949,6 +1977,7 @@ public partial class VintageHorizonsModSystem : ModSystem
     {
         if (block is not Vintagestory.GameContent.BlockFruitTreeFoliage foliage
             || foliage.foliageProps.Count == 0) return default;
+        if (LodFruitTwigs.IsTwigs(variant)) return FruitTwigLook(block);
 
         string key = fruitTreeColors && variant != null ? variant : "";
         if (fruitLooks.TryGetValue(key, out var known)) return known;
@@ -4307,6 +4336,7 @@ public partial class VintageHorizonsModSystem : ModSystem
     {
         fruitLooks.Clear();
         fruitWoodLooks.Clear();
+        fruitTwigLooks.Clear();
         fruitBarkMeans.Clear();
     }
 

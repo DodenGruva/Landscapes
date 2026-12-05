@@ -1269,7 +1269,9 @@ public class LodPipeline
                 // the first real surface below them; a snow-covered block variant is
                 // already that surface. Only the first retained surface answers the
                 // column, so buried snow cannot repaint the landscape above it.
-                if (!foundSurface)
+                // A bare crown's twigs (LodFruitTwigs) stand over the ground as air does: the snow
+                // under the tree is the ground's (Sol).
+                if (!foundSurface && !LodFruitTwigs.IsTwigs(section.Palette[pid].Variant))
                 {
                     byte flags = section.Palette[pid].Flags;
 
@@ -1398,7 +1400,8 @@ public class LodPipeline
     {
         (byte tintSlot, int color, ushort textureSlot) = VariantLookOf(blockId, variant);
         int pid = section.FindOrAddPaletteEntry(blockId, color,
-            LodBlockPolicy.FlagsFor(api.World.Blocks[blockId]), tintSlot, textureSlot, variant);
+            LodBlockPolicy.VariantFlags(LodBlockPolicy.FlagsFor(api.World.Blocks[blockId]), variant),
+            tintSlot, textureSlot, variant);
         // A wet slab draws its liquid's entry over its top half, so the section must hold one
         // even where the slab is its only water.
         if (LodWetSlab.IsWet(variant)

@@ -71,6 +71,8 @@ void main()
     float vhY1 = float(vhHeights >> 16u) * 0.25;
     uint vhSubBlock = vhSubBlockProfile(vhFace, vhGeometry, vhHeights);
     vhSubBlockInset(vhFace, vhSubBlock, vhX0, vhX1, vhY0, vhY1, vhZ0, vhZ1);
+    // A bare fruit tree crown's twig card (vhTwigCode, lodsubblock.vsh): no early test below is its.
+    bool vhIsTwig = vhTwigCode(vhFace, vhGeometry) < VH_TWIG_CODES;
 
     float vhSinkY = bandSinkBlocks;
     // vhRecordOrigin is relative to the game's CameraPos, the player's feet; the eye the view is
@@ -92,7 +94,13 @@ void main()
     }
 
     // Exact same early foliage vertex rejections as lodterrainbody.vsh (dev.57).
-    if (vhFace >= 6u)
+    // A twig card wears its picture or is not drawn: without the cut-out it is a solid square.
+    if (vhIsTwig && plantTextureEnabled == 0)
+    {
+        gl_Position = vec4(2.0, 0.0, 0.0, 1.0);
+        return;
+    }
+    if (vhFace >= 6u && !vhIsTwig)
     {
         if (vhY0 == vhY1)
         {
@@ -157,6 +165,13 @@ void main()
             : vhLogicalCorner == 1u ? vec3(vhX0, vhY1, vhZ0)
             : vhLogicalCorner == 2u ? vec3(vhX1, vhY1, vhZ0)
             : vec3(vhX1, vhY0, vhZ0);
+    }
+    else if (vhIsTwig)
+    {
+        ivec3 vhTwigBlock = ivec3(vhRecordMask.x * 32 + int(vhX0), int(vhY0), vhRecordMask.y * 32 + int(vhZ0));
+        vertexPositionIn = vhTwigVertex(vhTwigCode(vhFace, vhGeometry), vhLogicalCorner,
+            vhEyeRel - vec3(0.0, vhSinkY, 0.0),
+            vec3(vhX0, vhY0, vhZ0), vhTwigBlock, vhPlaneUv);
     }
     else if (vhFace >= 6u && vhX0 == vhX1 && vhZ0 == vhZ1)
     {
@@ -240,7 +255,9 @@ void main()
         vhBlockSlot = -1;
     }
 
-    sectionLocal = vertexPositionIn;
+    // A twig card leans up to a third of a block out of its cell, across a chunk edge where one is
+    // near. Vanilla draws it whole with its own chunk, so ownership asks its cell, not each pixel.
+    sectionLocal = vhIsTwig ? vec3(vhX0, vhY0, vhZ0) + 0.5 : vertexPositionIn;
 
     vec4 worldPos = modelMatrix * vec4(vertexPositionIn, 1.0);
     worldPos.y -= bandSinkBlocks;

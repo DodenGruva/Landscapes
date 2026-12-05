@@ -33,7 +33,7 @@ public static class PlantDetailChecks
         VariantsInThePalette(c);
         VariantsInStorage(c);
         FruitTreeParts(c);
-        BareCrownsCaptureAsAir(c);
+        BareCrownsCaptureAsTwigs(c);
         Wiring(c);
     }
 
@@ -833,7 +833,7 @@ public static class PlantDetailChecks
     /// crown; 5, a dead trunk under a dead crown; 6, a bare crown with water spread into its
     /// cells, and 7, a ripe one (Sol, review of dev.35: the water read there must keep its cell).
     /// </summary>
-    static void BareCrownsCaptureAsAir(Check c)
+    static void BareCrownsCaptureAsTwigs(Check c)
     {
         const int Wood = 20, Crown = 21, Water = 22;
         static int BlockAt(int lx, int y, int lz)
@@ -850,7 +850,8 @@ public static class PlantDetailChecks
             lz == 0 && lx is 6 or 7 && y >= 101 && y <= 105 ? Water : 0;
 
         var entities = new Dictionary<BlockPos, BlockEntity>();
-        void Part(BlockEntityFruitTreePart part, int x, int yFrom, int yTo, string type, EnumFoliageState state)
+        void Part(BlockEntityFruitTreePart part, int x, int yFrom, int yTo, string type, EnumFoliageState state,
+            BlockFacing? growth = null)
         {
             for (int y = yFrom; y <= yTo; y++)
             {
@@ -859,6 +860,7 @@ public static class PlantDetailChecks
                 one.Pos = new BlockPos(x, y, 0);
                 one.TreeType = type;
                 one.FoliageState = state;
+                if (growth != null) one.GrowthDir = growth;
                 entities[one.Pos] = one;
             }
         }
@@ -869,7 +871,7 @@ public static class PlantDetailChecks
         Part(foliage, 1, 102, 105, "cherry", EnumFoliageState.DormantNoLeaves);
         Part(foliage, 2, 102, 105, "cherry", EnumFoliageState.Ripe);
         Part(foliage, 3, 102, 105, "", EnumFoliageState.DormantNoLeaves);
-        Part(foliage, 4, 102, 105, "pear", EnumFoliageState.Dead);
+        Part(foliage, 4, 102, 105, "pear", EnumFoliageState.Dead, BlockFacing.WEST);
         Part(branch, 5, 101, 103, "pear", EnumFoliageState.Dead);
         Part(foliage, 5, 104, 105, "pear", EnumFoliageState.Dead);
         Part(foliage, 6, 102, 105, "cherry", EnumFoliageState.DormantNoLeaves);
@@ -881,11 +883,12 @@ public static class PlantDetailChecks
 
         var found = LodFruitTrees.Collect(chunks, 0, 0);
         c.True(found != null && found.TryGetValue(LodChiselStandIn.IndexOf(1, 103, 0), out var bare)
-                && bare == (Crown, null)
-                && found[LodChiselStandIn.IndexOf(6, 103, 0)] == (Crown, null)
+                && bare == (Crown, "twigs:u")
+                && found[LodChiselStandIn.IndexOf(6, 103, 0)] == (Crown, "twigs:u")
+                && found[LodChiselStandIn.IndexOf(4, 103, 0)] == (Crown, "twigs:w")
                 && !found.ContainsKey(LodChiselStandIn.IndexOf(3, 103, 0)),
-            "a bare crown is collected with no variant, by its solid layer even under water, and foliage "
-            + "with no species is left out");
+            "a bare or dead crown is collected as its twigs, by the way it grows and by its solid layer even "
+            + "under water, and foliage with no species is left out");
 
         var rain = new ushort[32 * 32];
         for (int lx = 0; lx <= 7; lx++) rain[lx] = 105;
@@ -905,20 +908,24 @@ public static class PlantDetailChecks
             && got.RunVariants.TryGetValue(LodChiselStandIn.RunKey(LodSection.ColumnIndex(lx, 0), yTop), out string? v)
                 ? v : null;
 
-        c.True(RunsAt(0).SequenceEqual(new[] { LodSection.PackRun(Wood, 104, 101), LodSection.PackRun(Stone, 101, 1) })
-                && VariantAt(0, 104) == "cherry:plain",
-            "under a bare crown the trunk is the top, and still wears its species");
-        c.True(RunsAt(1).SequenceEqual(new[] { LodSection.PackRun(Stone, 101, 1) }),
-            "a bare crown beside the trunk leaves the ground as the column's top");
+        c.True(RunsAt(0).SequenceEqual(new[] { LodSection.PackRun(Crown, 106, 104), LodSection.PackRun(Wood, 104, 101),
+                    LodSection.PackRun(Stone, 101, 1) })
+                && VariantAt(0, 106) == "twigs:u" && VariantAt(0, 104) == "cherry:plain",
+            "over the trunk a bare crown is its twigs, and the trunk still wears its species");
+        c.True(RunsAt(1).SequenceEqual(new[] { LodSection.PackRun(Crown, 106, 102), LodSection.PackRun(Stone, 101, 1) })
+                && VariantAt(1, 106) == "twigs:u",
+            "a bare crown beside the trunk is twigs over the ground");
         c.True(RunsAt(2).SequenceEqual(new[] { LodSection.PackRun(Crown, 106, 102), LodSection.PackRun(Stone, 101, 1) })
                 && VariantAt(2, 106) == "cherry:ripe",
             "a ripe crown is kept, with its state");
         c.True(RunsAt(3).SequenceEqual(new[] { LodSection.PackRun(Crown, 106, 102), LodSection.PackRun(Stone, 101, 1) })
                 && VariantAt(3, 106) == null,
             "foliage the game has not given a species keeps the block's own look");
-        c.True(RunsAt(4).SequenceEqual(new[] { LodSection.PackRun(Stone, 101, 1) }),
-            "a dead crown is recorded as nothing too");
-        c.True(RunsAt(5).SequenceEqual(new[] { LodSection.PackRun(Wood, 104, 101), LodSection.PackRun(Stone, 101, 1) })
+        c.True(RunsAt(4).SequenceEqual(new[] { LodSection.PackRun(Crown, 106, 102), LodSection.PackRun(Stone, 101, 1) })
+                && VariantAt(4, 106) == "twigs:w",
+            "a dead crown is its twigs too, growing the way it grows");
+        c.True(RunsAt(5).SequenceEqual(new[] { LodSection.PackRun(Crown, 106, 104), LodSection.PackRun(Wood, 104, 101),
+                    LodSection.PackRun(Stone, 101, 1) })
                 && VariantAt(5, 104) == "pear:dead",
             "and a dead trunk under it stays, as dead wood");
         c.True(RunsAt(6).SequenceEqual(new[] { LodSection.PackRun(Water, 106, 101), LodSection.PackRun(Stone, 101, 1) })

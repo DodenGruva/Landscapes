@@ -55,7 +55,8 @@ internal sealed class LodDenseLeafAssets : IDisposable
 
     // Every fruit tree species' bark picture (…/fruittree/<species>/bark), which distant trunks wear
     // near the vanilla edge since 0.5.4-dev.34, and its blossom picture (largeblossom), which a
-    // deciduous tree in bloom is cut from since dev.36. They are the game's own pictures, but the
+    // deciduous tree in bloom is cut from since dev.36, and the twigs a bare crown wears since
+    // dev.38 (sticks1, LodFruitTwigs). They are the game's own pictures, but the
     // game only loads a species' textures when a tree first needs them, after the atlas is built,
     // which on a two-page atlas is page two (G343; Sol, review of dev.34). Reserved first, they are not.
     readonly List<AssetLocation> fruitPictures = new();
@@ -141,7 +142,8 @@ internal sealed class LodDenseLeafAssets : IDisposable
             foreach (AssetLocation location in capi.Assets.GetLocations("textures/block/", null))
             {
                 if (!(location.Path.EndsWith("/bark.png", StringComparison.Ordinal)
-                        || location.Path.EndsWith("/largeblossom.png", StringComparison.Ordinal))
+                        || location.Path.EndsWith("/largeblossom.png", StringComparison.Ordinal)
+                        || location.Path.EndsWith("/fruittree/sticks1.png", StringComparison.Ordinal))
                     || !location.Path.Contains("/fruittree/", StringComparison.Ordinal)) continue;
                 fruitPictures.Add(new AssetLocation(location.Domain,
                     location.Path["textures/".Length..^".png".Length]));
@@ -250,7 +252,7 @@ internal sealed class LodDenseLeafAssets : IDisposable
             given++;
         }
         capi.Logger.Notification("[Landscapes] Dense Leaves: {0} pictures made, {1} leaf blocks given one; "
-            + "bush sheets: {2} pictures made, {3} bush blocks given one; {4} fruit tree barks and blossoms reserved.",
+            + "bush sheets: {2} pictures made, {3} bush blocks given one; {4} fruit tree barks, blossoms and twigs reserved.",
             denseBySource.Count, given, bushByFolder.Count, bushes, fruitPictures.Count);
     }
 

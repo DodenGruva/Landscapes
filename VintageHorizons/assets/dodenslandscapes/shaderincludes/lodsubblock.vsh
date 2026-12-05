@@ -119,3 +119,146 @@ void vhSubBlockInset(uint face, uint profile, inout float x0, inout float x1, in
         y1 = max(y0, min(y1, cell + float(vhBoxMax.y) / 16.0));
     }
 }
+
+// Fruit tree twig cards (LodFruitTwigs, 0.5.4-dev.38). A record whose x1 holds 100 + a card's code
+// (LodPackedQuadFormat.TwigFieldBase) is one of the game's twig cards in a bare crown: x0, z0 and y0
+// are its cell. Its corners are vanilla's before jitter (vhTwigStatic, generated from
+// LodFruitTwigs.Static), then BlockEntityFruitTreeFoliage.CopyRndSticksMesh's shift and tilt from
+// GameMath.MurmurHash3Mod of the block's world position, exactly as LodFruitTwigs.Corner does.
+const uint VH_TWIG_FIELD_BASE = 100u;
+const uint VH_TWIG_CODES = 15u;
+
+// The card code a record carries, or VH_TWIG_CODES for none.
+uint vhTwigCode(uint face, uint geometry)
+{
+    uint field = (geometry >> 7u) & 127u;
+    return face >= 6u && field >= VH_TWIG_FIELD_BASE && field - VH_TWIG_FIELD_BASE < VH_TWIG_CODES
+        ? field - VH_TWIG_FIELD_BASE : VH_TWIG_CODES;
+}
+
+// A switch, not a constant array (see vhSubBlockBox).
+vec3 vhTwigStatic(uint index)
+{
+    switch (index)
+    {
+        case 0u: return vec3(0.500000, 0.000000, 0.031250);
+        case 1u: return vec3(0.500000, 1.000000, 0.031250);
+        case 2u: return vec3(0.500000, 1.000000, 1.031250);
+        case 3u: return vec3(0.500000, 0.000000, 1.031250);
+        case 4u: return vec3(0.031250, 0.000000, 0.500000);
+        case 5u: return vec3(0.031250, 1.000000, 0.500000);
+        case 6u: return vec3(1.031250, 1.000000, 0.500000);
+        case 7u: return vec3(1.031250, 0.000000, 0.500000);
+        case 12u: return vec3(0.000000, 0.428347, 0.977903);
+        case 13u: return vec3(0.000000, 1.135454, 0.270796);
+        case 14u: return vec3(1.000000, 1.135454, 0.270796);
+        case 15u: return vec3(1.000000, 0.428347, 0.977903);
+        case 16u: return vec3(0.468750, 0.759803, 1.309359);
+        case 17u: return vec3(0.468750, 1.466910, 0.602252);
+        case 18u: return vec3(0.468750, 0.759803, -0.104854);
+        case 19u: return vec3(0.468750, 0.052697, 0.602252);
+        case 20u: return vec3(0.000000, 0.459597, 0.996653);
+        case 21u: return vec3(0.000000, 0.459597, -0.003347);
+        case 22u: return vec3(1.000000, 0.459597, -0.003347);
+        case 23u: return vec3(1.000000, 0.459597, 0.996653);
+        case 24u: return vec3(0.022097, 0.428347, 0.000000);
+        case 25u: return vec3(0.729204, 1.135454, 0.000000);
+        case 26u: return vec3(0.729204, 1.135454, 1.000000);
+        case 27u: return vec3(0.022097, 0.428347, 1.000000);
+        case 28u: return vec3(-0.309359, 0.759803, 0.468750);
+        case 29u: return vec3(0.397748, 1.466910, 0.468750);
+        case 30u: return vec3(1.104854, 0.759803, 0.468750);
+        case 31u: return vec3(0.397748, 0.052697, 0.468750);
+        case 32u: return vec3(0.003347, 0.459597, 0.000000);
+        case 33u: return vec3(1.003347, 0.459597, 0.000000);
+        case 34u: return vec3(1.003347, 0.459597, 1.000000);
+        case 35u: return vec3(0.003347, 0.459597, 1.000000);
+        case 36u: return vec3(1.000000, 0.428347, 0.022097);
+        case 37u: return vec3(1.000000, 1.135454, 0.729204);
+        case 38u: return vec3(0.000000, 1.135454, 0.729204);
+        case 39u: return vec3(0.000000, 0.428347, 0.022097);
+        case 40u: return vec3(0.531250, 0.759803, -0.309359);
+        case 41u: return vec3(0.531250, 1.466910, 0.397748);
+        case 42u: return vec3(0.531250, 0.759803, 1.104854);
+        case 43u: return vec3(0.531250, 0.052697, 0.397748);
+        case 44u: return vec3(1.000000, 0.459597, 0.003347);
+        case 45u: return vec3(1.000000, 0.459597, 1.003347);
+        case 46u: return vec3(0.000000, 0.459597, 1.003347);
+        case 47u: return vec3(0.000000, 0.459597, 0.003347);
+        case 48u: return vec3(0.977903, 0.428347, 1.000000);
+        case 49u: return vec3(0.270796, 1.135454, 1.000000);
+        case 50u: return vec3(0.270796, 1.135454, 0.000000);
+        case 51u: return vec3(0.977903, 0.428347, 0.000000);
+        case 52u: return vec3(1.309359, 0.759803, 0.531250);
+        case 53u: return vec3(0.602252, 1.466910, 0.531250);
+        case 54u: return vec3(-0.104854, 0.759803, 0.531250);
+        case 55u: return vec3(0.602252, 0.052697, 0.531250);
+        case 56u: return vec3(0.996653, 0.459597, 1.000000);
+        case 57u: return vec3(-0.003347, 0.459597, 1.000000);
+        case 58u: return vec3(-0.003347, 0.459597, 0.000000);
+        case 59u: return vec3(0.996653, 0.459597, 0.000000);
+        default: return vec3(0.0);
+    }
+}
+
+// Every card wears the picture once: u and v by corner (vanilla's east face, uv 0..16).
+vec2 vhTwigUv(uint corner)
+{
+    return vec2(corner < 2u ? 1.0 : 0.0, corner == 0u || corner == 3u ? 1.0 : 0.0);
+}
+
+uint vhTwigRotl(uint x, uint r) { return (x << r) | (x >> (32u - r)); }
+
+uint vhTwigMurmurStep(uint h, int v)
+{
+    h ^= vhTwigRotl(uint(v) * 0xcc9e2d51u, 15u) * 0x1b873593u;
+    return vhTwigRotl(h, 13u) * 5u + 0xe6546b64u;
+}
+
+// GameMath.MurmurHash3Mod(x, y, z, 100): GameMath.Mod of the hash's signed value.
+float vhTwigHash(int x, int y, int z)
+{
+    uint h = vhTwigMurmurStep(vhTwigMurmurStep(vhTwigMurmurStep(0x90u, x), y), z) ^ 3u;
+    h = (h ^ (h >> 16u)) * 0x85ebca6bu;
+    h = (h ^ (h >> 13u)) * 0xc2b2ae35u;
+    h = h ^ (h >> 16u);
+    int k = int(h);
+    int r = k >= 0 ? int(uint(k) % 100u) : -int((~h + 1u) % 100u);
+    return float(r < 0 ? r + 100 : r);
+}
+
+// A twig card's corner for this vertex as the game draws it at world block b: the corner before
+// jitter (vhTwigStatic), then BlockEntityFruitTreeFoliage.CopyRndSticksMesh's shift and its
+// tilt about a point by the branch, exactly as LodFruitTwigs.Corner does. The card is turned to
+// face the eye from either side, as a reed's plane is, so it is never culled from behind; its
+// picture's u and v come with it. eyeRel is the record origin relative to the eye, sink
+// included, and cell the card's cell in record coordinates. The hash and the turn are worked
+// out once and serve the facing test and the corner both.
+vec3 vhTwigVertex(uint code, uint logicalCorner, vec3 eyeRel, vec3 cell, ivec3 b, out vec2 uv)
+{
+    uint direction = code / 3u;
+    vec3 shift = vec3(vhTwigHash(b.x, b.y, b.z), vhTwigHash(b.x, -b.y, b.z), vhTwigHash(b.x, b.y, -b.z));
+    shift = (shift - 50.0) / 500.0;
+    float tiltA = (vhTwigHash(-b.x, -b.y, b.z) - 50.0) / 150.0;
+    float tiltB = (vhTwigHash(-b.x, -b.y, -b.z) - 50.0) / 150.0;
+    vec3 origin = vec3(0.5, 0.0, 0.5);
+    float radX = tiltA;
+    float radZ = tiltB;
+    if (direction == 0u) shift.y = 0.0;
+    else if (direction == 1u) { origin = vec3(0.5, 0.25, 1.3125); radX = -tiltA; }
+    else if (direction == 2u) { origin = vec3(-0.3125, 0.25, 0.5); radX = tiltB; radZ = -tiltA; }
+    else if (direction == 3u) { origin = vec3(0.5, 0.25, -0.3125); }
+    else { origin = vec3(1.3125, 0.25, 0.5); radX = 0.0; radZ = tiltA; }
+    // Mat4f.RotateXYZ(radX, 0, radZ), by columns.
+    float sx = sin(radX), cx = cos(radX), sz = sin(radZ), cz = cos(radZ);
+    mat3 turn = mat3(cz, cx * sz, sx * sz, -sz, cx * cz, sx * cz, 0.0, -sx, cx);
+    vec3 anchor = origin - shift;
+
+    vec3 p0 = vhTwigStatic(code * 4u);
+    vec3 c0 = origin + turn * (p0 - anchor);
+    vec3 normal = turn * cross(vhTwigStatic(code * 4u + 1u) - p0, vhTwigStatic(code * 4u + 3u) - p0);
+    bool facing = dot(normal, -(eyeRel + cell + c0)) >= 0.0;
+    uint corner = facing ? logicalCorner : (4u - logicalCorner) % 4u;
+    uv = vhTwigUv(corner);
+    return cell + origin + turn * (vhTwigStatic(code * 4u + corner) - anchor);
+}

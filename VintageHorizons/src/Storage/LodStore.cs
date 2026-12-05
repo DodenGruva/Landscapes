@@ -852,7 +852,7 @@ public class LodStore : SQLiteDBConnection
 
         (byte flags, byte slot, int color, ushort textureSlot) = ClassifyBlock(blockId);
         LodPaletteEntry e = section.Palette[index];
-        e.Flags = flags;
+        e.Flags = LodBlockPolicy.VariantFlags(flags, e.Variant);
         e.TintSlot = slot;
         e.TextureSlot = textureSlot;
         if (e.Variant != null && ClassifyVariant != null)

@@ -474,6 +474,14 @@ public static class LodMesher
                     int pid = LodSection.RunPaletteId(run);
                     bool isTranslucent = IsTranslucent(self.PaletteFlags[pid]);
 
+                    // A bare fruit tree crown's twigs: the game's own cards at level 0, and past it
+                    // nothing, as a vine is (LodFruitTwigs).
+                    if (LodBlockPolicy.IsTwigShape(self.CrossedShape(pid)))
+                    {
+                        if (step == 1) AddTwigCards(job, opaque, self, pid, cx, cz, run);
+                        continue;
+                    }
+
                     bool isThin = (self.PaletteFlags[pid] & LodPaletteEntry.FlagThin) != 0;
 
                     // Smaller than its cell in the game: drawn as its own box, covering only what
@@ -2040,6 +2048,54 @@ public static class LodMesher
             x0, y0, z0, x1, y0, z1, x1, y1, z1, x0, y1, z0, textureSlot);
         AddQuad(buf, LodPackedFace.DiagonalFalling, 1, color, alpha,
             x0, y0, z1, x1, y0, z0, x1, y1, z0, x0, y1, z1, textureSlot);
+    }
+
+    /// <summary>
+    /// A bare fruit tree crown's twig cards, cell by cell (LodFruitTwigs): one record per card,
+    /// which the vertex stage turns into the game's corners. With no picture to wear there is
+    /// nothing to draw: a card without its cut-out would be a solid square (Sol).
+    /// </summary>
+    static void AddTwigCards(MeshJob job, Buffers buf, SectionSnapshot self, int pid, int cx, int cz, ulong run)
+    {
+        int textureSlot = job.EmitTextureSlots && (uint)pid < (uint)self.PaletteTextureSlots.Length
+            ? self.PaletteTextureSlots[pid]
+            : 0;
+        if (textureSlot == 0) return;
+        int direction = self.CrossedShape(pid) - LodBlockPolicy.CrossedShapeTwigs;
+        byte alpha = AlphaFor((byte)(self.PaletteFlags[pid] & ~LodPaletteEntry.FlagThin), self.PaletteTintSlots[pid]);
+        int color = self.PaletteColors[pid];
+        int footprint = LodWorld.KeyFootprintBlocks(job.Key);
+        int worldX = LodWorld.KeySx(job.Key) * footprint + cx;
+        int worldZ = LodWorld.KeySz(job.Key) * footprint + cz;
+        float reach = LodFruitTwigs.Reach;
+        for (int y = LodSection.RunYBottom(run); y < LodSection.RunYTop(run); y++)
+        {
+            for (int card = 0; card < LodFruitTwigs.CardCount(direction); card++)
+            {
+                int code = LodFruitTwigs.CodeOf(direction, card);
+                buf.QuadCount++;
+                buf.HasTextureSlots = true;
+                if (y - reach < buf.MinY) buf.MinY = y - reach;
+                if (y + 1 + reach > buf.MaxY) buf.MaxY = y + 1 + reach;
+                if (buf.EmitExpanded)
+                {
+                    int baseVert = buf.Xyz.Count / 3;
+                    for (int corner = 0; corner < 4; corner++)
+                    {
+                        var p = LodFruitTwigs.Corner(code, corner, worldX, y, worldZ);
+                        AddVert(buf, color, alpha, textureSlot, cx + p.X, y + p.Y, cz + p.Z);
+                    }
+                    buf.Indices.Add(baseVert);
+                    buf.Indices.Add(baseVert + 1);
+                    buf.Indices.Add(baseVert + 2);
+                    buf.Indices.Add(baseVert);
+                    buf.Indices.Add(baseVert + 2);
+                    buf.Indices.Add(baseVert + 3);
+                }
+                if (buf.EmitFlatPacked) LodPackedQuadFormat.AppendTwig(buf.Packed, cx, cz, y, code, alpha, textureSlot);
+                if (buf.EmitClusteredPacked) buf.ClusteredPacked!.AppendTwig(cx, cz, y, code, alpha, textureSlot);
+            }
+        }
     }
 
     /// <summary>

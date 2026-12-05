@@ -195,6 +195,50 @@ internal static class LodPackedQuadFormat
             | (uint)alpha << 24;
     }
 
+    /// <summary>
+    /// A fruit tree crown's twig card (LodFruitTwigs, 0.5.4-dev.38) is a crossed-plane record whose
+    /// x1 holds this plus the card's code (100..114), never a coordinate, which stops at 64: x0, z0
+    /// and y0 are its cell, and the vertex stage builds the game's own corners from the code and
+    /// the cell's world position (<c>vhTwigVertex</c>, lodsubblock.vsh). Its y1 is a block above y0
+    /// and its z1 equals z0, so no flat-plane, marker or distant-diagonal test takes it for theirs.
+    /// </summary>
+    public const int TwigFieldBase = 100;
+
+    public static void EncodeTwig(Span<uint> destination, int x, int z, int y, int code, byte alpha, int textureSlot)
+    {
+        if ((uint)code >= LodFruitTwigs.CodeCount) throw new ArgumentOutOfRangeException(nameof(code));
+        if (textureSlot <= 0 || textureSlot > MaximumTextureSlot) throw new ArgumentOutOfRangeException(nameof(textureSlot));
+        ValidateRange(x, x, nameof(x));
+        ValidateRange(z, z, nameof(z));
+        ushort qy = Quarter(y, nameof(y));
+        destination[0] = (uint)x << X0Shift
+            | (uint)(TwigFieldBase + code) << X1Shift
+            | (uint)z << Z0Shift
+            | (uint)z << Z1Shift
+            | (uint)LodPackedFace.DiagonalRising << FaceShift
+            | TexturedFlag;
+        destination[1] = qy | (uint)(qy + 4) << 16;
+        destination[2] = (uint)(textureSlot & 0x00FF_FFFF) | (uint)alpha << 24;
+    }
+
+    public static void AppendTwig(List<uint> destination, int x, int z, int y, int code, byte alpha, int textureSlot)
+    {
+        Span<uint> words = stackalloc uint[WordsPerQuad];
+        EncodeTwig(words, x, z, y, code, alpha, textureSlot);
+        destination.Add(words[0]);
+        destination.Add(words[1]);
+        destination.Add(words[2]);
+    }
+
+    /// <summary>The twig card code a record carries (<see cref="TwigFieldBase"/>), or -1.</summary>
+    public static int TwigCode(uint geometry)
+    {
+        if ((LodPackedFace)((geometry >> FaceShift) & 7u) is not (LodPackedFace.DiagonalRising or LodPackedFace.DiagonalFalling))
+            return -1;
+        int field = Field(geometry, X1Shift) - TwigFieldBase;
+        return field >= 0 && field < LodFruitTwigs.CodeCount ? field : -1;
+    }
+
     /// <summary>Writes packed words in the byte order GL and the deterministic checks share.</summary>
     public static void EncodeBytes(
         uint[] words, int quadCount, Span<byte> destination)
@@ -231,6 +275,18 @@ internal static class LodPackedQuadFormat
         color = source[offset + 2];
 
         LodPackedFace face = (LodPackedFace)((geometry >> FaceShift) & 7u);
+        int twig = TwigCode(geometry);
+        if (twig >= 0)
+        {
+            // Without the cell's world position the per-block jitter is unknown here: the card's
+            // corner as the game places it before jitter (LodFruitTwigs.StaticCorner).
+            int twigCorner = emittedVertex switch { 0 => 0, 1 => 1, 2 => 2, 3 => 0, 4 => 2, _ => 3 };
+            var p = LodFruitTwigs.StaticCorner(twig, twigCorner).Position;
+            x = (Field(geometry, X0Shift) + p.X) * columnBlocks;
+            y = (heights & 0xFFFFu) * 0.25f + p.Y;
+            z = (Field(geometry, Z0Shift) + p.Z) * columnBlocks;
+            return;
+        }
         int profile = Profile(geometry, heights);
         (int gx0, int gx1, int gz0, int gz1, uint qy0, uint qy1) = PlainFields(geometry, heights, profile);
         float x0 = gx0 * columnBlocks;

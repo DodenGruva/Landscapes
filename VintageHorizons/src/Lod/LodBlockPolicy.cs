@@ -252,6 +252,24 @@ public static class LodBlockPolicy
 
     public static bool IsFlowerShape(byte shape) => shape is CrossedShapeFlower or CrossedShapeTallFlower;
 
+    /// <summary>
+    /// A fruit tree crown's twig cards (LodFruitTwigs), by the way the crown grows: this plus its
+    /// direction number, up north east south west.
+    /// </summary>
+    public const byte CrossedShapeTwigs = 241;
+
+    public static bool IsTwigShape(byte shape) => shape is >= CrossedShapeTwigs and < CrossedShapeTwigs + 5;
+
+    /// <summary>
+    /// A palette entry's flags once its variant is taken into account; the block's own
+    /// (<see cref="FlagsFor"/>) otherwise. A fruit tree crown's twigs (LodFruitTwigs) are crossed
+    /// planes at level 0 and thin cover everywhere else, so cover, caves, fog heights and the
+    /// silhouette all pass through them as they pass through air. Applied where an entry is made
+    /// and where a stored one is classified again on load, so the two agree (Sol).
+    /// </summary>
+    public static byte VariantFlags(byte flags, string? variant) =>
+        LodFruitTwigs.IsTwigs(variant) ? (byte)(LodPaletteEntry.FlagThin | LodPaletteEntry.FlagCrossed) : flags;
+
     public static bool IsMarkerShape(byte shape) =>
         shape is CrossedShapeMushroom or CrossedShapeLooseItem || IsFlowerShape(shape);
 

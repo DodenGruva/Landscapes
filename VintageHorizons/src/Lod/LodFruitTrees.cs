@@ -104,7 +104,8 @@ public static class LodFruitTrees
         AxisOf(variant) == '\0' ? variant : variant.Substring(0, variant.Length - 2);
 
     /// <summary>
-    /// Whether a crown in this state is recorded as nothing. The game draws a bare or dead tree's
+    /// Whether a crown in this state shows no leaves: captured as its twigs (LodFruitTwigs) since
+    /// 0.5.4-dev.38, and as nothing in dev.35-37. The game draws a bare or dead tree's
     /// foliage block as a few twigs, a quarter to a third of the block (sticks1-3.png), and the
     /// trunk and ground show through. Drawn as a crown it was a solid brown blob where vanilla
     /// shows a bare tree (owner, 2026-12-04). Recorded as air, nothing has to learn that it covers
@@ -163,8 +164,8 @@ public static class LodFruitTrees
 
     /// <summary>
     /// Every fruit tree foliage and wood block's variant in a column, by LodChiselStandIn.IndexOf;
-    /// a null variant is a crown with no leaves (<see cref="ShowsNoCrown"/>), which capture
-    /// records as air. The id is the block's solid layer: where water has spread into a crown's
+    /// a crown with no leaves (<see cref="ShowsNoCrown"/>) is its twigs (LodFruitTwigs.VariantOf),
+    /// which every reader but level 0's mesher takes for air (0.5.4-dev.38; dev.35 recorded air). The id is the block's solid layer: where water has spread into a crown's
     /// cell, capture reads the water there, the ids differ, and the water keeps its cell (Sol,
     /// review of dev.35). Call where
     /// the capture job is created, never on the worker: a chunk's block-entity dictionary belongs
@@ -192,7 +193,9 @@ public static class LodFruitTrees
                 string? variant;
                 if (part is BlockEntityFruitTreeFoliage)
                 {
-                    variant = ShowsNoCrown(part.FoliageState) ? null : VariantOf(part.TreeType, part.FoliageState);
+                    variant = ShowsNoCrown(part.FoliageState)
+                        ? LodFruitTwigs.VariantOf(part.GrowthDir)
+                        : VariantOf(part.TreeType, part.FoliageState);
                 }
                 else if (part is BlockEntityFruitTreeBranch)
                 {
