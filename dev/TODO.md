@@ -113,6 +113,19 @@ fast tier passes (27,056 assertions at 0.5.2-dev.52). Session 118 built the ModD
 is solved for him by the all-cores garbage collector, an opt-in switch on General (0.4.134, settled
 decision 54), and the game's chunk thread rests when it has nothing to do (0.4.132, settled decision 53).
 
+### What Session 149 left open (`0.5.4-dev.42`)
+
+- **Not human-tested:** dev.42. Walk away from a tree in blossom or fruit (it must not change as the cache takes over);
+  stand by one for a while, then leave (same); trees not seen since dev.42 should still show the season's estimate.
+- **Shots wanted:** twig cards, blossoms and branch bars against vanilla; winter to spring; the level-0/level-1
+  hand-off, where coarse levels keep the captured look (seasons there only if the shots show a jump).
+- **Accepted limit, not measured:** a tree that changes in the second before the draw edge shows its previous look
+  until its capture and mesh land.
+- **Never compared in game:** the prepared-climate temperature against a direct query at a real tree.
+- **Small:** the reddish trunk in the owner's `2026-12-04_19-19-00` shot; the settings tooltip still describes bare
+  trees as before dev.38; a packed twig-card seam case in the GPU harness (Sol).
+- **Later, if the owner asks:** stamp all terrain in `SeenDay` (`LodSeenDays.WholeColumn`), e.g. for distant crops.
+
 ### What Session 148 left open (`0.5.4-dev.34`)
 
 - **Not human-tested:** dev.33 and dev.34. Lake ice: does distant ice still stand out white, or read too grey beside vanilla's (expected about 85/91/91 against 92/110/110)? If too grey, blend a water tint (agreed with Sol). Fruit trunks: different species in different barks, close to vanilla's (the owner's 2026-12-03 19:52 pair); bark texture at the vanilla edge; no trunk standing above its foliage or drawn black.

@@ -323,6 +323,13 @@ as the entry's colour, where it stores 0 elsewhere: readers before dev.34 resolv
 wood, and keep the stored one, so they draw the trunk in that average rather than black. Readers from dev.34 resolve
 the species' bark. Existing rows change only when recaptured.
 
+**Fruit tree crowns and twigs as palette variants (0.5.4-dev.35-dev.42, Session 149).** More values in that tail: a
+fruit tree crown carries `<species>:<state>` (plain, flowering, fruiting, ripe, dead); wood adds its axis,
+`<species>:plain|dead:x|y|z` (dev.37); a bare or dead crown is `twigs:<u|n|e|s|w>` (dev.38), and a living bare one
+`twigs:<d>:<species>` (dev.40). Formats 4 and 5 carry them unchanged, so blob format and schema remain 5/6. Readers
+before dev.38 resolve a twig variant as foliage and draw a leafy crown; readers before dev.37 ignore the axis. Existing
+rows change only when recaptured.
+
 **Append-only block light within format 4 (0.5.2-dev.21, Session 122).** A fourth tail follows the variants: a `ushort`
 count of lit columns, then a `ushort` column and a `ushort` value for each (`LodBlockLight`: level in bits 0-4, hue in 5-10,
 saturation from 11 up, the game's own numbers). A section with none spends two bytes. Older format-4 readers stop before
@@ -345,6 +352,12 @@ The database table layout may remain SQL-compatible while `SchemaVersion` change
 Session 105 (0.4.118) changes what a `ColumnFingerprint` value MEANS without changing the table or the schema version. The hash now covers only the part of a stored chunk row a capture reads - blocks, fluids, and the block entities whose classes the block registry reports as microblock types - and drops block light, light saturation, entities and their count, the block-entity count, mod data, server mod data, light positions, decors and the placed/removed counters. A row that does not parse as that shape is hashed whole, which is the previous behaviour. Because the meaning changed, a value stored under the old rule can never match and would report its column as changed forever: the cache therefore carries `Meta.FingerprintRule` (now `2`, where the whole-row rule was `1`), and every stored claim is deleted when the stored rule differs, with a log line naming how many went. This is deliberately NOT a schema-meaning bump: the captured sections remain exactly as valid as before, and bumping `SchemaVersion` would discard them for nothing. The same session also makes a schema purge delete `ColumnFingerprint` alongside `Section`, because a claim that survives the deletion of the section it describes lets the sweep skip terrain the cache no longer holds.
 
 Session 105 (0.4.119) changes WHEN a claim is written, not its meaning: a durable capture waits for the next world save, and the claim is then taken from a fresh read of the file rather than from the startup index. Stored rows are unchanged in shape and rule, and a session that ends before that re-read still writes the index-time value.
+
+Session 149 (0.5.4-dev.42) adds the table `SeenDay (Detail, SX, SZ, Quadrant, Look, Day, Runs)`, created in every cache
+and written only by clients: the in-game day a look was last seen in a vanilla chunk column (a level-0 section's
+quadrant), with the exact runs seen (`Runs`, a blob of 8-byte little-endian run keys, `LodSeenDays.Pack`; empty for a
+whole-column look, `Look = ''`). A missing row means never seen, which is how an older cache reads. A format purge
+deletes it with the sections. An older build ignores the table. Blob format and schema meaning are unchanged (5/6).
 
 Session 109 (0.4.126) versions the server cache's sections, without a schema-meaning bump:
 - **Server caches only** (`-server.db`; a client cache never gets these): `Section` gains

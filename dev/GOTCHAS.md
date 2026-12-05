@@ -7613,3 +7613,100 @@ while any owed request is outstanding. Exempt what is still outstanding when adm
 request pauses it again at once.
 
 **Found:** 2026-12-04, Session 147 (Sol, code review of dev.31).
+
+### G446 - An include shared by packed and unpacked terrain programs must compile in each
+
+**Trigger:** code in `lodterrainbody.vsh` (or any include several programs share) that uses a name only one variant
+declares.
+
+**Trap:** dev.38's twig ownership line used `vhIsTwig`, declared inside `#ifdef VH_PACKED`, outside that guard. The
+unpacked `lodterrain` failed to compile, and the renderer returns before planning demand when that program has a load
+error, so no section loaded or meshed: no cached terrain at all, for three builds. The packed programs compiled, and the
+check compiled only those. The engine dumps the failing source into `client-debug.log`.
+
+**Safer action:** guard variant-only code by the variant that declares its names, and compile every `lodterrain*`
+program (`scripts/twig-shader-check.py` does, on both games).
+
+**Found:** 2026-12-05, Session 149 (owner-played dev.40).
+
+### G447 - Rewriting a cached section for display turns a server refresh away
+
+**Trigger:** changing a stored section to show a computed state (a season, a prediction).
+
+**Trap:** `MarkChanged` advances the content revision, and a newer-wins merge decoding at the time sees a newer local
+capture and falls back to filling missing columns, so the server's update is lost. The rewrite also overwrites the last
+state actually seen.
+
+**Safer action:** override at the snapshot (`SectionSnapshot.Of`'s `ISeasonalLooks`), never in the section.
+
+**Found:** 2026-12-04, Session 149 (Sol, round 14).
+
+### G448 - One palette entry serves every column and tree of a section
+
+**Trigger:** showing one captured look differently in different places of a section (per chunk column, per tree).
+
+**Trap:** a resolver keyed only by palette entry gives every run of that entry the same answer.
+
+**Safer action:** give each differing slot its own copy of the entry and repoint its runs in a copy of the runs
+(`SectionSnapshot.SeasonalPalette`); with no difference the runs stay shared. Never change the section.
+
+**Found:** 2026-12-05, Session 149 (Sol, round 20).
+
+### G449 - A loaded fruit tree's change already reaches the client's capture
+
+**Trigger:** wondering whether the client sees a tree change state while its chunk is loaded.
+
+**Trap:** adding a client-side watch duplicates what the game already does.
+
+**Safer action:** none needed: `BlockEntityFruitTreePart.FromTreeAttributes` calls `MarkDirty(true)` on a changed state,
+and `ClientWorldMap.MarkChunkDirty` fires `ChunkDirty`, which queues the column.
+
+**Found:** 2026-12-05, Session 149 (source-traced in the 1.22.7 client).
+
+### G450 - Axis-less fruit wood carries a plain crown's very variant
+
+**Trigger:** reading a palette variant such as `cherry:plain` as a crown, or deduplicating looks by variant.
+
+**Trap:** fruit wood with no axis (a cutting) writes the foliage spelling. Taken first, it marked the look handled and
+the plain crown was never recorded as seen.
+
+**Safer action:** check that the block is fruit foliage before treating a variant as a crown or as handled.
+
+**Found:** 2026-12-05, Session 149 (Sol, round 26).
+
+### G451 - A capture is evidence only for the columns it read
+
+**Trigger:** inferring from a capture result what a chunk column holds.
+
+**Trap:** the worker skips a column it cannot read (`batch[col] == null`) and the section keeps its old runs there; a
+look missing from the result is not gone from the column.
+
+**Safer action:** pass which columns were read (`CaptureObserved`'s `bool[]`) and draw conclusions only there; only a
+capture that read the whole chunk column may create a sighting.
+
+**Found:** 2026-12-05, Session 149 (Sol, round 25).
+
+### G452 - The client's climate probe refuses saturated wet cells
+
+**Trigger:** asking `LodClimateProbe.TryRawClimate` for raw climate in a very wet place.
+
+**Trap:** it reads at sea level and undoes the rainfall height terms; where the engine has clamped rainfall at 255 it
+refuses, so a cell the client holds reads as unknown.
+
+**Safer action:** read the region's climate map directly where a raw value is wanted (`TryRawMapClimate`, the same
+arithmetic as `LodClimateServer.WriteCells`).
+
+**Found:** 2026-12-05, Session 149 (Sol, round 16).
+
+### G453 - A fruit tree's setup copies its root's state without saving
+
+**Trigger:** watching fruit tree state changes to keep a cache current.
+
+**Trap:** `getRootBhSetupListener` copies the root's state into its parts when they load, with no `MarkDirty`, so a
+watch on state changes alone misses the catch-up at load.
+
+**Safer action:** watch it too (`FruitTreeStateWatch` patches it beside `RootBh_OnFruitingStateChange` and
+`OnBlockInteractStop`).
+
+**Found:** 2026-12-04, Session 149 (Sol, round 12).
+

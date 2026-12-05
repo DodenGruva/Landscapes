@@ -3,27 +3,35 @@
 > Tier 2: current state and verification evidence. Historical measurements and development
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
-**Status date:** `2026-12-04`
-**Mod version:** `0.5.4-dev.34` ([Session 148](dev/sessions/SESSION_148.md), commit `604e11f`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, unplayed, not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
+**Status date:** `2026-12-05`
+**Mod version:** `0.5.4-dev.42` ([Session 149](dev/sessions/SESSION_149.md), commit `a9d4bd3`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, unplayed, not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
-**Source files:** `201` C# files under `VintageHorizons/src`
+**Source files:** `206` C# files under `VintageHorizons/src`
 **Assist protocol:** `1` (feature bit 3 and append-only far-climate pair since `0.5.3-dev.6`; `AssistHello.MaxBlobFormat` field 7 since `0.5.4-dev.11`)
 **Blob format:** `5` (native `libzstd` SoA delta format since `0.5.4-dev.11`; backward-compatible format-4 reads and background v5->v4 transcoding for `0.5.3` assist clients)
 **Database schema:** `6` (column fingerprints carry their own rule version, now `2`)
 
 ## Current result
 
+**0.5.4-dev.35-dev.42 (`ee58101` to `a9d4bd3`, Session 149): distant fruit trees in every state.** Verified with `33,965` fast-check assertions and `0` failures on both `1.22.0` and `1.22.7`, the terrain shaders compiled in OpenGL on both, packaged (`dist/dodenslandscapes_0.5.4-dev.42.zip`, 1,229,504 bytes) and copy-installed in both local Mods profiles. dev.40-41 owner-played ("Trees look great! Especially the winter ones"); dev.42 unplayed.
+
+- **Looks (`dev.35`-`dev.38`, decisions 140-142):** bare and dead crowns show the game's twig cards, wood its bars, poles and stubs, blossoms each species' picture; evergreens bloom in leaf.
+- **Freshness and seasons (`dev.39`-`dev.40`, decisions 143-144, G447, G452-G453):** the server recaptures a tree when it changes; trees no one reloaded show the season from the game's own root rules where the climate is real, as a display at the snapshot.
+- **No cached terrain in dev.38-dev.40 (`dev.41`, G446):** a packed-only shader name broke the unpacked `lodterrain`; fixed, and every terrain program is now compiled by the check.
+- **Walking away never changes a tree (`dev.42`, decision 145, G448-G451; owner's rule):** sightings per chunk column naming exact runs, seen while loaded, a one-day hold, carry on from what was seen; the `SeenDay` table is ready to stamp all terrain. Accepted limit: the second before the draw edge.
+- **Open:** play dev.42; the level-0/level-1 hand-off; the temperature path in game ([TODO](dev/TODO.md), "What Session 149 left open").
+
+[Session 149](dev/sessions/SESSION_149.md) records `0.5.4-dev.35` to `0.5.4-dev.42`.
+
+## Previous checkpoints
+
 **0.5.4-dev.33-dev.34 (`02ddc3f`, `604e11f`, Session 148): lake ice and fruit tree trunks.** Verified with `33,604` fast-check assertions and `0` failures on both `1.22.0` and `1.22.7`, packaged (`dist/dodenslandscapes_0.5.4-dev.34.zip`, `94` entries, `1,203,739` bytes, SHA-256 `4da28748d9ab8e56753583a31f4ab876459585254fc5583888de7c2ed84574f3`), copy-installed in both local Mods profiles, reviewed with Sol (dev.33 one round, dev.34 five), unplayed, not pushed.
 
 - **Lake ice at its texture's opacity (`dev.33`, decision 136):** vanilla draws lake ice see-through at 149/255; cached terrain drew it solid at full colour (owner's shots: vanilla's ice about 92/110/110 against ours 145/156/155). Its palette colour is now the texture mean scaled by coverage, 98/108/114, like glacier ice; the glacier seam rule is not extended. Expected to read slightly greyer than vanilla's.
 - **Fruit tree trunks in their species' bark (`dev.34`, decision 137, G437-G441):** every trunk drew 116/92/67, the cut end's colour, for every species. Capture now records the species from the trunk's block entity as a palette variant (`species:plain|dead`); a trunk draws its species' bark colour and, in the seam band, its texture, aged bark when dead, every species' bark averaged when unknown. Servers store the average for older clients; barks are reserved before texture collection for two-page atlases; imported sections keep fruit tree variant colours (foliage too, which had been losing species and season). Existing caches change on recapture.
 - **Open:** play both; the bark texture on a two-page atlas; a 0.5.3 client against a dev.34 server ([TODO](dev/TODO.md), "What Session 148 left open").
-
-[Session 148](dev/sessions/SESSION_148.md) records `0.5.4-dev.33` and `0.5.4-dev.34`.
-
-## Previous checkpoints
 
 **0.5.4-dev.31-dev.32 (`cd750d8`, `cd85eb6`, Session 147): Farseer previews pause and resume.** Verified with fast checks, `0` failures on both `1.22.0` and `1.22.7` (`33,574` and `33,533` assertions on the final runs), packaged (`dist/dodenslandscapes_0.5.4-dev.32.zip`, `94` entries, `1,201,549` bytes, SHA-256 `c517decaeb8f46953d7bc4c131e2ec7e58aacabd483662b1ceba8e895a979b5a`), copy-installed in both local Mods profiles, designed and reviewed with Sol and an independent Opus review, unplayed, not pushed.
 

@@ -1206,6 +1206,46 @@ live until the exact replacement persistence revision is acknowledged.
 139. **A younger preview's answer proves older ones were dropped; refinements wait their turn** (`0.5.4-dev.32`, unplayed, [Session 147](sessions/SESSION_147.md)).
     Peeks are served and answered first in, first out (G443), so `LodPreviewQueue.TakeDropped` retires every older in-flight attempt when one lands, before any early return, and re-checks them for existence at once. Drops do not use up the expiry retry; three quick drops (`MaxDrops`) are one failure: the first sends the candidate to `delayedProbes` for one re-check after 5 minutes while demanded, the second lets it go. Expiry keeps the drop count. `IssueWork` order: previews, required `deferredProbes`, discovery, then `coastProbes` (coastline refinements, kept through a pause) with the budget left; a refinement no demand covers is released. Rejected: waiting for expiry; letting a thrice-dropped tile go at once.
 
+140. **Bare and dead fruit tree crowns draw the game's twig cards** (`0.5.4-dev.38`, [Session 149](sessions/SESSION_149.md)).
+    Capture records such a crown as its foliage block with the variant `twigs:<u|n|e|s|w>[:species]` (`LodFruitTwigs`).
+    Level 0 draws one packed record per card, and `vhTwigVertex` rebuilds the game's corners with its fixed per-block
+    shift and tilt; ownership asks the card's cell (G446 for the guard). Every other reader takes twigs for air (`Thin`,
+    `Crossed`), and the mip vote passes them to the ground. Dead crowns carry no species, so no season leafs them out.
+
+141. **Fruit tree wood takes the game's shapes** (`0.5.4-dev.37`, [Session 149](sessions/SESSION_149.md)).
+    Wood carries `species:plain|dead:x|y|z` from `PartType` and `GrowthDir`; level 0 draws bars along X or Z, the stem
+    pole and joins inferred from neighbouring bars (sub-block boxes 40-46). The mip vote groups wood by look whatever
+    its axis, and parents drop the axis.
+
+142. **Blossoms come from each species' blossom picture** (`0.5.4-dev.36`, [Session 149](sessions/SESSION_149.md)).
+    A deciduous crown in bloom is cut from its species' `largeblossom` picture (0.8 blossom, 0.2 bark); evergreens bloom
+    as tinted leaf with the blossom's share. Blossom pictures are reserved with the barks before texture collection.
+
+143. **The server keeps distant fruit trees current** (`0.5.4-dev.39`, [Session 149](sessions/SESSION_149.md)).
+    The sweep fingerprint watches `BlockEntityFruitTreeFoliage` (branches excluded: the root's timers tick), and
+    `FruitTreeStateWatch` (Harmony, server side) queues a column when a part's look changed in
+    `RootBh_OnFruitingStateChange`, `OnBlockInteractStop` or `getRootBhSetupListener` (G453).
+
+144. **Distant fruit trees show the season as a display, never a rewrite** (`0.5.4-dev.40`, [Session 149](sessions/SESSION_149.md)).
+    `LodFruitSeason.Replay` is the game's root machine (checked against `FruitTreeRootBH.onRootTick` by reflection),
+    with species' average traits. `LodFruitSeasonView` swaps the crown's palette entry where a level-0 section is copied
+    for meshing (`ISeasonalLooks`, G447), and the fog's heights read the same flags. The temperature is the game's at
+    the tree's place, from the client's climate map or climate memory only (owner: the season wins where the climate
+    is known, the last state seen where it is not; G452). One place per section, 0.3 ms of work a frame, eight climate
+    rechecks a frame, a cooldown after a failed temperature. Coarse levels keep the captured look.
+
+145. **Walking away never changes a fruit tree** (`0.5.4-dev.42`, unplayed, [Session 149](sessions/SESSION_149.md); owner, 2026-12-05).
+    `LodSeenDays` holds the in-game day each look was seen per vanilla chunk column, naming the exact runs, in the
+    cache's `SeenDay` table. Only a capture of loaded chunks that read the whole chunk column creates or renews one
+    (G451); a column still loaded is seen again each root step; a copy from elsewhere keeps only the runs it left
+    standing (`ForeignContentChanged`); looks are gathered across foliage blocks, wood excluded (G450). A seen crown
+    keeps its look for `SeenHoldDays` (one game day), then carries on from the seen state and day (`Replay` with
+    `Seen`); a never-seen crown takes the estimate. The snapshot gives each slot (quadrant, seen) that shows otherwise
+    its own palette copy (G448). Changed chunk columns holding sightings jump the capture queue (`LodColumnQueue`).
+    The record is ready to stamp all terrain: `LodSeenDays.WholeColumn`, bound to no runs. Accepted limit: a tree
+    that changes in the second before the player crosses vanilla's draw edge shows its previous look until its
+    capture and mesh land.
+
 ## Concurrency invariants
 
 - No worker mutates `LodWorld` or a live section.
