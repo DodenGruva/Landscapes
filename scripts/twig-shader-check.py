@@ -1,6 +1,7 @@
 """Usage: python scripts/twig-shader-check.py REPO GAME
 
-Compile and link every packed terrain program (lodterrainpacked*), includes expanded once each as
+Compile and link every terrain program (lodterrain*: the unpacked ones too, since 0.5.4-dev.38
+broke lodterrain with a packed-only name and this check compiled only the packed), includes expanded once each as
 the game does, in a hidden OpenGL context from the game's Lib/glfw3.dll; no game process starts.
 Then render the fruit tree twig cards' vhTwigVertex (lodsubblock.vsh, 0.5.4-dev.38) for every card,
 eight world positions and eyes on both sides, and compare each corner and its picture's u, v with
@@ -45,8 +46,8 @@ try:
     version = C.c_char_p(gl.fn("GetString", C.c_char_p, C.c_uint)(0x1F02)).value
     print("OpenGL", version.decode(), "/", gl.fn("GetString", C.c_char_p, C.c_uint)(0x1F01).decode())
 
-    # 1. Every packed terrain program compiles and links.
-    names = sorted({p.stem for p in (ours / "shaders").glob("lodterrainpacked*.vsh")})
+    # 1. Every terrain program compiles and links.
+    names = sorted({p.stem for p in (ours / "shaders").glob("lodterrain*.vsh")})
     for name in names:
         vsh = expand((ours / "shaders" / (name + ".vsh")).read_text())
         fsh = expand((ours / "shaders" / (name + ".fsh")).read_text())

@@ -294,10 +294,14 @@ void main()
     }
 #endif
 #include lodvertexsurface.vsh
+#ifdef VH_PACKED
 #ifndef VH_NO_SEAM
     // A twig card leans up to a third of a block out of its cell, across a chunk edge where one is
     // near. Vanilla draws it whole with its own chunk, so ownership asks its cell, not each pixel.
+    // Packed records only: the unpacked lodterrain program has no twig cards and no vhIsTwig, and
+    // without this guard it did not compile, so nothing cached drew (0.5.4-dev.38 to dev.40).
     if (vhIsTwig) sectionLocal = vec3(vhX0, vhY0, vhZ0) + 0.5;
+#endif
 #endif
 
     // LodBlockLightTiles: 64 texels to a tile at every level, 32 tiles to a row.

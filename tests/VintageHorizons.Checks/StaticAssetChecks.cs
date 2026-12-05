@@ -1196,8 +1196,9 @@ public static class StaticAssetChecks
             "the fragment body branches on the variant exactly once");
         c.Eq(8, Occurrences(vertex, "#ifndef VH_PACKED"),
             "non-packed vertex branches cover inputs, expanded texture payloads, climate/tint, water waves, and redundant varyings");
-        c.Eq(1, Occurrences(vertex, "#ifdef VH_PACKED"),
-            "the vertex body branches once to decode pulled packed quads");
+        c.Eq(2, Occurrences(vertex, "#ifdef VH_PACKED"),
+            "the vertex body branches twice on packed quads: to decode them, and for a twig card's ownership "
+            + "cell (only packed records carry twigs; unguarded it broke the unpacked lodterrain, 0.5.4-dev.38)");
         c.Eq(7, Occurrences(fragment, "#ifdef VH_PACKED"),
             "packed fragment branches move climate/season/albedo post-Early-Z, specialize opaque-only varyings/water bypass, and apply far wall self-shadowing");
         c.True(vertex.Contains("uint vhQuad = uint(gl_VertexID) / 4u;", StringComparison.Ordinal)
