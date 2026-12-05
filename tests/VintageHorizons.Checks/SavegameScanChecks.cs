@@ -26,6 +26,7 @@ public static class SavegameScanChecks
         {
             FingerprintsFollowTheSavegame(c, Path.Combine(dir, "world.vcdbs"));
             FingerprintCoversTheLandscapeOnly(c, Path.Combine(dir, "landscape.vcdbs"));
+            FingerprintWatchesFruitTreeFoliage(c, Path.Combine(dir, "fruit.vcdbs"));
             ClaimRereadsPassAFullAuditBacklog(c, Path.Combine(dir, "claims.vcdbs"));
         }
         finally
@@ -388,6 +389,52 @@ public static class SavegameScanChecks
         c.True(scan.ReadFingerprints(garbageAgain), "the edited unparseable row fingerprints");
         c.True(first != LodSavegameScan.Seal(garbageAgain[LodColumnMap.Key(Cx, Cz)]),
             "an unparseable row that changes is still reported as changed");
+    }
+
+    /// <summary>
+    /// A fruit tree changing season keeps its block ids; only its foliage's stored state moves
+    /// (0.5.4-dev.39). The sweep must see that, and must not see the trunk's root timers, which
+    /// are rewritten as the tree lives.
+    /// </summary>
+    static void FingerprintWatchesFruitTreeFoliage(Check c, string path)
+    {
+        c.True(LodSavegameScan.FingerprintWatches(typeof(Vintagestory.GameContent.BlockEntityFruitTreeFoliage)),
+            "the fingerprint watches fruit tree foliage");
+        c.False(LodSavegameScan.FingerprintWatches(typeof(Vintagestory.GameContent.BlockEntityFruitTreeBranch)),
+            "but not fruit tree branches, whose root's timers tick");
+        c.True(LodSavegameScan.FingerprintWatches(typeof(Vintagestory.GameContent.BlockEntityMicroBlock))
+                && LodSavegameScan.FingerprintWatches(typeof(Vintagestory.GameContent.BlockEntityChisel)),
+            "chiselled blocks are still watched, subclasses included");
+        c.False(LodSavegameScan.FingerprintWatches(typeof(Vintagestory.GameContent.BlockEntityBerryBush)),
+            "and a berry bush's growth still is not");
+
+        const int Cx = 210, Cz = 310;
+        long position = Index(Cx, 0, Cz);
+        CreateWorld(path, new[] { (position, (byte)1) }, new[] { position });
+        using var reader = new LodSavegameReader(new CaptureLogger(), path);
+        c.True(reader.Open(), "the fruit tree fixture opens");
+        // The class codes the base game registers its fruit tree parts under.
+        var scan = new LodSavegameScan(reader, new[] { "MicroBlock", "DynamicTreeFoliage" });
+
+        ulong Fingerprint(byte[] foliage, byte[] branch)
+        {
+            var row = new List<byte>();
+            row.AddRange(Field(1, new byte[] { 10, 11, 12 }));
+            row.AddRange(Field(8, BlockEntity("DynamicTreeBranch", branch)));
+            row.AddRange(Field(8, BlockEntity("DynamicTreeFoliage", foliage)));
+            row.AddRange(Field(16, new byte[] { 1 }));
+            WriteBlob(path, position, row.ToArray());
+            var prints = new Dictionary<long, LodColumnFingerprint>();
+            return scan.ReadFingerprints(prints) && prints.TryGetValue(LodColumnMap.Key(Cx, Cz), out var print)
+                ? LodSavegameScan.Seal(print)
+                : 0;
+        }
+
+        byte[] plain = { 30, 1 }, bare = { 30, 6 }, timers = { 50, 1 }, laterTimers = { 50, 2 };
+        ulong start = Fingerprint(plain, timers);
+        c.True(start != 0, "the fruit tree fixture fingerprints");
+        c.Eq(start, Fingerprint(plain, laterTimers), "the trunk's root timers moving leaves the fingerprint alone");
+        c.True(start != Fingerprint(bare, timers), "the foliage going bare moves the fingerprint");
     }
 
     /// <summary>One length-delimited protobuf field, as the engine writes a chunk row's parts.</summary>

@@ -246,6 +246,9 @@ public class LodServerCaptureSystem : ModSystem
         sapi.Event.ChunkDirty += OnChunkDirty;
         sapi.Event.DidBreakBlock += (_, _, blockSel) => QueueAt(blockSel?.Position);
         sapi.Event.DidPlaceBlock += (_, _, blockSel, _) => QueueAt(blockSel?.Position);
+        // A fruit tree changing season or being picked keeps its block ids, so neither event
+        // above nor ChunkDirty sees it (FruitTreeStateWatch).
+        FruitTreeStateWatch.Install(Mod.Logger, QueueAt);
 
         // Sweep before pregen, and not only because it is cheaper. Sweeping loads terrain
         // that already exists; pregen makes more. Doing the free work first means an
@@ -1167,8 +1170,9 @@ public class LodServerCaptureSystem : ModSystem
     /// Which block-entity classes the savegame fingerprint must keep watching, asked of the
     /// game's own registry rather than named here.
     ///
-    /// The capture reads exactly one kind of block entity: a chiselled block, whose materials
-    /// stand in for a block that has no colour of its own (<see cref="LodChiselStandIn"/>).
+    /// The capture reads two kinds of block entity: a chiselled block, whose materials
+    /// stand in for a block that has no colour of its own (<see cref="LodChiselStandIn"/>), and
+    /// a fruit tree's foliage, whose state picks its look (<see cref="LodSavegameScan.FingerprintWatches"/>).
     /// Every registered block names the entity class it carries, so a mod's own microblock
     /// subclass is found the same way vanilla's two are - hard-coding "MicroBlock" would drop
     /// it from the fingerprint silently, and its chiselled structures would then stop being
@@ -1184,7 +1188,7 @@ public class LodServerCaptureSystem : ModSystem
                 string? code = block?.EntityClass;
                 if (string.IsNullOrEmpty(code) || classes.Contains(code)) continue;
                 Type? type = sapi.ClassRegistry.GetBlockEntity(code);
-                if (type != null && typeof(BlockEntityMicroBlock).IsAssignableFrom(type))
+                if (type != null && LodSavegameScan.FingerprintWatches(type))
                 {
                     classes.Add(code);
                 }
@@ -1660,5 +1664,6 @@ public class LodServerCaptureSystem : ModSystem
         pipeline = null;
         pendingWorldGens.Clear();
         ChunkThreadRest.Uninstall();
+        FruitTreeStateWatch.Uninstall(Mod.Logger);
     }
 }

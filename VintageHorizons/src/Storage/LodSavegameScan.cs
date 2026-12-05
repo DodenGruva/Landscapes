@@ -96,6 +96,23 @@ public sealed class LodSavegameScan
                 .ToArray();
     }
 
+    /// <summary>
+    /// Whether the fingerprint watches a block-entity class: one whose stored contents the
+    /// capture draws.
+    ///
+    /// A chiselled block (<c>BlockEntityMicroBlock</c> and every subclass, a mod's included):
+    /// distant ruins are drawn from its materials. A fruit tree's foliage
+    /// (<c>BlockEntityFruitTreeFoliage</c>, 0.5.4-dev.39): its state is bare, flowering, ripe or
+    /// dead with the same block ids, and its stored attributes are that state, whether it was
+    /// picked, its species and shape, nothing that ticks. Branches are left out on purpose: the
+    /// trunk carries the tree's root, whose growth and climate timers are rewritten as the tree
+    /// lives, and watching them would reload every visited fruit tree's column each session for
+    /// nothing. A dead tree's wood follows its foliage, which dies with it.
+    /// </summary>
+    public static bool FingerprintWatches(Type type) =>
+        typeof(Vintagestory.GameContent.BlockEntityMicroBlock).IsAssignableFrom(type)
+        || typeof(Vintagestory.GameContent.BlockEntityFruitTreeFoliage).IsAssignableFrom(type);
+
     static bool[] BuildDroppedFields(params int[] numbers)
     {
         var dropped = new bool[MaxKnownField];
