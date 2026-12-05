@@ -25,7 +25,11 @@
 
 ## Previous checkpoints
 
-**0.5.4-dev.31-dev.32 (`cd750d8`, `cd85eb6`, Session 147): Farseer previews pause and resume.** Record pending: [Session 147](dev/sessions/SESSION_147.md) is a placeholder until that session writes it.
+**0.5.4-dev.31-dev.32 (`cd750d8`, `cd85eb6`, Session 147): Farseer previews pause and resume.** Verified with fast checks, `0` failures on both `1.22.0` and `1.22.7` (`33,574` and `33,533` assertions on the final runs), packaged (`dist/dodenslandscapes_0.5.4-dev.32.zip`, `94` entries, `1,201,549` bytes, SHA-256 `c517decaeb8f46953d7bc4c131e2ec7e58aacabd483662b1ceba8e895a979b5a`), copy-installed in both local Mods profiles, designed and reviewed with Sol and an independent Opus review, unplayed, not pushed.
+
+- **Pause, never stop (`dev.31`, decision 138, G442, G444-G445):** ModDB players on heavy modpacks lost previews for the session at every login. One chunk-thread tick serves one peek, then up to 30 generation steps (15 on Linux), so a healthy tick outlasted the 20 s window. `LodPreviewAdmission` now pauses admission on silence and reopens after a doubling cooldown (30 s to 10 min) once anything answers, proving life with one existence check; no chat (owner's choice); the error brake stays latched.
+- **Dropped previews retried at once (`dev.32`, decision 139, G443):** a younger preview coming back proves older in-flight ones were dropped (first in, first out), so they no longer hold a slot for 5 minutes; coastline refinements asked for during a pause are kept.
+- **Open:** play on a heavy pack; the third report's freeze; possible engine queue growth on very slow packs ([TODO](dev/TODO.md), "What Session 147 left open").
 
 **0.5.4-dev.27-dev.30 (`470749f`, `aec33c2`, `1822a0c`, `2fdeaa0`, Session 146): the shader table, sub-blocks, and ground one block above the feet.** Verified with `33,533` fast-check assertions and `0` failures on both `1.22.0` and `1.22.7`, packaged (`dist/dodenslandscapes_0.5.4-dev.30.zip`, `94` entries, `1,197,521` bytes, SHA-256 `b28adb16679cc589dd6f64a5470e6b936394458333b994a72b52d0ec9a97fca3`), copy-installed in both local Mods profiles, not pushed. Each designed and reviewed with ChatGPT Sol to `[APPROVE]`.
 

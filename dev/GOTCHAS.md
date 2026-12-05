@@ -3878,8 +3878,8 @@ or was killed.
 with it leaves out every pause. In 0.4.80, "answered again 2 s after previews were stopped" spanned
 minutes of wall time.
 
-**Safer action:** use it deliberately where paused time must not count; the silhouette stall watch
-does. Say which clock a logged duration uses, and otherwise use wall-clock time.
+**Safer action:** use it deliberately where paused time must not count; the silhouette preview
+admission (`LodPreviewAdmission`, formerly the stall watch) does. Say which clock a logged duration uses, and otherwise use wall-clock time.
 
 **Found:** 2026-09-14, Session 93 (source-traced, decompiled 1.22.7; log-measured).
 
@@ -3915,7 +3915,8 @@ previews on a heavily modded world.
 
 **Safer action:**
 - Never assume the thread answers promptly.
-- Count your own answers and stop early (G199, `LodGenerationStallWatch`).
+- Count your own answers and pause admission when they stop; never latch off for the session (G199,
+  G442, `LodPreviewAdmission`).
 - Stop on worldgen errors (`LodWorldgenErrorBrake`).
 - Keep few items queued on the thread.
 
@@ -5191,10 +5192,11 @@ pause's CompareExchange and is dropped with no callback (decompiled 1.22.7). A
 Silence from one peek therefore does not mean the thread is stuck: suspends keep succeeding and the
 chunk thread keeps making passes.
 
-**Safer action:** judge silence against the chunk thread's own progress (`ChunkThreadRest` pass
-counts): silent while passes advance means lost, so re-issue once; silent with the thread standing
-still is a stall (the 0.4.77 case). Keep a request's identity so a late answer to the first copy
-lands harmlessly.
+**Safer action:** keep a request's identity so a late answer to the first copy lands harmlessly.
+Since 0.5.4-dev.32 a drop is proven by order: a younger preview coming back means every older one
+still in flight was dropped (G443), and those are retried at once. Pass counts are log-only: until
+dev.31, silence while passes advanced was called lost, which could throw away a valid peek still
+queued behind other producers (Session 147).
 
 **Found:** 2026-10-07, Session 113 (owner's log; timing-consistent, the mechanism source-traced).
 
@@ -7554,3 +7556,60 @@ hold.
 top-down order and stopping at a gap, a run that does not move the foot, or a different kind (`LodMesher.CanopyStart`).
 
 **Found:** 2026-12-04, Session 148 (Sol, review of dev.34).
+
+### G442 - One chunk-thread tick serves one peek, then up to 30 generation steps
+
+**Trigger:** deciding the world generator is stuck because a peek or probe has not answered.
+
+**Trap:** each `ServerSystemSupplyChunks.OnSeparateThreadTick` dequeues at most one peek, drains every existence
+check, then runs up to `MagicNum.ChunkColumnsToGeneratePerThreadTick` generation steps (30; Linux installs get 15
+through a config migration). On a heavy modpack a step that really generates can take most of a second, so a healthy
+tick lasts more than 20 s and the next peek waits for the tick after. `LodGenerationStallWatch` called that a stall,
+latched previews off for the session and told players "the world generator stopped answering" at every login.
+
+**Safer action:** treat silence as load: pause admission and resume, never latch (`LodPreviewAdmission`, decision
+138). Prove life with `TestMapChunkExists`, which queues a database query and answers whatever the result, loaded
+column or not, and has no pause gate in the supplier.
+
+**Found:** 2026-12-04, Session 147 (ModDB reports; source-traced, decompiled 1.22.7, checked by Sol).
+
+### G443 - Peeks are served and answered first in, first out
+
+**Trigger:** deciding whether an unanswered preview was dropped (G273) or is still waiting.
+
+**Trap:** waiting for the 5-minute expiry holds one of the four in-flight slots per dropped peek, so a few Escape
+pauses in singleplayer stall every preview. Yet the order already says what happened: the engine's peek queue has one
+consumer (the chunk thread), and every callback reaches the main thread through the same first-in, first-out queue
+(verified on the 1.22.0 and 1.22.7 decompiles).
+
+**Safer action:** number attempts in submission order; when attempt N comes back, every older attempt still in
+flight was dropped (`LodPreviewQueue.TakeDropped`). Run the inference before any early return, since an empty or stale
+callback proves the order too. It holds only while nothing reorders peeks or their callbacks.
+
+**Found:** 2026-12-04, Session 147 (independent review of dev.31; designed with Sol).
+
+### G444 - A discovery cursor that moves before the claim strands released work
+
+**Trigger:** dropping, expiring or giving up on a silhouette candidate.
+
+**Trap:** `ProbeNext` marks a column `attempted` and advances the player's spiral before it takes the tile claim.
+Releasing only the claim leaves the candidate behind the cursor: a player who stands still never gets that tile.
+
+**Safer action:** a retry keeps the same candidate with its claim; a terminal drop releases the claim and clears
+`attempted`; a candidate dropped repeatedly is re-checked once after 5 minutes while some player's reach still covers
+it (`ReleaseCandidate`, `delayedProbes`, `AnyDemandCovers`).
+
+**Found:** 2026-12-04, Session 147 (Sol, design review).
+
+### G445 - One "last answered" mark hides a later freeze
+
+**Trigger:** a watchdog that measures silence on requests it has sent.
+
+**Trap:** if any answer marks every earlier request as answered, one reply to an old request resets the clock while
+newer requests sit unanswered, and a real freeze after it goes unseen.
+
+**Safer action:** track each request by sequence (`LodPreviewAdmission.Issued`, `Answered`, `Retired`); silence counts
+while any owed request is outstanding. Exempt what is still outstanding when admission reopens, or one dropped
+request pauses it again at once.
+
+**Found:** 2026-12-04, Session 147 (Sol, code review of dev.31).

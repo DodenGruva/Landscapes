@@ -4,7 +4,9 @@
 
 ## Start here
 
-Read [Session 148](sessions/SESSION_148.md) for **0.5.4-dev.33-dev.34** (`604e11f`; fast checks `33,604` assertions, `0` failures on `1.22.0` and `1.22.7`; copy-installed in both local Mods profiles, unplayed, not pushed): distant lake ice at its texture's opacity (dev.33, decision 136) and fruit tree trunks in their species' bark, textured near the edge (dev.34, decision 137, G437-G441). Open items under **"What Session 148 left open"** below. [Session 147](sessions/SESSION_147.md) (`0.5.4-dev.31`-`dev.32`, Farseer previews pause and resume) is a placeholder until that session writes its record.
+Read [Session 148](sessions/SESSION_148.md) for **0.5.4-dev.33-dev.34** (`604e11f`; fast checks `33,604` assertions, `0` failures on `1.22.0` and `1.22.7`; copy-installed in both local Mods profiles, unplayed, not pushed): distant lake ice at its texture's opacity (dev.33, decision 136) and fruit tree trunks in their species' bark, textured near the edge (dev.34, decision 137, G437-G441). Open items under **"What Session 148 left open"** below.
+
+Read [Session 147](sessions/SESSION_147.md) for **0.5.4-dev.31-dev.32** (`cd85eb6`; fast checks `0` failures on `1.22.0` and `1.22.7`; copy-installed in both local Mods profiles, unplayed, not pushed): Farseer previews pause on silence and resume, instead of stopping for the session with "the world generator stopped answering" (dev.31, decision 138, G442, G444-G445; no chat, owner's choice), and dropped previews are inferred from first-in, first-out order and retried at once, with coastline refinements kept through a pause (dev.32, decision 139, G443). Open items under **"What Session 147 left open"** below.
 
 Read [Session 146](sessions/SESSION_146.md) for **0.5.4-dev.21-dev.30** (`2fdeaa0`; fast checks `33,533` assertions, `0` failures on `1.22.0` and `1.22.7`; copy-installed in both local Mods profiles, not pushed): distant glacier ice at its texture's opacity (dev.21, decision 127), cached light from `applyLight`'s closed form with the level-0 grey so a raised `minbrightness` no longer turns cached ground cyan (dev.22, decision 128, G311; owner: "Minbrightness matches great"), dev.23's slab-mod glacier half blocks plus glacier seam faces on level-0 chunk planes (decision 129, G426-G428), slab steps at the vanilla edge (dev.24, decision 130, G429; owner: no more holes), slabs under water and the wavy sea-floor sand tiles (dev.25, decisions 131-132, G430-G431; owner: "Looks good"), and slabs at the waterline as a `wet:` palette variant (dev.26, decision 131, G432-G433). Open items under **"What Session 146 left open"** below. dev.27-dev.30: the game's shader table grows to fit every mod (decision 133, G434), level-0 sub-blocks (decision 134; dev.29 removed their AMD per-vertex cost, G435), and packed back-face tests measured from the eye, not the feet (decision 135, G436; owner: "It's fixed.").
 
@@ -117,6 +119,20 @@ decision 54), and the game's chunk thread rests when it has nothing to do (0.4.1
 - **Two-page atlas:** the bark reservation is source-traced only (the owner's atlas is one page). On the RTX 3060 Ti machine, read `client-debug.log` for `Fruit tree bark <variant>: ... atlas page N, texture slot S` and the startup line's "fruit tree barks reserved".
 - **Not tried live:** a 0.5.3 client against a dev.34 server (expected: trunks in the bark average, held by a fixture).
 - **Mod fruit trees** with bark outside a `fruittree` folder are not reserved early; on a two-page atlas they may keep only their colour.
+
+### What Session 147 left open (`0.5.4-dev.32`)
+
+- **Not human-tested:** dev.31 and dev.32, and no affected ModDB player has tried them. On a heavy modpack, look in the
+  server log for "has not answered for", "answering again; previews resume" and "previews were dropped by the engine"
+  lines, and check that silhouettes keep filling in after a pause.
+- **The third ModDB report's freeze** (no new chunks, "Host not responding", a 2.5-minute exit) is unexplained; ask for
+  a server log with dev.32. The pause line lists what was outstanding when silence began.
+- **Engine peek-queue growth on very slow packs** (past about 75 s per preview, about 8 an hour at 90 s by estimate):
+  if logs show it, bound all submissions while expired attempts are unresolved (Sol's suggestion).
+- **Small, deferred:** a late answer does not cancel its retry (one wasted preview after 5 minutes); the drop log line
+  can announce retries that cleanup then releases; `Checked` allows one re-check per candidate lifetime.
+- **Owner decision:** `ProbeNext` marks a column `attempted` before taking the tile claim, so a tile's other lattice
+  columns are skipped while its first probe is out, until the player re-centres (pre-existing).
 
 ### What Session 146 left open (`0.5.4-dev.30`)
 
