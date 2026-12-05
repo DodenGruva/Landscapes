@@ -245,16 +245,28 @@ public static class TwigChecks
 
     static void Classification(Check c)
     {
-        c.True(LodFruitTwigs.VariantOf(BlockFacing.UP) == "twigs:u" && LodFruitTwigs.VariantOf(BlockFacing.DOWN) == "twigs:u"
-                && LodFruitTwigs.VariantOf(BlockFacing.NORTH) == "twigs:n" && LodFruitTwigs.VariantOf(BlockFacing.EAST) == "twigs:e"
-                && LodFruitTwigs.VariantOf(BlockFacing.SOUTH) == "twigs:s" && LodFruitTwigs.VariantOf(BlockFacing.WEST) == "twigs:w"
-                && LodFruitTwigs.VariantOf(null) == "twigs:u",
-            "a crown's twigs name the way it grows, as the game picks foliage-ver or foliage-hor-*");
-        c.True(ReferenceEquals(LodFruitTwigs.VariantOf(BlockFacing.EAST), LodFruitTwigs.VariantOf(BlockFacing.EAST)),
-            "one string per direction");
-        c.True(LodFruitTwigs.IsTwigs("twigs:w") && !LodFruitTwigs.IsTwigs("twigs:x") && !LodFruitTwigs.IsTwigs("cherry:bare")
-                && !LodFruitTwigs.IsTwigs(null) && !LodFruitTwigs.IsTwigs("wet:twigs:u"),
-            "only a twig variant reads as one");
+        c.True(LodFruitTwigs.VariantOf(BlockFacing.UP, "cherry") == "twigs:u:cherry"
+                && LodFruitTwigs.VariantOf(BlockFacing.DOWN, "cherry") == "twigs:u:cherry"
+                && LodFruitTwigs.VariantOf(BlockFacing.NORTH, "pear") == "twigs:n:pear"
+                && LodFruitTwigs.VariantOf(BlockFacing.EAST, "pear") == "twigs:e:pear"
+                && LodFruitTwigs.VariantOf(BlockFacing.SOUTH, "pear") == "twigs:s:pear"
+                && LodFruitTwigs.VariantOf(BlockFacing.WEST, "pear") == "twigs:w:pear"
+                && LodFruitTwigs.VariantOf(null, "pear") == "twigs:u:pear",
+            "a crown's twigs name the way it grows, as the game picks foliage-ver or foliage-hor-*, and its species");
+        c.True(ReferenceEquals(LodFruitTwigs.VariantOf(BlockFacing.EAST, "pear"), LodFruitTwigs.VariantOf(BlockFacing.EAST, "pear")),
+            "one string per direction and species");
+        c.True(LodFruitTwigs.VariantOf(BlockFacing.WEST) == "twigs:w" && LodFruitTwigs.VariantOf((BlockFacing?)null) == "twigs:u"
+                && LodFruitTwigs.SpeciesOf(LodFruitTwigs.VariantOf(BlockFacing.NORTH)) == null,
+            "a dead crown's twigs name only the way it grows");
+        c.True(LodFruitTwigs.IsTwigs("twigs:w:pear") && LodFruitTwigs.IsTwigs("twigs:w")
+                && !LodFruitTwigs.IsTwigs("twigs:x") && !LodFruitTwigs.IsTwigs("twigs:x:pear")
+                && !LodFruitTwigs.IsTwigs("twigs:w:") && !LodFruitTwigs.IsTwigs("twigs:wpear")
+                && !LodFruitTwigs.IsTwigs("cherry:bare") && !LodFruitTwigs.IsTwigs(null)
+                && !LodFruitTwigs.IsTwigs("wet:twigs:u"),
+            "only a twig variant reads as one, with or without its species");
+        c.True(LodFruitTwigs.DirectionOf("twigs:s:pear") == 3 && LodFruitTwigs.DirectionOf("twigs:s") == 3
+                && LodFruitTwigs.SpeciesOf("twigs:s:pear") == "pear" && LodFruitTwigs.SpeciesOf("twigs:s") == null,
+            "its direction reads either way, its species only where it was written");
         c.Eq((byte)(LodPaletteEntry.FlagThin | LodPaletteEntry.FlagCrossed), LodBlockPolicy.VariantFlags(0, "twigs:n"),
             "twigs are thin crossed cover, which every reader but level 0 passes through");
         c.Eq((byte)7, LodBlockPolicy.VariantFlags(7, "cherry:ripe"), "any other variant keeps its block's flags");

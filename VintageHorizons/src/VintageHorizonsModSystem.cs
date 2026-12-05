@@ -709,6 +709,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         };
         renderer.ContinueLoadingWhilePaused = config.LoadWhilePaused;
         renderer.PausedLoadingPump = PumpPausedLoading;
+        renderer.FruitSeason = CreateFruitSeason(renderer, pipeline);
         CreateSilhouettes();
         ApplySilhouetteSettings(ConfiguredSilhouetteSettings());
 
@@ -4330,6 +4331,9 @@ public partial class VintageHorizonsModSystem : ModSystem
         // Fruit tree looks hold texture slots from the registry just cleared; the next world hands
         // those numbers to other pictures (Sol, review of 0.5.4-dev.34).
         ClearFruitLooks();
+        // The season display's places and stand-in entries belong to the world just left, and its
+        // entries hold texture slots from the registry just cleared (Sol, round 15).
+        renderer.FruitSeason?.Reset();
     }
 
     void ClearFruitLooks()
@@ -7421,7 +7425,11 @@ public partial class VintageHorizonsModSystem : ModSystem
         renderer.DistantAntiAliasing = v.DistantAntiAliasing;
 
         fruitTreeColors = v.FruitTreeColorsOn;
-        if (fruitChanged) pipeline.RefreshVariantLooks();
+        if (fruitChanged)
+        {
+            pipeline.RefreshVariantLooks();
+            renderer.FruitSeason?.Reset();
+        }
         if (shapeChanged) renderer.RemeshAll();
     }
 
@@ -7444,6 +7452,50 @@ public partial class VintageHorizonsModSystem : ModSystem
         pipeline.SetTextureSlotsEnabled(true);
         renderer.TextureSlotSourceReady = pipeline.TextureSlotsPrepared;
         renderer.BlendPipelineEnabled = enabled;
+        renderer.FruitSeason?.Reset();
+    }
+
+    /// <summary>
+    /// Distant fruit trees in the season's look (0.5.4-dev.40, LodFruitSeasonView): each species'
+    /// average traits from the game's own fruit tree branch block, the first that defines it.
+    /// </summary>
+    LodFruitSeasonView CreateFruitSeason(LodTerrainRenderer terrain, LodPipeline lodPipeline)
+    {
+        // Read when first asked, once a section with a crown is being drawn: a block's traits are
+        // set by its OnLoaded, which this start may come before.
+        Dictionary<string, LodFruitSeason.Traits>? traits = null;
+        bool[]? foliage = null;
+        void Read()
+        {
+            traits = new Dictionary<string, LodFruitSeason.Traits>(StringComparer.Ordinal);
+            foliage = new bool[capi!.World.Blocks.Count];
+            for (int id = 0; id < capi.World.Blocks.Count; id++)
+            {
+                Block? block = capi.World.Blocks[id];
+                if (block == null) continue;
+                foliage[id] = LodBlockPolicy.IsFruitFoliage(block);
+                if (block is Vintagestory.GameContent.BlockFruitTreeBranch branch && branch.TypeProps != null)
+                    foreach (var pair in branch.TypeProps)
+                        if (pair.Value != null) traits.TryAdd(pair.Key, LodFruitSeason.TraitsOf(pair.Value));
+            }
+        }
+        LodWorld lodWorld = lodPipeline.World;
+        return new LodFruitSeasonView(
+            terrain.TryRealClimate,
+            terrain.FruitNoonTemperature,
+            species =>
+            {
+                if (traits == null) Read();
+                return traits!.TryGetValue(species, out var t) ? t : null;
+            },
+            lodPipeline.VariantEntry,
+            id =>
+            {
+                if (foliage == null) Read();
+                return (uint)id < (uint)foliage!.Length && foliage[id];
+            },
+            key => lodWorld.Sections.ContainsKey(key),
+            key => lodWorld.RenderDirty.Add(key));
     }
 
     /// <summary>

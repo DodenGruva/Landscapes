@@ -164,7 +164,8 @@ public class SectionSnapshot
         System.Func<int, byte>? crossedShapes = null, bool[]? leafPlanes = null,
         bool[]? canopyWood = null, bool[]? resinLogs = null, bool[]? bushSheets = null,
         bool[]? nonTerrainShadow = null, bool[]? seeThroughInVanilla = null,
-        IReadOnlyDictionary<string, int>? wetLiquids = null, ushort[]? subBlocks = null)
+        IReadOnlyDictionary<string, int>? wetLiquids = null, ushort[]? subBlocks = null,
+        System.Func<LodPaletteEntry, LodPaletteEntry?>? seasonal = null)
     {
         var colors = new int[s.Palette.Count];
         var flags = new byte[s.Palette.Count];
@@ -183,15 +184,19 @@ public class SectionSnapshot
         ushort[] subBlock = Array.Empty<ushort>();
         for (int i = 0; i < s.Palette.Count; i++)
         {
-            colors[i] = s.Palette[i].Color;
-            if (subBlocks != null && (uint)s.Palette[i].BlockId < (uint)subBlocks.Length
-                && subBlocks[s.Palette[i].BlockId] != 0)
+            // A distant fruit tree's crown in the season's look (LodFruitSeasonView): its stand-in
+            // is classified in place of the captured entry, so look, twig flags and cover agree.
+            LodPaletteEntry entry = s.Palette[i];
+            if (seasonal != null && entry.Variant != null && seasonal(entry) is LodPaletteEntry season) entry = season;
+            colors[i] = entry.Color;
+            if (subBlocks != null && (uint)entry.BlockId < (uint)subBlocks.Length
+                && subBlocks[entry.BlockId] != 0)
             {
                 // Most sections hold none, so the array exists only where one does.
                 if (subBlock.Length == 0) subBlock = new ushort[s.Palette.Count];
-                subBlock[i] = FruitWoodBox(subBlocks[s.Palette[i].BlockId], s.Palette[i].Variant);
+                subBlock[i] = FruitWoodBox(subBlocks[entry.BlockId], entry.Variant);
             }
-            if (LodWetSlab.IsWet(s.Palette[i].Variant))
+            if (LodWetSlab.IsWet(entry.Variant))
             {
                 // Most sections hold no shore, so the array exists only where one does.
                 if (wetWater.Length == 0)
@@ -199,36 +204,36 @@ public class SectionSnapshot
                     wetWater = new short[s.Palette.Count];
                     Array.Fill(wetWater, (short)-1);
                 }
-                wetWater[i] = (short)LodWetSlab.WaterEntryOf(s.Palette, s.Palette[i].Variant!, wetLiquids);
+                wetWater[i] = (short)LodWetSlab.WaterEntryOf(s.Palette, entry.Variant!, wetLiquids);
             }
             if (seeThroughInVanilla != null
-                && (uint)s.Palette[i].BlockId < (uint)seeThroughInVanilla.Length
-                && seeThroughInVanilla[s.Palette[i].BlockId])
+                && (uint)entry.BlockId < (uint)seeThroughInVanilla.Length
+                && seeThroughInVanilla[entry.BlockId])
             {
                 // Most sections hold no glacier, so the array exists only where one does.
                 if (seeThrough.Length == 0) seeThrough = new bool[s.Palette.Count];
                 seeThrough[i] = true;
             }
-            flags[i] = s.Palette[i].Flags;
-            slots[i] = s.Palette[i].TintSlot;
-            if (includeTextureSlots) textureSlots[i] = s.Palette[i].TextureSlot;
-            if (wallColors != null) (wallX[i], wallZ[i]) = wallColors(s.Palette[i].BlockId);
-            int twigs = LodFruitTwigs.DirectionOf(s.Palette[i].Variant);
+            flags[i] = entry.Flags;
+            slots[i] = entry.TintSlot;
+            if (includeTextureSlots) textureSlots[i] = entry.TextureSlot;
+            if (wallColors != null) (wallX[i], wallZ[i]) = wallColors(entry.BlockId);
+            int twigs = LodFruitTwigs.DirectionOf(entry.Variant);
             if (twigs >= 0)
             {
                 // A bare crown's twigs (LodFruitTwigs): cards at level 0, air to every other
                 // reader. Ahead of the leaf test, which knows only the foliage block's id.
-                flags[i] = LodBlockPolicy.VariantFlags(flags[i], s.Palette[i].Variant);
+                flags[i] = LodBlockPolicy.VariantFlags(flags[i], entry.Variant);
                 if (crossedShapes != null) shapes[i] = (byte)(LodBlockPolicy.CrossedShapeTwigs + twigs);
             }
             else if (bushSheets != null && includeTextureSlots && textureSlots[i] != 0
-                && (uint)s.Palette[i].BlockId < (uint)bushSheets.Length && bushSheets[s.Palette[i].BlockId])
+                && (uint)entry.BlockId < (uint)bushSheets.Length && bushSheets[entry.BlockId])
             {
                 flags[i] |= LodPaletteEntry.FlagCrossed;
                 canopy[i] = CanopyBush;
             }
             else if (leafPlanes != null && includeTextureSlots && textureSlots[i] != 0
-                && (uint)s.Palette[i].BlockId < (uint)leafPlanes.Length && leafPlanes[s.Palette[i].BlockId])
+                && (uint)entry.BlockId < (uint)leafPlanes.Length && leafPlanes[entry.BlockId])
             {
                 flags[i] |= LodPaletteEntry.FlagCrossed;
                 canopy[i] = CanopyLeaf;
@@ -237,10 +242,10 @@ public class SectionSnapshot
             // Most sections hold no crossed plant, and flags are the cheap way to know.
             else if (crossedShapes != null && (flags[i] & LodPaletteEntry.FlagCrossed) != 0)
             {
-                shapes[i] = crossedShapes(s.Palette[i].BlockId);
+                shapes[i] = crossedShapes(entry.BlockId);
             }
             else if (leafPlanes != null && canopyWood != null
-                && (uint)s.Palette[i].BlockId < (uint)canopyWood.Length && canopyWood[s.Palette[i].BlockId])
+                && (uint)entry.BlockId < (uint)canopyWood.Length && canopyWood[entry.BlockId])
             {
                 // It stops at the foliage, and low foliage stops it at its foot, so it covers
                 // nothing: the ground under it keeps its top, or the sky shows through there.
@@ -248,13 +253,13 @@ public class SectionSnapshot
                 canopy[i] = CanopyWood;
             }
             else if (resinLogs != null
-                && (uint)s.Palette[i].BlockId < (uint)resinLogs.Length && resinLogs[s.Palette[i].BlockId])
+                && (uint)entry.BlockId < (uint)resinLogs.Length && resinLogs[entry.BlockId])
             {
                 canopy[i] = CanopyResin;
             }
             if (nonTerrainShadow != null
-                && (uint)s.Palette[i].BlockId < (uint)nonTerrainShadow.Length
-                && nonTerrainShadow[s.Palette[i].BlockId])
+                && (uint)entry.BlockId < (uint)nonTerrainShadow.Length
+                && nonTerrainShadow[entry.BlockId])
             {
                 canopy[i] |= CanopySkipTerrainShadow;
             }

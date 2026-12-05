@@ -79,6 +79,8 @@ public static class Program
         ("pure", "crops and bushes", CropBushChecks.Run),
         ("pure", "plant detail", PlantDetailChecks.Run),
         ("pure", "fruit tree twigs", TwigChecks.Run),
+        ("pure", "fruit tree seasons", FruitSeasonChecks.Run),
+        ("pure", "fruit tree season display", FruitSeasonViewChecks.Run),
         ("pure", "distant lights", BlockLightChecks.Run),
         ("pure", "benchmark routes", BenchRouteChecks.Run),
         ("pure", "mesher", MesherChecks.Run),

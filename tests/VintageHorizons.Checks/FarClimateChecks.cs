@@ -120,6 +120,35 @@ public static class FarClimateChecks
             }
         }
         c.True(same, "each cell is the client's own reading of that region at the cell's centre");
+
+        // The season display reads the client's map the same way (LodClimateProbe.TryRawMapClimate,
+        // 0.5.4-dev.40): the same bytes at every cell centre, and a wet cell answered, not refused.
+        IBlockAccessor Holding(IntDataMap2D? held) => FarCloudsChecks.FakeGame.Make<IBlockAccessor>(
+            ("get_RegionSize", regionSize), ("get_MapSizeX", 1 << 20), ("get_MapSizeZ", 1 << 20),
+            ("GetMapRegion", held == null ? null : FarCloudsChecks.FakeGame.Make<IMapRegion>(("get_ClimateMap", held))));
+        IBlockAccessor blocks = Holding(map);
+        bool probeSame = true;
+        for (int cz = 0; cz < 8 && probeSame; cz++)
+        {
+            for (int cx = 0; cx < 8; cx++)
+            {
+                int posX = (regionX * 8 + cx) * LodClimateField.CellBlocks + LodClimateField.CellBlocks / 2;
+                int posZ = (regionZ * 8 + cz) * LodClimateField.CellBlocks + LodClimateField.CellBlocks / 2;
+                int at = (cz * 8 + cx) * 2;
+                if (!LodClimateProbe.TryRawMapClimate(blocks, posX, posZ, out byte t, out byte r)
+                    || t != cells[at] || r != cells[at + 1]) { probeSame = false; break; }
+            }
+        }
+        c.True(probeSame, "the season display's map reading is the same at every cell centre");
+        var wet = new IntDataMap2D
+        {
+            Data = Enumerable.Repeat((120 << 16) | (230 << 8), size * size).ToArray(),
+            Size = size, TopLeftPadding = pad, BottomRightPadding = pad,
+        };
+        c.True(LodClimateProbe.TryRawMapClimate(Holding(wet), 3000, 2000, out byte wetT, out byte wetR)
+                && wetT == 120 && wetR == 230,
+            $"a wet cell whose sea-level rainfall the engine clamps is still read ({wetT}, {wetR})");
+        c.False(LodClimateProbe.TryRawMapClimate(Holding(null), 3000, 2000, out _, out _), "and no region held is no climate");
         c.True(LodClimateServer.SameMap(map, (int[])map.Data.Clone(), size, pad), "a map matches its own copy");
         int[] changed = (int[])map.Data.Clone();
         changed[size * pad + pad] ^= 1;

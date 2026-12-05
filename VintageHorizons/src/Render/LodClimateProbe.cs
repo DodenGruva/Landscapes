@@ -1,6 +1,7 @@
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
+using Vintagestory.API.Datastructures;
 
 namespace VintageHorizons;
 
@@ -58,6 +59,28 @@ public static class LodClimateProbe
         int size = Math.Max(1, blocks.RegionSize);
         IMapRegion? region = blocks.GetMapRegion(x / size, z / size);
         return region?.ClimateMap != null && region.ClimateMap.InnerSize > 0;
+    }
+
+    /// <summary>
+    /// Raw temperature and rainfall at one position straight from the client's climate map, or
+    /// false where it holds none: the map read as the game reads it and as a server reads a region
+    /// for its climate replies (LodClimateServer.WriteCells). Unlike <see cref="TryRawClimate"/> it
+    /// undoes no height term, so a wet cell whose sea-level rainfall the engine clamps is still
+    /// answered (Sol, round 16).
+    /// </summary>
+    public static bool TryRawMapClimate(IBlockAccessor blocks, int x, int z, out byte temperature, out byte rainfall)
+    {
+        temperature = rainfall = 0;
+        if (!HasClimate(blocks, x, z)) return false;
+        int size = Math.Max(1, blocks.RegionSize);
+        IntDataMap2D? map = blocks.GetMapRegion(x / size, z / size)?.ClimateMap;
+        if (map == null) return false;
+        float inner = map.InnerSize;
+        int color = map.GetColorLerpedCorrectly(
+            (float)(x % size) / (float)size * inner, (float)(z % size) / (float)size * inner);
+        temperature = (byte)((color >> 16) & 0xFF);
+        rainfall = (byte)((color >> 8) & 0xFF);
+        return true;
     }
 
     /// <summary>

@@ -1414,6 +1414,25 @@ public class LodPipeline
     }
 
     /// <summary>
+    /// The palette entry a capture would register for a block showing a variant: its look as
+    /// <see cref="VariantLookOf"/> gives it and its flags (0.5.4-dev.40: the season's stand-in for a
+    /// distant fruit tree's crown, LodFruitSeasonView). Owning thread: the look reads the atlas.
+    /// </summary>
+    public LodPaletteEntry VariantEntry(int blockId, string variant)
+    {
+        (byte tintSlot, int color, ushort textureSlot) = VariantLookOf(blockId, variant);
+        return new LodPaletteEntry
+        {
+            BlockId = blockId,
+            Color = color,
+            Flags = LodBlockPolicy.VariantFlags(LodBlockPolicy.FlagsFor(api.World.Blocks[blockId]), variant),
+            TintSlot = tintSlot,
+            TextureSlot = textureSlot,
+            Variant = variant,
+        };
+    }
+
+    /// <summary>
     /// A variant's look; a server has no atlas, and stores no colour for anything. A wet slab
     /// looks like any slab of its block (LodWetSlab).
     /// </summary>

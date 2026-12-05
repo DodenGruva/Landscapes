@@ -193,9 +193,12 @@ public static class LodFruitTrees
                 string? variant;
                 if (part is BlockEntityFruitTreeFoliage)
                 {
-                    variant = ShowsNoCrown(part.FoliageState)
+                    // A dead crown's twigs name no species, so no season leafs them out again.
+                    variant = part.FoliageState == EnumFoliageState.Dead
                         ? LodFruitTwigs.VariantOf(part.GrowthDir)
-                        : VariantOf(part.TreeType, part.FoliageState);
+                        : ShowsNoCrown(part.FoliageState)
+                            ? LodFruitTwigs.VariantOf(part.GrowthDir, part.TreeType)
+                            : VariantOf(part.TreeType, part.FoliageState);
                 }
                 else if (part is BlockEntityFruitTreeBranch)
                 {

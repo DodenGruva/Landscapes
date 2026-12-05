@@ -19,16 +19,35 @@ namespace VintageHorizons;
 /// </summary>
 public static class LodFruitTwigs
 {
-    /// <summary>A crown's twig variant: "twigs:" and the way it grows, u n e s w.</summary>
+    /// <summary>
+    /// A crown's twig variant: "twigs:", the way it grows (u n e s w), ":" and its species, as
+    /// "twigs:e:cherry" (0.5.4-dev.40). The species lets a crown the season makes bare
+    /// (LodFruitSeason) leaf out again in spring; dev.38-39 wrote "twigs:e" alone, which is still
+    /// read and stays twigs.
+    /// </summary>
     public const string Prefix = "twigs:";
 
     /// <summary>The growth directions in the order this class numbers them.</summary>
     public const string Directions = "unesw";
 
-    static readonly string[] Variants = Directions.Select(d => Prefix + d).ToArray();
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, string), string> Variants = new();
 
-    /// <summary>The twig variant of a crown growing this way: up, or out to one side.</summary>
-    public static string VariantOf(BlockFacing? growthDir) => Variants[DirectionOf(growthDir)];
+    /// <summary>The twig variant of a crown of this species growing this way: up, or out to one side.</summary>
+    public static string VariantOf(BlockFacing? growthDir, string treeType) =>
+        VariantOf(DirectionOf(growthDir), treeType);
+
+    static readonly string[] Bare = { "twigs:u", "twigs:n", "twigs:e", "twigs:s", "twigs:w" };
+
+    /// <summary>
+    /// A dead crown's twig variant: the direction alone, as dev.38-39 wrote every crown. With no
+    /// species the season display (LodFruitSeasonView) cannot leaf it out, and a dead tree stays
+    /// bare (Sol, round 14).
+    /// </summary>
+    public static string VariantOf(BlockFacing? growthDir) => Bare[DirectionOf(growthDir)];
+
+    /// <summary>The twig variant for a direction number; the same instance every time.</summary>
+    public static string VariantOf(int direction, string treeType) =>
+        Variants.GetOrAdd((direction, treeType), key => Prefix + Directions[key.Item1] + ":" + key.Item2);
 
     /// <summary>
     /// The number of a growth direction. The game draws a crown that grows up or down with
@@ -44,11 +63,18 @@ public static class LodFruitTwigs
     };
 
     public static bool IsTwigs(string? variant) =>
-        variant != null && variant.Length == Prefix.Length + 1
-        && variant.StartsWith(Prefix, StringComparison.Ordinal) && Directions.Contains(variant[^1]);
+        variant != null && variant.StartsWith(Prefix, StringComparison.Ordinal)
+        && variant.Length > Prefix.Length && Directions.Contains(variant[Prefix.Length])
+        && (variant.Length == Prefix.Length + 1
+            || (variant.Length > Prefix.Length + 2 && variant[Prefix.Length + 1] == ':'));
 
     /// <summary>A twig variant's direction number, or -1.</summary>
-    public static int DirectionOf(string? variant) => IsTwigs(variant) ? Directions.IndexOf(variant![^1]) : -1;
+    public static int DirectionOf(string? variant) =>
+        IsTwigs(variant) ? Directions.IndexOf(variant![Prefix.Length]) : -1;
+
+    /// <summary>A twig variant's species, or null for one written before twigs carried it.</summary>
+    public static string? SpeciesOf(string? variant) =>
+        IsTwigs(variant) && variant!.Length > Prefix.Length + 2 ? variant.Substring(Prefix.Length + 2) : null;
 
     /// <summary>How many cards a crown growing this way has: two upright, three sideways.</summary>
     public static int CardCount(int direction) => direction == 0 ? 2 : 3;

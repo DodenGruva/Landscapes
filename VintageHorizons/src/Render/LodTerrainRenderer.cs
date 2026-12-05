@@ -3294,6 +3294,76 @@ public partial class LodTerrainRenderer : IRenderer
         }
     }
 
+    /// <summary>Distant fruit trees in the season's look; null until the mod system sets it up.</summary>
+    internal LodFruitSeasonView? FruitSeason
+    {
+        get => fruitSeason;
+        set
+        {
+            fruitSeason = value;
+            if (value != null) value.Changed = FruitSeasonChanged;
+        }
+    }
+    LodFruitSeasonView? fruitSeason;
+
+    /// <summary>
+    /// A distant crown changed what it shows: the fog over the cached terrain reads its heights
+    /// straight from the sections, and a crown turning to twigs lowers them (Sol, round 15).
+    /// </summary>
+    void FruitSeasonChanged()
+    {
+        terrainFogHeights.Clear();
+        silhouetteFogGeometryDirty = true;
+    }
+
+    /// <summary>Per frame, at most this long on the season of distant fruit trees.</summary>
+    const double FruitSeasonBudgetMs = 0.3;
+
+    void RefreshFruitSeason()
+    {
+        LodFruitSeasonView? view = FruitSeason;
+        if (view == null) return;
+        var calendar = capi.World.Calendar;
+        view.SetCalendar(calendar.TotalDays, calendar.DaysPerYear, calendar.HoursPerDay, calendar.SeasonOverride);
+        view.Work(FruitSeasonBudgetMs);
+    }
+
+    /// <summary>
+    /// Raw climate where it is really known (LodFruitSeasonView, decision 1a): the client's own
+    /// map regions, then what the memory was told; never the field's spread.
+    /// </summary>
+    internal bool TryRealClimate(int bx, int bz, out byte temperature, out byte rainfall)
+    {
+        if (LodClimateProbe.TryRawMapClimate(capi.World.BlockAccessor, bx, bz, out temperature, out rainfall))
+            return true;
+        return ClimateMemory.TryGet(LodClimateField.CellOf(bx), LodClimateField.CellOf(bz),
+            out temperature, out rainfall);
+    }
+
+    readonly ClimateCondition fruitClimate = new();
+    readonly BlockPos fruitClimatePos = new(0, 0, 0);
+
+    /// <summary>
+    /// The game's temperature at a place at noon of a whole day, as a fruit tree's root reads it
+    /// (<c>GetClimateAt(..., ForSuppliedDate_TemperatureOnly, day + 0.5)</c>), from the place's raw
+    /// climate prepared as the snow line prepares remembered cells. NaN when the game will not answer.
+    /// </summary>
+    internal float FruitNoonTemperature(int bx, int by, int bz, byte rawTemperature, byte rawRainfall, int day)
+    {
+        try
+        {
+            PrepareSnowClimate(fruitClimate, rawTemperature, rawRainfall, by - capi.World.SeaLevel);
+            fruitClimatePos.Set(bx, by, bz);
+            ClimateCondition? c = capi.World.BlockAccessor.GetClimateAt(fruitClimatePos, fruitClimate,
+                EnumGetClimateMode.ForSuppliedDate_TemperatureOnly, day + 0.5);
+            return c?.Temperature ?? float.NaN;
+        }
+        catch
+        {
+            return float.NaN;
+        }
+    }
+
     void PrepareSnowClimate(ClimateCondition climate,
         byte rawTemperature, byte rawRainfall, int blocksAboveSeaLevel)
     {
@@ -3636,17 +3706,25 @@ public partial class LodTerrainRenderer : IRenderer
             {
                 // The four sides answer what covers what; the corners are read for light only.
                 if (neighborSections[d] != null)
+                {
+                    long neighborKey = d < 4
+                        ? LodWorld.NeighborKey(best, d == 0 ? -1 : d == 1 ? 1 : 0, d == 2 ? -1 : d == 3 ? 1 : 0)
+                        : LodWorld.NeighborKey(best, (d == 4 || d == 6) ? -1 : 1, d < 6 ? -1 : 1);
                     neighbors[d] = SectionSnapshot.Of(neighborSections[d]!, includeTextureSlots,
                         leafPlanes: leafPlanesHere, canopyWood: fruitWoodTable, bushSheets: bushSheetsHere,
                         seeThroughInVanilla: d < 4 ? seeThroughGlacier : null, wetLiquids: wetLiquidTable,
-                        subBlocks: d < 4 ? subBlocksHere : null);
+                        subBlocks: d < 4 ? subBlocksHere : null,
+                        seasonal: FruitSeason?.ResolverFor(neighborKey, neighborSections[d]!,
+                            world.ContentRevision(neighborKey)));
+                }
             }
 
             SectionSnapshot self = SectionSnapshot.Of(
                 section, includeTextureSlots, wallColors, crossedShapeOf, leafPlanesHere, fruitWoodTable,
                 LodWorld.KeyLevel(best) == 0 ? resinLogs : null, bushSheetsHere,
                 LodWorld.KeyLevel(best) <= LodShadowHeightField.Coarse.MaxLevel ? nonTerrainShadowTable : null,
-                seeThroughGlacier, wetLiquidTable, subBlocksHere);
+                seeThroughGlacier, wetLiquidTable, subBlocksHere,
+                FruitSeason?.ResolverFor(best, section, contentRevision));
             if (DistantLightsEnabled)
                 blockLightTiles.Set(best, section.BlockLight, capi.World.BlockLightLevels);
 
@@ -7239,7 +7317,11 @@ public partial class LodTerrainRenderer : IRenderer
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
         LodHitchMarks.Scope seasonalPart = LodHitchMarks.EnterPart(
             HitchPrepareBetween, HitchPrepareSeasonal, timeGpu: false);
-        try { RefreshSeasonalState(); }
+        try
+        {
+            RefreshSeasonalState();
+            RefreshFruitSeason();
+        }
         finally { seasonalPart.Leave(); }
         SeasonalCost.Add(phaseStart);
         if (opaqueSections.Count == 0 && waterMeshes.Count == 0)

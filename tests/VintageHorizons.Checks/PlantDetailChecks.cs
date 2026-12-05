@@ -883,12 +883,13 @@ public static class PlantDetailChecks
 
         var found = LodFruitTrees.Collect(chunks, 0, 0);
         c.True(found != null && found.TryGetValue(LodChiselStandIn.IndexOf(1, 103, 0), out var bare)
-                && bare == (Crown, "twigs:u")
-                && found[LodChiselStandIn.IndexOf(6, 103, 0)] == (Crown, "twigs:u")
+                && bare == (Crown, "twigs:u:cherry")
+                && found[LodChiselStandIn.IndexOf(6, 103, 0)] == (Crown, "twigs:u:cherry")
                 && found[LodChiselStandIn.IndexOf(4, 103, 0)] == (Crown, "twigs:w")
                 && !found.ContainsKey(LodChiselStandIn.IndexOf(3, 103, 0)),
             "a bare or dead crown is collected as its twigs, by the way it grows and by its solid layer even "
-            + "under water, and foliage with no species is left out");
+            + "under water; a bare one names its species so the season can leaf it out, a dead one does not; "
+            + "foliage with no species is left out");
 
         var rain = new ushort[32 * 32];
         for (int lx = 0; lx <= 7; lx++) rain[lx] = 105;
@@ -910,10 +911,10 @@ public static class PlantDetailChecks
 
         c.True(RunsAt(0).SequenceEqual(new[] { LodSection.PackRun(Crown, 106, 104), LodSection.PackRun(Wood, 104, 101),
                     LodSection.PackRun(Stone, 101, 1) })
-                && VariantAt(0, 106) == "twigs:u" && VariantAt(0, 104) == "cherry:plain",
+                && VariantAt(0, 106) == "twigs:u:cherry" && VariantAt(0, 104) == "cherry:plain",
             "over the trunk a bare crown is its twigs, and the trunk still wears its species");
         c.True(RunsAt(1).SequenceEqual(new[] { LodSection.PackRun(Crown, 106, 102), LodSection.PackRun(Stone, 101, 1) })
-                && VariantAt(1, 106) == "twigs:u",
+                && VariantAt(1, 106) == "twigs:u:cherry",
             "a bare crown beside the trunk is twigs over the ground");
         c.True(RunsAt(2).SequenceEqual(new[] { LodSection.PackRun(Crown, 106, 102), LodSection.PackRun(Stone, 101, 1) })
                 && VariantAt(2, 106) == "cherry:ripe",
@@ -923,7 +924,7 @@ public static class PlantDetailChecks
             "foliage the game has not given a species keeps the block's own look");
         c.True(RunsAt(4).SequenceEqual(new[] { LodSection.PackRun(Crown, 106, 102), LodSection.PackRun(Stone, 101, 1) })
                 && VariantAt(4, 106) == "twigs:w",
-            "a dead crown is its twigs too, growing the way it grows");
+            "a dead crown is its twigs too, growing the way it grows, with no species");
         c.True(RunsAt(5).SequenceEqual(new[] { LodSection.PackRun(Crown, 106, 104), LodSection.PackRun(Wood, 104, 101),
                     LodSection.PackRun(Stone, 101, 1) })
                 && VariantAt(5, 104) == "pear:dead",

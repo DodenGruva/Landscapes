@@ -456,8 +456,8 @@ public partial class LodTerrainRenderer
             int footprint = LodSection.SectionBlocks << level;
             int sectionX = FloorDiv(blockX, footprint);
             int sectionZ = FloorDiv(blockZ, footprint);
-            if (!world.Sections.TryGetValue(LodWorld.SectionKey(level, sectionX, sectionZ),
-                    out LodSection? section) || section.IsEmpty) continue;
+            long key = LodWorld.SectionKey(level, sectionX, sectionZ);
+            if (!world.Sections.TryGetValue(key, out LodSection? section) || section.IsEmpty) continue;
             int columnX = (blockX - sectionX * footprint) >> level;
             int columnZ = (blockZ - sectionZ * footprint) >> level;
             int column = LodSection.ColumnIndex(columnX, columnZ);
@@ -465,8 +465,11 @@ public partial class LodTerrainRenderer
             foreach (ulong run in section.ColumnRuns(column))
             {
                 int palette = LodSection.RunPaletteId(run);
+                // A fruit tree's crown as it is drawn now (LodFruitSeasonView): bare twigs pass.
                 if ((uint)palette < (uint)section.Palette.Count
-                    && (section.Palette[palette].Flags
+                    && ((FruitSeason != null && level == 0
+                            ? FruitSeason.FlagsOf(key, section, world.ContentRevision(key), palette)
+                            : section.Palette[palette].Flags)
                         & (LodPaletteEntry.FlagThin | LodPaletteEntry.FlagSkip)) != 0) continue;
                 return LodSection.RunYTop(run);
             }
