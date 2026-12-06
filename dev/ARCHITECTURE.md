@@ -1297,17 +1297,18 @@ live until the exact replacement persistence revision is acknowledged.
     `HasFruitSighting`, gate on `IsCalendarSettled`, defer pre-settle spawn-ring captures until settled, and clear
     immediately on `/time set` (`|Δdays| > 1`) or `SeasonOverride` (G461).
 
-151. **Inner L0 vanilla seam pattern sync without patching vanilla, backed by a per-page mipmapped `Rgba8` seasonal atlas** (`0.5.4-dev.48`–`dev.49`, owner-confirmed on RX 9070 XT, [Session 150](sessions/SESSION_150.md)).
+151. **Inner L0 vanilla seam pattern sync without patching vanilla, backed by a per-page mipmapped `Rgba8` seasonal atlas** (`0.5.4-dev.48`–`dev.50`, owner-confirmed on RX 9070 XT, [Session 150](sessions/SESSION_150.md)).
     Vanilla chunk shaders stay untouched. `seasonColumn` is widened from a 1-column slice to the full `128 × (16 * pages)`
     seasonal atlas (`136 KiB` for 17 base maps) uploaded uniformly as `PixelInternalFormat.Rgba8` across levels `0..maxMip`
     (`UploadSeasonAtlas`; G463) with isolated per-page 2×2 box mips (`LodSeasonMapPages.BuildMipLevel`), version-gated
     binding (`IsSeasonAtlasReady` / `EffectiveLeafSeasonVariation`), 1 s retry backoff, and `seasonMipSampler` matching
     vanilla's `GL_NEAREST_MIPMAP_LINEAR` + `GL_LINEAR`. Strictly inside `#ifndef VH_NO_SEAM` (`vhInSeamBand = bandWeight > 0 || seamCells <= 1.5`
     so the first cache-owned cell always qualifies even at `.dlband width 8, inner 0`), L0 evaluates vanilla's exact
-    3-corner fixed-diagonal `(v0, v2)` triangle `valuenoise` on `worldPos - playerReferencePos` (G462) with 4x
-    `vhVanillaNoiseInt3` fast path and analytic triangle-plane `textureGrad` (`.dltint vanilla [on|off]`). Measured GPU
-    cost on RX 9070 XT at 32-block view distance: `+0.174 ms` in `vh:opaque pass1 color cutout`, `0.000 ms` in outer L0
-    and L1–L6.
+    3-corner fixed-diagonal `(v0, v2)` triangle `valuenoise` on `worldPos - playerReferencePos` (G462) using bit-exact
+    shared-cell helpers (`vhVanillaNoiseHalfInt3`, `vhVanillaNoiseSharedCell3`, `vec3` `vhVanillaNoiseInt3`, `vhValueNoiseFast`,
+    cutting scalar `perm()` hashes ~3×) and analytic triangle-plane `textureGrad` (`.dltint vanilla [on|off]`). Measured GPU
+    cost on RX 9070 XT (`dev.50`): **`+0.035 ms`** at 256-block view distance (`+0.103 ms` at 32-block view distance) in
+    `vh:opaque pass1 color cutout`, `0.000 ms` in outer L0 and L1–L6.
 
 ## Concurrency invariants
 
