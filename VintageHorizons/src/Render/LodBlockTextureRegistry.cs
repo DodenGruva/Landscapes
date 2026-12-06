@@ -225,6 +225,43 @@ public sealed class LodBlockTextureRegistry
     /// <summary>Direct span access for zero-interface-dispatch GPU pool staging.</summary>
     internal ReadOnlySpan<float> PoolSpan => pool;
 
+    /// <summary>
+    /// Reads the exact row-2 top-texture normalization mean stored for <paramref name="slot"/>.
+    /// Returns false if the slot is out of range or has no top rectangle.
+    /// </summary>
+    public bool TryGetTopMeanRgb(int slot, out float r, out float g, out float b)
+    {
+        if (slot <= 0 || slot >= nextSlot)
+        {
+            r = g = b = 0f;
+            return false;
+        }
+        int at = slot * FloatsPerSlot;
+        if (table[at + 2] <= table[at + 0])
+        {
+            r = g = b = 0f;
+            return false;
+        }
+        r = table[at + 8];
+        g = table[at + 9];
+        b = table[at + 10];
+        return true;
+    }
+
+    /// <summary>
+    /// Number of top-face texture pictures registered for <paramref name="slot"/> (1 when only the
+    /// base rectangle is present, 2..MaxAlternates when an alternate run was accepted into the pool,
+    /// 0 for an invalid or empty slot).
+    /// </summary>
+    public int TopAlternateCount(int slot)
+    {
+        if (slot <= 0 || slot >= nextSlot) return 0;
+        int at = slot * FloatsPerSlot;
+        if (table[at + 2] <= table[at + 0]) return 0;
+        int run = (int)(table[at + 41] + 0.5f);
+        return run > 0 ? (run & 15) + 1 : 1;
+    }
+
     /// <summary>Alternate pictures taken, and faces whose alternates were left out.</summary>
     public int AlternatesAccepted => nextPool;
     public int AlternatesRefused { get; private set; }

@@ -273,6 +273,11 @@ uniform vec2 blockAtlasSize;
 uniform sampler2D blockTable;
 
 uniform int blockTextureEnabled;
+// Live block-table slot for vanilla snow (game:snowlayer-1, fallback game:snowblock), gated
+// to 0 whenever the table is not current or snow could not be resolved, and the slot's row-2
+// normalization mean so textured and far-field snow share one brightness.
+uniform int vhSnowTextureSlot;
+uniform vec3 vhSnowAlbedo;
 
 // Lit sections' block light (LodBlockLightTiles), and whether there is any to read.
 uniform sampler2D blockLightTiles;
@@ -576,6 +581,21 @@ float vhValueNoise(vec3 p)
         vec3 a = floor(p);
         vec3 d = p - a;
         d = d * d * (3.0 - 2.0 * d);
+        vec3 cell = a - floor(a * (1.0 / 64.0)) * 64.0;
+        return textureLod(vhNoiseLut3d, (cell + d + 0.5) * (1.0 / 64.0), 0.0).r;
+    }
+    return valuenoise(p);
+}
+
+// Same 64x64x64 3D value noise LUT sampled with hardware linear interpolation (no cubic
+// Hermite bend). Used for the 1-block frost fine octave to match vanilla's per-vertex
+// bilinear interpolation across each block face without extra texture fetches.
+float vhValueNoiseLinear(vec3 p)
+{
+    if (vhNoiseLutEnabled == 1)
+    {
+        vec3 a = floor(p);
+        vec3 d = p - a;
         vec3 cell = a - floor(a * (1.0 / 64.0)) * 64.0;
         return textureLod(vhNoiseLut3d, (cell + d + 0.5) * (1.0 / 64.0), 0.0).r;
     }

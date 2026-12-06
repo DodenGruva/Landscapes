@@ -190,6 +190,25 @@ void main()
     }
 #endif
 
+    vec3 vhSnowColor = (vhSnowAlbedo.r + vhSnowAlbedo.g + vhSnowAlbedo.b) > 0.0
+        ? vhSnowAlbedo : vec3(0.898, 0.896, 0.974);
+    float vhSnowUpness = !translucent ? clamp(normal.y, 0.0, 1.0) : 0.0;
+    // Band 3 is vanilla-observed snow coverage carried by this existing upward top face.
+    // Requiring normal.y > 0.5 keeps vertical walls (even in VH_PURE_SOLID where vhFaceAxis
+    // is defined as 1 and derivative normals can carry tiny positive float noise) and downward
+    // faces off the snow path; vhFaceAxis < 4 preserves leaf-top cutout planes (vhFaceAxis == 6).
+    bool vhObservedSnowTop = !translucent && band == 3 && vhFaceAxis < 4
+#ifndef VH_PURE_SOLID
+        && (vhFaceAxis == 0 || vhFaceAxis == 1)
+#endif
+        && normal.y > 0.5;
+    // Unknown terrain keeps the climate/season snow-line fallback; no extra snow geometry is
+    // created in either case.
+    float vhSnowMix = !translucent
+        ? (band == 3 ? 1.0 : smoothstep(snowLineAtVertex, snowLineAtVertex + 24.0, yLevel)) * vhSnowUpness
+        : 0.0;
+    if (vhObservedSnowTop) albedo = vhSnowColor;
+
 #ifndef VH_NO_SEAM
     // Real vanilla texels, where the band asks for them.
     //
@@ -199,8 +218,12 @@ void main()
     // per vertex they were three dependent fetches and eleven floats of flat varying paid by
     // every vertex in the view, textures on or off. See lodterrainbody.vsh's vhBlockSlot.
     //
-    // How much of the texture this fragment shows, for the stand-in noise further down.
-    if (!translucent && blockTextureEnabled == 1 && bandWeight > 0.0 && vhBlockSlot >= 0
+    // Observed snow tops swap to vanilla's live snow slot instead of sampling the buried ground
+    // beneath, falling back to flat vhSnowColor (with far-field breakup) when no slot is live.
+    int vhTexSlot = vhObservedSnowTop
+        ? (vhSnowTextureSlot > 0 ? vhSnowTextureSlot : -1)
+        : vhBlockSlot;
+    if (!translucent && blockTextureEnabled == 1 && bandWeight > 0.0 && vhTexSlot >= 0
         && vhFaceAxis < 4)
     {
         // Which face this is: the vertex stage's exact answer for packed quads, the derivative
@@ -215,7 +238,7 @@ void main()
         // albedo already.
         int vhWallRow = vhAlongX ? 4 : 6;
         int vhRectRow = vhWall ? vhWallRow : 0;
-        vec4 vhBlockRect = texelFetch(blockTable, ivec2(vhBlockSlot, vhRectRow), 0);
+        vec4 vhBlockRect = texelFetch(blockTable, ivec2(vhTexSlot, vhRectRow), 0);
         int vhMeanRowIndex = vhWall ? vhWallRow + 1 : 2;
         if (vhBlockRect.z > vhBlockRect.x)
         {
@@ -255,13 +278,16 @@ void main()
             vec2 vhAcrossDy = dFdy(vhAcross);
             ivec3 vhBlock = ivec3(maskSectionOriginX * 32 + vhCell.x, vhCell.y,
                 maskSectionOriginZ * 32 + vhCell.z);
+            // Snow sits one block above the supporting block (game:snowlayer-1 at y + 1),
+            // so hashing vhBlock + (0, 1, 0) matches vanilla's alternate selection per block.
+            ivec3 vhHashBlock = vhObservedSnowTop ? vhBlock + ivec3(0, 1, 0) : vhBlock;
             vec2 vhWithin = fract(vhAcross);
 
             // Where on the texture each corner of the face lands, as the engine lays it
             // (CubeFaceVertices with DrawBlockFace; CubeMeshUtil for JSON shapes). Walls stand
             // upright and read left to right seen from outside. A plain cube's top lies turned
             // half round from a JSON cube's.
-            vec4 vhVary = texelFetch(blockTable, ivec2(vhBlockSlot, 10), 0);
+            vec4 vhVary = texelFetch(blockTable, ivec2(vhTexSlot, 10), 0);
             int vhFlags = int(vhVary.x + 0.5);
             bool vhJson = (vhFlags & 1) != 0;
             vec2 vhSt;
@@ -276,11 +302,11 @@ void main()
                 // JsonTesselator: MurmurHash3Mod over every variant, the height left out
                 // unless the block randomizes on all three axes. A variant is a texture
                 // alternate and a shape alternate at once, each taken modulo its own count.
-                vec4 vhTurns = texelFetch(blockTable, ivec2(vhBlockSlot, 11), 0);
+                vec4 vhTurns = texelFetch(blockTable, ivec2(vhTexSlot, 11), 0);
                 uint vhChoices = uint(vhTurns.x + 0.5);
                 if (vhChoices > 1u)
                 {
-                    ivec3 vhAt = vhBlock;
+                    ivec3 vhAt = vhHashBlock;
                     if ((vhFlags & 8) == 0) vhAt.y = 0;
                     uint vhPick = vhModSigned(vhMurmur3(vhAt), vhChoices);
                     uint vhShapes = uint(vhTurns.y + 0.5);
@@ -303,10 +329,10 @@ void main()
             {
                 // CubeTesselator's tiles, asked before alternates: laid by position, the
                 // picture the selector names modulo the count (wavy sea-floor sand).
-                int vhTileInfo = int(texelFetch(blockTable, ivec2(vhBlockSlot, 11), 0).w + 0.5);
+                int vhTileInfo = int(texelFetch(blockTable, ivec2(vhTexSlot, 11), 0).w + 0.5);
                 int vhSide = !vhWall ? (vhOutward ? 4 : 5)
                     : (vhAlongX ? (vhOutward ? 1 : 3) : (vhOutward ? 2 : 0));
-                int vhTile = vhTileSelector(vhSide, vhBlock, max(vhTileInfo >> 2, 1),
+                int vhTile = vhTileSelector(vhSide, vhHashBlock, max(vhTileInfo >> 2, 1),
                     int(vhPictures), vhTileInfo & 3);
                 vhBlockRect = vhPoolPicture(vhRun, uint(vhModInt(vhTile, int(vhPictures))));
             }
@@ -315,8 +341,8 @@ void main()
                 // CubeTesselator: GameMath.Mod(MurmurHash3(x, y, z), count), one hash for
                 // every face. TopsoilTesselator: oaatHashU(x, y, z) % count.
                 uint vhIndex = (vhFlags & 4) != 0
-                    ? (vhOaat(uint(vhBlock.x)) ^ vhOaat(uint(vhBlock.y)) ^ vhOaat(uint(vhBlock.z))) % vhPictures
-                    : vhModSigned(vhMurmur3(vhBlock), vhPictures);
+                    ? (vhOaat(uint(vhHashBlock.x)) ^ vhOaat(uint(vhHashBlock.y)) ^ vhOaat(uint(vhHashBlock.z))) % vhPictures
+                    : vhModSigned(vhMurmur3(vhHashBlock), vhPictures);
                 vhBlockRect = vhPoolPicture(vhRun, vhIndex);
             }
 
@@ -343,17 +369,18 @@ void main()
             float mipFade = clamp(blockTextureMipLimit - mipWanted, 0.0, 1.0);
 
             float textureAmount = bandWeight * clamp(blockTextureStrength, 0.0, 1.0) * mipFade;
-            vhTextureShown = textureAmount;
+            if (!vhObservedSnowTop && vhSnowMix >= 0.999) textureAmount = 0.0;
+            vhTextureShown = !vhObservedSnowTop ? textureAmount * (1.0 - vhSnowMix) : textureAmount;
             if (textureAmount > 0.0)
             {
                 // Row 2, or the wall's mean row, is the sampled texture's own mean, with alpha
                 // flagging whether a grass-style overlay exists; row 3 is that overlay's
                 // rectangle. Deferred inside textureAmount > 0 so minified far-band fragments
                 // skip both table fetches cleanly.
-                vec4 vhMeanRow = texelFetch(blockTable, ivec2(vhBlockSlot, vhMeanRowIndex), 0);
+                vec4 vhMeanRow = texelFetch(blockTable, ivec2(vhTexSlot, vhMeanRowIndex), 0);
                 vec3 vhBlockMean = vhMeanRow.rgb;
                 vec4 vhBlockOverlay = vhMeanRow.a > 0.5
-                    ? texelFetch(blockTable, ivec2(vhBlockSlot, 3), 0)
+                    ? texelFetch(blockTable, ivec2(vhTexSlot, 3), 0)
                     : vec4(0.0);
 
                 // Variation around the block's colour, never the colour itself. Dividing the
@@ -390,7 +417,7 @@ void main()
                     vec2 vhOverlaySt = vhSt;
                     if (!vhWall && (vhFlags & 2) != 0)
                     {
-                        uint vhMirror = vhModSigned(vhMurmur3(vhBlock), 4u);
+                        uint vhMirror = vhModSigned(vhMurmur3(vhHashBlock), 4u);
                         vhOverlaySt = vec2((vhMirror & 1u) != 0u ? vhWithin.x : 1.0 - vhWithin.x,
                                            (vhMirror & 2u) != 0u ? vhWithin.y : 1.0 - vhWithin.y);
                     }
@@ -414,15 +441,8 @@ void main()
         vec3 vhFrostColor = min(vec3(vhLuma + vhFrostAlpha * 0.2), vec3(1.0));
         albedo = mix(albedo, vhFrostColor, vhFrostMix);
     }
-    if (!translucent) {
-        float upness = clamp(normal.y, 0.0, 1.0);
-        // Band 3 is vanilla-observed coverage carried by this existing top face. Unknown
-        // terrain keeps the climate/season snow-line fallback; no extra snow geometry is
-        // created in either case.
-        float snowMix = (band == 3
-            ? 1.0
-            : smoothstep(snowLineAtVertex, snowLineAtVertex + 24.0, yLevel)) * upness;
-        albedo = mix(albedo, vec3(0.93, 0.94, 0.97), snowMix);
+    if (!translucent && !vhObservedSnowTop && vhSnowMix > 0.0) {
+        albedo = mix(albedo, vhSnowColor, vhSnowMix);
     }
 
     // Water is a smooth surface; only break up land. The noise stands in for texture where there
@@ -493,7 +513,7 @@ void main()
                 // Snow and hail settle on tops more than on walls; rain wets both.
                 float vhSettles = 0.35 + 0.65 * clamp(normal.y, 0.0, 1.0);
                 albedo *= 1.0 - vhWetGround.x * vhKind.r * vhCover;
-                albedo = mix(albedo, vec3(0.93, 0.94, 0.97), vhWetGround.y * vhKind.g * vhCover * vhSettles);
+                albedo = mix(albedo, vhSnowColor, vhWetGround.y * vhKind.g * vhCover * vhSettles);
                 albedo = mix(albedo, vec3(0.78, 0.87, 1.0), vhWetGround.z * vhKind.b * vhCover * vhSettles);
             }
         }

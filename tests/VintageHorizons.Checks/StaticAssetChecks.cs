@@ -362,12 +362,15 @@ public static class StaticAssetChecks
             && vertex.Contains("valuenoise(terrainPos / 2.0)", StringComparison.Ordinal)
             && vertex.Contains("valuenoise(terrainPos * 2.0)", StringComparison.Ordinal),
             "blue bits one and two drive mapped and unmapped frost from local climate and seasonal temperature");
-        c.True(fragment.Contains("frostedTint = mix(vhSurfaceTint, vec3(1.0)",
+        c.True(fragment.Contains("frostedTint = mix(vhSurfaceTint, vec3(1.0), vhFrostBlend);",
                 StringComparison.Ordinal)
             && !fragment.Contains("frostedTint / max(tint, vec3(0.02))", StringComparison.Ordinal)
+            && fragment.Contains("float vhValueNoiseLinear(vec3 p)", StringComparison.Ordinal)
+            && fragment.Contains("(vhValueNoise(terrainPos / 2.0) + vhValueNoiseLinear(terrainPos)) * 1.25 - 0.5",
+                StringComparison.Ordinal)
             && fragment.Contains("vec3 vhFrostColor = min(vec3(vhLuma + vhFrostAlpha * 0.2), vec3(1.0));",
                 StringComparison.Ordinal),
-            "mapped frost overlays the tint before albedo multiplication without dividing by tint, and unmapped frost uses vanilla luminance frost");
+            "mapped frost overlays the tint unclamped with 1-block linear LUT fine octave without dividing by tint, and unmapped frost uses vanilla luminance frost");
 
         // The noise, against the engine's own file rather than a copy of it kept here.
         string enginePath = Path.Combine(GameAssemblies.GamePath, "assets", "game",
@@ -1676,14 +1679,37 @@ public static class StaticAssetChecks
         // named for them, so a standing log is bark on its sides and the cut end on its top;
         // one texture for every face put rings up the side of every distant trunk.
         int texGate = fragment.IndexOf("if (textureAmount > 0.0)", StringComparison.Ordinal);
-        int meanRead = fragment.IndexOf("texelFetch(blockTable, ivec2(vhBlockSlot, vhMeanRowIndex), 0)",
+        int meanRead = fragment.IndexOf("texelFetch(blockTable, ivec2(vhTexSlot, vhMeanRowIndex), 0)",
             StringComparison.Ordinal);
         c.True(fragment.Contains("int vhWallRow = vhAlongX ? 4 : 6;", StringComparison.Ordinal)
             && fragment.Contains("int vhRectRow = vhWall ? vhWallRow : 0;", StringComparison.Ordinal)
-            && fragment.Contains("texelFetch(blockTable, ivec2(vhBlockSlot, vhRectRow), 0)",
+            && fragment.Contains("texelFetch(blockTable, ivec2(vhTexSlot, vhRectRow), 0)",
                 StringComparison.Ordinal)
             && texGate > 0 && meanRead > texGate,
             "walls select a single face rectangle row and defer mean/overlay fetches behind textureAmount > 0");
+        c.True(fragment.Contains("uniform int vhSnowTextureSlot;", StringComparison.Ordinal)
+            && fragment.Contains("uniform vec3 vhSnowAlbedo;", StringComparison.Ordinal)
+            && fragment.Contains("bool vhObservedSnowTop = !translucent && band == 3 && vhFaceAxis < 4",
+                StringComparison.Ordinal)
+            && fragment.Contains("ivec3 vhHashBlock = vhObservedSnowTop ? vhBlock + ivec3(0, 1, 0) : vhBlock;",
+                StringComparison.Ordinal)
+            && fragment.Contains("vhTextureShown = !vhObservedSnowTop ? textureAmount * (1.0 - vhSnowMix) : textureAmount;",
+                StringComparison.Ordinal)
+            && !fragment.Contains("vec3(0.93, 0.94, 0.97)", StringComparison.Ordinal),
+            "observed snow tops use the live snow texture slot with y+1 alternate hashing, partial snow scales breakup without double-fading ground detail, and flat snow uses vhSnowAlbedo");
+        c.True(renderer.Contains("prog.Uniform(\"vhSnowTextureSlot\",", StringComparison.Ordinal)
+            && renderer.Contains("blockTexturesOn && SnowSurfaceTextureReady ? SnowSurfaceTextureSlot : 0",
+                StringComparison.Ordinal)
+            && renderer.Contains("prog.Uniform(\"vhSnowAlbedo\", snowSurfaceAlbedo);", StringComparison.Ordinal)
+            && renderer.Contains("SnowSurfaceTextureSlot = 0;", StringComparison.Ordinal)
+            && renderer.Contains("ResetSnowSurfaceAlbedo();", StringComparison.Ordinal),
+            "the renderer uploads gated vhSnowTextureSlot and vhSnowAlbedo and resets both at world boundaries");
+        c.True(modSystem.Contains("ResolveSnowSurfaceTexture();", StringComparison.Ordinal)
+            && modSystem.Contains("\"snowlayer-1\"", StringComparison.Ordinal)
+            && modSystem.Contains("\"snowblock\"", StringComparison.Ordinal)
+            && modSystem.Contains("TryGetTopMeanRgb(slot, out float r, out float g, out float b)",
+                StringComparison.Ordinal),
+            "mod startup resolves game:snowlayer-1 (fallback game:snowblock) and uploads its exact row-2 mean");
         c.True(renderer.Contains(
                 "LodBlockTextureRegistry.MaxSlots, LodBlockTextureRegistry.TableRows, 0,",
                 StringComparison.Ordinal),

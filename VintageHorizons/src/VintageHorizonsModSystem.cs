@@ -3752,6 +3752,7 @@ public partial class VintageHorizonsModSystem : ModSystem
             unknownTextureColor, unknownTextureMean,
             unknownTextureColor == 0 ? " (zero: magenta-block salvage disabled)" : "");
         ResolveWaterSurfaceTexture();
+        ResolveSnowSurfaceTexture();
         renderer.ApplyZFar();
         pipeline.Open("ModData/dodenslandscapes");
         SetSilhouetteWorldStore();
@@ -3876,6 +3877,60 @@ public partial class VintageHorizonsModSystem : ModSystem
             renderer.WaterSurfaceTintSlot = -1;
             Mod.Logger.Warning(
                 "[Landscapes] standard water texture could not be resolved; cached water keeps its averaged surface colour: {0}",
+                e.Message);
+        }
+    }
+
+    /// <summary>
+    /// Resolve vanilla's standard snow surface texture (game:snowlayer-1, falling back to
+    /// game:snowblock) and upload its exact row-2 normalization mean so textured snow at the
+    /// seam and untextured snow past the mip limit share one brightness.
+    /// </summary>
+    void ResolveSnowSurfaceTexture()
+    {
+        try
+        {
+            Block? snowLayer = capi.World.GetBlock(new AssetLocation("game", "snowlayer-1"));
+            Block? snowBlock = capi.World.GetBlock(new AssetLocation("game", "snowblock"));
+
+            Block? chosen = null;
+            int slot = 0;
+            if (snowLayer != null)
+            {
+                slot = blockTextures.SlotFor(snowLayer, StableColorOf(snowLayer));
+                if (slot > 0) chosen = snowLayer;
+            }
+            if (slot <= 0 && snowBlock != null)
+            {
+                slot = blockTextures.SlotFor(snowBlock, StableColorOf(snowBlock));
+                if (slot > 0) chosen = snowBlock;
+            }
+
+            if (slot <= 0)
+            {
+                renderer.SnowSurfaceTextureSlot = 0;
+                renderer.ResetSnowSurfaceAlbedo();
+                Mod.Logger.Warning(
+                    "[Landscapes] standard snow texture unavailable; cached snow keeps its averaged surface colour.");
+                return;
+            }
+
+            renderer.SnowSurfaceTextureSlot = slot;
+            if (blockTextures.TryGetTopMeanRgb(slot, out float r, out float g, out float b))
+                renderer.SetSnowSurfaceAlbedo(r, g, b);
+            else
+                renderer.ResetSnowSurfaceAlbedo();
+            Mod.Logger.Detail(
+                "[Landscapes] standard snow surface texture: {0}, atlas slot {1} ({2} pictures), albedo ({3:F3}, {4:F3}, {5:F3}).",
+                chosen!.Code, renderer.SnowSurfaceTextureSlot, blockTextures.TopAlternateCount(slot),
+                renderer.SnowSurfaceAlbedo.X, renderer.SnowSurfaceAlbedo.Y, renderer.SnowSurfaceAlbedo.Z);
+        }
+        catch (Exception e)
+        {
+            renderer.SnowSurfaceTextureSlot = 0;
+            renderer.ResetSnowSurfaceAlbedo();
+            Mod.Logger.Warning(
+                "[Landscapes] standard snow texture could not be resolved; cached snow keeps its averaged surface colour: {0}",
                 e.Message);
         }
     }

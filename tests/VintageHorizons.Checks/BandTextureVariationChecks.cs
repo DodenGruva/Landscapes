@@ -18,6 +18,7 @@ public static class BandTextureVariationChecks
         ShaderHashesMatchTheGame(c);
         ShaderTilesMatchTheGame(c);
         RegistryWritesVariationRows(c);
+        RegistryExposesTopMeanRgb(c);
         SandTurnsAreQuarterTurns(c);
         TiledFacesMustAgree(c);
     }
@@ -72,8 +73,8 @@ public static class BandTextureVariationChecks
         c.True(body.Contains("ivec2(at % width, " + LodBlockTextureRegistry.RowsPerSlot + " + at / width)",
                 StringComparison.Ordinal),
             "the shader reads the pool from just under the slot rows");
-        c.True(body.Contains("texelFetch(blockTable, ivec2(vhBlockSlot, 10), 0)", StringComparison.Ordinal)
-            && body.Contains("texelFetch(blockTable, ivec2(vhBlockSlot, 11), 0)", StringComparison.Ordinal),
+        c.True(body.Contains("texelFetch(blockTable, ivec2(vhTexSlot, 10), 0)", StringComparison.Ordinal)
+            && body.Contains("texelFetch(blockTable, ivec2(vhTexSlot, 11), 0)", StringComparison.Ordinal),
             "the shader reads the variation rows");
         c.True(body.Contains("max(mipWanted - groundTextureDetail, 0.0)", StringComparison.Ordinal),
             "band ground samples at its own detail");
@@ -283,6 +284,56 @@ public static class BandTextureVariationChecks
         c.Eq((float)LodBlockTextureRegistry.FlagTiled, t[wavy * f + 40], "a tiled block carries the tiled flag");
         c.Eq(4f * 4 + 1, t[wavy * f + 47], "and its tile width and the texture's turn");
         c.Eq(28, registry.AlternatesAccepted, "only the accepted pictures fill the pool, shared runs once");
+    }
+
+    static void RegistryExposesTopMeanRgb(Check c)
+    {
+        static TextureAtlasPosition Rect(float x1) => new()
+        {
+            atlasTextureId = 5, atlasNumber = 0, x1 = x1, y1 = 0.1f, x2 = x1 + 0.01f, y2 = 0.11f,
+        };
+        // StoredColor packs R in low byte, G in byte 1, B in byte 2 (LodBlockTextureRegistry.Channels).
+        const int snowMean = (229) | (228 << 8) | (248 << 16);
+        const int darkMean = (1) | (2 << 8) | (3 << 16);
+        var registry = new LodBlockTextureRegistry(block => block.BlockId switch
+        {
+            1 => new(Rect(0.1f), null, snowMean, snowMean),
+            2 => new(Rect(0.2f), null, darkMean, darkMean),
+            _ => default,
+        });
+
+        c.False(registry.TryGetTopMeanRgb(0, out _, out _, out _), "slot 0 has no top mean");
+        c.False(registry.TryGetTopMeanRgb(-1, out _, out _, out _), "negative slots have no top mean");
+        c.False(registry.TryGetTopMeanRgb(1, out _, out _, out _), "unallocated slots have no top mean");
+
+        int snowSlot = registry.SlotFor(new Block { BlockId = 1 }, snowMean);
+        int darkSlot = registry.SlotFor(new Block { BlockId = 2 }, darkMean);
+        int f = LodBlockTextureRegistry.FloatsPerSlot;
+
+        c.True(registry.TryGetTopMeanRgb(snowSlot, out float sr, out float sg, out float sb),
+            "allocated snow slot returns its row-2 mean");
+        c.Eq(registry.Table[snowSlot * f + 8], sr, "snow top mean R matches row 2 exactly");
+        c.Eq(registry.Table[snowSlot * f + 9], sg, "snow top mean G matches row 2 exactly");
+        c.Eq(registry.Table[snowSlot * f + 10], sb, "snow top mean B matches row 2 exactly");
+
+        c.True(registry.TryGetTopMeanRgb(darkSlot, out float dr, out float dg, out float db),
+            "dark slot returns its floored row-2 mean");
+        c.Eq(0.02f, dr, "row-2 floor of 0.02 survives in TryGetTopMeanRgb R");
+        c.Eq(0.02f, dg, "row-2 floor of 0.02 survives in TryGetTopMeanRgb G");
+        c.Eq(0.02f, db, "row-2 floor of 0.02 survives in TryGetTopMeanRgb B");
+        c.Eq(1, registry.TopAlternateCount(snowSlot), "plain slot reports 1 top picture");
+        c.Eq(0, registry.TopAlternateCount(0), "slot 0 reports 0 top pictures");
+
+        TextureAtlasPosition[] sixSnow = Enumerable.Range(0, 6).Select(i => Rect(0.3f + 0.01f * i)).ToArray();
+        var altReg = new LodBlockTextureRegistry(_ => new(sixSnow[0], null, snowMean, snowMean,
+            Variation: new(0, sixSnow, sixSnow, sixSnow)));
+        int multiSnow = altReg.SlotFor(new Block { BlockId = 10 }, snowMean);
+        c.Eq(6, altReg.TopAlternateCount(multiSnow), "six-alternate snow slot reports 6 top pictures");
+
+        registry.Clear();
+        c.False(registry.TryGetTopMeanRgb(snowSlot, out _, out _, out _),
+            "cleared registry no longer reports old slot means");
+        c.Eq(0, registry.TopAlternateCount(snowSlot), "cleared registry reports 0 top pictures");
     }
 
     static void SandTurnsAreQuarterTurns(Check c)

@@ -1182,6 +1182,34 @@ public partial class LodTerrainRenderer : IRenderer
     public int WaterSurfaceTextureSlot { get; set; }
 
     /// <summary>
+    /// Vanilla's mean RGB across textures/block/liquid/snow/normal1..6.png, used as the fallback
+    /// snow albedo when no live snow texture slot is available.
+    /// </summary>
+    public const float DefaultSnowAlbedoR = 0.898f;
+    public const float DefaultSnowAlbedoG = 0.896f;
+    public const float DefaultSnowAlbedoB = 0.974f;
+
+    /// <summary>The live block-table slot for game:snowlayer-1 (fallback game:snowblock), resolved per world.</summary>
+    public int SnowSurfaceTextureSlot { get; set; }
+
+    readonly Vec3f snowSurfaceAlbedo = new(DefaultSnowAlbedoR, DefaultSnowAlbedoG, DefaultSnowAlbedoB);
+
+    /// <summary>
+    /// Exact row-2 normalization mean for <see cref="SnowSurfaceTextureSlot"/> (or the vanilla
+    /// snow fallback mean when unresolved), so textured and far-field snow share one brightness.
+    /// </summary>
+    public Vec3f SnowSurfaceAlbedo => snowSurfaceAlbedo;
+
+    public void SetSnowSurfaceAlbedo(float r, float g, float b) => snowSurfaceAlbedo.Set(r, g, b);
+
+    public void ResetSnowSurfaceAlbedo() =>
+        snowSurfaceAlbedo.Set(DefaultSnowAlbedoR, DefaultSnowAlbedoG, DefaultSnowAlbedoB);
+
+    internal bool SnowSurfaceTextureReady => SnowSurfaceTextureSlot > 0
+        && BlockTextureTableCurrent && blockTextures != null
+        && blockTextures.AtlasTextureId > 0;
+
+    /// <summary>
     /// The tint slot carried by standard water. The water buffer also contains lava and ice;
     /// comparing this value keeps the standard water texture off those materials without
     /// adding another vertex attribute.
@@ -7831,6 +7859,9 @@ public partial class LodTerrainRenderer : IRenderer
         bool blockTexturesOn = blendPipelineEnabled && blockTexturesLive && blockTextures != null
             && blockTextures.AtlasTextureId > 0 && BlockTexturesEnabled;
         prog.Uniform("blockTextureEnabled", blockTexturesOn ? 1 : 0);
+        prog.Uniform("vhSnowTextureSlot",
+            blockTexturesOn && SnowSurfaceTextureReady ? SnowSurfaceTextureSlot : 0);
+        prog.Uniform("vhSnowAlbedo", snowSurfaceAlbedo);
         bool plantTexturesOn = PlantTexturesEnabled && blockTexturesLive && blockTextures != null
             && blockTextures.AtlasTextureId > 0;
         prog.Uniform("plantTextureEnabled", plantTexturesOn ? 1 : 0);
@@ -11656,6 +11687,8 @@ public partial class LodTerrainRenderer : IRenderer
     {
         WaterSurfaceTextureSlot = 0;
         WaterSurfaceTintSlot = -1;
+        SnowSurfaceTextureSlot = 0;
+        ResetSnowSurfaceAlbedo();
         textureSlotSourceReady = false;
         SetTextureSlotEmission(false);
         DisposeBlockTableTexture();

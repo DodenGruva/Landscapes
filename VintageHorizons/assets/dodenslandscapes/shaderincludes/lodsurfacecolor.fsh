@@ -99,10 +99,12 @@
         float vhHereTemp = vhFrostAdjusted + seasonTemperature;
         if (vhHereTemp < 0.333)
         {
-            // Past L0 the 0.5-block and 2-block frost noises are sub-pixel; use their mean 0.75.
+            // Past L0 the 1-block and 2-block frost noises are sub-pixel; use their mean 0.75.
+            // At L0 the fine octave uses 1-block linear LUT interpolation so its variance and
+            // mean (0.749) match vanilla's per-vertex interpolated frost across each block face.
             float vhFrostNoise = columnBlocks > 1.5
                 ? 0.75
-                : (vhValueNoise(terrainPos / 2.0) + vhValueNoise(terrainPos * 2.0)) * 1.25 - 0.5;
+                : (vhValueNoise(terrainPos / 2.0) + vhValueNoiseLinear(terrainPos)) * 1.25 - 0.5;
             vhFrostAlpha = max(0.0, vhFrostNoise);
             vhFrostBlend = vhFrostAlpha * clamp((0.333 - vhHereTemp) * 15.0, 0.0, 1.0);
         }
@@ -186,11 +188,12 @@
 #endif
     if (!translucent && band != 1 && band != 3 && !vhFrostUnmapped && vhFrostBlend > 0.0)
     {
-        // Vanilla frosts the colour-map tint before multiplying by the block texture.
-        // Frosting here avoids dividing by a zero tint channel (which left birch and
-        // autumn canopies yellow-green when seasonal blue dropped to zero) and leaves
-        // untinted vhCob overlays untouched.
-        vec3 frostedTint = mix(vhSurfaceTint, vec3(1.0), clamp(vhFrostBlend, 0.0, 1.0));
+        // Vanilla frosts the colour-map tint before multiplying by the block texture, leaving
+        // the frost blend unclamped above 1.0 so bright noise peaks push toward crisp frost white
+        // (and keep the L0 mean aligned with the L1+ constant 0.75). Frosting here avoids
+        // dividing by a zero tint channel (which left birch and autumn canopies yellow-green
+        // when seasonal blue dropped to zero) and leaves untinted vhCob overlays untouched.
+        vec3 frostedTint = mix(vhSurfaceTint, vec3(1.0), vhFrostBlend);
         vhSurfaceTint = frostedTint;
     }
 #endif
