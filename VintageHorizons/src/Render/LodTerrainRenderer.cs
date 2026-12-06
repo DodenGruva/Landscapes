@@ -8366,9 +8366,10 @@ public partial class LodTerrainRenderer : IRenderer
         }
 
         // Upload the full 128x(16*pages) seasonal colour-map atlas once per page adoption (136 KiB
-        // for all 17 base maps, 256 KiB cap at 32 pages) with per-page mip levels 0..maxMip so L0
-        // seam sampling matches vanilla's GL_NEAREST_MIPMAP_LINEAR + GL_LINEAR filtering at grazing
-        // angles without ever bleeding across page boundaries.
+        // for all 17 base maps, 256 KiB cap at 32 pages) with per-page mip levels 0..maxMip using
+        // one consistent sized internal format (Rgba8) across every level so L0 seam sampling
+        // matches vanilla's GL_NEAREST_MIPMAP_LINEAR + GL_LINEAR filtering at grazing angles
+        // without cross-page bleed or mixed-format mipmap incompleteness on AMD.
         int seasonMaxMip = Math.Clamp(ClientSettings.MipMapLevel, 0, LodSeasonMapPages.MaxMipLevel);
         long nowMs = Environment.TickCount64;
         if (ShouldAttemptSeasonAtlasUpload(
@@ -8377,31 +8378,23 @@ public partial class LodTerrainRenderer : IRenderer
                 uploadedSeasonMipLevel, seasonMaxMip,
                 nowMs, seasonAtlasRetryAfterMs))
         {
-            var texture = new LoadedTexture(
-                capi, 0, seasonPages.Width, seasonPages.Height);
-            DrainGlErrorsBounded();
-            UploadOwnTexture(seasonPages.Texels, SeasonColumnUnit, ref texture);
-            bool baseOk = texture.TextureId > 0 && GL.GetError() == ErrorCode.NoError;
-            if (baseOk)
+            LoadedTexture? texture = UploadSeasonAtlas(seasonMaxMip, out int uploadedMax);
+            if (texture != null)
             {
-                UploadSeasonPageMipmaps(texture.TextureId, seasonMaxMip);
                 LoadedTexture? retiredSeason = seasonColumnTexture;
                 seasonColumnTexture = texture;
                 uploadedSeasonMapVersion = seasonPages.Version;
-                uploadedSeasonMipLevel = seasonMaxMip;
-                seasonAtlasRetryAfterMs = 0;
+                uploadedSeasonMipLevel = uploadedMax;
+                seasonAtlasRetryAfterMs = uploadedMax < seasonMaxMip
+                    ? nowMs + SeasonAtlasRetryCooldownMs
+                    : 0;
                 try { retiredSeason?.Dispose(); }
                 catch { /* the replacement is already live; retirement is best effort */ }
             }
             else
             {
+                // Base level upload failed; keep the previous live atlas intact and back off.
                 seasonAtlasRetryAfterMs = nowMs + SeasonAtlasRetryCooldownMs;
-                if (texture.TextureId > 0)
-                {
-                    // Base level upload reported a GL error; keep the previous live atlas intact.
-                    try { texture.Dispose(); }
-                    catch { }
-                }
             }
         }
 
@@ -8946,17 +8939,38 @@ public partial class LodTerrainRenderer : IRenderer
         for (int i = 0; i < 32 && GL.GetError() != ErrorCode.NoError; i++) { }
     }
 
-    void UploadSeasonPageMipmaps(int textureId, int maxMip)
+    /// <summary>
+    /// Upload the full 128x(16*pages) seasonal colour-map atlas and its per-page mip levels
+    /// 0..maxMip with one uniform <see cref="PixelInternalFormat.Rgba8"/> internal format.
+    /// Mixing Vintage Story's LoadOrUpdateTextureFromBgra (unsized GL_RGBA = 0x1908) on level 0
+    /// with PixelInternalFormat.Rgba8 (0x8058) on levels 1..3 makes the texture mipmap-incomplete
+    /// under GL_NEAREST_MIPMAP_LINEAR on AMD, sampling solid black (0, 0, 0, 1) across the seam.
+    /// </summary>
+    LoadedTexture? UploadSeasonAtlas(int maxMip, out int uploadedMax)
     {
+        uploadedMax = 0;
+        int texId = 0;
         try
         {
             GL.ActiveTexture(TextureUnit.Texture0 + SeasonColumnUnit);
-            GL.BindTexture(TextureTarget.Texture2D, textureId);
-            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureBaseLevel, 0);
-            // Leave TextureMaxLevel at 0 until every requested mip level succeeds (incomplete
-            // mipmaps sample black under GL_NEAREST_MIPMAP_LINEAR).
             DrainGlErrorsBounded();
-            int uploadedMax = 0;
+            texId = GL.GenTexture();
+            if (texId == 0) return null;
+            GL.BindTexture(TextureTarget.Texture2D, texId);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureBaseLevel, 0);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMaxLevel, 0);
+            GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba8,
+                seasonPages.Width, seasonPages.Height, 0, PixelFormat.Bgra, PixelType.UnsignedByte,
+                seasonPages.Texels);
+            if (GL.GetError() != ErrorCode.NoError)
+            {
+                GL.DeleteTexture(texId);
+                return null;
+            }
             for (int level = 1; level <= maxMip; level++)
             {
                 int[] mip = seasonPages.BuildMipLevel(level, out int mipW, out int mipH);
@@ -8970,15 +8984,16 @@ public partial class LodTerrainRenderer : IRenderer
                 uploadedMax = level;
             }
             GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMaxLevel, uploadedMax);
+            return new LoadedTexture(capi, texId, seasonPages.Width, seasonPages.Height);
         }
         catch
         {
-            try
+            if (texId > 0)
             {
-                GL.BindTexture(TextureTarget.Texture2D, textureId);
-                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMaxLevel, 0);
+                try { GL.DeleteTexture(texId); }
+                catch { }
             }
-            catch { }
+            return null;
         }
     }
 
