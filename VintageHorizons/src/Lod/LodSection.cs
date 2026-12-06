@@ -561,7 +561,9 @@ public class LodSection
                 snowEdges |= ColumnEdges(col);
                 changedQuadrants |= (byte)(1 << LodSeenDays.QuadrantOfColumn(col));
             }
-            snowAppearanceChanged |= wasCovered != covered;
+            // Packed top caps encode per-face ObservedCapBit (bit 14), so observation upgrades
+            // also alter the packed mesh words and require a mesh rebuild.
+            snowAppearanceChanged |= wasCovered != covered || observedChanged;
         }
 
         // ReplaceColumns clears every entry whose runs were already identical, so what is left

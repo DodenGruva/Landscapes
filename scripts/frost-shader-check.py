@@ -986,7 +986,7 @@ void main() {{
 
     def run_stagec(*, origin_x, origin_z, local_xz, band, surface_flags=1, frost=0.0, y_level=110.0,
                    min_cx=0, min_cz=0, base_rgb=ground_mean, tint_rgb=(1.0, 1.0, 1.0),
-                   snow_line=200.0, col_blocks=1.0):
+                   snow_line=200.0, col_blocks=1.0, snow_field_enabled=1):
         gl.fn("UseProgram", None, C.c_uint)(prog_stagec)
 
         def u1i(name, v):
@@ -1032,7 +1032,7 @@ void main() {{
         u1f("groundTextureDetail", 0.0)
         u1i("vhSnowTextureSlot", 2)
         u3f("vhSnowAlbedo", snow_mean)
-        u1i("vhSnowFieldEnabled", 1)
+        u1i("vhSnowFieldEnabled", snow_field_enabled)
         u1i("vhSnowMinCellX", min_cx)
         u1i("vhSnowMinCellZ", min_cz)
         u1i("vhSnowCapacity", sf_cap)
@@ -1124,6 +1124,24 @@ void main() {{
         f"stagec_mixed_cell_unobserved_peek_gets_snow: got={g_unobs_peek} expected={snow_mean}"
     assert g_obs_snow[0] > 0.80 and g_obs_snow[2] > 0.90, f"stagec_mixed_cell_observed_band3: got={g_obs_snow}"
     print("  fixture stagec_mixed_cell_observed_vs_unobserved_same_cell: ok")
+    snow_cases_checked += 1
+
+    # 7f2. Sol #2 (Round 5): Even when vhSnowFieldEnabled == 0 (disabled / before first snow upload)
+    #      and climateField holds the REAL snowLine=50 (no cell-centre 255 sentinel), per-face
+    #      ObservedCapBit STILL keeps observed bare quads bare while unobserved peeks get snow caps!
+    g_dis_obs_bare = run_stagec(origin_x=4, origin_z=0, local_xz=(5.5, 7.5), band=0, surface_flags=3,
+                                y_level=140.0, snow_line=50.0, snow_field_enabled=0)
+    g_dis_unobs_peek = run_stagec(origin_x=4, origin_z=0, local_xz=(35.5, 7.5), band=0, surface_flags=1,
+                                  y_level=140.0, snow_line=50.0, snow_field_enabled=0)
+    g_dis_obs_snow = run_stagec(origin_x=4, origin_z=0, local_xz=(5.5, 7.5), band=3, surface_flags=3,
+                                y_level=140.0, snow_line=50.0, snow_field_enabled=0)
+    assert max(abs(g_dis_obs_bare[i] - ground_texel[i]) for i in range(3)) < 1e-4, \
+        f"stagec_disabled_snowfield_observed_bare: got={g_dis_obs_bare}"
+    assert max(abs(g_dis_unobs_peek[i] - snow_mean[i]) for i in range(3)) < 1e-4, \
+        f"stagec_disabled_snowfield_unobserved_peek: got={g_dis_unobs_peek} expected={snow_mean}"
+    assert g_dis_obs_snow[0] > 0.80 and g_dis_obs_snow[2] > 0.90, \
+        f"stagec_disabled_snowfield_observed_band3: got={g_dis_obs_snow}"
+    print("  fixture stagec_snow_field_disabled_observed_vs_unobserved: ok")
     snow_cases_checked += 1
 
     # 7g. Out-of-bounds cell (cell 4,0 outside [0,4)): observed bare quad stays bare even above low snowLine=50,

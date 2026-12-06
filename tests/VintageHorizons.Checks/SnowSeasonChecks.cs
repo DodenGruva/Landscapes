@@ -724,6 +724,140 @@ public static class SnowSeasonChecks
             "foreign invalidation queues SQLite NaN delete");
         c.True(seen.HasFruitSighting(key, 2), "fruit sighting stays managed by LodSightings.Validate");
 
+        // Sol #1 (Round 5): Upgrading an unobserved bare column (worldgen peek) to observed bare
+        // changes the packed mesh's per-face ObservedCapBit (bit 14), so MergeFrom MUST report
+        // SnowAppearanceChanged=true (rebuilding the mesh); a repeat observed-bare merge reports false!
+        var peekSec = new LodSection();
+        int pRock = peekSec.FindOrAddPaletteEntry(1, 0x808080, 0);
+        int peekCol = LodSection.ColumnIndex(6, 6);
+        peekSec.SetColumn(peekCol, new[] { LodSection.PackRun(pRock, 140, 90) }); // unobserved bare
+        var obsBareSrc = new LodSection();
+        int oRock = obsBareSrc.FindOrAddPaletteEntry(1, 0x808080, 0);
+        obsBareSrc.SetColumn(peekCol, new[] { LodSection.PackRun(oRock, 140, 90) }); // same runs
+        obsBareSrc.SetSnowStateObserved(peekCol, true);
+        LodMergeResult upgradeRes = peekSec.MergeFrom(obsBareSrc, LodMergeMode.NewerWins);
+        c.True(!upgradeRes.ContentChanged && upgradeRes.SnowStateChanged && upgradeRes.SnowAppearanceChanged,
+            "Sol #1 (R5): unobserved-bare to observed-bare upgrade dirties mesh so ObservedCapBit updates");
+        LodMergeResult repeatObsRes = peekSec.MergeFrom(obsBareSrc, LodMergeMode.NewerWins);
+        c.True(!repeatObsRes.ContentChanged && !repeatObsRes.SnowStateChanged && !repeatObsRes.SnowAppearanceChanged,
+            "Sol #1 (R5): already-observed bare repeat merge causes zero mesh rebuilds");
+
+        // Sol #3 (Round 5): Pre-sync reconnect captures MUST NOT be eligible for fresh snow stamping
+        // before JoinBaselineGraceMs has elapsed (otherwise provisional day 0 can overwrite a saved hold).
+        const long t0 = 10_000;
+        c.False(LodTerrainRenderer.AllowsFreshSnowAtAcquisition(false, long.MinValue, long.MinValue, t0),
+            "Sol #3 (R5): uninitialized calendar baseline rejects fresh acquisition");
+        c.False(LodTerrainRenderer.AllowsFreshSnowAtAcquisition(true, t0, long.MinValue, t0 + LodTerrainRenderer.JoinBaselineGraceMs - 1),
+            "Sol #3 (R5): pre-settle reconnect window rejects fresh acquisition");
+        c.True(LodTerrainRenderer.AllowsFreshSnowAtAcquisition(true, t0, long.MinValue, t0 + LodTerrainRenderer.JoinBaselineGraceMs),
+            "Sol #3 (R5): settled baseline with no jump allows fresh acquisition");
+        long tJump = t0 + 5_000;
+        c.False(LodTerrainRenderer.AllowsFreshSnowAtAcquisition(true, t0, tJump, tJump + LodTerrainRenderer.PostJumpFreshGraceMs - 1),
+            "Sol #3 (R5): post-jump grace window still rejects fresh acquisition");
+        c.True(LodTerrainRenderer.AllowsFreshSnowAtAcquisition(true, t0, tJump, tJump + LodTerrainRenderer.PostJumpFreshGraceMs),
+            "Sol #3 (R5): settled and past post-jump grace allows fresh acquisition");
+
+        // Opus #1 (Round 6): Pre-settle spawn-ring captures defer their (key, quadrant) instead of
+        // permanently losing their walk-away hold; on settle, still-loaded quadrants stamp at the
+        // settled day, while foreign-invalidated, unloaded, incomplete, or post-jump ones do not!
+        c.True(LodTerrainRenderer.ShouldDeferPreSettleFreshSnow(0, 0, allowFreshAtAcquisition: false, long.MinValue),
+            "Opus #1 (R6): pre-settle capture with no jump defers its whole-column hold");
+        c.True(LodTerrainRenderer.ShouldDeferPreSettleFreshSnow(2, 2, allowFreshAtAcquisition: false, long.MinValue),
+            "Opus #1 (R6): works across world switches where CalendarJumpGeneration > 0");
+        c.False(LodTerrainRenderer.ShouldDeferPreSettleFreshSnow(0, 1, allowFreshAtAcquisition: false, tJump),
+            "Opus #1 (R6): stale pre-jump generation never defers");
+        c.False(LodTerrainRenderer.ShouldDeferPreSettleFreshSnow(1, 1, allowFreshAtAcquisition: false, tJump),
+            "Opus #1 (R6): post-jump grace capture never defers");
+        c.False(LodTerrainRenderer.ShouldDeferPreSettleFreshSnow(0, 0, allowFreshAtAcquisition: true, long.MinValue),
+            "Opus #1 (R6): already-eligible capture does not defer");
+
+        var deferSeen = new LodSeenDays();
+        var pending = new HashSet<(long Key, int Quadrant)>();
+        long spawnKey = LodWorld.SectionKey(0, 4, 4);
+        int q2MissingCol = LodSection.ColumnIndex(0, 32);
+        c.True(LodSightings.DeferWholeColumn(pending, spawnKey, 0), "pre-settle complete quad 0 defers");
+        c.True(LodSightings.DeferWholeColumn(pending, spawnKey, 1), "pre-settle complete quad 1 defers");
+        c.False(LodSightings.DeferWholeColumn(pending, spawnKey, 2, col => col != q2MissingCol),
+            "incomplete pre-settle capture is not deferred");
+        c.True(LodSightings.DeferWholeColumn(pending, spawnKey, 3), "pre-settle complete quad 3 defers");
+        // Foreign copy hits quad 1 before settle -> dropped from pending!
+        c.True(LodSightings.DropPendingWholeColumns(pending, spawnKey, (byte)(1 << 1)),
+            "foreign invalidation drops pending quad 1 before settle");
+        // Quad 3 unloads before settle; only quad 0 remains loaded!
+        saved.Clear();
+        var flushedKeys = LodSightings.FlushPendingWholeColumns(
+            pending, deferSeen,
+            (cx, cz) => cx == 8 && cz == 8, // quad 0 of section (4, 4)
+            day: 50.25, interval: LodFruitSeason.StepDays, Save);
+        c.Eq(0, pending.Count, "flushing drains pending set");
+        c.True(flushedKeys.Contains(spawnKey), "flushed section key is returned for snow-field freshness update");
+        c.True(deferSeen.TryGet(spawnKey, 0, LodSeenDays.WholeColumn, out var spawnHold) && spawnHold.Day == 50.25,
+            "Opus #1 (R6): still-loaded pre-settle quad 0 receives a hold at the settled day 50.25");
+        c.False(deferSeen.TryGet(spawnKey, 1, LodSeenDays.WholeColumn, out _),
+            "Opus #1 (R6): foreign-invalidated pre-settle quad 1 receives NO sighting");
+        c.False(deferSeen.TryGet(spawnKey, 3, LodSeenDays.WholeColumn, out _),
+            "Opus #1 (R6): unloaded pre-settle quad 3 receives NO sighting");
+
+        // Monotonicity on reconnect: pre-settle defer over a saved day-50.0 hold settling at 50.1
+        // preserves the saved day-50.0 hold without writing backward or spamming SQLite.
+        var reconSeen = new LodSeenDays();
+        reconSeen.Stamp(spawnKey, 0, LodSeenDays.WholeColumn, 50.0, Array.Empty<ulong>());
+        var reconPending = new HashSet<(long Key, int Quadrant)>();
+        LodSightings.DeferWholeColumn(reconPending, spawnKey, 0);
+        saved.Clear();
+        LodSightings.FlushPendingWholeColumns(reconPending, reconSeen, (_, _) => true, 50.1, LodFruitSeason.StepDays, Save);
+        c.True(reconSeen.TryGet(spawnKey, 0, LodSeenDays.WholeColumn, out var reconHold) && reconHold.Day == 50.0
+            && saved.Count == 0,
+            "Opus #1 (R6): settling within StepDays of a saved hold preserves it monotonically");
+
+        // Sol #1 (Round 7): Complete pre-settle capture queues pending hold, then a partial
+        // post-settle eligible recapture MUST NOT drop the pending hold before flush!
+        var partialSeqSeen = new LodSeenDays();
+        var partialSeqPending = new HashSet<(long Key, int Quadrant)>();
+        int q0MissingCol = LodSection.ColumnIndex(0, 0);
+        c.False(LodSightings.NoteOrDeferWholeColumn(partialSeqSeen, partialSeqPending,
+            spawnKey, 0, day: 0.0, LodFruitSeason.StepDays, Save, captured: null, now: 0.0,
+            allowFreshStamp: false, deferIfWithheld: true),
+            "Sol #1 (R7): complete pre-settle capture defers without stamping day 0");
+        c.True(partialSeqPending.Contains((spawnKey, 0)), "pending hold is queued");
+        c.False(LodSightings.NoteOrDeferWholeColumn(partialSeqSeen, partialSeqPending,
+            spawnKey, 0, day: 50.25, LodFruitSeason.StepDays, Save,
+            captured: col => col != q0MissingCol, now: 50.25,
+            allowFreshStamp: true, deferIfWithheld: false),
+            "Sol #1 (R7): partial post-settle recapture does not stamp");
+        c.True(partialSeqPending.Contains((spawnKey, 0)),
+            "Sol #1 (R7): partial post-settle recapture leaves the pending complete hold intact");
+        var seqFlushed = LodSightings.FlushPendingWholeColumns(
+            partialSeqPending, partialSeqSeen, (_, _) => true, 50.25, LodFruitSeason.StepDays, Save);
+        c.True(seqFlushed.Contains(spawnKey)
+            && partialSeqSeen.TryGet(spawnKey, 0, LodSeenDays.WholeColumn, out var seqHold)
+            && seqHold.Day == 50.25,
+            "Sol #1 (R7): subsequent flush stamps the preserved pending hold at settled day 50.25");
+
+        // Sol #2 (Round 5): When packed per-face ObservedCapBit is active, LodClimateField keeps
+        // the real snow line instead of overwriting the 64-block cell with sentinel 255.
+        c.False(LodTerrainRenderer.ShouldSuppressClimateSnowLineForObservation(
+            packedPerFaceObservationActive: true, cellCenterObserved: true),
+            "Sol #2 (R5): packed path keeps real snow line in climateField so unobserved sibling quadrants keep snow caps");
+        c.True(LodTerrainRenderer.ShouldSuppressClimateSnowLineForObservation(
+            packedPerFaceObservationActive: false, cellCenterObserved: true),
+            "Sol #2 (R5): legacy unpacked fallback retains cell-centre observation sentinel");
+        var mixedClimate = new LodClimateField(4);
+        mixedClimate.BeginRefresh(32, 32, minSnowY: 0f, maxSnowY: 255f);
+        LodClimateField.SeasonalSampler packedSampler = (int bx, int bz, out byte t, out byte r, out float snowLine, out bool obs) =>
+        {
+            t = 128; r = 128; snowLine = 50f;
+            obs = LodTerrainRenderer.ShouldSuppressClimateSnowLineForObservation(
+                packedPerFaceObservationActive: true, cellCenterObserved: true);
+            return true;
+        };
+        for (int row = 0; row < mixedClimate.RefreshRowCount; row++)
+            mixedClimate.RefreshRow(row, packedSampler);
+        mixedClimate.CompleteRefresh();
+        c.True(mixedClimate.TrySnowLineAt(32, 32, out float mixedSnowLine)
+            && MathF.Abs(mixedSnowLine - 50f) < 1.5f,
+            $"Sol #2 (R5): packed-mode LodClimateField preserves real snowLine=50 even when cell centre is observed (got {mixedSnowLine:F1})");
+
         // ClearWholeColumnSightings wipes WholeColumn across all sections while keeping fruit sightings intact!
         LodSightings.NoteWholeColumn(seen, key, 2, 55.0, LodFruitSeason.StepDays, Save, null, 55.0, allowFreshStamp: true);
         var cleared = seen.ClearWholeColumnSightings();
@@ -753,18 +887,22 @@ public static class SnowSeasonChecks
             && renderer.Contains("cachedSnowRealClimate ??= TryRealClimate;", StringComparison.Ordinal)
             && mod.Contains("bool calendarSettled = renderer.IsCalendarSettled(nowMs);", StringComparison.Ordinal)
             && mod.Contains("pipeline.ShouldAllowFreshSnow =", StringComparison.Ordinal)
-            && mod.Contains("LodSightings.InvalidateWholeColumn(seenDays, key, SaveSighting, pipeline.LastForeignChangedQuadrants)", StringComparison.Ordinal)
+            && mod.Contains("LodSightings.NoteOrDeferWholeColumn(seenDays, pendingPreSettleWholeColumns", StringComparison.Ordinal)
+            && mod.Contains("LodSightings.DropPendingWholeColumns(pendingPreSettleWholeColumns", StringComparison.Ordinal)
+            && mod.Contains("LodSightings.FlushPendingWholeColumns(", StringComparison.Ordinal)
+            && mod.Contains("LodSightings.InvalidateWholeColumn(seenDays, key, SaveSighting, changedQuads)", StringComparison.Ordinal)
             && mod.Contains("renderer.ClearSnowFreshnessBits();", StringComparison.Ordinal),
-            "renderer and mod wire acquisition-time grace, single IsCalendarSettled prune gate, full vhSnowAccumMax, cached delegates, and quadrant-scoped foreign/jump invalidation");
+            "renderer and mod wire acquisition-time grace, pre-settle deferred stamping, single IsCalendarSettled prune gate, full vhSnowAccumMax, cached delegates, and quadrant-scoped foreign/jump invalidation");
         c.True(subblock.Contains("((heights ^ (heights >> 16u)) & 0x3FFFu)", StringComparison.Ordinal),
             "lodsubblock.vsh masks bits 15 (snowable) and 14 (observed) out of vhSubBlockProfile");
         c.True(surfColor.Contains("vhSnowChunkX = maskSectionOriginX + int(floor(sectionLocal.x / 32.0));", StringComparison.Ordinal)
             && surfColor.Contains("bool vhObservedSurface = (vhSurfaceFlags & 2) != 0;", StringComparison.Ordinal)
             && surfColor.Contains("vhSnowFresh = (columnBlocks <= 1.5) && ((vhSnowMeta & (1 << vhSnowQuad)) != 0);", StringComparison.Ordinal)
-            && surfColor.Contains("else if (vhObservedSurface || !vhSnowableSurface)", StringComparison.Ordinal)
+            && surfColor.Contains("if (!vhUsePredictedSnow && !vhHoldCapturedSnow && (vhObservedSurface || !vhSnowableSurface))", StringComparison.Ordinal)
             && surfColor.Contains("float vhAccumSpan = max(vhSnowAccumMax + 1.0, 2.6);", StringComparison.Ordinal)
+            && renderer.Contains("ShouldSuppressClimateSnowLineForObservation(", StringComparison.Ordinal)
             && fragBody.Contains("vhHoldCapturedSnow", StringComparison.Ordinal),
-            "shaders enforce L0-only freshness independent of snowability, per-quad observation bit 14, and full vhSnowAccumMax decoding");
+            "shaders enforce L0-only freshness independent of snowability, per-quad observation bit 14 even when vhSnowFieldEnabled == 0, and full vhSnowAccumMax decoding");
 
         string[] packedVerts =
         {

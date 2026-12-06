@@ -347,8 +347,8 @@ public static class MipChecks
             "observed-bare provenance still leaves terrain geometry alone");
         c.True(snowChanged,
             "unknown-to-observed bare changes the parent's durable provenance");
-        c.False(snowAppearanceChanged,
-            "unknown-to-observed bare does not change the parent's visible snow answer");
+        c.True(snowAppearanceChanged,
+            "unknown-to-observed bare flips the packed mesh's per-face ObservedCapBit");
         c.True(parent.IsSnowStateObserved(parentCol),
             "the parent retains the authoritative bare answer");
         c.False(parent.IsSnowCovered(parentCol),

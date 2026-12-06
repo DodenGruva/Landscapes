@@ -673,9 +673,13 @@ public partial class VintageHorizonsModSystem : ModSystem
         {
             if (LodSightings.Validate(seenDays, key, section, IsFruitFoliageId, SaveSighting))
                 renderer.FruitSeason?.Restamped(key);
-            if (LodWorld.KeyLevel(key) == 0
-                && LodSightings.InvalidateWholeColumn(seenDays, key, SaveSighting, pipeline.LastForeignChangedQuadrants))
-                renderer.NoteSnowCellFreshnessChanged(LodWorld.KeySx(key), LodWorld.KeySz(key));
+            if (LodWorld.KeyLevel(key) == 0)
+            {
+                byte changedQuads = pipeline.LastForeignChangedQuadrants;
+                LodSightings.DropPendingWholeColumns(pendingPreSettleWholeColumns, key, changedQuads);
+                if (LodSightings.InvalidateWholeColumn(seenDays, key, SaveSighting, changedQuads))
+                    renderer.NoteSnowCellFreshnessChanged(LodWorld.KeySx(key), LodWorld.KeySz(key));
+            }
         };
         renderer = new LodTerrainRenderer(
             capi, pipeline.World, pipeline.Worker, tints, () => pipeline.WorldEpoch,
@@ -3776,6 +3780,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         // Before the first meshing reads them: a tree drawn before its sighting is known would
         // take the season's estimate and then change to what was seen.
         seenDays.Clear();
+        pendingPreSettleWholeColumns.Clear();
         seenDays.Load(pipeline.LoadSeenDays());
         sightingRefreshStep = long.MinValue;
         wholeColumnRefreshStep = long.MinValue;
@@ -4546,6 +4551,8 @@ public partial class VintageHorizonsModSystem : ModSystem
         // entries hold texture slots from the registry just cleared (Sol, round 15).
         renderer.FruitSeason?.Reset();
         seenDays.Clear();
+        pendingPreSettleWholeColumns.Clear();
+        startupWholeColumnPruned = false;
     }
 
     void ClearFruitLooks()
@@ -7732,9 +7739,11 @@ public partial class VintageHorizonsModSystem : ModSystem
         }
         bool allowFreshSnow = renderer.AllowsFreshSnowAtApply(
             pipeline.LastObservedJumpGeneration, pipeline.LastObservedAllowFreshSnow);
-        if (LodSightings.NoteWholeColumn(seenDays, key, quadrant, day,
-                LodFruitSeason.StepDays, SaveSighting, column => captured[column],
-                nowDay, allowFreshSnow))
+        bool deferPreSettle = !allowFreshSnow && renderer.ShouldDeferPreSettleFreshSnow(
+            pipeline.LastObservedJumpGeneration, pipeline.LastObservedAllowFreshSnow);
+        if (LodSightings.NoteOrDeferWholeColumn(seenDays, pendingPreSettleWholeColumns,
+                key, quadrant, day, LodFruitSeason.StepDays, SaveSighting,
+                column => captured[column], nowDay, allowFreshSnow, deferPreSettle))
         {
             renderer.NoteSnowCellFreshnessChanged(LodWorld.KeySx(key), LodWorld.KeySz(key));
         }
@@ -7751,11 +7760,13 @@ public partial class VintageHorizonsModSystem : ModSystem
         // Owner requirement: recently visited chunks flip immediately on /time set or
         // SeasonOverride changes. Clear whole-column snow sightings in memory and SQLite so a
         // clock rewind can never resurrect a pre-jump hold when time crosses that date again.
+        pendingPreSettleWholeColumns.Clear();
         foreach (var (key, quadrant) in seenDays.ClearWholeColumnSightings())
             SaveSighting(key, quadrant, LodSeenDays.WholeColumn, double.NaN, Array.Empty<ulong>());
         renderer.ClearSnowFreshnessBits();
     }
 
+    readonly HashSet<(long Key, int Quadrant)> pendingPreSettleWholeColumns = new();
     long sightingRefreshStep = long.MinValue;
     long wholeColumnRefreshStep = long.MinValue;
     bool startupWholeColumnPruned;
@@ -7769,18 +7780,29 @@ public partial class VintageHorizonsModSystem : ModSystem
     /// </summary>
     void RefreshSightings()
     {
-        if (capi == null || seenDays.ColumnCount == 0) return;
+        if (capi == null || (seenDays.ColumnCount == 0 && pendingPreSettleWholeColumns.Count == 0)) return;
         double day = capi.World.Calendar?.TotalDays ?? double.NaN;
         if (double.IsNaN(day)) return;
         IBlockAccessor blocks = capi.World.BlockAccessor;
         long nowMs = Environment.TickCount64;
         bool calendarSettled = renderer.IsCalendarSettled(nowMs);
-        if (!startupWholeColumnPruned && calendarSettled && renderer.AllowsFreshSnowAtAcquisition(nowMs))
+        if (calendarSettled && renderer.AllowsFreshSnowAtAcquisition(nowMs))
         {
-            startupWholeColumnPruned = true;
-            int pruned = seenDays.PruneExpiredWholeColumns(day, LodSightings.WholeColumnHoldDays, SaveSighting);
-            if (pruned > 0)
-                Mod.Logger.Notification("[VintageHorizons] Pruned {0} expired whole-column snow sightings at day {1:0.0}.", pruned, day);
+            if (!startupWholeColumnPruned)
+            {
+                startupWholeColumnPruned = true;
+                int pruned = seenDays.PruneExpiredWholeColumns(day, LodSightings.WholeColumnHoldDays, SaveSighting);
+                if (pruned > 0)
+                    Mod.Logger.Notification("[VintageHorizons] Pruned {0} expired whole-column snow sightings at day {1:0.0}.", pruned, day);
+            }
+            if (pendingPreSettleWholeColumns.Count > 0)
+            {
+                foreach (long key in LodSightings.FlushPendingWholeColumns(
+                             pendingPreSettleWholeColumns, seenDays,
+                             (cx, cz) => blocks.GetMapChunk(cx, cz) != null,
+                             day, LodFruitSeason.StepDays, SaveSighting))
+                    renderer.NoteSnowCellFreshnessChanged(LodWorld.KeySx(key), LodWorld.KeySz(key));
+            }
         }
         long step = (long)Math.Floor(day / LodFruitSeason.StepDays);
         if (step != sightingRefreshStep)

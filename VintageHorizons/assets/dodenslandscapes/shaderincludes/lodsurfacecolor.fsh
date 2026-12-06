@@ -101,14 +101,14 @@
             // Vanilla WeatherSimulationSnowAccum: visible snow spans [1.1, 1.6).
             vhPredictedSnow = smoothstep(1.1, 1.6, vhSnowAccum);
         }
-        else if (vhObservedSurface || !vhSnowableSurface)
-        {
-            // Per-quad observation flag (bit 14 of Top cap XOR): observed surfaces with no valid
-            // seasonal prediction keep their captured state even at mixed 64-block boundaries,
-            // while genuinely unobserved snowable terrain (worldgen peeks / Terrain Ahead) falls
-            // through to the legacy altitude snow-line caps.
-            vhHoldCapturedSnow = true;
-        }
+    }
+    if (!vhUsePredictedSnow && !vhHoldCapturedSnow && (vhObservedSurface || !vhSnowableSurface))
+    {
+        // Per-quad observation flag (bit 14 of Top cap XOR): observed surfaces with no valid
+        // seasonal prediction (including while vhSnowFieldEnabled == 0) keep their captured state
+        // across mixed 64-block cells, while genuinely unobserved snowable terrain (worldgen peeks
+        // / Terrain Ahead) falls through to the altitude snow-line caps in climateField.
+        vhHoldCapturedSnow = true;
     }
 
     vec4 vhClimateSample = vec4(0.0);

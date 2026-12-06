@@ -482,6 +482,88 @@ public static class LodSightings
     }
 
     /// <summary>
+    /// Stamp a complete whole-column snow sighting when <paramref name="allowFreshStamp"/> is true,
+    /// removing any deferred pre-settle entry only when stamping succeeds so a partial post-settle
+    /// recapture cannot drop a queued complete pre-settle hold. When withheld solely because the
+    /// initial join calendar has not settled (<paramref name="deferIfWithheld"/>), queues the
+    /// complete quadrant for <see cref="FlushPendingWholeColumns"/>.
+    /// </summary>
+    public static bool NoteOrDeferWholeColumn(LodSeenDays seen, HashSet<(long Key, int Quadrant)> pending,
+        long key, int quadrant, double day, double interval,
+        Action<long, int, string, double, ulong[]>? save,
+        Func<int, bool>? captured, double now, bool allowFreshStamp, bool deferIfWithheld)
+    {
+        if (allowFreshStamp)
+        {
+            if (!NoteWholeColumn(seen, key, quadrant, day, interval, save, captured, now, allowFreshStamp: true))
+                return false;
+            pending.Remove((key, quadrant));
+            return true;
+        }
+        if (deferIfWithheld)
+            DeferWholeColumn(pending, key, quadrant, captured);
+        return false;
+    }
+
+    /// <summary>
+    /// Queue a complete level-0 chunk quadrant whose capture arrived before the initial join
+    /// calendar baseline settled so it receives a whole-column snow hold at the settled day once
+    /// the baseline settles (rather than stamping a provisional day-0 clock or losing the walk-away
+    /// hold on spawn chunks).
+    /// </summary>
+    public static bool DeferWholeColumn(HashSet<(long Key, int Quadrant)> pending, long key,
+        int quadrant, Func<int, bool>? captured = null)
+    {
+        if (LodWorld.KeyLevel(key) != 0 || quadrant < 0 || quadrant > 3
+            || !Complete(quadrant, captured))
+            return false;
+        return pending.Add((key, quadrant));
+    }
+
+    /// <summary>
+    /// Remove any deferred pre-settle quadrants touched by a foreign copy before the calendar
+    /// settled so an overwritten quadrant is never stamped as locally observed.
+    /// </summary>
+    public static bool DropPendingWholeColumns(HashSet<(long Key, int Quadrant)> pending, long key,
+        byte quadrantMask = 0x0F)
+    {
+        if (pending.Count == 0) return false;
+        bool dropped = false;
+        for (int q = 0; q < 4; q++)
+        {
+            if ((quadrantMask & (1 << q)) != 0 && pending.Remove((key, q)))
+                dropped = true;
+        }
+        return dropped;
+    }
+
+    /// <summary>
+    /// Drain deferred pre-settle quadrants once the calendar baseline has settled, stamping every
+    /// quadrant whose chunk column is still loaded at the settled <paramref name="day"/>.
+    /// Returns the level-0 section keys whose freshness changed.
+    /// </summary>
+    public static HashSet<long> FlushPendingWholeColumns(HashSet<(long Key, int Quadrant)> pending,
+        LodSeenDays seen, Func<int, int, bool> columnLoaded, double day, double interval,
+        Action<long, int, string, double, ulong[]>? save)
+    {
+        var stamped = new HashSet<long>();
+        if (pending.Count == 0 || double.IsNaN(day)) return stamped;
+        var batch = pending.ToArray();
+        pending.Clear();
+        foreach (var (key, quadrant) in batch)
+        {
+            if (LodWorld.KeyLevel(key) != 0) continue;
+            int chunkX = LodWorld.KeySx(key) * 2 + (quadrant & 1);
+            int chunkZ = LodWorld.KeySz(key) * 2 + (quadrant >> 1);
+            if (!columnLoaded(chunkX, chunkZ)) continue;
+            if (NoteWholeColumn(seen, key, quadrant, day, interval, save,
+                    captured: null, now: day, allowFreshStamp: true))
+                stamped.Add(key);
+        }
+        return stamped;
+    }
+
+    /// <summary>
     /// Hold window for local whole-column snow sightings: 1 full game day beyond the worst-case
     /// <see cref="LodFruitSeason.StepDays"/> renewal interval so walking away from a loaded chunk
     /// always preserves at least one full game day of its observed snow state.

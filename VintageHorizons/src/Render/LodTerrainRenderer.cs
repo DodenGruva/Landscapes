@@ -2245,6 +2245,8 @@ public partial class LodTerrainRenderer : IRenderer
     double seasonalRefreshTotalDays;
     long seasonalRefreshSnowObservationRevision;
     long publishedSnowObservationRevision;
+    bool seasonalRefreshClimatePackedMode;
+    bool publishedClimatePackedMode;
     readonly BlockPos climatePos = new(0, 0, 0);
     readonly ClimateCondition snowClimateLow = new();
     readonly ClimateCondition snowClimateHigh = new();
@@ -2391,18 +2393,53 @@ public partial class LodTerrainRenderer : IRenderer
 
     /// <summary>True once the initial join calendar baseline has settled past <see cref="JoinBaselineGraceMs"/>.</summary>
     public bool IsCalendarSettled(long nowMs) =>
-        calendarBaselineInitialized
-        && firstSnowStepWallMs != long.MinValue
-        && nowMs - firstSnowStepWallMs >= JoinBaselineGraceMs;
+        IsCalendarBaselineSettled(calendarBaselineInitialized, firstSnowStepWallMs, nowMs);
 
-    /// <summary>True when a capture acquired at <paramref name="nowMs"/> is outside the post-jump grace window.</summary>
+    internal static bool IsCalendarBaselineSettled(
+        bool baselineInitialized, long firstStepWallMs, long nowMs) =>
+        baselineInitialized
+        && firstStepWallMs != long.MinValue
+        && nowMs - firstStepWallMs >= JoinBaselineGraceMs;
+
+    /// <summary>True when a capture acquired at <paramref name="nowMs"/> is settled and outside the post-jump grace window.</summary>
     public bool AllowsFreshSnowAtAcquisition(long nowMs) =>
-        lastCalendarJumpWallMs == long.MinValue
-        || nowMs - lastCalendarJumpWallMs >= PostJumpFreshGraceMs;
+        AllowsFreshSnowAtAcquisition(
+            calendarBaselineInitialized, firstSnowStepWallMs, lastCalendarJumpWallMs, nowMs);
+
+    internal static bool AllowsFreshSnowAtAcquisition(
+        bool baselineInitialized, long firstStepWallMs, long lastJumpWallMs, long nowMs) =>
+        IsCalendarBaselineSettled(baselineInitialized, firstStepWallMs, nowMs)
+        && (lastJumpWallMs == long.MinValue
+            || nowMs - lastJumpWallMs >= PostJumpFreshGraceMs);
+
+    /// <summary>
+    /// Legacy unpacked shaders do not carry per-face <see cref="LodMesher.ObservedCapBit"/>,
+    /// so they rely on the 64-block climate field cell-centre observation sentinel. When packed
+    /// per-face observation is active, the climate field preserves the real altitude snow line so
+    /// an observed cell centre never suppresses an unobserved sibling quadrant's snow cap.
+    /// </summary>
+    internal static bool ShouldSuppressClimateSnowLineForObservation(
+        bool packedPerFaceObservationActive, bool cellCenterObserved) =>
+        !packedPerFaceObservationActive && cellCenterObserved;
 
     /// <summary>True when a capture may stamp a fresh whole-column snow sighting when applied.</summary>
     public bool AllowsFreshSnowAtApply(int captureJumpGeneration, bool allowFreshAtAcquisition) =>
         allowFreshAtAcquisition && captureJumpGeneration == CalendarJumpGeneration;
+
+    /// <summary>
+    /// True when a capture was withheld solely because the initial join calendar baseline had not
+    /// settled yet (no calendar jump has occurred in this world), so its quadrant should be
+    /// deferred until the calendar settles instead of losing its walk-away hold.
+    /// </summary>
+    public bool ShouldDeferPreSettleFreshSnow(int captureJumpGeneration, bool allowFreshAtAcquisition) =>
+        ShouldDeferPreSettleFreshSnow(
+            captureJumpGeneration, CalendarJumpGeneration, allowFreshAtAcquisition, lastCalendarJumpWallMs);
+
+    internal static bool ShouldDeferPreSettleFreshSnow(
+        int captureJumpGeneration, int currentJumpGeneration, bool allowFreshAtAcquisition, long lastJumpWallMs) =>
+        !allowFreshAtAcquisition
+        && captureJumpGeneration == currentJumpGeneration
+        && lastJumpWallMs == long.MinValue;
 
     /// <summary>Supplied by the mod system: whether chunk quadrant (0..3) of 64-block cell (cellX, cellZ) holds a fresh sighting.</summary>
     public LodSnowField.QuadrantFreshLookup? SnowQuadrantFresh { get; set; }
@@ -2558,7 +2595,8 @@ public partial class LodTerrainRenderer : IRenderer
                 rainfall = (byte)Math.Clamp((int)MathF.Round(r), 0, 255);
                 ClimateMemory.Learn(cellX, cellZ, temperature, rainfall);
                 snowLine = CalculateSnowLine(bx, bz, temperature, rainfall, seasonalRefreshTotalDays);
-                snowStateIsObserved = world.HasObservedSnowStateAt(bx, bz);
+                snowStateIsObserved = ShouldSuppressClimateSnowLineForObservation(
+                    seasonalRefreshClimatePackedMode, world.HasObservedSnowStateAt(bx, bz));
                 return true;
             }
 
@@ -2567,7 +2605,8 @@ public partial class LodTerrainRenderer : IRenderer
             if (ClimateMemory.TryGet(cellX, cellZ, out temperature, out rainfall))
             {
                 snowLine = CalculateSnowLine(bx, bz, temperature, rainfall, seasonalRefreshTotalDays);
-                snowStateIsObserved = world.HasObservedSnowStateAt(bx, bz);
+                snowStateIsObserved = ShouldSuppressClimateSnowLineForObservation(
+                    seasonalRefreshClimatePackedMode, world.HasObservedSnowStateAt(bx, bz));
                 return true;
             }
 
@@ -3245,11 +3284,15 @@ public partial class LodTerrainRenderer : IRenderer
                 tints.HasUnreadySlots,
                 now - lastSeasonRefreshMs,
                 SeasonalRefreshIntervalMs);
+            bool packedNow = PackedDrawAvailable;
+            bool packedModeChanged = seasonalStateInitialized
+                && publishedClimatePackedMode != packedNow;
             bool snowObservationRefreshDue = seasonalStateInitialized
+                && !packedNow
                 && publishedSnowObservationRevision != world.SnowStateObservationRevision
                 && now - world.LastSnowStateObservationChangeMs
                     >= SnowObservationRefreshDebounceMs;
-            if (!normalRefreshDue && !snowObservationRefreshDue) return;
+            if (!normalRefreshDue && !snowObservationRefreshDue && !packedModeChanged) return;
 
             seasonalRefreshActive = true;
             seasonalRefreshSlot = LodTintRegistry.FirstDynamicSlot;   // skip static slots 0 and 1
@@ -3257,6 +3300,7 @@ public partial class LodTerrainRenderer : IRenderer
             seasonalRefreshZ = (int)camPos.Z;
             seasonalRefreshTotalDays = capi.World.Calendar.TotalDays;
             seasonalRefreshSnowObservationRevision = world.SnowStateObservationRevision;
+            seasonalRefreshClimatePackedMode = packedNow;
             // The engine's own season uniform, not Calendar.YearRel. The two differ by the
             // column jitter colormap.vsh applies and the CPU colour call does not; taking the
             // uniform means the mod reads the season map at the column the shader reads.
@@ -3308,6 +3352,7 @@ public partial class LodTerrainRenderer : IRenderer
         climateField.CompleteRefresh();
         snowLineY = pendingSnowLineY;
         publishedSnowObservationRevision = seasonalRefreshSnowObservationRevision;
+        publishedClimatePackedMode = seasonalRefreshClimatePackedMode;
         seasonalRefreshActive = false;
         seasonalStateInitialized = true;
         lastSeasonRefreshMs = now;
@@ -11931,6 +11976,8 @@ public partial class LodTerrainRenderer : IRenderer
         seasonalRefreshSlot = 0;
         seasonalRefreshSnowObservationRevision = 0;
         publishedSnowObservationRevision = 0;
+        seasonalRefreshClimatePackedMode = false;
+        publishedClimatePackedMode = false;
         tints.InvalidateReadiness();
 
         // Remembered climate is per world and nothing in it is true in the next one. The rows

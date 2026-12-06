@@ -301,7 +301,8 @@ public static class LodMip
                 & (1UL << (col & 63))) != 0;
             bool wasEffectivelyCovered = parent.IsSnowStateObserved(col)
                 && parent.IsSnowCovered(col);
-            if (parent.SetSnowStateObserved(col, observed))
+            bool observedChanged = parent.SetSnowStateObserved(col, observed);
+            if (observedChanged)
             {
                 snowStateChanged = true;
                 snowStateEdges |= LodSection.ColumnEdges(col);
@@ -313,7 +314,9 @@ public static class LodMip
             }
             bool isEffectivelyCovered = parent.IsSnowStateObserved(col)
                 && parent.IsSnowCovered(col);
-            snowAppearanceChanged |= wasEffectivelyCovered != isEffectivelyCovered;
+            // Packed top caps encode per-face ObservedCapBit (bit 14), so observation upgrades
+            // also alter the parent's packed mesh words and require a mesh rebuild.
+            snowAppearanceChanged |= wasEffectivelyCovered != isEffectivelyCovered || observedChanged;
 
             for (int i = 0; i < merged.Length; i++)
             {

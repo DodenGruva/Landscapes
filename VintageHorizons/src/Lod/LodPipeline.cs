@@ -1359,7 +1359,9 @@ public class LodPipeline
                 snowStateChanged |= coveredChanged || observedChanged;
                 bool isEffectivelyCovered = section.IsSnowStateObserved(col)
                     && section.IsSnowCovered(col);
-                snowAppearanceChanged |= wasEffectivelyCovered != isEffectivelyCovered;
+                // Packed top caps encode per-face ObservedCapBit (bit 14), so upgrading an
+                // unobserved bare column to observed bare also changes the packed mesh words.
+                snowAppearanceChanged |= wasEffectivelyCovered != isEffectivelyCovered || observedChanged;
             }
 
             if (kept != runs.Length) batch[col] = runs[..kept];
@@ -1396,9 +1398,9 @@ public class LodPipeline
         }
         else if (snowStateChanged)
         {
-            // Observed-bare provenance still persists and propagates, but it no longer
-            // remeshes an identical bare surface. Effective coverage changes rebuild only
-            // the section's ordinary mesh; snow adds no geometry.
+            // Both effective coverage changes and unobserved-to-observed upgrades flip bits baked
+            // into packed top caps (band 3 / ObservedCapBit), so rebuild only this section's mesh;
+            // snow adds no geometry and neighbours are unaffected.
             World.MarkSnowStateObservationChanged(
                 result.SectionKey, snowAppearanceChanged);
         }
