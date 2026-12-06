@@ -7495,7 +7495,8 @@ public partial class VintageHorizonsModSystem : ModSystem
         if (double.IsNaN(day) || LodWorld.KeyLevel(key) != 0 || (looks.Count == 0 && !seenDays.HasColumn(key, quadrant))
             || !pipeline.World.Sections.TryGetValue(key, out LodSection? section)) return;
         if (LodSightings.Note(seenDays, key, quadrant, section, day,
-                IsFruitFoliageId, LodFruitSeason.StepDays, SaveSighting, column => captured[column]))
+                IsFruitFoliageId, LodFruitSeason.StepDays, SaveSighting, column => captured[column],
+                capi?.World.Calendar?.TotalDays ?? double.NaN))
             renderer.FruitSeason?.Restamped(key);
     }
 

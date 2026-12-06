@@ -1356,6 +1356,11 @@ public class LodPipeline
         // revisions and skips all four neighbours. See G138.
         // Light moves no block, so it joins the same answer: the mesh keeps its geometry, and the
         // row, the mip and the section's light tile all still have to hear about it.
+        // The columns this capture read, taken before ReplaceColumns empties the slot of every
+        // column it finds unchanged: a column read again exactly as cached was still seen. Read
+        // after it, a tree already cached was never seen at all (owner's report, 2026-12-05).
+        if (result.SnowStateObserved && CaptureObserved != null)
+            for (int col = 0; col < observedColumns.Length; col++) observedColumns[col] = batch[col] != null;
         bool lightChanged = result.SnowStateObserved && section.SetLight(batch, result.BlockLight);
         int touchedEdges = section.ReplaceColumns(batch, out bool contentChanged);
         contentChanged |= lightChanged;
@@ -1381,8 +1386,6 @@ public class LodPipeline
         {
             SnowStateCaptured?.Invoke(result.Cx, result.Cz,
                 snowObservedColumns, snowCoveredColumns);
-            if (CaptureObserved != null)
-                for (int col = 0; col < observedColumns.Length; col++) observedColumns[col] = batch[col] != null;
             try { CaptureObserved?.Invoke(result.SectionKey, result.Cx, result.Cz, result.ObservedDay, observedLooks, observedColumns); }
             finally { observedLooks.Clear(); }
         }

@@ -1,3 +1,4 @@
+using System.Reflection;
 using Vintagestory.API.MathTools;
 using Vintagestory.GameContent;
 
@@ -162,6 +163,7 @@ public static class FruitSeasonViewChecks
         PerTree(c, cherry, Cold, bareDay);
         PartialAndShared(c);
         SightingWiring(c);
+        UnchangedRecapture(c);
     }
 
     /// <summary>
@@ -560,6 +562,54 @@ public static class FruitSeasonViewChecks
         c.True(LodSightings.Note(seen, key, 0, section, grown - 10, foliage, LodFruitSeason.StepDays, null)
                 && seen.TryGet(key, 0, "cherry:flowering", out var back10) && back10.Day == grown - 10,
             "a sighting from a clock turned back is stamped, however recent the last");
+
+        // The loaded refresh runs ahead of the captures waiting to be applied: one read before it
+        // is older than the sighting it renewed, and must not take the day back (Sol, round 28).
+        double renewed = grown + 1;
+        loaded = (0, false);
+        bool renewedNow = Refresh(renewed);
+        loaded = (0, true);
+        c.True(renewedNow && seen.TryGet(key, 0, "cherry:flowering", out var fresh) && fresh.Day == renewed,
+            "late capture: the loaded refresh renews the sighting");
+        c.False(LodSightings.Note(seen, key, 0, section, renewed - 0.9, foliage, LodFruitSeason.StepDays, null,
+                now: renewed + 0.01),
+            "a capture read before the refresh, applied after it, stamps nothing");
+        c.True(seen.TryGet(key, 0, "cherry:flowering", out var lateKept) && lateKept.Day == renewed,
+            "and the sighting keeps the refresh's day");
+        c.True(LodSightings.Note(seen, key, 0, section, renewed - 0.9, foliage, LodFruitSeason.StepDays, null,
+                    now: renewed - 0.85)
+                && seen.TryGet(key, 0, "cherry:flowering", out var rewound) && rewound.Day == renewed - 0.9,
+            "while the same capture with the calendar itself turned back is stamped");
+
+        // A late capture that keeps the crown and adds another of the same look: the kept crown
+        // must keep the refresh's day, and what is saved is that day (Sol, round 29).
+        loaded = (0, false);
+        Refresh(renewed + 1);
+        loaded = (0, true);
+        section.SetColumn(LodSection.ColumnIndex(7, 5), new[] { LodSection.PackRun(bloom, 113, 105), LodSection.PackRun(rock, 100, 0) });
+        double savedDay = double.NaN;
+        c.True(LodSightings.Note(seen, key, 0, section, renewed + 0.2, foliage, LodFruitSeason.StepDays,
+                    (_, _, _, d, _) => savedDay = d, now: renewed + 1.01)
+                && seen.TryGet(key, 0, "cherry:flowering", out var widened) && widened.Day == renewed + 1
+                && widened.Runs.AsSpan().SequenceEqual(LodSeenDays.RunsOf(section, 0, bloom)),
+            "a late capture adding a crown takes its runs and keeps the later day");
+        c.Eq(renewed + 1, savedDay, "and saves the day it kept");
+
+        // A capture queued before the clock was turned back is dated no later than the calendar.
+        c.True(LodSightings.Note(seen, key, 0, section, renewed + 100, foliage, LodFruitSeason.StepDays, null,
+                    now: 10.01)
+                && seen.TryGet(key, 0, "cherry:flowering", out var future) && future.Day == 10.01,
+            "a capture from before the clock went back is dated today, not in the future");
+
+        // The clock turned back while the column stays loaded: the refresh brings the sighting back
+        // with it, or it would sit in the future and hold its look past its hold (Sol, round 30).
+        c.True(LodSightings.Note(seen, key, 0, section, renewed + 5, foliage, LodFruitSeason.StepDays, null, now: renewed + 5),
+            "rewind: seen on a later day");
+        loaded = (0, false);
+        bool rewoundRefresh = Refresh(renewed - 5);
+        loaded = (0, true);
+        c.True(rewoundRefresh && seen.TryGet(key, 0, "cherry:flowering", out var afterRewind) && afterRewind.Day == renewed - 5,
+            "a loaded refresh after the clock went back renews the sighting to today");
     }
 
     /// <summary>
@@ -608,6 +658,56 @@ public static class FruitSeasonViewChecks
     }
 
     /// <summary>
+    /// A capture of trees already cached, through the pipeline's own apply step: ReplaceColumns drops
+    /// every column it finds unchanged, and dev.42 read the columns a capture saw after it, so such
+    /// a capture reported none and no tree was ever seen (owner's report, 2026-12-05; Sol, round 29).
+    /// </summary>
+    static void UnchangedRecapture(Check c)
+    {
+        const int Rock = 1, Crown = 2;
+        var pipeline = new LodPipeline(FruitTreeStateWatchChecks.FakeApi.Create(Vintagestory.API.Common.EnumAppSide.Client),
+            new CaptureLogger(), (_, _, _, _) => (0, 0));
+        int calls = 0, observed = 0;
+        var reported = new List<(int, string)>();
+        pipeline.CaptureObserved = (_, _, _, _, looks, captured) =>
+        {
+            calls++;
+            observed = captured.Count(read => read);
+            reported.Clear();
+            reported.AddRange(looks);
+        };
+        long key = LodWorld.SectionKey(0, 0, 0);
+        int crownColumn = LodSection.ColumnIndex(5, 5);
+        CaptureResult Capture()
+        {
+            var batch = new ulong[]?[LodSection.GridSize * LodSection.GridSize];
+            for (int z = 0; z < 32; z++)
+                for (int x = 0; x < 32; x++)
+                    batch[LodSection.ColumnIndex(x, z)] = new[] { LodSection.PackRun(Rock, 100, 0) };
+            batch[crownColumn] = new[] { LodSection.PackRun(Crown, 113, 105), LodSection.PackRun(Rock, 100, 0) };
+            return new CaptureResult
+            {
+                SectionKey = key,
+                Cx = 0,
+                Cz = 0,
+                SnowStateObserved = true,
+                ObservedDay = 5,
+                RunsByColumn = batch,
+                RunVariants = new Dictionary<int, string> { [LodChiselStandIn.RunKey(crownColumn, 113)] = "cherry:flowering" },
+            };
+        }
+        MethodInfo apply = typeof(LodPipeline).GetMethod("ApplyOneCaptureResult", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        apply.Invoke(pipeline, new object[] { Capture() });
+        c.True(calls == 1 && observed == 32 * 32, "unchanged recapture: a first capture reports its whole chunk column");
+        long revision = pipeline.World.ContentRevision(key);
+        apply.Invoke(pipeline, new object[] { Capture() });
+        c.Eq(revision, pipeline.World.ContentRevision(key), "unchanged recapture: the same capture again changes no terrain");
+        c.True(calls == 2 && observed == 32 * 32,
+            "but still reports every column it read, so its trees are seen (dev.42 reported none)");
+        c.True(reported.Contains((Crown, "cherry:flowering")), "and the crown it read");
+    }
+
+    /// <summary>
     /// Where sightings come from and go (0.5.4-dev.42), read from the source as there is no harness
     /// for the whole pipeline: only a capture of loaded chunks is a sighting, with the day its
     /// chunks were read and its chunk column; the client stamps them, refreshes loaded columns once
@@ -628,10 +728,28 @@ public static class FruitSeasonViewChecks
                     StringComparison.Ordinal)
                 && pipeline.Contains("for (int col = 0; col < observedColumns.Length; col++) observedColumns[col] = batch[col] != null;", StringComparison.Ordinal),
             "and only such a capture reports its looks, with its chunk column");
+        // ReplaceColumns empties the slot of a column it finds unchanged, so the columns read must
+        // be taken before it: read after it, a capture of trees already cached never stamped one
+        // (dev.42, owner's report 2026-12-05).
+        int fill = pipeline.IndexOf("observedColumns[col] = batch[col] != null;", StringComparison.Ordinal);
+        int replace = pipeline.IndexOf("int touchedEdges = section.ReplaceColumns(batch, out bool contentChanged);", StringComparison.Ordinal);
+        c.True(fill > 0 && replace > fill && replace - fill < 800
+                && pipeline.Split("observedColumns[col] = batch[col] != null;").Length == 2,
+            "the columns a capture read are taken before ReplaceColumns drops the unchanged ones");
+        var again = new LodSection();
+        var first = new ulong[]?[LodSection.GridSize * LodSection.GridSize];
+        first[5] = new[] { LodSection.PackRun(0, 10, 1) };
+        again.ReplaceColumns(first, out _);
+        var second = new ulong[]?[LodSection.GridSize * LodSection.GridSize];
+        second[5] = new[] { LodSection.PackRun(0, 10, 1) };
+        again.ReplaceColumns(second, out bool changedAgain);
+        c.True(!changedAgain && second[5] == null,
+            "(ReplaceColumns does drop a column read again unchanged, which is why the order matters)");
         string mod = Source("VintageHorizonsModSystem.cs");
         c.True(mod.Contains("pipeline.CaptureObserved = NoteSighting;", StringComparison.Ordinal)
                 && mod.Contains("if (LodSightings.Note(seenDays, key, quadrant, section, day,", StringComparison.Ordinal)
-                && mod.Contains("IsFruitFoliageId, LodFruitSeason.StepDays, SaveSighting, column => captured[column]))", StringComparison.Ordinal)
+                && mod.Contains("IsFruitFoliageId, LodFruitSeason.StepDays, SaveSighting, column => captured[column],", StringComparison.Ordinal)
+                && mod.Contains("capi?.World.Calendar?.TotalDays ?? double.NaN))", StringComparison.Ordinal)
                 && mod.Contains("int quadrant = LodSeenDays.QuadrantOf(chunkX, chunkZ);", StringComparison.Ordinal)
                 && mod.Contains("pipeline.StorageThread?.SaveSeenDay(key, quadrant, look, day, runs);", StringComparison.Ordinal),
             "the client stamps a capture's crowns in its own column, once per step, and saves them");

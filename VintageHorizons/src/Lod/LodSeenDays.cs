@@ -125,11 +125,24 @@ public sealed class LodSeenDays
     /// A sighting as captures report them: stamped when the look is new, stands in other runs, the
     /// clock went back, or its day is at least <paramref name="interval"/> old. Standing by a tree
     /// so writes once per interval rather than once per capture. True when stamped.
+    ///
+    /// <paramref name="now"/> is the calendar's day as the capture is applied; NaN takes any older
+    /// day as the clock going back. A capture is never dated after it: one queued before the clock
+    /// was turned back would otherwise date a sighting in the future (Sol, round 29). One read
+    /// before a later sighting of some of the same runs (the loaded refresh runs ahead of the
+    /// captures waiting to be applied) keeps that later day, with its own runs, unless the clock
+    /// itself went back (Sol, rounds 28-29).
     /// </summary>
-    public bool Sight(long key, int quadrant, string look, double day, ulong[] runs, double interval)
+    public bool Sight(long key, int quadrant, string look, double day, ulong[] runs, double interval,
+        double now = double.NaN)
     {
-        if (TryGet(key, quadrant, look, out Sighting held) && held.Runs.AsSpan().SequenceEqual(runs)
-            && day >= held.Day && day - held.Day < interval) return false;
+        if (!double.IsNaN(now) && day > now) day = now;
+        if (TryGet(key, quadrant, look, out Sighting held))
+        {
+            if (day < held.Day && !double.IsNaN(now) && now >= held.Day && Common(held.Runs, runs).Length > 0)
+                day = held.Day;
+            if (held.Runs.AsSpan().SequenceEqual(runs) && day >= held.Day && day - held.Day < interval) return false;
+        }
         return Stamp(key, quadrant, look, day, runs);
     }
 
@@ -235,22 +248,23 @@ public static class LodSightings
     /// can never be renewed by a copy that brings its look back (Sol, round 22). Runs in columns it
     /// could not read are left as they were. Only a capture that read the whole column stamps:
     /// each living crown look there, with every run it stands in, on this day (Sol, round 25).
-    /// <paramref name="captured"/> null means every column was read. Calls <paramref name="save"/>
+    /// <paramref name="captured"/> null means every column was read; <paramref name="now"/> is the
+    /// calendar's day when it is applied (<see cref="LodSeenDays.Sight"/>). Calls <paramref name="save"/>
     /// for each change, with a NaN day for each forgotten; true when anything changed.
     /// </summary>
     public static bool Note(LodSeenDays seen, long key, int quadrant, LodSection section, double day,
         Func<int, bool> isFoliage, double interval, Action<long, int, string, double, ulong[]>? save,
-        Func<int, bool>? captured = null)
+        Func<int, bool>? captured = null, double now = double.NaN)
     {
         if (double.IsNaN(day)) return false;
         bool changed = false;
         foreach (var (look, held) in seen.LooksIn(key, quadrant).ToArray())
         {
             if (look == LodSeenDays.WholeColumn || held.Runs.Length == 0) continue;
-            ulong[] now = RunsOfLook(section, quadrant, look, isFoliage);
+            ulong[] stillThere = RunsOfLook(section, quadrant, look, isFoliage);
             var kept = new List<ulong>(held.Runs.Length);
             foreach (ulong run in held.Runs)
-                if ((captured != null && !captured(ColumnOf(run))) || Array.BinarySearch(now, run) >= 0) kept.Add(run);
+                if ((captured != null && !captured(ColumnOf(run))) || Array.BinarySearch(stillThere, run) >= 0) kept.Add(run);
             if (kept.Count == held.Runs.Length) continue;
             if (kept.Count == 0)
             {
@@ -275,8 +289,10 @@ public static class LodSightings
             if (entry.Variant == null || !isFoliage(entry.BlockId)
                 || !LodFruitSeasonView.IsLivingCrown(entry.Variant) || !done.Add(entry.Variant)) continue;
             ulong[] runs = RunsOfLook(section, quadrant, entry.Variant, isFoliage);
-            if (runs.Length == 0 || !seen.Sight(key, quadrant, entry.Variant, day, runs, interval)) continue;
-            save?.Invoke(key, quadrant, entry.Variant, day, runs);
+            if (runs.Length == 0 || !seen.Sight(key, quadrant, entry.Variant, day, runs, interval, now)) continue;
+            // The day Sight stamped, which may not be the capture's: what is saved is what is drawn.
+            seen.TryGet(key, quadrant, entry.Variant, out LodSeenDays.Sighting stamped);
+            save?.Invoke(key, quadrant, entry.Variant, stamped.Day, runs);
             changed = true;
         }
         return changed;
@@ -341,7 +357,9 @@ public static class LodSightings
             if (!columnLoaded(chunkX, chunkZ) || sectionOf(key) is not LodSection section) continue;
             foreach (var (look, held) in seen.LooksIn(key, quadrant).ToArray())
             {
-                if (held.Runs.Length == 0 || day <= held.Day) continue;
+                // The calendar's own day, so after the clock went back it renews too: a sighting
+                // left in the future would hold its look until the clock caught up (Sol, round 30).
+                if (held.Runs.Length == 0 || day == held.Day) continue;
                 ulong[] standing = Standing(section, quadrant, look, held.Runs, isFoliage);
                 if (standing.Length == 0 || !seen.Stamp(key, quadrant, look, day, standing)) continue;
                 save?.Invoke(key, quadrant, look, day, standing);
