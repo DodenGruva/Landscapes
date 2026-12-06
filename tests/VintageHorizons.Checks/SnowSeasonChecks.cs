@@ -918,6 +918,99 @@ public static class SnowSeasonChecks
             c.True(src.Contains("float vhY1 = vhFace < 2u ? vhY0 : float(vhHeights >> 16u) * 0.25;", StringComparison.Ordinal),
                 $"{rel} normalizes Top/Bottom vhY1 to vhY0 so snowable bit 15 cannot distort vertex height");
         }
+
+        // 0.5.4-dev.48: Vanilla frost & all-season grass seam pattern sync.
+        LodTerrainRenderer.SplitPlayerReferencePos(null, 1_024_000, 1_024_000,
+            out int defCx, out int defCz, out float defRx, out float defRy, out float defRz);
+        c.Eq(16000, defCx, "null playerReferencePos defaults X chunk to MapSizeX/2 / 32");
+        c.Eq(16000, defCz, "null playerReferencePos defaults Z chunk to MapSizeZ/2 / 32");
+        c.Near(0f, defRx, 1e-6f, "default X remainder is 0");
+        c.Near(0f, defRy, 1e-6f, "default Y remainder is 0");
+        c.Near(0f, defRz, 1e-6f, "default Z remainder is 0");
+
+        LodTerrainRenderer.SplitPlayerReferencePos(new Vec3d(532_123.375, 0.0, -33.25), 1_024_000, 1_024_000,
+            out int rebCx, out int rebCz, out float rebRx, out float rebRy, out float rebRz);
+        c.Eq(16628, rebCx, "fractional rebase positive X floors chunk origin cleanly");
+        c.Near(27.375f, rebRx, 1e-6f, "fractional rebase positive X keeps exact sub-chunk remainder");
+        c.Eq(-2, rebCz, "negative Z floors chunk origin toward -infinity");
+        c.Near(30.75f, rebRz, 1e-6f, "negative Z keeps non-negative remainder in [0, 32)");
+        c.Near(0f, rebRy, 1e-6f, "Y remainder stays exact");
+
+        // Per-page seasonal mipmaps (levels 1..3) stay strictly isolated per page (zero bleed
+        // between a bright page 0 and dark page 1 even at mip level 3 = 16x2 per page).
+        var mipPages = new LodSeasonMapPages();
+        var map0 = new ColorMap
+        {
+            Code = "test-page-0",
+            Padding = 0,
+            OuterSize = new Size2i(LodSeasonMapPages.PageWidth, LodSeasonMapPages.PageHeight),
+            Pixels = Enumerable.Repeat(unchecked((int)0xFF_F0_C0_40), LodSeasonMapPages.PageWidth * LodSeasonMapPages.PageHeight).ToArray(),
+        };
+        var map1 = new ColorMap
+        {
+            Code = "test-page-1",
+            Padding = 0,
+            OuterSize = new Size2i(LodSeasonMapPages.PageWidth, LodSeasonMapPages.PageHeight),
+            Pixels = Enumerable.Repeat(unchecked((int)0xFF_10_20_80), LodSeasonMapPages.PageWidth * LodSeasonMapPages.PageHeight).ToArray(),
+        };
+        var rep0 = new Block { SeasonColorMapResolved = map0 };
+        var rep1 = new Block { SeasonColorMapResolved = map1 };
+        c.True(mipPages.Adopt(new Block?[] { rep0 }), "adopts initial single seasonal page");
+        int v1 = mipPages.Version;
+        c.True(LodTerrainRenderer.IsSeasonAtlasReady(true, v1, mipPages.Version),
+            "uploaded v1 atlas matches published v1 page table");
+        c.Near(1f, LodTerrainRenderer.EffectiveLeafSeasonVariation(true, v1, mipPages.Version, 1f), 1e-6f,
+            "detailed seasonal sampling enabled when uploaded version matches published version");
+
+        // Simulate atlas growth to 2 pages where base-level GPU upload fails: old 1-page atlas
+        // remains alive, so detailed seasonal sampling must drop to 0 (averaged slot tint) until
+        // the resized v2 atlas uploads cleanly, and retries wait out the cooldown.
+        c.True(mipPages.Adopt(new Block?[] { rep0, rep1 }), "grows seasonal atlas to two pages (v2)");
+        int v2 = mipPages.Version;
+        c.True(v2 != v1, "growing the seasonal atlas advances its version");
+        c.False(LodTerrainRenderer.IsSeasonAtlasReady(true, v1, v2),
+            "failed resize leaves uploaded v1 behind published v2 -> detailed atlas sampling disabled");
+        c.Near(0f, LodTerrainRenderer.EffectiveLeafSeasonVariation(true, v1, v2, 1f), 1e-6f,
+            "failed resize falls back to averaged slot tint (leafSeasonVariation = 0) rather than indexing past old atlas");
+        c.False(LodTerrainRenderer.ShouldAttemptSeasonAtlasUpload(
+            mipPages.PageCount, true, v1, v2, 3, 3, nowMs: 1500, retryAfterMs: 2000),
+            "failed upload backs off during retry cooldown instead of churning every frame");
+        c.True(LodTerrainRenderer.ShouldAttemptSeasonAtlasUpload(
+            mipPages.PageCount, true, v1, v2, 3, 3, nowMs: 2000, retryAfterMs: 2000),
+            "upload retries automatically once cooldown elapses");
+        c.True(LodTerrainRenderer.IsSeasonAtlasReady(true, v2, v2),
+            "detailed seasonal sampling resumes once v2 atlas upload succeeds");
+        c.Near(1f, LodTerrainRenderer.EffectiveLeafSeasonVariation(true, v2, v2, 1f), 1e-6f,
+            "configured leafSeasonVariation restored after v2 upload succeeds");
+
+        int[] mip3 = mipPages.BuildMipLevel(LodSeasonMapPages.MaxMipLevel, out int mw3, out int mh3);
+        c.Eq(16, mw3, "mip level 3 width is 128 >> 3 = 16");
+        c.Eq(4, mh3, "mip level 3 height is (16 >> 3) * 2 pages = 4");
+        int expP0 = LodClimateMapPages.PackTexel(unchecked((int)0xFF_F0_C0_40));
+        int expP1 = LodClimateMapPages.PackTexel(unchecked((int)0xFF_10_20_80));
+        c.Eq(expP0, mip3[0], "mip level 3 page 0 row 0 matches page 0 colour exactly");
+        c.Eq(expP0, mip3[1 * mw3 + 15], "mip level 3 page 0 bottom row never bleeds from page 1");
+        c.Eq(expP1, mip3[2 * mw3 + 0], "mip level 3 page 1 top row never bleeds from page 0");
+        c.Eq(expP1, mip3[3 * mw3 + 15], "mip level 3 page 1 bottom row matches page 1 colour exactly");
+
+        string fragInputs = ReadShader("shaderincludes", "lodfragmentinputs.fsh");
+        c.True(renderer.Contains("prog.Uniform(\"vhSeasonRel\", capi.Render.ShaderUniforms.SeasonRel);", StringComparison.Ordinal)
+            && renderer.Contains("prog.Uniform(\"vhPlayerRefChunkX\", refChunkX);", StringComparison.Ordinal)
+            && renderer.Contains("prog.Uniform(\"vhPlayerRefChunkZ\", refChunkZ);", StringComparison.Ordinal)
+            && renderer.Contains("prog.Uniform(\"vhPlayerRefRem\", playerRefRemUniform);", StringComparison.Ordinal)
+            && renderer.Contains("prog.Uniform(\"vhVanillaSeamSync\", VanillaSeamPatternSync ? 1 : 0);", StringComparison.Ordinal)
+            && renderer.Contains("GL.BindSampler(LodTerrainSamplerLayout.SeasonColumn, seasonMipSampler);", StringComparison.Ordinal)
+            && renderer.Contains("UploadSeasonPageMipmaps(texture.TextureId, seasonMaxMip);", StringComparison.Ordinal)
+            && renderer.Contains("UploadOwnTexture(seasonPages.Texels, SeasonColumnUnit, ref texture);", StringComparison.Ordinal)
+            && renderer.Contains("EffectiveLeafSeasonVariation(", StringComparison.Ordinal)
+            && renderer.Contains("ShouldAttemptSeasonAtlasUpload(", StringComparison.Ordinal)
+            && mod.Contains("renderer.VanillaSeamPatternSync", StringComparison.Ordinal)
+            && fragInputs.Contains("vec3 seasonSampleGrad(int page, float uNorm, float vNorm, vec2 dUvDx, vec2 dUvDy)", StringComparison.Ordinal)
+            && fragInputs.Contains("vec3 vhVanillaNoiseInt3(vec3 p0, vec3 p1, vec3 p2)", StringComparison.Ordinal)
+            && fragInputs.Contains("void vhVanillaFaceTriangle(", StringComparison.Ordinal)
+            && surfColor.Contains("valuenoise(vhC0 / 24.0) + valuenoise(vhC0 / 12.0)", StringComparison.Ordinal)
+            && surfColor.Contains("vhInSeamBand && vhVanillaSeamSync == 1", StringComparison.Ordinal),
+            "dev.48 wires per-page mipmapped 128x(16*pages) seasonColumn with version-gated sampling, retry backoff, vanilla NearestMipmapLinear sampler, band-only 3-corner grass+frost sync, 4x int3 hash, and .dltint vanilla A/B toggle");
     }
 
     static string ReadSrc(params string[] parts) =>

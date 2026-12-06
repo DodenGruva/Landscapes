@@ -62,6 +62,14 @@
         haveClimateSample = true;
     }
 
+    // Vanilla's colour-map noise position is worldBlockPos - playerReferencePos (chunkopaque.vsh:83).
+    vec3 vanillaPos = vhVanillaSeamSync == 1
+        ? vec3(
+            (noiseOrigin.x - float(vhPlayerRefChunkX * 32)) + vertexPositionIn.x - vhPlayerRefRem.x,
+            vertexPositionIn.y - vhPlayerRefRem.y,
+            (noiseOrigin.y - float(vhPlayerRefChunkZ * 32)) + vertexPositionIn.z - vhPlayerRefRem.z)
+        : terrainPos;
+
     // Vanilla's frostable bit is a material property, separate from both colour maps and
     // snow blocks. Page-row blue packs bit 0 = leaves, bit 1 = frostable, bit 2 = unmapped
     // frost. Carry (rawAlpha, signed alpha * w) so mapped frost preserves linear blend
@@ -76,8 +84,8 @@
         float hereTemp = frostAdjusted + seasonTemperature;
         if (hereTemp < 0.333)
         {
-            float frostNoise = (valuenoise(terrainPos / 2.0)
-                + valuenoise(terrainPos * 2.0)) * 1.25 - 0.5;
+            float frostNoise = (valuenoise(vanillaPos / 2.0)
+                + valuenoise(vanillaPos * 2.0)) * 1.25 - 0.5;
             float frostAlpha = max(0.0, frostNoise);
             float frostBlend = frostAlpha * clamp((0.333 - hereTemp) * 15.0, 0.0, 1.0);
             bool unmappedFrost = (materialFlags & 4) != 0;
@@ -151,7 +159,7 @@
         {
             int pageFlags = int(pageRow.b * 255.0 + 0.5);
             bool leaves = (pageFlags & 1) != 0;
-            season = mix(season, seasonAt(seasonPage, terrainPos, leaves), amount);
+            season = mix(season, seasonAt(seasonPage, vanillaPos, leaves), amount);
         }
 
         vec4 climateTint = climateColor(tintPage, adjusted, rainfall);

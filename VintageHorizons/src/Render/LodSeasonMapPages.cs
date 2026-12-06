@@ -37,6 +37,66 @@ internal sealed class LodSeasonMapPages
     public const int MaxPages = 32;
 
     /// <summary>
+    /// Highest mip level uploaded for the stacked 128x(16*pages) seasonal atlas. Level 3 reduces
+    /// each page to 16x2 texels, keeping every page height an exact power-of-two multiple so
+    /// per-page box downsampling can never bleed across neighbouring pages.
+    /// </summary>
+    public const int MaxMipLevel = 3;
+
+    /// <summary>
+    /// Build mip level <paramref name="level"/> (1..<see cref="MaxMipLevel"/>) by 2x2 box
+    /// averaging strictly within each 128x16 page (matching GPU mip generation on an isolated page
+    /// with zero cross-page bleed even for non-power-of-two page counts).
+    /// </summary>
+    public int[] BuildMipLevel(int level, out int mipWidth, out int mipHeight)
+    {
+        level = Math.Clamp(level, 1, MaxMipLevel);
+        int pageCount = Math.Max(1, pages.Count);
+        int pw = PageWidth >> level;
+        int ph = PageHeight >> level;
+        mipWidth = pw;
+        mipHeight = ph * pageCount;
+        var dst = new int[mipWidth * mipHeight];
+        if (pages.Count == 0) return dst;
+
+        int block = 1 << level;
+        int samples = block * block;
+        int half = samples / 2;
+        for (int page = 0; page < pages.Count; page++)
+        {
+            int srcPage = page * PageWidth * PageHeight;
+            int dstPage = page * pw * ph;
+            for (int y = 0; y < ph; y++)
+            {
+                int sy0 = y << level;
+                for (int x = 0; x < pw; x++)
+                {
+                    int sx0 = x << level;
+                    int bSum = 0, gSum = 0, rSum = 0, aSum = 0;
+                    for (int dy = 0; dy < block; dy++)
+                    {
+                        int rowBase = srcPage + (sy0 + dy) * PageWidth + sx0;
+                        for (int dx = 0; dx < block; dx++)
+                        {
+                            int p = texels[rowBase + dx];
+                            bSum += p & 0xFF;
+                            gSum += (p >> 8) & 0xFF;
+                            rSum += (p >> 16) & 0xFF;
+                            aSum += (p >> 24) & 0xFF;
+                        }
+                    }
+                    dst[dstPage + y * pw + x] =
+                        ((bSum + half) / samples)
+                        | (((gSum + half) / samples) << 8)
+                        | (((rSum + half) / samples) << 16)
+                        | (((aSum + half) / samples) << 24);
+                }
+            }
+        }
+        return dst;
+    }
+
+    /// <summary>
     /// The mean of the engine's column jitter, which is what the mod takes the column at.
     ///
     /// colormap.vsh moves the year by `b/40`, b being a value noise in 0..2, so the mean is

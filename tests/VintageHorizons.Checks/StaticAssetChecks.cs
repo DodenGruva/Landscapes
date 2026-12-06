@@ -333,15 +333,18 @@ public static class StaticAssetChecks
         c.Eq(128, LodSeasonMapPages.PageWidth, "a seasonal map is 128 columns of the year");
         c.Eq(16, LodSeasonMapPages.PageHeight, "and 16 rows of per-position variation");
         c.Eq(255, LodSeasonMapPages.NoPage, "255 means this slot has no paged seasonal map");
-        // Only the live column is uploaded, so the shader has no column axis: 16 rows across,
-        // one page per scanline down. Getting these two out of step would read another page's
-        // rows, which is a wrong colour rather than a crash.
-        c.True(vertex.Contains("texelFetch(seasonColumn, ivec2(row, page), 0)",
+        // Full 128x(16*pages) per-page mipmapped seasonal atlas uploaded once per page adoption so
+        // L0 seam shaders match vanilla's GL_NEAREST_MIPMAP_LINEAR + GL_LINEAR filtering, b/40
+        // column jitter, and 3-corner rows without page bleed.
+        c.True(vertex.Contains("texelFetch(seasonColumn, ivec2(x0, baseRow + y0), 0)",
+                StringComparison.Ordinal)
+            && fragment.Contains("vec3 seasonSampleGrad(int page, float uNorm, float vNorm, vec2 dUvDx, vec2 dUvDy)",
+                StringComparison.Ordinal)
+            && fragment.Contains("vec3 vhVanillaNoiseInt3(vec3 p0, vec3 p1, vec3 p2)",
+                StringComparison.Ordinal)
+            && fragment.Contains("void vhVanillaFaceTriangle(",
                 StringComparison.Ordinal),
-            "the shader reads a row and a page out of the live column table");
-        c.False(vertex.Contains("uniform sampler2D seasonMaps;", StringComparison.Ordinal)
-            || vertex.Contains("uniform float seasonRel;", StringComparison.Ordinal),
-            "and no longer samples the whole 136 KiB store, nor needs the season fraction");
+            "both vertex and packed fragment shaders sample the full 128x(16*pages) seasonal atlas and reconstruct vanilla's face triangles");
 
         // The slot table's page row carries three things and the shader reads each from its own
         // channel. Swapping two would send a slot to another map's page.
@@ -359,18 +362,18 @@ public static class StaticAssetChecks
                 StringComparison.Ordinal)
             && vertex.Contains("float hereTemp = frostAdjusted + seasonTemperature;",
                 StringComparison.Ordinal)
-            && vertex.Contains("valuenoise(terrainPos / 2.0)", StringComparison.Ordinal)
-            && vertex.Contains("valuenoise(terrainPos * 2.0)", StringComparison.Ordinal),
-            "blue bits one and two drive mapped and unmapped frost from local climate and seasonal temperature");
+            && vertex.Contains("valuenoise(vanillaPos / 2.0)", StringComparison.Ordinal)
+            && vertex.Contains("valuenoise(vanillaPos * 2.0)", StringComparison.Ordinal),
+            "blue bits one and two drive mapped and unmapped frost from local climate and seasonal temperature in vanilla's reference frame");
         c.True(fragment.Contains("frostedTint = mix(vhSurfaceTint, vec3(1.0), vhFrostBlend);",
                 StringComparison.Ordinal)
             && !fragment.Contains("frostedTint / max(tint, vec3(0.02))", StringComparison.Ordinal)
             && fragment.Contains("float vhValueNoiseLinear(vec3 p)", StringComparison.Ordinal)
-            && fragment.Contains("(vhValueNoise(terrainPos / 2.0) + vhValueNoiseLinear(terrainPos)) * 1.25 - 0.5",
+            && fragment.Contains("vhVanillaFaceTriangle(sectionLocal, vhRefDelta, vhFaceAxis, normal,",
                 StringComparison.Ordinal)
             && fragment.Contains("vec3 vhFrostColor = min(vec3(vhLuma + vhFrostAlpha * 0.2), vec3(1.0));",
                 StringComparison.Ordinal),
-            "mapped frost overlays the tint unclamped with 1-block linear LUT fine octave without dividing by tint, and unmapped frost uses vanilla luminance frost");
+            "mapped frost overlays the tint unclamped with vanilla per-triangle valuenoise sync on L0 seam without dividing by tint, and unmapped frost uses vanilla luminance frost");
 
         // The noise, against the engine's own file rather than a copy of it kept here.
         string enginePath = Path.Combine(GameAssemblies.GamePath, "assets", "game",
@@ -418,8 +421,9 @@ public static class StaticAssetChecks
         c.Eq(126, LodSeasonMapPages.ColumnFor(1f), "and high at 0.99");
         c.Eq((int)((0.5f + 1f / 40f) * 128f), LodSeasonMapPages.ColumnFor(0.5f),
             "and mid-year lands where the engine's own jittered fraction does");
-        c.False(vertex.Contains("float b = valuenoise(p)", StringComparison.Ordinal),
-            "so the two noises only the jitter needed are not evaluated per vertex");
+        c.True(vertex.Contains("else if (vhVanillaSeamSync == 1)", StringComparison.Ordinal)
+            && vertex.Contains("float b = valuenoise(p) + nHalf;", StringComparison.Ordinal),
+            "column jitter b/40 is evaluated only when vanilla seam sync is enabled and shares valuenoise(p/2)");
 
         // The engine's own noise, included rather than transcribed.
         c.True(vertex.Contains("#include noise3d.ash", StringComparison.Ordinal),
@@ -439,13 +443,13 @@ public static class StaticAssetChecks
         c.True(warp < 0 || warp > noise,
             "and before vertexwarp.vsh, which would otherwise be the one that emits it");
 
-        // Sampled at a STABLE world position. The engine passes an absolute one for the same
-        // reason; a camera-relative position would make every tree change season as the player
-        // walked, which is G47's original symptom in a new place.
-        c.True(vertex.Contains("seasonAt(seasonPage, terrainPos, leaves)", StringComparison.Ordinal),
-            "the row is picked at the stable world position");
-        int assign = vertex.IndexOf("terrainPos = vec3(", StringComparison.Ordinal);
-        int use = vertex.IndexOf("seasonAt(seasonPage, terrainPos", StringComparison.Ordinal);
+        // Sampled at a STABLE world position (shifted into vanilla's playerReferencePos frame
+        // when seam sync is enabled). A camera-relative position would make every tree change
+        // season as the player walked, which is G47's original symptom in a new place.
+        c.True(vertex.Contains("seasonAt(seasonPage, vanillaPos, leaves)", StringComparison.Ordinal),
+            "the row is picked at the stable reference-shifted world position");
+        int assign = vertex.IndexOf("vec3 vanillaPos =", StringComparison.Ordinal);
+        int use = vertex.IndexOf("seasonAt(seasonPage, vanillaPos", StringComparison.Ordinal);
         c.True(assign >= 0 && use > assign,
             "and that position is assigned before the tint reads it");
 
@@ -491,7 +495,7 @@ public static class StaticAssetChecks
             StringComparison.Ordinal);
         int branch = vertex.IndexOf("if (seasonPage < 255 && amount > 0.0)",
             StringComparison.Ordinal);
-        int call = vertex.IndexOf("seasonAt(seasonPage, terrainPos, leaves)",
+        int call = vertex.IndexOf("seasonAt(seasonPage, vanillaPos, leaves)",
             StringComparison.Ordinal);
         c.True(decided > 0, "the blend amount is computed");
         c.True(branch > decided, "before the branch that can skip the noise");

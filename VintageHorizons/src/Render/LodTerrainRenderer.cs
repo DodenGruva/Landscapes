@@ -1976,6 +1976,7 @@ public partial class LodTerrainRenderer : IRenderer
     // climateField and climateMaps can use 1-tap hardware bilinear without mutating texture state.
     int linearClampSampler;
     int linearRepeatSampler;
+    int seasonMipSampler;
     bool linearSamplersAttempted;
     bool linearSamplersBound;
     int noiseLut3dTexture;
@@ -2473,7 +2474,64 @@ public partial class LodTerrainRenderer : IRenderer
     LoadedTexture? climateMapTexture;
     LoadedTexture? seasonColumnTexture;
     int uploadedSeasonMapVersion = -1;
-    int uploadedSeasonColumn = -1;
+    int uploadedSeasonMipLevel = -1;
+    const long SeasonAtlasRetryCooldownMs = 1000;
+    long seasonAtlasRetryAfterMs;
+    readonly Vec3f playerRefRemUniform = new();
+
+    /// <summary>
+    /// Detailed seasonal variation is safe to enable only when the uploaded seasonal atlas
+    /// matches the published page table version; if an atlas resize fails to upload, the
+    /// smaller previous atlas stays live and shaders fall back to the averaged slot tint
+    /// (<c>leafSeasonVariation = 0</c>) rather than indexing past the end of the old texture.
+    /// </summary>
+    internal static bool IsSeasonAtlasReady(
+        bool hasTexture, int uploadedVersion, int publishedVersion)
+        => hasTexture && uploadedVersion == publishedVersion;
+
+    internal static float EffectiveLeafSeasonVariation(
+        bool hasTexture, int uploadedVersion, int publishedVersion, float configuredVariation)
+        => IsSeasonAtlasReady(hasTexture, uploadedVersion, publishedVersion)
+            ? Math.Clamp(configuredVariation, 0f, 1f)
+            : 0f;
+
+    internal static bool ShouldAttemptSeasonAtlasUpload(
+        int pageCount, bool hasTexture, int uploadedVersion, int publishedVersion,
+        int uploadedMipLevel, int desiredMipLevel, long nowMs, long retryAfterMs)
+        => pageCount > 0
+            && (uploadedVersion != publishedVersion
+                || uploadedMipLevel != desiredMipLevel
+                || !hasTexture)
+            && nowMs >= retryAfterMs;
+
+    /// <summary>
+    /// Sync L0 frost and seasonal grass/leaf patterns with vanilla's exact per-triangle
+    /// <c>valuenoise</c> on <c>worldPos - playerReferencePos</c> and linear-filtered full
+    /// seasonal map pages (<c>seasonRel + b/40</c> and continuous rows). Session A/B toggle
+    /// via <c>.dltint vanilla on|off</c>.
+    /// </summary>
+    public bool VanillaSeamPatternSync { get; set; } = true;
+
+    /// <summary>
+    /// Split vanilla's live <c>ShaderUniforms.playerReferencePos</c> into integer 32-block chunk
+    /// origins and a small remainder so the shader can subtract chunks in exact integer arithmetic
+    /// before subtracting the fractional remainder (preserving bit-exact phase at 512k+ coordinates
+    /// and across 20,000-block fractional rebases).
+    /// </summary>
+    internal static void SplitPlayerReferencePos(
+        Vec3d? playerRefPos, int mapSizeX, int mapSizeZ,
+        out int refChunkX, out int refChunkZ,
+        out float refRemX, out float refRemY, out float refRemZ)
+    {
+        double refX = playerRefPos?.X ?? mapSizeX * 0.5;
+        double refY = playerRefPos?.Y ?? 0.0;
+        double refZ = playerRefPos?.Z ?? mapSizeZ * 0.5;
+        refChunkX = (int)Math.Floor(refX / 32.0);
+        refChunkZ = (int)Math.Floor(refZ / 32.0);
+        refRemX = (float)(refX - refChunkX * 32.0);
+        refRemY = (float)refY;
+        refRemZ = (float)(refZ - refChunkZ * 32.0);
+    }
 
     /// <summary>
     /// How much of vanilla's per-position seasonal variation distant leaves carry, 0 to 1.
@@ -2781,7 +2839,8 @@ public partial class LodTerrainRenderer : IRenderer
         uploadedSlotTableVersion = -1;
         uploadedClimateMapVersion = -1;
         uploadedSeasonMapVersion = -1;
-        uploadedSeasonColumn = -1;
+        uploadedSeasonMipLevel = -1;
+        seasonAtlasRetryAfterMs = 0;
         WarnIfIncludeMissing(prog, "lodterrain");
         shaderOk = prog.Compile();
         if (shaderOk) LodTerrainSamplerLayout.Configure(prog);
@@ -8138,11 +8197,15 @@ public partial class LodTerrainRenderer : IRenderer
         if (climateTintOn)
         {
             prog.BindTexture2D("climateMaps", climateMapTexture!.TextureId, ClimateMapsUnit);
-            if (seasonColumnTexture != null)
-                prog.BindTexture2D("seasonColumn", seasonColumnTexture.TextureId,
+            bool seasonAtlasReady = IsSeasonAtlasReady(
+                seasonColumnTexture != null, uploadedSeasonMapVersion, seasonPages.Version);
+            if (seasonAtlasReady)
+                prog.BindTexture2D("seasonColumn", seasonColumnTexture!.TextureId,
                     SeasonColumnUnit);
             prog.Uniform("leafSeasonVariation",
-                seasonColumnTexture != null ? Math.Clamp(LeafSeasonVariation, 0f, 1f) : 0f);
+                EffectiveLeafSeasonVariation(
+                    seasonColumnTexture != null, uploadedSeasonMapVersion,
+                    seasonPages.Version, LeafSeasonVariation));
             prog.Uniform("leafSeasonFadeBlocks", Math.Max(2f, LeafSeasonFadeBlocks));
             prog.Uniform("leafSeasonCheapRow", LeafSeasonCheapRow ? 1 : 0);
             // Zero means every level pays. Anything else is the voxel size past which a
@@ -8168,6 +8231,19 @@ public partial class LodTerrainRenderer : IRenderer
         }
         prog.Uniform("snowLineY", snowLineY);
         prog.Uniform("seasonTemperature", capi.Render.ShaderUniforms.SeasonTemperature);
+        prog.Uniform("vhSeasonRel", capi.Render.ShaderUniforms.SeasonRel);
+        SplitPlayerReferencePos(
+            capi.Render.ShaderUniforms.playerReferencePos,
+            capi.World.BlockAccessor.MapSizeX,
+            capi.World.BlockAccessor.MapSizeZ,
+            out int refChunkX, out int refChunkZ,
+            out float refRemX, out float refRemY, out float refRemZ);
+        // Separate int scalars (never Vec2i, G42) + remainder vec3 so chunk subtraction stays exact.
+        prog.Uniform("vhPlayerRefChunkX", refChunkX);
+        prog.Uniform("vhPlayerRefChunkZ", refChunkZ);
+        playerRefRemUniform.Set(refRemX, refRemY, refRemZ);
+        prog.Uniform("vhPlayerRefRem", playerRefRemUniform);
+        prog.Uniform("vhVanillaSeamSync", VanillaSeamPatternSync ? 1 : 0);
         if (ReferenceEquals(prog, packedProg)
             || ReferenceEquals(prog, packedEarlyZProg)
             || ReferenceEquals(prog, packedOuterProg)
@@ -8289,38 +8365,43 @@ public partial class LodTerrainRenderer : IRenderer
             }
         }
 
-        // Only the live column reaches the GPU - two kilobytes rather than the whole 136 KiB
-        // store, because the column is a per-frame constant and only the row varies per vertex.
-        // The condition is therefore the COLUMN as well as the version: it moves 128 times a
-        // game year, and nothing is uploaded on the frames between.
-        int liveColumn = LodSeasonMapPages.ColumnFor(tints.SeasonRel);
-        if (seasonPages.PageCount > 0
-            && (uploadedSeasonColumn != liveColumn
-                || uploadedSeasonMapVersion != seasonPages.Version))
+        // Upload the full 128x(16*pages) seasonal colour-map atlas once per page adoption (136 KiB
+        // for all 17 base maps, 256 KiB cap at 32 pages) with per-page mip levels 0..maxMip so L0
+        // seam sampling matches vanilla's GL_NEAREST_MIPMAP_LINEAR + GL_LINEAR filtering at grazing
+        // angles without ever bleeding across page boundaries.
+        int seasonMaxMip = Math.Clamp(ClientSettings.MipMapLevel, 0, LodSeasonMapPages.MaxMipLevel);
+        long nowMs = Environment.TickCount64;
+        if (ShouldAttemptSeasonAtlasUpload(
+                seasonPages.PageCount, seasonColumnTexture != null,
+                uploadedSeasonMapVersion, seasonPages.Version,
+                uploadedSeasonMipLevel, seasonMaxMip,
+                nowMs, seasonAtlasRetryAfterMs))
         {
-            seasonPages.RefreshLiveColumn(liveColumn);
-
-            // A newly adopted page makes the table taller, so the LoadedTexture's stored size
-            // would disagree with the pixels and it has to be replaced. A column move keeps the
-            // size and updates in place.
-            bool resized = uploadedSeasonMapVersion != seasonPages.Version
-                || seasonColumnTexture == null;
-            LoadedTexture texture = resized
-                ? new LoadedTexture(capi, 0,
-                    seasonPages.LiveColumnWidth, seasonPages.LiveColumnHeight)
-                : seasonColumnTexture!;
-            UploadOwnTexture(seasonPages.LiveColumnTexels, SeasonColumnUnit, ref texture);
-            if (texture.TextureId > 0)
+            var texture = new LoadedTexture(
+                capi, 0, seasonPages.Width, seasonPages.Height);
+            DrainGlErrorsBounded();
+            UploadOwnTexture(seasonPages.Texels, SeasonColumnUnit, ref texture);
+            bool baseOk = texture.TextureId > 0 && GL.GetError() == ErrorCode.NoError;
+            if (baseOk)
             {
-                if (!ReferenceEquals(texture, seasonColumnTexture))
-                {
-                    LoadedTexture? retiredSeason = seasonColumnTexture;
-                    seasonColumnTexture = texture;
-                    try { retiredSeason?.Dispose(); }
-                    catch { /* the replacement is already live; retirement is best effort */ }
-                }
-                uploadedSeasonColumn = liveColumn;
+                UploadSeasonPageMipmaps(texture.TextureId, seasonMaxMip);
+                LoadedTexture? retiredSeason = seasonColumnTexture;
+                seasonColumnTexture = texture;
                 uploadedSeasonMapVersion = seasonPages.Version;
+                uploadedSeasonMipLevel = seasonMaxMip;
+                seasonAtlasRetryAfterMs = 0;
+                try { retiredSeason?.Dispose(); }
+                catch { /* the replacement is already live; retirement is best effort */ }
+            }
+            else
+            {
+                seasonAtlasRetryAfterMs = nowMs + SeasonAtlasRetryCooldownMs;
+                if (texture.TextureId > 0)
+                {
+                    // Base level upload reported a GL error; keep the previous live atlas intact.
+                    try { texture.Dispose(); }
+                    catch { }
+                }
             }
         }
 
@@ -8814,10 +8895,12 @@ public partial class LodTerrainRenderer : IRenderer
         {
             int clamp = GL.GenSampler();
             int repeat = GL.GenSampler();
-            if (clamp == 0 || repeat == 0)
+            int seasonMip = GL.GenSampler();
+            if (clamp == 0 || repeat == 0 || seasonMip == 0)
             {
                 if (clamp != 0) GL.DeleteSampler(clamp);
                 if (repeat != 0) GL.DeleteSampler(repeat);
+                if (seasonMip != 0) GL.DeleteSampler(seasonMip);
                 return;
             }
             GL.SamplerParameter(clamp, SamplerParameterName.TextureMinFilter, (int)TextureMinFilter.Linear);
@@ -8832,14 +8915,24 @@ public partial class LodTerrainRenderer : IRenderer
             GL.SamplerParameter(repeat, SamplerParameterName.TextureWrapT, (int)TextureWrapMode.Repeat);
             GL.SamplerParameter(repeat, SamplerParameterName.TextureCompareMode, (int)TextureCompareMode.None);
 
+            // Exact match to vanilla's terrainTexLinear (ClientPlatformWindows.GenSampler(true)):
+            // MAG = GL_LINEAR (9729), MIN = GL_NEAREST_MIPMAP_LINEAR (9986).
+            GL.SamplerParameter(seasonMip, SamplerParameterName.TextureMinFilter, (int)TextureMinFilter.NearestMipmapLinear);
+            GL.SamplerParameter(seasonMip, SamplerParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
+            GL.SamplerParameter(seasonMip, SamplerParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+            GL.SamplerParameter(seasonMip, SamplerParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+            GL.SamplerParameter(seasonMip, SamplerParameterName.TextureCompareMode, (int)TextureCompareMode.None);
+
             if (GL.GetError() != ErrorCode.NoError)
             {
                 GL.DeleteSampler(clamp);
                 GL.DeleteSampler(repeat);
+                GL.DeleteSampler(seasonMip);
                 return;
             }
             linearClampSampler = clamp;
             linearRepeatSampler = repeat;
+            seasonMipSampler = seasonMip;
         }
         catch
         {
@@ -8847,13 +8940,56 @@ public partial class LodTerrainRenderer : IRenderer
         }
     }
 
+    static void DrainGlErrorsBounded()
+    {
+        // Cap error draining so a lost GL context that repeats an error can never hang the thread.
+        for (int i = 0; i < 32 && GL.GetError() != ErrorCode.NoError; i++) { }
+    }
+
+    void UploadSeasonPageMipmaps(int textureId, int maxMip)
+    {
+        try
+        {
+            GL.ActiveTexture(TextureUnit.Texture0 + SeasonColumnUnit);
+            GL.BindTexture(TextureTarget.Texture2D, textureId);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureBaseLevel, 0);
+            // Leave TextureMaxLevel at 0 until every requested mip level succeeds (incomplete
+            // mipmaps sample black under GL_NEAREST_MIPMAP_LINEAR).
+            DrainGlErrorsBounded();
+            int uploadedMax = 0;
+            for (int level = 1; level <= maxMip; level++)
+            {
+                int[] mip = seasonPages.BuildMipLevel(level, out int mipW, out int mipH);
+                GL.TexImage2D(TextureTarget.Texture2D, level, PixelInternalFormat.Rgba8,
+                    mipW, mipH, 0, PixelFormat.Bgra, PixelType.UnsignedByte, mip);
+                if (GL.GetError() != ErrorCode.NoError)
+                {
+                    uploadedMax = 0;
+                    break;
+                }
+                uploadedMax = level;
+            }
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMaxLevel, uploadedMax);
+        }
+        catch
+        {
+            try
+            {
+                GL.BindTexture(TextureTarget.Texture2D, textureId);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMaxLevel, 0);
+            }
+            catch { }
+        }
+    }
+
     bool BindLinearSamplers()
     {
         EnsureLinearSamplers();
-        if (linearClampSampler == 0 || linearRepeatSampler == 0) return false;
+        if (linearClampSampler == 0 || linearRepeatSampler == 0 || seasonMipSampler == 0) return false;
         GL.BindSampler(LodTerrainSamplerLayout.VanillaWaterDepth, linearClampSampler);
         GL.BindSampler(LodTerrainSamplerLayout.ClimateMaps, linearClampSampler);
         GL.BindSampler(LodTerrainSamplerLayout.ClimateField, linearRepeatSampler);
+        GL.BindSampler(LodTerrainSamplerLayout.SeasonColumn, seasonMipSampler);
         linearSamplersBound = true;
         return true;
     }
@@ -8865,6 +9001,7 @@ public partial class LodTerrainRenderer : IRenderer
         GL.BindSampler(LodTerrainSamplerLayout.VanillaWaterDepth, 0);
         GL.BindSampler(LodTerrainSamplerLayout.ClimateMaps, 0);
         GL.BindSampler(LodTerrainSamplerLayout.ClimateField, 0);
+        GL.BindSampler(LodTerrainSamplerLayout.SeasonColumn, 0);
     }
 
     void DisposeLinearSamplers()
@@ -8874,9 +9011,10 @@ public partial class LodTerrainRenderer : IRenderer
         {
             if (linearClampSampler != 0) GL.DeleteSampler(linearClampSampler);
             if (linearRepeatSampler != 0) GL.DeleteSampler(linearRepeatSampler);
+            if (seasonMipSampler != 0) GL.DeleteSampler(seasonMipSampler);
         }
         catch { }
-        linearClampSampler = linearRepeatSampler = 0;
+        linearClampSampler = linearRepeatSampler = seasonMipSampler = 0;
         linearSamplersAttempted = false;
     }
 
@@ -10027,8 +10165,8 @@ public partial class LodTerrainRenderer : IRenderer
             target.BindTexture2D("vhSnowField", snowFieldTexture.TextureId, SnowFieldUnit);
         if (climateMapTexture != null)
             target.BindTexture2D("climateMaps", climateMapTexture.TextureId, ClimateMapsUnit);
-        if (seasonColumnTexture != null)
-            target.BindTexture2D("seasonColumn", seasonColumnTexture.TextureId,
+        if (IsSeasonAtlasReady(seasonColumnTexture != null, uploadedSeasonMapVersion, seasonPages.Version))
+            target.BindTexture2D("seasonColumn", seasonColumnTexture!.TextureId,
                 SeasonColumnUnit);
         if (cloudShadow.On)
         {

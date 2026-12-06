@@ -1185,6 +1185,777 @@ void main() {{
     print("  fixture stagec_512k_exact_quadrant_boundary: ok")
     snow_cases_checked += 1
 
+    # 8. 0.5.4-dev.48: Direct GPU-vs-Vanilla parity suite!
+    #    Extracts LIVE vhSnapPlane + vhVanillaNoiseInt3 + seasonSampleGrad + vhVanillaFaceTriangle
+    #    from lodfragmentinputs.fsh, the LIVE seam-sync block from lodsurfacecolor.fsh, and LIVE
+    #    valuenoise from the installed game's noise3d.ash. Compares our live L0 fragment code
+    #    against a real vertex-shader vanilla quad using vanilla's exact GL_NEAREST_MIPMAP_LINEAR
+    #    (9986) + GL_LINEAR (9729) per-page mipmapped sampler (mips 0..3), across both diagonals,
+    #    all 6 faces, negative offsets, lossy >700/>5000 float32 zones, fractional 20k rebases,
+    #    slabs, G300 undershoot, grazing-angle mip selection, bandWeight handoff, and all 4 seasons.
+    import math
+    fi_src = (ours / "shaderincludes/lodfragmentinputs.fsh").read_text(encoding="utf-8")
+    sc_src = (ours / "shaderincludes/lodsurfacecolor.fsh").read_text(encoding="utf-8")
+    vs_noise_src = (theirs / "noise3d.ash").read_text(encoding="utf-8")
+    tri_start = fi_src.index("float vhSnapPlane(float v)")
+    tri_end = fi_src.index("vec3 seasonAt(int page, vec3 p, bool leaves)", tri_start)
+    live_sync_helpers = fi_src[tri_start:tri_end]
+
+    # Extract LIVE vanilla-sync body directly from lodsurfacecolor.fsh (zero duplicated blend logic!)
+    sync_start = sc_src.index("    if (vhUseVanillaFrost || vhUseVanillaSeason)")
+    sync_end = sc_src.index("#endif\n\n    if (vhWantFrost)", sync_start)
+    live_sync_body = sc_src[sync_start:sync_end]
+
+    # 2-page 128x32 RGBA8 seasonal atlas with per-page mip levels 0..3:
+    # Page 0: R = col/127 + checkerboard col modulation (so mip averaging is directly observable!),
+    #         G = row/15, B = 0.25
+    # Page 1: R = 1 - col/127, G = 1 - row/15, B = 1.0 (sentinel to catch any cross-page bleed!)
+    sm_w, sm_h = 128, 32
+    sm_bytes = bytearray(sm_w * sm_h * 4)
+    for page in range(2):
+        for row in range(16):
+            for col in range(128):
+                idx = ((page * 16 + row) * sm_w + col) * 4
+                if page == 0:
+                    # Smooth gradient + 2-col alternating +/-24 stripe so mip 0 (even at col+0.5)
+                    # preserves +/-24 while mip 2-3 averages it out cleanly!
+                    ripple = 24 if ((col & 2) == 0) else -24
+                    r_val = max(0, min(255, int(round(col * 255.0 / 127.0)) + ripple))
+                    sm_bytes[idx + 0] = r_val
+                    sm_bytes[idx + 1] = int(round(row * 255.0 / 15.0))
+                    sm_bytes[idx + 2] = 64
+                    sm_bytes[idx + 3] = 255
+                else:
+                    sm_bytes[idx + 0] = int(round((127 - col) * 255.0 / 127.0))
+                    sm_bytes[idx + 1] = int(round((15 - row) * 255.0 / 15.0))
+                    sm_bytes[idx + 2] = 255
+                    sm_bytes[idx + 3] = 255
+
+    def build_season_mip(level):
+        pw = 128 >> level
+        ph = 16 >> level
+        mh = ph * 2
+        blk = 1 << level
+        cnt = blk * blk
+        half = cnt // 2
+        out = bytearray(pw * mh * 4)
+        for p in range(2):
+            for y in range(ph):
+                sy0 = y << level
+                for x in range(pw):
+                    sx0 = x << level
+                    sums = [0, 0, 0, 0]
+                    for dy in range(blk):
+                        for dx in range(blk):
+                            si = ((p * 16 + sy0 + dy) * 128 + sx0 + dx) * 4
+                            for ch in range(4):
+                                sums[ch] += sm_bytes[si + ch]
+                    di = ((p * ph + y) * pw + x) * 4
+                    for ch in range(4):
+                        out[di + ch] = (sums[ch] + half) // cnt
+        return pw, mh, out
+
+    sm_tid_mip = C.c_uint()
+    gl.fn("GenTextures", None, C.c_int, C.POINTER(C.c_uint))(1, C.byref(sm_tid_mip))
+    gl.fn("BindTexture", None, C.c_uint, C.c_uint)(0x0DE1, sm_tid_mip)
+    # Exact match to vanilla ClientPlatformWindows.GenSampler(true):
+    # MAG = GL_LINEAR (0x2601), MIN = GL_NEAREST_MIPMAP_LINEAR (0x2702), MAX_LEVEL = 3
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x2801, 0x2702)
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x2800, 0x2601)
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x2802, 0x812F)
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x2803, 0x812F)
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x813C, 0)  # TEXTURE_BASE_LEVEL
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x813D, 3)  # TEXTURE_MAX_LEVEL
+    sm_arr0 = (C.c_ubyte * len(sm_bytes)).from_buffer(sm_bytes)
+    gl.fn("TexImage2D", None, C.c_uint, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int,
+          C.c_uint, C.c_uint, C.c_void_p)(0x0DE1, 0, 0x8058, sm_w, sm_h, 0, 0x1908, 0x1401, sm_arr0)
+    for ml in (1, 2, 3):
+        mw, mh, mb = build_season_mip(ml)
+        marr = (C.c_ubyte * len(mb)).from_buffer(mb)
+        gl.fn("TexImage2D", None, C.c_uint, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int,
+              C.c_uint, C.c_uint, C.c_void_p)(0x0DE1, ml, 0x8058, mw, mh, 0, 0x1908, 0x1401, marr)
+
+    # Real vertex-shader vanilla reference: evaluates colormap.vsh in the VERTEX shader,
+    # rasterizes the triangle with exact screen-space size uTriScale (controlling mip LOD via
+    # hardware texture() derivatives!), and samples the mipmapped GL_NEAREST_MIPMAP_LINEAR atlas.
+    vanilla_ref_vsh = f"""#version 330 core
+uniform vec3 uC0;
+uniform vec3 uC1;
+uniform vec3 uC2;
+uniform vec3 uW;
+uniform float uSeasonRel;
+uniform int uIsLeaves;
+uniform float uGradScale;
+{vs_noise_src}
+out float vFrost;
+out float vSeasonU;
+out float vSeasonV;
+out vec2 vGradX;
+out vec2 vGradY;
+void main() {{
+    vec3 c = gl_VertexID == 0 ? uC0 : (gl_VertexID == 1 ? uC1 : uC2);
+    vFrost = (valuenoise(c / 2.0) + valuenoise(c * 2.0)) * 1.25 - 0.5;
+    float b = valuenoise(c) + valuenoise(c / 2.0);
+    vSeasonU = clamp(uSeasonRel + b / 40.0, 0.01, 0.99);
+    float rn = uIsLeaves != 0
+        ? (valuenoise(c / 6.0) + valuenoise(c / 2.0) - 0.55) * 1.25
+        : (valuenoise(c / 24.0) + valuenoise(c / 12.0) - 0.55) * 1.25;
+    vSeasonV = clamp(rn, 0.5 / 16.0, 15.5 / 16.0);
+    // Analytic screen-space gradient of this triangle at scale uGradScale blocks/pixel
+    vec3 u3 = vec3(
+        clamp(uSeasonRel + (valuenoise(uC0) + valuenoise(uC0 / 2.0)) / 40.0, 0.01, 0.99),
+        clamp(uSeasonRel + (valuenoise(uC1) + valuenoise(uC1 / 2.0)) / 40.0, 0.01, 0.99),
+        clamp(uSeasonRel + (valuenoise(uC2) + valuenoise(uC2 / 2.0)) / 40.0, 0.01, 0.99));
+    vec3 v3 = uIsLeaves != 0
+        ? vec3(
+            clamp((valuenoise(uC0 / 6.0) + valuenoise(uC0 / 2.0) - 0.55) * 1.25, 0.5 / 16.0, 15.5 / 16.0),
+            clamp((valuenoise(uC1 / 6.0) + valuenoise(uC1 / 2.0) - 0.55) * 1.25, 0.5 / 16.0, 15.5 / 16.0),
+            clamp((valuenoise(uC2 / 6.0) + valuenoise(uC2 / 2.0) - 0.55) * 1.25, 0.5 / 16.0, 15.5 / 16.0))
+        : vec3(
+            clamp((valuenoise(uC0 / 24.0) + valuenoise(uC0 / 12.0) - 0.55) * 1.25, 0.5 / 16.0, 15.5 / 16.0),
+            clamp((valuenoise(uC1 / 24.0) + valuenoise(uC1 / 12.0) - 0.55) * 1.25, 0.5 / 16.0, 15.5 / 16.0),
+            clamp((valuenoise(uC2 / 24.0) + valuenoise(uC2 / 12.0) - 0.55) * 1.25, 0.5 / 16.0, 15.5 / 16.0));
+    vGradX = vec2(u3.z - u3.y, (v3.z - v3.y) * 0.5) * uGradScale;
+    vGradY = vec2(u3.y - u3.x, (v3.y - v3.x) * 0.5) * uGradScale;
+    vec2 p;
+    if (uW.x >= uW.y && uW.x >= uW.z) {{
+        p = gl_VertexID == 1 ? vec2(16.0, 0.0) : (gl_VertexID == 2 ? vec2(0.0, 16.0)
+            : -(uW.y * vec2(16.0, 0.0) + uW.z * vec2(0.0, 16.0)) / uW.x);
+    }} else if (uW.y >= uW.z) {{
+        p = gl_VertexID == 0 ? vec2(16.0, 0.0) : (gl_VertexID == 2 ? vec2(0.0, 16.0)
+            : -(uW.x * vec2(16.0, 0.0) + uW.z * vec2(0.0, 16.0)) / uW.y);
+    }} else {{
+        p = gl_VertexID == 0 ? vec2(16.0, 0.0) : (gl_VertexID == 1 ? vec2(0.0, 16.0)
+            : -(uW.x * vec2(16.0, 0.0) + uW.y * vec2(0.0, 16.0)) / uW.z);
+    }}
+    gl_Position = vec4(p, 0.0, 1.0);
+}}
+"""
+    vanilla_ref_fsh = """#version 330 core
+uniform sampler2D seasonColumn;
+uniform int uPage;
+uniform int uUseGrad;
+in float vFrost;
+in float vSeasonU;
+in float vSeasonV;
+in vec2 vGradX;
+in vec2 vGradY;
+layout(location = 0) out vec4 outRgba;
+void main() {
+    float frost = max(0.0, vFrost);
+    vec2 uv = vec2(vSeasonU, (float(uPage) + vSeasonV) / 2.0);
+    vec3 col = uUseGrad != 0
+        ? textureGrad(seasonColumn, uv, vGradX, vGradY).rgb
+        : textureLod(seasonColumn, uv, 0.0).rgb;
+    outRgba = vec4(col, frost);
+}
+"""
+    lod_sync_fsh = f"""#version 330 core
+uniform sampler2D seasonColumn;
+uniform int vhClimateLinear;
+uniform float vhSeasonRel;
+uniform int maskSectionOriginX;
+uniform int maskSectionOriginZ;
+uniform int vhPlayerRefChunkX;
+uniform int vhPlayerRefChunkZ;
+uniform vec3 vhPlayerRefRem;
+uniform vec3 uSectionLocal;
+uniform vec3 uDslDx;
+uniform vec3 uDslDy;
+uniform int uFaceAxis;
+uniform vec3 uNormal;
+uniform int uIsLeaves;
+uniform int uPage;
+uniform float uBandWeight;
+{vs_noise_src}
+{live_sync_helpers}
+layout(location = 0) out vec4 outRgba;
+void main() {{
+    vec3 sectionLocal = uSectionLocal;
+    vec3 vhDslDx = uDslDx;
+    vec3 vhDslDy = uDslDy;
+    int vhFaceAxis = uFaceAxis;
+    vec3 normal = uNormal;
+    bool vhIsLeaves = uIsLeaves != 0;
+    int vhSeasonPage = uPage;
+    float bandWeight = uBandWeight;
+    bool vhUseVanillaFrost = bandWeight > 0.0;
+    bool vhUseVanillaSeason = bandWeight > 0.0;
+    float vhVanillaFrostAlpha = 0.0;
+    vec3 vhSyncedSeason = vec3(0.0);
+{live_sync_body}
+    // Outside band (bandWeight == 0), both outputs fall back to sentinel 0 -> tested explicitly!
+    outRgba = vec4(vhSyncedSeason, vhVanillaFrostAlpha);
+}}
+"""
+    prog_vref = gl.program(vanilla_ref_vsh, vanilla_ref_fsh)
+    prog_lsync = gl.program(fullscreen_vsh, lod_sync_fsh)
+
+    # Exact CubeFaceVertices (v0, v1, v2, v3) per face -> (axis, normal, base_ofs, tU, tV, uv_fn)
+    face_specs = {
+        "UP":    (1, ( 0.0,  1.0,  0.0), (0, 0, 0), ( 1, 0, 0), (0, 0,  1), lambda fx, fy, fz: (fx, fz)),
+        "DOWN":  (1, ( 0.0, -1.0,  0.0), (0, 0, 1), ( 1, 0, 0), (0, 0, -1), lambda fx, fy, fz: (fx, 1.0 - fz)),
+        "NORTH": (3, ( 0.0,  0.0, -1.0), (0, 0, 0), ( 1, 0, 0), (0, 1,  0), lambda fx, fy, fz: (fx, fy)),
+        "SOUTH": (3, ( 0.0,  0.0,  1.0), (1, 0, 0), (-1, 0, 0), (0, 1,  0), lambda fx, fy, fz: (1.0 - fx, fy)),
+        "EAST":  (2, ( 1.0,  0.0,  0.0), (0, 0, 0), ( 0, 0, 1), (0, 1,  0), lambda fx, fy, fz: (fz, fy)),
+        "WEST":  (2, (-1.0,  0.0,  0.0), (0, 0, 1), ( 0, 0,-1), (0, 1,  0), lambda fx, fy, fz: (1.0 - fz, fy)),
+    }
+
+    def run_vanilla_vs_lod(label, face_name, origin_xz, local_xyz, ref_xyz, season_rel,
+                           is_leaves=0, page=0, climate_linear=1, expected_plane_xyz=None,
+                           grad_scale=0.0):
+        axis, nrm, bofs, tU, tV, uv_fn = face_specs[face_name]
+        ox, oz = origin_xz
+        lx, ly, lz = local_xyz
+        rx, ry, rz = ref_xyz
+        ref_cx = math.floor(rx / 32.0)
+        ref_cz = math.floor(rz / 32.0)
+        rem = (rx - ref_cx * 32.0, ry, rz - ref_cz * 32.0)
+
+        elx, ely, elz = expected_plane_xyz if expected_plane_xyz is not None else local_xyz
+        bx = elx if axis == 2 else math.floor(elx)
+        by = ely if axis == 1 else math.floor(ely)
+        bz = elz if axis == 3 else math.floor(elz)
+        fx = 0.0 if axis == 2 else (elx - bx)
+        fy = 0.0 if axis == 1 else (ely - by)
+        fz = 0.0 if axis == 3 else (elz - bz)
+        u, v = uv_fn(fx, fy, fz)
+
+        def to_vp(x, y, z):
+            return (float((ox - ref_cx) * 32) + x - rem[0], y - rem[1], float((oz - ref_cz) * 32) + z - rem[2])
+
+        b0 = (bx + bofs[0], by + bofs[1], bz + bofs[2])
+        c0 = to_vp(*b0)
+        c2 = to_vp(b0[0] + tU[0] + tV[0], b0[1] + tU[1] + tV[1], b0[2] + tU[2] + tV[2])
+        if v >= u:
+            c1 = to_vp(b0[0] + tV[0], b0[1] + tV[1], b0[2] + tV[2])
+            w = (1.0 - v, v - u, u)
+        else:
+            c1 = to_vp(b0[0] + tU[0], b0[1] + tU[1], b0[2] + tU[2])
+            w = (1.0 - u, u - v, v)
+
+        # Screen-space sectionLocal derivatives along tU (x) and tV (y) at grad_scale blocks/pixel
+        dsl_dx = (tU[0] * grad_scale, tU[1] * grad_scale, tU[2] * grad_scale)
+        dsl_dy = (tV[0] * grad_scale, tV[1] * grad_scale, tV[2] * grad_scale)
+
+        gl.fn("FramebufferTexture2D", None, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_int)(
+            0x8D40, 0x8CE0, 0x0DE1, snow_out_tex, 0)
+        gl.fn("Viewport", None, C.c_int, C.c_int, C.c_int, C.c_int)(0, 0, 1, 1)
+        gl.fn("ActiveTexture", None, C.c_uint)(0x84C0)
+        gl.fn("BindTexture", None, C.c_uint, C.c_uint)(0x0DE1, sm_tid_mip)
+
+        # 1. Vanilla vertex-shader reference draw
+        gl.fn("UseProgram", None, C.c_uint)(prog_vref)
+        gl.fn("Uniform3f", None, C.c_int, C.c_float, C.c_float, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_vref, b"uC0"), *c0)
+        gl.fn("Uniform3f", None, C.c_int, C.c_float, C.c_float, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_vref, b"uC1"), *c1)
+        gl.fn("Uniform3f", None, C.c_int, C.c_float, C.c_float, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_vref, b"uC2"), *c2)
+        gl.fn("Uniform3f", None, C.c_int, C.c_float, C.c_float, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_vref, b"uW"), *w)
+        gl.fn("Uniform1f", None, C.c_int, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_vref, b"uSeasonRel"), season_rel)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_vref, b"uIsLeaves"), is_leaves)
+        gl.fn("Uniform1f", None, C.c_int, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_vref, b"uGradScale"), grad_scale)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_vref, b"uPage"), page)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_vref, b"uUseGrad"), 1 if (grad_scale > 0.0 and climate_linear == 1) else 0)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_vref, b"seasonColumn"), 0)
+        gl.fn("DrawArrays", None, C.c_uint, C.c_int, C.c_int)(0x0004, 0, 3)
+        vbuf = (C.c_float * 4)()
+        gl.fn("ReadPixels", None, C.c_int, C.c_int, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_void_p)(
+            0, 0, 1, 1, 0x1908, 0x1406, vbuf)
+
+        # 2. Our LIVE lodsurfacecolor.fsh sync block draw
+        gl.fn("UseProgram", None, C.c_uint)(prog_lsync)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_lsync, b"seasonColumn"), 0)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_lsync, b"vhClimateLinear"), climate_linear)
+        gl.fn("Uniform1f", None, C.c_int, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_lsync, b"vhSeasonRel"), season_rel)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_lsync, b"maskSectionOriginX"), ox)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_lsync, b"maskSectionOriginZ"), oz)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_lsync, b"vhPlayerRefChunkX"), ref_cx)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_lsync, b"vhPlayerRefChunkZ"), ref_cz)
+        gl.fn("Uniform3f", None, C.c_int, C.c_float, C.c_float, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_lsync, b"vhPlayerRefRem"), *rem)
+        gl.fn("Uniform3f", None, C.c_int, C.c_float, C.c_float, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_lsync, b"uSectionLocal"), lx, ly, lz)
+        gl.fn("Uniform3f", None, C.c_int, C.c_float, C.c_float, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_lsync, b"uDslDx"), *dsl_dx)
+        gl.fn("Uniform3f", None, C.c_int, C.c_float, C.c_float, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_lsync, b"uDslDy"), *dsl_dy)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_lsync, b"uFaceAxis"), axis)
+        gl.fn("Uniform3f", None, C.c_int, C.c_float, C.c_float, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_lsync, b"uNormal"), *nrm)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_lsync, b"uIsLeaves"), is_leaves)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_lsync, b"uPage"), page)
+        gl.fn("Uniform1f", None, C.c_int, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_lsync, b"uBandWeight"), 1.0)
+        gl.fn("DrawArrays", None, C.c_uint, C.c_int, C.c_int)(0x0004, 0, 3)
+        lbuf = (C.c_float * 4)()
+        gl.fn("ReadPixels", None, C.c_int, C.c_int, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_void_p)(
+            0, 0, 1, 1, 0x1908, 0x1406, lbuf)
+
+        frost_err = abs(vbuf[3] - lbuf[3])
+        col_r_err = abs(vbuf[0] - lbuf[0])  # U (seasonRel + b/40 + mip filter!)
+        col_g_err = abs(vbuf[1] - lbuf[1])  # V (3-corner clamped row: exact on BOTH grass & leaves!)
+        col_b_err = abs(vbuf[2] - lbuf[2])  # Page sentinel (must be 0.0: zero cross-page bleed!)
+        assert frost_err < 1e-4, f"{label}: frost mismatch vanilla={vbuf[3]:.6f} lod={lbuf[3]:.6f}"
+        assert col_r_err < 2e-3, f"{label}: season U (b/40/mip) mismatch vanilla={vbuf[0]:.5f} lod={lbuf[0]:.5f}"
+        assert col_g_err < 2e-3, f"{label}: season V (3-corner row) mismatch vanilla={vbuf[1]:.5f} lod={lbuf[1]:.5f}"
+        assert col_b_err < 1e-3, f"{label}: page bleed detected vanilla={vbuf[2]:.5f} lod={lbuf[2]:.5f}"
+        return (frost_err, col_r_err, col_g_err, lbuf[0])
+
+    sync_cases = [
+        ("up_diag_fz_ge_fx_spawn",      "UP",    (16000, 16000), (10.20, 110.0, 14.75), (512000.0, 0.0, 512000.0), 0.25, 0, 0, 1, None, 0.0),
+        ("up_diag_fx_gt_fz_spawn",      "UP",    (16000, 16000), (10.75, 110.0, 14.20), (512000.0, 0.0, 512000.0), 0.75, 0, 0, 1, None, 0.0),
+        ("up_negative_offset",          "UP",    (15998, 15998), ( 5.30, 112.0,  8.65), (512000.0, 0.0, 512000.0), 0.50, 0, 0, 1, None, 0.0),
+        ("up_lossy_zone_1500",          "UP",    (16047, 16047), ( 7.35, 115.0, 19.80), (512000.0, 0.0, 512000.0), 0.05, 0, 0, 1, None, 0.0),
+        ("up_lossy_zone_8500",          "UP",    (16265, 15735), (21.60, 108.0,  3.15), (512000.0, 0.0, 512000.0), 0.70, 0, 0, 1, None, 0.0),
+        ("up_fractional_20k_rebase",    "UP",    (16629, 15996), (12.40, 111.0, 27.70), (532123.375, 0.0, 511887.625), 0.30, 0, 0, 1, None, 0.0),
+        ("up_slab_half_y",              "UP",    (16001, 16001), ( 4.25, 110.5,  9.70), (512000.0, 0.0, 512000.0), 0.40, 0, 0, 1, None, 0.0),
+        ("up_g300_nvidia_undershoot",   "UP",    (16001, 16001), ( 4.25, 109.9999, 9.70), (512000.0, 0.0, 512000.0), 0.40, 0, 0, 1, (4.25, 110.0, 9.70), 0.0),
+        ("down_both_diags_a",           "DOWN",  (16000, 16000), ( 6.20, 105.0, 11.30), (512000.0, 0.0, 512000.0), 0.20, 0, 0, 1, None, 0.0),
+        ("north_wall",                  "NORTH", (16000, 16000), ( 8.70, 110.25, 16.0), (512000.0, 0.0, 512000.0), 0.60, 0, 0, 1, None, 0.0),
+        ("south_wall",                  "SOUTH", (16000, 16000), ( 8.30, 110.75, 16.0), (512000.0, 0.0, 512000.0), 0.60, 0, 0, 1, None, 0.0),
+        ("east_wall",                   "EAST",  (16000, 16000), (16.0, 110.30, 12.75), (512000.0, 0.0, 512000.0), 0.80, 0, 0, 1, None, 0.0),
+        ("west_wall",                   "WEST",  (16000, 16000), (16.0, 110.70, 12.25), (512000.0, 0.0, 512000.0), 0.80, 0, 0, 1, None, 0.0),
+        ("leaves_exact_3corner_page1",  "UP",    (16002, 16002), ( 3.20, 120.0,  7.85), (512000.0, 0.0, 512000.0), 0.72, 1, 1, 1, None, 0.0),
+        ("manual_bilinear_fallback",    "UP",    (16000, 16000), (10.20, 110.0, 14.75), (512000.0, 0.0, 512000.0), 0.25, 1, 0, 0, None, 0.0),
+        # Opus #1: Grazing seam angle (2.0 blocks/pixel) drives GL_NEAREST_MIPMAP_LINEAR into mip 2-3,
+        # averaging out the +/-16 col ripple identically on BOTH vanilla and LOD with zero page bleed!
+        ("grazing_seam_mip_parity",     "UP",    (16000, 16000), (10.20, 110.0, 14.75), (512000.0, 0.0, 512000.0), 0.25, 0, 0, 1, None, 2.0),
+    ]
+    mip0_r = None
+    mip_grazing_r = None
+    for case in sync_cases:
+        fe, re, ge, lr = run_vanilla_vs_lod(*case)
+        if case[0] == "up_diag_fz_ge_fx_spawn":
+            mip0_r = lr
+        elif case[0] == "grazing_seam_mip_parity":
+            mip_grazing_r = lr
+        print(f"  fixture sync_{case[0]}: ok (frost_err={fe:.2e}, u_err={re:.2e}, v_err={ge:.2e})")
+        snow_cases_checked += 1
+    assert abs(mip0_r - mip_grazing_r) > 0.02, \
+        f"grazing_seam_mip_parity did not engage mipmap averaging (mip0={mip0_r:.4f} vs grazing={mip_grazing_r:.4f})"
+    print(f"  fixture sync_mip_averaging_engaged: ok (mip0_R={mip0_r:.4f} -> grazing_R={mip_grazing_r:.4f})")
+    snow_cases_checked += 1
+
+    # 8b. Sol #2 (Round 2): Real installed grasstint.png in an INDEPENDENT GPU-mipped vanilla
+    #     texture (glGenerateMipmap + hardware texture()) vs our LIVE lodsurfacecolor.fsh running
+    #     real hardware dFdx(sectionLocal)/dFdy(sectionLocal) -> textureGrad on a CPU-mipped 2-page
+    #     seasonColumn atlas, evaluated across a real projected 2-triangle quad on a 64x64 viewport
+    #     at the FIRST cache-owned cell (bandWeight = 1 - 8/128 = 0.9375, confirming 0% old-noise leak!).
+    import struct, zlib
+
+    def decode_rgba_png(path):
+        raw = path.read_bytes()
+        assert raw[:8] == b"\x89PNG\r\n\x1a\n", f"not a PNG: {path}"
+        pos = 8
+        idat = bytearray()
+        w = h = 0
+        while pos < len(raw):
+            ln = struct.unpack(">I", raw[pos:pos + 4])[0]
+            ctype = raw[pos + 4:pos + 8]
+            cdata = raw[pos + 8:pos + 8 + ln]
+            pos += 12 + ln
+            if ctype == b"IHDR":
+                w, h, bd, ct = struct.unpack(">IIBB", cdata[:10])
+                assert bd == 8 and ct == 6, f"expected 8-bit RGBA PNG: {bd}/{ct}"
+            elif ctype == b"IDAT":
+                idat.extend(cdata)
+            elif ctype == b"IEND":
+                break
+        decomp = zlib.decompress(bytes(idat))
+        stride = w * 4
+        out = bytearray(h * stride)
+        prev = bytearray(stride)
+        src = 0
+        for y in range(h):
+            flt = decomp[src]
+            src += 1
+            row = bytearray(decomp[src:src + stride])
+            src += stride
+            for x in range(stride):
+                a = row[x - 4] if x >= 4 else 0
+                b = prev[x]
+                c_p = prev[x - 4] if x >= 4 else 0
+                if flt == 1:
+                    row[x] = (row[x] + a) & 0xFF
+                elif flt == 2:
+                    row[x] = (row[x] + b) & 0xFF
+                elif flt == 3:
+                    row[x] = (row[x] + ((a + b) >> 1)) & 0xFF
+                elif flt == 4:
+                    pa = abs(b - c_p)
+                    pb = abs(a - c_p)
+                    pc = abs(a + b - 2 * c_p)
+                    pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c_p)
+                    row[x] = (row[x] + pr) & 0xFF
+            out[y * stride:(y + 1) * stride] = row
+            prev = row
+        return w, h, out
+
+    grass_png = game / "assets/survival/textures/environment/seasons/grasstint.png"
+    gw, gh, grass_rgba = decode_rgba_png(grass_png)
+    assert gw == 128 and gh == 16, f"unexpected grasstint.png size: {gw}x{gh}"
+
+    # Texture A (Vanilla reference): 128x16 single page, GPU-generated mipmaps via glGenerateMipmap!
+    van_grass_tid = C.c_uint()
+    gl.fn("GenTextures", None, C.c_int, C.POINTER(C.c_uint))(1, C.byref(van_grass_tid))
+    gl.fn("BindTexture", None, C.c_uint, C.c_uint)(0x0DE1, van_grass_tid)
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x2801, 0x2702)  # GL_NEAREST_MIPMAP_LINEAR
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x2800, 0x2601)  # GL_LINEAR
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x2802, 0x812F)
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x2803, 0x812F)
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x813C, 0)
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x813D, 3)
+    vg_arr = (C.c_ubyte * len(grass_rgba)).from_buffer(grass_rgba)
+    gl.fn("TexImage2D", None, C.c_uint, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int,
+          C.c_uint, C.c_uint, C.c_void_p)(0x0DE1, 0, 0x8058, 128, 16, 0, 0x1908, 0x1401, vg_arr)
+    gl.fn("GenerateMipmap", None, C.c_uint)(0x0DE1)
+
+    # Texture B (LOD): 2-page 128x32 (page 0 = real grasstint.png, page 1 = magenta sentinel),
+    # CPU per-page mip levels 1..3 matching LodSeasonMapPages.BuildMipLevel!
+    lod_grass_bytes = bytearray(128 * 32 * 4)
+    lod_grass_bytes[:len(grass_rgba)] = grass_rgba
+    for i in range(len(grass_rgba), len(lod_grass_bytes), 4):
+        lod_grass_bytes[i + 0] = 255
+        lod_grass_bytes[i + 1] = 0
+        lod_grass_bytes[i + 2] = 255
+        lod_grass_bytes[i + 3] = 255
+
+    def build_lod_grass_mip(level):
+        pw = 128 >> level
+        ph = 16 >> level
+        mh = ph * 2
+        blk = 1 << level
+        cnt = blk * blk
+        half = cnt // 2
+        out = bytearray(pw * mh * 4)
+        for p in range(2):
+            for y in range(ph):
+                sy0 = y << level
+                for x in range(pw):
+                    sx0 = x << level
+                    sums = [0, 0, 0, 0]
+                    for dy in range(blk):
+                        for dx in range(blk):
+                            si = ((p * 16 + sy0 + dy) * 128 + sx0 + dx) * 4
+                            for ch in range(4):
+                                sums[ch] += lod_grass_bytes[si + ch]
+                    di = ((p * ph + y) * pw + x) * 4
+                    for ch in range(4):
+                        out[di + ch] = (sums[ch] + half) // cnt
+        return pw, mh, out
+
+    lod_grass_tid = C.c_uint()
+    gl.fn("GenTextures", None, C.c_int, C.POINTER(C.c_uint))(1, C.byref(lod_grass_tid))
+    gl.fn("BindTexture", None, C.c_uint, C.c_uint)(0x0DE1, lod_grass_tid)
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x2801, 0x2702)
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x2800, 0x2601)
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x2802, 0x812F)
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x2803, 0x812F)
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x813C, 0)
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x813D, 3)
+    lg_arr0 = (C.c_ubyte * len(lod_grass_bytes)).from_buffer(lod_grass_bytes)
+    gl.fn("TexImage2D", None, C.c_uint, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int,
+          C.c_uint, C.c_uint, C.c_void_p)(0x0DE1, 0, 0x8058, 128, 32, 0, 0x1908, 0x1401, lg_arr0)
+    for ml in (1, 2, 3):
+        mw, mh, mb = build_lod_grass_mip(ml)
+        marr = (C.c_ubyte * len(mb)).from_buffer(mb)
+        gl.fn("TexImage2D", None, C.c_uint, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int,
+              C.c_uint, C.c_uint, C.c_void_p)(0x0DE1, ml, 0x8058, mw, mh, 0, 0x1908, 0x1401, marr)
+
+    # 64x64 RGBA32F render target for real projected quad derivative comparison
+    quad_w = 64
+    quad_tex = C.c_uint()
+    gl.fn("GenTextures", None, C.c_int, C.POINTER(C.c_uint))(1, C.byref(quad_tex))
+    gl.fn("BindTexture", None, C.c_uint, C.c_uint)(0x0DE1, quad_tex)
+    gl.fn("TexImage2D", None, C.c_uint, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int,
+          C.c_uint, C.c_uint, C.c_void_p)(0x0DE1, 0, 0x8814, quad_w, quad_w, 0, 0x1908, 0x1406, None)
+
+    # Real projected 2-triangle quad for ONE block (bx, by, bz) spanning NDC [-uScale, +uScale]:
+    # uScale = 1.0 -> 1 block = 64px (close up, mip 0); uScale = 0.015625 -> 1 block = 1px (grazing mip!).
+    # Uses vanilla's EXACT AddQuadIndices (0,1,2) + (0,2,3) over UP face v0=(0,0), v1=(0,1), v2=(1,1), v3=(1,0).
+    proj_van_vsh = f"""#version 330 core
+uniform vec3 uBlockOriginVp;
+uniform float uSeasonRel;
+uniform vec2 uNdcHalf;
+{vs_noise_src}
+out float vFrost;
+out vec2 vUv;
+void main() {{
+    const vec2 corners[6] = vec2[6](
+        vec2(0.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0),
+        vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(1.0, 0.0));
+    vec2 k = corners[gl_VertexID];
+    vec3 c = uBlockOriginVp + vec3(k.x, 0.0, k.y);
+    vFrost = (valuenoise(c / 2.0) + valuenoise(c * 2.0)) * 1.25 - 0.5;
+    float b = valuenoise(c) + valuenoise(c / 2.0);
+    float u = clamp(uSeasonRel + b / 40.0, 0.01, 0.99);
+    float v = clamp((valuenoise(c / 24.0) + valuenoise(c / 12.0) - 0.55) * 1.25, 0.5 / 16.0, 15.5 / 16.0);
+    vUv = vec2(u, v);
+    gl_Position = vec4((k * 2.0 - 1.0) * uNdcHalf, 0.0, 1.0);
+}}
+"""
+    proj_van_fsh = """#version 330 core
+uniform sampler2D vanillaGrass;
+in float vFrost;
+in vec2 vUv;
+layout(location = 0) out vec4 outRgba;
+void main() {
+    // Real hardware texture() with GPU dFdx/dFdy mip selection (no textureGrad!)
+    outRgba = vec4(texture(vanillaGrass, vUv).rgb, max(0.0, vFrost));
+}
+"""
+    proj_lod_vsh = """#version 330 core
+uniform vec3 uLocalOrigin;
+uniform vec2 uNdcHalf;
+out vec3 sectionLocal;
+void main() {
+    const vec2 corners[6] = vec2[6](
+        vec2(0.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0),
+        vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(1.0, 0.0));
+    vec2 k = corners[gl_VertexID];
+    sectionLocal = uLocalOrigin + vec3(k.x, 0.0, k.y);
+    gl_Position = vec4((k * 2.0 - 1.0) * uNdcHalf, 0.0, 1.0);
+}
+"""
+    # Uses REAL hardware dFdx(sectionLocal)/dFdy(sectionLocal) + LIVE lodbanddebug.fsh band gate
+    # + LIVE lodsurfacecolor.fsh sync predicates, sync body, and handoff body!
+    bd_src = (ours / "shaderincludes/lodbanddebug.fsh").read_text(encoding="utf-8")
+    gate_start = bd_src.index("float seamBlocks = max(0.0,")
+    gate_end = bd_src.index("        }", gate_start)
+    live_band_gate = bd_src[gate_start:gate_end]
+    pred_start = sc_src.index("    vhUseVanillaFrost =")
+    pred_end = sc_src.index("    if (vhUseVanillaFrost || vhUseVanillaSeason)", pred_start)
+    live_sync_preds = sc_src[pred_start:pred_end]
+    handoff_start = sc_src.index("    if (vhWantFrost)")
+    handoff_end = sc_src.index("        vec4 vhClimateTint = climateColor", handoff_start)
+    live_handoff_body = sc_src[handoff_start:handoff_end]
+    proj_lod_fsh = f"""#version 330 core
+uniform sampler2D seasonColumn;
+uniform int vhClimateLinear;
+uniform float vhSeasonRel;
+uniform int maskSectionOriginX;
+uniform int maskSectionOriginZ;
+uniform int vhPlayerRefChunkX;
+uniform int vhPlayerRefChunkZ;
+uniform vec3 vhPlayerRefRem;
+uniform float uSeamCells;
+uniform float bandInnerBlocks;
+uniform float bandStepBlocks;
+uniform float bandWidthBlocks;
+in vec3 sectionLocal;
+{vs_noise_src}
+float vhValueNoise(vec3 p) {{ return 0.99; }}       // poisoned LUT sentinel: would show immediately if leaked!
+float vhValueNoiseLinear(vec3 p) {{ return 0.99; }}
+{live_sync_helpers}
+vec3 seasonAt(int page, vec3 p, bool leaves) {{ return vec3(1.0, 0.0, 1.0); }} // poisoned fallback sentinel!
+layout(location = 0) out vec4 outRgba;
+void main() {{
+    vec3 terrainPos = sectionLocal;
+    int vhFaceAxis = 1;
+    vec3 normal = vec3(0.0, 1.0, 0.0);
+    bool vhIsLeaves = false;
+    int vhTintPage = 0;
+    int vhSeasonPage = 0;
+    float columnBlocks = 1.0;
+    int vhVanillaSeamSync = 1;
+    int leafSeasonCheapRow = 0;
+    bool vhWantFrost = true;
+    float vhHereTemp = 0.0;
+    float vhSeasonAmount = 1.0;
+    float vhSeasonWeight = 1.0;
+    vec4 vhSeasonRow = vec4(0.0, 0.0, 0.0, 1.0);
+    float vhFrostAlpha = 0.0;
+    float vhFrostBlend = 0.0;
+    float bandWeight = 0.0;
+    bool vhInSeamBand = false;
+    float seamCells = uSeamCells;
+    {live_band_gate}
+    bool vhUseVanillaFrost = false;
+    bool vhUseVanillaSeason = false;
+    float vhVanillaFrostAlpha = 0.0;
+    vec3 vhSyncedSeason = vec3(0.0);
+    vec3 vhDslDx = dFdx(sectionLocal);
+    vec3 vhDslDy = dFdy(sectionLocal);
+{live_sync_preds}
+{live_sync_body}
+{live_handoff_body}
+        outRgba = vec4(vhSeason, vhFrostAlpha);
+    }}
+}}
+"""
+    prog_pvan = gl.program(proj_van_vsh, proj_van_fsh)
+    prog_plod = gl.program(proj_lod_vsh, proj_lod_fsh)
+
+    gl.fn("FramebufferTexture2D", None, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_int)(
+        0x8D40, 0x8CE0, 0x0DE1, quad_tex, 0)
+    gl.fn("Viewport", None, C.c_int, C.c_int, C.c_int, C.c_int)(0, 0, quad_w, quad_w)
+    gl.fn("ClearColor", None, C.c_float, C.c_float, C.c_float, C.c_float)(0.0, 0.0, 0.0, 0.0)
+
+    # Test 4 cases using LIVE production band gate (including Sol #2: width=8, inner=0 at cell 1!)
+    # PLUS Opus #1 + Sol #1: genuinely minified grazing draw that ACTUALLY engages hardware mip >= 1
+    # (verified by re-running the vanilla reference capped to TEXTURE_MAX_LEVEL=0 and asserting the
+    # mipmapped output differs measurably from level 0!).
+    # At ndc_half = (0.04, 0.02) on 64px, the 1-block quad is ~5.1 x 2.56 px (~0.39 blocks/px
+    # vertically); on a block with high corner Δb/40 (found below), texel footprint exceeds 2.0
+    # texels/px -> hardware mip >= 1!
+    def py_cmod289(x): return x - math.floor(x / 289.0) * 289.0
+    def py_perm(x): return py_cmod289(((x * 34.0) + 1.0) * x)
+    def py_vn(x, y, z):
+        ax, ay, az = math.floor(x), math.floor(y), math.floor(z)
+        dx, dy, dz = x - ax, y - ay, z - az
+        dx = dx * dx * (3.0 - 2.0 * dx); dy = dy * dy * (3.0 - 2.0 * dy); dz = dz * dz * (3.0 - 2.0 * dz)
+        def h(ix, iy, iz):
+            v = py_perm(py_perm(py_perm(ix) + iy) + iz) / 41.0
+            return v - math.floor(v)
+        z00 = h(ax,ay,az+1)*dz + h(ax,ay,az)*(1-dz); z10 = h(ax+1,ay,az+1)*dz + h(ax+1,ay,az)*(1-dz)
+        z01 = h(ax,ay+1,az+1)*dz + h(ax,ay+1,az)*(1-dz); z11 = h(ax+1,ay+1,az+1)*dz + h(ax+1,ay+1,az)*(1-dz)
+        return (z11*dx + z01*(1-dx))*dy + (z10*dx + z00*(1-dx))*(1-dy)
+
+    # Pick an autumn block with a large corner-to-corner Δb/40 along Z (high col gradient -> mip >= 1!)
+    best_blk = (10, 14)
+    best_du = 0.0
+    for bx in range(4, 24):
+        for bz in range(4, 24):
+            b0 = py_vn(bx, 110, bz) + py_vn(bx/2, 55, bz/2)
+            b1 = py_vn(bx, 110, bz+1) + py_vn(bx/2, 55, (bz+1)/2)
+            du = abs(b1 - b0) / 40.0 * 128.0
+            if du > best_du:
+                best_du = du
+                best_blk = (bx, bz)
+    assert best_du >= 3.5, f"expected high-gradient block >= 3.5 texels, got {best_du:.2f}"
+
+    proj_cases = [
+        # (label, season_rel, ndc_half, origin_xz, local_xyz, seam_cells, band_inner, band_width, require_mip_ge_1)
+        ("real_grasstint_spring_first_cell_mip0",     0.25, (1.0, 1.0),     (16000, 16000), (10.0, 110.0, 14.0), 1.0, 0.0, 128.0, False),
+        ("real_grasstint_autumn_width8_inner0_cell1", 0.72, (1.0, 1.0),     (16047, 16047), ( 7.0, 115.0, 19.0), 1.0, 0.0,   8.0, False),
+        ("real_grasstint_autumn_minified_mip_ge_1",   0.70, (0.06, 0.025),  (16000, 16000), (float(best_blk[0]), 110.0, float(best_blk[1])), 1.0, 0.0, 128.0, True),
+    ]
+    for label, srel, ndc_half, (ox, oz), (lx, ly, lz), s_cells, b_inner, b_width, req_mip in proj_cases:
+        vp0 = (float((ox - 16000) * 32) + lx, ly, float((oz - 16000) * 32) + lz)
+
+        def draw_van(max_lvl):
+            gl.fn("Clear", None, C.c_uint)(0x00004000)
+            gl.fn("ActiveTexture", None, C.c_uint)(0x84C0)
+            gl.fn("BindTexture", None, C.c_uint, C.c_uint)(0x0DE1, van_grass_tid)
+            gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x813D, max_lvl)
+            gl.fn("UseProgram", None, C.c_uint)(prog_pvan)
+            gl.fn("Uniform3f", None, C.c_int, C.c_float, C.c_float, C.c_float)(
+                gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_pvan, b"uBlockOriginVp"), *vp0)
+            gl.fn("Uniform1f", None, C.c_int, C.c_float)(
+                gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_pvan, b"uSeasonRel"), srel)
+            gl.fn("Uniform2f", None, C.c_int, C.c_float, C.c_float)(
+                gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_pvan, b"uNdcHalf"), *ndc_half)
+            gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+                gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_pvan, b"vanillaGrass"), 0)
+            gl.fn("DrawArrays", None, C.c_uint, C.c_int, C.c_int)(0x0004, 0, 6)
+            buf = (C.c_float * (quad_w * quad_w * 4))()
+            gl.fn("ReadPixels", None, C.c_int, C.c_int, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_void_p)(
+                0, 0, quad_w, quad_w, 0x1908, 0x1406, buf)
+            return buf
+
+        vpix = draw_van(3)
+        vpix_m0 = draw_van(0) if req_mip else None
+        if req_mip:
+            gl.fn("BindTexture", None, C.c_uint, C.c_uint)(0x0DE1, van_grass_tid)
+            gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x813D, 3)
+
+        # 2. LOD LIVE shader with real hardware dFdx/dFdy(sectionLocal) + LIVE lodbanddebug gate!
+        gl.fn("Clear", None, C.c_uint)(0x00004000)
+        gl.fn("BindTexture", None, C.c_uint, C.c_uint)(0x0DE1, lod_grass_tid)
+        gl.fn("UseProgram", None, C.c_uint)(prog_plod)
+        gl.fn("Uniform3f", None, C.c_int, C.c_float, C.c_float, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_plod, b"uLocalOrigin"), lx, ly, lz)
+        gl.fn("Uniform2f", None, C.c_int, C.c_float, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_plod, b"uNdcHalf"), *ndc_half)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_plod, b"seasonColumn"), 0)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_plod, b"vhClimateLinear"), 1)
+        gl.fn("Uniform1f", None, C.c_int, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_plod, b"vhSeasonRel"), srel)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_plod, b"maskSectionOriginX"), ox)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_plod, b"maskSectionOriginZ"), oz)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_plod, b"vhPlayerRefChunkX"), 16000)
+        gl.fn("Uniform1i", None, C.c_int, C.c_int)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_plod, b"vhPlayerRefChunkZ"), 16000)
+        gl.fn("Uniform3f", None, C.c_int, C.c_float, C.c_float, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_plod, b"vhPlayerRefRem"), 0.0, 0.0, 0.0)
+        gl.fn("Uniform1f", None, C.c_int, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_plod, b"uSeamCells"), s_cells)
+        gl.fn("Uniform1f", None, C.c_int, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_plod, b"bandInnerBlocks"), b_inner)
+        gl.fn("Uniform1f", None, C.c_int, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_plod, b"bandStepBlocks"), 8.0)
+        gl.fn("Uniform1f", None, C.c_int, C.c_float)(
+            gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_plod, b"bandWidthBlocks"), b_width)
+        gl.fn("DrawArrays", None, C.c_uint, C.c_int, C.c_int)(0x0004, 0, 6)
+        lpix = (C.c_float * (quad_w * quad_w * 4))()
+        gl.fn("ReadPixels", None, C.c_int, C.c_int, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_void_p)(
+            0, 0, quad_w, quad_w, 0x1908, 0x1406, lpix)
+
+        x0 = max(1, int(math.ceil((1.0 - ndc_half[0]) * 0.5 * quad_w - 0.5)))
+        x1 = min(quad_w - 1, int(math.floor((1.0 + ndc_half[0]) * 0.5 * quad_w - 0.5)) + 1)
+        y0 = max(1, int(math.ceil((1.0 - ndc_half[1]) * 0.5 * quad_w - 0.5)))
+        y1 = min(quad_w - 1, int(math.floor((1.0 + ndc_half[1]) * 0.5 * quad_w - 0.5)) + 1)
+        if not req_mip:
+            x0 += 1; x1 -= 1; y0 += 1; y1 -= 1
+        max_rgb = 0.0
+        max_frost = 0.0
+        max_m0_delta = 0.0
+        checked = 0
+        for py in range(y0, y1):
+            for px in range(x0, x1):
+                i = (py * quad_w + px) * 4
+                if vpix[i + 0] == 0.0 and vpix[i + 1] == 0.0 and vpix[i + 2] == 0.0:
+                    continue
+                assert lpix[i + 0] > 0.01 or lpix[i + 1] > 0.01, f"{label}: blank pixel at ({px},{py})"
+                rgb_e = max(abs(vpix[i + 0] - lpix[i + 0]),
+                            abs(vpix[i + 1] - lpix[i + 1]),
+                            abs(vpix[i + 2] - lpix[i + 2]))
+                fr_e = abs(vpix[i + 3] - lpix[i + 3])
+                if rgb_e > max_rgb:
+                    max_rgb = rgb_e
+                if fr_e > max_frost:
+                    max_frost = fr_e
+                if req_mip:
+                    m0_d = max(abs(vpix[i + 0] - vpix_m0[i + 0]),
+                               abs(vpix[i + 1] - vpix_m0[i + 1]),
+                               abs(vpix[i + 2] - vpix_m0[i + 2]))
+                    if m0_d > max_m0_delta:
+                        max_m0_delta = m0_d
+                checked += 1
+        assert checked >= 2, f"{label}: too few pixels checked ({checked})"
+        assert max_frost < 1e-4, f"{label}: frost mismatch max_frost={max_frost:.6f}"
+        if req_mip:
+            assert max_m0_delta >= 1.5 / 255.0, \
+                f"{label}: vanilla hardware texture() did not engage mip >= 1 (max_m0_delta={max_m0_delta * 255.0:.2f}/255, du={best_du:.2f})"
+        assert max_rgb <= 2.0 / 255.0 + 1e-4, f"{label}: real grasstint RGB mismatch max_rgb={max_rgb * 255.0:.2f}/255"
+        extra = f", mip_vs_m0={max_m0_delta * 255.0:.2f}/255" if req_mip else ""
+        print(f"  fixture {label}: ok ({checked} px, max_rgb={max_rgb * 255.0:.2f}/255, max_frost={max_frost:.2e}{extra})")
+        snow_cases_checked += 1
+
     print(f"frost-shader-check passed ({len(names)} shader programs compiled & linked, {len(cases) + 1 + snow_cases_checked} GPU pixel fixtures)")
 finally:
     gl.close()

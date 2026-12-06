@@ -182,6 +182,7 @@ public partial class VintageHorizonsModSystem
         Entry(lines, ".dltint leafwide", renderer.LeafSeasonFadeBlocks > 2f);
         Entry(lines, "leaf fade", BlocksPerVoxel(renderer.LeafSeasonFadeBlocks));
         Entry(lines, ".dltint leafcheap", renderer.LeafSeasonCheapRow);
+        Entry(lines, ".dltint vanilla", renderer.VanillaSeamPatternSync);
 
         Heading(lines, "LIGHTING");
         Entry(lines, ".dltoplight", renderer.FlatTopLight);

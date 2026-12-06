@@ -5176,6 +5176,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "'.dltint leafwide on|off' spends it out to level 2 instead of level 0. "
                 + "'.dltint leafcheap on|off' prices the noise alone - WRONG COLOURS, for a "
                 + "measurement only. "
+                + "'.dltint vanilla on|off' toggles exact L0 vanilla frost and seasonal grass pattern sync. "
                 + "Written to the client log, which is the only copy long enough to read.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("blockCode"),
                       capi.ChatCommands.Parsers.OptionalBool("on"))
@@ -5307,6 +5308,22 @@ public partial class VintageHorizonsModSystem : ModSystem
                         + "so the difference between the two is what baking the row into the "
                         + "mesh could win, and the rest is what only a baked COLOUR could. "
                         + "Session-only: it is never saved and a restart clears it.");
+                }
+
+                if (!args.Parsers[0].IsMissing
+                    && ((string)args[0]).Equals("vanilla", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (renderer == null)
+                        return TextCommandResult.Success(
+                            "[Landscapes] the distant-terrain renderer did not start; the client log says why.");
+                    if (!args.Parsers[1].IsMissing)
+                        renderer.VanillaSeamPatternSync = (bool)args[1];
+                    return TextCommandResult.Success(
+                        "[Landscapes] L0 vanilla frost & seasonal grass pattern sync "
+                        + (renderer.VanillaSeamPatternSync ? "on" : "off")
+                        + ". On matches vanilla's per-triangle valuenoise on worldPos - playerReferencePos "
+                        + "with bilinear full-page seasonal rows and b/40 column jitter across the seam. "
+                        + "Session-only A/B switch for visual and .dlframe comparison.");
                 }
 
                 // Aim first, feet second. A player comparing cached ground against the game's

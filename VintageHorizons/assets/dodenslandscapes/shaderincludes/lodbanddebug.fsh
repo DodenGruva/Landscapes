@@ -1,4 +1,5 @@
     float bandWeight = 0.0;
+    bool vhInSeamBand = false;
     if (bandEnabled == 1)
     {
         // Snapped first: a wall standing on an 8-block line otherwise flickers between the two
@@ -22,6 +23,9 @@
             float bandStep = max(8.0, bandStepBlocks);
             float stepped = floor(seamBlocks / bandStep) * bandStep;
             bandWeight = clamp(1.0 - stepped / max(1.0, bandWidthBlocks), 0.0, 1.0);
+            // The first cache-owned cell (seamCells <= 1) always qualifies for seam pattern sync
+            // even under minimal band settings (.dlband width 8, inner 0 -> bandWeight == 0).
+            vhInSeamBand = bandWeight > 0.0 || seamCells <= 1.5;
         }
     }
 

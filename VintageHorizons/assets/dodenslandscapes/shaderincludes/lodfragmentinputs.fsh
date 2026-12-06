@@ -643,6 +643,11 @@ uniform float climateSnowMinY;
 uniform float climateSnowStepY;
 uniform float snowLineY;
 uniform float seasonTemperature;
+uniform float vhSeasonRel;
+uniform int vhPlayerRefChunkX;
+uniform int vhPlayerRefChunkZ;
+uniform vec3 vhPlayerRefRem;
+uniform int vhVanillaSeamSync;
 uniform int vhClimateLinear;
 
 vec4 climateCell(int cellX, int cellZ)
@@ -657,6 +662,176 @@ float vhSnapPlane(float v)
 {
     float nearest = floor(v + 0.5);
     return abs(v - nearest) < 0.03125 ? nearest : v;
+}
+
+// Bit-exact integer-lattice shortcut for valuenoise(p) when p == floor(p):
+// d == (0,0,0), so valuenoise reduces to o1.x = fract(perm(perm(perm(p.x)+p.y)+p.z)/41.0).
+// Packs all 3 triangle corners into one vec4 perm chain (3 vec4 perms instead of 12) while
+// executing identical float32 perm() arithmetic even past 700 blocks from playerReferencePos.
+vec3 vhVanillaNoiseInt3(vec3 p0, vec3 p1, vec3 p2)
+{
+    vec4 k1 = perm(vec4(p0.x, p1.x, p2.x, 0.0));
+    vec4 k2 = perm(k1 + vec4(p0.y, p1.y, p2.y, 0.0));
+    vec4 k3 = perm(k2 + vec4(p0.z, p1.z, p2.z, 0.0));
+    return fract(k3.xyz * (1.0 / 41.0));
+}
+
+// Sample the full 128x(16*pages) per-page mipmapped seasonal colour-map atlas using analytic
+// triangle-plane gradients so minification matches vanilla's terrainTexLinear
+// (GL_NEAREST_MIPMAP_LINEAR + GL_LINEAR, ClientPlatformWindows.GenSampler(true)) at grazing
+// seam angles without ever bleeding across page boundaries.
+vec3 seasonSampleGrad(int page, float uNorm, float vNorm, vec2 dUvDx, vec2 dUvDy)
+{
+    float u = clamp(uNorm, 0.01, 0.99);
+    float v = clamp(vNorm, 0.5 / 16.0, 15.5 / 16.0);
+    if (vhClimateLinear == 1)
+    {
+        ivec2 sz = textureSize(seasonColumn, 0);
+        float pageCount = max(float(sz.y / 16), 1.0);
+        vec2 gradScale = vec2(1.0, 1.0 / pageCount);
+        return textureGrad(seasonColumn, vec2(u, (float(page) + v) / pageCount),
+            dUvDx * gradScale, dUvDy * gradScale).rgb;
+    }
+    float tx = clamp(u * 128.0 - 0.5, 0.0, 127.0);
+    float ty = clamp(v * 16.0 - 0.5, 0.0, 15.0);
+    int x0 = int(floor(tx));
+    int y0 = int(floor(ty));
+    int x1 = min(x0 + 1, 127);
+    int y1 = min(y0 + 1, 15);
+    int baseRow = page * 16;
+    vec3 c00 = texelFetch(seasonColumn, ivec2(x0, baseRow + y0), 0).rgb;
+    vec3 c10 = texelFetch(seasonColumn, ivec2(x1, baseRow + y0), 0).rgb;
+    vec3 c01 = texelFetch(seasonColumn, ivec2(x0, baseRow + y1), 0).rgb;
+    vec3 c11 = texelFetch(seasonColumn, ivec2(x1, baseRow + y1), 0).rgb;
+    return mix(mix(c00, c10, tx - float(x0)), mix(c01, c11, tx - float(x0)), ty - float(y0));
+}
+
+// Reconstruct the 3 corners (in vanilla's worldPos - playerReferencePos frame), barycentric
+// weights, and continuous face-UV screen-space derivatives of the 1x1 block face triangle
+// matching TopsoilTesselator / CubeFaceVertices + MeshData.AddQuadIndices (fixed (v0, v2)
+// diagonal per face, no AO diagonal flipping).
+void vhVanillaFaceTriangle(
+    vec3 localPos, vec3 refDelta, int faceAxis, vec3 faceNormal, vec3 dslDx, vec3 dslDy,
+    out vec3 c0, out vec3 c1, out vec3 c2, out vec3 w,
+    out vec2 dUvDx, out vec2 dUvDy, out bool triFlip, out bool cornersInt)
+{
+    bool isX = faceAxis == 2;
+    bool isZ = faceAxis == 3;
+    // Snap the face's constant plane coordinate before flooring so NVIDIA sub-ULP interpolation
+    // below an integer plane (G300/G414) never assigns a flat face to the neighbour block while
+    // preserving half-block slabs and sub-block insets.
+    float px = isX ? vhSnapPlane(localPos.x) : localPos.x;
+    float py = (!isX && !isZ) ? vhSnapPlane(localPos.y) : localPos.y;
+    float pz = isZ ? vhSnapPlane(localPos.z) : localPos.z;
+
+    vec3 base;
+    vec3 tU;
+    vec3 tV;
+    float u;
+    float v;
+    if (!isX && !isZ)
+    {
+        float bx = floor(px);
+        float bz = floor(pz);
+        float fx = clamp(px - bx, 0.0, 1.0);
+        float fz = clamp(pz - bz, 0.0, 1.0);
+        if (faceNormal.y >= 0.0)
+        {
+            // UP (+Y): v0=(0,1,0), v1=(0,1,1), v2=(1,1,1), v3=(1,1,0)
+            base = vec3(bx, py, bz);
+            tU = vec3(1.0, 0.0, 0.0);
+            tV = vec3(0.0, 0.0, 1.0);
+            u = fx;
+            v = fz;
+            dUvDx = vec2(dslDx.x, dslDx.z);
+            dUvDy = vec2(dslDy.x, dslDy.z);
+        }
+        else
+        {
+            // DOWN (-Y): v0=(0,0,1), v1=(0,0,0), v2=(1,0,0), v3=(1,0,1)
+            base = vec3(bx, py, bz + 1.0);
+            tU = vec3(1.0, 0.0, 0.0);
+            tV = vec3(0.0, 0.0, -1.0);
+            u = fx;
+            v = 1.0 - fz;
+            dUvDx = vec2(dslDx.x, -dslDx.z);
+            dUvDy = vec2(dslDy.x, -dslDy.z);
+        }
+    }
+    else if (isX)
+    {
+        float by = floor(py);
+        float bz = floor(pz);
+        float fy = clamp(py - by, 0.0, 1.0);
+        float fz = clamp(pz - bz, 0.0, 1.0);
+        if (faceNormal.x >= 0.0)
+        {
+            // EAST (+X): v0=(1,0,0), v1=(1,1,0), v2=(1,1,1), v3=(1,0,1)
+            base = vec3(px, by, bz);
+            tU = vec3(0.0, 0.0, 1.0);
+            tV = vec3(0.0, 1.0, 0.0);
+            u = fz;
+            v = fy;
+            dUvDx = vec2(dslDx.z, dslDx.y);
+            dUvDy = vec2(dslDy.z, dslDy.y);
+        }
+        else
+        {
+            // WEST (-X): v0=(0,0,1), v1=(0,1,1), v2=(0,1,0), v3=(0,0,0)
+            base = vec3(px, by, bz + 1.0);
+            tU = vec3(0.0, 0.0, -1.0);
+            tV = vec3(0.0, 1.0, 0.0);
+            u = 1.0 - fz;
+            v = fy;
+            dUvDx = vec2(-dslDx.z, dslDx.y);
+            dUvDy = vec2(-dslDy.z, dslDy.y);
+        }
+    }
+    else
+    {
+        float bx = floor(px);
+        float by = floor(py);
+        float fx = clamp(px - bx, 0.0, 1.0);
+        float fy = clamp(py - by, 0.0, 1.0);
+        if (faceNormal.z < 0.0)
+        {
+            // NORTH (-Z): v0=(0,0,0), v1=(0,1,0), v2=(1,1,0), v3=(1,0,0)
+            base = vec3(bx, by, pz);
+            tU = vec3(1.0, 0.0, 0.0);
+            tV = vec3(0.0, 1.0, 0.0);
+            u = fx;
+            v = fy;
+            dUvDx = vec2(dslDx.x, dslDx.y);
+            dUvDy = vec2(dslDy.x, dslDy.y);
+        }
+        else
+        {
+            // SOUTH (+Z): v0=(1,0,1), v1=(1,1,1), v2=(0,1,1), v3=(0,0,1)
+            base = vec3(bx + 1.0, by, pz);
+            tU = vec3(-1.0, 0.0, 0.0);
+            tV = vec3(0.0, 1.0, 0.0);
+            u = 1.0 - fx;
+            v = fy;
+            dUvDx = vec2(-dslDx.x, dslDx.y);
+            dUvDy = vec2(-dslDy.x, dslDy.y);
+        }
+    }
+
+    c0 = refDelta + base;
+    c2 = refDelta + base + tU + tV;
+    triFlip = v >= u;
+    if (triFlip)
+    {
+        c1 = refDelta + base + tV;
+        w = vec3(1.0 - v, v - u, u);
+    }
+    else
+    {
+        c1 = refDelta + base + tU;
+        w = vec3(1.0 - u, u - v, v);
+    }
+    // tU and tV are unit integer vectors, so all 3 corners are exact integers iff c0 is.
+    cornersInt = all(equal(c0, floor(c0)));
 }
 
 vec3 seasonAt(int page, vec3 p, bool leaves)
@@ -674,7 +849,8 @@ vec3 seasonAt(int page, vec3 p, bool leaves)
             : (vhValueNoise(p / 24.0) + vhValueNoise(p / 12.0) - 0.55) * 1.25;
     }
     int row = clamp(int(rowNoise * 16.0), 0, 15);
-    return texelFetch(seasonColumn, ivec2(row, page), 0).rgb;
+    int col = clamp(int(clamp(vhSeasonRel + 1.0 / 40.0, 0.01, 0.99) * 128.0), 0, 127);
+    return texelFetch(seasonColumn, ivec2(col, page * 16 + row), 0).rgb;
 }
 
 vec4 climateColor(int page, float temperature, float rainfall)

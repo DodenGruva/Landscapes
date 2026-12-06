@@ -325,6 +325,11 @@ uniform float climateSnowMinY;
 uniform float climateSnowStepY;
 uniform float snowLineY;
 uniform float seasonTemperature;
+uniform float vhSeasonRel;
+uniform int vhPlayerRefChunkX;
+uniform int vhPlayerRefChunkZ;
+uniform vec3 vhPlayerRefRem;
+uniform int vhVanillaSeamSync;
 
 // The ENGINE'S own value noise is included above unconditionally so vertexwarp.vsh
 // always sees gnoise() after textual include deduplication.
@@ -369,16 +374,21 @@ vec4 climateCell(int cellX, int cellZ)
 // would draw a colour the map does not contain.
 vec3 seasonAt(int page, vec3 p, bool leaves)
 {
+    float uNorm = clamp(vhSeasonRel + 1.0 / 40.0, 0.01, 0.99);
     float rowNoise;
     if (leafSeasonCheapRow != 0)
     {
-        // A row that still varies across space at roughly the leaf noise's own scale, so the
-        // texelFetch below stays as scattered as it really is, for about five instructions
-        // instead of twelve perm() calls. Quantised to four blocks for the same reason: a
-        // per-vertex hash would scatter the fetch MORE than the real thing and understate what
-        // baking could win, which is the safe direction for this measurement to err in.
         vec3 cell = floor(p * 0.25);
         rowNoise = fract(dot(cell, vec3(0.1031, 0.0973, 0.1249)) * 13.0);
+    }
+    else if (vhVanillaSeamSync == 1)
+    {
+        float nHalf = valuenoise(p / 2.0);
+        float b = valuenoise(p) + nHalf;
+        uNorm = clamp(vhSeasonRel + b / 40.0, 0.01, 0.99);
+        rowNoise = leaves
+            ? (valuenoise(p / 6.0) + nHalf - 0.55) * 1.25
+            : (valuenoise(p / 24.0) + valuenoise(p / 12.0) - 0.55) * 1.25;
     }
     else
     {
@@ -387,10 +397,19 @@ vec3 seasonAt(int page, vec3 p, bool leaves)
             : (valuenoise(p / 24.0) + valuenoise(p / 12.0) - 0.55) * 1.25;
     }
 
-    // Nearest, not interpolated: a row is a choice, and blending two of them would draw a
-    // colour the map does not contain.
-    int row = clamp(int(rowNoise * 16.0), 0, 15);
-    return texelFetch(seasonColumn, ivec2(row, page), 0).rgb;
+    float vNorm = clamp(rowNoise, 0.5 / 16.0, 15.5 / 16.0);
+    float tx = clamp(uNorm * 128.0 - 0.5, 0.0, 127.0);
+    float ty = clamp(vNorm * 16.0 - 0.5, 0.0, 15.0);
+    int x0 = int(floor(tx));
+    int y0 = int(floor(ty));
+    int x1 = min(x0 + 1, 127);
+    int y1 = min(y0 + 1, 15);
+    int baseRow = page * 16;
+    vec3 c00 = texelFetch(seasonColumn, ivec2(x0, baseRow + y0), 0).rgb;
+    vec3 c10 = texelFetch(seasonColumn, ivec2(x1, baseRow + y0), 0).rgb;
+    vec3 c01 = texelFetch(seasonColumn, ivec2(x0, baseRow + y1), 0).rgb;
+    vec3 c11 = texelFetch(seasonColumn, ivec2(x1, baseRow + y1), 0).rgb;
+    return mix(mix(c00, c10, tx - float(x0)), mix(c01, c11, tx - float(x0)), ty - float(y0));
 }
 
 // One climate map page, bilinear. The engine's CPU path truncates to a whole texel; this

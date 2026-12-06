@@ -153,23 +153,16 @@
     vec4 vhPageRow = tintPages[vhSlot];
     int vhMaterialFlags = int(vhPageRow.b * 255.0 + 0.5);
     bool vhFrostUnmapped = (vhMaterialFlags & 4) != 0;
+    bool vhIsLeaves = (vhMaterialFlags & 1) != 0;
+    bool vhWantFrost = false;
+    float vhHereTemp = 1.0;
     if ((vhMaterialFlags & 2) != 0 && vhHaveClimate)
     {
         float vhFrostAdjusted = clamp(
             vhClimateSample.r * 255.0 - (yLevel - climateSeaLevel) / 1.5,
             0.0, 255.0) / 255.0;
-        float vhHereTemp = vhFrostAdjusted + seasonTemperature;
-        if (vhHereTemp < 0.333)
-        {
-            // Past L0 the 1-block and 2-block frost noises are sub-pixel; use their mean 0.75.
-            // At L0 the fine octave uses 1-block linear LUT interpolation so its variance and
-            // mean (0.749) match vanilla's per-vertex interpolated frost across each block face.
-            float vhFrostNoise = columnBlocks > 1.5
-                ? 0.75
-                : (vhValueNoise(terrainPos / 2.0) + vhValueNoiseLinear(terrainPos)) * 1.25 - 0.5;
-            vhFrostAlpha = max(0.0, vhFrostNoise);
-            vhFrostBlend = vhFrostAlpha * clamp((0.333 - vhHereTemp) * 15.0, 0.0, 1.0);
-        }
+        vhHereTemp = vhFrostAdjusted + seasonTemperature;
+        vhWantFrost = vhHereTemp < 0.333;
     }
 
     int vhTintPage = 255;
@@ -178,47 +171,185 @@
     {
         vhTintPage = int(vhPageRow.r * 255.0 + 0.5);
     }
+    int vhSeasonPage = 255;
+    float vhSeasonAmount = 0.0;
+    float vhAdjusted = 0.0;
+    float vhRainfall = 0.0;
+    float vhSeasonWeight = 0.0;
+    vec4 vhSeasonRow = vec4(0.0);
     if (vhTintPage < 255)
     {
         vec2 vhClimate = vhClimateSample.rg * 255.0;
         float vhSeaDist = yLevel - climateSeaLevel;
-        float vhAdjusted = clamp(vhClimate.x - vhSeaDist / 1.5, 0.0, 255.0);
+        vhAdjusted = clamp(vhClimate.x - vhSeaDist / 1.5, 0.0, 255.0);
         int vhRainY = int(floor(vhSnapPlane(yLevel)));
-        float vhRainfall = clamp(
+        vhRainfall = clamp(
             vhClimate.y
             + float((vhRainY - climateRainSeaLevel) / 2)
             + 5.0 * float(clamp(8 + climateRainSeaLevel - vhRainY, 0, 8)), 0.0, 255.0);
         float vhWeightTemp = vhAdjusted + max(0.0, vhSeaDist * 1.5);
-        float vhSeasonWeight = clamp(
+        vhSeasonWeight = clamp(
             0.5 - cos(vhWeightTemp / 42.0) / 2.3
             + max(0.0, 128.0 - vhWeightTemp) / 512.0
             - max(0.0, vhWeightTemp - 130.0) / 200.0, 0.0, 1.0);
-
-        vec4 vhSeasonRow = texelFetch(slotTable, ivec2(vhSlot, 0), 0);
-        vec3 vhSeason = vhSeasonRow.rgb;
-        int vhSeasonPage = int(vhPageRow.g * 255.0 + 0.5);
+        vhSeasonRow = texelFetch(slotTable, ivec2(vhSlot, 0), 0);
+        vhSeasonPage = int(vhPageRow.g * 255.0 + 0.5);
         float vhCoarse = clamp((columnBlocks - 1.0)
             / max(leafSeasonFadeBlocks - 1.0, 1.0), 0.0, 1.0);
-        float vhSeasonAmount = leafSeasonVariation * (1.0 - vhCoarse);
+        vhSeasonAmount = leafSeasonVariation * (1.0 - vhCoarse);
+    }
+
+    bool vhUseVanillaFrost = false;
+    bool vhUseVanillaSeason = false;
+    float vhVanillaFrostAlpha = 0.0;
+    vec3 vhSyncedSeason = vec3(0.0);
+
+#ifndef VH_NO_SEAM
+    // Compute continuous sectionLocal derivatives outside dynamic branches so 2x2 helper lanes
+    // never diverge when driving textureGrad on the mipmapped seasonal atlas.
+    vec3 vhDslDx = dFdx(sectionLocal);
+    vec3 vhDslDy = dFdy(sectionLocal);
+    // Restrict exact 3-corner vanilla noise to the inner seam band (vhInSeamBand at L0, which
+    // includes the first cache-owned cell even under .dlband width 8, inner 0): outer L0
+    // (VH_NO_SEAM) compiles this block out completely (zero outer ALU cost and zero float32
+    // terrainPos ULP drift).
+    vhUseVanillaFrost = vhInSeamBand && vhVanillaSeamSync == 1
+        && columnBlocks <= 1.5 && vhWantFrost;
+    vhUseVanillaSeason = vhInSeamBand && vhVanillaSeamSync == 1
+        && columnBlocks <= 1.5 && vhSeasonPage < 255 && vhSeasonAmount > 0.0
+        && vhSeasonWeight * vhSeasonRow.a > 0.0 && leafSeasonCheapRow == 0;
+
+    if (vhUseVanillaFrost || vhUseVanillaSeason)
+    {
+        // Shared L0 vanilla coordinate frame: worldBlockPos - playerReferencePos.
+        // Subtracting integer 32-block chunk origins first keeps float32 exact at 512k+
+        // coordinates and preserves fractional playerReferencePos after a 20,000-block rebase.
+        vec3 vhRefDelta = vec3(
+            float((maskSectionOriginX - vhPlayerRefChunkX) * 32) - vhPlayerRefRem.x,
+            -vhPlayerRefRem.y,
+            float((maskSectionOriginZ - vhPlayerRefChunkZ) * 32) - vhPlayerRefRem.z);
+        if (vhFaceAxis >= 1 && vhFaceAxis <= 3)
+        {
+            vec3 vhC0, vhC1, vhC2, vhTriW;
+            vec2 vhDUvDx, vhDUvDy;
+            bool vhTriFlip, vhCornersInt;
+            vhVanillaFaceTriangle(sectionLocal, vhRefDelta, vhFaceAxis, normal,
+                vhDslDx, vhDslDy, vhC0, vhC1, vhC2, vhTriW,
+                vhDUvDx, vhDUvDy, vhTriFlip, vhCornersInt);
+            // Share valuenoise(corner / 2.0) across frost coarse octave, seasonal b/40 column
+            // jitter, and leaf row noise so it is evaluated once per triangle corner.
+            vec3 vhHalfN = vec3(
+                valuenoise(vhC0 / 2.0),
+                valuenoise(vhC1 / 2.0),
+                valuenoise(vhC2 / 2.0));
+            if (vhUseVanillaFrost)
+            {
+                vec3 vhFineFrost = vhCornersInt
+                    ? vhVanillaNoiseInt3(vhC0 * 2.0, vhC1 * 2.0, vhC2 * 2.0)
+                    : vec3(valuenoise(vhC0 * 2.0), valuenoise(vhC1 * 2.0), valuenoise(vhC2 * 2.0));
+                vec3 vhFrost3 = (vhHalfN + vhFineFrost) * 1.25 - 0.5;
+                // Vanilla interpolates signed frostAlpha across the triangle, then tests > 0 per fragment.
+                vhVanillaFrostAlpha = max(0.0, dot(vhTriW, vhFrost3));
+            }
+            if (vhUseVanillaSeason)
+            {
+                vec3 vhOneN = vhCornersInt
+                    ? vhVanillaNoiseInt3(vhC0, vhC1, vhC2)
+                    : vec3(valuenoise(vhC0), valuenoise(vhC1), valuenoise(vhC2));
+                vec3 vhU3 = clamp(vec3(vhSeasonRel) + (vhOneN + vhHalfN) / 40.0, 0.01, 0.99);
+                vec3 vhV3 = vhIsLeaves
+                    ? clamp((vec3(
+                        valuenoise(vhC0 / 6.0),
+                        valuenoise(vhC1 / 6.0),
+                        valuenoise(vhC2 / 6.0)) + vhHalfN - 0.55) * 1.25,
+                        0.5 / 16.0, 15.5 / 16.0)
+                    : clamp((vec3(
+                        valuenoise(vhC0 / 24.0) + valuenoise(vhC0 / 12.0),
+                        valuenoise(vhC1 / 24.0) + valuenoise(vhC1 / 12.0),
+                        valuenoise(vhC2 / 24.0) + valuenoise(vhC2 / 12.0)) - 0.55) * 1.25,
+                        0.5 / 16.0, 15.5 / 16.0);
+                // Analytic triangle-plane gradients drive hardware mip selection without kinking
+                // at block edges or triangle diagonals (matches vanilla's vertex-interpolated UV).
+                float vhDuDu = vhTriFlip ? (vhU3.z - vhU3.y) : (vhU3.y - vhU3.x);
+                float vhDuDv = vhTriFlip ? (vhU3.y - vhU3.x) : (vhU3.z - vhU3.y);
+                float vhDvDu = vhTriFlip ? (vhV3.z - vhV3.y) : (vhV3.y - vhV3.x);
+                float vhDvDv = vhTriFlip ? (vhV3.y - vhV3.x) : (vhV3.z - vhV3.y);
+                vec2 vhSeasonGradX = vec2(vhDuDu * vhDUvDx.x + vhDuDv * vhDUvDx.y,
+                                          vhDvDu * vhDUvDx.x + vhDvDv * vhDUvDx.y);
+                vec2 vhSeasonGradY = vec2(vhDuDu * vhDUvDy.x + vhDuDv * vhDUvDy.y,
+                                          vhDvDu * vhDUvDy.x + vhDvDv * vhDUvDy.y);
+                vhSyncedSeason = seasonSampleGrad(vhSeasonPage,
+                    dot(vhTriW, vhU3), dot(vhTriW, vhV3), vhSeasonGradX, vhSeasonGradY);
+            }
+        }
+        else
+        {
+            // Crossed plants, leaf clusters, and twigs (vhFaceAxis >= 4): single-point evaluation
+            // in vanilla's reference frame keeps dense forests fast while sharing valuenoise(vp/2).
+            vec3 vhVp = vhRefDelta + vec3(sectionLocal.x, vhSnapPlane(sectionLocal.y), sectionLocal.z);
+            float vhHalf1 = valuenoise(vhVp / 2.0);
+            if (vhUseVanillaFrost)
+                vhVanillaFrostAlpha = max(0.0, (vhHalf1 + valuenoise(vhVp * 2.0)) * 1.25 - 0.5);
+            if (vhUseVanillaSeason)
+            {
+                float vhB1 = valuenoise(vhVp) + vhHalf1;
+                float vhSeasonU = clamp(vhSeasonRel + vhB1 / 40.0, 0.01, 0.99);
+                float vhSeasonV = clamp(((vhIsLeaves
+                    ? valuenoise(vhVp / 6.0) + vhHalf1
+                    : valuenoise(vhVp / 24.0) + valuenoise(vhVp / 12.0)) - 0.55) * 1.25,
+                    0.5 / 16.0, 15.5 / 16.0);
+                vhSyncedSeason = seasonSampleGrad(vhSeasonPage, vhSeasonU, vhSeasonV,
+                    vec2(0.0), vec2(0.0));
+            }
+        }
+    }
+#endif
+
+    if (vhWantFrost)
+    {
+        if (vhUseVanillaFrost)
+        {
+            // Pure vanilla frost throughout the seam band (including the first cache-owned cell at
+            // bandWeight < 1.0): blending two uncorrelated speckle patterns across bandWeight steps
+            // leaks old noise at the seam and washes out contrast into concentric rings.
+            vhFrostAlpha = vhVanillaFrostAlpha;
+        }
+        else
+        {
+            // Past L0 the 1-block and 2-block frost noises are sub-pixel; use vanilla's real
+            // fract(k/41) triangle-interpolated mean (0.7189). Outside the inner seam band (or
+            // when vanilla seam sync is off), L0 uses the fast 3D LUT path.
+            float vhFarFrostNoise = columnBlocks > 1.5
+                ? 0.7189
+                : (vhValueNoise(terrainPos / 2.0) + vhValueNoiseLinear(terrainPos)) * 1.25 - 0.5;
+            vhFrostAlpha = max(0.0, vhFarFrostNoise);
+        }
+        vhFrostBlend = vhFrostAlpha * clamp((0.333 - vhHereTemp) * 15.0, 0.0, 1.0);
+    }
+
+    if (vhTintPage < 255)
+    {
+        vec3 vhSeason = vhSeasonRow.rgb;
         if (vhSeasonPage < 255 && vhSeasonAmount > 0.0)
         {
-            bool vhIsLeaves = (vhMaterialFlags & 1) != 0;
-            // Snap each face's constant plane coordinate before flooring so NVIDIA's sub-ULP
-            // interpolation below whole-block planes (G300) cannot flip discrete seasonal rows
-            // pixel-by-pixel across flat grass tops or walls. Walls use round() because float32
-            // ULP at 512k+ world coordinates exceeds 1/32 block; horizontal faces keep 1/32 slack
-            // so half-block slabs and quarter-block mats stay in their own block.
-            bool vhSnapX = vhFaceAxis == 2;
-            bool vhSnapZ = vhFaceAxis == 3;
+            if (vhUseVanillaSeason)
+            {
+                vhSeason = mix(vhSeason, vhSyncedSeason, vhSeasonAmount);
+            }
+            else
+            {
+                bool vhSnapX = vhFaceAxis == 2;
+                bool vhSnapZ = vhFaceAxis == 3;
 #ifdef VH_PURE_SOLID
-            vhSnapX = abs(normal.x) > 0.5;
-            vhSnapZ = abs(normal.z) > 0.5;
+                vhSnapX = abs(normal.x) > 0.5;
+                vhSnapZ = abs(normal.z) > 0.5;
 #endif
-            vec3 vhSeasonPos = floor(vec3(
-                vhSnapX ? floor(terrainPos.x + 0.5) : terrainPos.x,
-                vhSnapPlane(terrainPos.y),
-                vhSnapZ ? floor(terrainPos.z + 0.5) : terrainPos.z));
-            vhSeason = mix(vhSeason, seasonAt(vhSeasonPage, vhSeasonPos, vhIsLeaves), vhSeasonAmount);
+                vec3 vhSeasonPos = floor(vec3(
+                    vhSnapX ? floor(terrainPos.x + 0.5) : terrainPos.x,
+                    vhSnapPlane(terrainPos.y),
+                    vhSnapZ ? floor(terrainPos.z + 0.5) : terrainPos.z));
+                vhSeason = mix(vhSeason, seasonAt(vhSeasonPage, vhSeasonPos, vhIsLeaves), vhSeasonAmount);
+            }
         }
 
         vec4 vhClimateTint = climateColor(vhTintPage, vhAdjusted, vhRainfall);
