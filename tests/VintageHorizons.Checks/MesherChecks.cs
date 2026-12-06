@@ -506,6 +506,25 @@ public static class MesherChecks
             snowyTop * LodPackedQuadFormat.WordsPerQuad + 2] >> 24);
         c.Eq((byte)(LodMesher.LegacyTextureBase + 5), alpha,
             "the packed top face carries observed snow while preserving its tint slot");
+
+        MeshJob expandedJob = Fixtures.Job(snowy);
+        expandedJob.OpaqueOutput = LodGpuGeometryRetention.Expanded;
+        MeshResult expandedSnow = LodMesher.BuildMesh(expandedJob);
+        c.True(expandedSnow.VertexCount > 0 && expandedSnow.Rgba != null,
+            "expanded comparison snow mesh emits vertices");
+        byte[] expandedRgba = expandedSnow.Rgba ?? Array.Empty<byte>();
+        bool foundBakedSnow = false;
+        for (int v = 0; v < expandedSnow.VertexCount && v * 4 + 3 < expandedRgba.Length; v++)
+        {
+            int o = v * 4;
+            if (expandedRgba[o] == 237 && expandedRgba[o + 1] == 243 && expandedRgba[o + 2] == 247)
+            {
+                foundBakedSnow = true;
+                c.Eq((byte)LodTintRegistry.SlotNone, expandedRgba[o + 3],
+                    "expanded baked snow clears its tint slot so it is never tinted or frosted");
+            }
+        }
+        c.True(foundBakedSnow, "expanded snow mesh contains baked snow top vertices");
     }
 
     static void WaterIsASeparatePass(Check c)

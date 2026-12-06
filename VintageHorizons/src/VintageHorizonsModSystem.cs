@@ -1797,7 +1797,7 @@ public partial class VintageHorizonsModSystem : ModSystem
     int TintSlotOf(Block block)
     {
         if (LodBlockPolicy.IsFruitFoliage(block)) return FruitFoliageLook(block, null).TintSlot;
-        if (LodBlockPolicy.IsFruitWood(block)) return LodTintRegistry.SlotNone;
+        if (LodBlockPolicy.IsFruitWood(block)) return tints.UnmappedSlotFor(block);
         if (LodBlockPolicy.HasNoLookOfItsOwn(block)) return LodTintRegistry.SlotNone;
         block = AppearanceOf(block);
         if (!TryTopSoilColor(block, out _, out _) && TryModelPartColor(block, out ModelPartColor parts))
@@ -1815,7 +1815,7 @@ public partial class VintageHorizonsModSystem : ModSystem
     /// <summary>The Fruit Tree Colors switch as it stands; off, every variant reads as the block's look.</summary>
     bool fruitTreeColors = true;
 
-    readonly Dictionary<string, (byte TintSlot, int Color, ushort TextureSlot)> fruitLooks = new();
+    readonly Dictionary<(int BlockId, string Key), (byte TintSlot, int Color, ushort TextureSlot)> fruitLooks = new();
 
     readonly Dictionary<(int BlockId, string Key), (byte TintSlot, int Color, ushort TextureSlot)> fruitWoodLooks = new();
 
@@ -1836,46 +1836,66 @@ public partial class VintageHorizonsModSystem : ModSystem
         return look;
     }
 
-    (byte TintSlot, int Color, ushort TextureSlot) ReadFruitWoodLook(Block wood, string key)
+    /// <summary>
+    /// Resolve one fruit tree branch/trunk's bark colour (species bark, or dead-tree bark for a
+    /// dead tree, or all-species mean when unknown). Shared by the render cache and read-only
+    /// `.dltint` diagnostics; <paramref name="loadAtlas"/> is false for diagnostics so no atlas
+    /// tile or texture slot is loaded or allocated.
+    /// </summary>
+    bool ResolveFruitBark(Block wood, string key, bool loadAtlas,
+        out int color, out TextureAtlasPosition? sheet)
     {
-        byte untinted = (byte)LodTintRegistry.SlotNone;
+        sheet = null;
         var foliage = FruitFoliageFor(wood);
         var props = foliage?.foliageProps;
-        (byte, int, ushort) Unknown() =>
-            (untinted, FruitBarkMeanColor(foliage), (ushort)LodBlockTextureRegistry.NoSlot);
-
         if (key.Length == 0 || props == null
             || !LodFruitTrees.TryParse(key, out string treeType, out var state)
             || !props.TryGetValue(treeType, out var species))
         {
-            return Unknown();
+            color = FruitBarkMeanColor(foliage);
+            return false;
         }
 
         // A dead tree wears the game's aged bark on every face (vanilla redirects bark and trunk
         // to "deadtree"); a picture that cannot be read or placed keeps its species' own.
-        TextureAtlasPosition? sheet = null;
         (float R, float G, float B)? bark = null;
         if (state == Vintagestory.GameContent.EnumFoliageState.Dead
             && wood.Textures != null && wood.Textures.TryGetValue("deadtree", out CompositeTexture? dead)
-            && dead?.Base != null && dead.Baked != null)
+            && dead?.Base != null)
         {
             bark = AssetTextureMean(dead.Base);
-            ITextureAtlasAPI atlas = capi.BlockTextureAtlas;
-            int subId = dead.Baked.TextureSubId;
-            if (bark != null && subId >= 0 && subId < atlas.Positions.Length
-                && !ReferenceEquals(atlas.Positions[subId], atlas.UnknownTexturePosition))
+            if (loadAtlas && bark != null && dead.Baked != null)
             {
-                sheet = atlas.Positions[subId];
+                ITextureAtlasAPI atlas = capi.BlockTextureAtlas;
+                int subId = dead.Baked.TextureSubId;
+                if (subId >= 0 && subId < atlas.Positions.Length
+                    && !ReferenceEquals(atlas.Positions[subId], atlas.UnknownTexturePosition))
+                {
+                    sheet = atlas.Positions[subId];
+                }
             }
         }
         if (bark == null)
         {
             bark = FoliageTextureMean(species, "bark");
-            sheet = bark == null ? null : species.GetOrLoadTexture(capi, "bark");
+            if (loadAtlas && bark != null) sheet = species.GetOrLoadTexture(capi, "bark");
         }
-        if (bark is not { } b) return Unknown();
+        if (bark is not { } b)
+        {
+            color = FruitBarkMeanColor(foliage);
+            return false;
+        }
 
-        int color = PackMean(new TextureMean(b.R, b.G, b.B, 1f));
+        color = PackMean(new TextureMean(b.R, b.G, b.B, 1f));
+        return true;
+    }
+
+    (byte TintSlot, int Color, ushort TextureSlot) ReadFruitWoodLook(Block wood, string key)
+    {
+        byte untinted = (byte)tints.UnmappedSlotFor(wood);
+        if (!ResolveFruitBark(wood, key, loadAtlas: true, out int color, out TextureAtlasPosition? sheet))
+            return (untinted, color, (ushort)LodBlockTextureRegistry.NoSlot);
+
         int slot = sheet == null ? LodBlockTextureRegistry.NoSlot : blockTextures.SlotForVariant(
             wood, key, color, new LodBlockTextureRegistry.BlockTexture(sheet, null, color, color));
         // Whether the bark could be shown is decided by the atlas page it landed on, which only
@@ -1950,7 +1970,7 @@ public partial class VintageHorizonsModSystem : ModSystem
     (byte TintSlot, int Color, ushort TextureSlot) FruitTwigLook(Block foliage)
     {
         if (fruitTwigLooks.TryGetValue(foliage.BlockId, out var known)) return known;
-        byte untinted = (byte)LodTintRegistry.SlotNone;
+        byte untinted = (byte)tints.UnmappedSlotFor(foliage);
         TextureMean? mean = AssetTexture(FruitTwigPicture);
         int color = mean is { } m ? PackMean(new TextureMean(m.R, m.G, m.B, 1f)) : LodFruitTrees.FallbackBarkColor;
         TextureAtlasPosition? sheet = mean == null ? null : capi.BlockTextureAtlas[FruitTwigPicture];
@@ -1992,7 +2012,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         if (LodFruitTwigs.IsTwigs(variant)) return FruitTwigLook(block);
 
         string key = fruitTreeColors && variant != null ? variant : "";
-        if (fruitLooks.TryGetValue(key, out var known)) return known;
+        if (fruitLooks.TryGetValue((foliage.BlockId, key), out var known)) return known;
 
         string treeType = foliage.foliageProps.Keys.First();
         Vintagestory.GameContent.EnumFoliageState state = Vintagestory.GameContent.EnumFoliageState.Plain;
@@ -2004,8 +2024,66 @@ public partial class VintageHorizonsModSystem : ModSystem
         }
 
         var look = ReadFruitLook(foliage, treeType, foliage.foliageProps[treeType], key, state);
-        fruitLooks[key] = look;
+        fruitLooks[(foliage.BlockId, key)] = look;
         return look;
+    }
+
+    /// <summary>
+    /// Pure fruit foliage colour/share/tint-source composition shared by <see cref="ReadFruitLook"/>
+    /// and read-only <see cref="TryPeekFruitFoliageLook"/> so diagnostics and rendering cannot drift.
+    /// </summary>
+    bool ComposeFruitFoliageLook(
+        Vintagestory.GameContent.BlockFruitTreeFoliage foliage, string treeType,
+        Vintagestory.GameContent.DynFoliageProperties props,
+        Vintagestory.GameContent.EnumFoliageState state,
+        out int color, out LodUntintedShare share, out Block? tintFrom,
+        out (float R, float G, float B) leaf, out (float R, float G, float B) blossom,
+        out bool useBlossomSheet)
+    {
+        const string LeafSheet = "largeleaves-plain";
+        const string BlossomSheet = "largeblossom";
+
+        (float R, float G, float B) Mean(string name, (float R, float G, float B) otherwise) =>
+            FoliageTextureMean(props, name) ?? otherwise;
+
+        leaf = Mean(LeafSheet, (159f, 159f, 159f));
+        TextureMean? bloom = FoliageTexture(props, BlossomSheet);
+        blossom = bloom is { } bm ? (bm.R, bm.G, bm.B) : leaf;
+        bool flowering = state == Vintagestory.GameContent.EnumFoliageState.Flowering;
+        bool evergreen = flowering && FruitEvergreen(foliage, treeType);
+        useBlossomSheet = flowering && !evergreen && bloom != null;
+        var parts = LodFruitTrees.PartsOf(state, leaf,
+            blossom, Mean(state == Vintagestory.GameContent.EnumFoliageState.Ripe
+                ? "fruit-ripe" : "fruit-fruiting", leaf), Mean("bark", leaf),
+            evergreen ? bloom?.Coverage ?? 0f : null).ToList();
+
+        bool isLeaves = foliage.BlockMaterial == EnumBlockMaterial.Leaves;
+        float r, g, b;
+        bool tinted;
+        if (LodModelParts.TryCompose(parts, out r, out g, out b, out share))
+        {
+            tintFrom = BlockWithColorMaps(props.ClimateColorMap, props.SeasonColorMap,
+                    foliage.Frostable, isLeaves)
+                ?? BlockWithColorMaps("climatePlantTint", "seasonalFoliage",
+                    foliage.Frostable, isLeaves)
+                ?? FallbackTintBlock(foliage.Frostable, isLeaves);
+            tinted = true;
+        }
+        else
+        {
+            // Nothing on the tree takes a tint: a plain weighted mean of what is on it.
+            // Deciduous flowering crowns still carry vanilla's frostable flag on the block.
+            tintFrom = null;
+            share = LodUntintedShare.None;
+            float weight = parts.Sum(part => part.Weight);
+            r = parts.Sum(part => part.R * part.Weight) / weight;
+            g = parts.Sum(part => part.G * part.Weight) / weight;
+            b = parts.Sum(part => part.B * part.Weight) / weight;
+            tinted = false;
+        }
+
+        color = PackMean(new TextureMean(r, g, b, 1f));
+        return tinted;
     }
 
     /// <summary>
@@ -2023,41 +2101,16 @@ public partial class VintageHorizonsModSystem : ModSystem
         const string LeafSheet = "largeleaves-plain";
         const string BlossomSheet = "largeblossom";
 
-        (float R, float G, float B) Mean(string name, (float R, float G, float B) otherwise) =>
-            FoliageTextureMean(props, name) ?? otherwise;
+        bool tinted = ComposeFruitFoliageLook(foliage, treeType, props, state,
+            out int color, out LodUntintedShare share, out Block? tintFrom,
+            out var leaf, out var blossom, out bool useBlossomSheet);
+        byte tintSlot = tinted
+            ? (byte)tints.SlotFor(tintFrom, share)
+            : (byte)tints.UnmappedSlotFor(foliage);
 
-        (float R, float G, float B) leaf = Mean(LeafSheet, (159f, 159f, 159f));
-        TextureMean? bloom = FoliageTexture(props, BlossomSheet);
-        (float R, float G, float B) blossom = bloom is { } bm ? (bm.R, bm.G, bm.B) : leaf;
-        bool flowering = state == Vintagestory.GameContent.EnumFoliageState.Flowering;
-        bool evergreen = flowering && FruitEvergreen(foliage, treeType);
-        var parts = LodFruitTrees.PartsOf(state, leaf,
-            blossom, Mean(state == Vintagestory.GameContent.EnumFoliageState.Ripe
-                ? "fruit-ripe" : "fruit-fruiting", leaf), Mean("bark", leaf),
-            evergreen ? bloom?.Coverage ?? 0f : null).ToList();
-
-        byte tintSlot = (byte)LodTintRegistry.SlotNone;
-        float r, g, b;
-        if (LodModelParts.TryCompose(parts, out r, out g, out b, out LodUntintedShare share))
-        {
-            Block? tintFrom = BlockWithColorMaps(props.ClimateColorMap, props.SeasonColorMap)
-                ?? BlockWithColorMaps("climatePlantTint", "seasonalFoliage")
-                ?? tints.PlantTintFallback;
-            tintSlot = (byte)tints.SlotFor(tintFrom, share);
-        }
-        else
-        {
-            // Nothing on the tree takes a tint: a plain weighted mean of what is on it.
-            float weight = parts.Sum(part => part.Weight);
-            r = parts.Sum(part => part.R * part.Weight) / weight;
-            g = parts.Sum(part => part.G * part.Weight) / weight;
-            b = parts.Sum(part => part.B * part.Weight) / weight;
-        }
-
-        int color = PackMean(new TextureMean(r, g, b, 1f));
         TextureAtlasPosition? sheet = null;
         (float R, float G, float B) sheetMean = leaf;
-        if (flowering && !evergreen && bloom != null)
+        if (useBlossomSheet)
         {
             sheet = props.GetOrLoadTexture(capi, BlossomSheet);
             sheetMean = blossom;
@@ -2071,6 +2124,61 @@ public partial class VintageHorizonsModSystem : ModSystem
         int slot = sheet == null ? LodBlockTextureRegistry.NoSlot : blockTextures.SlotForVariant(
             foliage, key, color, new LodBlockTextureRegistry.BlockTexture(sheet, null, mean, mean));
         return (tintSlot, color, (ushort)slot);
+    }
+
+    /// <summary>
+    /// Read-only fruit foliage lookup for diagnostics (`.dltint`): resolves the colour, share,
+    /// tint slot, and representative map block for an aimed or plain crown without mutating
+    /// `fruitLooks`, `blockTextures`, or `LodTintRegistry.SlotCount`.
+    /// </summary>
+    bool TryPeekFruitFoliageLook(Block block, string? variant,
+        out int slot, out LodUntintedShare share, out int color, out Block describeBlock, out string note)
+    {
+        slot = LodTintRegistry.SlotNone;
+        share = LodUntintedShare.None;
+        color = LodFruitTrees.FallbackBarkColor;
+        describeBlock = block;
+        note = " (fruit tree foliage)";
+        if (block is not Vintagestory.GameContent.BlockFruitTreeFoliage foliage
+            || foliage.foliageProps.Count == 0)
+            return false;
+
+        if (LodFruitTwigs.IsTwigs(variant))
+        {
+            slot = tints.UnmappedSlotFor(block);
+            color = fruitTwigLooks.TryGetValue(block.BlockId, out var tw)
+                ? tw.Color
+                : AssetTexture(FruitTwigPicture) is { } m
+                    ? PackMean(new TextureMean(m.R, m.G, m.B, 1f))
+                    : LodFruitTrees.FallbackBarkColor;
+            note = $" (fruit tree twigs '{variant}', unmapped)";
+            return true;
+        }
+
+        string key = fruitTreeColors && variant != null ? variant : "";
+        string treeType = foliage.foliageProps.Keys.First();
+        var state = Vintagestory.GameContent.EnumFoliageState.Plain;
+        if (key.Length > 0 && LodFruitTrees.TryParse(key, out string named, out var namedState)
+            && foliage.foliageProps.ContainsKey(named))
+        {
+            treeType = named;
+            state = namedState;
+        }
+
+        bool tinted = ComposeFruitFoliageLook(foliage, treeType, foliage.foliageProps[treeType], state,
+            out color, out share, out Block? tintFrom, out _, out _, out _);
+        if (tinted)
+        {
+            slot = tints.PeekSlot(tintFrom, share);
+            if (tintFrom != null) describeBlock = tintFrom;
+            note = $" (fruit foliage {treeType}/{state}, tinted with {describeBlock.Code}'s maps)";
+        }
+        else
+        {
+            slot = tints.UnmappedSlotFor(foliage);
+            note = $" (fruit foliage {treeType}/{state}, unmapped)";
+        }
+        return true;
     }
 
     readonly Dictionary<int, Block> appearanceByBlockId = new();
@@ -2976,7 +3084,7 @@ public partial class VintageHorizonsModSystem : ModSystem
     readonly record struct ModelPartColor(int Composite, LodUntintedShare Share, Block TintFrom);
 
     readonly Dictionary<int, ModelPartColor?> modelPartColors = new();
-    readonly Dictionary<(string? Climate, string? Season), Block?> blocksByColorMaps = new();
+    readonly Dictionary<(string? Climate, string? Season, bool Frostable, bool IsLeaves), Block?> blocksByColorMaps = new();
 
     /// <summary>Whether this block tints some model parts and not others; cached per block id.</summary>
     bool TryModelPartColor(Block block, out ModelPartColor result)
@@ -3014,9 +3122,10 @@ public partial class VintageHorizonsModSystem : ModSystem
 
             // The maps that tint most of the block. Cattails use one pair for every leaf.
             (string? climate, string? season) = tintedWeight.MaxBy(pair => pair.Value).Key;
-            Block? tintFrom = BlockWithColorMaps(climate, season)
-                ?? BlockWithColorMaps(climate, null)
-                ?? tints.PlantTintFallback;
+            bool isLeaves = block.BlockMaterial == EnumBlockMaterial.Leaves;
+            Block? tintFrom = BlockWithColorMaps(climate, season, block.Frostable, isLeaves)
+                ?? BlockWithColorMaps(climate, null, block.Frostable, isLeaves)
+                ?? FallbackTintBlock(block.Frostable, isLeaves);
             if (tintFrom == null) return null;
 
             return new ModelPartColor(PackMean(new TextureMean(r, g, b, 1f)), share, tintFrom);
@@ -3206,33 +3315,48 @@ public partial class VintageHorizonsModSystem : ModSystem
     }
 
     /// <summary>
-    /// A block whose own colour maps are exactly these, so a slot can read its live colour from
-    /// them. Cached; null where no block in the game names that pair.
+    /// A block whose own colour maps, frostability, and leaf-material flag match the request,
+    /// so a slot reads its live colour and shader flags accurately. Cached; falls back to a
+    /// synthetic carrier when no world block matches all four properties.
     /// </summary>
-    Block? BlockWithColorMaps(string? climate, string? season)
+    Block? BlockWithColorMaps(string? climate, string? season, bool frostable, bool isLeaves)
     {
-        if (blocksByColorMaps.TryGetValue((climate, season), out Block? cached)) return cached;
+        var key = (climate, season, frostable, isLeaves);
+        if (blocksByColorMaps.TryGetValue(key, out Block? cached)) return cached;
         Block? found = null;
         foreach (Block candidate in capi.World.Blocks)
         {
             if (candidate?.Code == null) continue;
             if (candidate.ClimateColorMap != climate || candidate.SeasonColorMap != season) continue;
+            if (candidate.Frostable != frostable) continue;
+            if ((candidate.BlockMaterial == EnumBlockMaterial.Leaves) != isLeaves) continue;
             if ((climate != null && candidate.ClimateColorMapResolved == null)
                 || (season != null && candidate.SeasonColorMapResolved == null)) continue;
             found = candidate;
             break;
         }
-        found ??= ColorMapCarrier(climate, season);
-        blocksByColorMaps[(climate, season)] = found;
+        found ??= ColorMapCarrier(climate, season, frostable, isLeaves);
+        blocksByColorMaps[key] = found;
         return found;
     }
 
+    Block? FallbackTintBlock(bool frostable, bool isLeaves)
+    {
+        Block? fallback = tints.PlantTintFallback;
+        if (fallback == null) return null;
+        if (fallback.Frostable == frostable
+            && (fallback.BlockMaterial == EnumBlockMaterial.Leaves) == isLeaves)
+            return fallback;
+        return BlockWithColorMaps(fallback.ClimateColorMap, fallback.SeasonColorMap, frostable, isLeaves)
+            ?? fallback;
+    }
+
     /// <summary>
-    /// A block in name only, to carry a pair of maps to the tint table, which reads them from a
-    /// block. A small fern's season is named only inside its model, so no block in the game has
-    /// that pair, and the tint fell back to one with no season at all.
+    /// A block in name only, to carry a pair of maps and material flags to the tint table,
+    /// which reads them from a block. Small ferns and olive fruit trees name maps no single
+    /// world block carries with the same frostable and leaves flags.
     /// </summary>
-    Block? ColorMapCarrier(string? climate, string? season)
+    Block? ColorMapCarrier(string? climate, string? season, bool frostable, bool isLeaves)
     {
         if (capi.World is not ClientMain game) return null;
         ColorMap? climateMap = null, seasonMap = null;
@@ -3240,11 +3364,14 @@ public partial class VintageHorizonsModSystem : ModSystem
         if (season != null && !game.ColorMaps.TryGetValue(season, out seasonMap)) return null;
         return new Block
         {
-            Code = new AssetLocation("dodenslandscapes", $"tint-{climate}-{season}"),
+            Code = new AssetLocation("dodenslandscapes",
+                $"tint-{climate}-{season}-{(frostable ? "f" : "n")}-{(isLeaves ? "l" : "p")}"),
             ClimateColorMap = climate,
             SeasonColorMap = season,
             ClimateColorMapResolved = climateMap,
             SeasonColorMapResolved = seasonMap,
+            Frostable = frostable,
+            BlockMaterial = isLeaves ? EnumBlockMaterial.Leaves : EnumBlockMaterial.Plant,
         };
     }
 
@@ -5135,29 +5262,62 @@ public partial class VintageHorizonsModSystem : ModSystem
                 if (block == null || block.BlockId <= 0)
                     return TextCommandResult.Error("[Landscapes] no block there to describe.");
 
-                bool topSoil = TryTopSoilColor(block, out int composite, out LodUntintedShare share);
-                ModelPartColor partColor = default;
-                bool modelParts = !topSoil && TryModelPartColor(AppearanceOf(block), out partColor);
-                if (modelParts) share = partColor.Share;
-                int slot = modelParts
-                    ? tints.PeekSlot(partColor.TintFrom, share)
-                    : tints.PeekSlot(block, topSoil ? share : LodUntintedShare.None);
-                int stored = StableColorOf(block);
-                (float sr, float sg, float sb) = LodBlockTextureRegistry.Channels(stored);
-
-                var lines = new List<string>
+                bool aimed = args.Parsers[0].IsMissing;
+                bool fruitWood = LodBlockPolicy.IsFruitWood(block);
+                bool fruitFoliage = !fruitWood && LodBlockPolicy.IsFruitFoliage(block);
+                int composite = 0;
+                LodUntintedShare share = LodUntintedShare.None;
+                int slot;
+                int stored;
+                Block describeBlock = block;
+                string colorNote;
+                if (fruitWood)
                 {
-                    $"stored colour R{(int)(sr * 255)} G{(int)(sg * 255)} B{(int)(sb * 255)}"
-                    + (topSoil
+                    string? woodVariant = aimed
+                        ? LodFruitTrees.VariantOf(capi.World.BlockAccessor.GetBlockEntity(at))
+                        : null;
+                    string woodKey = fruitTreeColors && woodVariant != null
+                        ? LodFruitTrees.LookKey(woodVariant)
+                        : "";
+                    slot = tints.UnmappedSlotFor(block);
+                    if (fruitWoodLooks.TryGetValue((block.BlockId, woodKey), out var cachedWood))
+                        stored = cachedWood.Color;
+                    else
+                        ResolveFruitBark(block, woodKey, loadAtlas: false, out stored, out _);
+                    colorNote = woodKey.Length > 0
+                        ? $" (fruit tree wood '{woodKey}', unmapped)"
+                        : " (fruit tree wood, unmapped)";
+                }
+                else if (fruitFoliage && TryPeekFruitFoliageLook(block,
+                    aimed ? LodFruitTrees.VariantOf(capi.World.BlockAccessor.GetBlockEntity(at)) : null,
+                    out slot, out share, out stored, out describeBlock, out colorNote))
+                {
+                }
+                else
+                {
+                    bool topSoil = TryTopSoilColor(block, out composite, out share);
+                    ModelPartColor partColor = default;
+                    bool modelParts = !topSoil && TryModelPartColor(AppearanceOf(block), out partColor);
+                    if (modelParts) share = partColor.Share;
+                    slot = modelParts
+                        ? tints.PeekSlot(partColor.TintFrom, share)
+                        : tints.PeekSlot(block, topSoil ? share : LodUntintedShare.None);
+                    stored = StableColorOf(block);
+                    colorNote = topSoil
                         ? $" (grass-over-soil composite {composite & 0xFF},{(composite >> 8) & 0xFF},"
                           + $"{(composite >> 16) & 0xFF})"
                         : modelParts
                             ? $" (its model's tinted and untinted parts, tinted with {partColor.TintFrom.Code}'s maps)"
-                            : " (no grass overlay)"),
+                            : " (no grass overlay)";
+                }
+                (float sr, float sg, float sb) = LodBlockTextureRegistry.Channels(stored);
+
+                var lines = new List<string>
+                {
+                    $"stored colour R{(int)(sr * 255)} G{(int)(sg * 255)} B{(int)(sb * 255)}{colorNote}",
                 };
                 lines.AddRange(tints.Describe(
-                    capi.World, block, slot, topSoil || modelParts ? share : LodUntintedShare.None,
-                    at.X, at.Y, at.Z));
+                    capi.World, describeBlock, slot, share, at.X, at.Y, at.Z));
                 if (renderer != null)
                     lines.AddRange(renderer.DescribeClimateTint(at.X, at.Y, at.Z, slot));
 

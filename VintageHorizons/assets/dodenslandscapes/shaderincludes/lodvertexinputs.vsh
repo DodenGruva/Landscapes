@@ -413,7 +413,7 @@ vec4 climateColor(int page, float temperature, float rainfall)
 out vec3 tint;
 out float tintAlpha;
 out float snowLineAtVertex;
-out float frostAtVertex;
+out vec2 frostAtVertex;
 #else
 // Keep wave uniforms declared for shared ApplyFrameUniforms uploads on packed terrain.
 uniform float vhOceanity;

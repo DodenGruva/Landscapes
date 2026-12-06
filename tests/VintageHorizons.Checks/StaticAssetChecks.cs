@@ -355,14 +355,19 @@ public static class StaticAssetChecks
             "and bit zero of blue remains the leaves flag");
         c.True(vertex.Contains("bool frostable = (materialFlags & 2) != 0;",
                 StringComparison.Ordinal)
+            && vertex.Contains("bool unmappedFrost = (materialFlags & 4) != 0;",
+                StringComparison.Ordinal)
             && vertex.Contains("float hereTemp = frostAdjusted + seasonTemperature;",
                 StringComparison.Ordinal)
             && vertex.Contains("valuenoise(terrainPos / 2.0)", StringComparison.Ordinal)
             && vertex.Contains("valuenoise(terrainPos * 2.0)", StringComparison.Ordinal),
-            "blue bit one drives frost from local climate and the live seasonal temperature");
-        c.True(fragment.Contains("frostedTint = mix(tint, vec3(1.0)",
+            "blue bits one and two drive mapped and unmapped frost from local climate and seasonal temperature");
+        c.True(fragment.Contains("frostedTint = mix(vhSurfaceTint, vec3(1.0)",
+                StringComparison.Ordinal)
+            && !fragment.Contains("frostedTint / max(tint, vec3(0.02))", StringComparison.Ordinal)
+            && fragment.Contains("vec3 vhFrostColor = min(vec3(vhLuma + vhFrostAlpha * 0.2), vec3(1.0));",
                 StringComparison.Ordinal),
-            "frost overlays the live tint instead of replacing the seasonal system");
+            "mapped frost overlays the tint before albedo multiplication without dividing by tint, and unmapped frost uses vanilla luminance frost");
 
         // The noise, against the engine's own file rather than a copy of it kept here.
         string enginePath = Path.Combine(GameAssemblies.GamePath, "assets", "game",

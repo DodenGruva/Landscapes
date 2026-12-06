@@ -2677,7 +2677,7 @@ public static class LodMesher
         if (alpha >= SnowBase)
         {
             color = SnowColor;
-            alpha -= SnowBase;
+            alpha = LodTintRegistry.SlotNone;
             textureSlot = 0;
         }
         // The retired expanded stream has no room for the water's darkening beside a slot, so a

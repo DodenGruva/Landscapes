@@ -809,7 +809,7 @@ public static class PlantDetailChecks
             "and with no bark to average there is no answer");
 
         string look = Source("VintageHorizonsModSystem.cs");
-        c.True(look.Contains("if (flowering && !evergreen && bloom != null)", StringComparison.Ordinal)
+        c.True(look.Contains("flowering && !evergreen && bloom != null", StringComparison.Ordinal)
                 && look.Contains("sheet = props.GetOrLoadTexture(capi, BlossomSheet);", StringComparison.Ordinal)
                 && look.Contains("evergreen ? bloom?.Coverage ?? 0f : null", StringComparison.Ordinal),
             "a deciduous tree in bloom is cut from its blossom picture, and an evergreen's bloom is a share of its leaves");
@@ -820,7 +820,7 @@ public static class PlantDetailChecks
 
         string trees = Source("Lod", "LodFruitTrees.cs");
         c.True(trees.Contains("entity is not BlockEntityFruitTreePart part", StringComparison.Ordinal)
-                && trees.Contains("variant = WoodVariantOf(part.TreeType, part.FoliageState, WoodAxisOf(part.PartType, part.GrowthDir));",
+                && trees.Contains("WoodVariantOf(part.TreeType, part.FoliageState, WoodAxisOf(part.PartType, part.GrowthDir))",
                     StringComparison.Ordinal),
             "capture records a species on the wood as well as the leaves, and the axis the game draws it along");
     }
@@ -976,11 +976,11 @@ public static class PlantDetailChecks
                     StringComparison.Ordinal)
                 && mod.Contains("VariantLook = FruitTreeLook,", StringComparison.Ordinal)
                 && mod.Contains("LodBlockPolicy.IsFruitWood(block) ? FruitWoodLook(block, variant)", StringComparison.Ordinal)
-                && mod.Contains("if (LodBlockPolicy.IsFruitWood(block)) return LodTintRegistry.SlotNone;",
+                && mod.Contains("if (LodBlockPolicy.IsFruitWood(block)) return tints.UnmappedSlotFor(block);",
                     StringComparison.Ordinal)
                 && mod.Contains("LodBlockPolicy.IsFruitFoliage(block) || LodBlockPolicy.IsFruitWood(block)",
                     StringComparison.Ordinal),
-            "a fruit tree's wood takes its species' bark, or every bark's mean, and no plant tint, wherever a colour is asked for");
+            "a fruit tree's wood takes its species' bark, or every bark's mean, and unmapped frost without a colour map");
 
         // Fruit tree looks hold texture slots; leaving a world clears the registry that gave them
         // out, so the looks must go with it (Sol, review of 0.5.4-dev.34).
@@ -1019,9 +1019,22 @@ public static class PlantDetailChecks
                 $"cave culling's copy of a section keeps {field.Name}");
         }
 
-        c.True(mod.Contains("found ??= ColorMapCarrier(climate, season);", StringComparison.Ordinal)
+        c.True(mod.Contains("found ??= ColorMapCarrier(climate, season, frostable, isLeaves);", StringComparison.Ordinal)
+                && mod.Contains("Frostable = frostable,", StringComparison.Ordinal)
+                && mod.Contains("BlockMaterial = isLeaves ? EnumBlockMaterial.Leaves : EnumBlockMaterial.Plant,", StringComparison.Ordinal)
                 && mod.Contains("if (block.Textures == null) return null;", StringComparison.Ordinal),
-            "a season named only inside a model reaches the tint table, so small ferns turn as the game's do");
+            "a season named only inside a model or fruit species reaches the tint table with its frostable and leaves flags intact");
+        c.True(mod.Contains("Dictionary<(int BlockId, string Key), (byte TintSlot, int Color, ushort TextureSlot)> fruitLooks", StringComparison.Ordinal)
+                && mod.Contains("Dictionary<(string? Climate, string? Season, bool Frostable, bool IsLeaves), Block?> blocksByColorMaps", StringComparison.Ordinal)
+                && mod.Contains("byte untinted = (byte)tints.UnmappedSlotFor(wood);", StringComparison.Ordinal)
+                && mod.Contains("byte untinted = (byte)tints.UnmappedSlotFor(foliage);", StringComparison.Ordinal)
+                && mod.Contains("(byte)tints.UnmappedSlotFor(foliage)", StringComparison.Ordinal)
+                && mod.Contains("ComposeFruitFoliageLook(", StringComparison.Ordinal)
+                && mod.Contains("ResolveFruitBark(block, woodKey, loadAtlas: false, out stored, out _);", StringComparison.Ordinal)
+                && mod.Contains("TryPeekFruitFoliageLook(block,", StringComparison.Ordinal)
+                && !mod.Substring(mod.IndexOf("bool TryPeekFruitFoliageLook(", StringComparison.Ordinal), 1500)
+                    .Contains("tints.SlotFor(", StringComparison.Ordinal),
+            "fruit tree wood, twigs, deciduous blossoms, synthetic carriers, and read-only .dltint share bark/foliage resolution and preserve frostability and leaves flags without allocating slots");
         c.True(mod.Contains("TryMushroomCapColor(block, out int capColor)", StringComparison.Ordinal),
             "a mushroom takes the colour of its cap");
         c.Eq("cap", LodBlockPolicy.MushroomCapTexture(new[] { "cap", "stipe", "pores" }), "a model may name it");

@@ -173,8 +173,24 @@ public static class LodModelParts
 
 public class LodTintRegistry
 {
-    /// <summary>Slot 0 is the identity tint, used by everything with no colour map.</summary>
+    /// <summary>Slot 0 is the identity tint, used by unfrostable blocks with no colour map.</summary>
     public const int SlotNone = 0;
+
+    /// <summary>
+    /// Slot 1 is reserved for frostable blocks with no colour map (crops, fruit wood/twigs,
+    /// deciduous blossoms, mushrooms, bamboo). It keeps white fallback colour and NoPage,
+    /// while setting the frostable and unmapped-frost flags so the shader applies vanilla's
+    /// unmapped luminance frost in cold weather without climate-map sampling.
+    /// </summary>
+    public const int SlotFrostableUnmapped = 1;
+
+    /// <summary>First dynamic slot available for live climate/season map combinations.</summary>
+    public const int FirstDynamicSlot = 2;
+
+    /// <summary>Page-row blue channel flag bits read by the terrain shaders.</summary>
+    public const int FlagLeaves = 1;
+    public const int FlagFrostable = 2;
+    public const int FlagUnmappedFrost = 4;
 
     /// <summary>
     /// Kept small on purpose: the alpha byte carries the slot, and the shader holds one
@@ -189,10 +205,11 @@ public class LodTintRegistry
     // and the compiler said so, flagging the branch as unreachable. The real check reads
     // the shader files: see StaticAssetChecks in the fast tier of scripts/check.sh.
 
-    // Frostable is part of the identity. Two blocks may use the same colour maps and
-    // untinted share while only one asks vanilla's shader for winter frost; letting them
-    // share would make the representative's answer leak onto the other material.
-    readonly Dictionary<(string?, string?, int, bool), int> slotByMaps = new();
+    // Frostable and seasonal leaf-noise scale are part of the identity. Two blocks may use
+    // the same colour maps and untinted share while only one asks vanilla's shader for winter
+    // frost or leaf-scale seasonal row noise; letting them share would make the representative's
+    // flags leak onto the other material.
+    readonly Dictionary<(string?, string?, int, bool, bool), int> slotByMaps = new();
     readonly List<Block?> representative = new();
 
     /// <summary>Per slot, the share of the colour the tint must leave alone. See LodUntintedShare.</summary>
@@ -272,11 +289,11 @@ public class LodTintRegistry
     float pendingSeaLevel;
 
     // Slots are appended, never reordered, so one exclusive upper bound is the complete
-    // readiness set. Slot 0 is the identity tint and is valid from construction. A later
-    // palette load can append a climate/season slot after the current table was published;
-    // that slot must not be used by a first-visible mesh until the next incremental sample
-    // has atomically published it.
-    int readySlotCount = 1;
+    // readiness set. Slots 0 (identity) and 1 (frostable unmapped) are static and valid from
+    // construction. A later palette load can append a climate/season slot after the current
+    // table was published; that slot must not be used by a first-visible mesh until the next
+    // incremental sample has atomically published it.
+    int readySlotCount = FirstDynamicSlot;
 
     /// <summary>Bumped by Refresh; lets the renderer skip re-uploading unchanged tints.</summary>
     public int Version { get; private set; }
@@ -308,9 +325,15 @@ public class LodTintRegistry
 
     public LodTintRegistry()
     {
-        representative.Add(null);              // slot 0: no tint
+        representative.Add(null);              // slot 0: identity tint, no frost
         untintedShare.Add(LodUntintedShare.None);
-        slotByMaps[(null, null, 0, false)] = SlotNone;
+        slotByMaps[(null, null, 0, false, false)] = SlotNone;
+
+        representative.Add(null);              // slot 1: reserved unmapped frost (resolved via UnmappedSlotFor)
+        untintedShare.Add(LodUntintedShare.None);
+        slotFrostable[SlotFrostableUnmapped] = true;
+        slotUnmappedFrost[SlotFrostableUnmapped] = true;
+
         // Identity until the first refresh publishes: an unsampled slot must not tint at all.
         // The fallback colour has to start white for the same reason. BuildSlotTable runs over
         // every slot, so a slot registered but not yet sampled would otherwise publish whatever
@@ -321,8 +344,9 @@ public class LodTintRegistry
         for (int slot = 0; slot < MaxSlots; slot++)
         {
             slotTable[SlotTableTexel(slot, FallbackRow)] = unchecked((int)0xFFFFFFFF);
+            int flags = slot == SlotFrostableUnmapped ? (FlagFrostable | FlagUnmappedFrost) : 0;
             slotTable[SlotTableTexel(slot, PageRow)] = unchecked((int)0xFF000000)
-                | (LodClimateMapPages.NoPage << 16) | (LodSeasonMapPages.NoPage << 8);
+                | (LodClimateMapPages.NoPage << 16) | (LodSeasonMapPages.NoPage << 8) | flags;
         }
 
         // The uniform mirrors have to carry the seed too, for the same reason the seed exists.
@@ -343,22 +367,38 @@ public class LodTintRegistry
     public Block? PlantTintFallback;
 
     /// <summary>
-    /// Whether a plant naming no colour map borrows that tint. A crop does not: its art is full
-    /// colour and the game draws it untinted, so green on top turned rye orange and fennel
-    /// nearly black (owner screenshots, 2026-10-31). Nor does a mushroom, for the same reason: a
-    /// white puffball came out orange (owner screenshots, 2026-11-01).
+    /// Whether a plant naming no colour map borrows that tint. Full-colour plants whose models
+    /// name no colour maps (crops, dead crops, mushrooms, mapless saplings like wild bamboo
+    /// shoots, croton, and rafflesia) draw their own art with unmapped frost instead.
     /// </summary>
     bool TakesPlantFallback(Block block) => block.BlockMaterial == EnumBlockMaterial.Plant
         && PlantTintFallback != null && block is not Vintagestory.GameContent.BlockCrop
-        && block is not Vintagestory.GameContent.BlockMushroom;
+        && block is not Vintagestory.GameContent.BlockDeadCrop
+        && block is not Vintagestory.GameContent.BlockMushroom
+        && block is not Vintagestory.GameContent.BlockSapling
+        && !IsFullColorPlant(block);
+
+    static bool IsFullColorPlant(Block block) =>
+        block.Code?.Path is string path
+        && (path.StartsWith("flower-croton-", StringComparison.Ordinal)
+            || path.StartsWith("flower-rafflesia-", StringComparison.Ordinal));
+
+    /// <summary>
+    /// Reserved slot for a block whose rendered faces carry no colour map (such as fruit tree
+    /// wood, twigs, deciduous blossoms, crops, bamboo, or mushrooms): <see cref="SlotFrostableUnmapped"/>
+    /// when the block opts into vanilla frost, otherwise <see cref="SlotNone"/>.
+    /// </summary>
+    public int UnmappedSlotFor(Block? block) =>
+        block?.Frostable == true ? SlotFrostableUnmapped : SlotNone;
 
     /// <summary>
     /// Slot for this block, registering a new one if this (map pair, untinted share,
-    /// frostable state) is unseen. The share is part of the key because two blocks on the
-    /// same colour maps can still need different amounts of it - full, sparse and very
-    /// sparse grass coverage share `climatePlantTint`/`seasonalGrass` and show quite
-    /// different amounts of bare dirt through it. Frostability is equally material:
-    /// vanilla applies its cold-weather overlay only to blocks that opt in.
+    /// frostable state, seasonal leaf scale) is unseen. The share is part of the key because
+    /// two blocks on the same colour maps can still need different amounts of it - full,
+    /// sparse and very sparse grass coverage share `climatePlantTint`/`seasonalGrass` and show
+    /// quite different amounts of bare dirt through it. Frostability and leaf-noise scale are
+    /// equally material: vanilla applies its cold-weather overlay only to blocks that opt in,
+    /// and runs seasonal row noise at a finer scale on leaves than on plants or soil.
     /// </summary>
     public int SlotFor(Block? block, LodUntintedShare share)
     {
@@ -371,10 +411,11 @@ public class LodTintRegistry
         {
             return TakesPlantFallback(block)
                 ? SlotFor(PlantTintFallback!, LodUntintedShare.None)
-                : SlotNone;
+                : UnmappedSlotFor(block);
         }
 
-        var key = (climate, season, share.Key, block.Frostable);
+        bool isLeaves = season != null && block.BlockMaterial == EnumBlockMaterial.Leaves;
+        var key = (climate, season, share.Key, block.Frostable, isLeaves);
         if (slotByMaps.TryGetValue(key, out int slot)) return slot;
 
         // Out of slots: hand this block the registered slot on the SAME colour maps whose share
@@ -383,7 +424,7 @@ public class LodTintRegistry
         // Untinted was the old answer and it is worse than a near neighbour by a wide margin -
         // a share is at most 0.7 and a missing tint is the whole colour.
         if (representative.Count >= MaxSlots)
-            return NearestSlot(climate, season, share, block.Frostable);
+            return NearestSlot(climate, season, share, block.Frostable, isLeaves);
 
         slot = representative.Count;
         representative.Add(block);
@@ -408,10 +449,11 @@ public class LodTintRegistry
         {
             return TakesPlantFallback(block)
                 ? PeekSlot(PlantTintFallback!, LodUntintedShare.None)
-                : SlotNone;
+                : UnmappedSlotFor(block);
         }
 
-        if (slotByMaps.TryGetValue((climate, season, share.Key, block.Frostable), out int slot))
+        bool isLeaves = season != null && block.BlockMaterial == EnumBlockMaterial.Leaves;
+        if (slotByMaps.TryGetValue((climate, season, share.Key, block.Frostable, isLeaves), out int slot))
             return slot;
 
         // Only once the table is full does a block draw from a neighbour's slot, so only then
@@ -419,7 +461,7 @@ public class LodTintRegistry
         // this block does not use and SlotFor would not give it - a diagnostic that agrees with
         // itself and not with the renderer is worse than one that says "not registered".
         return representative.Count >= MaxSlots
-            ? NearestSlot(climate, season, share, block.Frostable)
+            ? NearestSlot(climate, season, share, block.Frostable, isLeaves)
             : SlotNone;
     }
 
@@ -428,31 +470,39 @@ public class LodTintRegistry
     /// <see cref="SlotNone"/> when none is registered at all. Only reached once every slot is
     /// spoken for, which the base game does not do on its own.
     /// </summary>
-    int NearestSlot(string? climate, string? season, LodUntintedShare share, bool frostable)
+    int NearestSlot(string? climate, string? season, LodUntintedShare share, bool frostable, bool isLeaves)
     {
-        int best = SlotNone;
-        int bestDistance = int.MaxValue;
+        int bestExact = SlotNone;
+        int bestExactDistance = int.MaxValue;
+        int bestFrost = SlotNone;
+        int bestFrostDistance = int.MaxValue;
         int bestAny = SlotNone;
         int bestAnyDistance = int.MaxValue;
-        foreach (((string? c, string? s, int _, bool frost), int slot) in slotByMaps)
+        foreach (((string? c, string? s, int _, bool frost, bool leaves), int slot) in slotByMaps)
         {
             if (c != climate || s != season) continue;
-            if (slot <= SlotNone || slot >= untintedShare.Count) continue;
+            if (slot < FirstDynamicSlot || slot >= untintedShare.Count) continue;
             int distance = share.DistanceTo(untintedShare[slot]);
             if (distance < bestAnyDistance)
             {
                 bestAnyDistance = distance;
                 bestAny = slot;
             }
-            if (frost == frostable && distance < bestDistance)
+            if (frost == frostable && distance < bestFrostDistance)
             {
-                bestDistance = distance;
-                best = slot;
+                bestFrostDistance = distance;
+                bestFrost = slot;
+            }
+            if (frost == frostable && leaves == isLeaves && distance < bestExactDistance)
+            {
+                bestExactDistance = distance;
+                bestExact = slot;
             }
         }
         // At the hard 64-slot ceiling preserving the colour map is still better than
-        // becoming untinted. Prefer matching frost identity, then degrade only overflow.
-        return best != SlotNone ? best : bestAny;
+        // becoming untinted. Prefer matching both frost and leaf flags, then frost alone.
+        if (bestExact != SlotNone) return bestExact;
+        return bestFrost != SlotNone ? bestFrost : bestAny;
     }
 
     /// <summary>
@@ -493,7 +543,7 @@ public class LodTintRegistry
     /// </summary>
     public void RefreshUnit(IClientWorldAccessor world, int x, int z, int slot)
     {
-        if (slot <= SlotNone || slot >= representative.Count) return;
+        if (slot < FirstDynamicSlot || slot >= representative.Count) return;
         Block? block = representative[slot];
         if (block == null) return;
         if (!slotReferenceTaken[slot]) SampleReference(world, block, x, z, slot);
@@ -524,6 +574,7 @@ public class LodTintRegistry
     readonly int[] slotSeasonPage = new int[MaxSlots];
     readonly bool[] slotIsLeaves = new bool[MaxSlots];
     readonly bool[] slotFrostable = new bool[MaxSlots];
+    readonly bool[] slotUnmappedFrost = new bool[MaxSlots];
 
     /// <summary>
     /// Record the page each slot's climate map landed on. A slot with no paged map keeps
@@ -550,6 +601,15 @@ public class LodTintRegistry
         ArgumentNullException.ThrowIfNull(seasons);
         for (int slot = 0; slot < MaxSlots; slot++)
         {
+            if (slot == SlotFrostableUnmapped)
+            {
+                slotPage[slot] = LodClimateMapPages.NoPage;
+                slotSeasonPage[slot] = LodSeasonMapPages.NoPage;
+                slotIsLeaves[slot] = false;
+                slotFrostable[slot] = true;
+                slotUnmappedFrost[slot] = true;
+                continue;
+            }
             Block? block = slot < representative.Count ? representative[slot] : null;
             slotPage[slot] = block != null && pages.TryPageOf(block.ClimateColorMapResolved,
                 out int page) ? page : LodClimateMapPages.NoPage;
@@ -559,6 +619,7 @@ public class LodTintRegistry
             slotIsLeaves[slot] = block != null
                 && block.BlockMaterial == EnumBlockMaterial.Leaves;
             slotFrostable[slot] = block?.Frostable == true;
+            slotUnmappedFrost[slot] = false;
         }
     }
 
@@ -577,7 +638,7 @@ public class LodTintRegistry
             int seasonAt = slot * 3;
             int fallbackAt = slot * 4;
 
-            bool hasSeason = slot > SlotNone && slot < representative.Count
+            bool hasSeason = slot >= FirstDynamicSlot && slot < representative.Count
                 && slotCorrectable[slot];
             int seasonR = hasSeason ? Byte(sampledSeason[seasonAt + 0]) : 0;
             int seasonG = hasSeason ? Byte(sampledSeason[seasonAt + 1]) : 0;
@@ -592,7 +653,7 @@ public class LodTintRegistry
 
             // A slot the shader cannot finish is marked here rather than left to be inferred
             // from a colour, so the fallback is one explicit value in one place.
-            bool usable = slot > SlotNone
+            bool usable = slot >= FirstDynamicSlot
                 && slotPage[slot] != LodClimateMapPages.NoPage
                 && (hasSeason || NoSeasonMap(slot));
             int page = usable ? slotPage[slot] : LodClimateMapPages.NoPage;
@@ -602,14 +663,16 @@ public class LodTintRegistry
             // usable and actually blends a season: without both, there is no row to pick.
             int seasonPage = usable && hasSeason
                 ? slotSeasonPage[slot] : LodSeasonMapPages.NoPage;
-            int flags = (slotIsLeaves[slot] ? 1 : 0) | (slotFrostable[slot] ? 2 : 0);
+            int flags = (slotIsLeaves[slot] ? FlagLeaves : 0)
+                | (slotFrostable[slot] ? FlagFrostable : 0)
+                | (slotUnmappedFrost[slot] ? FlagUnmappedFrost : 0);
             slotTable[SlotTableTexel(slot, PageRow)] = unchecked((int)0xFF000000)
                 | (page << 16) | (seasonPage << 8) | flags;
 
             // What a slot draws when the shader cannot finish it: the engine's own blended
-            // answer, diluted by the same share, flat in height. Slot 0 is the identity tint and
-            // has no sampled colour, so it stays white.
-            if (slot == SlotNone || slot >= representative.Count) continue;
+            // answer, diluted by the same share, flat in height. Slots 0 and 1 are reserved
+            // identity slots with no sampled colour, so they stay white.
+            if (slot < FirstDynamicSlot || slot >= representative.Count) continue;
             slotTable[SlotTableTexel(slot, FallbackRow)] =
                 (Byte(sampledFallback[fallbackAt + 3]) << 24)
                 | (Byte(255f * LodTopSoil.Dilute(
@@ -750,7 +813,7 @@ public class LodTintRegistry
         for (int i = 0; i < section.Palette.Count; i++)
         {
             int slot = section.Palette[i].TintSlot;
-            if (slot > SlotNone && slot < MaxSlots && slot >= readySlotCount) return false;
+            if (slot >= FirstDynamicSlot && slot < MaxSlots && slot >= readySlotCount) return false;
         }
         return true;
     }
@@ -767,7 +830,7 @@ public class LodTintRegistry
     /// A new world must not briefly inherit the previous world's climate table. Existing
     /// slots stay registered, but tinted meshes wait until this world publishes them.
     /// </summary>
-    public void InvalidateReadiness() => readySlotCount = 1;
+    public void InvalidateReadiness() => readySlotCount = FirstDynamicSlot;
 
     /// <summary>
     /// Positions each tint is averaged over, on a lattice of this many blocks. A seasonal
@@ -911,7 +974,13 @@ public class LodTintRegistry
         IClientWorldAccessor world, Block block, int slot, LodUntintedShare blockShare,
         int x, int y, int z)
     {
-        if (slot <= SlotNone || slot >= representative.Count)
+        if (slot == SlotFrostableUnmapped)
+        {
+            yield return $"{block.Code} at {x},{y},{z} | slot {slot} (frostable unmapped): "
+                + "no colour map; drawn with its stored colour plus vanilla cold-weather luminance frost.";
+            yield break;
+        }
+        if (slot < FirstDynamicSlot || slot >= representative.Count)
         {
             yield return $"{block.Code} has no live tint slot: it is drawn with its stored colour "
                 + "exactly as captured. Nothing here applies to it.";

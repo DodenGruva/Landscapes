@@ -3164,7 +3164,7 @@ public partial class LodTerrainRenderer : IRenderer
             if (!normalRefreshDue && !snowObservationRefreshDue) return;
 
             seasonalRefreshActive = true;
-            seasonalRefreshSlot = 1;   // skip slot 0, the identity tint
+            seasonalRefreshSlot = LodTintRegistry.FirstDynamicSlot;   // skip static slots 0 and 1
             seasonalRefreshX = (int)camPos.X;
             seasonalRefreshZ = (int)camPos.Z;
             seasonalRefreshTotalDays = capi.World.Calendar.TotalDays;
@@ -7935,6 +7935,12 @@ public partial class LodTerrainRenderer : IRenderer
     internal List<string> DescribeClimateTint(int x, int y, int z, int slot)
     {
         var lines = new List<string>();
+        if (slot == LodTintRegistry.SlotFrostableUnmapped)
+        {
+            lines.Add("D field: unmapped frostable slot (no colour map; cold-weather frost reads the climate field, "
+                + $"field {(climateField.Active ? "live" : "NOT LIVE")})");
+            return lines;
+        }
         if (slot <= LodTintRegistry.SlotNone || slot >= LodTintRegistry.MaxSlots)
         {
             lines.Add("D field: slot has no tint, so the field path does not apply");

@@ -24,7 +24,7 @@ in float edgeFade;
 in vec3 tint;
 in float tintAlpha;
 in float snowLineAtVertex;
-in float frostAtVertex;
+in vec2 frostAtVertex;
 #endif
 in vec3 terrainPos;
 #ifndef VH_NO_SEAM

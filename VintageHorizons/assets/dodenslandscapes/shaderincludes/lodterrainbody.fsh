@@ -405,12 +405,14 @@ void main()
         }
     }
 #endif
-    if (!translucent && band != 3 && frostAtVertex > 0.0) {
-        // Vanilla frosts the colour-map tint, then lets the block texture continue to
-        // provide its detail. Applying the ratio preserves that same separation here:
-        // seasonal leaf/grass colour remains live underneath a white winter overlay.
-        vec3 frostedTint = mix(tint, vec3(1.0), clamp(frostAtVertex, 0.0, 1.0));
-        albedo *= frostedTint / max(tint, vec3(0.02));
+    if (!translucent && band != 1 && band != 3 && vhFrostUnmapped && vhFrostBlend > 0.0) {
+        // Vanilla's unmapped frost path (colormap.fsh): frostable blocks without a colour
+        // map (crops, fruit wood/twigs/deciduous blossoms, bamboo, mushrooms) blend toward
+        // neutral luminance plus 0.2 * frostAlpha in cold weather.
+        float vhFrostMix = clamp(vhFrostBlend, 0.0, 1.0);
+        float vhLuma = (albedo.r + albedo.g + albedo.b) / 3.0;
+        vec3 vhFrostColor = min(vec3(vhLuma + vhFrostAlpha * 0.2), vec3(1.0));
+        albedo = mix(albedo, vhFrostColor, vhFrostMix);
     }
     if (!translucent) {
         float upness = clamp(normal.y, 0.0, 1.0);

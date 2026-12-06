@@ -172,6 +172,25 @@ public static class LodFruitTrees
     /// to the thread that owns the chunk. A dormant tree the game has not set up yet has no species
     /// and is left out, so it keeps the block's own look. Null when the column has none.
     /// </summary>
+    /// <summary>The variant string for one fruit tree block entity, or null if not a fruit tree part.</summary>
+    public static string? VariantOf(BlockEntity? entity)
+    {
+        if (entity is not BlockEntityFruitTreePart part || string.IsNullOrEmpty(part.TreeType))
+            return null;
+        if (part is BlockEntityFruitTreeFoliage)
+        {
+            // A dead crown's twigs name no species, so no season leafs them out again.
+            return part.FoliageState == EnumFoliageState.Dead
+                ? LodFruitTwigs.VariantOf(part.GrowthDir)
+                : ShowsNoCrown(part.FoliageState)
+                    ? LodFruitTwigs.VariantOf(part.GrowthDir, part.TreeType)
+                    : VariantOf(part.TreeType, part.FoliageState);
+        }
+        if (part is BlockEntityFruitTreeBranch)
+            return WoodVariantOf(part.TreeType, part.FoliageState, WoodAxisOf(part.PartType, part.GrowthDir));
+        return null;
+    }
+
     public static Dictionary<int, (int BlockId, string? Variant)>? Collect(
         IWorldChunk?[] chunks, int chunkX, int chunkZ)
     {
@@ -189,22 +208,8 @@ public static class LodFruitTrees
             foreach (BlockEntity entity in entities.Values)
             {
                 if (entity is not BlockEntityFruitTreePart part || part.Pos == null) continue;
-                if (string.IsNullOrEmpty(part.TreeType)) continue;
-                string? variant;
-                if (part is BlockEntityFruitTreeFoliage)
-                {
-                    // A dead crown's twigs name no species, so no season leafs them out again.
-                    variant = part.FoliageState == EnumFoliageState.Dead
-                        ? LodFruitTwigs.VariantOf(part.GrowthDir)
-                        : ShowsNoCrown(part.FoliageState)
-                            ? LodFruitTwigs.VariantOf(part.GrowthDir, part.TreeType)
-                            : VariantOf(part.TreeType, part.FoliageState);
-                }
-                else if (part is BlockEntityFruitTreeBranch)
-                {
-                    variant = WoodVariantOf(part.TreeType, part.FoliageState, WoodAxisOf(part.PartType, part.GrowthDir));
-                }
-                else continue;
+                string? variant = VariantOf(entity);
+                if (variant == null) continue;
 
                 int lx = part.Pos.X - baseX;
                 int lz = part.Pos.Z - baseZ;

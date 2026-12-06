@@ -46,7 +46,8 @@
     vec3 tint = tintFallback[vhSlot].rgb;
     float tintAlpha = tintFallback[vhSlot].a;
     float snowLineAtVertex = snowLineY;
-    float frostAtVertex = 0.0;
+    float vhFrostAlpha = 0.0;
+    float vhFrostBlend = 0.0;
 
     vec4 vhClimateSample = vec4(0.0);
     bool vhHaveClimate = false;
@@ -89,6 +90,7 @@
 
     vec4 vhPageRow = tintPages[vhSlot];
     int vhMaterialFlags = int(vhPageRow.b * 255.0 + 0.5);
+    bool vhFrostUnmapped = (vhMaterialFlags & 4) != 0;
     if ((vhMaterialFlags & 2) != 0 && vhHaveClimate)
     {
         float vhFrostAdjusted = clamp(
@@ -101,8 +103,8 @@
             float vhFrostNoise = columnBlocks > 1.5
                 ? 0.75
                 : (vhValueNoise(terrainPos / 2.0) + vhValueNoise(terrainPos * 2.0)) * 1.25 - 0.5;
-            frostAtVertex = max(0.0, vhFrostNoise)
-                * clamp((0.333 - vhHereTemp) * 15.0, 0.0, 1.0);
+            vhFrostAlpha = max(0.0, vhFrostNoise);
+            vhFrostBlend = vhFrostAlpha * clamp((0.333 - vhHereTemp) * 15.0, 0.0, 1.0);
         }
     }
 
@@ -175,6 +177,24 @@
     if (band == 1) shade = 1.0;
 #endif
 
+    vec3 vhSurfaceTint = tint;
+#ifndef VH_WATER_SURFACE
+#ifndef VH_PACKED
+    float vhFrostAlpha = frostAtVertex.x;
+    float vhFrostBlend = abs(frostAtVertex.y);
+    bool vhFrostUnmapped = frostAtVertex.y < 0.0;
+#endif
+    if (!translucent && band != 1 && band != 3 && !vhFrostUnmapped && vhFrostBlend > 0.0)
+    {
+        // Vanilla frosts the colour-map tint before multiplying by the block texture.
+        // Frosting here avoids dividing by a zero tint channel (which left birch and
+        // autumn canopies yellow-green when seasonal blue dropped to zero) and leaves
+        // untinted vhCob overlays untouched.
+        vec3 frostedTint = mix(vhSurfaceTint, vec3(1.0), clamp(vhFrostBlend, 0.0, 1.0));
+        vhSurfaceTint = frostedTint;
+    }
+#endif
+
 #ifdef VH_PACKED
     vec3 vhBaseRgb = vertexColor.rgb;
     if (vhBlockSlot >= 0 && vhFaceAxis >= 1 && vhFaceAxis < 4)
@@ -183,9 +203,9 @@
         // vertexColor is white here but for the water's darkening over a submerged face.
         vhBaseRgb = texelFetch(blockTable, ivec2(vhBlockSlot, vhColorRow), 0).rgb * vertexColor.rgb;
     }
-    vec3 albedo = vhBaseRgb * tint;
+    vec3 albedo = vhBaseRgb * vhSurfaceTint;
 #else
-    vec3 albedo = vertexColor.rgb * tint;
+    vec3 albedo = vertexColor.rgb * vhSurfaceTint;
 #endif
 #ifdef VH_PACKED
     const float outAlpha = 1.0;

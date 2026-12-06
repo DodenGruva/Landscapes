@@ -23,7 +23,7 @@
     tint = tintFallback[slot].rgb;
     tintAlpha = tintFallback[slot].a;
     snowLineAtVertex = snowLineY;
-    frostAtVertex = 0.0;
+    frostAtVertex = vec2(0.0);
 
     // One spatial sample serves both biome colour and snow. Snow used to be the exception:
     // snowLineY was calculated under the player's feet and every fragment in the view read the
@@ -63,9 +63,9 @@
     }
 
     // Vanilla's frostable bit is a material property, separate from both colour maps and
-    // snow blocks. Page-row blue packs bit 0 = leaves and bit 1 = frostable. Use the same
-    // current climate sample and SeasonTemperature that vanilla's colormap shader uses, so
-    // frost overlays the seasonal tint instead of replacing or freezing it.
+    // snow blocks. Page-row blue packs bit 0 = leaves, bit 1 = frostable, bit 2 = unmapped
+    // frost. Carry (rawAlpha, signed alpha * w) so mapped frost preserves linear blend
+    // interpolation while unmapped frost keeps rawAlpha for its luminance lift.
     int materialFlags = int(tintPages[slot].b * 255.0 + 0.5);
     bool frostable = (materialFlags & 2) != 0;
     if (frostable && haveClimateSample)
@@ -78,8 +78,10 @@
         {
             float frostNoise = (valuenoise(terrainPos / 2.0)
                 + valuenoise(terrainPos * 2.0)) * 1.25 - 0.5;
-            frostAtVertex = max(0.0, frostNoise)
-                * clamp((0.333 - hereTemp) * 15.0, 0.0, 1.0);
+            float frostAlpha = max(0.0, frostNoise);
+            float frostBlend = frostAlpha * clamp((0.333 - hereTemp) * 15.0, 0.0, 1.0);
+            bool unmappedFrost = (materialFlags & 4) != 0;
+            frostAtVertex = vec2(frostAlpha, unmappedFrost ? -frostBlend : frostBlend);
         }
     }
 
