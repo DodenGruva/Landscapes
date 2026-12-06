@@ -1009,8 +1009,12 @@ public static class SnowSeasonChecks
             && mod.Contains("renderer.VanillaSeamPatternSync", StringComparison.Ordinal)
             && fragInputs.Contains("vec3 seasonSampleGrad(int page, float uNorm, float vNorm, vec2 dUvDx, vec2 dUvDy)", StringComparison.Ordinal)
             && fragInputs.Contains("vec3 vhVanillaNoiseInt3(vec3 p0, vec3 p1, vec3 p2)", StringComparison.Ordinal)
+            && fragInputs.Contains("vec3 vhVanillaNoiseHalfInt3(vec3 c0, vec3 c1, vec3 c2)", StringComparison.Ordinal)
+            && fragInputs.Contains("vec3 vhVanillaNoiseSharedCell3(vec3 p0, vec3 p1, vec3 p2)", StringComparison.Ordinal)
             && fragInputs.Contains("void vhVanillaFaceTriangle(", StringComparison.Ordinal)
-            && surfColor.Contains("valuenoise(vhC0 / 24.0) + valuenoise(vhC0 / 12.0)", StringComparison.Ordinal)
+            && surfColor.Contains("vhVanillaNoiseSharedCell3(vhC0 / 24.0, vhC1 / 24.0, vhC2 / 24.0)", StringComparison.Ordinal)
+            && surfColor.Contains("vhVanillaNoiseSharedCell3(vhC0 / 12.0, vhC1 / 12.0, vhC2 / 12.0)", StringComparison.Ordinal)
+            && surfColor.Contains("vhVanillaNoiseHalfInt3(vhC0, vhC1, vhC2)", StringComparison.Ordinal)
             && surfColor.Contains("vhInSeamBand && vhVanillaSeamSync == 1", StringComparison.Ordinal),
             "dev.48 wires per-page mipmapped 128x(16*pages) seasonColumn with version-gated sampling, retry backoff, vanilla NearestMipmapLinear sampler, band-only 3-corner grass+frost sync, 4x int3 hash, and .dltint vanilla A/B toggle");
     }

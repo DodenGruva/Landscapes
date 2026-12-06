@@ -664,16 +664,124 @@ float vhSnapPlane(float v)
     return abs(v - nearest) < 0.03125 ? nearest : v;
 }
 
+vec2 vhPerm2(vec2 x)
+{
+    vec2 y = ((x * 34.0) + 1.0) * x;
+    return y - floor(y * (1.0 / 289.0)) * 289.0;
+}
+
+vec3 vhPerm3(vec3 x)
+{
+    vec3 y = ((x * 34.0) + 1.0) * x;
+    return y - floor(y * (1.0 / 289.0)) * 289.0;
+}
+
 // Bit-exact integer-lattice shortcut for valuenoise(p) when p == floor(p):
 // d == (0,0,0), so valuenoise reduces to o1.x = fract(perm(perm(perm(p.x)+p.y)+p.z)/41.0).
-// Packs all 3 triangle corners into one vec4 perm chain (3 vec4 perms instead of 12) while
-// executing identical float32 perm() arithmetic even past 700 blocks from playerReferencePos.
+// Uses vec3 perms (9 scalar perms total instead of 48) while executing identical float32
+// perm() arithmetic even past 700 blocks from playerReferencePos.
 vec3 vhVanillaNoiseInt3(vec3 p0, vec3 p1, vec3 p2)
 {
-    vec4 k1 = perm(vec4(p0.x, p1.x, p2.x, 0.0));
-    vec4 k2 = perm(k1 + vec4(p0.y, p1.y, p2.y, 0.0));
-    vec4 k3 = perm(k2 + vec4(p0.z, p1.z, p2.z, 0.0));
-    return fract(k3.xyz * (1.0 / 41.0));
+    vec3 k1 = vhPerm3(vec3(p0.x, p1.x, p2.x));
+    vec3 k2 = vhPerm3(k1 + vec3(p0.y, p1.y, p2.y));
+    vec3 k3 = vhPerm3(k2 + vec3(p0.z, p1.z, p2.z));
+    return fract(k3 * (1.0 / 41.0));
+}
+
+// Single-point bit-exact valuenoise(p) without vanilla's 2 redundant scalar perms in perm(b.xyxy).
+float vhValueNoiseFast(vec3 p)
+{
+    vec3 a = floor(p);
+    vec3 d = p - a;
+    d = d * d * (3.0 - 2.0 * d);
+    vec2 k1 = vhPerm2(vec2(a.x, a.x + 1.0));
+    vec4 k2 = perm(k1.xyxy + vec4(a.yy, a.y + 1.0, a.y + 1.0));
+    vec4 c = k2 + a.zzzz;
+    vec4 o1 = fract(perm(c) * (1.0 / 41.0));
+    vec4 o2 = fract(perm(c + 1.0) * (1.0 / 41.0));
+    vec4 o3 = o2 * d.z + o1 * (1.0 - d.z);
+    vec2 o4 = o3.yw * d.x + o3.xz * (1.0 - d.x);
+    return o4.y * d.y + o4.x * (1.0 - d.y);
+}
+
+// Bit-exact half-scale shortcut for valuenoise(c / 2.0) across the 3 integer corners of a 1x1
+// block face: every corner lands on {0.0, 0.5, 1.0} inside one shared [a, a+1] lattice cube
+// (where Hermite smoothstep equals t identically), cutting 48 scalar perms to 8 on even-Y
+// horizontal ground and 14 on odd-Y ground or vertical walls.
+vec3 vhVanillaNoiseHalfInt3(vec3 c0, vec3 c1, vec3 c2)
+{
+    vec3 p0 = c0 * 0.5;
+    vec3 p1 = c1 * 0.5;
+    vec3 p2 = c2 * 0.5;
+    vec3 a = floor(min(p0, min(p1, p2)));
+    vec3 t0 = p0 - a;
+    vec3 t1 = p1 - a;
+    vec3 t2 = p2 - a;
+    vec2 k1 = vhPerm2(vec2(a.x, a.x + 1.0));
+    if (t0.y == 0.0 && t1.y == 0.0 && t2.y == 0.0)
+    {
+        vec2 k2 = vhPerm2(k1 + a.y);
+        vec2 o1 = fract(vhPerm2(k2 + a.z) * (1.0 / 41.0));
+        vec2 o2 = fract(vhPerm2(k2 + a.z + 1.0) * (1.0 / 41.0));
+        vec2 o30 = o2 * t0.z + o1 * (1.0 - t0.z);
+        vec2 o31 = o2 * t1.z + o1 * (1.0 - t1.z);
+        vec2 o32 = o2 * t2.z + o1 * (1.0 - t2.z);
+        return vec3(
+            o30.y * t0.x + o30.x * (1.0 - t0.x),
+            o31.y * t1.x + o31.x * (1.0 - t1.x),
+            o32.y * t2.x + o32.x * (1.0 - t2.x));
+    }
+    vec4 k2 = perm(k1.xyxy + vec4(a.yy, a.y + 1.0, a.y + 1.0));
+    vec4 c = k2 + a.zzzz;
+    vec4 o1 = fract(perm(c) * (1.0 / 41.0));
+    vec4 o2 = fract(perm(c + 1.0) * (1.0 / 41.0));
+
+    vec4 o30 = o2 * t0.z + o1 * (1.0 - t0.z);
+    vec2 o40 = o30.yw * t0.x + o30.xz * (1.0 - t0.x);
+    vec4 o31 = o2 * t1.z + o1 * (1.0 - t1.z);
+    vec2 o41 = o31.yw * t1.x + o31.xz * (1.0 - t1.x);
+    vec4 o32 = o2 * t2.z + o1 * (1.0 - t2.z);
+    vec2 o42 = o32.yw * t2.x + o32.xz * (1.0 - t2.x);
+    return vec3(
+        o40.y * t0.y + o40.x * (1.0 - t0.y),
+        o41.y * t1.y + o41.x * (1.0 - t1.y),
+        o42.y * t2.y + o42.x * (1.0 - t2.y));
+}
+
+// Bit-exact shared-cell shortcut for valuenoise(c / S) across the 3 corners of a 1x1 block
+// face (S = 24, 12, or 6): ~92% (/24), ~84% (/12), and ~69% (/6) of blocks lie inside one
+// lattice cell, sharing all 8 corner hashes (14 scalar perms instead of 48).
+vec3 vhVanillaNoiseSharedCell3(vec3 p0, vec3 p1, vec3 p2)
+{
+    vec3 a0 = floor(p0);
+    vec3 a1 = floor(p1);
+    vec3 a2 = floor(p2);
+    if (all(equal(a0, a1)) && all(equal(a0, a2)))
+    {
+        vec2 k1 = vhPerm2(vec2(a0.x, a0.x + 1.0));
+        vec4 k2 = perm(k1.xyxy + vec4(a0.yy, a0.y + 1.0, a0.y + 1.0));
+        vec4 c = k2 + a0.zzzz;
+        vec4 o1 = fract(perm(c) * (1.0 / 41.0));
+        vec4 o2 = fract(perm(c + 1.0) * (1.0 / 41.0));
+
+        vec3 d0 = p0 - a0; d0 = d0 * d0 * (3.0 - 2.0 * d0);
+        vec4 o30 = o2 * d0.z + o1 * (1.0 - d0.z);
+        vec2 o40 = o30.yw * d0.x + o30.xz * (1.0 - d0.x);
+
+        vec3 d1 = p1 - a0; d1 = d1 * d1 * (3.0 - 2.0 * d1);
+        vec4 o31 = o2 * d1.z + o1 * (1.0 - d1.z);
+        vec2 o41 = o31.yw * d1.x + o31.xz * (1.0 - d1.x);
+
+        vec3 d2 = p2 - a0; d2 = d2 * d2 * (3.0 - 2.0 * d2);
+        vec4 o32 = o2 * d2.z + o1 * (1.0 - d2.z);
+        vec2 o42 = o32.yw * d2.x + o32.xz * (1.0 - d2.x);
+
+        return vec3(
+            o40.y * d0.y + o40.x * (1.0 - d0.y),
+            o41.y * d1.y + o41.x * (1.0 - d1.y),
+            o42.y * d2.y + o42.x * (1.0 - d2.y));
+    }
+    return vec3(vhValueNoiseFast(p0), vhValueNoiseFast(p1), vhValueNoiseFast(p2));
 }
 
 // Sample the full 128x(16*pages) per-page mipmapped seasonal colour-map atlas using analytic

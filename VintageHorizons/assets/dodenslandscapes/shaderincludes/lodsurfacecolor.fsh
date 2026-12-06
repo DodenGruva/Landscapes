@@ -237,16 +237,17 @@
                 vhDslDx, vhDslDy, vhC0, vhC1, vhC2, vhTriW,
                 vhDUvDx, vhDUvDy, vhTriFlip, vhCornersInt);
             // Share valuenoise(corner / 2.0) across frost coarse octave, seasonal b/40 column
-            // jitter, and leaf row noise so it is evaluated once per triangle corner.
-            vec3 vhHalfN = vec3(
-                valuenoise(vhC0 / 2.0),
-                valuenoise(vhC1 / 2.0),
-                valuenoise(vhC2 / 2.0));
+            // jitter, and leaf row noise so it is evaluated once per triangle corner. On integer
+            // block corners, vhVanillaNoiseHalfInt3 shares one lattice cube (8 perms even-Y, 14
+            // odd-Y/wall instead of 48).
+            vec3 vhHalfN = vhCornersInt
+                ? vhVanillaNoiseHalfInt3(vhC0, vhC1, vhC2)
+                : vec3(vhValueNoiseFast(vhC0 / 2.0), vhValueNoiseFast(vhC1 / 2.0), vhValueNoiseFast(vhC2 / 2.0));
             if (vhUseVanillaFrost)
             {
                 vec3 vhFineFrost = vhCornersInt
                     ? vhVanillaNoiseInt3(vhC0 * 2.0, vhC1 * 2.0, vhC2 * 2.0)
-                    : vec3(valuenoise(vhC0 * 2.0), valuenoise(vhC1 * 2.0), valuenoise(vhC2 * 2.0));
+                    : vec3(vhValueNoiseFast(vhC0 * 2.0), vhValueNoiseFast(vhC1 * 2.0), vhValueNoiseFast(vhC2 * 2.0));
                 vec3 vhFrost3 = (vhHalfN + vhFineFrost) * 1.25 - 0.5;
                 // Vanilla interpolates signed frostAlpha across the triangle, then tests > 0 per fragment.
                 vhVanillaFrostAlpha = max(0.0, dot(vhTriW, vhFrost3));
@@ -255,18 +256,14 @@
             {
                 vec3 vhOneN = vhCornersInt
                     ? vhVanillaNoiseInt3(vhC0, vhC1, vhC2)
-                    : vec3(valuenoise(vhC0), valuenoise(vhC1), valuenoise(vhC2));
+                    : vec3(vhValueNoiseFast(vhC0), vhValueNoiseFast(vhC1), vhValueNoiseFast(vhC2));
                 vec3 vhU3 = clamp(vec3(vhSeasonRel) + (vhOneN + vhHalfN) / 40.0, 0.01, 0.99);
                 vec3 vhV3 = vhIsLeaves
-                    ? clamp((vec3(
-                        valuenoise(vhC0 / 6.0),
-                        valuenoise(vhC1 / 6.0),
-                        valuenoise(vhC2 / 6.0)) + vhHalfN - 0.55) * 1.25,
+                    ? clamp((vhVanillaNoiseSharedCell3(vhC0 / 6.0, vhC1 / 6.0, vhC2 / 6.0)
+                        + vhHalfN - 0.55) * 1.25,
                         0.5 / 16.0, 15.5 / 16.0)
-                    : clamp((vec3(
-                        valuenoise(vhC0 / 24.0) + valuenoise(vhC0 / 12.0),
-                        valuenoise(vhC1 / 24.0) + valuenoise(vhC1 / 12.0),
-                        valuenoise(vhC2 / 24.0) + valuenoise(vhC2 / 12.0)) - 0.55) * 1.25,
+                    : clamp((vhVanillaNoiseSharedCell3(vhC0 / 24.0, vhC1 / 24.0, vhC2 / 24.0)
+                        + vhVanillaNoiseSharedCell3(vhC0 / 12.0, vhC1 / 12.0, vhC2 / 12.0) - 0.55) * 1.25,
                         0.5 / 16.0, 15.5 / 16.0);
                 // Analytic triangle-plane gradients drive hardware mip selection without kinking
                 // at block edges or triangle diagonals (matches vanilla's vertex-interpolated UV).
@@ -287,16 +284,16 @@
             // Crossed plants, leaf clusters, and twigs (vhFaceAxis >= 4): single-point evaluation
             // in vanilla's reference frame keeps dense forests fast while sharing valuenoise(vp/2).
             vec3 vhVp = vhRefDelta + vec3(sectionLocal.x, vhSnapPlane(sectionLocal.y), sectionLocal.z);
-            float vhHalf1 = valuenoise(vhVp / 2.0);
+            float vhHalf1 = vhValueNoiseFast(vhVp / 2.0);
             if (vhUseVanillaFrost)
-                vhVanillaFrostAlpha = max(0.0, (vhHalf1 + valuenoise(vhVp * 2.0)) * 1.25 - 0.5);
+                vhVanillaFrostAlpha = max(0.0, (vhHalf1 + vhValueNoiseFast(vhVp * 2.0)) * 1.25 - 0.5);
             if (vhUseVanillaSeason)
             {
-                float vhB1 = valuenoise(vhVp) + vhHalf1;
+                float vhB1 = vhValueNoiseFast(vhVp) + vhHalf1;
                 float vhSeasonU = clamp(vhSeasonRel + vhB1 / 40.0, 0.01, 0.99);
                 float vhSeasonV = clamp(((vhIsLeaves
-                    ? valuenoise(vhVp / 6.0) + vhHalf1
-                    : valuenoise(vhVp / 24.0) + valuenoise(vhVp / 12.0)) - 0.55) * 1.25,
+                    ? vhValueNoiseFast(vhVp / 6.0) + vhHalf1
+                    : vhValueNoiseFast(vhVp / 24.0) + vhValueNoiseFast(vhVp / 12.0)) - 0.55) * 1.25,
                     0.5 / 16.0, 15.5 / 16.0);
                 vhSyncedSeason = seasonSampleGrad(vhSeasonPage, vhSeasonU, vhSeasonV,
                     vec2(0.0), vec2(0.0));
