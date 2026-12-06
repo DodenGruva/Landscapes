@@ -4,6 +4,10 @@
 
 ## Start here
 
+Read [Session 150](sessions/SESSION_150.md) for **0.5.4-dev.44-dev.45** (`fad35d9`, `5eefa16`; fast checks `34,062` assertions, `0` failures on `1.22.0` and `1.22.7`, `scripts/vanilla-shadow-check.py` `23` shaders / `73` GPU fixtures, `scripts/frost-shader-check.py` `15` programs / `14` GPU fixtures, `scripts/twig-shader-check.py` `1,792` cases; copy-installed in both local Mods profiles; `dev.45` owner-played: *"It all looked good!"*, not pushed): skips frozen vanilla shadow maps during rain, fog, or dusk via `ShadowFarDone`/`ShadowNearDone` cascade completion witnesses (`dev.44`, decision 146, G456); fixes yellow-green blotches on frosted birch/autumn canopies by frosting a local copy of `tint` before albedo multiplication and removes the `vhCob`-inflating ratio division (`dev.45`, decision 147, G457); reserves static `SlotFrostableUnmapped = 1` with unified packed/unpacked vanilla luminance frost for crops, dead crops, fruit wood/twigs/deciduous blossoms, bamboo, mushrooms, wild bamboo shoots, croton, and rafflesia (G459); preserves `Frostable` and `Leaves` across map carriers and tint slots (decision 148, G458); makes `.dltint` read-only and cold-cache accurate for fruit trees; clears baked expanded snow's tint slot. Also closed Session 146's `dev.28` top-face trigger question (no code changed ordinary top faces between `dev.26` and `dev.29`). Open items under **"What Session 150 left open"** below.
+
+Read [Session 149](sessions/SESSION_149.md) for **0.5.4-dev.35-dev.43** (`fe6799b`; fast checks `33,980` assertions, `0` failures on `1.22.0` and `1.22.7`; copy-installed in both local Mods profiles, owner-played, not pushed): distant fruit trees in every state (decisions 140–145, G446–G455). Open items under **"What Session 149 left open"** below.
+
 Read [Session 148](sessions/SESSION_148.md) for **0.5.4-dev.33-dev.34** (`604e11f`; fast checks `33,604` assertions, `0` failures on `1.22.0` and `1.22.7`; copy-installed in both local Mods profiles, unplayed, not pushed): distant lake ice at its texture's opacity (dev.33, decision 136) and fruit tree trunks in their species' bark, textured near the edge (dev.34, decision 137, G437-G441). Open items under **"What Session 148 left open"** below.
 
 Read [Session 147](sessions/SESSION_147.md) for **0.5.4-dev.31-dev.32** (`cd85eb6`; fast checks `0` failures on `1.22.0` and `1.22.7`; copy-installed in both local Mods profiles, unplayed, not pushed): Farseer previews pause on silence and resume, instead of stopping for the session with "the world generator stopped answering" (dev.31, decision 138, G442, G444-G445; no chat, owner's choice), and dropped previews are inferred from first-in, first-out order and retried at once, with coastline refinements kept through a pause (dev.32, decision 139, G443). Open items under **"What Session 147 left open"** below.
@@ -113,6 +117,13 @@ fast tier passes (27,056 assertions at 0.5.2-dev.52). Session 118 built the ModD
 is solved for him by the all-cores garbage collector, an opt-in switch on General (0.4.134, settled
 decision 54), and the game's chunk thread rests when it has nothing to do (0.4.132, settled decision 53).
 
+### What Session 150 left open (`0.5.4-dev.45`)
+
+- **Tint slot occupancy measurement (deferred 64-slot guard):** read the live slot count from `.dltint` or the client log after visiting fruit trees in every state on `0.5.4-dev.45`; only build a share-approximation ceiling if real occupancy approaches ~56 of 64 slots.
+- **Rain/fog/dusk shadow check in game (`dev.44`):** `0.5.4-dev.45` includes `dev.44`'s frozen-shadow-map fix (harness-tested with `23` shaders / `73` GPU fixtures); confirm next time heavy rain or thick fog hits open flat vanilla ground that no ghost shadows slide with the camera.
+- **Deferred low-priority polish (Sol Round 3):** `wildvine-static` (level 0 only) still borrows `PlantTintFallback` rather than `SlotFrostableUnmapped`; a cleaner future fix is distinguishing confirmed mapless models from unresolved shapes in the shape cache instead of adding another code-prefix exception. Evergreen blossom and ripe-fruit untinted shares also remain unfrosted in mixed crowns (sub-pixel at cached distance).
+- **NVIDIA:** `dev.44`–`dev.45` not yet seen on the RTX 3060 Ti.
+
 ### What Session 149 left open (`0.5.4-dev.43`)
 
 - **Partly played:** dev.43's fruiting trees look right after a visit (owner, 2026-12-05). Not yet seen: a tree in
@@ -150,7 +161,7 @@ decision 54), and the game's chunk thread rests when it has nothing to do (0.4.1
 ### What Session 146 left open (`0.5.4-dev.30`)
 
 - **NVIDIA:** dev.21-dev.30 not yet seen on the RTX 3060 Ti.
-- **What exposed the feet-based back-face test in dev.28 (parked by the owner, 2026-12-03):** the test dates from 0.5.3-dev.56 and dev.27's and dev.28's shaders behave alike, yet the owner, with vanilla at 32 blocks and often standing beside cached ground, never saw the hole before dev.28. dev.30 fixed the hole; the trigger is unknown ([Session 146](sessions/SESSION_146.md), section 12, G436). Way in: a sandbox A/B at a one-block step with vanilla at 32 blocks, dev.27 against dev.29 (ask before launching); suspects are dev.28's changes to ordinary faces (packed tag fields, the flat-cap rule, cluster bounds, mesher sort and merge keys).
+- **What exposed the feet-based back-face test in dev.28 (closed in Session 150):** byte-for-byte inspection of `dev.26`–`dev.29` commits and zips confirmed no code change altered ordinary terrain top-face encoding, clustering, `vhRecordOrigin.y`, `bandSinkBlocks`, or `vhFace == 1u && vhPlaneY >= 0.0` (unchanged since `0.5.3-dev.56`). `dev.28` only widened the symptom slightly on sub-blocks inside `(feet + 0.0625, eye)`, and its AMD slowdown plus active chunk import made the narrow ~1.6-block cache-owned slice far more likely to appear on plain terraces. Already fixed by `dev.30` (decision 135, G436).
 - **Not human-tested:** dev.30 in third person beside a cached wall; the shader-table growth (dev.27) with a real shader-heavy mod list; sub-block shadows at low sun.
 - **Deferred by review:** stacked slab cells in one run at a chunk plane (dev.24, none found in the sample); per-face tiling, underside UV parity and the redundant final modulo in the band shader's tile selector (dev.25).
 - **GitHub issue 2:** fixed in dev.22; no reply posted. The owner replies himself; offer a draft.

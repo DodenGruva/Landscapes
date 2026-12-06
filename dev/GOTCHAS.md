@@ -7739,3 +7739,43 @@ today in either direction (`day == held.Day` is the only skip).
 
 **Found:** 2026-12-05, Session 149 (Sol, rounds 28-30).
 
+### G456 - Vanilla shadow maps freeze in place once DropShadowIntensity drops to 0.01 or below
+
+**Trigger:** substituting a steady, weather-free shadow intensity onto Vintage Story's world-shader shadow lookups while Far Clouds + cloud shadows are active during local rain, fog, or dusk.
+
+**Trap:** in `ClientMain.cs`, Vintage Story skips rendering and clearing `shadowMapFar` and `shadowMapNear` whenever `DropShadowIntensity <= 0.01`, leaving their camera-relative depth textures frozen at an older player position. Stock shaders hide the frozen map by multiplying by `shadowIntensity` (`0.0`), but replacing `shadowIntensity` with a nonzero weather-free intensity projects those frozen shadows onto flat ground and drags them along with the camera, while stale vanilla coverage keeps our live 3D LOD shadow map deferring to them.
+
+**Safer action:** witness actual per-frame cascade completion (`ShadowFarDone`/`ShadowNearDone`, stage order `1.1`) via `VanillaShadowLiveCascades` (`0`, `1`, or `2`) and branch *before* the vanilla shadow-map texture lookups in `getBrightnessFromShadowMap()`, zeroing stale vanilla coverage and lifting `vhVanillaCastReach` so our live 3D LOD shadow map and fallbacks take over cleanly (`0.5.4-dev.44`, decision 146). Verify poisoned stale-map fixtures with `scripts/vanilla-shadow-check.py`.
+
+**Found:** 2026-12-05, Session 150 (owner's `2026.12.03` rain replay clips; decompiled `ClientMain` and `SystemRenderShadowMap`).
+
+### G457 - Applying frost after albedo multiplication via frostedTint / max(tint, 0.02) breaks zero-blue seasonal rows and blows up vhCob
+
+**Trigger:** multiplying `albedo = base * tint` first and attempting to frost afterward by scaling `albedo *= mix(tint, 1.0, f) / max(tint, 0.02)`.
+
+**Trap:** once a seasonal tint channel is `0` or below `0.02` (`5/255`) — such as `birchtint.png` Jan 1 rows 4 (`B=2`) and 9 (`B=0`) and most autumn birch/oak/maple/larch rows — `albedo.b` is already zeroed, so multiplying by any ratio leaves blue stuck at `0` while red and green lift toward white (bright yellow-green blotches on ~12.5% of frosted birch canopies). Because `vhCob` petals and cobs are blended into `albedo` before the post-multiply frost step, dividing by `max(tint, 0.02)` also scales untinted overlays up to 50x.
+
+**Safer action:** frost a local copy `vec3 vhSurfaceTint = tint;` *before* `albedo = base * vhSurfaceTint;` (never write to `tint` directly, because `tint` is a read-only `in vec3` on unpacked fragment shaders), guarded by `#ifndef VH_WATER_SURFACE` (`0.5.4-dev.45`, decision 147). Untinted shares are preserved exactly because `s + (1 - s) * mix(B, 1, f) == mix(s + (1 - s) * B, 1, f)`. Verify with `scripts/frost-shader-check.py`.
+
+**Found:** 2026-12-06, Session 150 (owner's Jan 1 birch screenshots; pixel inspection of `birchtint.png`).
+
+### G458 - Map donors, synthetic carriers, and tint slots must preserve both Frostable and Leaves flags
+
+**Trigger:** looking up a tint donor block by `(climate, season)` alone (`blocksByColorMaps`), creating a `ColorMapCarrier` with default `Frostable = false` / `BlockMaterial = Soil`, or keying `LodTintRegistry.slotByMaps` without `isLeaves`.
+
+**Trap:** olive fruit trees (`climateLighterPlantTint` / `seasonalOlive`) and all four small ferns (`seasonal*fern`) fell back to `ColorMapCarrier` with `Frostable = false` and got zero frost; orange fruit trees (`climateDarkerPlantTint` / `seasonalFoliage`) matched `tallplant-brownsedge` (`Plant`, not `Leaves`) and lost leaf-scale seasonal noise; apple/cherry/peach/pear matched whichever `World.Blocks` entry came first (`fruittreebranch` = `Wood` or `wildvine` = `Plant`).
+
+**Safer action:** key `blocksByColorMaps` by `(Climate, Season, Frostable, IsLeaves)`, set `Frostable` and `BlockMaterial` explicitly on `ColorMapCarrier`, key `fruitLooks` by `(BlockId, Key)`, and include `isLeaves` (`season != null && block.BlockMaterial == EnumBlockMaterial.Leaves`) in `LodTintRegistry.slotByMaps` (`0.5.4-dev.45`, decision 148).
+
+**Found:** 2026-12-06, Session 150 (audit of fruit tree and plant frost routing; 3-AI design review).
+
+### G459 - PlantTintFallback intercepts full-colour mapless plants before unmapped frost
+
+**Trigger:** routing `BlockMaterial == EnumBlockMaterial.Plant` blocks with no colour maps to `PlantTintFallback` inside `LodTintRegistry.SlotFor` / `PeekSlot` before checking `UnmappedSlotFor`.
+
+**Trap:** full-colour mapless plants whose models declare no colour maps — wild bamboo shoots (`BlockSapling`), `flower-croton-*`, `flower-rafflesia-*`, and `BlockDeadCrop` — inherited `PlantTintFallback`'s mapped plant tint and flags instead of drawing their own colours with vanilla's unmapped luminance frost.
+
+**Safer action:** exclude full-colour mapless plant types (`BlockCrop`, `BlockDeadCrop`, `BlockMushroom`, `BlockSapling`, `flower-croton-*`, `flower-rafflesia-*`) from `TakesPlantFallback` so they fall through to `SlotFrostableUnmapped` (`0.5.4-dev.45`), and test them in `TintReadinessChecks` with `PlantTintFallback` installed.
+
+**Found:** 2026-12-06, Session 150 (Sol Rounds 2–3 code review, verified against 1.22.0 and 1.22.7 block/shape assets).
+

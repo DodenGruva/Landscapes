@@ -1247,6 +1247,37 @@ live until the exact replacement persistence revision is acknowledged.
     that changes in the second before the player crosses vanilla's draw edge shows its previous look until its
     capture and mesh land.
 
+146. **Stale vanilla shadow maps are never sampled during rain, fog, or dusk** (`0.5.4-dev.44`, [Session 150](sessions/SESSION_150.md)).
+    When `DropShadowIntensity <= 0.01`, Vintage Story stops rendering and clearing `shadowMapFar` and `shadowMapNear`,
+    leaving old camera-relative shadows frozen in VRAM (G456). Two lightweight completion witnesses
+    (`ShadowFarDone`/`ShadowNearDone`, stage order `1.1`) report `VanillaShadowLiveCascades` (`0`, `1`, or `2`) each
+    frame; `VanillaShadowShaderPatcher` branches before the 9–18 shadow-map texture lookups inside
+    `getBrightnessFromShadowMap()`, zeroing stale vanilla coverage and lifting `vhVanillaCastReach` so our live 3D LOD
+    shadow map, Horizon Mountain Shadow Map, and fine fallback take over cleanly while daylight boost, normal floor,
+    and reflections stay weather-free. `BindVanillaWorldShadows` clears its enable and cascade uniforms up front and
+    restores `ActiveTexture` in `finally` so bind failures fail open to stock.
+
+147. **Mapped frost runs before albedo multiplication, and Slot 1 is reserved for unmapped frost** (`0.5.4-dev.45`, owner-confirmed, [Session 150](sessions/SESSION_150.md)).
+    `lodsurfacecolor.fsh` frosts a local copy `vec3 vhSurfaceTint = tint;` before multiplying by the block colour,
+    removing the post-multiply `frostedTint / max(tint, vec3(0.02))` division that left zero-blue seasonal rows
+    yellow-green and blew up untinted `vhCob` overlays (G457); guarded by `#ifndef VH_WATER_SURFACE` and
+    `!translucent && band != 1 && band != 3`. `LodTintRegistry.SlotFrostableUnmapped = 1` (`FirstDynamicSlot = 2`) is
+    statically reserved with white fallback, `NoPage`, and flags `FlagFrostable | FlagUnmappedFrost` (`6`), skipped by
+    refresh and always ready. Unpacked terrain carries `vec2(rawAlpha, signed alpha * w)` in `frostAtVertex` so mapped
+    frost preserves linear interpolation while packed and unpacked execute the identical vanilla `!mapped` luminance
+    frost (`vec3(luma + rawAlpha * 0.2)`, clamped to `<= 1.0`). Expanded baked snow in `LodMesher.AddVert` clears its
+    alpha to `SlotNone`. Verified on both game installs by `scripts/frost-shader-check.py`.
+
+148. **Tint slots and synthetic map carriers preserve source `Frostable` and `Leaves` flags** (`0.5.4-dev.45`, owner-confirmed, [Session 150](sessions/SESSION_150.md)).
+    `LodTintRegistry.slotByMaps` includes `isLeaves` (`season != null && block.BlockMaterial == EnumBlockMaterial.Leaves`),
+    `blocksByColorMaps` caches by `(Climate, Season, Frostable, IsLeaves)`, `ColorMapCarrier` sets `Frostable` and
+    `BlockMaterial`, and `fruitLooks` keys by `(BlockId, Key)` (G458). Fruit wood, twigs, deciduous flowering crowns,
+    and full-colour mapless plants (`BlockCrop`, `BlockDeadCrop`, `BlockMushroom`, `BlockSapling`, `flower-croton-*`,
+    `flower-rafflesia-*`; G459) route to `UnmappedSlotFor` (`SlotFrostableUnmapped` when frostable). `.dltint` shares
+    `LodFruitTrees.VariantOf(BlockEntity?)`, `ResolveFruitBark(..., loadAtlas: false)`, and `ComposeFruitFoliageLook` so
+    diagnostics are read-only and cold-cache accurate. A 64-slot share ceiling is deferred until in-game occupancy is
+    measured.
+
 ## Concurrency invariants
 
 - No worker mutates `LodWorld` or a live section.

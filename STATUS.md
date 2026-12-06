@@ -3,8 +3,8 @@
 > Tier 2: current state and verification evidence. Historical measurements and development
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
-**Status date:** `2026-12-05`
-**Mod version:** `0.5.4-dev.43` ([Session 149](dev/sessions/SESSION_149.md), commit `fe6799b`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, owner-played, not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
+**Status date:** `2026-12-06`
+**Mod version:** `0.5.4-dev.45` ([Session 150](dev/sessions/SESSION_150.md), commit `5eefa16`; `dev.44` `fad35d9`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, owner-played ("It all looked good!"), not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
@@ -15,6 +15,18 @@
 
 ## Current result
 
+**0.5.4-dev.44-dev.45 (`fad35d9`, `5eefa16`, Session 150): frozen vanilla shadow-map fix in rain/fog/dusk and uniform frost across birch, fruit trees, and plants.** 3-AI designed and code-reviewed (Antigravity, Claude Opus 5.5, ChatGPT Sol 6.2; both `[APPROVE]`). Verified on both `1.22.0` and `1.22.7` with `34,062` fast-check assertions (`0` failures), `0` Release warnings, `scripts/frost-shader-check.py` (`15` terrain + water OpenGL programs, `14` GPU pixel fixtures), `scripts/twig-shader-check.py` (`1,792` cases), and `scripts/vanilla-shadow-check.py` (`23` patched shaders, `73` GPU shadow fixtures on `dev.44`). Packaged (`dist/dodenslandscapes_0.5.4-dev.45.zip`, `94` entries, `1,232,903` bytes, SHA-256 `16ee49fcf151aa92c7fc12bc8325554c49c2ff9dfab46c405a81007a4e6e51ef`; `dev.44` `1,230,715` bytes, SHA-256 `8febe84b70d40461efe3d5befaf0a826e503d8b6512c4571bed36c1261caacd3`) and copy-installed in both local Mods profiles. Owner-played `dev.45`: *"It all looked good!"*.
+
+- **No sliding ghost shadows in rain, fog, or dusk (`dev.44`, decision 146, G456):** when `DropShadowIntensity <= 0.01`, Vintage Story stops rendering and clearing `shadowMapFar`/`shadowMapNear`; `ShadowFarDone`/`ShadowNearDone` completion witnesses (`VanillaShadowLiveCascades` = `0`/`1`/`2`) let `VanillaShadowShaderPatcher` skip stale shadow-map texture reads and hand off cleanly to our live 3D LOD shadow map and fallbacks while keeping daylight boost and reflections weather-free.
+- **Birch and autumn deciduous frost (`dev.45`, decision 147, G457):** mapped frost now blends a local copy of `tint` toward white before albedo multiplication (`lodsurfacecolor.fsh`), removing the post-multiply `frostedTint / max(tint, vec3(0.02))` division that left zero-blue birch/autumn rows yellow-green and over-brightened `vhCob` overlays.
+- **Fruit trees and plants frost (`dev.45`, decisions 147–148, G458–G459):** reserved static `SlotFrostableUnmapped = 1` (`FirstDynamicSlot = 2`) with unified packed/unpacked vanilla luminance frost (`vec2(rawAlpha, signed alpha * w)` on unpacked) for crops, dead crops, fruit wood/twigs/deciduous blossoms, bamboo, mushrooms, wild bamboo shoots, croton, and rafflesia; preserved `Frostable` and `Leaves` across `BlockWithColorMaps`, `ColorMapCarrier`, `fruitLooks`, and `LodTintRegistry.slotByMaps` (fixing olive, orange, other fruit crowns, and small ferns); shared bark and foliage helpers make `.dltint` read-only and cold-cache accurate; baked expanded snow clears its tint slot.
+- **Session 146 `dev.28` trigger closed:** confirmed no code changed ordinary terrain top faces between `dev.26` and `dev.29`; sub-blocks widened the symptom slightly and `dev.28`'s slowdown made the ~1.6-block cache-owned slice easier to hit.
+- **Open:** measure live tint slot occupancy toward the 64-slot limit; confirm `dev.44` rain/fog shadow handoff in heavy rain; deferred `wildvine-static` and NVIDIA check ([TODO](dev/TODO.md), "What Session 150 left open").
+
+[Session 150](dev/sessions/SESSION_150.md) records `0.5.4-dev.44` and `0.5.4-dev.45`.
+
+## Previous checkpoints
+
 **0.5.4-dev.35-dev.43 (`ee58101` to `fe6799b`, Session 149): distant fruit trees in every state.** Verified with `33,980` fast-check assertions and `0` failures on both `1.22.0` and `1.22.7`, the terrain shaders compiled in OpenGL on both, packaged (`dist/dodenslandscapes_0.5.4-dev.43.zip`, 1,229,676 bytes) and copy-installed in both local Mods profiles. dev.40-41 owner-played ("Trees look great! Especially the winter ones"); dev.42 recorded no sighting in play (G454), fixed in dev.43, owner-played: the problem trees look right after a visit.
 
 - **Looks (`dev.35`-`dev.38`, decisions 140-142):** bare and dead crowns show the game's twig cards, wood its bars, poles and stubs, blossoms each species' picture; evergreens bloom in leaf.
@@ -24,8 +36,6 @@
 - **Open:** the level-0/level-1 hand-off; the temperature path in game ([TODO](dev/TODO.md), "What Session 149 left open").
 
 [Session 149](dev/sessions/SESSION_149.md) records `0.5.4-dev.35` to `0.5.4-dev.43`.
-
-## Previous checkpoints
 
 **0.5.4-dev.33-dev.34 (`02ddc3f`, `604e11f`, Session 148): lake ice and fruit tree trunks.** Verified with `33,604` fast-check assertions and `0` failures on both `1.22.0` and `1.22.7`, packaged (`dist/dodenslandscapes_0.5.4-dev.34.zip`, `94` entries, `1,203,739` bytes, SHA-256 `4da28748d9ab8e56753583a31f4ab876459585254fc5583888de7c2ed84574f3`), copy-installed in both local Mods profiles, reviewed with Sol (dev.33 one round, dev.34 five), unplayed, not pushed.
 
