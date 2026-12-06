@@ -84,9 +84,12 @@ try:
             print(f"  {name}: FAILED\n{str(e)[:3000]}")
             raise
 
-    # 2. Extract the live flag-decode, mapped-frost, unmapped-frost, snow-texture, and linear-noise blocks.
+    # 2. Extract the live flag-decode, mapped-frost, unmapped-frost, snow-texture, snow-prediction,
+    #    sub-block vertex decode, and linear-noise blocks.
     inputs_src = (ours / "shaderincludes/lodfragmentinputs.fsh").read_text()
     vsurf_src = (ours / "shaderincludes/lodvertexsurface.vsh").read_text()
+    vbody_src = (ours / "shaderincludes/lodterrainbody.vsh").read_text()
+    subblock_src = (ours / "shaderincludes/lodsubblock.vsh").read_text()
     surf_src = (ours / "shaderincludes/lodsurfacecolor.fsh").read_text()
     body_src = (ours / "shaderincludes/lodterrainbody.fsh").read_text()
 
@@ -94,6 +97,11 @@ try:
         inputs_src,
         "float vhValueNoise(vec3 p)",
         "#ifdef VH_PACKED",
+    )
+    snow_predict_block = extract_block(
+        surf_src,
+        "    bool vhUsePredictedSnow = false;",
+        "    vec4 vhClimateSample = vec4(0.0);",
     )
     packed_flag_block = extract_block(
         surf_src,
@@ -107,7 +115,7 @@ try:
     )
     unmapped_block = extract_block(
         body_src,
-        "    if (!translucent && band != 1 && band != 3 && vhFrostUnmapped",
+        "    if (!translucent && band != 1 && !vhFullSnowCover && vhFrostUnmapped",
         "    if (!translucent && !vhObservedSnowTop",
     )
     vtx_encode_block = extract_block(
@@ -125,6 +133,13 @@ try:
         "    vec3 vhSnowColor =",
         "    // Water is a smooth surface;",
     )
+    subblock_profile_fn = extract_block(
+        subblock_src,
+        "const int VH_SUBBLOCK_COUNT =",
+        "// Restores the tagged field",
+    )
+    assert "vhY1 = vhFace < 2u ? vhY0 : float(vhHeights >> 16u) * 0.25;" in vbody_src
+    assert "((vhCapXor & 0x8000u) != 0u ? 1 : 0)" in vbody_src and "((vhCapXor & 0x4000u) != 0u ? 2 : 0)" in vbody_src
 
     assert "frostedTint / max(tint" not in body_src, "old zero-dividing frost ratio must be removed"
     assert "frostedTint = mix(vhSurfaceTint, vec3(1.0), vhFrostBlend);" in mapped_block
@@ -159,6 +174,8 @@ void main() {{
     int band = int(p2.z + 0.5);
     bool translucent = p2.w > 0.5;
     bool vhHaveClimate = true;
+    bool vhUsePredictedSnow = false;
+    float vhPredictedSnow = 0.0;
     float vhFrostAlpha = 0.0;
     float vhFrostBlend = 0.0;
     vec3 tint = p1.rgb;
@@ -191,6 +208,8 @@ void main() {{
     int slot = int(p0.a + 0.5);
     int band = int(p2.z + 0.5);
     bool translucent = p2.w > 0.5;
+    bool vhUsePredictedSnow = false;
+    float vhPredictedSnow = 0.0;
     vec3 tint = p1.rgb;
     vec2 frostAtVertex = vec2(0.0);
     int materialFlags = int(tintPages[slot].b * 255.0 + 0.5);
@@ -226,6 +245,8 @@ void main() {{
     vec2 frostAtVertex = vec2(p2.x, p2.x * p2.y);
     int band = 0;
     bool translucent = false;
+    bool vhUsePredictedSnow = false;
+    float vhPredictedSnow = 0.0;
     vec3 tint = p1.rgb;
 {mapped_block}
     outRgba = vec4(p0.rgb * vhSurfaceTint, p1.a);
@@ -267,6 +288,8 @@ layout(location = 0) out vec4 outRgba;
 void main() {{
     const bool translucent = false;
     const int band = 0;
+    bool vhUsePredictedSnow = false;
+    float vhPredictedSnow = 0.0;
     vec3 tint = vec3(0.0, 0.0, 0.0);
 {mapped_block}
     vec3 albedo = vec3(1.0) * vhSurfaceTint;
@@ -477,6 +500,10 @@ __HASH_FUNCS__
 void main() {
     bool translucent = false;
     int band = uBand;
+    bool vhUsePredictedSnow = false;
+    bool vhHoldCapturedSnow = false;
+    float vhPredictedSnow = 0.0;
+    bool vhFullSnowCover = band == 3;
 #ifndef VH_PURE_SOLID
     int vhBlockSlot = uBlockSlot;
     int vhFaceAxis = uFaceAxis;
@@ -778,6 +805,366 @@ void main() {{
     assert abs(nbuf[1] - 0.15625) < 0.01, f"vhValueNoise Hermite expected ~0.15625, got {nbuf[1]}"
     assert abs(nbuf[2] - nbuf[0]) < 1e-4, f"vhValueNoiseLinear mod-64 wrap drifted: {nbuf[2]} vs {nbuf[0]}"
     print(f"  fixture vhValueNoiseLinear_vs_Hermite: ok (lin={nbuf[0]:.4f}, herm={nbuf[1]:.4f}, wrap640k={nbuf[2]:.4f})")
+    snow_cases_checked += 1
+
+    # 6. Verify packed vertex Top-cap snowable bit 15 + sub-block profile at max height 16383.75 on real GPU.
+    vtx_decode_fsh = f"""#version 330 core
+uniform uint uFace;
+uniform uint uHeights;
+{subblock_profile_fn}
+layout(location = 0) out vec4 outRgba;
+void main() {{
+    uint vhFace = uFace;
+    uint vhHeights = uHeights;
+    float vhY0 = float(vhHeights & 0xFFFFu) * 0.25;
+    float vhY1 = vhFace < 2u ? vhY0 : float(vhHeights >> 16u) * 0.25;
+    uint vhProfile = vhSubBlockProfile(vhFace, 0u, vhHeights);
+    uint vhCapXor = vhFace == 1u ? (vhHeights ^ (vhHeights >> 16u)) : 0u;
+    int vhSurfaceFlags = ((vhCapXor & 0x8000u) != 0u ? 1 : 0) | ((vhCapXor & 0x4000u) != 0u ? 2 : 0);
+    outRgba = vec4(vhY0, vhY1, float(vhProfile), float(vhSurfaceFlags));
+}}
+"""
+    prog_vtx = gl.program(fullscreen_vsh, vtx_decode_fsh)
+    gl.fn("UseProgram", None, C.c_uint)(prog_vtx)
+    u_face = gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_vtx, b"uFace")
+    u_heights = gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_vtx, b"uHeights")
+    gl.fn("FramebufferTexture2D", None, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_int)(
+        0x8D40, 0x8CE0, 0x0DE1, snow_out_tex, 0)
+    gl.fn("Viewport", None, C.c_int, C.c_int, C.c_int, C.c_int)(0, 0, 1, 1)
+
+    def run_vtx_decode(face, qy0, qy1):
+        heights = (qy0 & 0xFFFF) | ((qy1 & 0xFFFF) << 16)
+        gl.fn("Uniform1ui", None, C.c_int, C.c_uint)(u_face, face)
+        gl.fn("Uniform1ui", None, C.c_int, C.c_uint)(u_heights, heights)
+        gl.fn("DrawArrays", None, C.c_uint, C.c_int, C.c_int)(0x0004, 0, 3)
+        rb = (C.c_float * 4)()
+        gl.fn("ReadPixels", None, C.c_int, C.c_int, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_void_p)(
+            0, 0, 1, 1, 0x1908, 0x1406, rb)
+        return (rb[0], rb[1], rb[2], rb[3])
+
+    vtx_cases = [
+        ("max_height_profiled_snowable_observed", 1, 65535, 65535 ^ 35 ^ 0x8000 ^ 0x4000, (16383.75, 16383.75, 35.0, 3.0)),
+        ("max_height_profiled_snowable_unobserved", 1, 65535, 65535 ^ 35 ^ 0x8000, (16383.75, 16383.75, 35.0, 1.0)),
+        ("max_height_profiled_nonsnowable_observed", 1, 65535, 65535 ^ 35 ^ 0x4000, (16383.75, 16383.75, 35.0, 2.0)),
+        ("max_height_plain_snowable", 1, 65535, 65535 ^ 0x8000, (16383.75, 16383.75, 0.0, 1.0)),
+        ("side_face_untouched", 2, 400, 440, (100.0, 110.0, 0.0, 0.0)),
+    ]
+    for label, face, qy0, qy1, exp_v in vtx_cases:
+        got_v = run_vtx_decode(face, qy0, qy1)
+        assert max(abs(got_v[i] - exp_v[i]) for i in range(4)) < 1e-4, \
+            f"vtx decode {label}: got={got_v} expected={exp_v}"
+        print(f"  fixture vtx_{label}: ok")
+        snow_cases_checked += 1
+
+    # 7. Verify live Stage C seasonal snow prediction (snow_predict_block + mapped_block + snow_and_band_block)
+    #    against a real 4x4 RGBA8 vhSnowField texture on OpenGL 3.3 Core.
+    stagec_fsh = f"""#version 330 core
+#define VH_PACKED 1
+uniform sampler2D blockAtlas;
+uniform vec2 blockAtlasSize;
+uniform sampler2D blockTable;
+uniform int blockTextureEnabled;
+uniform float blockTextureStrength;
+uniform float blockTextureMipLimit;
+uniform float groundTextureDetail;
+uniform int vhSnowTextureSlot;
+uniform vec3 vhSnowAlbedo;
+uniform sampler2D vhSnowField;
+uniform int vhSnowFieldEnabled;
+uniform int vhSnowMinCellX;
+uniform int vhSnowMinCellZ;
+uniform int vhSnowCapacity;
+uniform float vhSnowSeaLevel;
+uniform float vhSnowMapHeight;
+uniform float vhSnowAccumMax;
+uniform sampler2D climateField;
+uniform int climateFieldEnabled;
+uniform int climateMinCellX;
+uniform int climateMinCellZ;
+uniform int climateCapacity;
+uniform float columnBlocks;
+uniform int maskSectionOriginX;
+uniform int maskSectionOriginZ;
+uniform vec3 uNormal;
+uniform vec3 uSectionLocal;
+uniform vec3 uTerrainPos;
+uniform vec3 uBaseRgb;
+uniform vec3 uTint;
+uniform int uBand;
+uniform int uSurfaceFlags;
+uniform float uFrostBlend;
+uniform float uYLevel;
+uniform float uSnowLine;
+layout(location = 0) out vec4 outRgba;
+vec4 climateCell(int cellX, int cellZ) {{
+    int wrap = climateCapacity - 1;
+    return texelFetch(climateField, ivec2(cellX & wrap, cellZ & wrap), 0);
+}}
+float snapToPlane(float v, float step) {{
+    float nearest = floor(v / step + 0.5) * step;
+    return abs(v - nearest) < 0.03125 ? nearest : v;
+}}
+{hash_funcs_block}
+void main() {{
+    const bool translucent = false;
+    int band = uBand;
+    int vhBlockSlot = 1;
+    int vhFaceAxis = 1;
+    int vhSurfaceFlags = uSurfaceFlags;
+    vec3 normal = uNormal;
+    vec3 sectionLocal = uSectionLocal;
+    vec3 terrainPos = uTerrainPos;
+    float bandWeight = 1.0;
+    float yLevel = uYLevel;
+    float snowLineAtVertex = uSnowLine;
+    vec3 tint = uTint;
+    bool vhFrostUnmapped = false;
+    float vhFrostAlpha = uFrostBlend;
+    float vhFrostBlend = uFrostBlend;
+    float vhTextureShown = 0.0;
+{snow_predict_block}
+{mapped_block}
+    vec3 albedo = uBaseRgb * vhSurfaceTint;
+{snow_and_band_block}
+    outRgba = vec4(albedo, vhTextureShown);
+}}
+"""
+    prog_stagec = gl.program(fullscreen_vsh, stagec_fsh)
+
+    snow_accum_max = 8.6
+
+    def enc_accum(v):
+        return max(0, min(255, int(round((v + 1.0) * (255.0 / (snow_accum_max + 1.0))))))
+
+    # 4x4 RGBA8 snow field:
+    # cell (0,0): valid (16) + quad 1 fresh (2) = 18; winter full snow (low=7.5, high=8.6)
+    # cell (1,0): valid (16) + quad 0 fresh (1) = 17; summer melted (low=-1.0, high=-0.5)
+    # cell (2,0): INVALID (0, spread/unknown climate); high accum bytes ignored
+    # cell (3,0): valid (16); mountain gradient (low=0.0, high=8.6) for Opus #3 / Sol #5 snow-line accuracy + sea clamp
+    # cell (0,1): valid (16); exact mid-threshold accum=1.35 (low=1.35, high=1.35)
+    # cell (0,2): valid (16) + quad 0 fresh (1) = 17; winter full snow (for 512k boundary test at maskSectionOriginX=16000)
+    sf_cap = 4
+    sf_bytes = bytearray(sf_cap * sf_cap * 4)
+
+    def set_sf(cx, cz, low, high, meta):
+        idx = ((cz & (sf_cap - 1)) * sf_cap + (cx & (sf_cap - 1))) * 4
+        sf_bytes[idx + 0] = enc_accum(low)
+        sf_bytes[idx + 1] = enc_accum(high)
+        sf_bytes[idx + 2] = meta & 0xFF
+        sf_bytes[idx + 3] = 255
+
+    set_sf(0, 0, 7.5, 8.6, 16 | (1 << 1))
+    set_sf(1, 0, -1.0, -0.5, 16 | (1 << 0))
+    set_sf(2, 0, 8.6, 8.6, 0)  # invalid snow prediction, OBSERVED in climateField (alpha=255)
+    set_sf(2, 1, 8.6, 8.6, 0)  # invalid snow prediction, UNOBSERVED worldgen peek in climateField (alpha=50)
+    set_sf(3, 0, 0.0, 8.6, 16)
+    set_sf(0, 1, 1.35, 1.35, 16)
+    set_sf(0, 2, 7.5, 8.6, 16 | (1 << 0))
+
+    # Matching 4x4 RGBA8 climateField: default alpha=255 (observed); cell (2,1) alpha=50 (unobserved peek!)
+    cl_bytes = bytearray(sf_cap * sf_cap * 4)
+    for i in range(sf_cap * sf_cap):
+        cl_bytes[i * 4 + 3] = 255
+    cl_bytes[(1 * sf_cap + 2) * 4 + 3] = 50
+    cl_tid = C.c_uint()
+    gl.fn("GenTextures", None, C.c_int, C.POINTER(C.c_uint))(1, C.byref(cl_tid))
+    gl.fn("BindTexture", None, C.c_uint, C.c_uint)(0x0DE1, cl_tid)
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x2801, 0x2600)
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x2800, 0x2600)
+    cl_arr = (C.c_ubyte * len(cl_bytes)).from_buffer(cl_bytes)
+    gl.fn("TexImage2D", None, C.c_uint, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int,
+          C.c_uint, C.c_uint, C.c_void_p)(0x0DE1, 0, 0x8058, sf_cap, sf_cap, 0, 0x1908, 0x1401, cl_arr)
+
+    sf_tid = C.c_uint()
+    gl.fn("GenTextures", None, C.c_int, C.POINTER(C.c_uint))(1, C.byref(sf_tid))
+    gl.fn("BindTexture", None, C.c_uint, C.c_uint)(0x0DE1, sf_tid)
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x2801, 0x2600)
+    gl.fn("TexParameteri", None, C.c_uint, C.c_uint, C.c_int)(0x0DE1, 0x2800, 0x2600)
+    sf_arr = (C.c_ubyte * len(sf_bytes)).from_buffer(sf_bytes)
+    gl.fn("TexImage2D", None, C.c_uint, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int,
+          C.c_uint, C.c_uint, C.c_void_p)(0x0DE1, 0, 0x8058, sf_cap, sf_cap, 0, 0x1908, 0x1401, sf_arr)
+
+    def run_stagec(*, origin_x, origin_z, local_xz, band, surface_flags=1, frost=0.0, y_level=110.0,
+                   min_cx=0, min_cz=0, base_rgb=ground_mean, tint_rgb=(1.0, 1.0, 1.0),
+                   snow_line=200.0, col_blocks=1.0):
+        gl.fn("UseProgram", None, C.c_uint)(prog_stagec)
+
+        def u1i(name, v):
+            loc = gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_stagec, name.encode())
+            if loc >= 0:
+                gl.fn("Uniform1i", None, C.c_int, C.c_int)(loc, v)
+
+        def u1f(name, v):
+            loc = gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_stagec, name.encode())
+            if loc >= 0:
+                gl.fn("Uniform1f", None, C.c_int, C.c_float)(loc, v)
+
+        def u2f(name, x, y):
+            loc = gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_stagec, name.encode())
+            if loc >= 0:
+                gl.fn("Uniform2f", None, C.c_int, C.c_float, C.c_float)(loc, x, y)
+
+        def u3f(name, v):
+            loc = gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(prog_stagec, name.encode())
+            if loc >= 0:
+                gl.fn("Uniform3f", None, C.c_int, C.c_float, C.c_float, C.c_float)(loc, v[0], v[1], v[2])
+
+        gl.fn("ActiveTexture", None, C.c_uint)(0x84C0)
+        gl.fn("BindTexture", None, C.c_uint, C.c_uint)(0x0DE1, atlas_tid)
+        u1i("blockAtlas", 0)
+        gl.fn("ActiveTexture", None, C.c_uint)(0x84C1)
+        gl.fn("BindTexture", None, C.c_uint, C.c_uint)(0x0DE1, table_tid)
+        u1i("blockTable", 1)
+        gl.fn("ActiveTexture", None, C.c_uint)(0x84C2)
+        gl.fn("BindTexture", None, C.c_uint, C.c_uint)(0x0DE1, sf_tid)
+        u1i("vhSnowField", 2)
+        gl.fn("ActiveTexture", None, C.c_uint)(0x84C3)
+        gl.fn("BindTexture", None, C.c_uint, C.c_uint)(0x0DE1, cl_tid)
+        u1i("climateField", 3)
+        u1i("climateFieldEnabled", 1)
+        u1i("climateMinCellX", min_cx)
+        u1i("climateMinCellZ", min_cz)
+        u1i("climateCapacity", sf_cap)
+        u2f("blockAtlasSize", 8.0, 1.0)
+        u1i("blockTextureEnabled", 1)
+        u1f("blockTextureStrength", 1.0)
+        u1f("blockTextureMipLimit", 4.0)
+        u1f("groundTextureDetail", 0.0)
+        u1i("vhSnowTextureSlot", 2)
+        u3f("vhSnowAlbedo", snow_mean)
+        u1i("vhSnowFieldEnabled", 1)
+        u1i("vhSnowMinCellX", min_cx)
+        u1i("vhSnowMinCellZ", min_cz)
+        u1i("vhSnowCapacity", sf_cap)
+        u1f("vhSnowSeaLevel", 110.0)
+        u1f("vhSnowMapHeight", 255.0)
+        u1f("vhSnowAccumMax", snow_accum_max)
+        u1f("columnBlocks", col_blocks)
+        u1i("maskSectionOriginX", origin_x)
+        u1i("maskSectionOriginZ", origin_z)
+        u3f("uNormal", (0.0, 1.0, 0.0))
+        u3f("uSectionLocal", (local_xz[0], y_level, local_xz[1]))
+        u3f("uTerrainPos", (origin_x * 32.0 + local_xz[0], y_level, origin_z * 32.0 + local_xz[1]))
+        u3f("uBaseRgb", base_rgb)
+        u3f("uTint", tint_rgb)
+        u1i("uBand", band)
+        u1i("uSurfaceFlags", surface_flags)
+        u1f("uFrostBlend", frost)
+        u1f("uYLevel", y_level)
+        u1f("uSnowLine", snow_line)
+        gl.fn("DrawArrays", None, C.c_uint, C.c_int, C.c_int)(0x0004, 0, 3)
+        rb = (C.c_float * 4)()
+        gl.fn("ReadPixels", None, C.c_int, C.c_int, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_void_p)(
+            0, 0, 1, 1, 0x1908, 0x1406, rb)
+        return (rb[0], rb[1], rb[2], rb[3])
+
+    # 7a. Stale + valid + snowable + winter (cell 0,0 quad 0; band=0; frost=0.8) -> full textured snow, frost skipped
+    g = run_stagec(origin_x=0, origin_z=0, local_xz=(tx + 0.5, 7.5), band=0, frost=0.8)
+    assert max(abs(g[i] - exp[i]) for i in range(3)) < 1e-4 and abs(g[3] - 1.0) < 1e-4, \
+        f"stagec_winter_flip mismatch: got={g} expected={exp}"
+    print("  fixture stagec_winter_flip_textured: ok")
+    snow_cases_checked += 1
+
+    # 7b. Sol #4: Fresh L0 quad 1 in SAME cell (0,0) + winter + band=0 + LOW legacy snowLine=50 -> STILL stays bare!
+    g = run_stagec(origin_x=0, origin_z=0, local_xz=(32.5, 7.5), band=0, frost=0.0, y_level=110.0, snow_line=50.0)
+    assert max(abs(g[i] - ground_texel[i]) for i in range(3)) < 1e-4 and abs(g[3] - 1.0) < 1e-4, \
+        f"stagec_fresh_quad_holds_bare_above_legacy_snowline mismatch: got={g} expected={ground_texel}"
+    print("  fixture stagec_fresh_quad_holds_bare_above_legacy_snowline: ok")
+    snow_cases_checked += 1
+
+    # 7b2. Sol #3: Coarse L1+ stand-in (columnBlocks=2.0) on fresh quad 1 does NOT inherit L0 freshness hold -> flips to snow!
+    g = run_stagec(origin_x=0, origin_z=0, local_xz=(32.5, 7.5), band=0, col_blocks=2.0)
+    assert g[0] > 0.80 and g[2] > 0.90 and abs(g[3] - 1.0) < 1e-4, \
+        f"stagec_coarse_standin_ignores_l0_fresh_hold mismatch: got={g}"
+    print("  fixture stagec_coarse_standin_ignores_l0_fresh_hold: ok")
+    snow_cases_checked += 1
+
+    # 7c. Stale + valid + snowable + summer (cell 1,0 quad 1; winter-captured band=3; frost=0.5) -> melts to frosted ground!
+    tint_green = (0.4, 0.8, 0.2)
+    frosted_tint = tuple(tint_green[i] * 0.5 + 0.5 for i in range(3))
+    exp_frosted_ground = tuple(ground_texel[i] * frosted_tint[i] for i in range(3))
+    g = run_stagec(origin_x=2, origin_z=0, local_xz=(35.5, 7.5), band=3, frost=0.5, tint_rgb=tint_green)
+    assert max(abs(g[i] - exp_frosted_ground[i]) for i in range(3)) < 1e-3 and abs(g[3] - 1.0) < 1e-4, \
+        f"stagec_summer_melt_with_frost mismatch: got={g} expected={exp_frosted_ground}"
+    print("  fixture stagec_summer_melt_with_frost: ok")
+    snow_cases_checked += 1
+
+    # 7d. Fresh quad 0 in summer cell (1,0) + band=3 -> keeps captured snow!
+    g = run_stagec(origin_x=2, origin_z=0, local_xz=(5.5, 7.5), band=3)
+    assert g[0] > 0.80 and g[2] > 0.90 and abs(g[3] - 1.0) < 1e-4, \
+        f"stagec_fresh_quad_holds_snow mismatch: got={g}"
+    print("  fixture stagec_fresh_quad_holds_snow: ok")
+    snow_cases_checked += 1
+
+    # 7e. Non-snowable (surface_flags=0) + stale + summer cell (1,0) quad 1 + band=3 -> preserves captured band 3!
+    g = run_stagec(origin_x=2, origin_z=0, local_xz=(35.5, 7.5), band=3, surface_flags=0)
+    assert g[0] > 0.80 and g[2] > 0.90 and abs(g[3] - 1.0) < 1e-4, \
+        f"stagec_nonsnowable_preserves_band3 mismatch: got={g}"
+    print("  fixture stagec_nonsnowable_preserves_band3: ok")
+    snow_cases_checked += 1
+
+    # 7e2. Sol #4: Fresh non-snowable bare face (surface_flags=0, band=0) ABOVE low legacy snowLine=50 -> stays bare!
+    g = run_stagec(origin_x=0, origin_z=0, local_xz=(32.5, 7.5), band=0, surface_flags=0, y_level=110.0, snow_line=50.0)
+    assert max(abs(g[i] - ground_texel[i]) for i in range(3)) < 1e-4, \
+        f"stagec_fresh_nonsnowable_above_legacy_snowline mismatch: got={g}"
+    print("  fixture stagec_fresh_nonsnowable_above_legacy_snowline: ok")
+    snow_cases_checked += 1
+
+    # 7f. Sol #1 (Round 4): Mixed 64-block boundary in the SAME invalid-prediction cell (2,0)
+    #     ABOVE low snowLine=50 (y=140):
+    #     - Observed bare quad (surface_flags=3: snowable + observed) -> stays bare (no snow-line bleed!)
+    #     - Unobserved worldgen-peek quad (surface_flags=1: snowable + UNOBSERVED) in the EXACT SAME cell -> gets snow cap!
+    #     - Observed band=3 quad (surface_flags=3) -> stays snow!
+    g_obs_bare = run_stagec(origin_x=4, origin_z=0, local_xz=(5.5, 7.5), band=0, surface_flags=3, y_level=140.0, snow_line=50.0)
+    g_unobs_peek = run_stagec(origin_x=4, origin_z=0, local_xz=(35.5, 7.5), band=0, surface_flags=1, y_level=140.0, snow_line=50.0)
+    g_obs_snow = run_stagec(origin_x=4, origin_z=0, local_xz=(5.5, 7.5), band=3, surface_flags=3, y_level=140.0, snow_line=50.0)
+    assert max(abs(g_obs_bare[i] - ground_texel[i]) for i in range(3)) < 1e-4, \
+        f"stagec_mixed_cell_observed_bare_stays_bare: got={g_obs_bare}"
+    assert max(abs(g_unobs_peek[i] - snow_mean[i]) for i in range(3)) < 1e-4, \
+        f"stagec_mixed_cell_unobserved_peek_gets_snow: got={g_unobs_peek} expected={snow_mean}"
+    assert g_obs_snow[0] > 0.80 and g_obs_snow[2] > 0.90, f"stagec_mixed_cell_observed_band3: got={g_obs_snow}"
+    print("  fixture stagec_mixed_cell_observed_vs_unobserved_same_cell: ok")
+    snow_cases_checked += 1
+
+    # 7g. Out-of-bounds cell (cell 4,0 outside [0,4)): observed bare quad stays bare even above low snowLine=50,
+    #     and never wraps into winter cell (0,0)!
+    g = run_stagec(origin_x=8, origin_z=0, local_xz=(5.5, 7.5), band=0, surface_flags=3, y_level=140.0, snow_line=50.0)
+    assert max(abs(g[i] - ground_texel[i]) for i in range(3)) < 1e-4, f"stagec_oob_no_wrap: got={g}"
+    print("  fixture stagec_oob_no_wrap: ok")
+    snow_cases_checked += 1
+
+    # 7h. Opus #3 / Sol #5: Mountain cell (3,0: low=0.0, high=8.6, sea=110, top=255):
+    #     - Below sea level (y=80) clamps to accumLow=0 -> bare; high y=250 -> full snow.
+    #     - Exact unclamped midpoint 1.35 is at y = 110 + (1.35/8.6)*(255-110) = 132.76:
+    #       at y=131.5 (< 132.76) snowMix < 0.5 (shown > 0.5); at y=134.0 (> 132.76) snowMix > 0.5 (shown < 0.5)!
+    g_low = run_stagec(origin_x=6, origin_z=0, local_xz=(5.5, 7.5), band=0, y_level=80.0)
+    g_below = run_stagec(origin_x=6, origin_z=0, local_xz=(5.5, 7.5), band=0, y_level=131.5)
+    g_above = run_stagec(origin_x=6, origin_z=0, local_xz=(5.5, 7.5), band=0, y_level=134.0)
+    g_high = run_stagec(origin_x=6, origin_z=0, local_xz=(5.5, 7.5), band=0, y_level=250.0)
+    assert max(abs(g_low[i] - ground_texel[i]) for i in range(3)) < 1e-4, f"stagec_below_sea_clamp: got={g_low}"
+    assert g_below[3] > 0.55 and g_above[3] < 0.45, \
+        f"stagec_8_6_snowline_accuracy (midpoint 132.76): y=131.5 shown={g_below[3]:.3f}, y=134.0 shown={g_above[3]:.3f}"
+    assert g_high[0] > 0.80 and g_high[2] > 0.90 and abs(g_high[3] - 1.0) < 1e-4, f"stagec_high_alt_snow: got={g_high}"
+    print(f"  fixture stagec_altitude_8_6_snowline_and_sea_clamp: ok (y131.5_shown={g_below[3]:.3f}, y134.0_shown={g_above[3]:.3f})")
+    snow_cases_checked += 1
+
+    # 7i. Mid-threshold partial accumulation (cell 0,1: accum=1.35 encoded in [-1, 8.6])
+    g = run_stagec(origin_x=0, origin_z=2, local_xz=(5.5, 7.5), band=0)
+    q135 = -1.0 + enc_accum(1.35) * ((snow_accum_max + 1.0) / 255.0)
+    t_mid = max(0.0, min(1.0, (q135 - 1.1) / 0.5))
+    exp_mid_snow = t_mid * t_mid * (3.0 - 2.0 * t_mid)
+    assert abs(g[3] - (1.0 - exp_mid_snow)) < 1e-3 and g[0] > ground_texel[0] + 0.15 and g[0] < snow_mean[0] - 0.15, \
+        f"stagec_partial_accum_blend mismatch: got={g} expected_shown={1.0 - exp_mid_snow:.4f}"
+    print(f"  fixture stagec_partial_accum_blend: ok (shown={g[3]:.4f}, expected={1.0 - exp_mid_snow:.4f})")
+    snow_cases_checked += 1
+
+    # 7j. 512k world coordinate exact quadrant boundary (maskSectionOriginX=16000 -> cell 8000 maps to ring (0,2)):
+    #     quad 0 (local.x=31.97) is fresh -> bare; quad 1 (local.x=32.03) is stale -> winter snow!
+    g_q0 = run_stagec(origin_x=16000, origin_z=4, local_xz=(31.97, 7.5), band=0, min_cx=8000, min_cz=2)
+    g_q1 = run_stagec(origin_x=16000, origin_z=4, local_xz=(32.03, 7.5), band=0, min_cx=8000, min_cz=2)
+    assert max(abs(g_q0[i] - ground_texel[i]) for i in range(3)) < 1e-4, f"stagec_512k_quad0_fresh: got={g_q0}"
+    assert g_q1[0] > 0.80 and g_q1[2] > 0.90, f"stagec_512k_quad1_stale: got={g_q1}"
+    print("  fixture stagec_512k_exact_quadrant_boundary: ok")
     snow_cases_checked += 1
 
     print(f"frost-shader-check passed ({len(names)} shader programs compiled & linked, {len(cases) + 1 + snow_cases_checked} GPU pixel fixtures)")

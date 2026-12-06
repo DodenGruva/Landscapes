@@ -22,7 +22,7 @@ void main()
 
     uint vhFace = (vhGeometry >> 28u) & 7u;
     float vhY0 = float(vhHeights & 65535u) * 0.25;
-    float vhY1 = float(vhHeights >> 16u) * 0.25;
+    float vhY1 = vhFace < 2u ? vhY0 : float(vhHeights >> 16u) * 0.25;
 
     // Skip markers, flowers, crossed reed sheets, bottom faces (LodPackedFace.Bottom == 0, never
     // face a sun above the horizon) and solid walls facing away from the sun; keep sun-facing

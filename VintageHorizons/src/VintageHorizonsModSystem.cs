@@ -666,10 +666,16 @@ public partial class VintageHorizonsModSystem : ModSystem
             LodPaletteRepair.Fill(section, AtlasColorOf) + RepairPlaceholderEntries(section);
         pipeline.RecolorForeignSection = RecolorForeignSection;
         pipeline.CaptureObserved = NoteSighting;
+        pipeline.CurrentJumpGeneration = () => renderer?.CalendarJumpGeneration ?? 0;
+        pipeline.ShouldAllowFreshSnow = () => renderer == null
+            || renderer.AllowsFreshSnowAtAcquisition(Environment.TickCount64);
         pipeline.ForeignContentChanged = (key, section) =>
         {
             if (LodSightings.Validate(seenDays, key, section, IsFruitFoliageId, SaveSighting))
                 renderer.FruitSeason?.Restamped(key);
+            if (LodWorld.KeyLevel(key) == 0
+                && LodSightings.InvalidateWholeColumn(seenDays, key, SaveSighting, pipeline.LastForeignChangedQuadrants))
+                renderer.NoteSnowCellFreshnessChanged(LodWorld.KeySx(key), LodWorld.KeySz(key));
         };
         renderer = new LodTerrainRenderer(
             capi, pipeline.World, pipeline.Worker, tints, () => pipeline.WorldEpoch,
@@ -684,6 +690,8 @@ public partial class VintageHorizonsModSystem : ModSystem
             WaterSeamStripBlocks = config.WaterSeamStripBlocks,
             SuppressUnknownWaterWalls = config.SuppressUnknownWaterWalls,
             TextureSlotSourceReady = pipeline.TextureSlotsPrepared,
+            SnowQuadrantFresh = IsSnowQuadrantFresh,
+            CalendarJumped = OnClientCalendarJump,
             PlantTexturesEnabled = startupVisuals.PlantTexturesOn,
             ReedShapesEnabled = startupVisuals.ReedShapesOn,
             VineShapesEnabled = startupVisuals.VineShapesOn,
@@ -1045,9 +1053,11 @@ public partial class VintageHorizonsModSystem : ModSystem
     {
         // A column with a seen fruit tree goes ahead of the rest: a crown that changes while the
         // game draws it must reach the cache before the game can stop drawing it (Sol, round 21).
+        // Check HasFruitSighting (not HasColumn) so whole-column snow sightings never flood the
+        // urgent fruit-tree capture queue.
         long key = LodWorld.SectionKey(0, chunkCoord.X >> 1, chunkCoord.Z >> 1);
         pipeline.QueueColumn(chunkCoord.X, chunkCoord.Z,
-            urgent: seenDays.HasColumn(key, LodSeenDays.QuadrantOf(chunkCoord.X, chunkCoord.Z)));
+            urgent: seenDays.HasFruitSighting(key, LodSeenDays.QuadrantOf(chunkCoord.X, chunkCoord.Z)));
     }
 
     void OnGameTick(float dt)
@@ -3768,6 +3778,8 @@ public partial class VintageHorizonsModSystem : ModSystem
         seenDays.Clear();
         seenDays.Load(pipeline.LoadSeenDays());
         sightingRefreshStep = long.MinValue;
+        wholeColumnRefreshStep = long.MinValue;
+        startupWholeColumnPruned = false;
         renderer.FruitSeason?.Reset();
         joinClock.Restart();
         joinStallReported = false;
@@ -7705,38 +7717,93 @@ public partial class VintageHorizonsModSystem : ModSystem
     void NoteSighting(long key, int chunkX, int chunkZ, double day,
         IReadOnlyCollection<(int BlockId, string Variant)> looks, bool[] captured)
     {
-        // A capture with no crown still counts: it forgets the sightings its column no longer holds.
+        // A capture with no crown still counts: it forgets old crown sightings and stamps
+        // whole-column snow freshness (outside the post-jump catch-up grace window).
         int quadrant = LodSeenDays.QuadrantOf(chunkX, chunkZ);
-        if (double.IsNaN(day) || LodWorld.KeyLevel(key) != 0 || (looks.Count == 0 && !seenDays.HasColumn(key, quadrant))
+        if (double.IsNaN(day) || LodWorld.KeyLevel(key) != 0
             || !pipeline.World.Sections.TryGetValue(key, out LodSection? section)) return;
-        if (LodSightings.Note(seenDays, key, quadrant, section, day,
-                IsFruitFoliageId, LodFruitSeason.StepDays, SaveSighting, column => captured[column],
-                capi?.World.Calendar?.TotalDays ?? double.NaN))
-            renderer.FruitSeason?.Restamped(key);
+        double nowDay = capi?.World.Calendar?.TotalDays ?? double.NaN;
+        if (looks.Count > 0 || seenDays.HasFruitSighting(key, quadrant))
+        {
+            if (LodSightings.Note(seenDays, key, quadrant, section, day,
+                    IsFruitFoliageId, LodFruitSeason.StepDays, SaveSighting, column => captured[column],
+                    nowDay))
+                renderer.FruitSeason?.Restamped(key);
+        }
+        bool allowFreshSnow = renderer.AllowsFreshSnowAtApply(
+            pipeline.LastObservedJumpGeneration, pipeline.LastObservedAllowFreshSnow);
+        if (LodSightings.NoteWholeColumn(seenDays, key, quadrant, day,
+                LodFruitSeason.StepDays, SaveSighting, column => captured[column],
+                nowDay, allowFreshSnow))
+        {
+            renderer.NoteSnowCellFreshnessChanged(LodWorld.KeySx(key), LodWorld.KeySz(key));
+        }
+    }
+
+    bool IsSnowQuadrantFresh(int cellX, int cellZ, int quadrant, double nowDay)
+    {
+        long l0Key = LodWorld.SectionKey(0, cellX, cellZ);
+        return seenDays.HasFreshWholeColumn(l0Key, quadrant, nowDay, LodSightings.WholeColumnHoldDays);
+    }
+
+    void OnClientCalendarJump(double nowDay, bool isBackward)
+    {
+        // Owner requirement: recently visited chunks flip immediately on /time set or
+        // SeasonOverride changes. Clear whole-column snow sightings in memory and SQLite so a
+        // clock rewind can never resurrect a pre-jump hold when time crosses that date again.
+        foreach (var (key, quadrant) in seenDays.ClearWholeColumnSightings())
+            SaveSighting(key, quadrant, LodSeenDays.WholeColumn, double.NaN, Array.Empty<ulong>());
+        renderer.ClearSnowFreshnessBits();
     }
 
     long sightingRefreshStep = long.MinValue;
+    long wholeColumnRefreshStep = long.MinValue;
+    bool startupWholeColumnPruned;
 
     /// <summary>
     /// Once per root step: every sighted chunk column the game still has loaded is seen again, so a
     /// crown's hold starts when its column is let go, not at its last capture (Sol, round 20). A
     /// loaded column's crowns are recaptured whenever they change, so what is cached is what the
-    /// game draws.
+    /// game draws. Whole-column snow holds use their own step marker so a step landing inside the
+    /// post-jump grace window still renews loaded columns as soon as grace ends.
     /// </summary>
     void RefreshSightings()
     {
         if (capi == null || seenDays.ColumnCount == 0) return;
         double day = capi.World.Calendar?.TotalDays ?? double.NaN;
         if (double.IsNaN(day)) return;
-        long step = (long)Math.Floor(day / LodFruitSeason.StepDays);
-        if (step == sightingRefreshStep) return;
-        sightingRefreshStep = step;
         IBlockAccessor blocks = capi.World.BlockAccessor;
-        foreach (long key in LodSightings.Refresh(seenDays,
-                     k => pipeline.World.Sections.TryGetValue(k, out LodSection? s) ? s : null,
-                     (cx, cz) => blocks.GetMapChunk(cx, cz) != null,
-                     day, IsFruitFoliageId, SaveSighting))
-            renderer.FruitSeason?.Restamped(key);
+        long nowMs = Environment.TickCount64;
+        bool calendarSettled = renderer.IsCalendarSettled(nowMs);
+        if (!startupWholeColumnPruned && calendarSettled && renderer.AllowsFreshSnowAtAcquisition(nowMs))
+        {
+            startupWholeColumnPruned = true;
+            int pruned = seenDays.PruneExpiredWholeColumns(day, LodSightings.WholeColumnHoldDays, SaveSighting);
+            if (pruned > 0)
+                Mod.Logger.Notification("[VintageHorizons] Pruned {0} expired whole-column snow sightings at day {1:0.0}.", pruned, day);
+        }
+        long step = (long)Math.Floor(day / LodFruitSeason.StepDays);
+        if (step != sightingRefreshStep)
+        {
+            sightingRefreshStep = step;
+            foreach (long key in LodSightings.Refresh(seenDays,
+                         k => pipeline.World.Sections.TryGetValue(k, out LodSection? s) ? s : null,
+                         (cx, cz) => blocks.GetMapChunk(cx, cz) != null,
+                         day, IsFruitFoliageId, SaveSighting))
+                renderer.FruitSeason?.Restamped(key);
+        }
+        if (step != wholeColumnRefreshStep && calendarSettled && renderer.AllowsFreshSnowAtAcquisition(nowMs))
+        {
+            wholeColumnRefreshStep = step;
+            int beforeCount = seenDays.WholeColumnCount;
+            foreach (long key in LodSightings.RefreshWholeColumn(seenDays,
+                         (cx, cz) => blocks.GetMapChunk(cx, cz) != null,
+                         day, LodSightings.WholeColumnHoldDays, SaveSighting))
+                renderer.NoteSnowCellFreshnessChanged(LodWorld.KeySx(key), LodWorld.KeySz(key));
+            int prunedHere = beforeCount - seenDays.WholeColumnCount;
+            if (prunedHere > 0)
+                Mod.Logger.Notification("[VintageHorizons] Pruned {0} expired whole-column snow sightings during refresh at day {1:0.0}.", prunedHere, day);
+        }
     }
 
     void SaveSighting(long key, int quadrant, string look, double day, ulong[] runs) =>

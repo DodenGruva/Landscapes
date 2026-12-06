@@ -36,8 +36,12 @@ public sealed class LodSeenDays
     }
 
     readonly Dictionary<(long Key, int Quadrant), Dictionary<string, Sighting>> days = new();
+    readonly HashSet<(long Key, int Quadrant)> wholeColumnKeys = new();
+    readonly HashSet<(long Key, int Quadrant)> fruitColumnKeys = new();
 
     public int ColumnCount => days.Count;
+    public int WholeColumnCount => wholeColumnKeys.Count;
+    public int FruitColumnCount => fruitColumnKeys.Count;
 
     public int LookCount
     {
@@ -52,8 +56,49 @@ public sealed class LodSeenDays
     /// <summary>Every chunk column holding a sighting, as (section, quadrant).</summary>
     public IEnumerable<(long Key, int Quadrant)> Columns => days.Keys;
 
+    /// <summary>Chunk columns holding a <see cref="WholeColumn"/> terrain snow sighting.</summary>
+    public IEnumerable<(long Key, int Quadrant)> WholeColumns => wholeColumnKeys;
+
+    /// <summary>Chunk columns holding at least one fruit-tree crown sighting.</summary>
+    public IEnumerable<(long Key, int Quadrant)> FruitColumns => fruitColumnKeys;
+
     /// <summary>Whether anything in a chunk column was ever seen.</summary>
     public bool HasColumn(long key, int quadrant) => days.ContainsKey((key, quadrant));
+
+    /// <summary>
+    /// Whether this chunk column holds any living fruit-tree crown sighting (excluding
+    /// <see cref="WholeColumn"/> terrain snow sightings so urgent fruit recapture stays scoped to trees).
+    /// </summary>
+    public bool HasFruitSighting(long key, int quadrant) => fruitColumnKeys.Contains((key, quadrant));
+
+    /// <summary>
+    /// Whether this chunk column has a fresh whole-column sighting within <paramref name="holdDays"/>
+    /// of <paramref name="nowDay"/>. Future-dated sightings (after a clock rewind) and sightings older
+    /// than <paramref name="holdDays"/> (after a forward jump or elapsed time) both return false.
+    /// </summary>
+    public bool HasFreshWholeColumn(long key, int quadrant, double nowDay, double holdDays) =>
+        !double.IsNaN(nowDay)
+        && TryGet(key, quadrant, WholeColumn, out Sighting held)
+        && nowDay >= held.Day
+        && nowDay - held.Day <= holdDays;
+
+    /// <summary>
+    /// Remove all <see cref="WholeColumn"/> sightings in memory (for example on a calendar jump or
+    /// season override so recently visited chunks flip immediately). Returns the affected columns
+    /// so the caller can remove them from persistent storage as well.
+    /// </summary>
+    public List<(long Key, int Quadrant)> ClearWholeColumnSightings()
+    {
+        var cleared = new List<(long Key, int Quadrant)>(wholeColumnKeys.Count);
+        foreach (var col in wholeColumnKeys.ToArray())
+        {
+            if (days.TryGetValue(col, out var looks) && looks.Remove(WholeColumn) && looks.Count == 0)
+                days.Remove(col);
+            cleared.Add(col);
+        }
+        wholeColumnKeys.Clear();
+        return cleared;
+    }
 
     /// <summary>The looks seen in a chunk column, with their sightings.</summary>
     public IEnumerable<KeyValuePair<string, Sighting>> LooksIn(long key, int quadrant) =>
@@ -118,6 +163,8 @@ public sealed class LodSeenDays
         var sighting = new Sighting(day, runs);
         if (looks.TryGetValue(look, out Sighting held) && held.Same(sighting)) return false;
         looks[look] = sighting;
+        if (look == WholeColumn) wholeColumnKeys.Add((key, quadrant));
+        else fruitColumnKeys.Add((key, quadrant));
         return true;
     }
 
@@ -139,7 +186,8 @@ public sealed class LodSeenDays
         if (!double.IsNaN(now) && day > now) day = now;
         if (TryGet(key, quadrant, look, out Sighting held))
         {
-            if (day < held.Day && !double.IsNaN(now) && now >= held.Day && Common(held.Runs, runs).Length > 0)
+            if (day < held.Day && !double.IsNaN(now) && now >= held.Day
+                && (look == WholeColumn || Common(held.Runs, runs).Length > 0))
                 day = held.Day;
             if (held.Runs.AsSpan().SequenceEqual(runs) && day >= held.Day && day - held.Day < interval) return false;
         }
@@ -160,18 +208,66 @@ public sealed class LodSeenDays
     /// <summary>Forget a look's sighting in a chunk column. True when there was one.</summary>
     public bool Forget(long key, int quadrant, string look)
     {
-        if (!days.TryGetValue((key, quadrant), out var looks) || !looks.Remove(look)) return false;
-        if (looks.Count == 0) days.Remove((key, quadrant));
+        var col = (key, quadrant);
+        if (!days.TryGetValue(col, out var looks) || !looks.Remove(look)) return false;
+        if (look == WholeColumn)
+        {
+            wholeColumnKeys.Remove(col);
+        }
+        else
+        {
+            bool stillFruit = false;
+            foreach (string k in looks.Keys)
+                if (k != WholeColumn) { stillFruit = true; break; }
+            if (!stillFruit) fruitColumnKeys.Remove(col);
+        }
+        if (looks.Count == 0) days.Remove(col);
         return true;
     }
 
     /// <summary>Take in what the cache remembers, as the store reads it at world start.</summary>
-    public void Load(IEnumerable<(long Key, int Quadrant, string Look, double Day, ulong[] Runs)> rows)
+    public void Load(IEnumerable<(long Key, int Quadrant, string Look, double Day, ulong[] Runs)> rows,
+        double nowDay = double.NaN, double wholeColumnHoldDays = double.NaN,
+        Action<long, int, string, double, ulong[]>? deleteExpired = null)
     {
-        foreach (var (key, quadrant, look, day, runs) in rows) Stamp(key, quadrant, look, day, runs);
+        bool prune = !double.IsNaN(nowDay) && !double.IsNaN(wholeColumnHoldDays);
+        foreach (var (key, quadrant, look, day, runs) in rows)
+        {
+            if (prune && look == WholeColumn && (nowDay < day || nowDay - day > wholeColumnHoldDays))
+            {
+                deleteExpired?.Invoke(key, quadrant, look, double.NaN, Array.Empty<ulong>());
+                continue;
+            }
+            Stamp(key, quadrant, look, day, runs);
+        }
     }
 
-    public void Clear() => days.Clear();
+    /// <summary>
+    /// Prune expired or future-dated <see cref="WholeColumn"/> sightings in memory and optionally
+    /// queue SQLite deletions, keeping startup load and refresh scans bounded.
+    /// </summary>
+    public int PruneExpiredWholeColumns(double nowDay, double holdDays,
+        Action<long, int, string, double, ulong[]>? deleteExpired = null)
+    {
+        if (double.IsNaN(nowDay) || double.IsNaN(holdDays)) return 0;
+        int pruned = 0;
+        foreach (var (key, quadrant) in wholeColumnKeys.ToArray())
+        {
+            if (!TryGet(key, quadrant, WholeColumn, out Sighting held)) continue;
+            if (nowDay >= held.Day && nowDay - held.Day <= holdDays) continue;
+            Forget(key, quadrant, WholeColumn);
+            deleteExpired?.Invoke(key, quadrant, WholeColumn, double.NaN, Array.Empty<ulong>());
+            pruned++;
+        }
+        return pruned;
+    }
+
+    public void Clear()
+    {
+        days.Clear();
+        wholeColumnKeys.Clear();
+        fruitColumnKeys.Clear();
+    }
 
     /// <summary>Runs as the store keeps them: eight bytes each, little-endian.</summary>
     public static byte[] Pack(ulong[] runs)
@@ -349,7 +445,7 @@ public static class LodSightings
     {
         var moved = new HashSet<long>();
         if (double.IsNaN(day)) return moved;
-        foreach (var (key, quadrant) in seen.Columns.ToArray())
+        foreach (var (key, quadrant) in seen.FruitColumns.ToArray())
         {
             if (LodWorld.KeyLevel(key) != 0) continue;
             int chunkX = LodWorld.KeySx(key) * 2 + (quadrant & 1);
@@ -363,6 +459,86 @@ public static class LodSightings
                 ulong[] standing = Standing(section, quadrant, look, held.Runs, isFoliage);
                 if (standing.Length == 0 || !seen.Stamp(key, quadrant, look, day, standing)) continue;
                 save?.Invoke(key, quadrant, look, day, standing);
+                moved.Add(key);
+            }
+        }
+        return moved;
+    }
+
+    /// <summary>
+    /// Record a whole-column terrain snow sighting for a complete local capture. Skipped if the
+    /// capture was partial or taken before a calendar jump (<paramref name="allowFreshStamp"/> false).
+    /// </summary>
+    public static bool NoteWholeColumn(LodSeenDays seen, long key, int quadrant, double day,
+        double interval, Action<long, int, string, double, ulong[]>? save,
+        Func<int, bool>? captured = null, double now = double.NaN, bool allowFreshStamp = true)
+    {
+        if (!allowFreshStamp || double.IsNaN(day) || !Complete(quadrant, captured)) return false;
+        if (!seen.Sight(key, quadrant, LodSeenDays.WholeColumn, day, Array.Empty<ulong>(), interval, now))
+            return false;
+        seen.TryGet(key, quadrant, LodSeenDays.WholeColumn, out LodSeenDays.Sighting stamped);
+        save?.Invoke(key, quadrant, LodSeenDays.WholeColumn, stamped.Day, Array.Empty<ulong>());
+        return true;
+    }
+
+    /// <summary>
+    /// Hold window for local whole-column snow sightings: 1 full game day beyond the worst-case
+    /// <see cref="LodFruitSeason.StepDays"/> renewal interval so walking away from a loaded chunk
+    /// always preserves at least one full game day of its observed snow state.
+    /// </summary>
+    public const double WholeColumnHoldDays = LodFruitSeasonView.SeenHoldDays + LodFruitSeason.StepDays;
+
+    /// <summary>
+    /// Remove <see cref="WholeColumn"/> sightings in the quadrants named by
+    /// <paramref name="quadrantMask"/> (4-bit mask, default all 4 quadrants) when a foreign server
+    /// copy overwrites columns in an L0 section, leaving untouched sibling quadrants intact.
+    /// Returns true if any quadrant hold was removed.
+    /// </summary>
+    public static bool InvalidateWholeColumn(LodSeenDays seen, long key,
+        Action<long, int, string, double, ulong[]>? save, byte quadrantMask = 0x0F)
+    {
+        bool changed = false;
+        for (int q = 0; q < 4; q++)
+        {
+            if ((quadrantMask & (1 << q)) == 0) continue;
+            if (!seen.Forget(key, q, LodSeenDays.WholeColumn)) continue;
+            save?.Invoke(key, q, LodSeenDays.WholeColumn, double.NaN, Array.Empty<ulong>());
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// <summary>
+    /// Renew whole-column snow sightings for chunk columns the game still has loaded whenever
+    /// <paramref name="day"/> advances past the stored timestamp (caller already gates once per
+    /// <see cref="LodFruitSeason.StepDays"/>, so a loaded chunk is never skipped off-boundary),
+    /// and prune unloaded sightings that have expired past <paramref name="holdDays"/> (or are
+    /// future-dated after a rewind) so in-memory and SQLite storage stay bounded.
+    /// Returns the level-0 section keys whose freshness state changed.
+    /// </summary>
+    public static HashSet<long> RefreshWholeColumn(LodSeenDays seen, Func<int, int, bool> columnLoaded,
+        double day, double holdDays, Action<long, int, string, double, ulong[]>? save)
+    {
+        var moved = new HashSet<long>();
+        if (double.IsNaN(day)) return moved;
+        foreach (var (key, quadrant) in seen.WholeColumns.ToArray())
+        {
+            if (LodWorld.KeyLevel(key) != 0) continue;
+            if (!seen.TryGet(key, quadrant, LodSeenDays.WholeColumn, out LodSeenDays.Sighting held))
+                continue;
+            int chunkX = LodWorld.KeySx(key) * 2 + (quadrant & 1);
+            int chunkZ = LodWorld.KeySz(key) * 2 + (quadrant >> 1);
+            if (columnLoaded(chunkX, chunkZ))
+            {
+                if (day <= held.Day) continue;
+                if (!seen.Stamp(key, quadrant, LodSeenDays.WholeColumn, day, Array.Empty<ulong>())) continue;
+                save?.Invoke(key, quadrant, LodSeenDays.WholeColumn, day, Array.Empty<ulong>());
+                moved.Add(key);
+            }
+            else if (day < held.Day || day - held.Day > holdDays)
+            {
+                seen.Forget(key, quadrant, LodSeenDays.WholeColumn);
+                save?.Invoke(key, quadrant, LodSeenDays.WholeColumn, double.NaN, Array.Empty<ulong>());
                 moved.Add(key);
             }
         }

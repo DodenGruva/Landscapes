@@ -193,19 +193,26 @@ void main()
     vec3 vhSnowColor = (vhSnowAlbedo.r + vhSnowAlbedo.g + vhSnowAlbedo.b) > 0.0
         ? vhSnowAlbedo : vec3(0.898, 0.896, 0.974);
     float vhSnowUpness = !translucent ? clamp(normal.y, 0.0, 1.0) : 0.0;
-    // Band 3 is vanilla-observed snow coverage carried by this existing upward top face.
+    // Band 3 (when fresh or non-snowable) and full predicted seasonal snow (>= 0.999 on
+    // stale snowable exposed tops) both route into vanilla's live snow texture slot.
     // Requiring normal.y > 0.5 keeps vertical walls (even in VH_PURE_SOLID where vhFaceAxis
     // is defined as 1 and derivative normals can carry tiny positive float noise) and downward
     // faces off the snow path; vhFaceAxis < 4 preserves leaf-top cutout planes (vhFaceAxis == 6).
-    bool vhObservedSnowTop = !translucent && band == 3 && vhFaceAxis < 4
+    bool vhObservedSnowTop = !translucent && vhFullSnowCover && vhFaceAxis < 4
 #ifndef VH_PURE_SOLID
         && (vhFaceAxis == 0 || vhFaceAxis == 1)
 #endif
         && normal.y > 0.5;
-    // Unknown terrain keeps the climate/season snow-line fallback; no extra snow geometry is
-    // created in either case.
+    // Stale snowable tops with a valid seasonal prediction use vhPredictedSnow (adding winter
+    // snow or melting winter-captured band-3 ground back to grass/soil). Fresh L0 quadrants hold
+    // their exact captured state without falling through to the legacy altitude snow line;
+    // non-snowable faces and unobserved/spread cells preserve captured band 3 and the fallback.
     float vhSnowMix = !translucent
-        ? (band == 3 ? 1.0 : smoothstep(snowLineAtVertex, snowLineAtVertex + 24.0, yLevel)) * vhSnowUpness
+        ? (vhUsePredictedSnow
+            ? vhPredictedSnow
+            : (vhHoldCapturedSnow
+                ? (band == 3 ? 1.0 : 0.0)
+                : (band == 3 ? 1.0 : smoothstep(snowLineAtVertex, snowLineAtVertex + 24.0, yLevel)))) * vhSnowUpness
         : 0.0;
     if (vhObservedSnowTop) albedo = vhSnowColor;
 
@@ -432,7 +439,7 @@ void main()
         }
     }
 #endif
-    if (!translucent && band != 1 && band != 3 && vhFrostUnmapped && vhFrostBlend > 0.0) {
+    if (!translucent && band != 1 && !vhFullSnowCover && vhFrostUnmapped && vhFrostBlend > 0.0) {
         // Vanilla's unmapped frost path (colormap.fsh): frostable blocks without a colour
         // map (crops, fruit wood/twigs/deciduous blossoms, bamboo, mushrooms) blend toward
         // neutral luminance plus 0.2 * frostAlpha in cold weather.

@@ -69,13 +69,14 @@ uint vhSubBlockBox(uint profile)
 }
 
 // The box number this face carries, or 0 for a whole cell.
+// Masking & 0x3FFFu keeps Top cap bits 15 (snowable) and 14 (observed) out of the profile decode.
 uint vhSubBlockProfile(uint face, uint geometry, uint heights)
 {
     uint field = face == 2u ? (geometry >> 7u) & 127u
         : face == 3u ? geometry & 127u
         : face == 4u ? (geometry >> 21u) & 127u
         : face == 5u ? (geometry >> 14u) & 127u
-        : face < 2u ? 64u + ((heights ^ (heights >> 16u)) & 65535u)
+        : face < 2u ? 64u + ((heights ^ (heights >> 16u)) & 0x3FFFu)
         : 0u;
     return field > 64u && field - 64u < uint(VH_SUBBLOCK_COUNT) ? field - 64u : 0u;
 }

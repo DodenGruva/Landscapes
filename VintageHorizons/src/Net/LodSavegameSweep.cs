@@ -51,6 +51,9 @@ public class LodSavegameSweep
     const int MaxProbesInFlight = 256;
     const int MaxProbeIssuesPerTick = 16;
     const int MaxSnowSnapshotsPerPoll = 480;
+    const int MaxCanarySafetyChecksPerTick = 64;
+    const int MaxRefreshDiscardsPerTick = 64;
+    const double SnowCalendarJumpHours = 12.0;
     const double TickWorkBudgetMs = 1.0;
     const long SnowPollIntervalMs = 30_000;
 
@@ -85,9 +88,10 @@ public class LodSavegameSweep
     int probeIndex;
     int probesInFlight;
     int reported;
-    int nextCanaryRegion;
     int otherGenerationQueuePeak;
     long nextSnowPollMs;
+    double lastSnowCalendarHours = double.NaN;
+    bool canaryWakeDue;
     long listenerId;
     bool listenerRegistered;
     bool active;
@@ -1093,14 +1097,73 @@ public class LodSavegameSweep
         if (!AutomaticSnowRefresh) return;
 
         long now = sapi.World.ElapsedMilliseconds;
+        double nowHours = sapi.World.Calendar.TotalHours;
+        if (!double.IsNaN(lastSnowCalendarHours))
+        {
+            double deltaHours = nowHours - lastSnowCalendarHours;
+            if (deltaHours > SnowCalendarJumpHours)
+            {
+                // Sleeping or /time set forward: start a fresh equal-priority wake round so
+                // dormant regions nearest online players are woken first, and poll right away.
+                snowRefresh.BeginPriorityRound();
+                nextSnowPollMs = now;
+                canaryWakeDue = true;
+                logger.Detail(
+                    "Savegame sweep: calendar advanced {0:F1}h (sleep or /time set); re-prioritising snow refresh nearest players.",
+                    deltaHours);
+            }
+            else if (deltaHours < -1.0)
+            {
+                // Keep the consumed weather snapshot watermark on rewind: lowering it while
+                // retaining Levels would replay already-counted snapshots in vanilla's ring.
+                logger.Detail(
+                    "Savegame sweep: calendar rewound {0:F1}h; keeping weather snapshot watermark.",
+                    -deltaHours);
+            }
+        }
+        lastSnowCalendarHours = nowHours;
+
         if (now >= nextSnowPollMs)
         {
             nextSnowPollMs = now + SnowPollIntervalMs;
             ScheduleActiveWeatherPolls();
-            WakeOneDormantRegion();
+            canaryWakeDue = true;
+        }
+
+        snowRefresh.PollInFlightWakes(
+            now,
+            SnowWakeLoadTimeoutMs,
+            regionKey => sapi.WorldManager.GetMapRegion(regionKey) != null,
+            QueueWeatherPoll,
+            () => canaryWakeDue = true);
+
+        if (canaryWakeDue)
+        {
+            TryWakeOneDormantRegion(now);
         }
 
         PollOneWeatherRegion();
+    }
+
+    int SnowRefreshAllowance(long now, out bool playerHeld)
+    {
+        int allowance = LoadsAllowed(
+            refreshAllowance.Available(now, refreshPerSecond),
+            captureBacklog(), sapi.WorldManager.CurrentGeneratingChunkCount);
+        playerHeld = playerTerrainActivity.MustYield(now);
+        if (playerHeld)
+        {
+            allowance = Math.Min(allowance,
+                floorAllowance.Available(now, FloorPerSecond(refreshPerSecond)));
+        }
+        return allowance;
+    }
+
+    void SpendSnowRefreshAllowance(int count, bool playerHeld)
+    {
+        if (count <= 0) return;
+        refreshAllowance.Spend(count);
+        if (playerHeld) floorAllowance.Spend(count);
     }
 
     void PrimeSnowActivity()
@@ -1131,43 +1194,51 @@ public class LodSavegameSweep
     }
 
     /// <summary>
-    /// Vanilla advances snow history only for loaded map regions. One safe canary column
-    /// every 30 seconds wakes a dormant region, so all regions are eventually checked while
-    /// replacing the old one-column-per-second forever sweep with one thirtieth of a load per
-    /// second when everything is dormant.
+    /// Vanilla advances snow history only for loaded map regions. One safe canary column per
+    /// poll wakes the nearest unloaded dormant region in the current wake round, sharing the
+    /// snow refresh admission allowance with recaptures so a canary never stacks onto worldgen
+    /// or player streaming. If admission is currently denied, <see cref="canaryWakeDue"/> stays
+    /// armed and retries as soon as credit returns instead of waiting another 30 seconds.
     /// </summary>
-    void WakeOneDormantRegion()
+    const long SnowWakePendingTimeoutMs = 60_000;
+    const long SnowWakeLoadTimeoutMs = 15_000;
+
+    void TryWakeOneDormantRegion(long now)
     {
-        int count = snowRefresh.RegionCount;
-        for (int examined = 0; examined < count; examined++)
+        if (SnowRefreshAllowance(now, out bool playerHeld) <= 0) return;
+
+        (int Cx, int Cz)[] targets = LoadTargets();
+        DormantPickResult picked = snowRefresh.TryPickDormantRegion(
+            targets,
+            regionKey => sapi.WorldManager.GetMapRegion(regionKey) != null,
+            (candidateX, candidateZ) =>
+                exists.Classify(candidateX, candidateZ) == EnumColumnAction.Load,
+            QueueWeatherPoll,
+            MaxCanarySafetyChecksPerTick,
+            now,
+            SnowWakePendingTimeoutMs,
+            out long pickedRegion, out int cx, out int cz);
+        if (picked != DormantPickResult.Picked)
         {
-            int index = nextCanaryRegion++;
-            if (nextCanaryRegion >= count) nextCanaryRegion = 0;
-            if (!snowRefresh.TryRegionAt(index, out int rx, out int rz, out _, out _)) return;
-
-            long regionKey = LodColumnMap.Key(rx, rz);
-            if (sapi.WorldManager.GetMapRegion(regionKey) != null)
-            {
-                QueueWeatherPoll(regionKey);
-                continue;
-            }
-
-            if (!snowRefresh.TryRegionCanaryAt(index,
-                    (candidateX, candidateZ) =>
-                        exists.Classify(candidateX, candidateZ) == EnumColumnAction.Load,
-                    out _, out _, out int cx, out int cz)) continue;
-            if (sapi.WorldManager.GetMapChunk(cx, cz) != null)
-            {
-                QueueWeatherPoll(regionKey);
-            }
-            else
-            {
-                sapi.WorldManager.LoadChunkColumnPriority(cx, cz);
-                LodHitchActivity.CountSnowRefreshLoad();
-                SnowProbes++;
-            }
+            // Keep canaryWakeDue armed when the per-tick safety check cap hit mid-region so the
+            // next tick resumes from the saved scan cursor without waiting another 30 seconds.
+            if (picked == DormantPickResult.NoEligibleRegions) canaryWakeDue = false;
             return;
         }
+
+        canaryWakeDue = false;
+        if (sapi.WorldManager.GetMapChunk(cx, cz) != null)
+        {
+            // Already resident in chunk memory; let PollInFlightWakes transition Requested -> Resident.
+            return;
+        }
+
+        // Do NOT queue PollOneWeatherRegion synchronously here: the load is asynchronous, so
+        // PollInFlightWakes watches Requested -> Resident and queues the poll once resident.
+        sapi.WorldManager.LoadChunkColumnPriority(cx, cz);
+        LodHitchActivity.CountSnowRefreshLoad();
+        SpendSnowRefreshAllowance(1, playerHeld);
+        SnowProbes++;
     }
 
     void QueueWeatherPoll(long regionKey)
@@ -1180,17 +1251,34 @@ public class LodSavegameSweep
         if (!weatherPollQueue.TryDequeue(out long regionKey)) return;
         weatherPollPending.Remove(regionKey);
         if (!weather!.weatherSimByMapRegion.TryGetValue(
-                regionKey, out WeatherSimulationRegion? sim)) return;
+                regionKey, out WeatherSimulationRegion? sim))
+        {
+            // Canary load is still in flight if the map region is absent; let timeout handle a drop.
+            if (sapi.WorldManager.GetMapRegion(regionKey) != null) QueueWeatherPoll(regionKey);
+            return;
+        }
 
         // A newly woken region advances at most 480 missed game-hours per vanilla weather
         // tick. Do not launch loads from a partial history: vanilla's immediate chunk snow
         // update also refuses while this gap exceeds one hour. Revisit on a later 50 ms tick
-        // only while the map region is still resident and therefore making progress.
+        // only while the map region is still resident and therefore making progress; if it
+        // unloaded mid-catchup, clear its wake-pending flag so it wakes again in this round.
         if (sapi.World.Calendar.TotalHours - sim.LastUpdateTotalHours > 1)
         {
-            if (sapi.WorldManager.GetMapRegion(regionKey) != null) QueueWeatherPoll(regionKey);
+            if (sapi.WorldManager.GetMapRegion(regionKey) != null)
+            {
+                QueueWeatherPoll(regionKey);
+            }
+            else if (snowRefresh.IsWakeResident(regionKey))
+            {
+                snowRefresh.ClearRegionWakePending(regionKey, sapi.World.ElapsedMilliseconds);
+                canaryWakeDue = true;
+            }
             return;
         }
+
+        // Region caught up to within 1 game-hour: advance its wake round only if it was woken.
+        snowRefresh.MarkRegionCaughtUp(regionKey);
 
         double lastHours = snowActivity.LastSnapshotHours(regionKey);
         snapshotScratch.Clear();
@@ -1257,20 +1345,14 @@ public class LodSavegameSweep
         // Finish meant it could not - so enabling it without these would put an unmeasured
         // ungated load path into the world (G227, G229).
         long now = sapi.World.ElapsedMilliseconds;
-        int allowance = LoadsAllowed(
-            refreshAllowance.Available(now, refreshPerSecond),
-            captureBacklog(), sapi.WorldManager.CurrentGeneratingChunkCount);
-        if (playerTerrainActivity.MustYield(now))
-        {
-            allowance = Math.Min(allowance,
-                floorAllowance.Available(now, FloorPerSecond(refreshPerSecond)));
-        }
+        int allowance = SnowRefreshAllowance(now, out bool playerHeld);
         if (allowance <= 0) return;
 
+        (int Cx, int Cz)[] targets = LoadTargets();
         var tickBudget = new LodWorkBudget(TickWorkBudgetMs);
         int examined = 0;
         while (examined < allowance && !tickBudget.Expired
-            && snowRefresh.TryNext(out int cx, out int cz, out _))
+            && snowRefresh.TryNextNearest(targets, MaxRefreshDiscardsPerTick, out int cx, out int cz, out _))
         {
             examined++;
 
@@ -1298,7 +1380,7 @@ public class LodSavegameSweep
             }
             Refreshed++;
         }
-        refreshAllowance.Spend(examined);
+        SpendSnowRefreshAllowance(examined, playerHeld);
     }
 
     void QueueRefreshCapture(int cx, int cz)

@@ -718,6 +718,7 @@ public partial class LodTerrainRenderer : IRenderer
     bool[]? resinTable;
     bool[]? bushTable;
     bool[]? nonTerrainShadowTable;
+    bool[]? snowableBlockTable;
     bool[]? seeThroughGlacierTable;
     // This renderer's world's wet-slab liquids (LodWetSlab), built where its other tables are.
     IReadOnlyDictionary<string, int>? wetLiquidTable;
@@ -2355,6 +2356,65 @@ public partial class LodTerrainRenderer : IRenderer
     /// spread rather than drawing an edge.
     /// </summary>
     readonly LodClimateField climateField = new(128);
+    readonly LodSnowField snowField = new(128);
+    LoadedTexture? snowFieldTexture;
+
+    /// <summary>
+    /// Incremented whenever the client observes a calendar jump (&gt;1 game day forward/backward)
+    /// or a <c>SeasonOverride</c> change. Captures snapshot this at acquisition so pre-jump
+    /// captures cannot re-stamp fresh snow holds.
+    /// </summary>
+    public int CalendarJumpGeneration { get; private set; }
+
+    /// <summary>
+    /// Wall-clock grace period after a calendar jump during which vanilla finishes its 480h
+    /// regional catch-up and chunk snow scan; captures acquired inside this window do not stamp
+    /// fresh whole-column snow holds so pre-catchup bare chunks cannot freeze beside the seam.
+    /// </summary>
+    public const long PostJumpFreshGraceMs = 10_000;
+
+    /// <summary>
+    /// Brief initial join settle window during which a delayed server calendar packet updates the
+    /// baseline without being mistaken for a manual <c>/time set</c> jump.
+    /// </summary>
+    public const long JoinBaselineGraceMs = 1_500;
+
+    long lastCalendarJumpWallMs = long.MinValue;
+    long firstSnowStepWallMs = long.MinValue;
+    double lastObservedCalendarDays = double.NaN;
+    float? lastObservedSeasonOverride;
+    bool calendarBaselineInitialized;
+
+    LodSnowField.RealClimateLookup? cachedSnowRealClimate;
+    LodSnowField.ClimateSampleAt? cachedSnowClimateSample;
+    static readonly LodSnowField.QuadrantFreshLookup NeverFreshQuadrant = (_, _, _, _) => false;
+
+    /// <summary>True once the initial join calendar baseline has settled past <see cref="JoinBaselineGraceMs"/>.</summary>
+    public bool IsCalendarSettled(long nowMs) =>
+        calendarBaselineInitialized
+        && firstSnowStepWallMs != long.MinValue
+        && nowMs - firstSnowStepWallMs >= JoinBaselineGraceMs;
+
+    /// <summary>True when a capture acquired at <paramref name="nowMs"/> is outside the post-jump grace window.</summary>
+    public bool AllowsFreshSnowAtAcquisition(long nowMs) =>
+        lastCalendarJumpWallMs == long.MinValue
+        || nowMs - lastCalendarJumpWallMs >= PostJumpFreshGraceMs;
+
+    /// <summary>True when a capture may stamp a fresh whole-column snow sighting when applied.</summary>
+    public bool AllowsFreshSnowAtApply(int captureJumpGeneration, bool allowFreshAtAcquisition) =>
+        allowFreshAtAcquisition && captureJumpGeneration == CalendarJumpGeneration;
+
+    /// <summary>Supplied by the mod system: whether chunk quadrant (0..3) of 64-block cell (cellX, cellZ) holds a fresh sighting.</summary>
+    public LodSnowField.QuadrantFreshLookup? SnowQuadrantFresh { get; set; }
+
+    /// <summary>Invoked on the owning thread whenever a calendar jump (&gt;1 day or SeasonOverride change) occurs.</summary>
+    public System.Action<double, bool>? CalendarJumped { get; set; }
+
+    /// <summary>Mark one 64-block cell dirty so its 4-quadrant freshness bits refresh incrementally.</summary>
+    public void NoteSnowCellFreshnessChanged(int cellX, int cellZ) => snowField.MarkCellDirty(cellX, cellZ);
+
+    /// <summary>Immediately clear all 4-quadrant freshness bits in-place after a calendar jump.</summary>
+    public void ClearSnowFreshnessBits() => snowField.ClearAllFreshnessBits();
 
     /// <summary>The published climate field, for Far Clouds to copy on this thread (<see cref="CloudClimateSnapshot"/>). Read only.</summary>
     internal LodClimateField ClimateFieldForClouds => climateField;
@@ -3346,6 +3406,8 @@ public partial class LodTerrainRenderer : IRenderer
 
     /// <summary>Per frame, at most this long on the season of distant fruit trees.</summary>
     const double FruitSeasonBudgetMs = 0.3;
+    const double SnowFieldSteadyBudgetMs = 0.4;
+    const double SnowFieldJumpBudgetMs = 0.8;
 
     void RefreshFruitSeason()
     {
@@ -3354,6 +3416,114 @@ public partial class LodTerrainRenderer : IRenderer
         var calendar = capi.World.Calendar;
         view.SetCalendar(calendar.TotalDays, calendar.DaysPerYear, calendar.HoursPerDay, calendar.SeasonOverride);
         view.Work(FruitSeasonBudgetMs);
+    }
+
+    readonly ClimateCondition snowSampleClimate = new();
+    readonly BlockPos snowSamplePos = new(0, 0, 0);
+
+    bool TrySampleSnowClimate(int bx, int by, int bz, byte rawTemperature, byte rawRainfall,
+        double totalDays, out float temperature, out float rainfall)
+    {
+        temperature = rainfall = 0f;
+        try
+        {
+            PrepareSnowClimate(snowSampleClimate, rawTemperature, rawRainfall, by - capi.World.SeaLevel);
+            // WeatherSystemBase.GetRainCloudness reads conds.Rainfall as worldgen rainfall before
+            // overwriting it with filtered cloud precipitation; restore it before every call.
+            snowSampleClimate.Rainfall = snowSampleClimate.WorldgenRainfall;
+            snowSamplePos.Set(bx, by, bz);
+            ClimateCondition? c = capi.World.BlockAccessor.GetClimateAt(snowSamplePos, snowSampleClimate,
+                EnumGetClimateMode.ForSuppliedDate_TemperatureRainfallOnly, totalDays);
+            if (c == null) return false;
+            temperature = c.Temperature;
+            rainfall = c.Rainfall;
+            return float.IsFinite(temperature) && float.IsFinite(rainfall);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    void StepSnowField()
+    {
+        var calendar = capi.World.Calendar;
+        if (calendar == null) return;
+        double nowDays = calendar.TotalDays;
+        if (!double.IsFinite(nowDays)) return;
+        float? seasonOverride = calendar.SeasonOverride;
+        long nowMs = Environment.TickCount64;
+
+        if (!calendarBaselineInitialized)
+        {
+            calendarBaselineInitialized = true;
+            firstSnowStepWallMs = nowMs;
+            lastObservedCalendarDays = nowDays;
+            lastObservedSeasonOverride = seasonOverride;
+        }
+        else
+        {
+            double deltaDays = nowDays - lastObservedCalendarDays;
+            bool overrideChanged = seasonOverride != lastObservedSeasonOverride;
+            if (Math.Abs(deltaDays) > 1.0 || overrideChanged)
+            {
+                if (!overrideChanged && firstSnowStepWallMs != long.MinValue
+                    && nowMs - firstSnowStepWallMs < JoinBaselineGraceMs)
+                {
+                    // Initial server calendar sync arriving shortly after join: adopt without wiping
+                    // persisted whole-column sightings.
+                    capi.Logger.Notification(
+                        "[VintageHorizons] Adopted initial server calendar sync after join (delta={0:+0.0;-0.0;0.0}d, now={1:0.0}d).",
+                        deltaDays, nowDays);
+                    lastObservedCalendarDays = nowDays;
+                    lastObservedSeasonOverride = seasonOverride;
+                }
+                else
+                {
+                    CalendarJumpGeneration++;
+                    lastCalendarJumpWallMs = nowMs;
+                    lastObservedCalendarDays = nowDays;
+                    lastObservedSeasonOverride = seasonOverride;
+                    // Cancel the 30-second seasonal timer so tints and climate refresh promptly too,
+                    // while snowField publishes its own nearest-player rings immediately.
+                    lastSeasonRefreshMs = 0;
+                    if (seasonalRefreshActive) seasonalRefreshActive = false;
+                    capi.Logger.Notification(
+                        "[VintageHorizons] Seasonal snow calendar jump detected (delta={0:+0.0;-0.0;0.0}d, overrideChanged={1}, gen={2}).",
+                        deltaDays, overrideChanged, CalendarJumpGeneration);
+                    CalendarJumped?.Invoke(nowDays, deltaDays < -1.0);
+                }
+            }
+            else
+            {
+                lastObservedCalendarDays = nowDays;
+            }
+        }
+
+        bool snowAccumEnabled = capi.World.Config?.GetBool("snowAccum", true) ?? true;
+        int regionSize = Math.Max(64, capi.World.BlockAccessor.RegionSize);
+        bool catchingUp = snowField.PublishedGeneration != CalendarJumpGeneration
+            || snowField.IsCatchingUp;
+        double budgetMs = catchingUp ? SnowFieldJumpBudgetMs : SnowFieldSteadyBudgetMs;
+        cachedSnowRealClimate ??= TryRealClimate;
+        cachedSnowClimateSample ??= TrySampleSnowClimate;
+
+        snowField.Step(
+            (int)camPos.X,
+            (int)camPos.Z,
+            nowDays,
+            calendar.HoursPerDay,
+            regionSize,
+            capi.World.SeaLevel,
+            capi.World.BlockAccessor.MapSizeY,
+            snowAccumEnabled,
+            LodSnowField.DefaultSnowCap,
+            CalendarJumpGeneration,
+            budgetMs,
+            nowMs,
+            cachedSnowRealClimate,
+            cachedSnowClimateSample,
+            SnowQuadrantFresh ?? NeverFreshQuadrant);
     }
 
     /// <summary>
@@ -3612,6 +3782,7 @@ public partial class LodTerrainRenderer : IRenderer
             ? bushTable ??= LodBlockPolicy.BushTable(capi.World.Blocks)
             : null;
         nonTerrainShadowTable ??= LodBlockPolicy.NonTerrainShadowTable(capi.World.Blocks);
+        snowableBlockTable ??= LodBlockPolicy.SnowableTable(capi.World.Blocks);
         seeThroughGlacierTable ??= LodBlockPolicy.SeeThroughGlacierIceTable(capi.World.Blocks);
         if (wetLiquidTable == null && capi.World.Blocks.Count > 0)
         {
@@ -3752,7 +3923,8 @@ public partial class LodTerrainRenderer : IRenderer
                 LodWorld.KeyLevel(best) == 0 ? resinLogs : null, bushSheetsHere,
                 LodWorld.KeyLevel(best) <= LodShadowHeightField.Coarse.MaxLevel ? nonTerrainShadowTable : null,
                 seeThroughGlacier, wetLiquidTable, subBlocksHere,
-                FruitSeason?.ResolverFor(best, section, contentRevision));
+                FruitSeason?.ResolverFor(best, section, contentRevision),
+                snowableBlockTable);
             if (DistantLightsEnabled)
                 blockLightTiles.Set(best, section.BlockLight, capi.World.BlockLightLevels);
 
@@ -7349,6 +7521,7 @@ public partial class LodTerrainRenderer : IRenderer
         {
             RefreshSeasonalState();
             RefreshFruitSeason();
+            StepSnowField();
         }
         finally { seasonalPart.Leave(); }
         SeasonalCost.Add(phaseStart);
@@ -7555,6 +7728,7 @@ public partial class LodTerrainRenderer : IRenderer
     const int ClimateFieldUnit = LodTerrainSamplerLayout.ClimateField;
     const int ClimateMapsUnit = LodTerrainSamplerLayout.ClimateMaps;
     const int SeasonColumnUnit = LodTerrainSamplerLayout.SeasonColumn;
+    const int SnowFieldUnit = LodTerrainSamplerLayout.SnowField;
     const int CloudMapUnit = LodTerrainSamplerLayout.CloudMap;
     const int ShadowHeightsUnit = LodTerrainSamplerLayout.ShadowHeights;
 
@@ -7934,6 +8108,19 @@ public partial class LodTerrainRenderer : IRenderer
             // assumed equal - in the owner's world they are not.
             prog.Uniform("climateRainSeaLevel", Climate.Sealevel);
         }
+
+        bool snowFieldOn = snowField.Active && snowFieldTexture != null;
+        prog.Uniform("vhSnowFieldEnabled", snowFieldOn ? 1 : 0);
+        if (snowFieldOn)
+        {
+            prog.BindTexture2D("vhSnowField", snowFieldTexture!.TextureId, SnowFieldUnit);
+            prog.Uniform("vhSnowMinCellX", snowField.MinCellX);
+            prog.Uniform("vhSnowMinCellZ", snowField.MinCellZ);
+            prog.Uniform("vhSnowCapacity", snowField.Capacity);
+            prog.Uniform("vhSnowSeaLevel", (float)capi.World.SeaLevel);
+            prog.Uniform("vhSnowMapHeight", (float)Math.Max(capi.World.SeaLevel + 1, capi.World.BlockAccessor.MapSizeY - 1));
+            prog.Uniform("vhSnowAccumMax", snowField.EncodedAccumMax);
+        }
         prog.Uniform("snowLineY", snowLineY);
         prog.Uniform("seasonTemperature", capi.Render.ShaderUniforms.SeasonTemperature);
         if (ReferenceEquals(prog, packedProg)
@@ -8120,6 +8307,18 @@ public partial class LodTerrainRenderer : IRenderer
             {
                 climateFieldTexture = texture;
                 climateField.MarkUploaded();
+            }
+        }
+
+        if (snowField.Dirty && snowField.Active)
+        {
+            LoadedTexture texture = snowFieldTexture ?? new LoadedTexture(
+                capi, 0, snowField.Width, snowField.Height);
+            UploadOwnTexture(snowField.Texels, SnowFieldUnit, ref texture);
+            if (texture.TextureId > 0)
+            {
+                snowFieldTexture = texture;
+                snowField.MarkUploaded();
             }
         }
     }
@@ -9779,6 +9978,8 @@ public partial class LodTerrainRenderer : IRenderer
             target.BindTexture2D("slotTable", slotTableTexture.TextureId, SlotTableUnit);
         if (climateFieldTexture != null)
             target.BindTexture2D("climateField", climateFieldTexture.TextureId, ClimateFieldUnit);
+        if (snowFieldTexture != null)
+            target.BindTexture2D("vhSnowField", snowFieldTexture.TextureId, SnowFieldUnit);
         if (climateMapTexture != null)
             target.BindTexture2D("climateMaps", climateMapTexture.TextureId, ClimateMapsUnit);
         if (seasonColumnTexture != null)
@@ -11740,7 +11941,15 @@ public partial class LodTerrainRenderer : IRenderer
         // leave path the worker is already gone by the time this is reached. The owner of both
         // calls SaveClimateMemory first; see the mod system's leave path.
         climateField.Clear();
+        snowField.Clear();
         ClimateMemory.Clear();
+        snowableBlockTable = null;
+        calendarBaselineInitialized = false;
+        firstSnowStepWallMs = long.MinValue;
+        lastObservedCalendarDays = double.NaN;
+        lastObservedSeasonOverride = null;
+        lastCalendarJumpWallMs = long.MinValue;
+        CalendarJumpGeneration++;
         snowLineY = pendingSnowLineY = 99999;
         DisposeTemporalOcclusionQueries();
         InvalidatePrevHzb();
@@ -11782,6 +11991,8 @@ public partial class LodTerrainRenderer : IRenderer
         DisposeBlockTableTexture();
         DisposeLinearSamplers();
         DisposeNoiseLut3d();
+        snowFieldTexture?.Dispose();
+        snowFieldTexture = null;
         blockLightTiles.Dispose();
         shadowHeights.Dispose();
         fineShadowHeights.Dispose();

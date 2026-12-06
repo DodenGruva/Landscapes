@@ -1689,14 +1689,16 @@ public static class StaticAssetChecks
             "walls select a single face rectangle row and defer mean/overlay fetches behind textureAmount > 0");
         c.True(fragment.Contains("uniform int vhSnowTextureSlot;", StringComparison.Ordinal)
             && fragment.Contains("uniform vec3 vhSnowAlbedo;", StringComparison.Ordinal)
-            && fragment.Contains("bool vhObservedSnowTop = !translucent && band == 3 && vhFaceAxis < 4",
+            && fragment.Contains("bool vhFullSnowCover = vhUsePredictedSnow ? (vhPredictedSnow >= 0.999) : (band == 3);",
+                StringComparison.Ordinal)
+            && fragment.Contains("bool vhObservedSnowTop = !translucent && vhFullSnowCover && vhFaceAxis < 4",
                 StringComparison.Ordinal)
             && fragment.Contains("ivec3 vhHashBlock = vhObservedSnowTop ? vhBlock + ivec3(0, 1, 0) : vhBlock;",
                 StringComparison.Ordinal)
             && fragment.Contains("vhTextureShown = !vhObservedSnowTop ? textureAmount * (1.0 - vhSnowMix) : textureAmount;",
                 StringComparison.Ordinal)
             && !fragment.Contains("vec3(0.93, 0.94, 0.97)", StringComparison.Ordinal),
-            "observed snow tops use the live snow texture slot with y+1 alternate hashing, partial snow scales breakup without double-fading ground detail, and flat snow uses vhSnowAlbedo");
+            "observed and full predicted snow tops use the live snow texture slot with y+1 alternate hashing, partial snow scales breakup without double-fading ground detail, and flat snow uses vhSnowAlbedo");
         c.True(renderer.Contains("prog.Uniform(\"vhSnowTextureSlot\",", StringComparison.Ordinal)
             && renderer.Contains("blockTexturesOn && SnowSurfaceTextureReady ? SnowSurfaceTextureSlot : 0",
                 StringComparison.Ordinal)

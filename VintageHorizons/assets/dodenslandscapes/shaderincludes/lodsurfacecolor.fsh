@@ -48,6 +48,68 @@
     float snowLineAtVertex = snowLineY;
     float vhFrostAlpha = 0.0;
     float vhFrostBlend = 0.0;
+    bool vhUsePredictedSnow = false;
+    bool vhHoldCapturedSnow = false;
+    float vhPredictedSnow = 0.0;
+    bool vhSnowableSurface = (vhSurfaceFlags & 1) != 0;
+    bool vhObservedSurface = (vhSurfaceFlags & 2) != 0;
+    if (vhSnowFieldEnabled == 1)
+    {
+        int vhSnowChunkX = int(floor(terrainPos.x * (1.0 / 32.0)));
+        int vhSnowChunkZ = int(floor(terrainPos.z * (1.0 / 32.0)));
+#ifndef VH_NO_SEAM
+        // Integer section origin + section-local offset keeps chunk/quadrant boundaries exact
+        // even at 512k+ world coordinates, matching ownership mask precision.
+        vhSnowChunkX = maskSectionOriginX + int(floor(sectionLocal.x / 32.0));
+        vhSnowChunkZ = maskSectionOriginZ + int(floor(sectionLocal.z / 32.0));
+#endif
+        int vhSnowCx = vhSnowChunkX >> 1;
+        int vhSnowCz = vhSnowChunkZ >> 1;
+        bool vhSnowFresh = false;
+        bool vhSnowValid = false;
+        vec4 vhSnowTexel = vec4(0.0);
+        if (vhSnowCx >= vhSnowMinCellX && vhSnowCx < vhSnowMinCellX + vhSnowCapacity
+            && vhSnowCz >= vhSnowMinCellZ && vhSnowCz < vhSnowMinCellZ + vhSnowCapacity)
+        {
+            int vhSnowWrap = vhSnowCapacity - 1;
+            vhSnowTexel = texelFetch(vhSnowField,
+                ivec2(vhSnowCx & vhSnowWrap, vhSnowCz & vhSnowWrap), 0);
+            int vhSnowMeta = int(vhSnowTexel.b * 255.0 + 0.5);
+            int vhSnowQuad = (vhSnowChunkX & 1) + 2 * (vhSnowChunkZ & 1);
+            vhSnowValid = (vhSnowMeta & 16) != 0;
+            // Only level-0 sections (columnBlocks == 1) hold a local 32-block sighting; coarse
+            // L1+ stand-ins may carry older mip data and must never inherit an L0 freshness hold.
+            vhSnowFresh = (columnBlocks <= 1.5) && ((vhSnowMeta & (1 << vhSnowQuad)) != 0);
+        }
+
+        if (vhSnowFresh)
+        {
+            // Fresh L0 quadrants hold their exact captured state (snowable or non-snowable) and
+            // never fall through to the legacy altitude snow-line fallback.
+            vhHoldCapturedSnow = true;
+        }
+        else if (vhSnowValid && vhSnowableSurface)
+        {
+            vhUsePredictedSnow = true;
+            float vhAccumSpan = max(vhSnowAccumMax + 1.0, 2.6);
+            float vhAccumLow = -1.0 + vhSnowTexel.r * vhAccumSpan;
+            float vhAccumHigh = -1.0 + vhSnowTexel.g * vhAccumSpan;
+            float vhAccumY = clamp(
+                (yLevel - vhSnowSeaLevel) / max(vhSnowMapHeight - vhSnowSeaLevel, 1.0),
+                0.0, 1.0);
+            float vhSnowAccum = mix(vhAccumLow, vhAccumHigh, vhAccumY);
+            // Vanilla WeatherSimulationSnowAccum: visible snow spans [1.1, 1.6).
+            vhPredictedSnow = smoothstep(1.1, 1.6, vhSnowAccum);
+        }
+        else if (vhObservedSurface || !vhSnowableSurface)
+        {
+            // Per-quad observation flag (bit 14 of Top cap XOR): observed surfaces with no valid
+            // seasonal prediction keep their captured state even at mixed 64-block boundaries,
+            // while genuinely unobserved snowable terrain (worldgen peeks / Terrain Ahead) falls
+            // through to the legacy altitude snow-line caps.
+            vhHoldCapturedSnow = true;
+        }
+    }
 
     vec4 vhClimateSample = vec4(0.0);
     bool vhHaveClimate = false;
@@ -176,17 +238,21 @@
     // 49 and back - a 70% step across three rows, where the geometry either side is the same
     // water at the same depth.
 #ifndef VH_PACKED
+    bool vhUsePredictedSnow = false;
+    bool vhHoldCapturedSnow = false;
+    float vhPredictedSnow = 0.0;
     if (band == 1) shade = 1.0;
 #endif
 
     vec3 vhSurfaceTint = tint;
+    bool vhFullSnowCover = vhUsePredictedSnow ? (vhPredictedSnow >= 0.999) : (band == 3);
 #ifndef VH_WATER_SURFACE
 #ifndef VH_PACKED
     float vhFrostAlpha = frostAtVertex.x;
     float vhFrostBlend = abs(frostAtVertex.y);
     bool vhFrostUnmapped = frostAtVertex.y < 0.0;
 #endif
-    if (!translucent && band != 1 && band != 3 && !vhFrostUnmapped && vhFrostBlend > 0.0)
+    if (!translucent && band != 1 && !vhFullSnowCover && !vhFrostUnmapped && vhFrostBlend > 0.0)
     {
         // Vanilla frosts the colour-map tint before multiplying by the block texture, leaving
         // the frost blend unclamped above 1.0 so bright noise peaks push toward crisp frost white

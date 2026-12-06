@@ -98,8 +98,32 @@ internal static class LodPackedQuadFormat
     /// </summary>
     const int ProfileFieldBase = MaximumGridCoordinate;
 
+    /// <summary>
+    /// High bits of a Top cap's <c>qy0 ^ qy1</c> tag (0.5.4-dev.47):
+    /// <list type="bullet">
+    /// <item><see cref="SnowableCapBit"/> (bit 15): exposed solid top eligible for seasonal snow.</item>
+    /// <item><see cref="ObservedCapBit"/> (bit 14): this column's snow state was observed (not a
+    /// worldgen peek), so mixed observed/unobserved 64-block sections resolve accurately per quad.</item>
+    /// </list>
+    /// Keeping both in the XOR preserves the full 16-bit quarter-block height range (0..16,383.75)
+    /// and 14-bit sub-block profile numbers (0..16,383).
+    /// </summary>
+    public const int SnowableCapBit = 0x8000;
+    public const int ObservedCapBit = 0x4000;
+    const int ProfileCapMask = 0x3FFF;
+
     /// <summary>True when this quad's word 2 is a block texture slot rather than a colour.</summary>
     public static bool IsTextured(uint geometry) => (geometry & TexturedFlag) != 0;
+
+    /// <summary>True when this packed Top face is eligible for shader-driven seasonal snow.</summary>
+    public static bool IsSnowable(uint geometry, uint heights) =>
+        (LodPackedFace)((geometry >> FaceShift) & 7u) == LodPackedFace.Top
+        && (((heights ^ (heights >> 16)) & SnowableCapBit) != 0);
+
+    /// <summary>True when this packed Top face carries an observed snow state (not a worldgen peek).</summary>
+    public static bool IsSnowObserved(uint geometry, uint heights) =>
+        (LodPackedFace)((geometry >> FaceShift) & 7u) == LodPackedFace.Top
+        && (((heights ^ (heights >> 16)) & ObservedCapBit) != 0);
 
     /// <summary>The block texture slot in a textured quad's colour word.</summary>
     public static int TextureSlot(uint colorWord) => (int)(colorWord & TextureSlotMask);
@@ -126,10 +150,12 @@ internal static class LodPackedQuadFormat
         int color,
         byte alpha,
         int textureSlot = 0,
-        int profile = 0)
+        int profile = 0,
+        bool snowable = false,
+        bool snowObserved = false)
     {
         Span<uint> words = stackalloc uint[WordsPerQuad];
-        Encode(words, face, x0, x1, y0, y1, z0, z1, color, alpha, textureSlot, profile);
+        Encode(words, face, x0, x1, y0, y1, z0, z1, color, alpha, textureSlot, profile, snowable, snowObserved);
         destination.Add(words[0]);
         destination.Add(words[1]);
         destination.Add(words[2]);
@@ -147,7 +173,9 @@ internal static class LodPackedQuadFormat
         int color,
         byte alpha,
         int textureSlot = 0,
-        int profile = 0)
+        int profile = 0,
+        bool snowable = false,
+        bool snowObserved = false)
     {
         if (textureSlot < 0 || textureSlot > MaximumTextureSlot)
             throw new ArgumentOutOfRangeException(nameof(textureSlot));
@@ -157,6 +185,8 @@ internal static class LodPackedQuadFormat
         ValidateRange(z0, z1, nameof(z0));
         if ((uint)face > (uint)LodPackedFace.DiagonalFalling)
             throw new ArgumentOutOfRangeException(nameof(face));
+        if ((snowable || snowObserved) && face != LodPackedFace.Top)
+            throw new ArgumentException("only a packed top face can carry snow cap flags", nameof(snowable));
 
         ushort qy0 = Quarter(y0, nameof(y0));
         ushort qy1 = Quarter(y1, nameof(y1));
@@ -183,6 +213,8 @@ internal static class LodPackedQuadFormat
                     throw new ArgumentException($"a {face} face cannot carry a sub-block profile here", nameof(profile));
             }
         }
+        if (snowable) qy1 = (ushort)(qy1 ^ SnowableCapBit);
+        if (snowObserved) qy1 = (ushort)(qy1 ^ ObservedCapBit);
 
         destination[0] = (uint)x0 << X0Shift
             | (uint)x1 << X1Shift
@@ -354,29 +386,33 @@ internal static class LodPackedQuadFormat
             LodPackedFace.North => Field(geometry, Z1Shift),
             LodPackedFace.South => Field(geometry, Z0Shift),
             LodPackedFace.Top or LodPackedFace.Bottom =>
-                ProfileFieldBase + (int)((heights ^ (heights >> 16)) & 0xFFFFu),
+                ProfileFieldBase + (int)((heights ^ (heights >> 16)) & ProfileCapMask),
             _ => 0,
         };
         return field > ProfileFieldBase && field - ProfileFieldBase < LodSubBlockProfiles.Count
             ? field - ProfileFieldBase : 0;
     }
 
-    /// <summary>The record's coordinates with any profile tag replaced by the value it stands in for.</summary>
+    /// <summary>The record's coordinates with any profile or cap tag replaced by the value it stands in for.</summary>
     public static (int X0, int X1, int Z0, int Z1, uint Y0, uint Y1) PlainFields(
         uint geometry, uint heights, int profile)
     {
         int x0 = Field(geometry, X0Shift), x1 = Field(geometry, X1Shift);
         int z0 = Field(geometry, Z0Shift), z1 = Field(geometry, Z1Shift);
         uint y0 = heights & 0xFFFFu, y1 = heights >> 16;
-        if (profile != 0)
+        LodPackedFace face = (LodPackedFace)((geometry >> FaceShift) & 7u);
+        if (face is LodPackedFace.Top or LodPackedFace.Bottom)
         {
-            switch ((LodPackedFace)((geometry >> FaceShift) & 7u))
+            y1 = y0;
+        }
+        else if (profile != 0)
+        {
+            switch (face)
             {
                 case LodPackedFace.West: x1 = x0; break;
                 case LodPackedFace.East: x0 = x1; break;
                 case LodPackedFace.North: z1 = z0; break;
                 case LodPackedFace.South: z0 = z1; break;
-                default: y1 = y0; break;
             }
         }
         return (x0, x1, z0, z1, y0, y1);

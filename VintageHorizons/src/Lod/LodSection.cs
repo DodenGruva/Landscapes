@@ -129,7 +129,7 @@ public enum LodMergeMode
 /// <param name="ColumnsKeptObserved">Held observed columns a newer but unobserved copy did not replace.</param>
 public readonly record struct LodMergeResult(
     int TouchedEdges, bool ContentChanged, bool SnowStateChanged, bool SnowAppearanceChanged,
-    int ColumnsFilled, int ColumnsReplaced, int ColumnsKeptObserved);
+    int ColumnsFilled, int ColumnsReplaced, int ColumnsKeptObserved, byte ChangedQuadrants = 0);
 
 /// <summary>
 /// The M4 leaf data model: a section holds 64×64 vertical RLE columns over a local
@@ -507,6 +507,7 @@ public class LodSection
         bool snowStateChanged = false;
         bool snowAppearanceChanged = false;
         int keptObserved = 0;
+        byte changedQuadrants = 0;
 
         for (int col = 0; col < total; col++)
         {
@@ -558,6 +559,7 @@ public class LodSection
             {
                 snowStateChanged = true;
                 snowEdges |= ColumnEdges(col);
+                changedQuadrants |= (byte)(1 << LodSeenDays.QuadrantOfColumn(col));
             }
             snowAppearanceChanged |= wasCovered != covered;
         }
@@ -568,13 +570,17 @@ public class LodSection
         int contentEdges = ReplaceColumns(batch, out bool contentChanged);
         contentChanged |= lightChanged;
         int moved = 0;
-        foreach (ulong[]? written in batch)
+        for (int col = 0; col < batch.Length; col++)
         {
-            if (written != null) moved++;
+            if (batch[col] != null)
+            {
+                moved++;
+                changedQuadrants |= (byte)(1 << LodSeenDays.QuadrantOfColumn(col));
+            }
         }
         int filled = CapturedColumns - capturedBefore;
         return new LodMergeResult(contentEdges | snowEdges, contentChanged, snowStateChanged,
-            snowAppearanceChanged, filled, moved - filled, keptObserved);
+            snowAppearanceChanged, filled, moved - filled, keptObserved, changedQuadrants);
     }
 
     public static int ColumnIndex(int cx, int cz) => cz * GridSize + cx;

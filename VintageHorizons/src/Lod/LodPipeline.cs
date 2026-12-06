@@ -371,6 +371,21 @@ public class LodPipeline
     /// </summary>
     public System.Action<long, int, int, double, IReadOnlyCollection<(int BlockId, string Variant)>, bool[]>? CaptureObserved { get; set; }
 
+    /// <summary>Returns the client's current calendar-jump generation when a capture is acquired.</summary>
+    public Func<int>? CurrentJumpGeneration { get; set; }
+
+    /// <summary>Returns whether a capture acquired right now is outside the post-jump grace window.</summary>
+    public Func<bool>? ShouldAllowFreshSnow { get; set; }
+
+    /// <summary>The capture-time jump generation of the result currently invoking <see cref="CaptureObserved"/>.</summary>
+    public int LastObservedJumpGeneration { get; private set; }
+
+    /// <summary>Acquisition-time grace eligibility of the capture currently invoking <see cref="CaptureObserved"/>.</summary>
+    public bool LastObservedAllowFreshSnow { get; private set; } = true;
+
+    /// <summary>4-bit quadrant mask of columns modified by the foreign install/merge invoking <see cref="ForeignContentChanged"/>.</summary>
+    public byte LastForeignChangedQuadrants { get; private set; } = 0x0F;
+
     /// <summary>The columns of the section the observed capture read (the worker skips one it cannot).</summary>
     readonly bool[] observedColumns = new bool[LodSection.GridSize * LodSection.GridSize];
 
@@ -876,6 +891,7 @@ public class LodPipeline
                     // Persist it: re-fetching a mean 45.9 KB a section every session is not
                     // an option, so a foreign section becomes local cache data after adoption.
                     World.MarkChanged(result.Key);
+                    LastForeignChangedQuadrants = 0x0F;
                     ForeignContentChanged?.Invoke(result.Key, section);
                     Remote.MarkInstalled(result.Key);
                     NoteForeignMerged(result);
@@ -914,12 +930,15 @@ public class LodPipeline
         if (merged.ContentChanged)
         {
             World.MarkChanged(result.Key, merged.TouchedEdges);
+            LastForeignChangedQuadrants = merged.ChangedQuadrants;
             ForeignContentChanged?.Invoke(result.Key, held);
             if (merged.SnowStateChanged) World.NoteSnowStateObservationChanged();
         }
         else if (merged.SnowStateChanged)
         {
             World.MarkSnowStateObservationChanged(result.Key, merged.SnowAppearanceChanged);
+            LastForeignChangedQuadrants = merged.ChangedQuadrants;
+            ForeignContentChanged?.Invoke(result.Key, held);
         }
 
         ForeignMerges++;
@@ -1063,6 +1082,8 @@ public class LodPipeline
                 // snow-covered block variants that vanilla is drawing.
                 SnowStateObserved = true,
                 ObservedDay = api.World.Calendar?.TotalDays ?? double.NaN,
+                JumpGeneration = CurrentJumpGeneration?.Invoke() ?? 0,
+                AllowFreshSnow = ShouldAllowFreshSnow?.Invoke() ?? true,
                 Chunks = chunks,
                 RainMap = (ushort[])rainMap.Clone(),
                 Chisels = CollectChisels(chunks, cx, cz),
@@ -1386,6 +1407,8 @@ public class LodPipeline
         {
             SnowStateCaptured?.Invoke(result.Cx, result.Cz,
                 snowObservedColumns, snowCoveredColumns);
+            LastObservedJumpGeneration = result.JumpGeneration;
+            LastObservedAllowFreshSnow = result.AllowFreshSnow;
             try { CaptureObserved?.Invoke(result.SectionKey, result.Cx, result.Cz, result.ObservedDay, observedLooks, observedColumns); }
             finally { observedLooks.Clear(); }
         }

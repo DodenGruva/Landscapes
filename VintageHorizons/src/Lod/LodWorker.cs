@@ -38,7 +38,8 @@ public class SectionSnapshot
         ? PaletteCrossedShapes[pid]
         : LodBlockPolicy.CrossedShapeByFlags;
 
-    const byte CanopyKindMask = 0x7F;
+    const byte CanopyKindMask = 0x3F;
+    const byte CanopyAllowSnow = 0x40;
     const byte CanopySkipTerrainShadow = 0x80;
     const byte CanopyLeaf = 1;
     const byte CanopyWood = 2;
@@ -63,6 +64,8 @@ public class SectionSnapshot
     public bool IsBushSheet(int pid) => (uint)pid < (uint)PaletteCanopy.Length && (PaletteCanopy[pid] & CanopyKindMask) == CanopyBush;
 
     public bool IsNonTerrainShadow(int pid) => (uint)pid < (uint)PaletteCanopy.Length && (PaletteCanopy[pid] & CanopySkipTerrainShadow) != 0;
+
+    public bool AllowsSnow(int pid) => (uint)pid < (uint)PaletteCanopy.Length && (PaletteCanopy[pid] & CanopyAllowSnow) != 0;
 
     /// <summary>
     /// Which palette entries the game draws see-through while this mod draws them as solid cubes
@@ -165,7 +168,7 @@ public class SectionSnapshot
         bool[]? canopyWood = null, bool[]? resinLogs = null, bool[]? bushSheets = null,
         bool[]? nonTerrainShadow = null, bool[]? seeThroughInVanilla = null,
         IReadOnlyDictionary<string, int>? wetLiquids = null, ushort[]? subBlocks = null,
-        ISeasonalLooks? seasonal = null)
+        ISeasonalLooks? seasonal = null, bool[]? snowableBlocks = null)
     {
         // A distant fruit tree's crown in the season's look (LodFruitSeasonView), asked per slot:
         // the vanilla chunk column it stands in and whether that run was seen there, as each was
@@ -183,7 +186,8 @@ public class SectionSnapshot
         int[] wallX = wallColors != null ? new int[count] : Array.Empty<int>();
         int[] wallZ = wallColors != null ? new int[count] : Array.Empty<int>();
         byte[] shapes = crossedShapes != null ? new byte[count] : Array.Empty<byte>();
-        byte[] canopy = leafPlanes != null || resinLogs != null || bushSheets != null || nonTerrainShadow != null
+        byte[] canopy = leafPlanes != null || resinLogs != null || bushSheets != null
+            || nonTerrainShadow != null || snowableBlocks != null
             ? new byte[count]
             : Array.Empty<byte>();
         bool[] seeThrough = Array.Empty<bool>();
@@ -266,6 +270,12 @@ public class SectionSnapshot
                 && nonTerrainShadow[entry.BlockId])
             {
                 canopy[i] |= CanopySkipTerrainShadow;
+            }
+            if (snowableBlocks != null
+                && (uint)entry.BlockId < (uint)snowableBlocks.Length
+                && snowableBlocks[entry.BlockId])
+            {
+                canopy[i] |= CanopyAllowSnow;
             }
         }
         return new SectionSnapshot
@@ -427,6 +437,9 @@ public class CaptureJob
     public bool SnowStateObserved;
     /// <summary>The in-game day the chunks were read, for an observed capture (LodSeenDays); NaN otherwise.</summary>
     public double ObservedDay = double.NaN;
+    /// <summary>Client calendar-jump generation snapshotted at capture acquisition (0.5.4-dev.47).</summary>
+    public int JumpGeneration;
+    public bool AllowFreshSnow = true;
     public required IWorldChunk?[] Chunks; // indexed by chunkY
     public required ushort[] RainMap;      // copied on the main thread
 
@@ -465,6 +478,8 @@ public class CaptureResult
     public int Cx, Cz;
     public bool SnowStateObserved;
     public double ObservedDay = double.NaN;
+    public int JumpGeneration;
+    public bool AllowFreshSnow = true;
     public required ulong[]?[] RunsByColumn; // GridSize² entries, only this chunk column's 16×16 filled
     public long EstimatedBytes;
     public long ReadyAtMilliseconds;
@@ -1281,6 +1296,8 @@ public class LodWorker : IDisposable
             Cz = job.Cz,
             SnowStateObserved = job.SnowStateObserved,
             ObservedDay = job.ObservedDay,
+            JumpGeneration = job.JumpGeneration,
+            AllowFreshSnow = job.AllowFreshSnow,
             RunsByColumn = batch,
             EstimatedBytes = estimatedBytes,
             ReadyAtMilliseconds = Environment.TickCount64,

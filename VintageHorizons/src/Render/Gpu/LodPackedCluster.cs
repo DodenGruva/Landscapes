@@ -102,7 +102,9 @@ internal sealed class LodPackedClusterBuilder
         int color,
         byte alpha,
         int textureSlot = 0,
-        int profile = 0)
+        int profile = 0,
+        bool snowable = false,
+        bool snowObserved = false)
     {
         if (columnBlocks <= 0) throw new ArgumentOutOfRangeException(nameof(columnBlocks));
         if (x0 < 0 || x1 < x0 || x1 > LodSection.GridSize
@@ -132,7 +134,7 @@ internal sealed class LodPackedClusterBuilder
                 LodPackedQuadFormat.Append(
                     cells[cell], face,
                     splitX0, splitX1, y0, y1, splitZ0, splitZ1,
-                    color, alpha, textureSlot, profile);
+                    color, alpha, textureSlot, profile, snowable, snowObserved);
                 // A sub-block face is drawn moved in toward its own cell (LodSubBlockProfiles), so
                 // the bounds take in the cell it moves into, never the plane alone.
                 float minX = splitX0 * columnBlocks, maxX = splitX1 * columnBlocks;

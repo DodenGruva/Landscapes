@@ -747,9 +747,9 @@ public static class FruitSeasonViewChecks
             "(ReplaceColumns does drop a column read again unchanged, which is why the order matters)");
         string mod = Source("VintageHorizonsModSystem.cs");
         c.True(mod.Contains("pipeline.CaptureObserved = NoteSighting;", StringComparison.Ordinal)
-                && mod.Contains("if (LodSightings.Note(seenDays, key, quadrant, section, day,", StringComparison.Ordinal)
+                && mod.Contains("LodSightings.Note(seenDays, key, quadrant, section, day,", StringComparison.Ordinal)
                 && mod.Contains("IsFruitFoliageId, LodFruitSeason.StepDays, SaveSighting, column => captured[column],", StringComparison.Ordinal)
-                && mod.Contains("capi?.World.Calendar?.TotalDays ?? double.NaN))", StringComparison.Ordinal)
+                && mod.Contains("capi?.World.Calendar?.TotalDays ?? double.NaN", StringComparison.Ordinal)
                 && mod.Contains("int quadrant = LodSeenDays.QuadrantOf(chunkX, chunkZ);", StringComparison.Ordinal)
                 && mod.Contains("pipeline.StorageThread?.SaveSeenDay(key, quadrant, look, day, runs);", StringComparison.Ordinal),
             "the client stamps a capture's crowns in its own column, once per step, and saves them");
@@ -757,8 +757,8 @@ public static class FruitSeasonViewChecks
                 && mod.Contains("        ReportFillIn();\n        RefreshSightings();", StringComparison.Ordinal)
                     | mod.Contains("        ReportFillIn();\r\n        RefreshSightings();", StringComparison.Ordinal),
             "and every game tick checks whether a step has passed, to see loaded columns again");
-        c.True(mod.Contains("urgent: seenDays.HasColumn(key, LodSeenDays.QuadrantOf(chunkCoord.X, chunkCoord.Z)));", StringComparison.Ordinal),
-            "a changed chunk column with a seen fruit tree is captured ahead of the rest");
+        c.True(mod.Contains("urgent: seenDays.HasFruitSighting(key, LodSeenDays.QuadrantOf(chunkCoord.X, chunkCoord.Z)));", StringComparison.Ordinal),
+            "a changed chunk column with a seen fruit tree is captured ahead of the rest (and whole-column snow sightings do not promote non-fruit chunks)");
         c.True(pipeline.Contains("ForeignContentChanged?.Invoke(result.Key, held);", StringComparison.Ordinal)
                 && pipeline.Contains("ForeignContentChanged?.Invoke(result.Key, section);", StringComparison.Ordinal)
                 && mod.Contains("if (LodSightings.Validate(seenDays, key, section, IsFruitFoliageId, SaveSighting))", StringComparison.Ordinal),

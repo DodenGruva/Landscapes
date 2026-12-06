@@ -206,7 +206,7 @@ public static class LodMesher
     /// </summary>
     readonly record struct HFace(short Cx, short Cz, short Y, short Pid, bool Bottom,
         bool Water, bool Thin, bool SnowCovered, short YBottom, short Submerged, short SeamCell,
-        bool LeafTop = false, byte Profile = 0);
+        bool LeafTop = false, byte Profile = 0, bool Snowable = false, bool SnowObserved = false);
 
     /// <summary>One exposed wall segment on a column edge. YTop and YBottom are half blocks.</summary>
     readonly record struct VFace(byte Dir, short Fixed, short Along, short YTop, short YBottom, short Pid, bool Water,
@@ -398,17 +398,15 @@ public static class LodMesher
                 Span<ulong> runs = self.ColumnRuns(col);
                 bool snowCovered = IsBitSet(self.SnowStateObservedBits, col)
                     && IsBitSet(self.SnowCoveredBits, col);
-                int snowSurfaceRun = -1;
-                if (snowCovered)
+                int topSurfaceRun = -1;
+                for (int r = 0; r < runs.Length; r++)
                 {
-                    for (int r = 0; r < runs.Length; r++)
-                    {
-                        if (IsSnowLayerRun(self, runs[r])) continue;
-                        if (IsCrossedRun(self, runs[r]) && !IsLeafPlaneRun(self, runs[r])) continue;
-                        snowSurfaceRun = r;
-                        break;
-                    }
+                    if (IsSnowLayerRun(self, runs[r])) continue;
+                    if (IsCrossedRun(self, runs[r]) && !IsLeafPlaneRun(self, runs[r])) continue;
+                    topSurfaceRun = r;
+                    break;
                 }
+                int snowSurfaceRun = snowCovered ? topSurfaceRun : -1;
 
                 // The water surface standing over this column, in half blocks, or a sentinel
                 // where there is none. Runs are stored top-down, so the first translucent one
@@ -493,7 +491,8 @@ public static class LodMesher
                             || StandsOnGround(self, runs, r, half, surfaceHalfOnly, cave, cx, cz)))
                     {
                         CollectSubBlock(job, self, cave, hf, vf, opaqueTopColumns, runs, r, cx, cz, half,
-                            surfaceHalfOnly, cutoutsCover, waterSurface, seamFaces, r == snowSurfaceRun);
+                            surfaceHalfOnly, cutoutsCover, waterSurface, seamFaces, r == snowSurfaceRun,
+                            r == topSurfaceRun);
                         if (LodSubBlockProfiles.First(self.SubBlock(pid)) == LodSubBlockProfiles.FruitStem)
                         {
                             CollectFruitJoins(job, self, cave, hf, vf, opaqueTopColumns, runs, r, cx, cz, half,
@@ -623,9 +622,12 @@ public static class LodMesher
                             : SubmergedBlocks(waterSurface - yTop);
                     if (!topCovered)
                     {
+                        bool snowable = !isTranslucent && r == topSurfaceRun && self.AllowsSnow(pid);
+                        bool snowObserved = !isTranslucent && IsBitSet(self.SnowStateObservedBits, col);
                         hf.Add(new HFace((short)cx, (short)cz, (short)yTop, (short)pid, false,
                             isTranslucent, false, r == snowSurfaceRun, 0, submerged,
-                            SeamCellFor(cx, cz, job.WaterSeamStripBlocks, step, isTranslucent)));
+                            SeamCellFor(cx, cz, job.WaterSeamStripBlocks, step, isTranslucent),
+                            Snowable: snowable, SnowObserved: snowObserved));
                         if (!isTranslucent)
                         {
                             int coverageBit = col;
@@ -889,6 +891,10 @@ public static class LodMesher
             if (c != 0) return c;
             c = a.Profile.CompareTo(b.Profile);
             if (c != 0) return c;
+            c = a.Snowable.CompareTo(b.Snowable);
+            if (c != 0) return c;
+            c = a.SnowObserved.CompareTo(b.SnowObserved);
+            if (c != 0) return c;
             c = a.Cz.CompareTo(b.Cz);
             return c != 0 ? c : a.Cx.CompareTo(b.Cx);
         });
@@ -910,7 +916,9 @@ public static class LodMesher
                 && faces[end].Submerged == first.Submerged
                 && faces[end].SeamCell == first.SeamCell
                 && faces[end].LeafTop == first.LeafTop
-                && faces[end].Profile == first.Profile)
+                && faces[end].Profile == first.Profile
+                && faces[end].Snowable == first.Snowable
+                && faces[end].SnowObserved == first.SnowObserved)
             {
                 end++;
             }
@@ -996,7 +1004,8 @@ public static class LodMesher
                 else
                 {
                     AddQuad(buf, LodPackedFace.Top, step, color, alpha,
-                        x0, y, z0, x0, y, z1, x1, y, z1, x1, y, z0, textureSlot, profile: first.Profile);
+                        x0, y, z0, x0, y, z1, x1, y, z1, x1, y, z0, textureSlot, profile: first.Profile,
+                        snowable: first.Snowable, snowObserved: first.SnowObserved);
                 }
             }
 
@@ -1829,7 +1838,7 @@ public static class LodMesher
                 if (FruitBoxAt(snap, col, y) != bar) continue;
                 CollectBox(job, self, cave, hf, vf, opaqueTopColumns, runs, r, cx, cz,
                     LodSubBlockProfiles.FruitJoinWest + dir, y + 1, y,
-                    half, surfaceHalfOnly, cutoutsCover, waterSurface, seamFaces, snowSurface: false);
+                    half, surfaceHalfOnly, cutoutsCover, waterSurface, seamFaces, snowSurface: false, topSurface: false);
             }
         }
     }
@@ -1856,7 +1865,7 @@ public static class LodMesher
     static void CollectSubBlock(MeshJob job, SectionSnapshot self, LodCaveCull.Prepared cave,
         List<HFace> hf, List<VFace> vf, Span<ulong> opaqueTopColumns, Span<ulong> runs, int r,
         int cx, int cz, bool half, bool surfaceHalfOnly, bool cutoutsCover, int waterSurface,
-        bool seamFaces, bool snowSurface)
+        bool seamFaces, bool snowSurface, bool topSurface)
     {
         ulong run = runs[r];
         ushort packed = self.SubBlock(LodSection.RunPaletteId(run));
@@ -1870,17 +1879,17 @@ public static class LodMesher
             if (filled)
             {
                 CollectBox(job, self, cave, hf, vf, opaqueTopColumns, runs, r, cx, cz, 0, segTop, segBottom,
-                    half, surfaceHalfOnly, cutoutsCover, waterSurface, seamFaces, snowSurface);
+                    half, surfaceHalfOnly, cutoutsCover, waterSurface, seamFaces, snowSurface, topSurface);
                 continue;
             }
             CollectBox(job, self, cave, hf, vf, opaqueTopColumns, runs, r, cx, cz,
                 LodSubBlockProfiles.First(packed), segTop, segBottom,
-                half, surfaceHalfOnly, cutoutsCover, waterSurface, seamFaces, snowSurface);
+                half, surfaceHalfOnly, cutoutsCover, waterSurface, seamFaces, snowSurface, topSurface);
             if (LodSubBlockProfiles.Second(packed) != 0)
             {
                 CollectBox(job, self, cave, hf, vf, opaqueTopColumns, runs, r, cx, cz,
                     LodSubBlockProfiles.Second(packed), segTop, segBottom,
-                    half, surfaceHalfOnly, cutoutsCover, waterSurface, seamFaces, snowSurface);
+                    half, surfaceHalfOnly, cutoutsCover, waterSurface, seamFaces, snowSurface, topSurface);
             }
         }
     }
@@ -1894,7 +1903,7 @@ public static class LodMesher
     static void CollectBox(MeshJob job, SectionSnapshot self, LodCaveCull.Prepared cave,
         List<HFace> hf, List<VFace> vf, Span<ulong> opaqueTopColumns, Span<ulong> runs, int r,
         int cx, int cz, int profile, int segTop, int segBottom, bool half, bool surfaceHalfOnly,
-        bool cutoutsCover, int waterSurface, bool seamFaces, bool snowSurface)
+        bool cutoutsCover, int waterSurface, bool seamFaces, bool snowSurface, bool topSurface)
     {
         ulong run = runs[r];
         int pid = LodSection.RunPaletteId(run);
@@ -1942,8 +1951,11 @@ public static class LodMesher
             {
                 short submerged = job.WaterAbsorption == null || waterSurface == short.MinValue
                     ? (short)0 : SubmergedBlocks(waterSurface - topHalf);
+                int topCol = LodSection.ColumnIndex(cx, cz);
                 hf.Add(new HFace((short)cx, (short)cz, (short)topHalf, (short)pid, false, false, false,
-                    snowSurface && top == runTop, 0, submerged, 0, Profile: (byte)profile));
+                    snowSurface && top == runTop, 0, submerged, 0, Profile: (byte)profile,
+                    Snowable: topSurface && top == runTop && self.AllowsSnow(pid),
+                    SnowObserved: IsBitSet(self.SnowStateObservedBits, topCol)));
                 if (box.TouchesTop && box.FullX && box.FullZ)
                 {
                     int col = LodSection.ColumnIndex(cx, cz);
@@ -2521,7 +2533,7 @@ public static class LodMesher
     static void AddQuad(Buffers buf, LodPackedFace face, int columnBlocks, int color, byte alpha,
         float x0, float y0, float z0, float x1, float y1, float z1,
         float x2, float y2, float z2, float x3, float y3, float z3,
-        int textureSlot = 0, int leafShade = 0, int profile = 0)
+        int textureSlot = 0, int leafShade = 0, int profile = 0, bool snowable = false, bool snowObserved = false)
     {
         buf.QuadCount++;
         float minY = Math.Min(Math.Min(y0, y1), Math.Min(y2, y3));
@@ -2574,13 +2586,13 @@ public static class LodMesher
             {
                 LodPackedQuadFormat.Append(
                     buf.Packed, face, gx0, gx1, planeMinY, planeMaxY, gz0, gz1, color, alpha, packedSlot,
-                    profile);
+                    profile, snowable, snowObserved);
             }
             if (buf.EmitClusteredPacked)
             {
                 buf.ClusteredPacked!.Append(
                     face, gx0, gx1, planeMinY, planeMaxY, gz0, gz1, columnBlocks, color, alpha, packedSlot,
-                    profile);
+                    profile, snowable, snowObserved);
             }
         }
     }

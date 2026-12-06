@@ -489,6 +489,34 @@ public static class LodBlockPolicy
     }
 
     /// <summary>
+    /// Whether vanilla's snow accumulator can place a removable snow layer on top of this block
+    /// (<c>WeatherSimulationSnowAccum.UpdateSnowLayer</c> -> <c>Block.AllowSnowCoverage</c> =
+    /// <c>SideSolid[BlockFacing.UP.Index]</c>). Leaves have <c>SideSolid[UP] == false</c> in
+    /// Vintage Story (they get frost, not snow layers); water, skip, snow layers, and in-cell
+    /// snow-covered variants (whose own texture is white and cannot melt by clearing the overlay)
+    /// are excluded.
+    /// </summary>
+    public static bool AllowsSnowCoverage(Block? block)
+    {
+        if (block == null || block.BlockId <= 0) return false;
+        byte flags = FlagsFor(block);
+        if ((flags & (LodPaletteEntry.FlagWater | LodPaletteEntry.FlagSkip
+            | LodPaletteEntry.FlagSnowLayer | LodPaletteEntry.FlagSnowCovered)) != 0)
+            return false;
+        if (block.BlockMaterial == EnumBlockMaterial.Leaves) return false;
+        return block.SideSolid[BlockFacing.UP.Index];
+    }
+
+    /// <summary>Which block ids can receive seasonal snow on exposed upward top faces.</summary>
+    public static bool[] SnowableTable(IList<Block> blocks)
+    {
+        var table = new bool[blocks.Count];
+        for (int id = 0; id < table.Length; id++)
+            table[id] = blocks[id] is { } block && AllowsSnowCoverage(block);
+        return table;
+    }
+
+    /// <summary>
     /// The sheets the game draws a crop's own planes with, in order of preference. Each is one
     /// picture of the plant. Crops built from parts - cabbage, cassava - hold none.
     /// </summary>

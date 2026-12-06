@@ -108,6 +108,7 @@ public static class Program
         ("pure", "climate memory", ClimateMemoryChecks.Run),
         ("pure", "climate rainfall", ClimateRainfallChecks.Run),
         ("pure", "season colour column", SeasonColorChecks.Run),
+        ("pure", "snow refresh and season", SnowSeasonChecks.Run),
         ("pure", "remote keys", RemoteKeyChecks.Run),
         ("pure", "chunk generation", GenerateChecks.Run),
         ("pure", "savegame world generation", WorldGenChecks.Run),

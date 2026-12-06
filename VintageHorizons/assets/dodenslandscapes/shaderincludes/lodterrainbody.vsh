@@ -20,7 +20,10 @@ void main()
     vhPlaneUv = vec2(0.0);
 #endif
     float vhY0 = float(vhHeights & 65535u) * 0.25;
-    float vhY1 = float(vhHeights >> 16u) * 0.25;
+    float vhY1 = vhFace < 2u ? vhY0 : float(vhHeights >> 16u) * 0.25;
+    uint vhCapXor = vhFace == 1u ? (vhHeights ^ (vhHeights >> 16u)) : 0u;
+    vhSurfaceFlags = ((vhCapXor & 0x8000u) != 0u ? 1 : 0)
+        | ((vhCapXor & 0x4000u) != 0u ? 2 : 0);
     uint vhSubBlock = vhSubBlockProfile(vhFace, vhGeometry, vhHeights);
     vhSubBlockInset(vhFace, vhSubBlock, vhX0, vhX1, vhY0, vhY1, vhZ0, vhZ1);
     // A bare fruit tree crown's twig card (vhTwigCode, lodsubblock.vsh): no early test below is its.

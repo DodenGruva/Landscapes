@@ -6,6 +6,9 @@
 in vec4 worldPos;
 in vec4 vertexColor;
 #ifdef VH_PACKED
+// Per-quad surface flags from the packed vertex stage (0.5.4-dev.47):
+// bit 0 = exposed solid top eligible for shader-driven seasonal snow.
+flat in int vhSurfaceFlags;
 uniform vec4 rgbaFogIn;
 #define rgbaFog rgbaFogIn
 #define yLevel terrainPos.y
@@ -278,6 +281,19 @@ uniform int blockTextureEnabled;
 // normalization mean so textured and far-field snow share one brightness.
 uniform int vhSnowTextureSlot;
 uniform vec3 vhSnowAlbedo;
+
+// Independently published seasonal snow accumulation & 4-quadrant freshness field (0.5.4-dev.47).
+// R = SeaLevel accumulation [-1..vhSnowAccumMax], G = MapSizeY-1 accumulation [-1..vhSnowAccumMax],
+// B = bits 0..3 per-32-block quadrant freshness mask + bit 4 (16) prediction-valid flag. Declared
+// for every terrain/water variant so LodTerrainSamplerLayout assigns one fixed unit across all programs.
+uniform sampler2D vhSnowField;
+uniform int vhSnowFieldEnabled;
+uniform int vhSnowMinCellX;
+uniform int vhSnowMinCellZ;
+uniform int vhSnowCapacity;
+uniform float vhSnowSeaLevel;
+uniform float vhSnowMapHeight;
+uniform float vhSnowAccumMax;
 
 // Lit sections' block light (LodBlockLightTiles), and whether there is any to read.
 uniform sampler2D blockLightTiles;
