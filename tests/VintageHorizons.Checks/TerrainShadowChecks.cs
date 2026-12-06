@@ -453,8 +453,8 @@ public static class TerrainShadowChecks
     {
         string root = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons");
         string finish = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaderincludes", "lodsurfacefinish.fsh"));
-        string patcherSrc = File.ReadAllText(Path.Combine(root, "src", "Render", "VanillaShadowShaderPatcher.cs"));
-        string vanillaShadowsSrc = File.ReadAllText(Path.Combine(root, "src", "Render", "LodTerrainRenderer.VanillaShadows.cs"));
+        string patcherSrc = File.ReadAllText(Path.Combine(root, "src", "Render", "VanillaShadowShaderPatcher.cs")).Replace("\r\n", "\n");
+        string vanillaShadowsSrc = File.ReadAllText(Path.Combine(root, "src", "Render", "LodTerrainRenderer.VanillaShadows.cs")).Replace("\r\n", "\n");
         string mainSrc = File.ReadAllText(Path.Combine(root, "src", "Render", "LodTerrainRenderer.cs")).Replace("\r\n", "\n");
 
         // Local weather dimming math: exact remaining cloud depth so ambient + cloud shadow match far LOD.
@@ -495,7 +495,7 @@ public static class TerrainShadowChecks
         {
             includesField.SetValue(null, incMap);
             string[] requiredSamplers = ["vhShadowHeights", "vhFineShadowHeights", "vhCloudShadowBounds", "vhCloudShadowProjection", "vhHorizonShadowMap"];
-            string[] requiredUniforms = ["vhVanillaShadowsOn", "vhCameraY", "vhSunPos", "vhDirectShadow",
+            string[] requiredUniforms = ["vhVanillaShadowsOn", "vhVanillaLiveCascades", "vhCameraY", "vhSunPos", "vhDirectShadow",
                 "vhCloudFadeOn", "vhCloudShadowStrength", "vhCloudMixScale", "vhShadowWrap", "vhShadowSpan", "vhShadowReach",
                 "vhSmallShadowShare", "vhFineShadowWrap", "vhFineShadowSpan", "vhFineShadowReach",
                 "vhHorizonShadowReady", "vhVanillaCastReach", "vhVanillaShadowMatrix", "vhShadowSplitDebug"];
@@ -634,6 +634,130 @@ public static class TerrainShadowChecks
                 && mainSrc.Contains("        LoadRainShaftShaders();\n        LoadVanillaShadowShader();\n", StringComparison.Ordinal)
                 && mainSrc.Contains("        UnregisterRainShaftStage();\n        UnregisterVanillaShadowStage();\n", StringComparison.Ordinal),
             "vanilla shadow shader patcher follows the renderer lifecycle");
+
+        VanillaShadowFreshness(c, gameLight, patcherSrc, vanillaShadowsSrc);
+    }
+
+    static void VanillaShadowFreshness(Check c, string gameLight, string patcherSrc, string vanillaShadowsSrc)
+    {
+        // 1. Live-cascade witness + DropShadowIntensity cutoff matrix.
+        c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(1, 1f, -1, -1, 1),
+            "cold start before ShadowFarDone reports 0 live cascades");
+        c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(0, 1f, 5, 5, 5),
+            "shadow quality 0 reports 0 live cascades even with current stamps");
+        foreach (float lowDrop in new[] { -0.1f, 0f, 0.0099999998f, 0.01f })
+            c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(2, lowDrop, 5, 5, 5),
+                $"DropShadowIntensity <= 0.01 ({lowDrop:R}) reports 0 live cascades");
+        c.Eq(1, LodTerrainRenderer.VanillaShadowLiveCascades(1, 0.011f, 5, -1, 5),
+            "quality 1 with DropShadowIntensity > 0.01 and current far stamp reports 1 live cascade");
+        c.Eq(2, LodTerrainRenderer.VanillaShadowLiveCascades(2, 0.5f, 5, 5, 5),
+            "quality 2 with current far and near stamps reports 2 live cascades");
+        c.Eq(1, LodTerrainRenderer.VanillaShadowLiveCascades(2, 0.5f, 5, 4, 5),
+            "quality 2 with missing near completion reports only 1 cascade so SHADOWQUALITY > 1 falls back");
+        // Live -> skipped (rain/fog/dusk cutoff) -> live across consecutive frames.
+        c.Eq(2, LodTerrainRenderer.VanillaShadowLiveCascades(2, 0.8f, 10, 10, 10),
+            "live frame 10 reports 2 cascades");
+        c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(2, 0.8f, 10, 10, 11),
+            "frame 11 without new ShadowFarDone completion reports 0 even if DropShadowIntensity stayed high");
+        c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(2, 0f, 10, 10, 12),
+            "skipped frame 12 at DropShadowIntensity == 0 reports 0 cascades");
+        c.Eq(2, LodTerrainRenderer.VanillaShadowLiveCascades(2, 0.6f, 13, 13, 13),
+            "recovered frame 13 reports 2 cascades");
+        // Quality 0 -> 1 -> 2 -> 1 transitions and world rejoin reset.
+        c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(0, 0.7f, 20, 20, 20), "quality 0 reports 0");
+        c.Eq(1, LodTerrainRenderer.VanillaShadowLiveCascades(1, 0.7f, 21, 20, 21), "quality 0->1 reports 1");
+        c.Eq(2, LodTerrainRenderer.VanillaShadowLiveCascades(2, 0.7f, 22, 22, 22), "quality 1->2 reports 2");
+        c.Eq(1, LodTerrainRenderer.VanillaShadowLiveCascades(1, 0.7f, 23, 22, 23), "quality 2->1 reports 1");
+        c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(2, 0.7f, -1, -1, 0),
+            "unregistered/rejoined world with -1 stamps reports 0 even at frame 0");
+
+        // 2. Patcher contract: required anchors fail open, optional loop guards degrade safely,
+        //    and non-map weather-free lighting terms stay untouched.
+        c.True(VanillaShadowShaderPatcher.TryPatchFragment(gameLight, out string patchedLight, out string reason),
+            $"fogandlight.fsh patches cleanly ({reason})");
+        c.True(patchedLight.Contains("bool vhVanillaMapOk = vhVanillaShadowsOn == 0 || vhVanillaLiveCascades >= 2;", StringComparison.Ordinal)
+                && patchedLight.Contains("bool vhVanillaMapOk = vhVanillaShadowsOn == 0 || vhVanillaLiveCascades >= 1;", StringComparison.Ordinal)
+                && patchedLight.Contains("if (vhVanillaMapOk && shadowCoordsFar.w > 0)", StringComparison.Ordinal)
+                && patchedLight.Contains("if (vhVanillaMapOk && shadowCoordsNear.w > 0)", StringComparison.Ordinal)
+                && patchedLight.Contains("(vhVanillaMapOk ? (vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity) : 0.0) * totalFar", StringComparison.Ordinal)
+                && patchedLight.Contains("(vhVanillaMapOk ? (vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity) : 0.0) * totalNear", StringComparison.Ordinal)
+                && patchedLight.Contains("float vhVanillaCov = vhVanillaMapOk ? clamp(shadowCoordsFar.w + shadowCoordsNear.w, 0.0, 1.0) : 0.0;", StringComparison.Ordinal)
+                && patchedLight.Contains("float vhVanillaCov = vhVanillaMapOk ? clamp(shadowCoordsFar.w, 0.0, 1.0) : 0.0;", StringComparison.Ordinal),
+            "patched getBrightnessFromShadowMap gates far/near loops, map intensity terms, and coverage on vhVanillaMapOk");
+        int normalFnAt = patchedLight.IndexOf("float getBrightnessFromNormal(", StringComparison.Ordinal);
+        c.True(normalFnAt > 0 && !patchedLight[normalFnAt..].Contains("vhVanillaMapOk", StringComparison.Ordinal),
+            "daylight boost, normal floor, and water specular stay weather-free without gating on shadow-map freshness");
+        c.True(patchedLight.Contains("#if SHADOWQUALITY == 0\n\treturn clamp(vhApplyWorldShadows(1.0, 0.0,", StringComparison.Ordinal),
+            "SHADOWQUALITY == 0 path remains intact");
+
+        // Missing required anchors fail open instead of enabling a half-patched shader.
+        c.True(!VanillaShadowShaderPatcher.TryPatchFragment(
+                gameLight.Replace("float totalFar = 9.0;", "float totalFar = 0.0;", StringComparison.Ordinal),
+                out _, out _),
+            "missing totalFar init anchor fails open");
+        c.True(!VanillaShadowShaderPatcher.TryPatchFragment(
+                gameLight.Replace("shadowIntensity * totalFar", "shadowIntensity * farVal", StringComparison.Ordinal),
+                out _, out _),
+            "missing far intensity anchor fails open");
+        c.True(!VanillaShadowShaderPatcher.TryPatchFragment(
+                gameLight.Replace("shadowIntensity * totalNear", "shadowIntensity * nearVal", StringComparison.Ordinal),
+                out _, out _),
+            "missing near intensity anchor fails open");
+
+        // Missing optional loop-guard anchors still succeed and still zero the map intensity terms.
+        string noLoopGuards = gameLight
+            .Replace("if (shadowCoordsFar.w > 0)", "if (shadowCoordsFar.w >= 0.0001)", StringComparison.Ordinal)
+            .Replace("if (shadowCoordsNear.w > 0)", "if (shadowCoordsNear.w >= 0.0001)", StringComparison.Ordinal);
+        c.True(VanillaShadowShaderPatcher.TryPatchFragment(noLoopGuards, out string patchedNoGuards, out _)
+                && patchedNoGuards.Contains("(vhVanillaMapOk ? (vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity) : 0.0) * totalFar", StringComparison.Ordinal)
+                && patchedNoGuards.Contains("(vhVanillaMapOk ? (vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity) : 0.0) * totalNear", StringComparison.Ordinal),
+            "optional loop-guard miss still succeeds with safe zeroed map strength");
+
+        // 3. Witness registration lifecycle and fail-open bind ordering.
+        c.True(LodTerrainRenderer.ShadowDoneWitnessOrder > 1.0
+                && vanillaShadowsSrc.Contains("EnumRenderStage.ShadowFarDone", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("EnumRenderStage.ShadowNearDone", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("UnregisterRenderer(shadowFarDoneWitness, EnumRenderStage.ShadowFarDone)", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("UnregisterRenderer(shadowNearDoneWitness, EnumRenderStage.ShadowNearDone)", StringComparison.Ordinal),
+            "ShadowFarDone and ShadowNearDone completion witnesses register after order 1.0 and unregister cleanly");
+
+        int clearOnAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhVanillaShadowsOn\", 0);", StringComparison.Ordinal);
+        int clearSteadyAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhSteadyWeatherOn\", 0);", StringComparison.Ordinal);
+        int clearLiveAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhVanillaLiveCascades\", 0);", StringComparison.Ordinal);
+        int firstSamplerAt = vanillaShadowsSrc.IndexOf("AssignSamplerUnit(program, \"vhShadowHeights\");", StringComparison.Ordinal);
+        int lightningAt = vanillaShadowsSrc.IndexOf("ApplyGroundLightning(program, vanilla: true);", StringComparison.Ordinal);
+        int bindTexAt = vanillaShadowsSrc.IndexOf("BindSampler2D(program, \"vhHorizonShadowMap\"", StringComparison.Ordinal);
+        int enableOnAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhVanillaShadowsOn\", 1);", StringComparison.Ordinal);
+        int enableSteadyAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhSteadyWeatherOn\", steadyWeatherActive ? 1 : 0);", StringComparison.Ordinal);
+        c.True(clearOnAt > 0 && clearSteadyAt > clearOnAt && clearLiveAt > clearSteadyAt
+                && firstSamplerAt > clearLiveAt && lightningAt > firstSamplerAt
+                && bindTexAt > lightningAt && enableSteadyAt > bindTexAt && enableOnAt > enableSteadyAt
+                && vanillaShadowsSrc.Contains("finally\n        {\n            GL.ActiveTexture((TextureUnit)prevActive);\n        }", StringComparison.Ordinal),
+            "BindVanillaWorldShadows clears enable/cascade flags before sampler writes and fallible work, restores ActiveTexture in finally, and enables shadows only after all binds succeed");
+
+        // 4. Patcher hook failure path: a throwing bind callback drops the failed program from activeProgramIds.
+        var patcher = new VanillaShadowShaderPatcher();
+        var privateInstance = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        var activeIdsField = typeof(VanillaShadowShaderPatcher).GetField("activeProgramIds", privateInstance)!;
+        var onUseField = typeof(VanillaShadowShaderPatcher).GetField("onShaderUse", privateInstance)!;
+        var onAfterUse = typeof(VanillaShadowShaderPatcher).GetMethod("OnAfterShaderUse", privateInstance)!;
+        var dummyProg = new Vintagestory.Client.NoObf.ShaderProgram { PassName = "chunkopaque", ProgramId = 4242 };
+        var activeIds = (HashSet<int>)activeIdsField.GetValue(patcher)!;
+        activeIds.Add(dummyProg.ProgramId);
+        int calls = 0;
+        onUseField.SetValue(patcher, (Action<Vintagestory.Client.NoObf.ShaderProgramBase>)(_ =>
+        {
+            calls++;
+            if (calls == 2) throw new InvalidOperationException("injected bind fault");
+        }));
+        onAfterUse.Invoke(patcher, [dummyProg]);
+        c.True(calls == 1 && activeIds.Contains(dummyProg.ProgramId),
+            "successful bind keeps program active");
+        onAfterUse.Invoke(patcher, [dummyProg]);
+        c.True(calls == 2 && !activeIds.Contains(dummyProg.ProgramId),
+            "bind exception removes failed program from active set");
+        onAfterUse.Invoke(patcher, [dummyProg]);
+        c.Eq(2, calls, "dropped program is not invoked on later frames");
     }
 
     static void Haze(Check c)

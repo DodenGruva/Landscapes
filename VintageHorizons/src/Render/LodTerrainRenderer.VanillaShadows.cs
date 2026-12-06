@@ -18,7 +18,25 @@ namespace VintageHorizons;
 /// </summary>
 public partial class LodTerrainRenderer
 {
+    /// <summary>Order after SystemRenderShadowMap's 1.0 finish callbacks on ShadowFarDone/ShadowNearDone.</summary>
+    internal const double ShadowDoneWitnessOrder = 1.1;
+
+    /// <summary>Vanilla engine's shadow-pass skip cutoff (ClientMain / SystemRenderShadowMap).</summary>
+    internal const float VanillaShadowIntensityCutoff = 0.01f;
+
+    sealed class ShadowPassWitnessRenderer(Action onComplete, double order) : IRenderer
+    {
+        public double RenderOrder => order;
+        public int RenderRange => 9999;
+        public void OnRenderFrame(float dt, EnumRenderStage stage) => onComplete();
+        public void Dispose() { }
+    }
+
     VanillaShadowShaderPatcher? vanillaShadowPatcher;
+    ShadowPassWitnessRenderer? shadowFarDoneWitness;
+    ShadowPassWitnessRenderer? shadowNearDoneWitness;
+    long vanillaShadowFarDoneFrame = -1;
+    long vanillaShadowNearDoneFrame = -1;
     readonly Vec3f vanillaShadowSun = new();
     string? vanillaShadowOffReason = "waiting for shader reload";
 
@@ -52,21 +70,58 @@ public partial class LodTerrainRenderer
 
     void RegisterVanillaShadowStage()
     {
+        vanillaShadowFarDoneFrame = -1;
+        vanillaShadowNearDoneFrame = -1;
         vanillaShadowPatcher = new VanillaShadowShaderPatcher();
         if (!vanillaShadowPatcher.Install(capi.Logger, BindVanillaWorldShadows))
         {
             vanillaShadowPatcher.Dispose();
             vanillaShadowPatcher = null;
             vanillaShadowOffReason = "shader hook unavailable";
+            return;
         }
+
+        shadowFarDoneWitness = new ShadowPassWitnessRenderer(
+            () => vanillaShadowFarDoneFrame = frameCounter, ShadowDoneWitnessOrder);
+        shadowNearDoneWitness = new ShadowPassWitnessRenderer(
+            () => vanillaShadowNearDoneFrame = frameCounter, ShadowDoneWitnessOrder);
+        capi.Event.RegisterRenderer(shadowFarDoneWitness, EnumRenderStage.ShadowFarDone,
+            "dodenslandscapes-shadowfar-witness");
+        capi.Event.RegisterRenderer(shadowNearDoneWitness, EnumRenderStage.ShadowNearDone,
+            "dodenslandscapes-shadownear-witness");
     }
 
     void UnregisterVanillaShadowStage()
     {
+        if (shadowFarDoneWitness != null)
+            capi.Event.UnregisterRenderer(shadowFarDoneWitness, EnumRenderStage.ShadowFarDone);
+        if (shadowNearDoneWitness != null)
+            capi.Event.UnregisterRenderer(shadowNearDoneWitness, EnumRenderStage.ShadowNearDone);
+        shadowFarDoneWitness = null;
+        shadowNearDoneWitness = null;
+        vanillaShadowFarDoneFrame = -1;
+        vanillaShadowNearDoneFrame = -1;
         DisposeLodShadowMap();
         DisposeHorizonShadowMap();
         vanillaShadowPatcher?.Dispose();
         vanillaShadowPatcher = null;
+    }
+
+    /// <summary>
+    /// Reports how many vanilla shadow cascades actually completed on <paramref name="currentFrame"/>:
+    /// 0 when shadow maps are off or the engine skipped its shadow passes (e.g. rain, fog or dusk
+    /// drove <c>DropShadowIntensity &lt;= 0.01</c>, leaving <c>shadowMapFar</c>/<c>shadowMapNear</c>
+    /// frozen at an older camera position), 1 when only the far cascade completed, or 2 when both
+    /// far and near cascades completed.
+    /// </summary>
+    internal static int VanillaShadowLiveCascades(
+        int shadowQuality, float dropShadowIntensity,
+        long farDoneFrame, long nearDoneFrame, long currentFrame)
+    {
+        if (shadowQuality <= 0 || dropShadowIntensity <= VanillaShadowIntensityCutoff
+            || farDoneFrame != currentFrame)
+            return 0;
+        return nearDoneFrame == currentFrame ? 2 : 1;
     }
 
     float steadyWeatherBlend;
@@ -167,6 +222,13 @@ public partial class LodTerrainRenderer
 
     void BindVanillaWorldShadows(ShaderProgramBase program)
     {
+        // Fail-open up front: clear enable flags before any fallible bind work (including sampler
+        // unit writes) so an exception that drops this program from the active set can never leave
+        // sticky uniforms from an earlier frame behind.
+        SetUniform(program, "vhVanillaShadowsOn", 0);
+        SetUniform(program, "vhSteadyWeatherOn", 0);
+        SetUniform(program, "vhVanillaLiveCascades", 0);
+
         // Always assign dedicated sampler units so our sampler2D uniforms never default to unit 0
         // and collide with sampler2DShadow (shadowMapFar) even when disabled.
         AssignSamplerUnit(program, "vhShadowHeights");
@@ -181,17 +243,11 @@ public partial class LodTerrainRenderer
 
         if (!VanillaTerrainShadowsEnabled)
         {
-            SetUniform(program, "vhVanillaShadowsOn", 0);
-            SetUniform(program, "vhSteadyWeatherOn", 0);
             vanillaShadowOffReason = "switched off";
             return;
         }
         if (!preparedFrameReady || capi.World?.Player?.Entity == null)
-        {
-            SetUniform(program, "vhVanillaShadowsOn", 0);
-            SetUniform(program, "vhSteadyWeatherOn", 0);
             return;
-        }
 
         vanillaShadowSun.Set(capi.World.Calendar.SunPositionNormalized);
         float direct = SeamTerrainShadow(vanillaShadowSun);
@@ -203,8 +259,6 @@ public partial class LodTerrainRenderer
 
         if (!active && !ShadowSplitDebug)
         {
-            SetUniform(program, "vhVanillaShadowsOn", 0);
-            SetUniform(program, "vhSteadyWeatherOn", 0);
             vanillaShadowOffReason = !TerrainShadowsDrawable && !cloudShadow.On
                 ? "terrain and cloud shadows are off"
                 : "the sun is down or hidden";
@@ -214,14 +268,8 @@ public partial class LodTerrainRenderer
         int fallbackTex = shadowHeights.TextureId != 0 ? shadowHeights.TextureId
             : cloudShadowProjectionTexture != 0 ? cloudShadowProjectionTexture : 0;
         if (fallbackTex == 0)
-        {
-            SetUniform(program, "vhVanillaShadowsOn", 0);
-            SetUniform(program, "vhSteadyWeatherOn", 0);
             return;
-        }
 
-        SetUniform(program, "vhVanillaShadowsOn", 1);
-        SetUniform(program, "vhSteadyWeatherOn", steadyWeatherActive ? 1 : 0);
         if (steadyWeatherActive)
         {
             SetUniform(program, "vhSeamAmbient", seamAmbient);
@@ -278,8 +326,18 @@ public partial class LodTerrainRenderer
 
         // Near-caster edge preservation: casters well inside vanilla's drawn chunks and far shadow box
         // keep vanilla's crisp voxel shadow edge; distant hills cast all the way to the player.
+        // When the engine skipped its shadow passes (DropShadowIntensity <= 0.01 or missing cascade
+        // completion), never sample the frozen depth buffers and lift cast reach so our live 3D map
+        // and fallback paths take over seamlessly.
         var uniforms = capi.Render.ShaderUniforms;
-        bool hasVanillaShadowMap = ClientSettings.ShadowMapQuality > 0
+        int shadowQuality = ClientSettings.ShadowMapQuality;
+        int liveCascades = VanillaShadowLiveCascades(
+            shadowQuality, uniforms.DropShadowIntensity,
+            vanillaShadowFarDoneFrame, vanillaShadowNearDoneFrame, frameCounter);
+        SetUniform(program, "vhVanillaLiveCascades", liveCascades);
+        int requiredCascades = shadowQuality > 1 ? 2 : 1;
+        bool hasVanillaShadowMap = shadowQuality > 0
+            && liveCascades >= requiredCascades
             && uniforms.ToShadowMapSpaceMatrixFar is { Length: 16 };
         float farRange = uniforms.ShadowRangeFar > 0f ? uniforms.ShadowRangeFar * 0.85f : float.MaxValue;
         float castReach = hasVanillaShadowMap
@@ -290,15 +348,24 @@ public partial class LodTerrainRenderer
             SetUniformMatrix(program, "vhVanillaShadowMatrix", uniforms.ToShadowMapSpaceMatrixFar);
 
         int prevActive = GL.GetInteger(GetPName.ActiveTexture);
-        BindSampler2D(program, "vhShadowHeights", terrainOn || vanillaBoltShadows ? shadowHeights.TextureId : fallbackTex);
-        BindSampler2D(program, "vhFineShadowHeights", small ? fineShadowHeights.TextureId : fallbackTex);
-        BindSampler2D(program, "vhCloudShadowBounds", bounds ? weatherBoundsTexture : fallbackTex);
-        BindSampler2D(program, "vhCloudShadowProjection", cloudFade ? cloudShadowProjectionTexture : fallbackTex);
-        int depthTex = SafeLodShadowDepthTextureId();
-        if (depthTex != 0) BindSampler2D(program, "vhLodShadowMap", depthTex);
-        BindSampler2D(program, "vhHorizonShadowMap", horizon ? horizonShadowTexture : fallbackTex);
-        GL.ActiveTexture((TextureUnit)prevActive);
+        try
+        {
+            BindSampler2D(program, "vhShadowHeights", terrainOn || vanillaBoltShadows ? shadowHeights.TextureId : fallbackTex);
+            BindSampler2D(program, "vhFineShadowHeights", small ? fineShadowHeights.TextureId : fallbackTex);
+            BindSampler2D(program, "vhCloudShadowBounds", bounds ? weatherBoundsTexture : fallbackTex);
+            BindSampler2D(program, "vhCloudShadowProjection", cloudFade ? cloudShadowProjectionTexture : fallbackTex);
+            int depthTex = SafeLodShadowDepthTextureId();
+            if (depthTex != 0) BindSampler2D(program, "vhLodShadowMap", depthTex);
+            BindSampler2D(program, "vhHorizonShadowMap", horizon ? horizonShadowTexture : fallbackTex);
+        }
+        finally
+        {
+            GL.ActiveTexture((TextureUnit)prevActive);
+        }
 
+        // Enable injected shadows only after every uniform, matrix and sampler bound cleanly.
+        SetUniform(program, "vhSteadyWeatherOn", steadyWeatherActive ? 1 : 0);
+        SetUniform(program, "vhVanillaShadowsOn", 1);
         vanillaShadowOffReason = null;
     }
 

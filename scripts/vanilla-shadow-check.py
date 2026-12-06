@@ -45,6 +45,9 @@ FRAG_RET_ANCHOR = extract_cs_string("FragmentNoShadowReturnAnchor")
 FRAG_APPLY_NORMAL = extract_cs_string("FragmentApplyNormalAnchor")
 FRAG_APPLY_BRIGHT = extract_cs_string("FragmentApplyBrightAnchor")
 FRAG_FOG_LINE = extract_cs_string("FragmentApplyFogLine")
+SHADOW_FAR_INIT = extract_cs_string("ShadowFarInitAnchor")
+SHADOW_FAR_GUARD = extract_cs_string("ShadowFarLoopGuard")
+SHADOW_NEAR_GUARD = extract_cs_string("ShadowNearLoopGuard")
 SHADOW_FAR_TERM = extract_cs_string("ShadowFarTerm")
 SHADOW_NEAR_TERM = extract_cs_string("ShadowNearTerm")
 DAY_BOOST_LINE = extract_cs_string("DayBoostLine")
@@ -97,15 +100,30 @@ def patch_fragment(source):
     head = source[:fn_start]
     normal_arg = "normal" if ("in vec3 normal;" in head or "in vec3 normal " in head) else "vec3(0.0, 1.0, 0.0)"
     eff_shadow = "(vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity)"
+    eff_map_shadow = f"(vhVanillaMapOk ? {eff_shadow} : 0.0)"
+    body = source[fn_start:fn_end]
+    assert SHADOW_FAR_INIT in body, "missing ShadowFarInitAnchor"
+    assert SHADOW_FAR_TERM in body, "missing ShadowFarTerm"
+    assert SHADOW_NEAR_TERM in body, "missing ShadowNearTerm"
     body = (
-        source[fn_start:fn_end]
-        .replace(SHADOW_FAR_TERM, eff_shadow + " * totalFar")
-        .replace(SHADOW_NEAR_TERM, eff_shadow + " * totalNear")
+        body.replace(
+            SHADOW_FAR_INIT,
+            "#if SHADOWQUALITY > 1\n\tbool vhVanillaMapOk = vhVanillaShadowsOn == 0 || vhVanillaLiveCascades >= 2;\n"
+            "\t#else\n\tbool vhVanillaMapOk = vhVanillaShadowsOn == 0 || vhVanillaLiveCascades >= 1;\n\t#endif\n\t"
+            + SHADOW_FAR_INIT,
+            1,
+        )
+        .replace(SHADOW_FAR_TERM, eff_map_shadow + " * totalFar")
+        .replace(SHADOW_NEAR_TERM, eff_map_shadow + " * totalNear")
     )
+    if SHADOW_FAR_GUARD in body:
+        body = body.replace(SHADOW_FAR_GUARD, "if (vhVanillaMapOk && shadowCoordsFar.w > 0)", 1)
+    if SHADOW_NEAR_GUARD in body:
+        body = body.replace(SHADOW_NEAR_GUARD, "if (vhVanillaMapOk && shadowCoordsNear.w > 0)", 1)
     body = body.replace(
         FRAG_BLOCK_ANCHOR,
-        "#if SHADOWQUALITY > 1\n\tfloat vhVanillaCov = clamp(shadowCoordsFar.w + shadowCoordsNear.w, 0.0, 1.0);\n"
-        "\t#else\n\tfloat vhVanillaCov = clamp(shadowCoordsFar.w, 0.0, 1.0);\n\t#endif\n"
+        "#if SHADOWQUALITY > 1\n\tfloat vhVanillaCov = vhVanillaMapOk ? clamp(shadowCoordsFar.w + shadowCoordsNear.w, 0.0, 1.0) : 0.0;\n"
+        "\t#else\n\tfloat vhVanillaCov = vhVanillaMapOk ? clamp(shadowCoordsFar.w, 0.0, 1.0) : 0.0;\n\t#endif\n"
         f"\tb = vhApplyWorldShadows(b, vhVanillaCov, {normal_arg});\n\t" + FRAG_BLOCK_ANCHOR,
         1,
     )
@@ -403,21 +421,28 @@ void main() {
     check("anti-sun edge taper opens smoothly near reach", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, cast_reach=127.0, wall=90., horizon_ready=1, horizon_ceil=0., horizon_full_ceil=0., lod_depth=0.485, world_pos=(-124., 0., 0.)), 0.500)
     check("outer vanilla fade band (cov 0.4) hands off to 3D", eval_shadow(small=1.0, map3d=1, vanilla_cov=0.4, cast_reach=127.0, wall=90., horizon_ready=1, horizon_ceil=0., horizon_full_ceil=0., lod_depth=0.48, world_pos=(-60., 0., 0.)), 0.500)
 
-    # 3. SHADOWQUALITY == 1 real-shader path using stock shadowcoords.vsh calcShadowMapCoords()
-    # + patched fogandlight.fsh getBrightnessFromShadowMap() (far-only coverage without near cascade).
+    # 3. SHADOWQUALITY == 1, 2 and 0 real-shader paths using stock shadowcoords.vsh calcShadowMapCoords()
+    # + patched fogandlight.fsh getBrightnessFromShadowMap().
     raw_shadow_v = expand_includes((game_assets / "shaderincludes" / "shadowcoords.vsh").read_text(encoding="utf-8"), includes)
     raw_fog_f = expand_includes((game_assets / "shaderincludes" / "fogandlight.fsh").read_text(encoding="utf-8"), includes)
     patched_fog_f = patch_fragment(raw_fog_f)
     patched_fog_shadow_only = patched_fog_f[:patched_fog_f.index(FRAG_NORMAL_ANCHOR)]
-    sq1_vert = (
-        "#version 330 core\n"
-        + engine_prefix(1, use_ssbo=0, oit=0)
-        + "out vec3 vhWorldPos;\n"
-        + "out float vhSkyLight;\n"
-        + "out float blockBrightness;\n"
-        + "out vec3 normal;\n"
-        + raw_shadow_v
-        + """
+    patched_fog_no_guards = patch_fragment(
+        raw_fog_f.replace(SHADOW_FAR_GUARD, "if (shadowCoordsFar.w >= 0.0001)")
+                 .replace(SHADOW_NEAR_GUARD, "if (shadowCoordsNear.w >= 0.0001)")
+    )
+    patched_fog_no_guards_shadow_only = patched_fog_no_guards[:patched_fog_no_guards.index(FRAG_NORMAL_ANCHOR)]
+
+    def build_real_shadow_prog(shadow_quality, frag_shadow_body):
+        vert = (
+            "#version 330 core\n"
+            + engine_prefix(shadow_quality, use_ssbo=0, oit=0)
+            + "out vec3 vhWorldPos;\n"
+            + "out float vhSkyLight;\n"
+            + ("out float vhBlockBright;\n" if shadow_quality == 0 else "out float blockBrightness;\n")
+            + "out vec3 normal;\n"
+            + raw_shadow_v
+            + """
 uniform vec3 testWorldPos;
 uniform float testSkyLight;
 void main() {
@@ -425,36 +450,72 @@ void main() {
     gl_Position = vec4(c * 2.0 - 1.0, 0.0, 1.0);
     vhWorldPos = testWorldPos;
     vhSkyLight = testSkyLight;
-    blockBrightness = 0.0;
-    normal = vec3(0.0, 1.0, 0.0);
+"""
+            + ("    vhBlockBright = 0.0;\n" if shadow_quality == 0 else "    blockBrightness = 0.0;\n")
+            + """    normal = vec3(0.0, 1.0, 0.0);
     calcShadowMapCoords(mat4(1.0), vec4(testWorldPos, 1.0));
 }
 """
-    )
-    sq1_frag = (
-        "#version 330 core\n"
-        + engine_prefix(1, use_ssbo=0, oit=0)
-        + "uniform vec4 rgbaFog;\n"
-        + "in vec3 normal;\n"
-        + patched_fog_shadow_only
-        + "\nlayout(location = 0) out vec4 outColor;\nvoid main() {\n    outColor = vec4(getBrightnessFromShadowMap(), shadowCoordsFar.w, 0.0, 1.0);\n}\n"
-    )
-    sq1_prog = gl.program(sq1_vert, sq1_frag)
+        )
+        cov_out = (
+            "vec2(shadowCoordsFar.w, shadowCoordsNear.w)" if shadow_quality > 1
+            else "vec2(shadowCoordsFar.w, 0.0)" if shadow_quality == 1
+            else "vec2(0.0, 0.0)"
+        )
+        frag = (
+            "#version 330 core\n"
+            + engine_prefix(shadow_quality, use_ssbo=0, oit=0)
+            + "uniform vec4 rgbaFog;\n"
+            + "in vec3 normal;\n"
+            + frag_shadow_body
+            + f"\nlayout(location = 0) out vec4 outColor;\nvoid main() {{\n    vec2 cov = {cov_out};\n    outColor = vec4(getBrightnessFromShadowMap(), cov.x, cov.y, 1.0);\n}}\n"
+        )
+        return gl.program(vert, frag)
+
+    sq1_prog = build_real_shadow_prog(1, patched_fog_shadow_only)
+    sq1_noguard_prog = build_real_shadow_prog(1, patched_fog_no_guards_shadow_only)
+    sq2_prog = build_real_shadow_prog(2, patched_fog_shadow_only)
+    sq0_prog = build_real_shadow_prog(0, patched_fog_shadow_only)
     flat_data = [90. / 4096.] * 256
 
-    def eval_sq1(world_pos, shadow_range_far, cast_reach, lod_depth):
-        gl.fn("UseProgram", None, C.c_uint)(sq1_prog)
+    def eval_real(
+        target_prog,
+        world_pos,
+        shadow_range_far=300.0,
+        shadow_range_near=33.0,
+        cast_reach=127.0,
+        lod_depth=1.0,
+        far_depth=1.0,
+        near_depth=1.0,
+        live_cascades=2,
+        on=1,
+        steady=0,
+        shadow_intensity=1.0,
+        seam_shadow=1.0,
+        direct=0.5,
+        small=1.0,
+        map3d=1,
+        horizon_ready=1,
+        horizon_ceil=0.0,
+        horizon_full_ceil=0.0,
+        fine=None,
+        with_near=False,
+    ):
+        gl.fn("UseProgram", None, C.c_uint)(target_prog)
         for k, v in {
             "testWorldPos": world_pos,
             "testSkyLight": 1.0,
             "shadowRangeFar": shadow_range_far,
+            "shadowRangeNear": shadow_range_near,
             "toShadowMapSpaceMatrixFar": [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.5, 0.5, 0.5, 1.],
-            "shadowIntensity": 1.0,
+            "toShadowMapSpaceMatrixNear": [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.5, 0.5, 0.5, 1.],
+            "shadowIntensity": shadow_intensity,
+            "vhSeamShadowIntensity": seam_shadow,
             "shadowMapWidthInv": 1.0 / 2048.0,
             "shadowMapHeightInv": 1.0 / 2048.0,
             "vhCameraY": 100.,
             "vhSunPos": (0.9486833, 0.3162278, 0.0),
-            "vhDirectShadow": 0.5,
+            "vhDirectShadow": direct,
             "vhShadowContrast": 0.0,
             "vhCloudShadowStrength": 0.0,
             "vhCloudMixScale": 0.0,
@@ -465,7 +526,7 @@ void main() {
             "vhShadowWrap": (4096., 4096.),
             "vhShadowSpan": 8192.,
             "vhShadowReach": 4096.,
-            "vhSmallShadowShare": 1.0,
+            "vhSmallShadowShare": small,
             "vhFineShadowWrap": (1024., 1024.),
             "vhFineShadowSpan": 2048.,
             "vhFineShadowReach": 1024.,
@@ -475,27 +536,37 @@ void main() {
             "vhVanillaCastReach": cast_reach,
             "vhVanillaShadowMatrix": shadow_box(1000.0),
         }.items():
-            gl.uniform(sq1_prog, k, v)
+            gl.uniform(target_prog, k, v)
         for k, v in {
-            "vhVanillaShadowsOn": 1,
-            "vhSteadyWeatherOn": 0,
+            "vhVanillaShadowsOn": on,
+            "vhSteadyWeatherOn": steady,
+            "vhVanillaLiveCascades": live_cascades,
             "vhCloudFadeOn": 0,
             "vhCloudShadowBoundsReady": 0,
             "vhShadowSplitDebug": 0,
-            "vhLodShadowMapReady": 1,
-            "vhHorizonShadowReady": 1,
+            "vhLodShadowMapReady": map3d,
+            "vhHorizonShadowReady": horizon_ready,
         }.items():
-            gl.uniform(sq1_prog, k, v, integer=True)
-        px = gl.render_target(sq1_prog, 4, 4, [
-            ("shadowMapFar", 2, 2, [1.0] * 4, None, 0x81A6),
+            gl.uniform(target_prog, k, v, integer=True)
+        textures = [
+            ("shadowMapFar", 2, 2, [far_depth] * 4, None, 0x81A6),
             ("vhShadowHeights", 64, 1, flat_data),
-            ("vhFineShadowHeights", 64, 1, flat_data),
+            ("vhFineShadowHeights", 64, 1, [fine / 4096.] * 256 if fine is not None else flat_data),
             ("vhCloudShadowBounds", 1, 1, [-1.25, 11., 0., 0.]),
             ("vhCloudShadowProjection", 2, 2, [0., 0., 0., 0.] * 4),
-            ("vhHorizonShadowMap", 2, 2, [0., 0., 0., 0.] * 4),
+            ("vhHorizonShadowMap", 2, 2, [horizon_ceil / 4096., horizon_full_ceil / 4096., 0., 0.] * 4),
             ("vhLodShadowMap", 2, 2, [lod_depth] * 4, None, 0x81A6),
-        ])[2]
-        return px[0], px[1]
+        ]
+        if with_near:
+            textures.insert(1, ("shadowMapNear", 2, 2, [near_depth] * 4, None, 0x81A6))
+        px = gl.render_target(target_prog, 4, 4, textures)[2]
+        return px[0], px[1], px[2]
+
+    def eval_sq1(world_pos, shadow_range_far, cast_reach, lod_depth):
+        b, far_cov, _ = eval_real(
+            sq1_prog, world_pos, shadow_range_far=shadow_range_far,
+            cast_reach=cast_reach, lod_depth=lod_depth, live_cascades=1)
+        return b, far_cov
 
     # Range-limited SHADOWQUALITY 1 (shadowRangeFar=150 -> cast_reach=127.5): real calcShadowMapCoords()
     # yields w ≈ 0.197 at (115, 35, 0); legacy skip 0.0173 missed depth 0.49, new skip catches it.
@@ -511,6 +582,94 @@ void main() {
     sq1_inner_b, sq1_inner_cov = eval_sq1((0., 0., 0.), 300.0, 127.0, 0.48)
     assert sq1_inner_cov > 0.99, f"expected real far coverage 1.0 at origin, got {sq1_inner_cov}"
     check("SHADOWQUALITY 1 interior receiver keeps vanilla crisp", sq1_inner_b, 1.000)
+
+    # 4. Frozen vanilla shadow map fixtures (0.5.4-dev.44): poisoned shadowMapFar / shadowMapNear
+    #    with DropShadowIntensity == 0 and steady weather active must never bleed through, and must
+    #    lift stale vanilla coverage for 3D LOD, fine height-map, and horizon fallbacks.
+    # SHADOWQUALITY == 1 poisoned far cascade (far_depth = 0.0 -> fully occluded at cov = 1.0):
+    b, far_cov, _ = eval_real(
+        sq1_prog, (0., 0., 0.), far_depth=0.0, live_cascades=1,
+        steady=1, shadow_intensity=0.0, seam_shadow=1.0, direct=0.0)
+    assert far_cov > 0.99, f"expected SQ1 live control cov ~1.0, got {far_cov}"
+    check("SQ1 poisoned far map live control darkens", b, 0.500)
+    b, _, _ = eval_real(
+        sq1_prog, (0., 0., 0.), far_depth=0.0, live_cascades=0,
+        steady=1, shadow_intensity=0.0, seam_shadow=1.0, direct=0.0)
+    check("SQ1 poisoned far map stale stays sunlit", b, 1.000)
+    b, _, _ = eval_real(
+        sq1_noguard_prog, (0., 0., 0.), far_depth=0.0, live_cascades=0,
+        steady=1, shadow_intensity=0.0, seam_shadow=1.0, direct=0.0)
+    check("SQ1 poisoned far stale without loop guard stays lit", b, 1.000)
+    b, _, _ = eval_real(
+        sq1_prog, (0., 0., 0.), cast_reach=127.0, lod_depth=0.48, far_depth=0.0,
+        live_cascades=0, steady=1, shadow_intensity=0.0, seam_shadow=1.0, direct=0.5, map3d=1)
+    check("SQ1 stale lifts 3D skip for interior LOD shadow", b, 0.500)
+    b, _, _ = eval_real(
+        sq1_prog, (0., 0., 0.), cast_reach=127.0, far_depth=0.0,
+        live_cascades=0, steady=1, shadow_intensity=0.0, seam_shadow=1.0,
+        direct=0.5, small=1.0, map3d=0, horizon_ready=0, fine=200.0)
+    check("SQ1 stale lifts coverage for fine height fallback", b, 0.500)
+    b, _, _ = eval_real(
+        sq1_prog, (0., 0., 0.), cast_reach=127.0, far_depth=0.0,
+        live_cascades=0, steady=1, shadow_intensity=0.0, seam_shadow=1.0,
+        direct=0.5, small=0.0, map3d=0, horizon_ready=1, horizon_full_ceil=140.0)
+    check("SQ1 stale keeps horizon fallback active", b, 0.500)
+    b, _, _ = eval_real(
+        sq1_prog, (0., 0., 0.), far_depth=0.0, live_cascades=0,
+        on=0, steady=0, shadow_intensity=1.0, seam_shadow=0.0, direct=0.0)
+    check("SQ1 opt-out keeps stock shadow with nonzero intensity", b, 0.500)
+
+    # SHADOWQUALITY == 2: poison far and near cascades independently with verified receiver coverage.
+    # (a) Far band receiver at (50, 0, 0) with near range 33, far range 300 -> near.w == 0, far.w > 0.99.
+    b, far_cov, near_cov = eval_real(
+        sq2_prog, (50., 0., 0.), shadow_range_far=300.0, shadow_range_near=33.0,
+        far_depth=0.0, near_depth=1.0, live_cascades=2,
+        steady=1, shadow_intensity=0.0, seam_shadow=1.0, direct=0.0, with_near=True)
+    assert far_cov > 0.95 and near_cov < 0.01, f"expected SQ2 far-band cov, got far={far_cov}, near={near_cov}"
+    check("SQ2 poisoned far map live control darkens", b, 0.500)
+    b, _, _ = eval_real(
+        sq2_prog, (50., 0., 0.), shadow_range_far=300.0, shadow_range_near=33.0,
+        far_depth=0.0, near_depth=1.0, live_cascades=0,
+        steady=1, shadow_intensity=0.0, seam_shadow=1.0, direct=0.0, with_near=True)
+    check("SQ2 poisoned far map stale stays sunlit", b, 1.000)
+    b, _, _ = eval_real(
+        sq2_prog, (50., 0., 0.), shadow_range_far=300.0, shadow_range_near=33.0,
+        far_depth=0.0, near_depth=1.0, live_cascades=1,
+        steady=1, shadow_intensity=0.0, seam_shadow=1.0, direct=0.0, with_near=True)
+    check("SQ2 missing near completion falls back to sunlit", b, 1.000)
+
+    # (b) Near band receiver at (0, 0, 0) -> near.w == 1.0, far.w == 0.0 (shadowcoords.vsh subtracts nearSub).
+    b, far_cov, near_cov = eval_real(
+        sq2_prog, (0., 0., 0.), shadow_range_far=300.0, shadow_range_near=33.0,
+        far_depth=1.0, near_depth=0.0, live_cascades=2,
+        steady=1, shadow_intensity=0.0, seam_shadow=1.0, direct=0.0, with_near=True)
+    assert near_cov > 0.99 and far_cov < 0.01, f"expected SQ2 near-band cov, got far={far_cov}, near={near_cov}"
+    check("SQ2 poisoned near map live control darkens", b, 0.500)
+    b, _, _ = eval_real(
+        sq2_prog, (0., 0., 0.), shadow_range_far=300.0, shadow_range_near=33.0,
+        far_depth=1.0, near_depth=0.0, live_cascades=0,
+        steady=1, shadow_intensity=0.0, seam_shadow=1.0, direct=0.0, with_near=True)
+    check("SQ2 poisoned near map stale stays sunlit", b, 1.000)
+    b, _, _ = eval_real(
+        sq2_prog, (0., 0., 0.), shadow_range_far=300.0, shadow_range_near=33.0,
+        cast_reach=127.0, lod_depth=0.48, far_depth=1.0, near_depth=0.0, live_cascades=1,
+        steady=1, shadow_intensity=0.0, seam_shadow=1.0, direct=0.5, map3d=1, with_near=True)
+    check("SQ2 missing near completion lifts 3D LOD skip", b, 0.500)
+    b, _, _ = eval_real(
+        sq2_prog, (0., 0., 0.), shadow_range_far=300.0, shadow_range_near=33.0,
+        far_depth=1.0, near_depth=0.0, live_cascades=0,
+        on=0, steady=0, shadow_intensity=1.0, seam_shadow=0.0, direct=0.0, with_near=True)
+    check("SQ2 opt-out keeps stock near shadow", b, 0.500)
+
+    # SHADOWQUALITY == 0 path remains unaffected.
+    b, _, _ = eval_real(
+        sq0_prog, (0., 0., 0.), live_cascades=0,
+        steady=1, direct=0.5, small=0.0, map3d=0, horizon_ready=1, horizon_full_ceil=140.0)
+    check("SQ0 path keeps world shadow intact", b, 0.500)
+    b, _, _ = eval_real(
+        sq0_prog, (0., 0., 0.), live_cascades=0,
+        steady=1, direct=0.5, small=0.0, map3d=0, horizon_ready=1, horizon_full_ceil=80.0)
+    check("SQ0 path stays lit when unoccluded", b, 1.000)
     print("all unified vanilla shadow checks passed")
 finally:
     gl.close()

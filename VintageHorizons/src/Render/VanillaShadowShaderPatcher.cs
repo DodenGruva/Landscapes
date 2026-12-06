@@ -330,6 +330,9 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
     const string FragmentApplyNormalAnchor = "vec4 applyFogAndShadowWithNormal(";
     const string FragmentApplyBrightAnchor = "vec4 applyFogAndShadowFromBrightness(";
     const string FragmentApplyFogLine = "vec4 outcolor = applyFog(rgbaPixel, fogAmount);";
+    const string ShadowFarInitAnchor = "float totalFar = 9.0;";
+    const string ShadowFarLoopGuard = "if (shadowCoordsFar.w > 0)";
+    const string ShadowNearLoopGuard = "if (shadowCoordsNear.w > 0)";
     const string ShadowFarTerm = "shadowIntensity * totalFar";
     const string ShadowNearTerm = "shadowIntensity * totalNear";
     const string DayBoostLine = "b *= 1+max(0.0, shadowIntensity * 2.0 - 1.66) / 1.5;";
@@ -346,6 +349,7 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "#endif\n"
         + "uniform int vhVanillaShadowsOn;\n"
         + "uniform int vhSteadyWeatherOn;\n"
+        + "uniform int vhVanillaLiveCascades;\n"
         + "uniform float vhSeamShadowIntensity;\n"
         + "uniform float vhCameraY;\n"
         + "uniform vec3 vhSunPos;\n"
@@ -651,6 +655,21 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         if (fnEnd < 0) { reason = "getBrightnessFromNormal"; return false; }
 
         string fnBody = source[fnStart..fnEnd];
+        if (!fnBody.Contains(ShadowFarInitAnchor, StringComparison.Ordinal))
+        {
+            reason = "totalFar init";
+            return false;
+        }
+        if (!fnBody.Contains(ShadowFarTerm, StringComparison.Ordinal))
+        {
+            reason = "far shadow intensity term";
+            return false;
+        }
+        if (!fnBody.Contains(ShadowNearTerm, StringComparison.Ordinal))
+        {
+            reason = "near shadow intensity term";
+            return false;
+        }
         if (!fnBody.Contains(FragmentBlockBrightAnchor, StringComparison.Ordinal))
         {
             reason = "blockBrightness clamp";
@@ -669,14 +688,27 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
             : "vec3(0.0, 1.0, 0.0)";
 
         const string effShadow = "(vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity)";
-        string patchedFnBody = fnBody
-            .Replace(ShadowFarTerm, effShadow + " * totalFar", StringComparison.Ordinal)
-            .Replace(ShadowNearTerm, effShadow + " * totalNear", StringComparison.Ordinal);
+        const string effMapShadow = "(vhVanillaMapOk ? " + effShadow + " : 0.0)";
+        string patchedFnBody = ReplaceOnce(fnBody, ShadowFarInitAnchor,
+            "#if SHADOWQUALITY > 1\n"
+            + "\tbool vhVanillaMapOk = vhVanillaShadowsOn == 0 || vhVanillaLiveCascades >= 2;\n"
+            + "\t#else\n"
+            + "\tbool vhVanillaMapOk = vhVanillaShadowsOn == 0 || vhVanillaLiveCascades >= 1;\n"
+            + "\t#endif\n"
+            + "\t" + ShadowFarInitAnchor)
+            .Replace(ShadowFarTerm, effMapShadow + " * totalFar", StringComparison.Ordinal)
+            .Replace(ShadowNearTerm, effMapShadow + " * totalNear", StringComparison.Ordinal);
+        // Skip the 9-18 stale shadow-map texture lookups when the engine skipped its shadow pass.
+        // Optional optimization: effMapShadow already zeroes totalFar/totalNear even if an anchor moves.
+        if (patchedFnBody.Contains(ShadowFarLoopGuard, StringComparison.Ordinal))
+            patchedFnBody = ReplaceOnce(patchedFnBody, ShadowFarLoopGuard, "if (vhVanillaMapOk && shadowCoordsFar.w > 0)");
+        if (patchedFnBody.Contains(ShadowNearLoopGuard, StringComparison.Ordinal))
+            patchedFnBody = ReplaceOnce(patchedFnBody, ShadowNearLoopGuard, "if (vhVanillaMapOk && shadowCoordsNear.w > 0)");
         patchedFnBody = ReplaceOnce(patchedFnBody, FragmentBlockBrightAnchor,
             "#if SHADOWQUALITY > 1\n"
-            + "\tfloat vhVanillaCov = clamp(shadowCoordsFar.w + shadowCoordsNear.w, 0.0, 1.0);\n"
+            + "\tfloat vhVanillaCov = vhVanillaMapOk ? clamp(shadowCoordsFar.w + shadowCoordsNear.w, 0.0, 1.0) : 0.0;\n"
             + "\t#else\n"
-            + "\tfloat vhVanillaCov = clamp(shadowCoordsFar.w, 0.0, 1.0);\n"
+            + "\tfloat vhVanillaCov = vhVanillaMapOk ? clamp(shadowCoordsFar.w, 0.0, 1.0) : 0.0;\n"
             + "\t#endif\n"
             + $"\tb = vhApplyWorldShadows(b, vhVanillaCov, {normalArg});\n"
             + "\t" + FragmentBlockBrightAnchor);
