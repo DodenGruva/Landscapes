@@ -1278,6 +1278,37 @@ live until the exact replacement persistence revision is acknowledged.
     diagnostics are read-only and cold-cache accurate. A 64-slot share ceiling is deferred until in-game occupancy is
     measured.
 
+149. **Textured LOD snow from vanilla's live `snowlayer-1` slot and unclamped mapped frost** (`0.5.4-dev.46`, owner-confirmed in `dev.49`, [Session 150](sessions/SESSION_150.md)).
+    Startup resolves `game:snowlayer-1` (fallback `game:snowblock`) into a dedicated block-table slot (`vhSnowTextureSlot`)
+    with its exact row-2 albedo mean (`vhSnowAlbedo`) replacing hardcoded `vec3(0.93, 0.94, 0.97)`. Upward snow tops
+    sample the 6-alternate snow pool using `vhBlock + ivec3(0, 1, 0)` to match vanilla's `snowlayer-1` placement hash.
+    Mapped frost drops the `[0, 1]` clamp on `vhFrostBlend` (matching vanilla's unclamped peak white lift) and uses
+    linear-interpolated `vhValueNoiseLinear` on the fine 1-block octave outside the exact vanilla seam path.
+
+150. **Nearest-player server snow refresh and shader-driven seasonal snow over an independent `LodSnowField` ring** (`0.5.4-dev.47`, owner-confirmed in `dev.49`, [Session 150](sessions/SESSION_150.md)).
+    Server dormant snow refresh (`LodSnowRefreshScheduler`, `LodSavegameSweep`) uses nearest-player region buckets,
+    shared load allowance (`SpendSnowRefreshAllowance`), forward `> 12h` calendar-jump priority resets, explicit
+    `Idle -> Requested -> Resident -> CaughtUp` canary lifecycle, and 30 s cooldown / 3-attempt fairness. Client-side
+    seasonal snow runs an independent budgeted 128×128 RGBA8 wrapped ring (`LodSnowField`, reserved sampler unit 27,
+    shifting `vhNoiseLut3d` to 28) simulating vanilla's `WeatherSimulationRegion.UpdateSnowAccumulation` formula over
+    the full `[-1, 8.6]` accumulation range (`vhSnowAccumMax`; G460). Packed Top caps encode `SnowableCapBit` (bit 15)
+    and `ObservedCapBit` (bit 14) inside `qy0 ^ qy1` at zero extra VRAM while keeping full 16-bit quarter-block height
+    (`0..16,383.75`). Per-column L0 4-quadrant 1-day walk-away holds (`LodSeenDays.WholeColumn`) stay uncoupled from
+    `HasFruitSighting`, gate on `IsCalendarSettled`, defer pre-settle spawn-ring captures until settled, and clear
+    immediately on `/time set` (`|Δdays| > 1`) or `SeasonOverride` (G461).
+
+151. **Inner L0 vanilla seam pattern sync without patching vanilla, backed by a per-page mipmapped `Rgba8` seasonal atlas** (`0.5.4-dev.48`–`dev.49`, owner-confirmed on RX 9070 XT, [Session 150](sessions/SESSION_150.md)).
+    Vanilla chunk shaders stay untouched. `seasonColumn` is widened from a 1-column slice to the full `128 × (16 * pages)`
+    seasonal atlas (`136 KiB` for 17 base maps) uploaded uniformly as `PixelInternalFormat.Rgba8` across levels `0..maxMip`
+    (`UploadSeasonAtlas`; G463) with isolated per-page 2×2 box mips (`LodSeasonMapPages.BuildMipLevel`), version-gated
+    binding (`IsSeasonAtlasReady` / `EffectiveLeafSeasonVariation`), 1 s retry backoff, and `seasonMipSampler` matching
+    vanilla's `GL_NEAREST_MIPMAP_LINEAR` + `GL_LINEAR`. Strictly inside `#ifndef VH_NO_SEAM` (`vhInSeamBand = bandWeight > 0 || seamCells <= 1.5`
+    so the first cache-owned cell always qualifies even at `.dlband width 8, inner 0`), L0 evaluates vanilla's exact
+    3-corner fixed-diagonal `(v0, v2)` triangle `valuenoise` on `worldPos - playerReferencePos` (G462) with 4x
+    `vhVanillaNoiseInt3` fast path and analytic triangle-plane `textureGrad` (`.dltint vanilla [on|off]`). Measured GPU
+    cost on RX 9070 XT at 32-block view distance: `+0.174 ms` in `vh:opaque pass1 color cutout`, `0.000 ms` in outer L0
+    and L1–L6.
+
 ## Concurrency invariants
 
 - No worker mutates `LodWorld` or a live section.

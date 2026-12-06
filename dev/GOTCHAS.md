@@ -7779,3 +7779,44 @@ today in either direction (`day == held.Day` is the only skip).
 
 **Found:** 2026-12-06, Session 150 (Sol Rounds 2–3 code review, verified against 1.22.0 and 1.22.7 block/shape assets).
 
+### G460 - LodSnowField weather replay must reset WorldgenRainfall, preserve full 8.6 snow cap, and retain wrapped slots on shifts/rewinds
+
+**Trigger:** simulating vanilla's `WeatherSimulationRegion.UpdateSnowAccumulation` over a wrapped ring (`LodSnowField`).
+
+**Trap:** (1) `WeatherSystemBase.GetRainCloudness` reads `conds.Rainfall` as worldgen rainfall before overwriting it — reusing `conds` without resetting `Rainfall = WorldgenRainfall` feeds stale modified rainfall into subsequent steps; (2) clipping encoded accumulation to `4.0` instead of vanilla's full `8.6` (`DefaultSnowCap`) shifts winter mountain snow lines ~26 blocks high; (3) clearing the whole ring on a window shift flashes the entire horizon every 256 blocks, while leaving old freshness bits in newly exposed strips aliases holds onto new cells; (4) lowering `CornerState.LastTotalHours` on small (`<= 24 h`) rewinds double-simulates snowfall.
+
+**Safer action:** reset `conds.Rainfall = WorldgenRainfall` before every `ForSuppliedDate_TemperatureRainfallOnly` call, encode the full `[-1, 8.6]` range (`vhSnowAccumMax`), preserve overlapping wrapped slots on window shifts while zeroing both `ValidFlag` and freshness bits only in newly exposed strips, and keep `LastTotalHours` ahead on small rewinds (`0.5.4-dev.47`, decision 150).
+
+**Found:** 2026-12-06, Session 150 (3-AI review of Stage C `LodSnowField`).
+
+### G461 - Whole-column snow holds and ObservedCapBit must stay uncoupled from fruit sightings and dirty packed meshes on observation upgrades
+
+**Trigger:** reusing `LodSeenDays` for terrain-wide snow holds and packing `ObservedCapBit` (bit 14) into Top caps.
+
+**Trap:** sharing `HasFruitSighting` with `WholeColumn` makes `OnChunkDirty` promote every visited chunk; pruning or stamping before `IsCalendarSettled` wipes holds or stamps pre-jump calendar days on login; upgrading an unobserved bare column to observed bare changes `ObservedCapBit` inside the packed quad words, so skipping mesh dirtying leaves stale unobserved caps; and suppressing `LodClimateField`'s altitude snow line globally whenever any observed cell exists hides snow caps on unobserved sibling quadrants.
+
+**Safer action:** track `WholeColumn` in its own index, renew on every loaded `StepDays` scan, gate prune/refresh/acquisition on `IsCalendarSettled`, defer complete pre-settle spawn-ring captures until settled (clearing only after a successful stamp), invalidate only `ChangedQuadrants` on foreign merges, set `snowAppearanceChanged` when observation upgrades a bare column, and check per-face `vhObservedSurface` in the shader even when `vhSnowFieldEnabled == 0` (`0.5.4-dev.47`, decision 150).
+
+**Found:** 2026-12-06, Session 150 (3-AI review of Stage C `LodSeenDays` / `LodMesher` / `LodClimateField`).
+
+### G462 - Vanilla's perm(x) overflows float32 past ~700 blocks and blending uncorrelated seam patterns washes out contrast
+
+**Trigger:** attempting to match vanilla's frost or seasonal grass pattern across the 32-block chunk seam using a lookup table, pre-reduced coordinates, or a stepped `bandWeight` cross-fade.
+
+**Trap:** vanilla's `perm(x) = cmod289(((34x+1)*x))` runs in float32 on `worldBlockPos - playerReferencePos` and overflows exact float32 integers past ~700 blocks (`99.6%` of hashes differ from exact mod-289 past 5,000 blocks), so no LUT or pre-reduced hash can match vanilla there. Separately, blending vanilla noise with our old LUT noise across `bandWeight` leaks old noise into the first cache-owned cell (`bandWeight < 1`) and washes contrast down to `~0.71x` in concentric rings; and under `.dlband width 8, inner 0`, `bandWeight` is `0` on the first cache-owned cell.
+
+**Safer action:** subtract integer 32-block chunk origins first (`(maskSectionOriginX - vhPlayerRefChunkX) * 32 - vhPlayerRefRem.x`) so float32 coordinates match vanilla's `truePos + playerpos` at 512k+ coordinates and across fractional 20k-block rebases, run pure vanilla pattern throughout `vhInSeamBand = bandWeight > 0.0 || seamCells <= 1.5`, and isolate the path inside `#ifndef VH_NO_SEAM` so outer L0 and L1–L6 pay `0.000 ms` (`0.5.4-dev.48`, decision 151).
+
+**Found:** 2026-12-06, Session 150 (3-AI design & code review; GPU-verified on RX 9070 XT at `+1500` and `+8500`).
+
+### G463 - Mixing LoadOrUpdateTextureFromBgra (GL_RGBA) on level 0 with PixelInternalFormat.Rgba8 on mips 1..N samples black on AMD
+
+**Trigger:** creating a mipmapped texture by uploading level 0 through `capi.Render.LoadOrUpdateTextureFromBgra` (which passes unsized `PixelInternalFormat.Rgba` = `0x1908` and runs `glGenerateMipmap`) and then uploading manual per-page mip levels `1..maxMip` with sized `PixelInternalFormat.Rgba8` (`0x8058`).
+
+**Trap:** under OpenGL texture completeness rules (strictly enforced by AMD Adrenalin), mismatched unsized/sized internal formats across mip levels make the texture **mipmap-incomplete** under `GL_NEAREST_MIPMAP_LINEAR`, returning solid black `(0, 0, 0, 1)` on every `textureGrad` lookup inside the inner seam band (turning seam trees pure black and grassy soil dark dirt-brown) while outer L0 and L1+ stay green/orange because `texelFetch(..., 0)` ignores mipmap completeness. Separately, if an atlas resize fails to upload and the previous smaller texture stays live while `leafSeasonVariation > 0`, newly published page indices read past the old atlas height.
+
+**Safer action:** upload level 0 and all manual mip levels `1..maxMip` together with one uniform `PixelInternalFormat.Rgba8` (`UploadSeasonAtlas`), gate detailed seasonal sampling on `uploadedSeasonMapVersion == seasonPages.Version` (`IsSeasonAtlasReady`), and throttle failed-upload retries (`ShouldAttemptSeasonAtlasUpload`) (`0.5.4-dev.48`–`dev.49`, decision 151).
+
+**Found:** 2026-12-06, Session 150 (`dev.48` play-test screenshots on RX 9070 XT; reproduced directly on hardware and fixed in `dev.49`).
+
+
