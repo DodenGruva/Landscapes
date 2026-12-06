@@ -2,8 +2,8 @@
 
 **Date:** `2026-12-04` to `2026-12-05`
 **Branch/commit:** `main` (`ee58101` dev.35, `9bd872c` dev.36, `c88ca79` dev.37, `0e991a5` dev.38, `b0e765d` dev.39,
-`973ffba` dev.40, `f9801f8` dev.41, `a9d4bd3` dev.42)
-**Mod version:** `0.5.4-dev.42`
+`973ffba` dev.40, `f9801f8` dev.41, `a9d4bd3` dev.42, `fe6799b` dev.43)
+**Mod version:** `0.5.4-dev.43`
 **Assist protocol / blob / schema:** `1 / 5 / 6`
 
 > Session records are Tier 3 history. Write narrative as needed, but preserve the four required tail sections so future harvesting remains mechanical.
@@ -11,7 +11,7 @@
 ## Context and investigation
 
 The owner asked for distant fruit trees to look like the game's in every state. Each step was designed and reviewed
-with ChatGPT (`gpt-6.2-sol`) through the `ai-collab` bridge (`fruit-tree-states.md`, 27 rounds), and no build was
+with ChatGPT (`gpt-6.2-sol`) through the `ai-collab` bridge (`fruit-tree-states.md`, 31 rounds), and no build was
 packaged before Sol's `[APPROVE]`.
 
 Evidence: the owner's paired shots `2026-12-04_19-18-47` (vanilla) and `19-19-00` (cached), the game's decompiled
@@ -120,6 +120,29 @@ temperature drops below about -3 °C. Re-stamping a loaded tree once a step matc
 Accepted limit (owner, 2026-12-05: "Yes, that's fine"): a tree that changes in the second or so before the player
 crosses vanilla's draw edge shows its previous look until its capture and mesh land.
 
+### 8. dev.42 never recorded a sighting (dev.43)
+
+The owner played dev.42: trees fruiting in vanilla drew in blossom once their chunks were let go, even after he walked
+up to them and away again. His cache's `SeenDay` table was empty after the whole session and its final save, with no
+save warning and no exception logged.
+
+A temporary reader over a copy of his cache (removed afterwards) ran `LodSightings.Note` on every level-0 section: all
+292 chunk columns holding living crowns were fully observed and stamped, so the logic held on real data. The server's
+copies agreed with the client's for 575 of 576 looks, so `Validate` was not erasing them. The cause was the order in
+`ApplyOneCaptureResult` (introduced in dev.42, `a9d4bd3`): the read columns were taken from `batch[col] != null` after
+`ReplaceColumns`, which empties the slot of every column it finds unchanged (G454). Server copies fill the cache first,
+so nearly every capture of a tree found its columns unchanged, never read the whole chunk column, and never stamped.
+dev.42's checks drove `Note` directly on trees not yet cached.
+
+dev.43 takes the read columns before `ReplaceColumns`. Sol's review (rounds 28-31) added three timing rules, as the
+loaded refresh runs ahead of captures waiting to be applied (G455): a capture older than a sighting keeps the later
+day for the runs both share, unless the calendar itself went back; no capture is dated after the calendar; and the
+loaded refresh renews to today in either direction. `UnchangedRecapture` builds a pipeline on a fake API and applies
+the same capture twice by reflection; with dev.42's `LodPipeline.cs` it fails.
+
+The owner played dev.43: the problem trees look right after a visit. His `SeenDay` table then held 10 sightings in 7
+chunk columns (pinkapple and pear, fruiting), days 1017.79-1018.56, the spread showing the loaded refresh at work.
+
 ---
 
 ## Delivered
@@ -137,12 +160,15 @@ crosses vanilla's draw edge shows its previous look until its capture and mesh l
 - **`0.5.4-dev.42` (`a9d4bd3`):** `LodSeenDays`, `LodSightings`, `ISeasonalLooks` and `SectionSnapshot.SeasonalPalette`,
   `LodColumnQueue`, the `SeenDay` table, the capture and foreign-content hooks, seeded replay, `StoreChecks` cases.
   33,965 assertions, 0 failures on `1.22.0` and `1.22.7`; `dist/dodenslandscapes_0.5.4-dev.42.zip` (1,229,504 bytes).
+- **`0.5.4-dev.43` (`fe6799b`):** read columns taken before `ReplaceColumns`; `LodSeenDays.Sight` weighs a capture's day
+  against the calendar; the loaded refresh follows a rewind; `UnchangedRecapture`. 33,980 assertions, 0 failures on
+  `1.22.0` and `1.22.7`; `dist/dodenslandscapes_0.5.4-dev.43.zip` (1,229,676 bytes).
 - Every build copy-installed in both local Mods folders (older zips kept), committed locally on `main`, not pushed.
-  dev.35-dev.37 and dev.39 were seen only through dev.40-41; dev.41's trees were owner-played ("look great"); dev.42 is
-  unplayed.
-- **`dev/DocCheck.ps1`:** 14,803 checks, 2 failures (2026-12-05), both pre-existing as in Sessions 146 and 148: two
+  dev.35-dev.37 and dev.39 were seen only through dev.40-41; dev.41's trees were owner-played ("look great"); dev.42
+  recorded no sighting in play; dev.43 was owner-played (the problem trees look right after a visit).
+- **`dev/DocCheck.ps1`:** 14,804 checks, 2 failures (2026-12-05, after dev.43), both pre-existing as in Sessions 146 and 148: two
   git-ignored files under `notes/` hold a personal Windows path; nothing tracked is affected.
-- **Documentation:** this record, the index row, `CHANGELOG.md`, `GOTCHAS.md` (G446-G453), `ARCHITECTURE.md`
+- **Documentation:** this record, the index row, `CHANGELOG.md`, `GOTCHAS.md` (G446-G455), `ARCHITECTURE.md`
   (decisions 140-145), `WIRE_HISTORY.md` (fruit tree variants, the `SeenDay` table), `TODO.md`, `STATUS.md`.
 
 ## Decisions
@@ -160,7 +186,7 @@ crosses vanilla's draw edge shows its previous look until its capture and mesh l
 - **Decision 145 — walking away never changes a tree.** Sightings per chunk column, naming exact runs; seen while
   loaded; a one-day hold; carry on from what was seen; never-seen trees keep the estimate. The `SeenDay` record takes a
   whole-column look (`LodSeenDays.WholeColumn`) for when all terrain is stamped. Accepted limit: the second before the
-  draw edge. Rejected: a per-section stamp (dated unseen trees), a hash of the look's runs (one changed tree undated its
+  draw edge. dev.43: a capture's day is weighed against the calendar as it is applied. Rejected: a per-section stamp (dated unseen trees), a hash of the look's runs (one changed tree undated its
   neighbour), stamping server copies as seen, a client-side watch (not needed, G449).
 
 ## Traps
@@ -182,10 +208,16 @@ crosses vanilla's draw edge shows its previous look until its capture and mesh l
   where a raw value is needed.
 - **G453:** `getRootBhSetupListener` copies a root's state into its parts at load without saving or marking dirty.
   Anything that watches fruit tree state must watch it too.
+- **G454:** `ReplaceColumns` empties the batch slot of every unchanged column. Take what depends on the columns a
+  capture read before it runs.
+- **G455:** a capture's day is when it was read. Weigh it against the calendar as it is applied, and let the loaded
+  refresh follow a clock turned back.
 
 ## Flagged and unverified
 
-- **Unplayed:** dev.42 entirely; the twig cards, blossoms and branch shapes in the owner's own shots since dev.41; the
+- **Partly played:** dev.43's fruiting trees look right after a visit; a tree in blossom walked away from and the hold
+  ending a day later are not yet seen.
+- **Unplayed:** the twig cards, blossoms and branch shapes in the owner's own shots since dev.41; the
   winter-to-spring change; the level-0/level-1 hand-off (coarse levels keep the captured look).
 - **Accepted, not measured:** the handoff lag for a tree changing in the last second.
 - **Never compared in game:** the prepared-climate temperature path against a direct query at a real tree.

@@ -4,7 +4,7 @@
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
 **Status date:** `2026-12-05`
-**Mod version:** `0.5.4-dev.42` ([Session 149](dev/sessions/SESSION_149.md), commit `a9d4bd3`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, unplayed, not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
+**Mod version:** `0.5.4-dev.43` ([Session 149](dev/sessions/SESSION_149.md), commit `fe6799b`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, owner-played, not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
@@ -15,15 +15,15 @@
 
 ## Current result
 
-**0.5.4-dev.35-dev.42 (`ee58101` to `a9d4bd3`, Session 149): distant fruit trees in every state.** Verified with `33,965` fast-check assertions and `0` failures on both `1.22.0` and `1.22.7`, the terrain shaders compiled in OpenGL on both, packaged (`dist/dodenslandscapes_0.5.4-dev.42.zip`, 1,229,504 bytes) and copy-installed in both local Mods profiles. dev.40-41 owner-played ("Trees look great! Especially the winter ones"); dev.42 unplayed.
+**0.5.4-dev.35-dev.43 (`ee58101` to `fe6799b`, Session 149): distant fruit trees in every state.** Verified with `33,980` fast-check assertions and `0` failures on both `1.22.0` and `1.22.7`, the terrain shaders compiled in OpenGL on both, packaged (`dist/dodenslandscapes_0.5.4-dev.43.zip`, 1,229,676 bytes) and copy-installed in both local Mods profiles. dev.40-41 owner-played ("Trees look great! Especially the winter ones"); dev.42 recorded no sighting in play (G454), fixed in dev.43, owner-played: the problem trees look right after a visit.
 
 - **Looks (`dev.35`-`dev.38`, decisions 140-142):** bare and dead crowns show the game's twig cards, wood its bars, poles and stubs, blossoms each species' picture; evergreens bloom in leaf.
 - **Freshness and seasons (`dev.39`-`dev.40`, decisions 143-144, G447, G452-G453):** the server recaptures a tree when it changes; trees no one reloaded show the season from the game's own root rules where the climate is real, as a display at the snapshot.
 - **No cached terrain in dev.38-dev.40 (`dev.41`, G446):** a packed-only shader name broke the unpacked `lodterrain`; fixed, and every terrain program is now compiled by the check.
-- **Walking away never changes a tree (`dev.42`, decision 145, G448-G451; owner's rule):** sightings per chunk column naming exact runs, seen while loaded, a one-day hold, carry on from what was seen; the `SeenDay` table is ready to stamp all terrain. Accepted limit: the second before the draw edge.
-- **Open:** play dev.42; the level-0/level-1 hand-off; the temperature path in game ([TODO](dev/TODO.md), "What Session 149 left open").
+- **Walking away never changes a tree (`dev.42`-`dev.43`, decision 145, G448-G451, G454-G455; owner's rule):** sightings per chunk column naming exact runs, seen while loaded, a one-day hold, carry on from what was seen; the `SeenDay` table is ready to stamp all terrain. Accepted limit: the second before the draw edge.
+- **Open:** the level-0/level-1 hand-off; the temperature path in game ([TODO](dev/TODO.md), "What Session 149 left open").
 
-[Session 149](dev/sessions/SESSION_149.md) records `0.5.4-dev.35` to `0.5.4-dev.42`.
+[Session 149](dev/sessions/SESSION_149.md) records `0.5.4-dev.35` to `0.5.4-dev.43`.
 
 ## Previous checkpoints
 

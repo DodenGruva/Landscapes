@@ -7710,3 +7710,32 @@ watch on state changes alone misses the catch-up at load.
 
 **Found:** 2026-12-04, Session 149 (Sol, round 12).
 
+### G454 - ReplaceColumns empties the slot of every column it finds unchanged
+
+**Trigger:** reading a capture's `RunsByColumn` (the batch) after `LodSection.ReplaceColumns` has applied it.
+
+**Trap:** for a column whose runs match what the section holds, `ReplaceColumns` sets the batch's slot to null to keep
+the old storage. Read afterwards, `batch[col] != null` no longer means "this capture read the column", so a capture of
+terrain already cached reports none of it. dev.42 built the sighting hook's read columns there: no fruit tree in the
+owner's world was ever recorded as seen, and his `SeenDay` table stayed empty (2026-12-05).
+
+**Safer action:** take anything that depends on which columns a capture read before `ReplaceColumns` runs
+(`observedColumns` in `ApplyOneCaptureResult`, 0.5.4-dev.43). `UnchangedRecapture` drives the same capture through the
+apply step twice and fails on the old order.
+
+**Found:** 2026-12-05, Session 149 (owner's play of dev.42; cause traced offline over his cache).
+
+### G455 - A capture's day is when it was read, not when it is applied
+
+**Trigger:** dating something from a capture result (a sighting, a freshness stamp).
+
+**Trap:** captures wait in the worker and apply queues while the loaded-column refresh stamps today, so a capture can
+arrive older than a sighting already renewed and take its day back; and one queued before the clock is turned back
+carries a day in the future. A refresh that renews only forwards then leaves a sighting in the future after a rewind.
+
+**Safer action:** compare with the calendar as the result is applied (`LodSeenDays.Sight`'s `now`): cap the day at
+it, keep a later day for runs both share unless the calendar itself went back, and let the loaded refresh renew to
+today in either direction (`day == held.Day` is the only skip).
+
+**Found:** 2026-12-05, Session 149 (Sol, rounds 28-30).
+

@@ -1234,7 +1234,7 @@ live until the exact replacement persistence revision is acknowledged.
     is known, the last state seen where it is not; G452). One place per section, 0.3 ms of work a frame, eight climate
     rechecks a frame, a cooldown after a failed temperature. Coarse levels keep the captured look.
 
-145. **Walking away never changes a fruit tree** (`0.5.4-dev.42`, unplayed, [Session 149](sessions/SESSION_149.md); owner, 2026-12-05).
+145. **Walking away never changes a fruit tree** (`0.5.4-dev.42`-`dev.43`, owner-confirmed on dev.43, [Session 149](sessions/SESSION_149.md); owner, 2026-12-05).
     `LodSeenDays` holds the in-game day each look was seen per vanilla chunk column, naming the exact runs, in the
     cache's `SeenDay` table. Only a capture of loaded chunks that read the whole chunk column creates or renews one
     (G451); a column still loaded is seen again each root step; a copy from elsewhere keeps only the runs it left
@@ -1242,7 +1242,8 @@ live until the exact replacement persistence revision is acknowledged.
     keeps its look for `SeenHoldDays` (one game day), then carries on from the seen state and day (`Replay` with
     `Seen`); a never-seen crown takes the estimate. The snapshot gives each slot (quadrant, seen) that shows otherwise
     its own palette copy (G448). Changed chunk columns holding sightings jump the capture queue (`LodColumnQueue`).
-    The record is ready to stamp all terrain: `LodSeenDays.WholeColumn`, bound to no runs. Accepted limit: a tree
+    A capture's read columns are taken before `ReplaceColumns` (G454), and its day is weighed against the calendar
+    as it is applied (G455). The record is ready to stamp all terrain: `LodSeenDays.WholeColumn`, bound to no runs. Accepted limit: a tree
     that changes in the second before the player crosses vanilla's draw edge shows its previous look until its
     capture and mesh land.
 

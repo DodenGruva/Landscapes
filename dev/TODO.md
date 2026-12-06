@@ -113,10 +113,10 @@ fast tier passes (27,056 assertions at 0.5.2-dev.52). Session 118 built the ModD
 is solved for him by the all-cores garbage collector, an opt-in switch on General (0.4.134, settled
 decision 54), and the game's chunk thread rests when it has nothing to do (0.4.132, settled decision 53).
 
-### What Session 149 left open (`0.5.4-dev.42`)
+### What Session 149 left open (`0.5.4-dev.43`)
 
-- **Not human-tested:** dev.42. Walk away from a tree in blossom or fruit (it must not change as the cache takes over);
-  stand by one for a while, then leave (same); trees not seen since dev.42 should still show the season's estimate.
+- **Partly played:** dev.43's fruiting trees look right after a visit (owner, 2026-12-05). Not yet seen: a tree in
+  blossom walked away from, one stood by for a while then left, and the hold ending a game day later.
 - **Shots wanted:** twig cards, blossoms and branch bars against vanilla; winter to spring; the level-0/level-1
   hand-off, where coarse levels keep the captured look (seasons there only if the shots show a jump).
 - **Accepted limit, not measured:** a tree that changes in the second before the draw edge shows its previous look
