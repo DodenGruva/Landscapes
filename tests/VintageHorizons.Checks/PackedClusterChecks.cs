@@ -17,6 +17,7 @@ public static class PackedClusterChecks
         SelectiveClusteredMesherOutput(c);
         MissingClustersFailOpen(c);
         StandInQuartersSelectClusters(c);
+        BuilderSectionRecordParityAndReuse(c);
     }
 
     /// <summary>
@@ -464,6 +465,182 @@ public static class PackedClusterChecks
             "clustered-only section built without Xyz remains drawable");
         builder.End(mirror);
         c.True(builder.CommandCount > 0, "clustered-only mirror produces draw commands");
+    }
+
+    static void BuilderSectionRecordParityAndReuse(Check c)
+    {
+        var backend = new FakeBackend();
+        LodGpuArenaLimits small = new(256 * 1024, 8 * 1024 * 1024, 16);
+        using var mirror = new LodGpuGeometryMirror(
+            backend, 8 * 1024 * 1024,
+            vertexLimits: small, indexLimits: small,
+            packedLimits: small, clusteredPackedLimits: small);
+
+        long keyA = LodWorld.SectionKey(0, 1, 2);
+        long keyB = LodWorld.SectionKey(0, 2, 2);
+        long keyC = LodWorld.SectionKey(1, 0, 1);
+        long keyD = LodWorld.SectionKey(2, 1, 0);
+        long keyE = LodWorld.SectionKey(0, 3, 2);
+        MeshResult meshA = LodMesher.BuildMesh(Fixtures.Job(Fixtures.SolidSection(yTop: 72, yBottom: 4), keyA));
+        MeshResult meshB = LodMesher.BuildMesh(Fixtures.Job(Fixtures.SolidSection(yTop: 84, yBottom: 8), keyB));
+        MeshResult meshC = LodMesher.BuildMesh(Fixtures.Job(Fixtures.SolidSection(yTop: 96, yBottom: 12), keyC));
+        MeshResult meshD = LodMesher.BuildMesh(Fixtures.Job(Fixtures.SolidSection(yTop: 68, yBottom: 6), keyD));
+        MeshResult meshE = LodMesher.BuildMesh(Fixtures.Job(Fixtures.SolidSection(yTop: 78, yBottom: 10), keyE));
+
+        mirror.Mirror(Publication(keyA, meshA, includeClusters: true));
+        mirror.Mirror(Publication(keyB, meshB, includeClusters: true));
+        mirror.Mirror(Publication(keyC, meshC, includeClusters: true));
+        mirror.Mirror(Publication(keyD, meshD, includeClusters: true));
+        mirror.Mirror(Publication(keyE, meshE, includeClusters: true));
+
+        bool gotA = mirror.TryGet(keyA, out var secA);
+        bool gotB = mirror.TryGet(keyB, out var secB);
+        bool gotC = mirror.TryGet(keyC, out var secC);
+        bool gotD = mirror.TryGet(keyD, out var secD);
+        bool gotE = mirror.TryGet(keyE, out var secE);
+        c.True(gotA && gotB && gotC && gotD && gotE,
+            "parity fixture sections mirrored into arenas");
+        c.Eq(secA.GroupId, secE.GroupId,
+            "sections A and E share an arena group so they land in the same Cutout batch");
+        c.True(secA.PackedClusters.Length > 1 && secE.PackedClusters.Length > 1,
+            "sections A and E both have multiple clusters to exercise mid-batch fresh record encoding");
+
+        // Build an invalid-final-cluster copy of secB to verify atomic section rejection.
+        var badClusters = new LodPackedCluster[secB.PackedClusters.Length + 1];
+        Array.Copy(secB.PackedClusters, badClusters, secB.PackedClusters.Length);
+        badClusters[^1] = new LodPackedCluster(15, 0, 0, 0f, 0f, 0f, 0f, 0f, 0f);
+        var invalidFinalCluster = secB with { PackedClusters = badClusters };
+
+        // Build a single-quarter section so an orthogonal quarter mask yields a valid 0-command section.
+        var onlyCell0 = secC with { PackedClusters = [secC.PackedClusters[0]] };
+        int emptyQuarterMask = 1 << (3 - LodStandInPolicy.QuarterOfCluster(onlyCell0.PackedClusters[0].Cell));
+        int partialMask = LodStandInPolicy.QuarterBit(0, 0) | LodStandInPolicy.QuarterBit(1, 1);
+
+        var factsA = Facts(keyA) with { OriginRelX = 12f, OriginRelY = -40f, OriginRelZ = 30f, OpenEdges = 0b0101, LightTile = 1f };
+        var factsB = Facts(keyB) with { OriginRelX = 76f, OriginRelY = -40f, OriginRelZ = 30f, OpenEdges = 0b1010, LightTile = 2f };
+        var factsC = Facts(keyC) with { OriginRelX = -120f, OriginRelY = -40f, OriginRelZ = 95f, OpenEdges = 0b1111, LightTile = 3f };
+        var factsD = Facts(keyD) with { OriginRelX = 210f, OriginRelY = -40f, OriginRelZ = -88f, OpenEdges = 0b0011, LightTile = 4f };
+        var factsE = Facts(keyE) with { OriginRelX = 140f, OriginRelY = -40f, OriginRelZ = 30f, OpenEdges = 0b1100, LightTile = 5f };
+
+        // 1. Clustered packed builder: two multi-cluster sections in the SAME Cutout batch (A and E),
+        //    plus OuterCutout, PureSolid, partial quarter, empty quarter, invalid final cluster,
+        //    visible:false, and AddMissing().
+        var clustered = new LodGpuIndirectBuilder(packed: true, clustered: true);
+        clustered.Begin();
+        c.True(clustered.Add(secA, factsA, visible: true, quarters: 0, batchKind: LodGpuBatchKind.Cutout),
+            "clustered accepts Cutout section A");
+        c.False(clustered.Add(invalidFinalCluster, factsB, visible: true, quarters: 0, batchKind: LodGpuBatchKind.OuterCutout),
+            "clustered atomically rejects section whose final cluster has no geometry");
+        c.True(clustered.Add(secB, factsB, visible: false, quarters: partialMask, batchKind: LodGpuBatchKind.OuterCutout),
+            "clustered accepts invisible partial-quarter OuterCutout section B");
+        c.True(clustered.Add(onlyCell0, factsC, visible: true, quarters: emptyQuarterMask, batchKind: LodGpuBatchKind.Cutout),
+            "clustered treats empty stand-in quarter selection as valid zero-command section");
+        c.True(clustered.Add(secE, factsE, visible: true, quarters: 0, batchKind: LodGpuBatchKind.Cutout),
+            "clustered appends second multi-cluster Cutout section E into A's existing batch");
+        c.True(clustered.Add(secD, factsD, visible: true, quarters: 0, batchKind: LodGpuBatchKind.PureSolid),
+            "clustered accepts PureSolid section D");
+        clustered.AddMissing();
+        clustered.End(mirror);
+
+        c.Eq(5, clustered.AddedSections, "clustered AddedSections counts valid and empty-quarter sections only");
+        c.Eq(1, clustered.CandidatesDropped, "clustered CandidatesDropped counts invalid-final-cluster rejection");
+        c.Eq(1, clustered.MissingSections, "clustered MissingSections preserves AddMissing count");
+        c.Eq(6, clustered.DrawnSections, "clustered DrawnSections sums AddedSections + MissingSections");
+
+        // Independently verify every command, 64-byte record, 32-byte box, identity, and batch byte-for-byte.
+        // Batch 0 is (GroupId, Cutout) containing A then E; Batch 1 is OuterCutout (B); Batch 2 is PureSolid (D).
+        var expectedClustered = new List<(LodGpuGeometryMirror.MirroredSection Sec, LodGpuSectionFacts Facts, LodPackedCluster Cl, bool Vis, LodGpuBatchKind Kind)>();
+        foreach (var cl in secA.PackedClusters) expectedClustered.Add((secA, factsA, cl, true, LodGpuBatchKind.Cutout));
+        foreach (var cl in secE.PackedClusters) expectedClustered.Add((secE, factsE, cl, true, LodGpuBatchKind.Cutout));
+        foreach (var cl in secB.PackedClusters)
+            if (LodStandInPolicy.DrawsCluster(partialMask, cl.Cell))
+                expectedClustered.Add((secB, factsB, cl, false, LodGpuBatchKind.OuterCutout));
+        foreach (var cl in secD.PackedClusters) expectedClustered.Add((secD, factsD, cl, true, LodGpuBatchKind.PureSolid));
+
+        c.Eq(expectedClustered.Count, clustered.CommandCount, "clustered emitted exact expected cluster count");
+        c.Eq(3, clustered.Batches.Count, "clustered produced one batch per distinct (GroupId, BatchKind)");
+        c.Eq(secA.PackedClusters.Length + secE.PackedClusters.Length, clustered.Batches[0].CommandCount,
+            "Cutout batch combines both multi-cluster sections A and E consecutively");
+
+        byte[] expCmd = new byte[LodGpuPackedIndirectCommand.StrideBytes];
+        byte[] expRec = new byte[LodGpuSectionRecord.StrideBytes];
+        byte[] expBox = new byte[LodGpuCullBox.StrideBytes];
+        int expVisible = 0;
+        int expZeroed = 0;
+        for (int i = 0; i < expectedClustered.Count; i++)
+        {
+            var item = expectedClustered[i];
+            LodGpuPackedIndirectCommand.Encode(
+                expCmd, item.Cl.QuadCount, item.Vis,
+                item.Sec.FirstClusteredPackedQuad + item.Cl.FirstQuad, i);
+            LodGpuSectionRecord.Encode(item.Facts, expRec);
+            LodGpuCullBox.Encode(LodGpuCullBounds.FromCluster(item.Facts, item.Cl), expBox);
+            c.True(clustered.Commands.Slice(i * LodGpuPackedIndirectCommand.StrideBytes, LodGpuPackedIndirectCommand.StrideBytes)
+                    .SequenceEqual(expCmd),
+                $"clustered command {i} matches byte-for-byte");
+            c.True(clustered.Records.Slice(i * LodGpuSectionRecord.StrideBytes, LodGpuSectionRecord.StrideBytes)
+                    .SequenceEqual(expRec),
+                $"clustered record {i} matches byte-for-byte (copied section record)");
+            c.True(clustered.Boxes.Slice(i * LodGpuCullBox.StrideBytes, LodGpuCullBox.StrideBytes)
+                    .SequenceEqual(expBox),
+                $"clustered cull box {i} matches byte-for-byte");
+            c.Eq(new LodGpuCullIdentity(item.Facts.SectionKey, item.Cl.Cell), clustered.Identities[i],
+                $"clustered identity {i} matches");
+            if (item.Vis) expVisible++; else expZeroed++;
+        }
+        c.Eq(expVisible, clustered.VisibleCommands, "clustered visible command count matches");
+        c.Eq(expZeroed, clustered.ZeroedCommands, "clustered zeroed command count matches");
+
+        // Multi-frame pooling reuse: a smaller second frame on the same builder leaves zero stale state.
+        clustered.Begin();
+        c.True(clustered.Add(secD, factsD, visible: true, quarters: 0, batchKind: LodGpuBatchKind.PureSolid),
+            "reused clustered builder accepts second frame");
+        clustered.End(mirror);
+        c.Eq(secD.PackedClusters.Length, clustered.CommandCount,
+            "reused clustered builder emits only second-frame clusters");
+        c.Eq(1, clustered.Batches.Count, "reused clustered builder resets batch count");
+        c.Eq(0, clustered.CandidatesDropped, "reused clustered builder resets dropped count");
+        LodGpuSectionRecord.Encode(factsD, expRec);
+        for (int i = 0; i < secD.PackedClusters.Length; i++)
+        {
+            c.True(clustered.Records.Slice(i * LodGpuSectionRecord.StrideBytes, LodGpuSectionRecord.StrideBytes)
+                    .SequenceEqual(expRec),
+                $"reused clustered record {i} carries second-frame facts cleanly");
+        }
+
+        // 2. Flat packed builder parity (non-clustered).
+        var flat = new LodGpuIndirectBuilder(packed: true, clustered: false);
+        flat.Begin();
+        c.True(flat.Add(secA, factsA, visible: true, batchKind: LodGpuBatchKind.Cutout), "flat packed adds A");
+        c.True(flat.Add(secB, factsB, visible: false, batchKind: LodGpuBatchKind.OuterCutout), "flat packed adds invisible B");
+        flat.End(mirror);
+        c.Eq(2, flat.CommandCount, "flat packed emits 2 commands");
+        c.Eq(1, flat.VisibleCommands, "flat packed tracks visible command");
+        c.Eq(1, flat.ZeroedCommands, "flat packed tracks invisible command");
+        LodGpuPackedIndirectCommand.Encode(expCmd, secB.PackedQuadCount, false, secB.FirstPackedQuad, 1);
+        c.True(flat.Commands.Slice(LodGpuPackedIndirectCommand.StrideBytes, LodGpuPackedIndirectCommand.StrideBytes)
+                .SequenceEqual(expCmd),
+            "flat packed invisible command encodes full index count with zero instances");
+
+        // 3. Expanded builder parity.
+        var expanded = new LodGpuIndirectBuilder(packed: false, clustered: false);
+        expanded.Begin();
+        c.True(expanded.Add(secA, factsA, visible: true, batchKind: LodGpuBatchKind.Cutout), "expanded adds A");
+        c.True(expanded.Add(secC, factsC, visible: false, batchKind: LodGpuBatchKind.PureSolid), "expanded adds C");
+        expanded.End(mirror.VertexArena, mirror.IndexArena);
+        c.Eq(2, expanded.CommandCount, "expanded emits 2 commands");
+        LodGpuIndirectCommand.Encode(expCmd, secC.IndexCount, false, secC.FirstIndex, secC.BaseVertex, 1);
+        LodGpuSectionRecord.Encode(factsC, expRec);
+        LodGpuCullBox.Encode(LodGpuCullBounds.FromSection(factsC), expBox);
+        c.True(expanded.Commands.Slice(LodGpuIndirectCommand.StrideBytes, LodGpuIndirectCommand.StrideBytes)
+                .SequenceEqual(expCmd),
+            "expanded command 1 matches byte-for-byte");
+        c.True(expanded.Records.Slice(LodGpuSectionRecord.StrideBytes, LodGpuSectionRecord.StrideBytes)
+                .SequenceEqual(expRec),
+            "expanded record 1 matches byte-for-byte");
+        c.True(expanded.Boxes.Slice(LodGpuCullBox.StrideBytes, LodGpuCullBox.StrideBytes)
+                .SequenceEqual(expBox),
+            "expanded cull box 1 matches byte-for-byte");
     }
 
     static Dictionary<LodPackedFace, double> Areas(uint[] words)

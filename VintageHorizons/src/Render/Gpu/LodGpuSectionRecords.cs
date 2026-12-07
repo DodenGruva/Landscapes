@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 
 namespace VintageHorizons;
 
@@ -324,18 +325,21 @@ internal static class LodGpuPackedIndexPattern
 /// </summary>
 internal sealed class LodGpuIndirectBuilder
 {
-    readonly record struct Entry(
+    readonly record struct SectionEntry(
         LodGpuGeometryMirror.MirroredSection Section,
-        LodGpuSectionFacts Facts,
-        LodGpuCullBounds Bounds,
-        LodGpuArenaRange PackedRange,
+        LodGpuSectionFacts Facts);
+
+    readonly record struct ClusterEntry(
+        int SectionIndex,
         long FirstPackedQuad,
         int PackedQuadCount,
+        LodGpuCullBounds Bounds,
         int ClusterCell,
         bool Visible,
         LodGpuBatchKind Kind);
 
-    readonly List<List<Entry>> buckets = new();
+    readonly List<SectionEntry> sections = new();
+    readonly List<List<ClusterEntry>> buckets = new();
     readonly List<LodGpuDrawBatch> batches = new();
     readonly Dictionary<(long GroupId, LodGpuBatchKind Kind), int> bucketOfGroup = new();
     byte[] commands = [];
@@ -403,6 +407,7 @@ internal sealed class LodGpuIndirectBuilder
 
     public void Begin()
     {
+        sections.Clear();
         for (int i = 0; i < bucketCount; i++) buckets[i].Clear();
         bucketCount = 0;
         bucketOfGroup.Clear();
@@ -475,34 +480,55 @@ internal sealed class LodGpuIndirectBuilder
         LodGpuBatchKind batchKind = LodGpuBatchKind.Cutout)
     {
         LodGpuBatchKind kind = pureSolid ? LodGpuBatchKind.PureSolid : batchKind;
-        if (!CanAdd(section))
-        {
-            CandidatesDropped++;
-            return false;
-        }
-
         if (Clustered)
         {
+            LodPackedCluster[] clusters = section.PackedClusters;
+            if (!section.ClusteredPackedQuads.IsLive || clusters.Length == 0)
+            {
+                CandidatesDropped++;
+                return false;
+            }
+
+            // Validate every cluster atomically while recording which clusters pass the stand-in
+            // quarter filter, so a later invalid cluster still rejects the whole section cleanly.
+            ulong selectedMask = 0;
             bool anySelected = false;
-            foreach (LodPackedCluster cluster in section.PackedClusters)
-                anySelected |= LodStandInPolicy.DrawsCluster(quarters, cluster.Cell);
+            for (int i = 0; i < clusters.Length; i++)
+            {
+                ref readonly LodPackedCluster cluster = ref clusters[i];
+                if (!cluster.HasGeometry)
+                {
+                    CandidatesDropped++;
+                    return false;
+                }
+                if (LodStandInPolicy.DrawsCluster(quarters, cluster.Cell))
+                {
+                    anySelected = true;
+                    if (i < 64) selectedMask |= 1UL << i;
+                }
+            }
             if (!anySelected)
             {
                 AddedSections++;
                 return true;
             }
 
-            int clusterBucket = BucketFor(section.GroupId, kind);
-            foreach (LodPackedCluster cluster in section.PackedClusters)
+            int sectionIndex = sections.Count;
+            sections.Add(new SectionEntry(section, facts));
+            List<ClusterEntry> bucket = buckets[BucketFor(section.GroupId, kind)];
+            long baseFirstQuad = section.FirstClusteredPackedQuad;
+            for (int i = 0; i < clusters.Length; i++)
             {
-                if (!LodStandInPolicy.DrawsCluster(quarters, cluster.Cell)) continue;
-                buckets[clusterBucket].Add(new Entry(
-                    section,
-                    facts,
-                    LodGpuCullBounds.FromCluster(facts, cluster),
-                    section.ClusteredPackedQuads,
-                    section.FirstClusteredPackedQuad + cluster.FirstQuad,
+                ref readonly LodPackedCluster cluster = ref clusters[i];
+                bool selected = i < 64
+                    ? (selectedMask & (1UL << i)) != 0
+                    : LodStandInPolicy.DrawsCluster(quarters, cluster.Cell);
+                if (!selected) continue;
+                bucket.Add(new ClusterEntry(
+                    sectionIndex,
+                    baseFirstQuad + cluster.FirstQuad,
                     cluster.QuadCount,
+                    LodGpuCullBounds.FromCluster(facts, cluster),
                     cluster.Cell,
                     visible,
                     kind));
@@ -510,14 +536,20 @@ internal sealed class LodGpuIndirectBuilder
         }
         else
         {
-            int bucket = BucketFor(section.GroupId, kind);
-            buckets[bucket].Add(new Entry(
-                section,
-                facts,
-                LodGpuCullBounds.FromSection(facts),
-                section.PackedQuads,
+            if (!CanAdd(section))
+            {
+                CandidatesDropped++;
+                return false;
+            }
+
+            int sectionIndex = sections.Count;
+            sections.Add(new SectionEntry(section, facts));
+            List<ClusterEntry> bucket = buckets[BucketFor(section.GroupId, kind)];
+            bucket.Add(new ClusterEntry(
+                sectionIndex,
                 section.FirstPackedQuad,
                 section.PackedQuadCount,
+                LodGpuCullBounds.FromSection(facts),
                 -1,
                 visible,
                 kind));
@@ -532,7 +564,7 @@ internal sealed class LodGpuIndirectBuilder
         var key = (groupId, kind);
         if (bucketOfGroup.TryGetValue(key, out int bucket)) return bucket;
         bucket = bucketCount++;
-        if (buckets.Count < bucketCount) buckets.Add(new List<Entry>());
+        if (buckets.Count < bucketCount) buckets.Add(new List<ClusterEntry>());
         bucketOfGroup[key] = bucket;
         return bucket;
     }
@@ -559,16 +591,21 @@ internal sealed class LodGpuIndirectBuilder
         for (int i = 0; i < bucketCount; i++) total += buckets[i].Count;
         EnsureCapacity(total);
 
+        ReadOnlySpan<SectionEntry> sectionSpan = CollectionsMarshal.AsSpan(sections);
         for (int i = 0; i < bucketCount; i++)
         {
-            List<Entry> bucket = buckets[i];
-            if (bucket.Count == 0) continue;
+            ReadOnlySpan<ClusterEntry> entries = CollectionsMarshal.AsSpan(buckets[i]);
+            if (entries.Length == 0) continue;
 
             int first = CommandCount;
+            ref readonly ClusterEntry firstEntry = ref entries[0];
+            ref readonly SectionEntry firstSection = ref sectionSpan[firstEntry.SectionIndex];
             int vertexPage = Packed
-                ? packedArena?.PageHandle(bucket[0].PackedRange) ?? 0
-                : vertexArena.PageHandle(bucket[0].Section.Vertices);
-            int indexPage = Packed ? 0 : indexArena.PageHandle(bucket[0].Section.Indices);
+                ? packedArena?.PageHandle(Clustered
+                    ? firstSection.Section.ClusteredPackedQuads
+                    : firstSection.Section.PackedQuads) ?? 0
+                : vertexArena.PageHandle(firstSection.Section.Vertices);
+            int indexPage = Packed ? 0 : indexArena.PageHandle(firstSection.Section.Indices);
             if (vertexPage == 0 || (!Packed && indexPage == 0))
             {
                 // This can only happen if publication changed during command construction.
@@ -577,8 +614,12 @@ internal sealed class LodGpuIndirectBuilder
                 throw new InvalidOperationException("an indirect arena page vanished during command construction");
             }
 
-            foreach (Entry entry in bucket)
+            int lastSectionIndex = -1;
+            int lastRecordOffset = -1;
+            for (int j = 0; j < entries.Length; j++)
             {
+                ref readonly ClusterEntry entry = ref entries[j];
+                ref readonly SectionEntry sectionEntry = ref sectionSpan[entry.SectionIndex];
                 Span<byte> command = commands.AsSpan(
                     CommandCount * LodGpuIndirectCommand.StrideBytes);
                 if (Packed)
@@ -594,28 +635,37 @@ internal sealed class LodGpuIndirectBuilder
                 {
                     LodGpuIndirectCommand.Encode(
                         command,
-                        entry.Section.IndexCount,
+                        sectionEntry.Section.IndexCount,
                         entry.Visible,
-                        entry.Section.FirstIndex,
-                        entry.Section.BaseVertex,
+                        sectionEntry.Section.FirstIndex,
+                        sectionEntry.Section.BaseVertex,
                         CommandCount);
                 }
-                LodGpuSectionRecord.Encode(
-                    entry.Facts,
-                    records.AsSpan(CommandCount * LodGpuSectionRecord.StrideBytes));
+                int recordOffset = CommandCount * LodGpuSectionRecord.StrideBytes;
+                if (entry.SectionIndex == lastSectionIndex)
+                {
+                    records.AsSpan(lastRecordOffset, LodGpuSectionRecord.StrideBytes)
+                        .CopyTo(records.AsSpan(recordOffset, LodGpuSectionRecord.StrideBytes));
+                }
+                else
+                {
+                    LodGpuSectionRecord.Encode(sectionEntry.Facts, records.AsSpan(recordOffset));
+                    lastSectionIndex = entry.SectionIndex;
+                    lastRecordOffset = recordOffset;
+                }
                 LodGpuCullBox.Encode(
                     entry.Bounds,
                     boxes.AsSpan(CommandCount * LodGpuCullBox.StrideBytes));
                 identities[CommandCount] = new LodGpuCullIdentity(
-                    entry.Facts.SectionKey, entry.ClusterCell);
+                    sectionEntry.Facts.SectionKey, entry.ClusterCell);
                 CommandCount++;
                 if (entry.Visible) VisibleCommands++;
                 else ZeroedCommands++;
             }
 
             batches.Add(new LodGpuDrawBatch(
-                bucket[0].Section.GroupId, vertexPage, indexPage, first, CommandCount - first,
-                bucket[0].Kind));
+                firstSection.Section.GroupId, vertexPage, indexPage, first, CommandCount - first,
+                firstEntry.Kind));
         }
     }
 

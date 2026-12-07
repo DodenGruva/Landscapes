@@ -42,8 +42,8 @@ public static class WaterCaptureChecks
         c.True(capture.Contains("target.ColorTextureIds[1]", StringComparison.Ordinal)
             && capture.Contains("PixelFormat.Red", StringComparison.Ordinal)
             && oit.IndexOf("05a-vanilla-oit-revealage", StringComparison.Ordinal)
-                < oit.IndexOf("foreach (long key in drawList)", StringComparison.Ordinal)
-            && oit.IndexOf("foreach (long key in drawList)", StringComparison.Ordinal)
+                < oit.IndexOf("SubmitWaterMesh(entry.Key, entry.Mesh)", StringComparison.Ordinal)
+            && oit.IndexOf("SubmitWaterMesh(entry.Key, entry.Mesh)", StringComparison.Ordinal)
                 < oit.IndexOf("05b-combined-oit-revealage", StringComparison.Ordinal),
             "a requested OIT capture brackets cached water with single-channel revealage readbacks");
     }

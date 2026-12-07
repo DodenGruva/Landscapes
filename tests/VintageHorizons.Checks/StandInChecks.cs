@@ -190,7 +190,8 @@ public static class StandInChecks
         c.True(setupBody.IndexOf("if (!indirectPassActive)", StringComparison.Ordinal)
                 < setupBody.IndexOf("vhStandInQuarters", StringComparison.Ordinal),
             "and only outside the batched walk, which selects clusters instead");
-        c.True(renderer.Contains("builder.Add(section, lastSectionFacts, quarters: StandInQuartersFor(key)",
+        c.True(renderer.Contains("int quarters = StandInQuartersFor(key);", StringComparison.Ordinal)
+            && renderer.Contains("builder.Add(section, lastSectionFacts, quarters: quarters",
                 StringComparison.Ordinal),
             "opaque ground records only the covered quarters' clusters");
         c.Eq(2, Count(renderer, "drawList.Clear();"), "the draw list is cleared in two places");

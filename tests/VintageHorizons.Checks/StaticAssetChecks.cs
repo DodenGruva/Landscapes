@@ -2222,7 +2222,10 @@ public static class StaticAssetChecks
         int waterMethod = renderer.IndexOf("void DrawWaterMeshes()", StringComparison.Ordinal);
         c.True(waterMethod > 0, "the water pass has its own submission loop");
         string waterBody = waterMethod > 0
-            ? renderer.Substring(waterMethod, Math.Min(3200, renderer.Length - waterMethod))
+            ? renderer.Substring(waterMethod,
+                skipMethod > waterMethod
+                    ? skipMethod - waterMethod
+                    : Math.Min(4096, renderer.Length - waterMethod))
             : string.Empty;
         c.False(waterBody.Contains("SkipVanillaOwnedSection", StringComparison.Ordinal),
             "water submission is never skipped whole for vanilla ownership");

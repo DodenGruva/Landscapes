@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using OpenTK.Graphics.OpenGL4;
 using Vintagestory.API.Client;
@@ -4434,7 +4435,11 @@ public partial class LodTerrainRenderer : IRenderer
     {
         RemoveLiveMeshStats(key);
         opaqueSections.Remove(key);
-        if (waterMeshes.Remove(key, out MeshRef? water)) DisposeMeshRef(water);
+        if (waterMeshes.Remove(key, out MeshRef? water))
+        {
+            waterMeshesVersion++;
+            DisposeMeshRef(water);
+        }
     }
 
     void PublishLegacy(LodRenderPublication publication)
@@ -4540,8 +4545,15 @@ public partial class LodTerrainRenderer : IRenderer
 
         if (hasOpaque) opaqueSections.Add(key);
         else opaqueSections.Remove(key);
-        if (newWater != null) waterMeshes[key] = newWater;
-        else waterMeshes.Remove(key);
+        if (newWater != null)
+        {
+            waterMeshes[key] = newWater;
+            waterMeshesVersion++;
+        }
+        else if (waterMeshes.Remove(key))
+        {
+            waterMeshesVersion++;
+        }
 
         return oldWater;
     }
@@ -7399,6 +7411,10 @@ public partial class LodTerrainRenderer : IRenderer
     const string HitchLodBetween = "vh:lod between";
     const string HitchLodPyramid = "vh:lod pyramid";
     const string HitchLodOpaque = "vh:lod opaque";
+    const string HitchLodOpaqueBetween = "vh:lod opaque:other";
+    const string HitchLodOpaqueSort = "vh:lod opaque:sort";
+    const string HitchLodOpaqueCollect = "vh:lod opaque:collect";
+    const string HitchLodOpaqueEncode = "vh:lod opaque:encode";
     const string HitchLodWater = "vh:lod water";
     const string HitchLodClassify = "vh:lod classify";
     const string HitchLodTaa = "vh:lod anti-aliasing";
@@ -7434,7 +7450,7 @@ public partial class LodTerrainRenderer : IRenderer
 
     void PrepareRenderFrame(float deltaTime)
     {
-        waterFrame.Invalidate();
+        InvalidateWaterFrame();
         drawList.Clear();
         standInQuarters.Clear();
         if (AutoUnpause && capi.IsGamePaused) capi.PauseGame(false);
@@ -7953,10 +7969,11 @@ public partial class LodTerrainRenderer : IRenderer
         // What vertexwarp.vsh's applyLiquidWarping reads, under the engine's own names. The
         // include is already in our vertex body, so the warp itself is the game's code rather
         // than a copy of it; these are the inputs it would otherwise find at zero.
-        prog.Uniform("playerpos", new Vec3f(
+        framePlayerPos.Set(
             (float)engineUniforms.playerReferencePos.X,
             (float)engineUniforms.playerReferencePos.Y,
-            (float)engineUniforms.playerReferencePos.Z));
+            (float)engineUniforms.playerReferencePos.Z);
+        prog.Uniform("playerpos", framePlayerPos);
         prog.Uniform("waterWaveCounter", engineUniforms.WaterWaveCounter);
         prog.Uniform("windWaveCounter", engineUniforms.WindWaveCounter);
         prog.Uniform("waterWaveIntensity", engineUniforms.WaterWaveIntensity);
@@ -8559,10 +8576,12 @@ public partial class LodTerrainRenderer : IRenderer
                 message => capi.Logger.Warning(message), gpuTelemetry);
             indirectDrawer = new LodGpuIndirectDrawer(
                 new LodGpuOpenGlDrawBackend(message => capi.Logger.Warning("{0}", message)),
-                message => capi.Logger.Warning("{0}", message));
+                message => capi.Logger.Warning("{0}", message),
+                emitOpaqueSubParts: true);
             packedDrawer = new LodGpuIndirectDrawer(
                 new LodGpuOpenGlPackedDrawBackend(message => capi.Logger.Warning("{0}", message)),
-                message => capi.Logger.Warning("{0}", message));
+                message => capi.Logger.Warning("{0}", message),
+                emitOpaqueSubParts: true);
             long packedCeiling = LodGpuArenaPolicy.PackedLimits(ceiling).CeilingBytes;
             long clusterCeiling = LodGpuArenaPolicy.PackedClusterLimits(ceiling).CeilingBytes;
             capi.Logger.Detail(
@@ -8783,30 +8802,50 @@ public partial class LodTerrainRenderer : IRenderer
         indirectFarLeftovers.Clear();
         indirectRecorded.Clear();
         indirectFarRecorded.Clear();
+        opaqueClassifyContext = BuildOpaqueClassifyContext(ApprovedViewDistance());
         try
         {
             if (OpaqueFrontToBack)
             {
-                LodOpaqueDrawOrder.FillFrontToBack(
-                    opaqueFrontToBack, drawList, camPos.X, camPos.Z);
-                foreach (LodOpaqueDrawEntry entry in opaqueFrontToBack)
+                LodHitchMarks.Scope sortPart = LodHitchMarks.EnterCapturePart(
+                    HitchLodOpaqueBetween, HitchLodOpaqueSort);
+                try
                 {
-                    long key = entry.Key;
-                    if (!opaqueSections.Contains(key)) continue;
-                    if (SkipVanillaOwnedSection(key)) continue;
-                    if (!SetupSectionTransform(key, renderCullDistanceSquared)) continue;
-                    RenderOpaqueMesh(key);
+                    LodOpaqueDrawOrder.FillFrontToBack(
+                        opaqueFrontToBack, drawList, camPos.X, camPos.Z);
                 }
+                finally { sortPart.Leave(); }
+
+                LodHitchMarks.Scope collectPart = LodHitchMarks.EnterCapturePart(
+                    HitchLodOpaqueBetween, HitchLodOpaqueCollect);
+                try
+                {
+                    foreach (LodOpaqueDrawEntry entry in opaqueFrontToBack)
+                    {
+                        long key = entry.Key;
+                        if (!opaqueSections.Contains(key)) continue;
+                        if (SkipVanillaOwnedSection(key)) continue;
+                        if (!SetupSectionTransform(key, renderCullDistanceSquared)) continue;
+                        RenderOpaqueMesh(key);
+                    }
+                }
+                finally { collectPart.Leave(); }
             }
             else
             {
-                foreach (long key in drawList)
+                LodHitchMarks.Scope collectPart = LodHitchMarks.EnterCapturePart(
+                    HitchLodOpaqueBetween, HitchLodOpaqueCollect);
+                try
                 {
-                    if (!opaqueSections.Contains(key)) continue;
-                    if (SkipVanillaOwnedSection(key)) continue;
-                    if (!SetupSectionTransform(key, renderCullDistanceSquared)) continue;
-                    RenderOpaqueMesh(key);
+                    foreach (long key in drawList)
+                    {
+                        if (!opaqueSections.Contains(key)) continue;
+                        if (SkipVanillaOwnedSection(key)) continue;
+                        if (!SetupSectionTransform(key, renderCullDistanceSquared)) continue;
+                        RenderOpaqueMesh(key);
+                    }
                 }
+                finally { collectPart.Leave(); }
             }
 
             // The walk is over, so the command list is complete and the batches can be
@@ -8814,7 +8853,10 @@ public partial class LodTerrainRenderer : IRenderer
             // draw from it; a walk that threw simply leaves the builder to be reset by
             // the next frame's Begin.
             indirectPassActive = false;
-            EndShadowCommands();
+            LodHitchMarks.Scope encodePart = LodHitchMarks.EnterCapturePart(
+                HitchLodOpaqueBetween, HitchLodOpaqueEncode);
+            try { EndShadowCommands(); }
+            finally { encodePart.Leave(); }
             // The real walk already recorded every box the classifier should see. Failure
             // accounting must not add the same section a second time.
             hzbCollecting = false;
@@ -9791,6 +9833,7 @@ public partial class LodTerrainRenderer : IRenderer
 
     readonly bool[] prepassColorMask = new bool[4];
     readonly Vec3f prepassPlayerPos = new();
+    readonly Vec3f framePlayerPos = new();
     readonly float[] eyeInverseView = new float[16];
     readonly Vec3f eyeOffset = new();
 
@@ -10243,15 +10286,19 @@ public partial class LodTerrainRenderer : IRenderer
         gpuTelemetry.BeginWater();
         try
         {
-            foreach (long key in drawList)
+            Span<WaterDrawEntry> entries = EnsureWaterDrawEntries();
+            for (int i = 0; i < entries.Length; i++)
             {
-                if (!waterMeshes.TryGetValue(key, out MeshRef? mesh)) continue;
+                ref WaterDrawEntry entry = ref entries[i];
                 // Never skipped whole for ownership. A section is far wider than the near
                 // cutoff, and the per-fragment test expresses both that cutoff and the
                 // outward bound on ownership (G124) exactly, where a whole-section decision
                 // could express neither.
-                if (!SetupSectionTransform(key, renderCullDistanceSquared, waterPass: true)) continue;
-                SubmitWaterMesh(key, mesh);
+                if (!TrySetupWaterEntry(ref entry, renderCullDistanceSquared,
+                    needSurfaceUniforms: true, uploadNoiseOrigin: true,
+                    uploadSectionSize: true, uploadOpenEdges: true))
+                    continue;
+                SubmitWaterMesh(entry.Key, entry.Mesh);
             }
         }
         finally
@@ -10843,6 +10890,9 @@ public partial class LodTerrainRenderer : IRenderer
     }
 
     readonly Dictionary<long, float> oceanityBySection = new();
+    public long OceanityLookups { get; private set; }
+    public long OceanityMisses { get; private set; }
+    public long OceanityExceptions { get; private set; }
 
     /// <summary>
     /// The game's own oceanity where this section sits, 0 inland to 1 open sea.
@@ -10859,6 +10909,7 @@ public partial class LodTerrainRenderer : IRenderer
     {
         if (oceanityBySection.TryGetValue(key, out float known)) return known;
 
+        OceanityLookups++;
         float oceanity = 0f;
         try
         {
@@ -10878,12 +10929,16 @@ public partial class LodTerrainRenderer : IRenderer
                     ocean.GetUnpaddedIntLerpedForBlockPos(blockX, blockZ, regionSize) / 255f,
                     0f, 1f);
                 oceanityBySection[key] = oceanity;
+                return oceanity;
             }
+            OceanityMisses++;
         }
         catch
         {
             // A map region that is not loaded answers nothing; calm water is the safe answer
             // and the next frame asks again rather than caching the miss.
+            OceanityMisses++;
+            OceanityExceptions++;
         }
         return oceanity;
     }
@@ -10893,10 +10948,6 @@ public partial class LodTerrainRenderer : IRenderer
         int footprint = LodWorld.KeyFootprintBlocks(key);
         double originX = LodWorld.KeySx(key) * (double)footprint;
         double originZ = LodWorld.KeySz(key) * (double)footprint;
-        if (waterPass)
-        {
-            prog!.Uniform("vhOceanity", SectionOceanity(key, originX, originZ, footprint));
-        }
 
         if (LodFarDistance.SectionPastCull(originX, originZ, footprint,
             camPos.X, camPos.Z, cullDistSq)) return false;
@@ -10934,6 +10985,11 @@ public partial class LodTerrainRenderer : IRenderer
                 verticalCulledThisFrame++;
             }
             return false;
+        }
+
+        if (waterPass)
+        {
+            prog!.Uniform("vhOceanity", SectionOceanity(key, originX, originZ, footprint));
         }
 
         // Recorded once the section has survived every cheaper rejection - distance and
@@ -11016,6 +11072,9 @@ public partial class LodTerrainRenderer : IRenderer
         if (shadowBuilder != null)
         {
             lastSectionHorizontalDistance = horizontalDistance;
+            lastSectionOriginX = originX;
+            lastSectionOriginZ = originZ;
+            lastSectionFootprint = footprint;
             lastSectionFacts = new LodGpuSectionFacts(
                 key,
                 (float)relX, (float)-camPos.Y, (float)relZ,
@@ -11061,6 +11120,65 @@ public partial class LodTerrainRenderer : IRenderer
         packedDrawingThisFrame ? packedProg : indirectProg;
     LodGpuSectionFacts lastSectionFacts;
     float lastSectionHorizontalDistance;
+    double lastSectionOriginX;
+    double lastSectionOriginZ;
+    int lastSectionFootprint;
+    OpaqueClassifyContext opaqueClassifyContext;
+
+    readonly record struct OpaqueClassifyContext(
+        bool Eligible,
+        bool CanSolidShader,
+        bool CanOuterShader,
+        bool MaskOwnsPixels,
+        double HandoffThreshold,
+        float DistStart,
+        float FarLimit,
+        bool BandActive,
+        int ActiveSeamCells,
+        int ActiveMinChunkX,
+        int ActiveMinChunkZ,
+        int ActiveWidth,
+        int ActiveDepth);
+
+    OpaqueClassifyContext BuildOpaqueClassifyContext(float viewDistance)
+    {
+        bool eligible = packedDrawingThisFrame && !MaskDebugPaint && !BandDebugPaint;
+        bool canSolid = eligible && packedSolidShaderOk && packedSolidProg != null;
+        bool canOuter = eligible && OuterL0FastPath && packedOuterShaderOk && packedOuterProg != null;
+        if (!canSolid && !canOuter)
+            return default;
+
+        bool maskOwnsPixels = readinessMaskActive && readinessMask != null;
+        float handoff = maskOwnsPixels
+            ? MaskNearFloor()
+            : readinessOwnsHandoff
+                ? readinessHandoffDistance
+                : LodNearHandoff.InnerDiscardRadius(viewDistance);
+        float distStart = viewDistance * 0.785f;
+        float farLimit = TerrainFadeDistance - 512f - 32f;
+        bool bandActive = BandEnabled && seamFieldActive && seamField != null;
+        int activeSeamCells = bandActive
+            ? VanillaSeamDistanceField.ActiveSeamCellLimit(BandWidthBlocks, BandInnerBlocks, BandStepBlocks)
+            : 0;
+        int activeMinX = readiness?.ActiveMinChunkX ?? 0;
+        int activeMinZ = readiness?.ActiveMinChunkZ ?? 0;
+        int activeW = readiness?.ActiveWidth ?? 0;
+        int activeD = readiness?.ActiveDepth ?? 0;
+        return new OpaqueClassifyContext(
+            Eligible: true,
+            CanSolidShader: canSolid,
+            CanOuterShader: canOuter,
+            MaskOwnsPixels: maskOwnsPixels && readiness != null,
+            HandoffThreshold: handoff + 4.0,
+            DistStart: distStart,
+            FarLimit: farLimit,
+            BandActive: bandActive,
+            ActiveSeamCells: activeSeamCells,
+            ActiveMinChunkX: activeMinX,
+            ActiveMinChunkZ: activeMinZ,
+            ActiveWidth: activeW,
+            ActiveDepth: activeD);
+    }
 
     /// <summary>
     /// Records what a regional multi-draw would have submitted for a section the legacy
@@ -11115,45 +11233,35 @@ public partial class LodTerrainRenderer : IRenderer
         //
         // A stand-in covering only some quarters submits only their clusters. Clusters are cut
         // exactly at quarter edges, so this is that quarter's geometry and nothing else.
-        LodGpuBatchKind batchKind = StandInQuartersFor(key) == 0
-            ? ClassifyPackedSection(key, ApprovedViewDistance())
+        int quarters = StandInQuartersFor(key);
+        LodGpuBatchKind batchKind = quarters == 0
+            ? ClassifyPackedSection(key, lastSectionOriginX, lastSectionOriginZ, lastSectionFootprint,
+                in opaqueClassifyContext)
             : LodGpuBatchKind.Cutout;
-        return builder.Add(section, lastSectionFacts, quarters: StandInQuartersFor(key), batchKind: batchKind);
+        return builder.Add(section, lastSectionFacts, quarters: quarters, batchKind: batchKind);
     }
 
-    LodGpuBatchKind ClassifyPackedSection(long key, float viewDistance)
+    LodGpuBatchKind ClassifyPackedSection(
+        long key, double originX, double originZ, int footprint, in OpaqueClassifyContext ctx)
     {
-        if (!packedDrawingThisFrame) return LodGpuBatchKind.Cutout;
-        if (MaskDebugPaint || BandDebugPaint) return LodGpuBatchKind.Cutout;
+        if (!ctx.Eligible) return LodGpuBatchKind.Cutout;
 
         int level = LodWorld.KeyLevel(key);
-        bool canSolid = level >= 1 && packedSolidShaderOk && packedSolidProg != null;
-        bool canOuter = level == 0 && OuterL0FastPath && packedOuterShaderOk && packedOuterProg != null;
+        bool canSolid = level >= 1 && ctx.CanSolidShader;
+        bool canOuter = level == 0 && ctx.CanOuterShader;
         if (!canSolid && !canOuter) return LodGpuBatchKind.Cutout;
 
-        int footprint = LodWorld.KeyFootprintBlocks(key);
-        double originX = LodWorld.KeySx(key) * (double)footprint;
-        double originZ = LodWorld.KeySz(key) * (double)footprint;
+        if (ctx.FarLimit <= ctx.DistStart) return LodGpuBatchKind.Cutout;
 
         double nearDx = Math.Max(0.0, Math.Max(originX - camPos.X, camPos.X - (originX + footprint)));
         double nearDz = Math.Max(0.0, Math.Max(originZ - camPos.Z, camPos.Z - (originZ + footprint)));
         double nearestDist = Math.Sqrt(nearDx * nearDx + nearDz * nearDz);
+        if (nearestDist <= ctx.HandoffThreshold) return LodGpuBatchKind.Cutout;
 
         double farDx = Math.Max(Math.Abs(camPos.X - originX), Math.Abs(camPos.X - (originX + footprint)));
         double farDz = Math.Max(Math.Abs(camPos.Z - originZ), Math.Abs(camPos.Z - (originZ + footprint)));
         double farthestDist = Math.Sqrt(farDx * farDx + farDz * farDz);
-
-        bool maskOwnsPixels = readinessMaskActive && readinessMask != null;
-        float handoff = maskOwnsPixels
-            ? MaskNearFloor()
-            : readinessOwnsHandoff
-                ? readinessHandoffDistance
-                : LodNearHandoff.InnerDiscardRadius(viewDistance);
-        if (nearestDist <= handoff + 4.0) return LodGpuBatchKind.Cutout;
-
-        float distStart = viewDistance * 0.785f;
-        float farLimit = TerrainFadeDistance - 512f - 32f;
-        if (farLimit <= distStart || farthestDist >= farLimit) return LodGpuBatchKind.Cutout;
+        if (farthestDist >= ctx.FarLimit) return LodGpuBatchKind.Cutout;
 
         int edgeChunks = footprint / VanillaReadinessMask.ChunkBlocks;
         int secMinChunkX = LodWorld.KeySx(key) * edgeChunks;
@@ -11161,25 +11269,23 @@ public partial class LodTerrainRenderer : IRenderer
         int secMinChunkZ = LodWorld.KeySz(key) * edgeChunks;
         int secMaxChunkZ = secMinChunkZ + edgeChunks - 1;
 
-        if (maskOwnsPixels && readiness != null)
+        if (ctx.MaskOwnsPixels)
         {
             if (readinessMask!.HasReadyInWindow(
                 secMinChunkX - 1, secMaxChunkX + 1, secMinChunkZ - 1, secMaxChunkZ + 1,
-                readiness.ActiveMinChunkX, readiness.ActiveMinChunkZ,
-                readiness.ActiveWidth, readiness.ActiveDepth))
+                ctx.ActiveMinChunkX, ctx.ActiveMinChunkZ,
+                ctx.ActiveWidth, ctx.ActiveDepth))
             {
                 return LodGpuBatchKind.Cutout;
             }
         }
 
-        if (BandEnabled && seamFieldActive && seamField != null)
+        if (ctx.BandActive)
         {
-            int activeSeamCells = VanillaSeamDistanceField.ActiveSeamCellLimit(
-                BandWidthBlocks, BandInnerBlocks, BandStepBlocks);
-            if (seamField.HasCellBelow(
+            if (seamField!.HasCellBelow(
                 secMinChunkX * 4 - 1, (secMaxChunkX + 1) * 4,
                 secMinChunkZ * 4 - 1, (secMaxChunkZ + 1) * 4,
-                activeSeamCells))
+                ctx.ActiveSeamCells))
             {
                 return LodGpuBatchKind.Cutout;
             }
@@ -12105,6 +12211,9 @@ public partial class LodTerrainRenderer : IRenderer
         transientMirrorRetries.Clear();
         FlushDeferredWaterDisposals();
         waterMeshes.Clear();
+        waterMeshesVersion++;
+        InvalidateWaterDrawEntries();
+        oceanityBySection.Clear();
         liveMeshStats.Clear();
         ClearSilhouetteCoverageCache();
         InvalidateLodShadowMap();

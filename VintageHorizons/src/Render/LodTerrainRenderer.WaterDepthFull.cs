@@ -97,8 +97,9 @@ public partial class LodTerrainRenderer
         GL.DepthMask(true);
         GL.ClearDepth(1.0);
         GL.Clear(ClearBufferMask.DepthBufferBit);
-        return new Vec2f(quarter.Width / (float)waterFullDepthWidth,
-            quarter.Height / (float)waterFullDepthHeight);
+        waterDepthTexelScale.X = quarter.Width / (float)waterFullDepthWidth;
+        waterDepthTexelScale.Y = quarter.Height / (float)waterFullDepthHeight;
+        return waterDepthTexelScale;
     }
 
     // Runs inside the water-depth pass's framebuffer, texture, VAO and pipeline guard, with its
@@ -114,8 +115,9 @@ public partial class LodTerrainRenderer
             GL.Viewport(0, 0, quarter.Width, quarter.Height);
             waterResolveProg.Use();
             waterResolveProg.BindTexture2D("cachedWaterDepth", waterFullDepthTexture, 0);
-            waterResolveProg.Uniform("blockSize", new Vec2f(
-                waterFullDepthWidth / (float)quarter.Width, waterFullDepthHeight / (float)quarter.Height));
+            waterResolveBlockSize.X = waterFullDepthWidth / (float)quarter.Width;
+            waterResolveBlockSize.Y = waterFullDepthHeight / (float)quarter.Height;
+            waterResolveProg.Uniform("blockSize", waterResolveBlockSize);
             GL.BindVertexArray(waterResolveVao);
             GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
         }

@@ -12,7 +12,10 @@ namespace VintageHorizons;
 
 /// <summary>A short opt-in capture of frame intervals, the engine CPU profiler, and GPU spans.
 /// CPU and GPU clocks are separate. Both are attached to the frame that submitted the work.</summary>
-internal sealed class LodFrameCapture(ICoreClientAPI api, ILogger logger)
+internal sealed class LodFrameCapture(
+    ICoreClientAPI api,
+    ILogger logger,
+    Func<LodTerrainRenderer.WaterCaptureSnapshot>? waterDiagnostics = null)
 {
     const string PatchId = "dodenslandscapes.framecapture";
     const int MaxFrames = 8192;
@@ -59,6 +62,8 @@ internal sealed class LodFrameCapture(ICoreClientAPI api, ILogger logger)
         public long TailStart;
         public string? StopReason;
         public ProfileEntryRange? PreviousRoot;
+        public LodTerrainRenderer.WaterCaptureSnapshot? WaterStart;
+        public LodTerrainRenderer.WaterCaptureSnapshot? WaterEnd;
     }
 
     Run? run;
@@ -79,7 +84,10 @@ internal sealed class LodFrameCapture(ICoreClientAPI api, ILogger logger)
             var now = DateTimeOffset.UtcNow;
             string directory = api.GetOrCreateDataPath("Doden's Landscapes/frame-captures");
             string filename = $"frames-{now.ToString("yyyyMMdd-HHmmss-fffffff", CultureInfo.InvariantCulture)}Z.json";
-            run = new Run(Path.Combine(directory, filename), now, seconds, gpu, profiler);
+            run = new Run(Path.Combine(directory, filename), now, seconds, gpu, profiler)
+            {
+                WaterStart = waterDiagnostics?.Invoke(),
+            };
             active = this;
             return $"Recording frames for {seconds}s ({(gpu ? "CPU + GPU" : "CPU only")}). Use .dlframe stop to finish early.";
         }
@@ -150,7 +158,11 @@ internal sealed class LodFrameCapture(ICoreClientAPI api, ILogger logger)
         }
         if (current.StopReason != null)
         {
-            if (current.TailStart == 0) current.TailStart = current.Sequence;
+            if (current.TailStart == 0)
+            {
+                current.TailStart = current.Sequence;
+                current.WaterEnd ??= waterDiagnostics?.Invoke();
+            }
             long tailFrames = current.Sequence - current.TailStart;
             if ((tailFrames >= 2 && (current.Queries?.PendingCount ?? 0) == 0) || tailFrames >= 20)
                 Finish(current, current.StopReason);
@@ -203,6 +215,7 @@ internal sealed class LodFrameCapture(ICoreClientAPI api, ILogger logger)
     {
         if (ReferenceEquals(active, this)) active = null;
         run = null;
+        current.WaterEnd ??= waterDiagnostics?.Invoke();
         StopGpu(current);
         if (current.Count == 0) return;
         writer = Task.Run(() => Save(current, reason));
@@ -261,6 +274,17 @@ internal sealed class LodFrameCapture(ICoreClientAPI api, ILogger logger)
         json.WriteNumber("gpuSpansDropped", current.LostGpuSpans);
         json.WriteNumber("gpuFramesStillPending", current.PendingGpuFrames);
         if (current.GpuError != null) json.WriteString("gpuError", current.GpuError);
+        if (current.WaterEnd is { } waterEnd)
+        {
+            LodTerrainRenderer.WaterCaptureSnapshot waterStart = current.WaterStart ?? waterEnd;
+            json.WriteStartObject("waterDiagnostics");
+            json.WriteString("depthUniformPath", waterEnd.DepthUniformPath ?? "unavailable");
+            json.WriteNumber("candidatesWalkedDelta", waterEnd.CandidatesWalked - waterStart.CandidatesWalked);
+            json.WriteNumber("oceanityLookupsDelta", waterEnd.OceanityLookups - waterStart.OceanityLookups);
+            json.WriteNumber("oceanityMissesDelta", waterEnd.OceanityMisses - waterStart.OceanityMisses);
+            json.WriteNumber("oceanityExceptionsDelta", waterEnd.OceanityExceptions - waterStart.OceanityExceptions);
+            json.WriteEndObject();
+        }
         json.WriteString("timingNotes", "Times are milliseconds. CPU phase values follow cpuPhaseNames. "
             + "GC is an overlay. GPU spans use a separate clock, can contain submission gaps and can nest. "
             + "gpuReadFrame is the later frame that collected the results. "

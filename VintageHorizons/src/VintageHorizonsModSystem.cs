@@ -4954,6 +4954,8 @@ public partial class VintageHorizonsModSystem : ModSystem
                     : word.Equals("off", StringComparison.OrdinalIgnoreCase)
                         ? hitches.SetEnabled(false)
                         : hitches.ReportNow();
+                if (renderer != null && word.Length == 0)
+                    reply += $" Water-depth uniforms: {renderer.WaterDepthUniformPath}.";
                 Mod.Logger.Notification("[Landscapes] .dlhitch {0}: {1}", word, reply);
                 return TextCommandResult.Success("[Landscapes] " + reply);
             });
@@ -4965,7 +4967,8 @@ public partial class VintageHorizonsModSystem : ModSystem
                 capi.ChatCommands.Parsers.OptionalWord("cpu|gpu"))
             .HandleWith(args =>
             {
-                frameCapture ??= new LodFrameCapture(capi, Mod.Logger);
+                frameCapture ??= new LodFrameCapture(capi, Mod.Logger,
+                    () => renderer != null ? renderer.CaptureWaterDiagnostics() : default);
                 string first = args.Parsers[0].IsMissing ? "" : ((string)args[0]).ToLowerInvariant();
                 string mode = args.Parsers[1].IsMissing ? "gpu" : ((string)args[1]).ToLowerInvariant();
                 if (first == "status") return TextCommandResult.Success("[Landscapes] " + frameCapture.Status());

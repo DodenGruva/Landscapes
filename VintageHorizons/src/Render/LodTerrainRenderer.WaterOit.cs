@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using OpenTK.Graphics.OpenGL4;
 using Vintagestory.API.Client;
 using Vintagestory.Client.NoObf;
@@ -34,6 +35,11 @@ public partial class LodTerrainRenderer
     FrameBufferRef? revealageBeforeTarget;
     long revealageBeforeFrame = -1;
     bool revealageBeforeFailed;
+
+    const string HitchWaterOitBetween = "vh:water:other";
+    const string HitchWaterOitSnapshot = "vh:water:snapshot";
+    const string HitchWaterOitUniforms = "vh:water:uniforms";
+    const string HitchWaterOitDraw = "vh:water:draw";
 
     public bool WaterOitEnabled { get; set; } = true;
     public string WaterPipelineStatus { get; private set; } = "not prepared";
@@ -128,63 +134,91 @@ public partial class LodTerrainRenderer
             bool waterTimingStarted = false;
             try
             {
-                for (int i = 0; i < waterOitTextures.Length; i++)
+                bool junctionReady;
+                bool surfaceJunctionReady;
+                LodHitchMarks.Scope snapshotPart = LodHitchMarks.EnterCapturePart(
+                    HitchWaterOitBetween, HitchWaterOitSnapshot);
+                try
                 {
-                    GL.ActiveTexture((TextureUnit)((int)TextureUnit.Texture0 + LodTerrainSamplerLayout.Bindings[i].Unit));
-                    waterOitTextures[i] = GL.GetInteger(GetPName.TextureBinding2D);
-                    savedTextures++;
-                }
-                gpuTelemetry.BeginWater();
-                waterTimingStarted = true;
+                    for (int i = 0; i < waterOitTextures.Length; i++)
+                    {
+                        GL.ActiveTexture((TextureUnit)((int)TextureUnit.Texture0 + LodTerrainSamplerLayout.Bindings[i].Unit));
+                        waterOitTextures[i] = GL.GetInteger(GetPName.TextureBinding2D);
+                        savedTextures++;
+                    }
+                    gpuTelemetry.BeginWater();
+                    waterTimingStarted = true;
 
-                bool junctionReady = waterJunctionSnapshotReady
-                    && WaterJunctionDepth && waterVanillaDepthTexture != 0;
-                if (!junctionReady)
-                    WaterJunctionSurfaceStatus = WaterJunctionDepth
-                        ? "depth unavailable" : "off";
-                bool surfaceJunctionReady = junctionReady
-                    && TrySnapshotVanillaOitRevealage(target);
+                    junctionReady = waterJunctionSnapshotReady
+                        && WaterJunctionDepth && waterVanillaDepthTexture != 0;
+                    if (!junctionReady)
+                        WaterJunctionSurfaceStatus = WaterJunctionDepth
+                            ? "depth unavailable" : "off";
+                    surfaceJunctionReady = junctionReady
+                        && TrySnapshotVanillaOitRevealage(target);
+                }
+                finally { snapshotPart.Leave(); }
+
                 // Preserve the engine's indexed blend functions and draw buffers.
                 // No ordinary GlToggleBlend call here: it replaces those functions.
                 GL.Disable(EnableCap.CullFace);
                 GL.DepthMask(false);
                 prog = waterOitProg;
                 indirectPassActive = false;
-                prog.Use();
-                // This pass draws after the game's cloud map (OIT 0.3 before our 0.38), so the map
-                // is this frame's: read its placement again, now that the game has moved it.
-                cloudShadow = Render.FarCloudShadows.Read(capi, camPos);
-                cloudShadowReadsCurrentMap = true;
-                ApplyFrameUniforms(prog, ApprovedViewDistance());
-                RebindOwnSamplers(prog);
-                prog.Uniform("waterJunctionDepth", junctionReady ? 1 : 0);
-                prog.Uniform("waterJunctionSurface", surfaceJunctionReady ? 1 : 0);
-                if (junctionReady)
-                    prog.BindTexture2D("vanillaWaterDepth", waterVanillaDepthTexture,
-                        LodTerrainSamplerLayout.VanillaWaterDepth);
-                if (surfaceJunctionReady)
-                    prog.BindTexture2D("vanillaOitRevealage", waterVanillaRevealageTexture,
-                        LodTerrainSamplerLayout.VanillaOitRevealage);
-                bool revealageBeforeReady = surfaceJunctionReady && revealageBeforeFrame == frameCounter
-                    && revealageBeforeWidth == waterVanillaRevealageWidth
-                    && revealageBeforeHeight == waterVanillaRevealageHeight;
-                prog.Uniform("vanillaOitRevealageBeforeReady", revealageBeforeReady ? 1 : 0);
-                if (revealageBeforeReady)
-                    prog.BindTexture2D("vanillaOitRevealageBefore", revealageBeforeTexture,
-                        LodTerrainSamplerLayout.VanillaOitRevealageBefore);
-                // The same depth texture and the same write-protected read as vanilla's liquid
-                // shader: this framebuffer shares it, and GL.DepthMask(false) above stands.
-                prog.BindTexture2D("vhShoreDepth", capi.Render.FrameBuffers[(int)EnumFrameBuffer.Primary].DepthTextureId,
-                    LodTerrainSamplerLayout.ShoreDepth);
-                prog.Uniform("vhZNear", capi.Render.ShaderUniforms.ZNear);
-                prog.Uniform("vhZFar", capi.Render.ShaderUniforms.ZFar);
-                foreach (long key in drawList)
+                LodHitchMarks.Scope uniformsPart = LodHitchMarks.EnterCapturePart(
+                    HitchWaterOitBetween, HitchWaterOitUniforms);
+                try
                 {
-                    if (!waterMeshes.TryGetValue(key, out MeshRef? mesh)) continue;
-                    if (!SetupSectionTransform(key, renderCullDistanceSquared, waterPass: true)) continue;
-                    SubmitWaterMesh(key, mesh);
-                    WaterOitDraws++;
+                    prog.Use();
+                    // This pass draws after the game's cloud map (OIT 0.3 before our 0.38), so the map
+                    // is this frame's: read its placement again, now that the game has moved it.
+                    cloudShadow = Render.FarCloudShadows.Read(capi, camPos);
+                    cloudShadowReadsCurrentMap = true;
+                    ApplyFrameUniforms(prog, ApprovedViewDistance());
+                    RebindOwnSamplers(prog);
+                    prog.Uniform("waterJunctionDepth", junctionReady ? 1 : 0);
+                    prog.Uniform("waterJunctionSurface", surfaceJunctionReady ? 1 : 0);
+                    if (junctionReady)
+                        prog.BindTexture2D("vanillaWaterDepth", waterVanillaDepthTexture,
+                            LodTerrainSamplerLayout.VanillaWaterDepth);
+                    if (surfaceJunctionReady)
+                        prog.BindTexture2D("vanillaOitRevealage", waterVanillaRevealageTexture,
+                            LodTerrainSamplerLayout.VanillaOitRevealage);
+                    bool revealageBeforeReady = surfaceJunctionReady && revealageBeforeFrame == frameCounter
+                        && revealageBeforeWidth == waterVanillaRevealageWidth
+                        && revealageBeforeHeight == waterVanillaRevealageHeight;
+                    prog.Uniform("vanillaOitRevealageBeforeReady", revealageBeforeReady ? 1 : 0);
+                    if (revealageBeforeReady)
+                        prog.BindTexture2D("vanillaOitRevealageBefore", revealageBeforeTexture,
+                            LodTerrainSamplerLayout.VanillaOitRevealageBefore);
+                    // The same depth texture and the same write-protected read as vanilla's liquid
+                    // shader: this framebuffer shares it, and GL.DepthMask(false) above stands.
+                    prog.BindTexture2D("vhShoreDepth", capi.Render.FrameBuffers[(int)EnumFrameBuffer.Primary].DepthTextureId,
+                        LodTerrainSamplerLayout.ShoreDepth);
+                    prog.Uniform("vhZNear", capi.Render.ShaderUniforms.ZNear);
+                    prog.Uniform("vhZFar", capi.Render.ShaderUniforms.ZFar);
                 }
+                finally { uniformsPart.Leave(); }
+
+                LodHitchMarks.Scope drawPart = LodHitchMarks.EnterCapturePart(
+                    HitchWaterOitBetween, HitchWaterOitDraw);
+                try
+                {
+                    Span<WaterDrawEntry> entries = EnsureWaterDrawEntries();
+                    for (int i = 0; i < entries.Length; i++)
+                    {
+                        ref WaterDrawEntry entry = ref entries[i];
+                        if (!TrySetupWaterEntry(ref entry, renderCullDistanceSquared,
+                            needSurfaceUniforms: true, uploadNoiseOrigin: true,
+                            uploadSectionSize: true, uploadOpenEdges: true))
+                        {
+                            continue;
+                        }
+                        SubmitWaterMesh(entry.Key, entry.Mesh);
+                        WaterOitDraws++;
+                    }
+                }
+                finally { drawPart.Leave(); }
                 if (waterOitErrorChecksLeft > 0)
                 {
                     ErrorCode drawError = GL.GetError();
@@ -441,13 +475,15 @@ public partial class LodTerrainRenderer
         }
         EndWaterFrameTiming();
         FinishWaterCapture(dt);
-        waterFrame.Invalidate();
+        InvalidateWaterFrame();
     }
 
     public string DescribeWaterPipeline()
     {
         gpuTelemetry.RequestTiming();
         return $"{WaterPipelineStatus}; OIT draws {WaterOitDraws}, skip {WaterOitSkipReason}; "
+            + $"depth uniforms {WaterDepthUniformPath}; candidates {WaterCandidatesWalked}; "
+            + $"oceanity {OceanityLookups} lookups ({OceanityMisses} misses, {OceanityExceptions} errors); "
             + $"junction depth {WaterJunctionStatus}, surface fill {WaterJunctionSurfaceStatus}; "
             + $"GPU surface p95 {gpuTelemetry.WaterCost.P95Us:0} us ({gpuTelemetry.WaterCost.Calls} samples), "
             + $"depth+repair p95 {gpuTelemetry.WaterDepthCost.P95Us:0} us ({gpuTelemetry.WaterDepthCost.Calls} samples); "

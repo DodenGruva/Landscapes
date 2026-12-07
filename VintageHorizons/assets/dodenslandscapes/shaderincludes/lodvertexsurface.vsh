@@ -1,8 +1,11 @@
 #ifndef VH_PACKED
+#ifndef VH_WATER_DEPTH
     yLevel = vertexPositionIn.y;
+#endif
 #endif
     vertexColor = vhSurfaceColor;
 
+#ifndef VH_WATER_DEPTH
     // The stable world position, set before the tint because the tint reads it. Geometry stays
     // camera-relative for precision, but appearance must not move with the camera: a fixed
     // terrain point has to sample the same variation from any distance. This is also exactly
@@ -12,9 +15,11 @@
         noiseOrigin.x + vertexPositionIn.x,
         vertexPositionIn.y,
         noiseOrigin.y + vertexPositionIn.z);
+#endif
 
     int slotRaw = int(vhSurfaceColor.a * 255.0 + 0.5);
 #ifndef VH_PACKED
+#ifndef VH_WATER_DEPTH
     int slot = clamp(slotRaw - (slotRaw / TINT_SLOTS) * TINT_SLOTS, 0, TINT_SLOTS - 1);
     // The flat fallback: the engine's own blended answer for this slot, already diluted by its
     // untinted share. This is what draws where the shader cannot finish the tint itself - no
@@ -174,6 +179,7 @@
         tintAlpha = climateTint.a;
     }
 #endif
+#endif
 
 #ifndef VH_NO_SEAM
     sectionLocal = vertexPositionIn;
@@ -219,6 +225,7 @@
 #endif
     dist = (radial - distStart) / (farViewDistance - distStart - 512.0);
 
+#ifndef VH_WATER_DEPTH
     // Distance into the section from each open side, as a 0..1 ramp over the outer
     // third. Vertex positions are section-local, so this is just the local x/z.
     float fadeWidth = max(8.0, sectionSize * 0.34);
@@ -237,6 +244,7 @@
     fogAmount = getFogLevel(worldPos, fogMinIn, fogDensityIn);
 #ifndef VH_PACKED
     rgbaFog = rgbaFogIn;
+#endif
 #endif
 
     vec4 camPos = viewMatrix * worldPos;

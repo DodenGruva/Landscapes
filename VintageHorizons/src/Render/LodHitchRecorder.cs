@@ -140,6 +140,13 @@ public static class LodHitchMarks
         return new Scope(recording, part, tally: false, timeGpu: timeGpu);
     }
 
+    /// <summary>
+    /// Fine-grained CPU-only sub-part emitted only while <see cref="LodFrameCapture"/> is
+    /// recording, avoiding per-frame engine profiler tree allocations during normal play.
+    /// </summary>
+    public static Scope EnterCapturePart(string between, string part) =>
+        LodFrameCapture.IsRecording ? EnterPart(between, part, timeGpu: false) : default;
+
     /// <summary>Opens a range, or returns an empty scope when not recording.</summary>
     public static Scope Enter(string vanillaBefore, string ours, bool timeGpu = true)
     {

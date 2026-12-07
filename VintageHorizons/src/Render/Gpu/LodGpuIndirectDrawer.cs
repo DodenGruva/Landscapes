@@ -115,15 +115,30 @@ internal readonly record struct LodGpuCullRequest(
 /// </summary>
 internal sealed class LodGpuIndirectDrawer : IDisposable
 {
+    const string HitchOpaqueBetween = "vh:lod opaque:other";
+    const string HitchOpaqueUpload = "vh:lod opaque:upload";
+    const string HitchOpaqueCull = "vh:lod opaque:cull";
+    const string HitchOpaquePass1 = "vh:lod opaque:pass1";
+    const string HitchOpaqueHzb = "vh:lod opaque:hzb";
+    const string HitchOpaquePass2 = "vh:lod opaque:pass2";
+
     readonly ILodGpuDrawBackend backend;
     readonly Action<string> warn;
+    readonly bool emitOpaqueSubParts;
     bool created;
 
-    public LodGpuIndirectDrawer(ILodGpuDrawBackend backend, Action<string> warn)
+    public LodGpuIndirectDrawer(
+        ILodGpuDrawBackend backend,
+        Action<string> warn,
+        bool emitOpaqueSubParts = false)
     {
         this.backend = backend;
         this.warn = warn;
+        this.emitOpaqueSubParts = emitOpaqueSubParts;
     }
+
+    LodHitchMarks.Scope EnterSubPart(string part) =>
+        emitOpaqueSubParts ? LodHitchMarks.EnterCapturePart(HitchOpaqueBetween, part) : default;
 
     /// <summary>Set once a failure has been reported; never cleared within a session.</summary>
     public bool Failed { get; private set; }
@@ -197,65 +212,78 @@ internal sealed class LodGpuIndirectDrawer : IDisposable
             created = true;
         }
 
-        if (!Try(() => backend.UploadFrame(builder.Commands, builder.Records),
-                "this frame's commands could not be uploaded"))
-            return false;
+        bool uploaded;
+        LodHitchMarks.Scope uploadPart = EnterSubPart(HitchOpaqueUpload);
+        try
+        {
+            uploaded = Try(() => backend.UploadFrame(builder.Commands, builder.Records),
+                "this frame's commands could not be uploaded");
+        }
+        finally { uploadPart.Leave(); }
+        if (!uploaded) return false;
 
         // Between the upload and the draw, and nowhere else. The commands the CPU approved
         // are on the card; the cull turns some of them off in place; the barrier inside
         // EndCull makes those writes visible to the multi-draw that follows. Every failure
         // here leaves the uploaded commands exactly as they were, which draws everything.
-        Culled = TryCull(builder, cull);
+        LodHitchMarks.Scope cullPart = EnterSubPart(HitchOpaqueCull);
+        try { Culled = TryCull(builder, cull); }
+        finally { cullPart.Leave(); }
 
-        if (!Try(backend.BeginDraw, "the indirect pass could not bind its state")) return false;
-
-        bool twoPass = beginDepthPrepass != null && endDepthPrepass != null;
+        LodHitchMarks.Scope drawPart = EnterSubPart(HitchOpaquePass1);
         int batches = 0;
         int commands = 0;
         try
         {
-            if (twoPass)
+            if (!Try(backend.BeginDraw, "the indirect pass could not bind its state")) return false;
+
+            bool twoPass = beginDepthPrepass != null && endDepthPrepass != null;
+            try
             {
-                beginDepthPrepass!();
-                int prepassBatches = 0;
+                if (twoPass)
+                {
+                    beginDepthPrepass!();
+                    int prepassBatches = 0;
+                    foreach (LodGpuDrawBatch batch in builder.Batches)
+                    {
+                        if (!Try(() => backend.DrawBatch(
+                                batch.VertexPage, batch.IndexPage, batch.FirstCommand, batch.CommandCount),
+                            "a depth pre-pass multi-draw was refused"))
+                            break;
+                        prepassBatches++;
+                    }
+                    if (prepassBatches != builder.Batches.Count) return false;
+                    endDepthPrepass!();
+                }
+
                 foreach (LodGpuDrawBatch batch in builder.Batches)
                 {
                     if (!Try(() => backend.DrawBatch(
                             batch.VertexPage, batch.IndexPage, batch.FirstCommand, batch.CommandCount),
-                        "a depth pre-pass multi-draw was refused"))
+                        "a multi-draw was refused"))
                         break;
-                    prepassBatches++;
+                    batches++;
+                    commands += batch.CommandCount;
                 }
-                if (prepassBatches != builder.Batches.Count) return false;
-                endDepthPrepass!();
             }
-
-            foreach (LodGpuDrawBatch batch in builder.Batches)
+            finally
             {
-                if (!Try(() => backend.DrawBatch(
-                        batch.VertexPage, batch.IndexPage, batch.FirstCommand, batch.CommandCount),
-                    "a multi-draw was refused"))
-                    break;
-                batches++;
-                commands += batch.CommandCount;
+                // Restoration runs whatever happened, and deliberately not through Try: a
+                // drawer that has just failed would skip it, and the engine's own renderer
+                // goes next and must find the bindings it left. A failure here is reported
+                // only if nothing has been reported yet.
+                try
+                {
+                    if (!backend.EndDraw())
+                        Fail("the indirect pass did not restore its state exactly");
+                }
+                catch (Exception e)
+                {
+                    Fail("the indirect pass did not restore its state exactly: " + e.Message);
+                }
             }
         }
-        finally
-        {
-            // Restoration runs whatever happened, and deliberately not through Try: a
-            // drawer that has just failed would skip it, and the engine's own renderer
-            // goes next and must find the bindings it left. A failure here is reported
-            // only if nothing has been reported yet.
-            try
-            {
-                if (!backend.EndDraw())
-                    Fail("the indirect pass did not restore its state exactly");
-            }
-            catch (Exception e)
-            {
-                Fail("the indirect pass did not restore its state exactly: " + e.Message);
-            }
-        }
+        finally { drawPart.Leave(); }
 
         // All or nothing. A pass that issued three batches of four has left a quarter of
         // the horizon undrawn, and the caller's only useful response is to draw the whole
@@ -312,31 +340,44 @@ internal sealed class LodGpuIndirectDrawer : IDisposable
             created = true;
         }
 
-        if (!Try(() => backend.UploadFrame(builder.Commands, builder.Records),
-                "this frame's commands could not be uploaded"))
-            return false;
-
-        Culled = TryCull(builder, cull);
-
-        if (!Try(backend.BeginDraw, "the indirect pass could not bind its state")) return false;
-
-        bool drewAll = false;
+        bool uploaded;
+        LodHitchMarks.Scope uploadPart = EnterSubPart(HitchOpaqueUpload);
         try
         {
-            drewAll = drawPass();
+            uploaded = Try(() => backend.UploadFrame(builder.Commands, builder.Records),
+                "this frame's commands could not be uploaded");
         }
-        finally
+        finally { uploadPart.Leave(); }
+        if (!uploaded) return false;
+
+        LodHitchMarks.Scope cullPart = EnterSubPart(HitchOpaqueCull);
+        try { Culled = TryCull(builder, cull); }
+        finally { cullPart.Leave(); }
+
+        bool drewAll = false;
+        LodHitchMarks.Scope drawPart = EnterSubPart(HitchOpaquePass1);
+        try
         {
+            if (!Try(backend.BeginDraw, "the indirect pass could not bind its state")) return false;
+
             try
             {
-                if (!backend.EndDraw())
-                    Fail("the indirect pass did not restore its state exactly");
+                drewAll = drawPass();
             }
-            catch (Exception e)
+            finally
             {
-                Fail("the indirect pass did not restore its state exactly: " + e.Message);
+                try
+                {
+                    if (!backend.EndDraw())
+                        Fail("the indirect pass did not restore its state exactly");
+                }
+                catch (Exception e)
+                {
+                    Fail("the indirect pass did not restore its state exactly: " + e.Message);
+                }
             }
         }
+        finally { drawPart.Leave(); }
 
         if (!drewAll || Failed) return false;
 
@@ -380,60 +421,86 @@ internal sealed class LodGpuIndirectDrawer : IDisposable
             created = true;
         }
 
-        if (!Try(() => backend.UploadFrame(builder.Commands, builder.Records),
-                "this frame's commands could not be uploaded"))
-            return false;
-
-        bool pass1Culled = TryTwoPassCull(twoPassBackend, builder, pass1Cull);
-
-        if (!Try(backend.BeginDraw, "the indirect pass 1 could not bind its state")) return false;
-        bool pass1Ok = false;
+        bool uploaded;
+        LodHitchMarks.Scope uploadPart = EnterSubPart(HitchOpaqueUpload);
         try
         {
-            pass1Ok = drawPass1();
+            uploaded = Try(() => backend.UploadFrame(builder.Commands, builder.Records),
+                "this frame's commands could not be uploaded");
         }
-        finally
+        finally { uploadPart.Leave(); }
+        if (!uploaded) return false;
+
+        bool pass1Culled;
+        LodHitchMarks.Scope pass1CullPart = EnterSubPart(HitchOpaqueCull);
+        try { pass1Culled = TryTwoPassCull(twoPassBackend, builder, pass1Cull); }
+        finally { pass1CullPart.Leave(); }
+
+        bool pass1Ok = false;
+        LodHitchMarks.Scope pass1Part = EnterSubPart(HitchOpaquePass1);
+        try
         {
+            if (!Try(backend.BeginDraw, "the indirect pass 1 could not bind its state")) return false;
             try
             {
-                if (!backend.EndDraw())
-                    Fail("the indirect pass 1 did not restore its state exactly");
-            }
-            catch (Exception e)
-            {
-                Fail("the indirect pass 1 did not restore its state exactly: " + e.Message);
-            }
-        }
-        if (!pass1Ok || Failed) return false;
-
-        // Build frame N's depth pyramid once from vanilla + Pass 1 terrain.
-        buildDepthPyramid();
-
-        int totalBatches = builder.Batches.Count;
-        if (pass1Culled)
-        {
-            LodGpuCullRequest pass2Cull = buildPass2Cull();
-            TryPass2Cull(twoPassBackend, builder, pass2Cull);
-
-            if (!Try(twoPassBackend.BeginDrawPass2, "the indirect pass 2 could not bind its state"))
-                return false;
-            bool pass2Ok = false;
-            try
-            {
-                pass2Ok = drawPass2();
+                pass1Ok = drawPass1();
             }
             finally
             {
                 try
                 {
                     if (!backend.EndDraw())
-                        Fail("the indirect pass 2 did not restore its state exactly");
+                        Fail("the indirect pass 1 did not restore its state exactly");
                 }
                 catch (Exception e)
                 {
-                    Fail("the indirect pass 2 did not restore its state exactly: " + e.Message);
+                    Fail("the indirect pass 1 did not restore its state exactly: " + e.Message);
                 }
             }
+        }
+        finally { pass1Part.Leave(); }
+        if (!pass1Ok || Failed) return false;
+
+        // Build frame N's depth pyramid once from vanilla + Pass 1 terrain.
+        LodHitchMarks.Scope hzbPart = EnterSubPart(HitchOpaqueHzb);
+        try { buildDepthPyramid(); }
+        finally { hzbPart.Leave(); }
+
+        int totalBatches = builder.Batches.Count;
+        if (pass1Culled)
+        {
+            LodHitchMarks.Scope pass2CullPart = EnterSubPart(HitchOpaqueCull);
+            try
+            {
+                LodGpuCullRequest pass2Cull = buildPass2Cull();
+                TryPass2Cull(twoPassBackend, builder, pass2Cull);
+            }
+            finally { pass2CullPart.Leave(); }
+
+            bool pass2Ok = false;
+            LodHitchMarks.Scope pass2Part = EnterSubPart(HitchOpaquePass2);
+            try
+            {
+                if (!Try(twoPassBackend.BeginDrawPass2, "the indirect pass 2 could not bind its state"))
+                    return false;
+                try
+                {
+                    pass2Ok = drawPass2();
+                }
+                finally
+                {
+                    try
+                    {
+                        if (!backend.EndDraw())
+                            Fail("the indirect pass 2 did not restore its state exactly");
+                    }
+                    catch (Exception e)
+                    {
+                        Fail("the indirect pass 2 did not restore its state exactly: " + e.Message);
+                    }
+                }
+            }
+            finally { pass2Part.Leave(); }
             if (!pass2Ok || Failed) return false;
             totalBatches += builder.Batches.Count;
             Culled = true;
