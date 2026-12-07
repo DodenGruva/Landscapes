@@ -220,14 +220,39 @@ public partial class LodTerrainRenderer
         return t * t * (3f - 2f * t);
     }
 
-    void BindVanillaWorldShadows(ShaderProgramBase program)
+    static void ClearVanillaWorldEnableUniforms(ShaderProgramBase program)
     {
-        // Fail-open up front: clear enable flags before any fallible bind work (including sampler
-        // unit writes) so an exception that drops this program from the active set can never leave
-        // sticky uniforms from an earlier frame behind.
         SetUniform(program, "vhVanillaShadowsOn", 0);
         SetUniform(program, "vhSteadyWeatherOn", 0);
         SetUniform(program, "vhVanillaLiveCascades", 0);
+        SetUniform(program, "vhGroundFlashCount", 0);
+    }
+
+    internal static void BindVanillaWorldWithRollback<TState>(
+        TState state,
+        Action<TState> clearEnables,
+        Action<TState> bindShadows,
+        Action<TState> bindLightning)
+    {
+        try
+        {
+            bindShadows(state);
+            bindLightning(state);
+        }
+        catch
+        {
+            try { clearEnables(state); }
+            catch { }
+            throw;
+        }
+    }
+
+    void BindVanillaWorldShadows(ShaderProgramBase program)
+    {
+        // Fail-open up front and on any exception: clear every enable flag before fallible bind
+        // work (and roll all of them back if either shadow or lightning binding throws) so dropping
+        // this program from the active set can never leave sticky uniforms from an earlier bind.
+        ClearVanillaWorldEnableUniforms(program);
 
         // Always assign dedicated sampler units so our sampler2D uniforms never default to unit 0
         // and collide with sampler2DShadow (shadowMapFar) even when disabled.
@@ -238,9 +263,18 @@ public partial class LodTerrainRenderer
         AssignSamplerUnit(program, "vhLodShadowMap");
         AssignSamplerUnit(program, "vhHorizonShadowMap");
 
-        // Distant lightning's ground glow on vanilla terrain (dev.90), whatever the shadows do.
-        ApplyGroundLightning(program, vanilla: true);
+        // Bind shadows first (may return early at night or when shadows are off), then bind
+        // distant lightning's ground glow LAST so bolt shadows can never be overwritten by a
+        // daytime fallbackTex bind, rolling back all enable flags if either stage throws.
+        BindVanillaWorldWithRollback(
+            (Self: this, Program: program),
+            static s => ClearVanillaWorldEnableUniforms(s.Program),
+            static s => s.Self.BindVanillaShadowUniforms(s.Program),
+            static s => s.Self.ApplyGroundLightning(s.Program, vanilla: true));
+    }
 
+    void BindVanillaShadowUniforms(ShaderProgramBase program)
+    {
         if (!VanillaTerrainShadowsEnabled)
         {
             vanillaShadowOffReason = "switched off";

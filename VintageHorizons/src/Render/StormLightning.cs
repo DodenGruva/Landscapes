@@ -479,6 +479,50 @@ internal static class StormLightning
         return Math.Clamp(glow * 0.12f * Math.Max(0f, dial), 0f, 0.35f) * dark;
     }
 
+    /// <summary>
+    /// Quantized vertex-alpha endpoints for the client's sunlight ramp: level 0 (deep cave / closed
+    /// interior) and open sky (<paramref name="sunBrightness"/>). Uses the exact byte quantization
+    /// that <c>ColorUtil.LightUtil</c> writes into terrain vertices; returns <c>(0, 0)</c> when the
+    /// ramp is absent or unusable so shaders fail open cleanly.
+    /// </summary>
+    internal static (float Floor, float Open) SkyLightRange(float[]? levels, int sunBrightness)
+    {
+        if (levels == null || levels.Length == 0 || sunBrightness <= 0) return (0f, 0f);
+        int openIndex = Math.Clamp(sunBrightness, 0, levels.Length - 1);
+        float floor = LodTerrainRenderer.VertexLightByte(levels[0]);
+        float open = LodTerrainRenderer.VertexLightByte(levels[openIndex]);
+        return open - floor > 0.001f ? (floor, open) : (0f, 0f);
+    }
+
+    /// <summary>
+    /// Player sky-exposure factor for lightning's global scene/fog lift, squaring normalized
+    /// <c>OnlySunLight / SunBrightness</c>: 0 in deep caves (<c>sunLightLevel == 0</c>), ~0.002 at
+    /// level 1, ~0.052 at level 5, and 1 under open sky.
+    /// </summary>
+    internal static float PlayerSkyExposure(int sunLightLevel, int sunBrightness)
+    {
+        if (sunBrightness <= 0) return 1f;
+        float t = Math.Clamp(sunLightLevel / (float)sunBrightness, 0f, 1f);
+        return t * t;
+    }
+
+    /// <summary>
+    /// Smooths player sky exposure over ~0.5 s when emerging from a cave so sky glow does not pop,
+    /// while dropping to 0 immediately when a loaded sample reports zero sunlight so flashes never
+    /// follow the player around a dark bend.
+    /// </summary>
+    internal static float SmoothPlayerSkyExposure(float current, float target, float dtSeconds)
+    {
+        float clampedTarget = Math.Clamp(target, 0f, 1f);
+        if (clampedTarget <= 0f) return 0f;
+        if (current < 0f || !float.IsFinite(current)) return clampedTarget;
+        float dt = Math.Clamp(float.IsFinite(dtSeconds) ? dtSeconds : 0f, 0f, 0.25f);
+        if (dt <= 0f) return Math.Clamp(current, 0f, 1f);
+        const float timeConstantSeconds = 0.5f;
+        float alpha = 1f - MathF.Exp(-dt / timeConstantSeconds);
+        return Math.Clamp(current + (clampedTarget - current) * alpha, 0f, 1f);
+    }
+
     /// <summary>A unit hash of a stroke for its thunder's pitch.</summary>
     internal static double ThunderUnit(in Stroke stroke) => Unit(stroke.Seed, 120);
 

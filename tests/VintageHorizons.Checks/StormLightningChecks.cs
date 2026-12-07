@@ -29,6 +29,112 @@ public static class StormLightningChecks
         Dev88(c);
         Dev89(c);
         Dev91(c);
+        CaveLightningGate(c);
+    }
+
+    static void CaveLightningGate(Check c)
+    {
+        // Client quantized ramp (world packet rounds to 64ths, LightUtil packs to bytes):
+        // level 0 = 1/64 -> 3/255, level 1 = 11/64 -> 43/255, open (22) = 51/64 -> 203/255.
+        float[] clientRamp = new float[32];
+        clientRamp[0] = 1f / 64f;
+        clientRamp[1] = 11f / 64f;
+        clientRamp[22] = 51f / 64f;
+        var (floor, open) = StormLightning.SkyLightRange(clientRamp, 22);
+        c.Near(3f / 255f, floor, 1e-6, "sky light floor uses exact quantized level 0 byte");
+        c.Near(203f / 255f, open, 1e-6, "sky light open uses exact quantized open-sky byte");
+        c.True(StormLightning.SkyLightRange(null, 22) == (0f, 0f), "missing light table fails open (0, 0)");
+        c.True(StormLightning.SkyLightRange([], 22) == (0f, 0f), "empty light table fails open (0, 0)");
+        c.True(StormLightning.SkyLightRange([0.5f, 0.5f], 1) == (0f, 0f), "flat light table fails open (0, 0)");
+        var (nFloor, nOpen) = StormLightning.SkyLightRange([0.05f, 0.10f], 1);
+        c.True(nOpen > nFloor && nFloor > 0f, "narrow custom ramp preserves its real step without floor offset");
+
+        // Player eye-level sky exposure follows the same squared curve.
+        c.Eq(0f, StormLightning.PlayerSkyExposure(0, 22), "deep cave (sun 0) gets zero scene/fog glow");
+        c.Near((1f / 22f) * (1f / 22f), StormLightning.PlayerSkyExposure(1, 22), 1e-6, "level 1 fades gently");
+        c.Near((5f / 22f) * (5f / 22f), StormLightning.PlayerSkyExposure(5, 22), 1e-6, "level 5 fades with squared curve");
+        c.Eq(1f, StormLightning.PlayerSkyExposure(22, 22), "open sky keeps full glow");
+        c.Eq(1f, StormLightning.PlayerSkyExposure(0, 0), "invalid sunBrightness fails open");
+
+        // Exposure smoother drops to 0 immediately on loaded cave darkness and eases smoothly when emerging.
+        c.Eq(0f, StormLightning.SmoothPlayerSkyExposure(1f, 0f, 0.016f), "loaded zero sunlight cuts sky glow immediately");
+        c.Eq(0.5f, StormLightning.SmoothPlayerSkyExposure(-1f, 0.5f, 0.016f), "first valid sample snaps without lag");
+        float stepped = StormLightning.SmoothPlayerSkyExposure(0f, 1f, 0.1f);
+        c.True(stepped > 0.1f && stepped < 0.3f, "emerging from cave eases smoothly over ~0.5 s");
+        float clampedDt = StormLightning.SmoothPlayerSkyExposure(0f, 1f, 10f);
+        c.True(clampedDt < 0.5f, "large frame gap dt is clamped so exposure never jumps");
+
+        // Vanilla shader patcher: derivative-safe flow, sky gate, hue-preserving albedo cap, and textureLod.
+        string patcher = VintageHorizonsPatcherText();
+        int faceAt = patcher.IndexOf("dFdx(vhWorldPos)", StringComparison.Ordinal);
+        int earlyAt = patcher.IndexOf("if (vhSkyExposure <= 0.0) return vec3(0.0);", StringComparison.Ordinal);
+        c.True(faceAt > 0 && earlyAt > faceAt, "screen-space derivatives run before any per-pixel sky early return");
+        c.True(patcher.Contains("uniform float vhGroundFlashSkyFloor;", StringComparison.Ordinal)
+                && patcher.Contains("uniform float vhGroundFlashSkyOpen;", StringComparison.Ordinal),
+            "vanilla ground flash declares client sky-ramp uniforms");
+        c.True(patcher.Contains("float vhPeak = max(vhAlbedo.r, max(vhAlbedo.g, vhAlbedo.b));", StringComparison.Ordinal)
+                && patcher.Contains("if (vhPeak > 1.0) vhAlbedo /= vhPeak;", StringComparison.Ordinal),
+            "albedo recovery caps peak at 1.0 preserving hue to prevent 30x torch blowout");
+        c.True(patcher.Contains("textureLod(vhShadowHeights, (vhAt + vhShadowWrap) / vhShadowSpan, 0.0).r", StringComparison.Ordinal),
+            "bolt hill shadow inside sky-gated branch uses explicit textureLod");
+
+        // Renderer binding safety: fail-open count clear, shadow bind runs before lightning, live vhCameraY,
+        // and frozen-clock (/time stop) cave exposure refresh.
+        string lightning = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
+            "LodTerrainRenderer.Lightning.cs"));
+        string vanillaShadows = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
+            "LodTerrainRenderer.VanillaShadows.cs"));
+        int clearFn = vanillaShadows.IndexOf("void ClearVanillaWorldEnableUniforms(", StringComparison.Ordinal);
+        int bindEntry = vanillaShadows.IndexOf("void BindVanillaWorldShadows(", StringComparison.Ordinal);
+        int rollbackCall = vanillaShadows.IndexOf("BindVanillaWorldWithRollback(", bindEntry > 0 ? bindEntry : 0, StringComparison.Ordinal);
+        int bindShadowsCall = vanillaShadows.IndexOf("BindVanillaShadowUniforms(s.Program)", rollbackCall > 0 ? rollbackCall : 0, StringComparison.Ordinal);
+        int applyFlashCall = vanillaShadows.IndexOf("ApplyGroundLightning(s.Program, vanilla: true)", bindShadowsCall > 0 ? bindShadowsCall : 0, StringComparison.Ordinal);
+        c.True(clearFn > 0 && bindEntry > clearFn && rollbackCall > bindEntry && bindShadowsCall > rollbackCall && applyFlashCall > bindShadowsCall,
+            "BindVanillaWorldShadows clears all enable flags, binds shadows before ground lightning, and rolls back on failure");
+
+        // Runtime rollback check: a forced failure in either shadow binding or lightning binding
+        // clears every enable flag before rethrowing.
+        var state = new int[] { 0, 0, 0, 0 }; // [shadowOn, steadyOn, liveCascades, flashCount]
+        bool threw = false;
+        try
+        {
+            LodTerrainRenderer.BindVanillaWorldWithRollback(
+                state,
+                static s => { s[0] = 0; s[1] = 0; s[2] = 0; s[3] = 0; },
+                static s => { s[0] = 1; s[1] = 1; s[2] = 2; },
+                static s => { s[3] = 2; throw new InvalidOperationException("injected lightning bind failure"); });
+        }
+        catch (InvalidOperationException) { threw = true; }
+        c.True(threw && state[0] == 0 && state[1] == 0 && state[2] == 0 && state[3] == 0,
+            "forced lightning-bind failure after successful shadow bind rolls back all shadow and flash enable flags");
+
+        threw = false;
+        bool lightningRan = false;
+        try
+        {
+            LodTerrainRenderer.BindVanillaWorldWithRollback(
+                state,
+                static s => { s[0] = 0; s[1] = 0; s[2] = 0; s[3] = 0; },
+                static s => { s[0] = 1; throw new InvalidOperationException("injected shadow bind failure"); },
+                s => { lightningRan = true; s[3] = 2; });
+        }
+        catch (InvalidOperationException) { threw = true; }
+        c.True(threw && !lightningRan && state[0] == 0 && state[3] == 0,
+            "forced shadow-bind failure rolls back enable flags and skips lightning");
+        int applyGround = lightning.IndexOf("void ApplyGroundLightning(", StringComparison.Ordinal);
+        int zeroCount = lightning.IndexOf("GL.Uniform1(at.Count, 0);", applyGround > 0 ? applyGround : 0, StringComparison.Ordinal);
+        int camYBind = lightning.IndexOf("SetUniform(native, \"vhCameraY\", (float)camPos.Y);", applyGround > 0 ? applyGround : 0, StringComparison.Ordinal);
+        int shadowCheck = lightning.IndexOf("if (shadows)", camYBind > 0 ? camYBind : 0, StringComparison.Ordinal);
+        int finalCount = lightning.IndexOf("GL.Uniform1(at.Count, count);", shadowCheck > 0 ? shadowCheck : 0, StringComparison.Ordinal);
+        c.True(applyGround > 0 && zeroCount > applyGround && camYBind > zeroCount && shadowCheck > camYBind && finalCount > shadowCheck,
+            "vhCameraY binds for all active vanilla flashes (including cloud-only) and vhGroundFlashCount enables last");
+        c.True(lightning.Contains("if (playerSkyExposureFrame != frameCounter)", StringComparison.Ordinal)
+                && lightning.Contains("SetSkyGlow(lightningCachedSkyGlowWeight, cachedExposure);", StringComparison.Ordinal),
+            "frozen clock (/time stop) still refreshes player cave exposure once per render frame");
+        c.True(lightning.Contains("skyGlowModifier.SceneBrightness.Weight = localWeight;", StringComparison.Ordinal)
+                && lightning.Contains("skyGlowModifier.FogBrightness.Weight = localWeight;", StringComparison.Ordinal)
+                && lightning.Contains("skyGlowModifier.CloudBrightness.Weight = Math.Min(1f, weight * 1.3f);", StringComparison.Ordinal),
+            "SetSkyGlow scales scene and fog glow by player sky exposure while keeping cloud glow visible through openings");
     }
 
     static void Dev91(Check c)
@@ -62,7 +168,7 @@ public static class StormLightningChecks
         }
         string renderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
             "LodTerrainRenderer.VanillaShadows.cs"));
-        c.True(renderer.Contains("ApplyGroundLightning(program, vanilla: true);", StringComparison.Ordinal)
+        c.True(renderer.Contains("ApplyGroundLightning(s.Program, vanilla: true)", StringComparison.Ordinal)
                 && renderer.Contains("terrainOn || vanillaBoltShadows ? shadowHeights.TextureId : fallbackTex", StringComparison.Ordinal),
             "vanilla terrain gets the land height map for a bolt at night too, and keeps it by day");
     }
@@ -258,7 +364,7 @@ public static class StormLightningChecks
             "the Lightning page's nine dials end above the version line");
         string renderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
             "LodTerrainRenderer.VanillaShadows.cs"));
-        c.True(renderer.Contains("ApplyGroundLightning(program, vanilla: true);", StringComparison.Ordinal),
+        c.True(renderer.Contains("ApplyGroundLightning(s.Program, vanilla: true)", StringComparison.Ordinal),
             "vanilla terrain gets the glow's spots with its other frame values, whatever its shadows do");
         c.True((d with { GroundGlowArea = 20f }).Normalize().GroundGlowArea == 10f
                 && (d with { GroundGlowArea = 9f }).Normalize().GroundGlowArea == 9f && d.LightningLook.GroundArea == 3f,

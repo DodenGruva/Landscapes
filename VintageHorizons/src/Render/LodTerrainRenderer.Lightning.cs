@@ -57,6 +57,11 @@ public partial class LodTerrainRenderer
     void UnregisterCloudLightning()
     {
         RemoveSkyGlow();
+        playerSkyExposure = -1f;
+        playerSkyExposureTicks = 0;
+        playerSkyExposureFrame = -1;
+        playerSkyExposureEpoch = -1;
+        lightningCachedSkyGlowWeight = 0f;
         cloudLightning?.Dispose();
         cloudLightning = null;
         lightningStorms.Clear();
@@ -192,6 +197,7 @@ public partial class LodTerrainRenderer
         if (!look.On)
         {
             lightningLitNow = lightningBoltCount = 0;
+            lightningCachedSkyGlowWeight = 0f;
             thunderQueue.Clear();
             SetSkyGlow(0f);
             lightningOffReason = "";
@@ -201,6 +207,7 @@ public partial class LodTerrainRenderer
         if (player == null || capi.IsGamePaused)
         {
             lightningLitNow = lightningBoltCount = 0;
+            lightningCachedSkyGlowWeight = 0f;
             SetSkyGlow(0f);
             lightningOffReason = "paused";
             return 0;
@@ -208,8 +215,18 @@ public partial class LodTerrainRenderer
         var calendar = capi.World!.Calendar;
         double now = StormLightning.ClockSeconds(calendar.TotalHours, calendar.SpeedOfTime, calendar.CalendarSpeedMul);
         // Terrain, clouds and bolts each ask once a frame; the clock stands still within one (dev.85).
+        // Still refresh player sky exposure once per render frame even on a clock-cache hit (e.g.
+        // under /time stop) so walking into a dark cave clears any active scene/fog glow immediately.
         if (now == lightningUpdatedAt && look == lightningUpdatedLook && lightningTests.Count == lightningUpdatedTests)
+        {
+            if (playerSkyExposureFrame != frameCounter)
+            {
+                float cachedExposure = UpdatePlayerSkyExposure(player);
+                SetSkyGlow(lightningCachedSkyGlowWeight, cachedExposure);
+            }
             return lightningLitNow;
+        }
+        float skyExposure = UpdatePlayerSkyExposure(player);
         lightningUpdatedAt = now;
         lightningUpdatedLook = look;
         lightningLitNow = lightningBoltCount = 0;
@@ -228,7 +245,8 @@ public partial class LodTerrainRenderer
             lightningOffReason = FarClouds.Enabled ? "working out where it rains" : "Far Clouds is off";
             if (lightningTests.Count == 0)
             {
-                SetSkyGlow(0f);
+                lightningCachedSkyGlowWeight = 0f;
+                SetSkyGlow(0f, skyExposure);
                 return 0;
             }
         }
@@ -260,7 +278,8 @@ public partial class LodTerrainRenderer
                 player.Pos.X, player.Pos.Z)
             : 0f;
         // The flashes' light already carries Flash brightness and the daylight fade.
-        SetSkyGlow(StormLightning.SkyGlowWeight(glow, look.SkyGlow, calendar.DayLightStrength));
+        lightningCachedSkyGlowWeight = StormLightning.SkyGlowWeight(glow, look.SkyGlow, calendar.DayLightStrength);
+        SetSkyGlow(lightningCachedSkyGlowWeight, skyExposure);
         return count;
     }
 
@@ -360,8 +379,75 @@ public partial class LodTerrainRenderer
     AmbientModifier? skyGlowModifier;
     long skyGlowOrderMs = long.MinValue;
     float skyGlowWeight;
+    float lightningCachedSkyGlowWeight;
+    float playerSkyExposure = -1f;
+    long playerSkyExposureTicks;
+    long playerSkyExposureFrame = -1;
+    long playerSkyExposureEpoch = -1;
+    readonly Vintagestory.API.MathTools.BlockPos lightningEyePos = new(0);
 
-    void SetSkyGlow(float weight)
+    /// <summary>
+    /// Samples loaded <see cref="EnumLightLevelType.OnlySunLight"/> at the player's actual eye
+    /// position (with the block below as fallback, dimension-aware), smoothed independently of flash
+    /// pulses. Holds the last valid exposure in this world while chunks are unloaded (starting at 0
+    /// until the first loaded sample) and drops immediately to 0 in dark caves.
+    /// </summary>
+    float UpdatePlayerSkyExposure(Vintagestory.API.Common.EntityPlayer player)
+    {
+        long epoch = currentWorldEpoch();
+        if (epoch != playerSkyExposureEpoch)
+        {
+            playerSkyExposureEpoch = epoch;
+            playerSkyExposure = -1f;
+            playerSkyExposureTicks = 0;
+            playerSkyExposureFrame = -1;
+        }
+        if (playerSkyExposureFrame == frameCounter && playerSkyExposure >= 0f)
+            return playerSkyExposure;
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        float dtSeconds = playerSkyExposureTicks == 0
+            ? 0f
+            : Math.Max(0f, (float)((nowTicks - playerSkyExposureTicks) / (double)System.Diagnostics.Stopwatch.Frequency));
+        playerSkyExposureTicks = nowTicks;
+        playerSkyExposureFrame = frameCounter;
+
+        var blocks = capi.World?.BlockAccessor;
+        if (blocks == null) return playerSkyExposure >= 0f ? playerSkyExposure : 0f;
+
+        double eyeX = player.Pos.X + (player.LocalEyePos?.X ?? 0.0);
+        double eyeY = player.Pos.Y + (player.LocalEyePos?.Y ?? 0.0);
+        double eyeZ = player.Pos.Z + (player.LocalEyePos?.Z ?? 0.0);
+        int bx = (int)Math.Floor(eyeX);
+        int by = (int)Math.Floor(eyeY);
+        int bz = (int)Math.Floor(eyeZ);
+        int dim = player.Pos.Dimension;
+
+        int maxSun = -1;
+        if (by >= blocks.MapSizeY)
+        {
+            playerSkyExposure = StormLightning.SmoothPlayerSkyExposure(playerSkyExposure, 1f, dtSeconds);
+            return playerSkyExposure;
+        }
+        for (int dy = 0; dy >= -1; dy--)
+        {
+            int sy = by + dy;
+            if (sy < 0 || sy >= blocks.MapSizeY) continue;
+            lightningEyePos.Set(bx, sy, bz);
+            lightningEyePos.dimension = dim;
+            if (blocks.GetChunkAtBlockPos(lightningEyePos) == null) continue;
+            int sun = blocks.GetLightLevel(lightningEyePos, EnumLightLevelType.OnlySunLight);
+            if (sun > maxSun) maxSun = sun;
+        }
+
+        if (maxSun < 0)
+            return playerSkyExposure >= 0f ? playerSkyExposure : 0f;
+
+        float target = StormLightning.PlayerSkyExposure(maxSun, capi.World!.SunBrightness);
+        playerSkyExposure = StormLightning.SmoothPlayerSkyExposure(playerSkyExposure, target, dtSeconds);
+        return playerSkyExposure;
+    }
+
+    void SetSkyGlow(float weight, float skyExposure = 1f)
     {
         skyGlowWeight = weight;
         if (skyGlowModifier == null)
@@ -389,8 +475,9 @@ public partial class LodTerrainRenderer
             modifiers[SkyGlowModifierName] = skyGlowModifier;
             skyGlowOrderMs = nowMs;
         }
-        skyGlowModifier.SceneBrightness.Weight = weight;
-        skyGlowModifier.FogBrightness.Weight = weight;
+        float localWeight = weight * Math.Clamp(skyExposure, 0f, 1f);
+        skyGlowModifier.SceneBrightness.Weight = localWeight;
+        skyGlowModifier.FogBrightness.Weight = localWeight;
         skyGlowModifier.CloudBrightness.Weight = Math.Min(1f, weight * 1.3f);
     }
 
@@ -437,6 +524,8 @@ public partial class LodTerrainRenderer
         internal readonly int Flashes = OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashes");
         internal readonly int Colour = OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashColour");
         internal readonly int PerLight = OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashPerLight");
+        internal readonly int SkyFloor = OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashSkyFloor");
+        internal readonly int SkyOpen = OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashSkyOpen");
         internal readonly int Source = OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhGroundFlashSource");
         internal readonly int Shadows = OpenTK.Graphics.OpenGL4.GL.GetUniformLocation(id, "vhFlashShadows");
     }
@@ -490,10 +579,20 @@ public partial class LodTerrainRenderer
                 allBolts.AsSpan(0, bolts), Math.Clamp(lightningLook.GroundGlow, 0f, 6f), boltScale,
                 groundFlashSpots, lightningLook.GroundArea, lightningLook.BoltArea);
         }
-        OpenTK.Graphics.OpenGL4.GL.Uniform1(at.Count, count);
+        OpenTK.Graphics.OpenGL4.GL.Uniform1(at.Count, 0);
+        if (vanilla) vanillaBoltShadows = false;
         if (count == 0) return;
-        // Vanilla terrain only (dev.90): the inverse of distant terrain's light at the seam.
+        // Vanilla terrain only (dev.90): the inverse of distant terrain's light at the seam,
+        // and the client's quantized sunlight ramp endpoints so dark caves and interiors never flash.
         if (at.PerLight >= 0) OpenTK.Graphics.OpenGL4.GL.Uniform1(at.PerLight, GroundFlashPerLight());
+        if (at.SkyFloor >= 0 || at.SkyOpen >= 0)
+        {
+            var world = capi.World;
+            (float skyFloor, float skyOpen) = StormLightning.SkyLightRange(
+                world?.SunLightLevels, world?.SunBrightness ?? 0);
+            if (at.SkyFloor >= 0) OpenTK.Graphics.OpenGL4.GL.Uniform1(at.SkyFloor, skyFloor);
+            if (at.SkyOpen >= 0) OpenTK.Graphics.OpenGL4.GL.Uniform1(at.SkyOpen, skyOpen);
+        }
         for (int i = 0; i < count; i++)
         {
             var spot = groundFlashSpots[i];
@@ -521,18 +620,27 @@ public partial class LodTerrainRenderer
         if (at.Source >= 0) OpenTK.Graphics.OpenGL4.GL.Uniform2(at.Source, count, groundFlashSourceUniforms);
         bool shadows = anyBolt && TerrainShadowsDrawable;
         if (at.Shadows >= 0) OpenTK.Graphics.OpenGL4.GL.Uniform1(at.Shadows, shadows ? 1 : 0);
-        if (vanilla) vanillaBoltShadows = shadows;
-        if (!shadows || !vanilla) return;
-        // The vanilla shaders get the land height map only while sun shadows draw, never at night;
-        // a bolt's shadows need it whenever one is lit.
-        LodShadowHeightField.Shape coarse = LodShadowHeightField.Coarse;
-        SetUniform(native, "vhCameraY", (float)camPos.Y);
-        SetUniform(native, "vhShadowWrap", (float)RainWrap(camPos.X, coarse.SpanBlocks), (float)RainWrap(camPos.Z, coarse.SpanBlocks));
-        SetUniform(native, "vhShadowSpan", (float)coarse.SpanBlocks);
-        SetUniform(native, "vhShadowReach", coarse.ReachBlocks);
-        int active = OpenTK.Graphics.OpenGL4.GL.GetInteger(OpenTK.Graphics.OpenGL4.GetPName.ActiveTexture);
-        BindSampler2D(native, "vhShadowHeights", shadowHeights.TextureId);
-        OpenTK.Graphics.OpenGL4.GL.ActiveTexture((OpenTK.Graphics.OpenGL4.TextureUnit)active);
+        if (vanilla)
+        {
+            vanillaBoltShadows = shadows;
+            // Always bind vhCameraY for active vanilla flashes (including cloud-only flashes at night
+            // when daytime shadow binding returned early) so vhToLight.y uses the live camera height.
+            SetUniform(native, "vhCameraY", (float)camPos.Y);
+            if (shadows)
+            {
+                // The vanilla shaders get the land height map only while sun shadows draw, never at night;
+                // a bolt's shadows need it whenever one is lit.
+                LodShadowHeightField.Shape coarse = LodShadowHeightField.Coarse;
+                SetUniform(native, "vhShadowWrap", (float)RainWrap(camPos.X, coarse.SpanBlocks), (float)RainWrap(camPos.Z, coarse.SpanBlocks));
+                SetUniform(native, "vhShadowSpan", (float)coarse.SpanBlocks);
+                SetUniform(native, "vhShadowReach", coarse.ReachBlocks);
+                int active = OpenTK.Graphics.OpenGL4.GL.GetInteger(OpenTK.Graphics.OpenGL4.GetPName.ActiveTexture);
+                BindSampler2D(native, "vhShadowHeights", shadowHeights.TextureId);
+                OpenTK.Graphics.OpenGL4.GL.ActiveTexture((OpenTK.Graphics.OpenGL4.TextureUnit)active);
+            }
+        }
+        // Enable ground flashes only after every flash uniform, sky ramp, camera height and sampler bound cleanly.
+        OpenTK.Graphics.OpenGL4.GL.Uniform1(at.Count, count);
     }
 
     // Why strokes were dropped, for the log (dev.83): the owner saw the game's bolts but no flash.

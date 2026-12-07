@@ -670,6 +670,130 @@ void main() {
         sq0_prog, (0., 0., 0.), live_cascades=0,
         steady=1, direct=0.5, small=0.0, map3d=0, horizon_ready=1, horizon_full_ceil=80.0)
     check("SQ0 path stays lit when unoccluded", b, 1.000)
+
+    # 4. Functional pixel fixtures exercising vhGroundFlash (cave sky gate, hue-preserving albedo cap,
+    #    live vhCameraY facing on cloud-only flashes, and bolt hill occlusion via textureLod).
+    flash_vert = """#version 330 core
+uniform vec3 cornerA;
+uniform vec3 cornerB;
+uniform vec3 cornerC;
+uniform float testSkyLight;
+out vec3 vhWorldPos;
+out float vhSkyLight;
+void main() {
+    vec2 c = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    gl_Position = vec4(c * 2.0 - 1.0, 0.0, 1.0);
+    vhWorldPos = cornerA + (cornerB - cornerA) * c.x * 0.5 + (cornerC - cornerA) * c.y * 0.5;
+    vhSkyLight = testSkyLight;
+}
+"""
+    flash_frag = (
+        "#version 330 core\n#define SHADOWQUALITY 2\n"
+        + FRAG_HELPERS
+        + """
+uniform vec3 testLit;
+layout(location = 0) out vec4 outColor;
+void main() {
+    vec3 glow = vhGroundFlashCount > 0 ? vhGroundFlash(testLit) : vec3(0.0);
+    outColor = vec4(glow, 1.0);
+}
+"""
+    )
+    flash_prog = gl.program(flash_vert, flash_frag)
+
+    def eval_flash(
+        sky,
+        lit=(0.02, 0.02, 0.02),
+        per_light=30.0,
+        sky_floor=3.0 / 255.0,
+        sky_open=203.0 / 255.0,
+        camera_y=100.0,
+        flash_pos=(0.0, 100.0, 400.0, 1.0),
+        source=(200.0, 0.0),
+        shadows=0,
+        hill_y=0.0,
+        corners=((-2.0, -10.0, 100.0), (2.0, -10.0, 100.0), (-2.0, -10.0, 96.0)),
+    ):
+        gl.fn("UseProgram", None, C.c_uint)(flash_prog)
+        for k, v in {
+            "cornerA": corners[0],
+            "cornerB": corners[1],
+            "cornerC": corners[2],
+            "testSkyLight": sky,
+            "testLit": lit,
+            "vhCameraY": camera_y,
+            "vhGroundFlashColour": (1.0, 1.0, 1.0),
+            "vhGroundFlashPerLight": per_light,
+            "vhGroundFlashSkyFloor": sky_floor,
+            "vhGroundFlashSkyOpen": sky_open,
+            "vhGroundFlashes": flash_pos,
+            "vhGroundFlashSource": source,
+            "vhShadowWrap": (4096.0, 4096.0),
+            "vhShadowSpan": 8192.0,
+            "vhShadowReach": 4096.0,
+        }.items():
+            gl.uniform(flash_prog, k, v)
+        gl.uniform(flash_prog, "vhGroundFlashCount", 1, integer=True)
+        gl.uniform(flash_prog, "vhFlashShadows", shadows, integer=True)
+        data = [hill_y / 4096.0] * 256
+        out = gl.render_target(flash_prog, 4, 4, [("vhShadowHeights", 64, 1, data)])[2]
+        return out[0], out[1], out[2]
+
+    # Base quantized client ramp: level 0 = 3/255, level 1 = 43/255, level 5 = 71/255, open = 203/255.
+    r0, g0, b0 = eval_flash(sky=3.0 / 255.0, lit=(0.9, 0.7, 0.4), per_light=30.0)
+    check("cave level 0 + bright torch stays strictly dark (R)", r0, 0.0)
+    check("cave level 0 + bright torch stays strictly dark (B)", b0, 0.0)
+
+    r_dark, _, _ = eval_flash(sky=3.0 / 255.0, lit=(0.02, 0.02, 0.02), per_light=30.0)
+    check("cave level 0 pitch black stays strictly dark", r_dark, 0.0)
+
+    # Open sky unlit night ground: lit * 30 = (0.6, 0.6, 0.6) <= 1.0 -> exact albedo recovery.
+    r_open, g_open, b_open = eval_flash(sky=203.0 / 255.0, lit=(0.02, 0.02, 0.02), per_light=30.0)
+    assert r_open > 0.5, f"open sky unlit ground should light strongly, got {r_open}"
+    check("open sky unlit ground stays neutral", r_open - b_open, 0.0)
+
+    # Cave mouth level 1 with bright torch: capped albedo <= 1.0 and attenuated by (40/200)^2 = 0.04.
+    r_l1, g_l1, b_l1 = eval_flash(sky=43.0 / 255.0, lit=(0.9, 0.6, 0.3), per_light=30.0)
+    r_open_torch, g_open_torch, b_open_torch = eval_flash(sky=203.0 / 255.0, lit=(0.9, 0.6, 0.3), per_light=30.0)
+    check("cave level 1 + torch is 4% of open-sky capped flash", r_l1 / r_open_torch, 0.04)
+    check("outdoor torch flash caps peak at white without 24x blowout", r_open_torch / r_open, 1.0 / 0.6)
+    check("hue-preserving cap keeps torch R:G ratio", g_open_torch / r_open_torch, 0.6 / 0.9)
+    check("hue-preserving cap keeps torch R:B ratio", b_open_torch / r_open_torch, 0.3 / 0.9)
+
+    # Cave mouth level 5: 0.296 truncates to 18/64 -> 71/255; ((71 - 3) / (203 - 3))^2 = 0.1156.
+    r_l5, _, _ = eval_flash(sky=71.0 / 255.0, lit=(0.02, 0.02, 0.02), per_light=30.0)
+    check("cave level 5 fades to 11.56% of open sky", r_l5 / r_open, (68.0 / 200.0) ** 2)
+
+    # Night snow under blue-tinted ambient (recovered blue > 1.0): capped to <= 1.0 preserving hue.
+    r_snow, g_snow, b_snow = eval_flash(sky=203.0 / 255.0, lit=(0.030, 0.034, 0.042), per_light=30.0)
+    check("night blue snow caps peak channel cleanly", b_snow / r_open, 1.0 / 0.6)
+    check("night blue snow preserves R:B hue ratio", r_snow / b_snow, 0.030 / 0.042)
+
+    # Narrow custom ramp: floor=0.05, open=0.10 -> midpoint 0.075 yields 25%, floor yields 0%.
+    r_narrow0, _, _ = eval_flash(sky=0.05, lit=(0.02, 0.02, 0.02), sky_floor=0.05, sky_open=0.10)
+    r_narrow_mid, _, _ = eval_flash(sky=0.075, lit=(0.02, 0.02, 0.02), sky_floor=0.05, sky_open=0.10)
+    check("narrow custom ramp floor stays zero", r_narrow0, 0.0)
+    check("narrow custom ramp midpoint gives 25% without swallowing", r_narrow_mid / r_open, 0.25)
+
+    # Missing/flat ramp (0, 0) fails open cleanly with capped albedo.
+    r_flat, _, _ = eval_flash(sky=3.0 / 255.0, lit=(0.9, 0.6, 0.3), sky_floor=0.0, sky_open=0.0)
+    check("missing/flat ramp fails open with capped albedo", r_flat, r_open_torch)
+
+    # Cloud-only flash facing depends on vhCameraY (vertical wall facing +Y vs -Y relative to cloud height).
+    r_below_cloud, _, _ = eval_flash(sky=203.0 / 255.0, camera_y=100.0, source=(200.0, 0.0))
+    r_above_cloud, _, _ = eval_flash(sky=203.0 / 255.0, camera_y=300.0, source=(200.0, 0.0))
+    assert r_below_cloud > r_above_cloud * 1.5, (
+        f"cloud-only flash facing should reflect live vhCameraY: below={r_below_cloud}, above={r_above_cloud}"
+    )
+
+    # Bolt flash hill occlusion still works via textureLod.
+    r_bolt_open, _, _ = eval_flash(
+        sky=203.0 / 255.0, flash_pos=(0.0, 300.0, 400.0, 1.0), source=(150.0, 1.0), shadows=1, hill_y=0.0)
+    r_bolt_hill, _, _ = eval_flash(
+        sky=203.0 / 255.0, flash_pos=(0.0, 300.0, 400.0, 1.0), source=(150.0, 1.0), shadows=1, hill_y=400.0)
+    assert r_bolt_open > 0.05 and r_bolt_hill < r_bolt_open * 0.2, (
+        f"bolt hill shadow should block flash: open={r_bolt_open}, hill={r_bolt_hill}"
+    )
     print("all unified vanilla shadow checks passed")
 finally:
     gl.close()

@@ -724,16 +724,21 @@ public static class TerrainShadowChecks
         int clearOnAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhVanillaShadowsOn\", 0);", StringComparison.Ordinal);
         int clearSteadyAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhSteadyWeatherOn\", 0);", StringComparison.Ordinal);
         int clearLiveAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhVanillaLiveCascades\", 0);", StringComparison.Ordinal);
+        int clearFlashAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhGroundFlashCount\", 0);", StringComparison.Ordinal);
+        int clearCallAt = vanillaShadowsSrc.IndexOf("ClearVanillaWorldEnableUniforms(program);", StringComparison.Ordinal);
         int firstSamplerAt = vanillaShadowsSrc.IndexOf("AssignSamplerUnit(program, \"vhShadowHeights\");", StringComparison.Ordinal);
-        int lightningAt = vanillaShadowsSrc.IndexOf("ApplyGroundLightning(program, vanilla: true);", StringComparison.Ordinal);
+        int rollbackAt = vanillaShadowsSrc.IndexOf("BindVanillaWorldWithRollback(", StringComparison.Ordinal);
+        int shadowBindAt = vanillaShadowsSrc.IndexOf("BindVanillaShadowUniforms(s.Program)", rollbackAt > 0 ? rollbackAt : 0, StringComparison.Ordinal);
+        int lightningAt = vanillaShadowsSrc.IndexOf("ApplyGroundLightning(s.Program, vanilla: true)", shadowBindAt > 0 ? shadowBindAt : 0, StringComparison.Ordinal);
         int bindTexAt = vanillaShadowsSrc.IndexOf("BindSampler2D(program, \"vhHorizonShadowMap\"", StringComparison.Ordinal);
         int enableOnAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhVanillaShadowsOn\", 1);", StringComparison.Ordinal);
         int enableSteadyAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhSteadyWeatherOn\", steadyWeatherActive ? 1 : 0);", StringComparison.Ordinal);
-        c.True(clearOnAt > 0 && clearSteadyAt > clearOnAt && clearLiveAt > clearSteadyAt
-                && firstSamplerAt > clearLiveAt && lightningAt > firstSamplerAt
+        c.True(clearOnAt > 0 && clearSteadyAt > clearOnAt && clearLiveAt > clearSteadyAt && clearFlashAt > clearLiveAt
+                && clearCallAt > clearFlashAt && firstSamplerAt > clearCallAt && rollbackAt > firstSamplerAt
+                && shadowBindAt > rollbackAt && lightningAt > shadowBindAt
                 && bindTexAt > lightningAt && enableSteadyAt > bindTexAt && enableOnAt > enableSteadyAt
                 && vanillaShadowsSrc.Contains("finally\n        {\n            GL.ActiveTexture((TextureUnit)prevActive);\n        }", StringComparison.Ordinal),
-            "BindVanillaWorldShadows clears enable/cascade flags before sampler writes and fallible work, restores ActiveTexture in finally, and enables shadows only after all binds succeed");
+            "BindVanillaWorldShadows clears all enable/flash flags before sampler writes and fallible work, rolls back on throw, restores ActiveTexture in finally, and enables shadows only after all binds succeed");
 
         // 4. Patcher hook failure path: a throwing bind callback drops the failed program from activeProgramIds.
         var patcher = new VanillaShadowShaderPatcher();
