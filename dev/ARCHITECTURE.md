@@ -1329,6 +1329,21 @@ live until the exact replacement persistence revision is acknowledged.
     `LodFrameCapture.IsRecording` and opt-in `emitOpaqueSubParts` on opaque drawers (G466). Measured RX 9070 XT gain: **+19–23% FPS**
     (`305 -> 364 FPS` surface, `322 -> 396 FPS` cave wall).
 
+154. **Page-grouped regional indirect water batching, exact wave-reach oceanity gating, and opaque collect caching** (`0.5.4-dev.53`–`dev.54`, owner-confirmed `.dlframe` A/B, [Session 152](sessions/SESSION_152.md)).
+    Cached water depth (`lodwaterdepthindirect.*`) and OIT (`lodwateroitindirect.*`) draw from a single-region expanded `LodGpuGeometryMirror`
+    (16 MiB vertex / 8 MiB index pages, `singleRegion: true`) via page-pair-bucketed `LodGpuIndirectBuilder` (`preserveOrder: false`, G468) and
+    `LodGpuIndirectDrawer`, carrying `vhStandInQuarters` and IEEE-754 `vhOceanity` in the unused `vhRecordMask.zw` slots of the 64-byte
+    `LodGpuSectionRecord` while leaving opaque records bit-for-bit identical and retaining per-section `MeshRef`s for live `.dlwater indirect on|off`
+    A/B and `.dlwater pipeline opaque`. Water-mirror staging runs in its own isolated `try/catch` so water-arena failures never veto terrain or
+    `MeshRef` publication, retryable failures use bounded `MaxTransientMirrorRetries` (`3`) via `HandleWaterMirrorPublishFailure`, and transient
+    depth gaps propagate via `waterDepthTransientMissingThisFrame` so OIT skips one frame cleanly without latching failure (G467, G469).
+    `SectionOceanity` is gated to exact wave reach (`vertexwarp.vsh` zero-warp proof; `0` when `WaterSeamStripBlocks <= 0`) with direct
+    `GetMapRegion`, 250 ms per-region retry cooldown, and split miss counters. Opaque collect caches mask/seam classification (`LodOpaqueMaskSeamCache`
+    keyed on ref + `VanillaSeamDistanceField.BuildGeneration`), 4× open edges (`LodWorld.HasDataRevision`), and single `liveMeshStats` lookups
+    (`lastSectionStatsCaptured`). Measured RX 9070 XT gain (`dev.52` → `dev.54`): water draws collapsed to **2 batches/pass**, `vh:water:draw`
+    **-72% to -75%**, `vh:waterdepth:draw` **-54% to -60%**, `vh:lod opaque:collect` **-31% to -36%**, total `vh:*` CPU **-26% to -28%**
+    (`1.056 -> 0.765 ms`, cave **411 FPS**).
+
 ## Concurrency invariants
 
 - No worker mutates `LodWorld` or a live section.

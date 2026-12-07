@@ -2,6 +2,12 @@
 
 > Tier 3: append-only completion history moved out of `dev/TODO.md`. Released player-visible behavior also belongs in `CHANGELOG.md`.
 
+## 2026-12-06 — Cave lightning sky-light gating and two-wave CPU optimization (0.5.4-dev.51–dev.54)
+
+- **Cave lightning sky-light gating (`0.5.4-dev.51`, `0b91e26`, decision 152, G464):** Gated `vhGroundFlash` by squared sky exposure after `dFdx`/`dFdy` with a hue-preserving albedo peak cap (eliminating 24–30× cave torch blowout) and `UpdatePlayerSkyExposure` scaling for `SceneBrightness`/`FogBrightness`. Owner-verified in game (*"lightning looks good now"*). [Session 151](../sessions/SESSION_151.md)
+- **Wave 1 opaque & water CPU optimization (`0.5.4-dev.52`, `72f536a`, decision 153, G465–G466):** Per-section `LodGpuIndirectBuilder` encoding, `OpaqueClassifyContext` hoisting, zero-alloc `LodWaterDrawCache`, `#define VH_WATER_DEPTH 1` lean water-depth uniforms (`74 -> 39` active uniforms on AMD), and capture-gated CPU sub-timers + `.dlframe` `waterDiagnostics`. Lifted RX 9070 XT CPU-bound FPS by **+19–23%** (`305 → 364 FPS` surface, `322 → 396 FPS` cave). [Session 151](../sessions/SESSION_151.md)
+- **Wave 2 page-grouped indirect water, wave-reach oceanity gating, and opaque collect caching (`0.5.4-dev.53`–`dev.54`, `7056d5c`, `997710b`, decision 154, G467–G469):** Moved cached water depth and OIT onto a single-region expanded `LodGpuGeometryMirror` (`16/8 MiB` pages, `preserveOrder: false`, collapsing `~380` draws/pass and `dev.53`'s `121–131` streamed batches down to **2 batches/pass**), gated `SectionOceanity` to exact wave reach (`1.22–1.38M` misses -> `0`), cached opaque mask/seam, open-edge, and `liveMeshStats` lookups, and surfaced the batch/oceanity summary directly in `.dlwater`. Owner confirmed visual parity (*"Water looks the same"*) and paired `.dlframe 10 gpu` cut `vh:water:draw` **-72–75%**, `vh:waterdepth:draw` **-54–60%**, `vh:lod opaque:collect` **-31–36%**, and total `vh:*` CPU **-26–28%** (`1.056 → 0.765 ms`, cave **411 FPS** even with vanilla shadows active). [Session 152](../sessions/SESSION_152.md)
+
 ## 2026-12-03 — The game's shader table guarded (0.5.4-dev.27)
 
 - A player's crash from the game's 100-name shader table (`dev/PLAYER_REPORTS.md`, item 1), earlier dropped by the owner as unguarded: the table now grows before any mod's registration overflows it (decision 133, G434, [Session 146](../sessions/SESSION_146.md)). Not reproduced in game with a real shader-heavy mod list.

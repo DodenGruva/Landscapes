@@ -7849,4 +7849,34 @@ today in either direction (`day == held.Day` is the only skip).
 
 **Found:** 2026-12-06, Session 151 (3-AI Round 3 code review of `dev.52`).
 
+### G467 - `LodGpuIndirectBuilder.CommandCount` stays `0` until `End(...)` runs
+
+**Trigger:** checking `builder.CommandCount == 0` after `builder.Add(...)` calls and before `builder.End(...)` to fast-return on an empty indirect pass.
+
+**Trap:** `LodGpuIndirectBuilder.Add(...)` only appends into per-bucket lists; `CommandCount` is incremented inside `EndCore(...)` when commands and records are encoded. Checking `if (builder.CommandCount == 0) return Empty;` before calling `builder.End(...)` turns every non-empty pass into a silent no-op.
+
+**Safer action:** track `added` sections during the `Add(...)` loop, return `Empty` if `added == 0`, call `builder.End(...)`, and only then inspect `builder.CommandCount` (`0.5.4-dev.53`, decision 154).
+
+**Found:** 2026-12-06, Session 152 (3-AI Round 3 review of `dev.53`; covered by `WaterDepthPassChecks`).
+
+### G468 - `preserveOrder: true` on multi-page streamed water arenas shatters indirect draws into 120+ batches/pass
+
+**Trigger:** using `LodGpuIndirectBuilder(..., preserveOrder: true)` with a multi-page single-region water arena whose sections streamed in over time.
+
+**Trap:** when cached water spans multiple vertex/index page pairs (~34 MB across 4× 8/4 MiB page pairs), adjacent sections in draw order live on different pages. Run-preserving batching starts a new batch on every page transition, turning ~388 water commands into **121–131 batches per pass** (~250 multi-draws/frame) and leaving ~0.05 ms of CPU draw overhead on the table.
+
+**Safer action:** both cached water passes are order-independent (water depth keeps the nearest depth via `GL_LESS`; water OIT uses additive `accum` + multiplicative `revealage`). Use `preserveOrder: false` (page-pair bucketing) with `16 MiB` vertex / `8 MiB` index pages so streamed multi-page worlds collapse to **1–2 batches per pass** (`0.5.4-dev.54`, decision 154).
+
+**Found:** 2026-12-06, Session 152 (predicted in Opus Round 5/6 review; confirmed in live `dev.53` `.dlframe` captures and fixed in `dev.54`).
+
+### G469 - Isolate water-mirror staging and transient gaps so water failures never veto terrain or latch OIT off
+
+**Trigger:** staging optional or secondary indirect-water GPU copies inside `UploadFinishedMeshes`, or aborting an indirect water-depth pass when one visible section has not yet populated the water mirror.
+
+**Trap:** (1) letting an exception in `waterMirror.StageExpanded` or `TryAllocateIn` propagate inside `UploadFinishedMeshes` leaks allocated vertex spans and vetoes terrain + `MeshRef` publication (violating the water-never-breaks-terrain rule); (2) permanently halting retryable upload/allocation failures (`UploadRejected`, `BackendAllocationFailed`) leaves that section permanently absent from the mirror, suppressing all indirect water whenever it is visible; (3) aborting depth on a transient missing section without notifying OIT causes OIT to hit `!RequiredWaterDepthCompleted`, log a second un-deduplicated error every frame, and latch `waterOitIndirectFailed`.
+
+**Safer action:** wrap `TryAllocateIn` and `StageExpanded` with `Abandon` on exception; stage `waterMirror` in its own isolated `try/catch` after terrain and `MeshRef` upload; handle non-capacity retryable failures with bounded `MaxTransientMirrorRetries` (`HandleWaterMirrorPublishFailure`) and reclaim-generation deferral for `CapacityExhausted`; propagate transient depth gaps via `waterDepthTransientMissingThisFrame` (reset in `PrepareBeforeFrame`) so OIT sets its skip reason and returns cleanly without latching failure or duplicating logs (`0.5.4-dev.53`, decision 154).
+
+**Found:** 2026-12-06, Session 152 (3-AI Rounds 3–5 code review of `dev.53`; covered by `WaterDepthPassChecks`).
+
 
