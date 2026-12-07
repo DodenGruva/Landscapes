@@ -530,7 +530,7 @@ public static class WaterDepthPassChecks
         var provider = new TestWaterEntryProvider(waterSet) { OceanMapLoaded = true };
         cache.EnsureEntries(drawList, currentFrame: 1, currentEpoch: 1, currentMeshVersion: 1, ref provider);
 
-        var builder = new LodGpuIndirectBuilder(packed: false, clustered: false, preserveOrder: true);
+        var builder = new LodGpuIndirectBuilder(packed: false, clustered: false, preserveOrder: false);
         var drawBackend = new FakeWaterDrawBackend();
         using var drawer = new LodGpuIndirectDrawer(drawBackend, _ => { });
         int culled = 0, vertCulled = 0;

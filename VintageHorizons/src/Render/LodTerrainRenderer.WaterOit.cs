@@ -597,23 +597,28 @@ public partial class LodTerrainRenderer
         InvalidateWaterFrame();
     }
 
-    public string DescribeWaterPipeline()
+    public string DescribeWaterIndirectSummary()
     {
-        gpuTelemetry.RequestTiming();
-        string depthUniforms = waterIndirectThisFrame
-            ? $"indirect:{WaterDepthIndirectUniformPath}"
-            : WaterDepthUniformPath;
         string indirectInfo = waterMirror != null
             ? $"indirect {WaterIndirectStatus} (depth {WaterIndirectDepthBatches}b/{WaterIndirectDepthCommands}c, "
                 + $"OIT {WaterIndirectOitBatches}b/{WaterIndirectOitCommands}c, "
                 + $"{waterMirror.LiveBytes / (1024.0 * 1024.0):0.00}/{waterMirror.CommittedBytes / (1024.0 * 1024.0):0.00} MiB in "
                 + $"{waterMirror.VertexArena.PageCount}+{waterMirror.IndexArena.PageCount} pages)"
             : $"indirect {WaterIndirectStatus} (no mirror)";
-        return $"{WaterPipelineStatus}; {indirectInfo}; OIT draws {WaterOitDraws}, skip {WaterOitSkipReason}; "
-            + $"depth uniforms {depthUniforms}; candidates {WaterCandidatesWalked}; "
+        return $"{WaterPipelineStatus}; {indirectInfo}; "
             + $"oceanity {OceanityLookups} lookups ({OceanityHits} hits, {OceanitySkippedOutOfReach} out-of-reach, "
             + $"{OceanityNoRegionMisses} no-region, {OceanityEmptyMapMisses} empty-map, "
-            + $"{OceanityCooldownSuppressed} cooldown, {OceanityExceptions} errors); "
+            + $"{OceanityCooldownSuppressed} cooldown, {OceanityExceptions} errors)";
+    }
+
+    public string DescribeWaterPipeline()
+    {
+        gpuTelemetry.RequestTiming();
+        string depthUniforms = waterIndirectThisFrame
+            ? $"indirect:{WaterDepthIndirectUniformPath}"
+            : WaterDepthUniformPath;
+        return $"{DescribeWaterIndirectSummary()}; OIT draws {WaterOitDraws}, skip {WaterOitSkipReason}; "
+            + $"depth uniforms {depthUniforms}; candidates {WaterCandidatesWalked}; "
             + $"junction depth {WaterJunctionStatus}, surface fill {WaterJunctionSurfaceStatus}; "
             + $"GPU surface p95 {gpuTelemetry.WaterCost.P95Us:0} us ({gpuTelemetry.WaterCost.Calls} samples), "
             + $"depth+repair p95 {gpuTelemetry.WaterDepthCost.P95Us:0} us ({gpuTelemetry.WaterDepthCost.Calls} samples); "

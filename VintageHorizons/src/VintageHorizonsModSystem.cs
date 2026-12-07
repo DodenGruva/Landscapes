@@ -6608,7 +6608,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "off | a number of chunks | edge [chunks] | fresnel on|off | glint [0-1] | "
                 + "foam [0-2] | shore [0-2]|paint | depth on|off | alpha [0.05-2] | clarity [blocks] | "
                 + "wave [blocks] | walls on|off | murk on|off | surface on|off | coverage on|off | "
-                + "texture on|off | pipeline oit|opaque | majority on|off | "
+                + "texture on|off | pipeline oit|opaque | indirect on|off | majority on|off | "
                 + "junction on|off | log | capture.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("part"),
                       capi.ChatCommands.Parsers.OptionalWord("value"))
@@ -6626,21 +6626,17 @@ public partial class VintageHorizonsModSystem : ModSystem
                         // Written to the log as well as to chat. Chat cannot be copied out of
                         // the game, so a setting that only ever reported to chat could not be
                         // read back when a screenshot disagreed with what the code should do.
+                        string indirectSummary = renderer.DescribeWaterIndirectSummary();
                         capi.Logger.Notification(
-                            "[Landscapes] water settings: " + DescribeWater(renderer));
+                            "[Landscapes] water settings: " + DescribeWater(renderer)
+                            + "; " + indirectSummary);
                         capi.Logger.Notification(
                             "[Landscapes] water depth shading: "
                             + renderer.DescribeWaterAbsorption());
                         return TextCommandResult.Success(
-                            $"[Landscapes] {DescribeWater(renderer)}. Use: .dlwater off |"
-                            + " a number of CHUNKS | edge [chunks] | fresnel on/off |"
-                            + " glint 0-1 | foam 0-2 | murk on/off."
-                            + " Distant water hands over to the game's water at the game's own"
-                            + " chunk edges and nowhere else - there is no radius any more, in"
-                            + " either direction. The chunk count is an off-by-default fallback"
-                            + " for water right at your feet, and it steps along chunk edges."
-                            + " Glint and foam are the game's own sun reflection and surface"
-                            + " noise, carried everywhere distant water is drawn.");
+                            $"[Landscapes] {DescribeWater(renderer)}; {indirectSummary}. "
+                            + "Use: .dlwater indirect on/off | log | off | a number of CHUNKS | "
+                            + "edge [chunks] | fresnel on/off | glint 0-1 | foam 0-2 | murk on/off.");
 
                     case "log":
                         string waterLogReply = "[Landscapes] " + DescribeWater(renderer)
@@ -6658,8 +6654,8 @@ public partial class VintageHorizonsModSystem : ModSystem
                         if (value != "on" && value != "off")
                             return TextCommandResult.Success(
                                 $"[Landscapes] indirect water batching {(renderer.WaterIndirectEnabled ? "on" : "off")} "
-                                + $"({renderer.WaterIndirectStatus}). Use .dlwater indirect on/off to compare "
-                                + "batched indirect water against per-section draws. Session only.");
+                                + $"({renderer.DescribeWaterIndirectSummary()}). Use .dlwater indirect on/off to compare "
+                                + "batched indirect water against per-section draws, or .dlwater log for full stats. Session only.");
                         renderer.WaterIndirectEnabled = value == "on";
                         string indirectReply = "[Landscapes] indirect water batching "
                             + (renderer.WaterIndirectEnabled ? "on" : "off")

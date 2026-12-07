@@ -8749,8 +8749,8 @@ public partial class LodTerrainRenderer : IRenderer
                 new LodGpuOpenGlPackedDrawBackend(message => capi.Logger.Warning("{0}", message)),
                 message => capi.Logger.Warning("{0}", message),
                 emitOpaqueSubParts: true);
-            const long WaterVertexPageBytes = 8L * 1024 * 1024;
-            const long WaterIndexPageBytes = 4L * 1024 * 1024;
+            const long WaterVertexPageBytes = 16L * 1024 * 1024;
+            const long WaterIndexPageBytes = 8L * 1024 * 1024;
             long waterCeiling = Math.Max(128L * 1024 * 1024, ceiling / 4);
             long waterPageSets = Math.Max(1, waterCeiling / (WaterVertexPageBytes + WaterIndexPageBytes));
             waterMirror?.Dispose();
@@ -8765,8 +8765,11 @@ public partial class LodTerrainRenderer : IRenderer
                     WaterIndexPageBytes, waterPageSets * WaterIndexPageBytes, LodGpuArenaPolicy.ReclaimPerFrame),
                 retention: LodGpuGeometryRetention.Expanded,
                 singleRegion: true);
+            // Both cached water passes are order-independent (depth uses GL_LESS; OIT uses
+            // additive accum + multiplicative revealage). Grouping by page pair collapses
+            // streamed multi-page worlds from ~125 batches/pass down to ~1-2 batches/pass.
             waterIndirectBuilder = new LodGpuIndirectBuilder(
-                packed: false, clustered: false, preserveOrder: true);
+                packed: false, clustered: false, preserveOrder: false);
             waterIndirectDrawer = new LodGpuIndirectDrawer(
                 new LodGpuOpenGlDrawBackend(message => capi.Logger.Warning("{0}", message)),
                 message => capi.Logger.Warning("{0}", message),
