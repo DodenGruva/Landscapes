@@ -1310,6 +1310,25 @@ live until the exact replacement persistence revision is acknowledged.
     cost on RX 9070 XT (`dev.50`): **`+0.035 ms`** at 256-block view distance (`+0.103 ms` at 32-block view distance) in
     `vh:opaque pass1 color cutout`, `0.000 ms` in outer L0 and L1–L6.
 
+152. **Sky-light gating and hue-preserving albedo cap for vanilla ground lightning** (`0.5.4-dev.51`, owner-confirmed, [Session 151](sessions/SESSION_151.md)).
+    `VanillaShadowShaderPatcher.cs` gates `vhGroundFlash(vec3 lit)` by squared sky exposure `(clamp((vhSkyLight - floor)/(open - floor), 0, 1))^2`
+    evaluated after `dFdx`/`dFdy` (failing open when span `<= 0.001`), caps reconstructed `vhAlbedo` peak at `1.0` preserving hue so cave
+    torches cannot cause 24–30× flash blowout (G464), and reads bolt height-map occlusion via `textureLod(..., 0.0)`. `LodTerrainRenderer.Lightning.cs`
+    tracks eye-level, dimension-aware `UpdatePlayerSkyExposure` (instant drop on loaded darkness, ~0.5 s ease emerging, refreshed even under `/time stop`)
+    scaling `SceneBrightness`/`FogBrightness` in `SetSkyGlow` while preserving `CloudBrightness`, and `BindVanillaWorldWithRollback<TState>` rolls
+    back all four enable flags atomically without allocation on bind errors.
+
+153. **Per-section opaque command encoding, shared camera-independent `LodWaterDrawCache`, and link-time guarded lean water-depth uniforms** (`0.5.4-dev.52`, owner-confirmed `.dlframe` A/B, [Session 151](sessions/SESSION_151.md)).
+    `LodGpuIndirectBuilder` stores section metadata once per section in a reusable side list (`SectionEntry`), emits slim `ClusterEntry` items
+    in one atomic validation/selection loop, and encodes each 64-byte `LodGpuSectionRecord` once per section in `EndCore` before copying across
+    clusters via `Span.CopyTo`. Water depth, OIT, and legacy water share a single zero-allocation `LodWaterDrawCache` (generic `struct` provider,
+    invalidated with `waterFrame` and stamped by `waterMeshesVersion`), keeping live per-pass `camPos`/cull radii/counters while resolving oceanity,
+    stand-in quarters, open edges, and light tiles lazily after culling. `lodwaterdepth.vsh` defines `VH_WATER_DEPTH 1` so `lodvertexsurface.vsh`
+    skips dead climate/frost/fog work (cutting AMD active uniforms `74 -> 39` with bit-exact depth parity, G465), guarded at every shader reload
+    by `InspectWaterDepthActiveUniforms` with visible fallback. Fine-grained CPU sub-timers use `LodHitchMarks.EnterCapturePart` gated on
+    `LodFrameCapture.IsRecording` and opt-in `emitOpaqueSubParts` on opaque drawers (G466). Measured RX 9070 XT gain: **+19–23% FPS**
+    (`305 -> 364 FPS` surface, `322 -> 396 FPS` cave wall).
+
 ## Concurrency invariants
 
 - No worker mutates `LodWorld` or a live section.

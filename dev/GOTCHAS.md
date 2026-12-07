@@ -7819,4 +7819,34 @@ today in either direction (`day == held.Day` is the only skip).
 
 **Found:** 2026-12-06, Session 150 (`dev.48` play-test screenshots on RX 9070 XT; reproduced directly on hardware and fixed in `dev.49`).
 
+### G464 - Ungated vanilla ground lightning leaks into caves and blows out 24–30× beside torches
+
+**Trigger:** adding or modifying post-lighting additive effects (`vhGroundFlash`) in `VanillaShadowShaderPatcher.cs` that divide `lit` by sky/ambient light to recover surface albedo.
+
+**Trap:** inside an enclosed cave (`vhSkyLight == 0`), sky-only denominator light drops to the floor while a nearby torch or lantern keeps `lit` bright; dividing `lit` by the sky floor inflates reconstructed albedo by 24–30×, making distant lightning flash brightly on torch-lit cave walls while pitch-black caves stay mostly dark. Separately, early-returning before `dFdx`/`dFdy` breaks uniform control flow in derivative normal computation, and `SetSkyGlow` still lifts `SceneBrightness`/`FogBrightness` underground unless scaled by player sky exposure.
+
+**Safer action:** compute `dFdx`/`dFdy` before any sky-exposure early-out, gate `vhGroundFlash` by `pow(clamp((vhSkyLight - floor)/(open - floor), 0, 1), 2)` (failing open when span `<= 0.001`), apply a hue-preserving albedo peak cap (`if (vhPeak > 1.0) vhAlbedo /= vhPeak`), and scale `SceneBrightness`/`FogBrightness` by eye-level dimension-aware `UpdatePlayerSkyExposure` (`0.5.4-dev.51`, decision 152).
+
+**Found:** 2026-12-06, Session 151 (owner cave report; reproduced in 16 OpenGL fixtures and verified in game on `dev.51`).
+
+### G465 - AMD's GLSL linker keeps unused vertex-shader outputs and uniforms active in depth-only passes
+
+**Trigger:** sharing a full vertex body (`lodvertexsurface.vsh`) with a depth-only fragment shader (`lodwaterdepth.fsh`) and assuming the GLSL linker dead-code-eliminates climate, frost, fog, and edge-fade uniforms whose varyings the fragment shader never reads.
+
+**Trap:** on AMD's OpenGL driver, `lodwaterdepth.vsh` retained **74 active uniforms** (including `climateField`, `climateMaps`, `seasonColumn`, `tintFallback[0]`, `fogMinIn`, `openEdges`) and ran full climate/frost/fog vertex work for every water vertex even though `lodwaterdepth.fsh` (`VH_WATER_DEPTH`) only reads `vertexColor`, `sectionLocal`, `radialDistance`, and `dist`. A lean C# uniform setter without `#define VH_WATER_DEPTH 1` in the vertex shader either leaves active uniforms unuploaded or falls back to full `ApplyFrameUniforms`.
+
+**Safer action:** define `#define VH_WATER_DEPTH 1` in `lodwaterdepth.vsh`, guard unused shading blocks in `lodvertexsurface.vsh` under `#ifndef VH_WATER_DEPTH`, and run `InspectWaterDepthActiveUniforms` via `GL.GetActiveUniform` on every shader reload so any unexpected active uniform visibly falls back to `ApplyFrameUniforms` (`0.5.4-dev.52`, decision 153).
+
+**Found:** 2026-12-06, Session 151 (empirical OpenGL `GL_ACTIVE_UNIFORMS` check on AMD RX 9070 XT).
+
+### G466 - Unconditional `FrameProfilerUtil.Enter` sub-parts allocate every frame, and `LodGpuIndirectDrawer` is shared with the 3D shadow map
+
+**Trigger:** adding fine-grained `LodHitchMarks.EnterPart` CPU timers to hot render passes or inside shared helper classes like `LodGpuIndirectDrawer`.
+
+**Trap:** Vintage Story's `FrameProfilerUtil` allocates a new `ProfileEntryRange` object on every `Enter(...)` call per frame while the default-on hitch recorder is active, so adding 15 unconditional sub-part marks allocates 15 objects per frame in ordinary play. Separately, `LodGpuIndirectDrawer` also draws the 3D LOD shadow map inside `vh:prepare:shadows`, so hard-coding `vh:lod opaque:*` timer names inside `LodGpuIndirectDrawer` misattributes shadow-map rebuilds to opaque rendering.
+
+**Safer action:** use `LodHitchMarks.EnterCapturePart` gated on `LodFrameCapture.IsRecording` for fine-grained CPU sub-timers (zero normal-play allocations), and require explicit `emitOpaqueSubParts: true` on opaque drawer instances while keeping `lodShadowDrawer` at `false` (`0.5.4-dev.52`, decision 153).
+
+**Found:** 2026-12-06, Session 151 (3-AI Round 3 code review of `dev.52`).
+
 

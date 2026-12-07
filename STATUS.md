@@ -4,7 +4,7 @@
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
 **Status date:** `2026-12-06`
-**Mod version:** `0.5.4-dev.50` ([Session 150](dev/sessions/SESSION_150.md), commit `96095af`; `dev.49` `35f9e3d`, `dev.48` `36d8556`, `dev.47` `231b50c`/`b4d3cbe`, `dev.46` `6669248`, `dev.45` `5eefa16`, `dev.44` `fad35d9`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, owner-played on RX 9070 XT across summer, autumn, and winter (*"At 32 render distance, I literally cannot tell where vanilla ends and LOD begins"* / *"winter and autumn... all absolutely perfect"*), not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
+**Mod version:** `0.5.4-dev.52` ([Session 151](dev/sessions/SESSION_151.md), commit `72f536a`; `dev.51` `0b91e26`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, owner-played on RX 9070 XT (*"lightning looks good now"* on `dev.51`; **+19–23% FPS** across surface and cave views in paired `.dlframe 10 gpu` runs on `dev.52`), not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
@@ -14,6 +14,22 @@
 **Database schema:** `6` (column fingerprints carry their own rule version, now `2`)
 
 ## Current result
+
+**0.5.4-dev.51-dev.52 (`0b91e26`, `72f536a`, Session 151): cave lightning sky-light gating and opaque/water CPU optimization.** 3-AI designed and code-reviewed (Antigravity, Claude Opus 5.5, ChatGPT Sol 6.2; unanimous `[APPROVE]` on both builds). Verified on both `1.22.0` (`34,708` assertions) and `1.22.7` (`34,692` assertions, `0` failures, `0` Release warnings), `scripts/vanilla-shadow-check.py` (`23` patched shaders + `16` new `vhGroundFlash` GPU pixel fixtures), `scripts/lightning-glow-check.py`, `scripts/lightning-bolt-cloud-check.py`, `scripts/rain-curtain-check.py --volume`, and bit-exact OpenGL water-depth parity (`WAVINGSTUFF=0/1`). Packaged (`dist/dodenslandscapes_0.5.4-dev.52.zip`, `94` entries, `1,266,799` bytes, SHA-256 `8f7a272fef7227102b0b7b8c3b47d1f551b91d8efabf95544091aad441fde7fb`) and copy-installed in both local Mods profiles.
+
+- **Cave lightning fix (`dev.51`, decision 152, G464):** gated `vhGroundFlash` in `VanillaShadowShaderPatcher.cs` by squared sky exposure after `dFdx`/`dFdy` with a hue-preserving albedo peak cap (eliminating 24–30× cave torch blowout) and `textureLod(..., 0.0)` bolt occlusion; added eye-level dimension-aware `UpdatePlayerSkyExposure` scaling `SceneBrightness`/`FogBrightness` in `SetSkyGlow` while preserving `CloudBrightness`, bound `vhCameraY` for all active vanilla flashes, and added zero-alloc `BindVanillaWorldWithRollback<TState>`. Owner-confirmed in play (*"lightning looks good now"*).
+- **Opaque & water CPU optimization + capture sub-timers (`dev.52`, decision 153, G465–G466):** restructured `LodGpuIndirectBuilder` to store per-section metadata once and encode/copy each 64 B `LodGpuSectionRecord` once per section, hoisted `OpaqueClassifyContext` (`double` handoff threshold), unified water passes on zero-alloc `LodWaterDrawCache` (live per-pass camera/cull/counters, lazy post-cull oceanity and open edges, `waterMeshesVersion` guard), added `#define VH_WATER_DEPTH 1` to `lodwaterdepth.vsh` (cutting AMD active uniforms `74 -> 39` with bit-exact depth parity and link-time fallback guard), removed per-frame scratch allocations in water depth/resolve/`ApplyFrameUniforms`, and added capture-gated (`LodFrameCapture.IsRecording`) CPU sub-timers + `.dlframe` `waterDiagnostics` (isolated from the 3D LOD shadow-map drawer).
+- **Measured CPU gain (`dev.51` → `dev.52`, RX 9070 XT, 1920×1080, VSync off, paired `.dlframe 10 gpu`):**
+  - **Surface horizontal (`1_surface`):** **305.1 → 364.4 FPS** (+19.4%; `3.277 → 2.744 ms`, mod CPU `2.041 → 1.367 ms`).
+  - **Cave looking deeper (`3_cave`):** **321.7 → 391.8 FPS** (+21.8%; `3.108 → 2.553 ms`, mod CPU `2.050 → 1.497 ms`).
+  - **Cave nose against wall (`4_wall`):** **322.3 → 396.2 FPS** (+22.9%; `3.102 → 2.524 ms`, mod CPU `2.073 → 1.508 ms`).
+  - **Cave looking down (`2_down`):** **619.0 → 630.3 FPS** (+1.8%; `1.616 → 1.586 ms`).
+  - Still CPU-bound (`end = 0.026 ms`), with `depthUniformPath: "lean"` confirmed and `~355` distant oceanity misses/frame identified.
+- **Open:** regional indirect water batching + oceanity miss elimination (`0.335 ms`), `vh:lod opaque:collect` window-scan caching (`0.157 ms`), `vh:prepare:walk`/`vh:lod farseer` (`0.161 ms`), and a shoreline walk check on `dev.52` ([TODO](dev/TODO.md), "What Session 151 left open").
+
+[Session 151](dev/sessions/SESSION_151.md) records `0.5.4-dev.51` and `0.5.4-dev.52`.
+
+## Previous checkpoints
 
 **0.5.4-dev.44-dev.50 (`fad35d9` to `96095af`, Session 150): frozen shadow-map fix, uniform frost across birch/fruit/plants, textured LOD snow, shader-driven seasonal snow & server refresh, and exact vanilla seam pattern sync across all seasons.** 3-AI designed and code-reviewed (Antigravity, Claude Opus 5.5, ChatGPT Sol 6.2; unanimous `[APPROVE]` on `dev.44`–`dev.48`). Verified on both `1.22.0` and `1.22.7` with `34,355` fast-check assertions (`0` failures, `253` in `SnowSeasonChecks`), `0` Release warnings, `scripts/frost-shader-check.py` (`15` terrain + water OpenGL programs, `69` GPU pixel fixtures), `scripts/twig-shader-check.py` (`1,792` cases), and `scripts/vanilla-shadow-check.py` (`23` patched shaders, `73` GPU shadow fixtures on `dev.44`). Packaged (`dist/dodenslandscapes_0.5.4-dev.50.zip`, `94` entries, `1,238,989` bytes, SHA-256 `663bc9c94fcde1fd8607ace65d0693de1cd8efc47db37cc9930b1cd378cf489d`) and copy-installed in both local Mods profiles. Owner-played `dev.45`, `dev.49`, and `dev.50` across summer, autumn, and winter (*"At 32 render distance, I literally cannot tell where vanilla ends and LOD begins"* / *"I checked winter and autumn. It is all absolutely perfect."*).
 
@@ -28,8 +44,6 @@
 - **Open:** tint slot occupancy check; heavy-rain shadow check (`dev.44`); deferred sky-light under-canopy frost, leaf `perTreeOffset`, crossed-plant mip gradients, spawn-ring 1-day walk-away hold check, multiplayer calendar-sync latency, and NVIDIA RTX 3060 Ti check ([TODO](dev/TODO.md), "What Session 150 left open").
 
 [Session 150](dev/sessions/SESSION_150.md) records `0.5.4-dev.44` through `0.5.4-dev.50`.
-
-## Previous checkpoints
 
 **0.5.4-dev.35-dev.43 (`ee58101` to `fe6799b`, Session 149): distant fruit trees in every state.** Verified with `33,980` fast-check assertions and `0` failures on both `1.22.0` and `1.22.7`, the terrain shaders compiled in OpenGL on both, packaged (`dist/dodenslandscapes_0.5.4-dev.43.zip`, 1,229,676 bytes) and copy-installed in both local Mods profiles. dev.40-41 owner-played ("Trees look great! Especially the winter ones"); dev.42 recorded no sighting in play (G454), fixed in dev.43, owner-played: the problem trees look right after a visit.
 
