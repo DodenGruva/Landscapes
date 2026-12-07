@@ -4955,7 +4955,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                         ? hitches.SetEnabled(false)
                         : hitches.ReportNow();
                 if (renderer != null && word.Length == 0)
-                    reply += $" Water-depth uniforms: {renderer.WaterDepthUniformPath}.";
+                    reply += $" Water: {renderer.WaterIndirectStatus}, depth uniforms: {(renderer.WaterIndirectEnabled && renderer.WaterOitEnabled ? renderer.WaterDepthIndirectUniformPath : renderer.WaterDepthUniformPath)}.";
                 Mod.Logger.Notification("[Landscapes] .dlhitch {0}: {1}", word, reply);
                 return TextCommandResult.Success("[Landscapes] " + reply);
             });
@@ -6653,6 +6653,19 @@ public partial class VintageHorizonsModSystem : ModSystem
                             + "; " + renderer.DescribeWaterPipeline();
                         capi.Logger.Notification(waterLogReply);
                         return TextCommandResult.Success(waterLogReply);
+
+                    case "indirect":
+                        if (value != "on" && value != "off")
+                            return TextCommandResult.Success(
+                                $"[Landscapes] indirect water batching {(renderer.WaterIndirectEnabled ? "on" : "off")} "
+                                + $"({renderer.WaterIndirectStatus}). Use .dlwater indirect on/off to compare "
+                                + "batched indirect water against per-section draws. Session only.");
+                        renderer.WaterIndirectEnabled = value == "on";
+                        string indirectReply = "[Landscapes] indirect water batching "
+                            + (renderer.WaterIndirectEnabled ? "on" : "off")
+                            + ". Changes next frame, no rebuild. Session only.";
+                        capi.Logger.Notification(indirectReply);
+                        return TextCommandResult.Success(indirectReply);
 
                     case "pipeline":
                         if (value == "oit" || value == "opaque")

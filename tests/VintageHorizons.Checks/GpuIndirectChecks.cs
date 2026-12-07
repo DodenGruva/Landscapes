@@ -29,6 +29,8 @@ public static class GpuIndirectChecks
         TwoSameFrameBucketsStayIndependent(c);
         PureSolidBatchSplitting(c);
         TwoPassTemporalHzbOrderAndFallback(c);
+        WaterIndirectRecordAndPreserveOrder(c);
+        WaterSingleRegionMirrorLifecycle(c);
     }
 
     static void DrawerDepthPrepass(Check c)
@@ -448,9 +450,158 @@ public static class GpuIndirectChecks
         c.Eq(1f, LodGpuSectionRecord.ReadFloat(bytes, 0, LodGpuSectionRecord.OpenEdgesOffset + 12),
             "an open +Z side becomes 1, so the side order is -X, +X, -Z, +Z");
 
+        // Opaque record golden check: reserved/water zw ints stay 0 bit-for-bit.
+        c.Eq(40, LodGpuSectionRecord.StandInQuartersOffset, "water stand-in quarters occupy vhRecordMask.z");
+        c.Eq(44, LodGpuSectionRecord.OceanityBitsOffset, "water oceanity bits occupy vhRecordMask.w");
+        c.Eq(0, LodGpuSectionRecord.ReadInt(bytes, 0, LodGpuSectionRecord.StandInQuartersOffset),
+            "opaque section records leave stand-in quarters slot at 0");
+        c.Eq(0, LodGpuSectionRecord.ReadInt(bytes, 0, LodGpuSectionRecord.OceanityBitsOffset),
+            "opaque section records leave oceanity bits slot at 0");
+
+        // Water record round-trip: nonzero stand-in quarters and oceanity IEEE-754 bits.
+        var waterFacts = facts with { StandInQuarters = 0b1010, Oceanity = 0.625f };
+        var waterBytes = new byte[LodGpuSectionRecord.StrideBytes];
+        LodGpuSectionRecord.Encode(waterFacts, waterBytes);
+        c.Eq(0b1010, LodGpuSectionRecord.ReadInt(waterBytes, 0, LodGpuSectionRecord.StandInQuartersOffset),
+            "water stand-in quarters round-trip intact through vhRecordMask.z");
+        int oceanBits = LodGpuSectionRecord.ReadInt(waterBytes, 0, LodGpuSectionRecord.OceanityBitsOffset);
+        c.Eq(0.625f, BitConverter.Int32BitsToSingle(oceanBits),
+            "water oceanity round-trips bit-exact through intBitsToFloat(vhRecordMask.w)");
+        c.True(bytes.AsSpan(0, 40).SequenceEqual(waterBytes.AsSpan(0, 40))
+            && bytes.AsSpan(48, 16).SequenceEqual(waterBytes.AsSpan(48, 16)),
+            "water record zw slots do not disturb any other section record byte");
+
         c.Throws<ArgumentException>(
             () => LodGpuSectionRecord.Encode(facts, new byte[LodGpuSectionRecord.StrideBytes - 1]),
             "a short record destination is refused rather than partly written");
+    }
+
+    static void WaterIndirectRecordAndPreserveOrder(Check c)
+    {
+        // Forced spill across 2 page pairs with A, B, A input order: preserveOrder emits 3 batches
+        // preserving exact CPU A/B/A order and base-instance addressing (PLAN section 13).
+        var backend = new FakeIndirectBackend();
+        // Page size fits 1 small water section (16*4=64B verts, 4*6=24B indices) so 2nd spills to group 2!
+        var vLimits = new LodGpuArenaLimits(PageBytes: 64, CeilingBytes: 256, ReclaimPerFrame: 8);
+        var iLimits = new LodGpuArenaLimits(PageBytes: 24, CeilingBytes: 96, ReclaimPerFrame: 8);
+        using var mirror = new LodGpuGeometryMirror(
+            backend, ceilingBytes: 352, vertexLimits: vLimits, indexLimits: iLimits,
+            retention: LodGpuGeometryRetention.Expanded, singleRegion: true);
+
+        long kA = LodWorld.SectionKey(0, 0, 0);
+        long kB = LodWorld.SectionKey(2, 10, 10);
+        float[] xyz = [0, 64, 0, 1, 64, 0, 1, 64, 1, 0, 64, 1];
+        byte[] rgba = [0, 128, 255, 65, 0, 128, 255, 65, 0, 128, 255, 65, 0, 128, 255, 65];
+        int[] idx = [0, 1, 2, 0, 2, 3];
+
+        var sA = mirror.StageExpanded(new LodRenderResourceIdentity(1, kA, 1, 0, 1), xyz, rgba, idx, 4, 6);
+        c.Eq(LodGpuMirrorOutcome.Mirrored, sA.Outcome, "first water section stages cleanly");
+        mirror.CommitStaged(sA);
+
+        var sB = mirror.StageExpanded(new LodRenderResourceIdentity(1, kB, 2, 0, 2), xyz, rgba, idx, 4, 6);
+        c.Eq(LodGpuMirrorOutcome.Mirrored, sB.Outcome, "second water section spills cleanly into group 2");
+        mirror.CommitStaged(sB);
+
+        bool gotA = mirror.TryGet(kA, out var secA);
+        bool gotB = mirror.TryGet(kB, out var secB);
+        c.True(gotA && gotB, "both spilled sections live");
+        c.True(secA.GroupId != secB.GroupId, "forced spill places A and B in distinct page groups");
+
+        var fA1 = new LodGpuSectionFacts(kA, 10, -70, 20, 64, 0, 0, 1, 0, 0, 0, StandInQuarters: 0b0001, Oceanity: 0.25f);
+        var fB = new LodGpuSectionFacts(kB, 30, -70, 40, 256, 2560, 2560, 4, 80, 80, 0, StandInQuarters: 0b0100, Oceanity: 0.75f);
+        var fA2 = new LodGpuSectionFacts(kA, 50, -70, 60, 64, 0, 0, 1, 0, 0, 0, StandInQuarters: 0b1000, Oceanity: 0.50f);
+
+        var ordered = new LodGpuIndirectBuilder(packed: false, clustered: false, preserveOrder: true);
+        ordered.Begin();
+        c.True(ordered.Add(secA, fA1) && ordered.Add(secB, fB) && ordered.Add(secA, fA2),
+            "ordered water builder accepts A, B, A spill sequence");
+        ordered.End(mirror.VertexArena, mirror.IndexArena);
+        c.Eq(3, ordered.Batches.Count, "preserveOrder keeps A, B, A as 3 ordered batches without reordering");
+        c.Eq(secA.GroupId, ordered.Batches[0].GroupId, "batch 0 is A");
+        c.Eq(secB.GroupId, ordered.Batches[1].GroupId, "batch 1 is B");
+        c.Eq(secA.GroupId, ordered.Batches[2].GroupId, "batch 2 is A again");
+        for (int slot = 0; slot < 3; slot++)
+        {
+            c.Eq((uint)slot, LodGpuIndirectCommand.ReadUInt(ordered.Commands, slot, LodGpuIndirectCommand.BaseInstanceOffset),
+                $"ordered water command {slot} addresses matching record slot");
+        }
+        c.Eq(0b0001, LodGpuSectionRecord.ReadInt(ordered.Records, 0, LodGpuSectionRecord.StandInQuartersOffset), "slot 0 quarters");
+        c.Eq(0b0100, LodGpuSectionRecord.ReadInt(ordered.Records, 1, LodGpuSectionRecord.StandInQuartersOffset), "slot 1 quarters");
+        c.Eq(0b1000, LodGpuSectionRecord.ReadInt(ordered.Records, 2, LodGpuSectionRecord.StandInQuartersOffset), "slot 2 quarters");
+        c.Eq(0.25f, BitConverter.Int32BitsToSingle(LodGpuSectionRecord.ReadInt(ordered.Records, 0, LodGpuSectionRecord.OceanityBitsOffset)), "slot 0 oceanity");
+        c.Eq(0.75f, BitConverter.Int32BitsToSingle(LodGpuSectionRecord.ReadInt(ordered.Records, 1, LodGpuSectionRecord.OceanityBitsOffset)), "slot 1 oceanity");
+        c.Eq(0.50f, BitConverter.Int32BitsToSingle(LodGpuSectionRecord.ReadInt(ordered.Records, 2, LodGpuSectionRecord.OceanityBitsOffset)), "slot 2 oceanity");
+
+        // Contrast with bucketed mode: merges A, B, A into 2 batches.
+        var bucketed = new LodGpuIndirectBuilder(packed: false, clustered: false, preserveOrder: false);
+        bucketed.Begin();
+        c.True(bucketed.Add(secA, fA1) && bucketed.Add(secB, fB) && bucketed.Add(secA, fA2),
+            "bucketed builder accepts A, B, A");
+        bucketed.End(mirror.VertexArena, mirror.IndexArena);
+        c.Eq(2, bucketed.Batches.Count, "default bucketed builder merges A, B, A into 2 batches");
+    }
+
+    static void WaterSingleRegionMirrorLifecycle(Check c)
+    {
+        var backend = new FakeIndirectBackend();
+        var vLimits = new LodGpuArenaLimits(PageBytes: 256, CeilingBytes: 256, ReclaimPerFrame: 8);
+        var iLimits = new LodGpuArenaLimits(PageBytes: 96, CeilingBytes: 96, ReclaimPerFrame: 8);
+        using var mirror = new LodGpuGeometryMirror(
+            backend, ceilingBytes: 352, vertexLimits: vLimits, indexLimits: iLimits,
+            retention: LodGpuGeometryRetention.Expanded, singleRegion: true);
+
+        float[] xyz = [0, 64, 0, 1, 64, 0, 1, 64, 1, 0, 64, 1];
+        byte[] rgba = [0, 128, 255, 65, 0, 128, 255, 65, 0, 128, 255, 65, 0, 128, 255, 65];
+        int[] idx = [0, 1, 2, 0, 2, 3];
+
+        // Sections from different LOD levels share ONE group (1 page pair) under singleRegion.
+        long kL0 = LodWorld.SectionKey(0, 1, 2);
+        long kL3 = LodWorld.SectionKey(3, 50, -40);
+        var st0 = mirror.StageExpanded(new LodRenderResourceIdentity(1, kL0, 1, 0, 1), xyz, rgba, idx, 4, 6);
+        var st3 = mirror.StageExpanded(new LodRenderResourceIdentity(1, kL3, 2, 0, 2), xyz, rgba, idx, 4, 6);
+        mirror.CommitStaged(st0);
+        mirror.CommitStaged(st3);
+        bool got0 = mirror.TryGet(kL0, out var m0);
+        bool got3 = mirror.TryGet(kL3, out var m3);
+        c.True(got0 && got3, "both levels committed");
+        c.Eq(m0.GroupId, m3.GroupId, "singleRegion packs different LOD levels into one shared page group");
+        c.Eq(1, mirror.VertexArena.PageCount, "only 1 vertex page committed for multi-level water");
+        c.Eq(1, mirror.IndexArena.PageCount, "only 1 index page committed for multi-level water");
+
+        // Rollback abandons only newly staged span, keeping prior live span untouched.
+        long liveBeforeRollback = mirror.LiveBytes;
+        var stReplace = mirror.StageExpanded(new LodRenderResourceIdentity(1, kL0, 3, 0, 3), xyz, rgba, idx, 4, 6);
+        c.Eq(LodGpuMirrorOutcome.Mirrored, stReplace.Outcome, "replacement staged before rollback");
+        mirror.RollbackStaged(stReplace);
+        c.Eq(liveBeforeRollback, mirror.LiveBytes, "rollback frees newly staged bytes immediately");
+        c.True(mirror.TryGet(kL0, out var stillM0) && stillM0.Vertices == m0.Vertices,
+            "rollback preserves previous live water span untouched");
+
+        // Water-to-empty replacement (ClearedEmpty) removes section and retires old span behind fence.
+        var stEmpty = mirror.StageExpanded(new LodRenderResourceIdentity(1, kL0, 4, 0, 0), null, null, null, 0, 0);
+        c.Eq(LodGpuMirrorOutcome.ClearedEmpty, stEmpty.Outcome, "water-to-empty stages as ClearedEmpty");
+        mirror.CommitStaged(stEmpty);
+        c.False(mirror.TryGet(kL0, out _), "water-to-empty commit removes section from water mirror");
+        c.True(mirror.PendingRetireBytes > 0, "retired water span waits behind fence before reuse");
+
+        // Reclaim advances CapacityReclaimedGeneration.
+        long genBefore = mirror.CapacityReclaimedGeneration;
+        int reclaimed = mirror.Reclaim();
+        c.True(reclaimed > 0 && mirror.CapacityReclaimedGeneration > genBefore,
+            "water mirror reclamation frees retired spans and advances reclaim generation");
+
+        // Oversize section fails with LodGpuMirrorFailureReason.Oversize (distinct from CapacityExhausted).
+        float[] bigXyz = new float[20 * 3];
+        byte[] bigRgba = new byte[20 * 4];
+        int[] bigIdx = new int[30];
+        var stBig = mirror.StageExpanded(new LodRenderResourceIdentity(1, kL0, 5, 0, 5), bigXyz, bigRgba, bigIdx, 20, 30);
+        c.Eq(LodGpuMirrorOutcome.Failed, stBig.Outcome, "oversize water section fails staging cleanly");
+        c.Eq(LodGpuMirrorFailureReason.Oversize, stBig.FailureReason, "oversize refusal reports Oversize, not CapacityExhausted");
+
+        // Clear drops all pages and sections.
+        mirror.Clear();
+        c.Eq(0, mirror.Count, "Clear empties water mirror sections");
+        c.Eq(0L, mirror.CommittedBytes, "Clear releases all water mirror pages");
     }
 
     static void CommandLayout(Check c)

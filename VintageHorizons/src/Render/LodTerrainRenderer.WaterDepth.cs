@@ -21,8 +21,12 @@ public partial class LodTerrainRenderer
     BeforeStageRenderer? waterDepthStageRenderer;
     BeforeStageRenderer? lateRangeRenderer;
     IShaderProgram? waterDepthProg;
+    IShaderProgram? waterDepthIndirectProg;
     bool waterDepthShaderOk;
     bool waterDepthFailed;
+    bool waterDepthIndirectShaderOk;
+    bool waterDepthIndirectFailed;
+    bool waterDepthTransientMissingThisFrame;
     bool waterDepthCompletedThisFrame;
     bool beforeStageRan;
     readonly LodWaterFrameState waterFrame = new();
@@ -30,14 +34,23 @@ public partial class LodTerrainRenderer
     bool frameTimingOpen;
     long beforeStageStart;
     long beforeStageTicks;
+    public bool WaterIndirectEnabled { get; set; } = true;
+    bool waterIndirectThisFrame;
+    public string WaterIndirectStatus { get; private set; } = "not prepared";
+    public int WaterIndirectDepthBatches { get; private set; }
+    public int WaterIndirectDepthCommands { get; private set; }
+    public int WaterIndirectOitBatches { get; private set; }
+    public int WaterIndirectOitCommands { get; private set; }
     public int WaterDepthDraws { get; private set; }
     public string WaterDepthSkipReason { get; private set; } = "not run";
     public string WaterDepthUniformPath { get; private set; } = "not loaded";
+    public string WaterDepthIndirectUniformPath { get; private set; } = "not loaded";
     public long WaterCandidatesWalked => waterDrawCache.CandidatesWalked;
     bool waterDepthLeanUniformsOk;
     bool waterDepthNeedsNoiseOrigin;
     bool waterDepthNeedsSectionSize;
     bool waterDepthNeedsOpenEdges;
+    bool waterDepthIndirectLeanUniformsOk;
     readonly LodOpenGlStateApi waterDepthStateApi = new();
     readonly int[] waterDepthViewport = new int[4];
     readonly bool[] waterDepthColorMask = new bool[4];
@@ -46,16 +59,42 @@ public partial class LodTerrainRenderer
 
     internal readonly record struct WaterCaptureSnapshot(
         string DepthUniformPath,
+        string IndirectStatus,
+        int IndirectDepthBatches,
+        int IndirectDepthCommands,
+        int IndirectOitBatches,
+        int IndirectOitCommands,
+        long IndirectMirrorLiveBytes,
+        long IndirectMirrorCommittedBytes,
+        int IndirectMirrorPages,
         long CandidatesWalked,
+        long OceanitySkippedOutOfReach,
         long OceanityLookups,
+        long OceanityHits,
         long OceanityMisses,
+        long OceanityNoRegionMisses,
+        long OceanityEmptyMapMisses,
+        long OceanityCooldownSuppressed,
         long OceanityExceptions);
 
     internal WaterCaptureSnapshot CaptureWaterDiagnostics() => new(
-        WaterDepthUniformPath,
+        waterIndirectThisFrame ? WaterDepthIndirectUniformPath : WaterDepthUniformPath,
+        WaterIndirectStatus,
+        WaterIndirectDepthBatches,
+        WaterIndirectDepthCommands,
+        WaterIndirectOitBatches,
+        WaterIndirectOitCommands,
+        waterMirror?.LiveBytes ?? 0,
+        waterMirror?.CommittedBytes ?? 0,
+        (waterMirror?.VertexArena.PageCount ?? 0) + (waterMirror?.IndexArena.PageCount ?? 0),
         WaterCandidatesWalked,
+        OceanitySkippedOutOfReach,
         OceanityLookups,
+        OceanityHits,
         OceanityMisses,
+        OceanityNoRegionMisses,
+        OceanityEmptyMapMisses,
+        OceanityCooldownSuppressed,
         OceanityExceptions);
     int waterMeshesVersion;
     readonly LodWaterDrawCache waterDrawCache = new();
@@ -77,15 +116,29 @@ public partial class LodTerrainRenderer
         public LodHeightSpan HeightSpan;
         public int MaskOriginX;
         public int MaskOriginZ;
-        public bool DepthDetailsResolved;
-        public float Oceanity;
+        public bool StandInResolved;
         public int StandInQuarters;
+        public bool OceanityResolved;
+        public float Oceanity;
         public bool SurfaceDetailsResolved;
         public byte OpenEdges;
         public float LightTile;
     }
 
-    static readonly HashSet<string> WaterDepthLeanWrittenUniforms = new(StringComparer.Ordinal)
+    internal static readonly HashSet<string> WaterPerDrawUniforms = new(StringComparer.Ordinal)
+    {
+        "modelMatrix",
+        "columnBlocks",
+        "vhStandInQuarters",
+        "vhOceanity",
+        "maskSectionOriginX",
+        "maskSectionOriginZ",
+        "noiseOrigin",
+        "sectionSize",
+        "openEdges",
+    };
+
+    static readonly HashSet<string> WaterDepthIndirectLeanWrittenUniforms = new(StringComparer.Ordinal)
     {
         // Frame uniforms written by ApplyWaterDepthUniforms
         "viewMatrix",
@@ -118,17 +171,57 @@ public partial class LodTerrainRenderer
         "waterJunctionDepth",
         "vhWaterDepthTexelScale",
         "vanillaWaterDepth",
-        // Per-draw uniforms written by TrySetupWaterEntry
-        "modelMatrix",
-        "columnBlocks",
-        "vhStandInQuarters",
-        "vhOceanity",
-        "maskSectionOriginX",
-        "maskSectionOriginZ",
-        "noiseOrigin",
-        "sectionSize",
-        "openEdges",
     };
+
+    static readonly HashSet<string> WaterDepthLeanWrittenUniforms = new(
+        WaterDepthIndirectLeanWrittenUniforms.Concat(WaterPerDrawUniforms),
+        StringComparer.Ordinal);
+
+    internal static bool EvaluateWaterDepthIndirectActiveUniforms(
+        IEnumerable<string> activeUniformNames,
+        out bool leanOk,
+        out string? forbiddenPerDrawUniform,
+        out string? uncoveredUniform)
+    {
+        leanOk = true;
+        forbiddenPerDrawUniform = null;
+        uncoveredUniform = null;
+        foreach (string name in activeUniformNames)
+        {
+            if (string.IsNullOrEmpty(name)) continue;
+            if (WaterPerDrawUniforms.Contains(name))
+            {
+                leanOk = false;
+                forbiddenPerDrawUniform = name;
+                return false;
+            }
+            if (leanOk
+                && !WaterDepthIndirectLeanWrittenUniforms.Contains(name)
+                && !WaterDepthEngineUseUniforms.Contains(name))
+            {
+                leanOk = false;
+                uncoveredUniform = name;
+            }
+        }
+        return true;
+    }
+
+    internal static bool EvaluateWaterOitIndirectActiveUniforms(
+        IEnumerable<string> activeUniformNames,
+        out string? forbiddenPerDrawUniform)
+    {
+        forbiddenPerDrawUniform = null;
+        foreach (string name in activeUniformNames)
+        {
+            if (string.IsNullOrEmpty(name)) continue;
+            if (WaterPerDrawUniforms.Contains(name))
+            {
+                forbiddenPerDrawUniform = name;
+                return false;
+            }
+        }
+        return true;
+    }
 
     // Vertexwarp globals uploaded by ShaderProgramBase.Use() (never by ApplyFrameUniforms).
     internal static readonly HashSet<string> WaterDepthEngineUseUniforms = new(StringComparer.Ordinal)
@@ -173,6 +266,7 @@ public partial class LodTerrainRenderer
         LodHeightSpan GetWaterHeightSpan(long key);
         bool BoxInView(double minX, double minY, double minZ, double maxX, double maxY, double maxZ);
         float ResolveOceanity(long key, double originX, double originZ, int footprint);
+        void NoteOceanitySkippedOutOfReach();
         int ResolveStandInQuarters(long key);
         byte ResolveOpenEdges(long key);
         float ResolveLightTile(long key);
@@ -237,6 +331,43 @@ public partial class LodTerrainRenderer
             valid = true;
         }
 
+        /// <summary>
+        /// Exact conservative horizontal wave-reach cutoff for oceanity lookup gating.
+        /// When active shader uniforms prove zero horizontal warp in engine vertexwarp.vsh,
+        /// waveFade is guaranteed 0 beyond viewDistance + waveReach (plus 1 block for float
+        /// rounding). Under any active horizontal warp effect, returns PositiveInfinity so
+        /// oceanity resolves normally without duplicating engine noise bounds.
+        /// </summary>
+        public static double ComputeWaveReachCutoff(
+            float viewDistance,
+            int seamStripBlocks,
+            float waveReachBlocks,
+            float glitchWaviness,
+            float globalWarpIntensity,
+            int perceptionEffectId,
+            float perceptionEffectIntensity)
+        {
+            if (seamStripBlocks <= 0 || waveReachBlocks <= 0f) return 0.0;
+            if (glitchWaviness > 0.1f
+                || globalWarpIntensity > 0f
+                || (perceptionEffectId == 2 && perceptionEffectIntensity > 0f))
+            {
+                return double.PositiveInfinity;
+            }
+            return Math.Max(0.0, viewDistance) + waveReachBlocks + 1.0;
+        }
+
+        public static bool SectionWithinWaveReach(
+            double originX, double originZ, int footprint,
+            double camX, double camZ, double waveReachCutoff)
+        {
+            if (waveReachCutoff <= 0.0) return false;
+            if (double.IsPositiveInfinity(waveReachCutoff)) return true;
+            double dx = Math.Max(0.0, Math.Max(originX - camX, camX - (originX + footprint)));
+            double dz = Math.Max(0.0, Math.Max(originZ - camZ, camZ - (originZ + footprint)));
+            return dx * dx + dz * dz < waveReachCutoff * waveReachCutoff;
+        }
+
         public static bool TryPrepareEntry<TProvider>(
             ref WaterDrawEntry entry,
             double camX,
@@ -249,7 +380,8 @@ public partial class LodTerrainRenderer
             bool needSurfaceDetails,
             ref TProvider provider,
             out double relX,
-            out double relZ)
+            out double relZ,
+            double waveReachCutoff = double.PositiveInfinity)
             where TProvider : struct, ILodWaterEntryProvider
         {
             relX = 0.0;
@@ -282,11 +414,25 @@ public partial class LodTerrainRenderer
                 return false;
             }
 
-            if (!entry.DepthDetailsResolved)
+            if (!entry.StandInResolved)
             {
-                entry.Oceanity = provider.ResolveOceanity(entry.Key, entry.OriginX, entry.OriginZ, entry.Footprint);
                 entry.StandInQuarters = provider.ResolveStandInQuarters(entry.Key);
-                entry.DepthDetailsResolved = true;
+                entry.StandInResolved = true;
+            }
+
+            if (!entry.OceanityResolved)
+            {
+                if (SectionWithinWaveReach(entry.OriginX, entry.OriginZ, entry.Footprint,
+                    camX, camZ, waveReachCutoff))
+                {
+                    entry.Oceanity = provider.ResolveOceanity(entry.Key, entry.OriginX, entry.OriginZ, entry.Footprint);
+                    entry.OceanityResolved = true;
+                }
+                else
+                {
+                    entry.Oceanity = 0f;
+                    provider.NoteOceanitySkippedOutOfReach();
+                }
             }
 
             if (needSurfaceDetails && !entry.SurfaceDetailsResolved)
@@ -314,6 +460,8 @@ public partial class LodTerrainRenderer
         public float ResolveOceanity(long key, double originX, double originZ, int footprint) =>
             renderer.SectionOceanity(key, originX, originZ, footprint);
 
+        public void NoteOceanitySkippedOutOfReach() => renderer.OceanitySkippedOutOfReach++;
+
         public int ResolveStandInQuarters(long key) =>
             renderer.StandInQuartersFor(key);
 
@@ -322,6 +470,19 @@ public partial class LodTerrainRenderer
 
         public float ResolveLightTile(long key) =>
             renderer.blockLightTiles.TileNumber(key);
+    }
+
+    double ActiveWaterWaveReachCutoff(float viewDistance)
+    {
+        DefaultShaderUniforms uniforms = capi.Render.ShaderUniforms;
+        return LodWaterDrawCache.ComputeWaveReachCutoff(
+            viewDistance,
+            WaterSeamStripBlocks,
+            WaterWaveReachBlocks,
+            uniforms.GlitchWaviness,
+            uniforms.GlobalWorldWarp,
+            uniforms.PerceptionEffectId,
+            uniforms.PerceptionEffectIntensity);
     }
 
     void InvalidateWaterDrawEntries() => waterDrawCache.Invalidate();
@@ -339,15 +500,12 @@ public partial class LodTerrainRenderer
         return waterDrawCache.Entries;
     }
 
-    byte ComputeOpenEdges(long key) => (byte)(
-        (HasNeighbourData(key, -1, 0) ? 0 : LodGpuSectionFacts.OpenMinusX)
-        | (HasNeighbourData(key, 1, 0) ? 0 : LodGpuSectionFacts.OpenPlusX)
-        | (HasNeighbourData(key, 0, -1) ? 0 : LodGpuSectionFacts.OpenMinusZ)
-        | (HasNeighbourData(key, 0, 1) ? 0 : LodGpuSectionFacts.OpenPlusZ));
+    byte ComputeOpenEdges(long key) => CachedOpenEdges(key);
 
     bool TrySetupWaterEntry(
         ref WaterDrawEntry entry,
         float cullDistSq,
+        double waveReachCutoff,
         bool needSurfaceUniforms,
         bool uploadNoiseOrigin,
         bool uploadSectionSize,
@@ -366,7 +524,8 @@ public partial class LodTerrainRenderer
             needSurfaceDetails: needNoise || needEdges,
             ref provider,
             out double relX,
-            out double relZ))
+            out double relZ,
+            waveReachCutoff))
         {
             return false;
         }
@@ -397,20 +556,14 @@ public partial class LodTerrainRenderer
         return true;
     }
 
-    void InspectWaterDepthActiveUniforms(IShaderProgram program)
+    bool TryReadActiveUniforms(IShaderProgram program, out List<string>? activeNames, out string failureReason)
     {
-        waterDepthLeanUniformsOk = false;
-        waterDepthNeedsNoiseOrigin = true;
-        waterDepthNeedsSectionSize = true;
-        waterDepthNeedsOpenEdges = true;
-        WaterDepthUniformPath = "full (fallback: uninspected)";
-
+        activeNames = null;
+        failureReason = "";
         if (program is not ShaderProgramBase native || native.ProgramId <= 0)
         {
-            WaterDepthUniformPath = "full (fallback: non-native shader program)";
-            capi.Logger.Warning(
-                "[Landscapes] water-depth lean uniforms disabled (non-native shader program); using full frame uniforms.");
-            return;
+            failureReason = "non-native shader program";
+            return false;
         }
 
         try
@@ -419,54 +572,130 @@ public partial class LodTerrainRenderer
             GL.GetProgram(native.ProgramId, GetProgramParameterName.ActiveUniforms, out int activeCount);
             if (GL.GetError() != ErrorCode.NoError || activeCount < 0)
             {
-                WaterDepthUniformPath = "full (fallback: GL active-uniform query failed)";
-                capi.Logger.Warning(
-                    "[Landscapes] water-depth lean uniforms disabled (GL active-uniform query failed); using full frame uniforms.");
-                return;
+                failureReason = "GL active-uniform query failed";
+                return false;
             }
 
-            var activeNames = new List<string>(activeCount);
+            var names = new List<string>(activeCount);
             for (int i = 0; i < activeCount; i++)
             {
                 string name = GL.GetActiveUniform(native.ProgramId, i, out _, out _);
-                if (!string.IsNullOrEmpty(name)) activeNames.Add(name);
+                if (!string.IsNullOrEmpty(name)) names.Add(name);
             }
             if (GL.GetError() != ErrorCode.NoError)
             {
-                WaterDepthUniformPath = "full (fallback: GL uniform enumeration failed)";
-                capi.Logger.Warning(
-                    "[Landscapes] water-depth lean uniforms disabled (GL uniform enumeration failed); using full frame uniforms.");
-                return;
+                failureReason = "GL uniform enumeration failed";
+                return false;
             }
 
-            if (EvaluateWaterDepthActiveUniforms(
-                activeNames,
-                out bool needsNoiseOrigin,
-                out bool needsSectionSize,
-                out bool needsOpenEdges,
-                out string? uncovered))
-            {
-                waterDepthLeanUniformsOk = true;
-                waterDepthNeedsNoiseOrigin = needsNoiseOrigin;
-                waterDepthNeedsSectionSize = needsSectionSize;
-                waterDepthNeedsOpenEdges = needsOpenEdges;
-                WaterDepthUniformPath = "lean";
-            }
-            else
-            {
-                WaterDepthUniformPath = "full (fallback: uncovered " + uncovered + ")";
-                capi.Logger.Warning(
-                    "[Landscapes] water-depth lean uniforms disabled (uncovered active uniform '{0}'); using full frame uniforms.",
-                    uncovered);
-            }
+            activeNames = names;
+            return true;
         }
         catch (Exception e)
         {
-            WaterDepthUniformPath = "full (fallback: " + e.Message + ")";
+            failureReason = e.Message;
+            return false;
+        }
+    }
+
+    void InspectWaterDepthActiveUniforms(IShaderProgram program)
+    {
+        waterDepthLeanUniformsOk = false;
+        waterDepthNeedsNoiseOrigin = true;
+        waterDepthNeedsSectionSize = true;
+        waterDepthNeedsOpenEdges = true;
+        WaterDepthUniformPath = "full (fallback: uninspected)";
+
+        if (!TryReadActiveUniforms(program, out List<string>? activeNames, out string readFailure))
+        {
+            WaterDepthUniformPath = "full (fallback: " + readFailure + ")";
             capi.Logger.Warning(
                 "[Landscapes] water-depth lean uniforms disabled ({0}); using full frame uniforms.",
-                e.Message);
+                readFailure);
+            return;
         }
+
+        if (EvaluateWaterDepthActiveUniforms(
+            activeNames!,
+            out bool needsNoiseOrigin,
+            out bool needsSectionSize,
+            out bool needsOpenEdges,
+            out string? uncovered))
+        {
+            waterDepthLeanUniformsOk = true;
+            waterDepthNeedsNoiseOrigin = needsNoiseOrigin;
+            waterDepthNeedsSectionSize = needsSectionSize;
+            waterDepthNeedsOpenEdges = needsOpenEdges;
+            WaterDepthUniformPath = "lean";
+        }
+        else
+        {
+            WaterDepthUniformPath = "full (fallback: uncovered " + uncovered + ")";
+            capi.Logger.Warning(
+                "[Landscapes] water-depth lean uniforms disabled (uncovered active uniform '{0}'); using full frame uniforms.",
+                uncovered);
+        }
+    }
+
+    bool InspectWaterDepthIndirectActiveUniforms(IShaderProgram program)
+    {
+        waterDepthIndirectLeanUniformsOk = false;
+        WaterDepthIndirectUniformPath = "uninspected";
+
+        if (!TryReadActiveUniforms(program, out List<string>? activeNames, out string readFailure))
+        {
+            WaterDepthIndirectUniformPath = "REJECTED (" + readFailure + ")";
+            capi.Logger.Error(
+                "[Landscapes] indirect water-depth shader rejected ({0}); active-uniform verification is required.",
+                readFailure);
+            return false;
+        }
+
+        if (!EvaluateWaterDepthIndirectActiveUniforms(
+            activeNames!,
+            out bool leanOk,
+            out string? forbiddenPerDraw,
+            out string? uncovered))
+        {
+            WaterDepthIndirectUniformPath = "REJECTED (forbidden per-draw uniform " + forbiddenPerDraw + ")";
+            capi.Logger.Error(
+                "[Landscapes] indirect water-depth shader rejected: per-draw uniform '{0}' remained active.",
+                forbiddenPerDraw);
+            return false;
+        }
+
+        waterDepthIndirectLeanUniformsOk = leanOk;
+        WaterDepthIndirectUniformPath = leanOk
+            ? "lean"
+            : "full (fallback: uncovered " + uncovered + ")";
+        if (!leanOk)
+        {
+            capi.Logger.Warning(
+                "[Landscapes] indirect water-depth lean uniforms disabled (uncovered active uniform '{0}'); using full frame uniforms.",
+                uncovered);
+        }
+        return true;
+    }
+
+    bool InspectWaterOitIndirectActiveUniforms(IShaderProgram program)
+    {
+        if (!TryReadActiveUniforms(program, out List<string>? activeNames, out string readFailure))
+        {
+            capi.Logger.Error(
+                "[Landscapes] indirect water OIT shader rejected ({0}); active-uniform verification is required.",
+                readFailure);
+            return false;
+        }
+
+        if (!EvaluateWaterOitIndirectActiveUniforms(activeNames!, out string? forbiddenPerDraw))
+        {
+            capi.Logger.Error(
+                "[Landscapes] indirect water OIT shader rejected: per-draw uniform '{0}' remained active.",
+                forbiddenPerDraw);
+            return false;
+        }
+
+        return true;
     }
 
     void ApplyWaterDepthUniforms(IShaderProgram target, float viewDistance)
@@ -606,6 +835,12 @@ public partial class LodTerrainRenderer
         frameTimingOpen = true;
         beforeStageTicks = 0;
         beforeStageRan = true;
+        waterIndirectThisFrame = false;
+        waterDepthTransientMissingThisFrame = false;
+        WaterIndirectDepthBatches = 0;
+        WaterIndirectDepthCommands = 0;
+        WaterIndirectOitBatches = 0;
+        WaterIndirectOitCommands = 0;
         WaterDepthDraws = 0;
         waterDepthCompletedThisFrame = false;
         WaterDepthSkipReason = "not run";
@@ -650,6 +885,7 @@ public partial class LodTerrainRenderer
         LoadWaterRepairShader();
         LoadWaterResolveShader();
         waterDepthFailed = false;
+        waterDepthIndirectFailed = false;
         waterJunctionFailed = false;
         if (waterDepthShaderOk)
             capi.Logger.Detail("[Landscapes] cached water-depth shader ready.");
@@ -657,18 +893,49 @@ public partial class LodTerrainRenderer
             capi.Logger.Error(
                 "[Landscapes] cached water-depth shader unavailable; when murk/coverage "
                 + "is requested cached water will be suppressed instead of using vanilla-only depth.");
+
+        waterDepthIndirectProg = capi.Shader.NewShaderProgram();
+        waterDepthIndirectProg.AssetDomain = "dodenslandscapes";
+        waterDepthIndirectProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
+        waterDepthIndirectProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
+        RegisterShader("lodwaterdepthindirect", waterDepthIndirectProg);
+        waterDepthIndirectShaderOk = waterDepthIndirectProg.Compile();
+        if (waterDepthIndirectShaderOk)
+        {
+            LodTerrainSamplerLayout.Configure(waterDepthIndirectProg);
+            waterDepthIndirectShaderOk = InspectWaterDepthIndirectActiveUniforms(waterDepthIndirectProg);
+        }
+        else
+        {
+            waterDepthIndirectLeanUniformsOk = false;
+            WaterDepthIndirectUniformPath = "shader unavailable";
+        }
+        if (waterDepthIndirectShaderOk)
+            capi.Logger.Detail("[Landscapes] indirect cached water-depth shader ready.");
+        else
+            capi.Logger.Error(
+                "[Landscapes] indirect cached water-depth shader unavailable; indirect water "
+                + "will fail visibly until resolved (.dlwater indirect off uses per-section draws).");
     }
 
     void DrawWaterDepthBefore(float dt)
     {
+        bool useIndirect = waterIndirectThisFrame;
+        IShaderProgram? activeProg = useIndirect ? waterDepthIndirectProg : waterDepthProg;
+        bool shaderReady = useIndirect
+            ? waterDepthIndirectShaderOk && !waterDepthIndirectFailed
+                && waterMirror != null && waterIndirectDrawer is { Ready: true }
+                && waterIndirectBuilder != null
+            : waterDepthShaderOk && !waterDepthFailed;
+
         if (!preparedFrameReady || !WaterGroundMurk || !WaterDepthCoverage
-            || !WaterSurfaceVisible || !waterDepthShaderOk || waterDepthFailed
-            || waterDepthProg == null || waterDepthProg.LoadError || waterMeshes.Count == 0)
+            || !WaterSurfaceVisible || !shaderReady
+            || activeProg == null || activeProg.LoadError || waterMeshes.Count == 0)
         {
             WaterDepthSkipReason = !preparedFrameReady ? "frame not prepared"
                 : !WaterGroundMurk ? "murk off" : !WaterDepthCoverage ? "coverage off"
                 : !WaterSurfaceVisible ? "surface off" : waterMeshes.Count == 0 ? "no meshes"
-                : "depth shader unavailable";
+                : useIndirect ? "indirect depth unavailable" : "depth shader unavailable";
             return;
         }
         // The engine's Before renderer stops its shader before returning. Do not take
@@ -767,15 +1034,19 @@ public partial class LodTerrainRenderer
             GL.ColorMask(false, false, false, false);
             // Never clear: the nearest of existing vanilla water and surviving cached
             // water belongs in this separate image. Primary terrain depth is untouched.
-            prog = waterDepthProg;
+            prog = activeProg;
             indirectPassActive = false;
+            float approvedView = ApprovedViewDistance();
+            double waveReachCutoff = ActiveWaterWaveReachCutoff(approvedView);
             LodHitchMarks.Scope uniformsPart = LodHitchMarks.EnterCapturePart(
                 HitchWaterDepthBetween, HitchWaterDepthUniforms);
             try
             {
                 prog.Use();
-                float approvedView = ApprovedViewDistance();
-                if (waterDepthLeanUniformsOk) ApplyWaterDepthUniforms(prog, approvedView);
+                bool leanUniforms = useIndirect
+                    ? waterDepthIndirectLeanUniformsOk
+                    : waterDepthLeanUniformsOk;
+                if (leanUniforms) ApplyWaterDepthUniforms(prog, approvedView);
                 else ApplyFrameUniforms(prog, approvedView);
                 prog.Uniform("maskDebug", 0);
                 prog.Uniform("waterJunctionDepth", 0);
@@ -787,22 +1058,75 @@ public partial class LodTerrainRenderer
             finally { uniformsPart.Leave(); }
 
             float cullSq = LodFarDistance.CullDistanceSquared(FarViewDistanceCap);
+            bool transientMissing = false;
+            string? transientReason = null;
             // A requested capture also records the old mask-only result in this exact
             // frame. Ordinary frames need one mesh traversal. Depth-min composition
             // makes the diagnostic traversal observational: it cannot change the result.
             // Majority draws elsewhere and resolves afterwards, so there it would not be.
             if (junctionReady && waterCaptureDirectory != null && !majority)
             {
-                DrawWaterDepthMeshes(cullSq);
-                CaptureWaterImage("02-mask-only-liquid-depth", EnumFrameBuffer.LiquidDepth, depth: true);
-                WaterDepthDraws = 0;
+                if (useIndirect)
+                {
+                    var captureOutcome = DrawWaterDepthIndirectMeshes(cullSq, waveReachCutoff, out string? reason);
+                    if (captureOutcome == WaterIndirectSubmitOutcome.TransientMissing)
+                    {
+                        transientMissing = true;
+                        transientReason = reason;
+                    }
+                    else if (captureOutcome == WaterIndirectSubmitOutcome.Failed)
+                    {
+                        throw new InvalidOperationException(reason ?? "indirect water-depth capture draw failed");
+                    }
+                }
+                else
+                {
+                    DrawWaterDepthMeshes(cullSq, waveReachCutoff);
+                }
+                if (!transientMissing)
+                {
+                    CaptureWaterImage("02-mask-only-liquid-depth", EnumFrameBuffer.LiquidDepth, depth: true);
+                    WaterDepthDraws = 0;
+                }
             }
-            prog.Uniform("waterJunctionDepth", junctionReady ? 1 : 0);
-            LodHitchMarks.Scope drawPart = LodHitchMarks.EnterCapturePart(
-                HitchWaterDepthBetween, HitchWaterDepthDraw);
-            try { DrawWaterDepthMeshes(cullSq); }
-            finally { drawPart.Leave(); }
+            if (!transientMissing)
+            {
+                prog.Uniform("waterJunctionDepth", junctionReady ? 1 : 0);
+                LodHitchMarks.Scope drawPart = LodHitchMarks.EnterCapturePart(
+                    HitchWaterDepthBetween, HitchWaterDepthDraw);
+                try
+                {
+                    if (useIndirect)
+                    {
+                        var outcome = DrawWaterDepthIndirectMeshes(cullSq, waveReachCutoff, out string? reason);
+                        if (outcome == WaterIndirectSubmitOutcome.TransientMissing)
+                        {
+                            transientMissing = true;
+                            transientReason = reason;
+                        }
+                        else if (outcome == WaterIndirectSubmitOutcome.Failed)
+                        {
+                            throw new InvalidOperationException(reason ?? "indirect water-depth draw failed");
+                        }
+                    }
+                    else
+                    {
+                        DrawWaterDepthMeshes(cullSq, waveReachCutoff);
+                    }
+                }
+                finally { drawPart.Leave(); }
+            }
             prog.Stop();
+            if (transientMissing)
+            {
+                // Transient per-frame mirror gap (e.g., awaiting reclaim or backfill): fail visibly
+                // for THIS frame without latching waterDepthIndirectFailed, and tell OIT to skip
+                // this frame transiently too so neither stage latches a permanent session failure.
+                waterDepthTransientMissingThisFrame = true;
+                WaterDepthSkipReason = "indirect depth missing section";
+                ReportRequiredWaterFailure(transientReason ?? "indirect water section unavailable");
+                return;
+            }
             LodHitchMarks.Scope postPart = LodHitchMarks.EnterCapturePart(
                 HitchWaterDepthBetween, HitchWaterDepthPost);
             try
@@ -818,14 +1142,15 @@ public partial class LodTerrainRenderer
         }
         catch (Exception e)
         {
-            waterDepthFailed = true;
-            WaterDepthSkipReason = "depth draw failed";
+            if (useIndirect) waterDepthIndirectFailed = true;
+            else waterDepthFailed = true;
+            WaterDepthSkipReason = useIndirect ? "indirect depth draw failed" : "depth draw failed";
             ReportRequiredWaterFailure("cached water-depth draw failed: " + e.Message);
         }
         finally
         {
             if (timeDepth) gpuTelemetry.EndWaterDepth();
-            if (ShaderProgramBase.CurrentShaderProgram == waterDepthProg) waterDepthProg.Stop();
+            if (ShaderProgramBase.CurrentShaderProgram == activeProg) activeProg.Stop();
             prog = previous;
             indirectPassActive = previousBuilding;
             culledThisFrame = previousCulled;
@@ -835,7 +1160,8 @@ public partial class LodTerrainRenderer
             pipeline.Restore();
             if (!LodGlStateGuard.TryRestore(stateApi, state, out string restoreFailure))
             {
-                waterDepthFailed = true;
+                if (useIndirect) waterDepthIndirectFailed = true;
+                else waterDepthFailed = true;
                 waterDepthCompletedThisFrame = false;
                 ReportRequiredWaterFailure("water-depth state restore failed: " + restoreFailure);
             }
@@ -843,7 +1169,7 @@ public partial class LodTerrainRenderer
         }
     }
 
-    void DrawWaterDepthMeshes(float cullSq)
+    void DrawWaterDepthMeshes(float cullSq, double waveReachCutoff)
     {
         Span<WaterDrawEntry> entries = EnsureWaterDrawEntries();
         bool needSurface = !waterDepthLeanUniformsOk;
@@ -853,7 +1179,7 @@ public partial class LodTerrainRenderer
         for (int i = 0; i < entries.Length; i++)
         {
             ref WaterDrawEntry entry = ref entries[i];
-            if (!TrySetupWaterEntry(ref entry, cullSq,
+            if (!TrySetupWaterEntry(ref entry, cullSq, waveReachCutoff,
                 needSurfaceUniforms: needSurface,
                 uploadNoiseOrigin: uploadNoise,
                 uploadSectionSize: uploadSize,
@@ -864,5 +1190,166 @@ public partial class LodTerrainRenderer
             capi.Render.RenderMesh(entry.Mesh);
             WaterDepthDraws++;
         }
+    }
+
+    internal enum WaterIndirectSubmitOutcome
+    {
+        Submitted,
+        Empty,
+        TransientMissing,
+        Failed,
+    }
+
+    internal readonly record struct WaterIndirectSubmitStats(
+        int Batches,
+        int Commands,
+        int Sections,
+        long Vertices,
+        long Indices);
+
+    /// <summary>
+    /// Shared CPU-ordered indirect submission routine used by both water depth and water OIT.
+    /// Preflights every visible section before encoding or drawing, calls <see cref="LodGpuIndirectBuilder.End(LodGpuArena, LodGpuArena)"/>
+    /// before checking <see cref="LodGpuIndirectBuilder.CommandCount"/>, distinguishes transient
+    /// mirror gaps from persistent drawer faults, and returns <see cref="WaterIndirectSubmitOutcome.Empty"/>
+    /// cleanly when no sections survive culling.
+    /// </summary>
+    internal static WaterIndirectSubmitOutcome SubmitWaterIndirect<TProvider>(
+        Span<WaterDrawEntry> entries,
+        LodGpuGeometryMirror mirror,
+        LodGpuIndirectBuilder builder,
+        LodGpuIndirectDrawer drawer,
+        double camX,
+        double camY,
+        double camZ,
+        double worldHeightBlocks,
+        float cullDistSq,
+        double waveReachCutoff,
+        bool needSurfaceDetails,
+        ref int culledCount,
+        ref int verticalCulledCount,
+        ref TProvider provider,
+        out WaterIndirectSubmitStats stats,
+        out string? failureReason)
+        where TProvider : struct, ILodWaterEntryProvider
+    {
+        stats = default;
+        failureReason = null;
+        if (!drawer.Ready)
+        {
+            failureReason = "indirect water drawer is unavailable: " + drawer.FailureReason;
+            return WaterIndirectSubmitOutcome.Failed;
+        }
+
+        builder.Begin();
+        int added = 0;
+        long vertices = 0;
+        long indices = 0;
+        for (int i = 0; i < entries.Length; i++)
+        {
+            ref WaterDrawEntry entry = ref entries[i];
+            if (!LodWaterDrawCache.TryPrepareEntry(
+                ref entry,
+                camX, camY, camZ, worldHeightBlocks,
+                cullDistSq,
+                ref culledCount,
+                ref verticalCulledCount,
+                needSurfaceDetails: needSurfaceDetails,
+                ref provider,
+                out double relX,
+                out double relZ,
+                waveReachCutoff))
+            {
+                continue;
+            }
+
+            if (!mirror.TryGet(entry.Key, out LodGpuGeometryMirror.MirroredSection section))
+            {
+                builder.AddMissing();
+                failureReason = $"water section {entry.Key} is missing from the indirect water arena";
+                return WaterIndirectSubmitOutcome.TransientMissing;
+            }
+
+            var facts = new LodGpuSectionFacts(
+                entry.Key,
+                (float)relX, (float)-camY, (float)relZ,
+                entry.Footprint,
+                (float)entry.OriginX, (float)entry.OriginZ,
+                entry.ColumnBlocks,
+                entry.MaskOriginX,
+                entry.MaskOriginZ,
+                needSurfaceDetails ? entry.OpenEdges : (byte)0,
+                StandInQuarters: entry.StandInQuarters,
+                Oceanity: entry.Oceanity);
+
+            if (!builder.Add(section, facts))
+            {
+                failureReason = $"water section {entry.Key} was rejected by the indirect command builder";
+                return WaterIndirectSubmitOutcome.TransientMissing;
+            }
+
+            added++;
+            vertices += section.VertexCount;
+            indices += section.IndexCount;
+        }
+
+        if (added == 0)
+            return WaterIndirectSubmitOutcome.Empty;
+
+        builder.End(mirror.VertexArena, mirror.IndexArena);
+        if (builder.CommandCount == 0)
+            return WaterIndirectSubmitOutcome.Empty;
+
+        if (!drawer.Draw(builder))
+        {
+            failureReason = "indirect water draw failed: "
+                + (string.IsNullOrEmpty(drawer.FailureReason) ? "drawer refused batch" : drawer.FailureReason);
+            return WaterIndirectSubmitOutcome.Failed;
+        }
+
+        stats = new WaterIndirectSubmitStats(
+            drawer.LastBatches, drawer.LastCommands, added, vertices, indices);
+        return WaterIndirectSubmitOutcome.Submitted;
+    }
+
+    WaterIndirectSubmitOutcome DrawWaterDepthIndirectMeshes(
+        float cullSq, double waveReachCutoff, out string? failureReason)
+    {
+        if (waterMirror == null || waterIndirectBuilder == null || waterIndirectDrawer == null)
+        {
+            failureReason = "indirect water arena/builder/drawer is unavailable";
+            return WaterIndirectSubmitOutcome.Failed;
+        }
+
+        Span<WaterDrawEntry> entries = EnsureWaterDrawEntries();
+        var provider = new RendererWaterEntryProvider(this);
+        WaterIndirectSubmitOutcome outcome = SubmitWaterIndirect(
+            entries,
+            waterMirror,
+            waterIndirectBuilder,
+            waterIndirectDrawer,
+            camPos.X, camPos.Y, camPos.Z, worldHeight,
+            cullSq,
+            waveReachCutoff,
+            needSurfaceDetails: !waterDepthIndirectLeanUniformsOk,
+            ref culledThisFrame,
+            ref verticalCulledThisFrame,
+            ref provider,
+            out WaterIndirectSubmitStats stats,
+            out failureReason);
+
+        if (outcome == WaterIndirectSubmitOutcome.Empty)
+        {
+            WaterIndirectDepthBatches = 0;
+            WaterIndirectDepthCommands = 0;
+        }
+        else if (outcome == WaterIndirectSubmitOutcome.Submitted)
+        {
+            WaterDepthDraws += stats.Sections;
+            WaterIndirectDepthBatches = stats.Batches;
+            WaterIndirectDepthCommands = stats.Commands;
+        }
+
+        return outcome;
     }
 }

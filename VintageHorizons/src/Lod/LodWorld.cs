@@ -235,6 +235,9 @@ public class LodWorld
     /// <summary>Every key (all levels) that holds data or has any descendant with data. Drives quadtree descent.</summary>
     public readonly HashSet<long> HasDataSet = new();
 
+    /// <summary>Changes only when section presence in <see cref="HasDataSet"/> changes.</summary>
+    public long HasDataRevision { get; private set; }
+
     /// <summary>
     /// Keys that name an actual resident, local-store, or offered remote section.
     /// Structural ancestors synthesised only for quadtree descent are deliberately absent.
@@ -581,7 +584,7 @@ public class LodWorld
     {
         while (true)
         {
-            HasDataSet.Add(key);
+            if (HasDataSet.Add(key)) HasDataRevision++;
             if (KeyLevel(key) == MaxLevel)
             {
                 TopLevelKeys.Add(key);
@@ -859,6 +862,7 @@ public class LodWorld
         persistenceRevisions.Clear();
         queuedSaveRevisions.Clear();
         HasDataSet.Clear();
+        HasDataRevision++;
         AvailableDataSet.Clear();
         AvailableDataRevision++;
         SnowStateObservationRevision = 0;

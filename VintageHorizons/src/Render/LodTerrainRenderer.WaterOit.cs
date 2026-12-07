@@ -12,8 +12,11 @@ public partial class LodTerrainRenderer
     const int WaterOitStartupErrorChecks = 240;
     BeforeStageRenderer? waterOitRenderer;
     IShaderProgram? waterOitProg;
+    IShaderProgram? waterOitIndirectProg;
     bool waterOitShaderOk;
     bool waterOitFailed;
+    bool waterOitIndirectShaderOk;
+    bool waterOitIndirectFailed;
     bool previousWaterOit;
     int waterOitErrorChecksLeft = WaterOitStartupErrorChecks;
     bool waterOitReportedPendingError;
@@ -57,6 +60,7 @@ public partial class LodTerrainRenderer
         waterOitShaderOk = waterOitProg.Compile();
         if (waterOitShaderOk) LodTerrainSamplerLayout.Configure(waterOitProg);
         waterOitFailed = false;
+        waterOitIndirectFailed = false;
         waterJunctionSurfaceFailed = false;
         revealageBeforeFailed = false;
         waterOitErrorChecksLeft = WaterOitStartupErrorChecks;
@@ -67,6 +71,25 @@ public partial class LodTerrainRenderer
             capi.Logger.Error(
                 "[Landscapes] dedicated water OIT shader failed to compile; an OIT "
                 + "request will suppress cached water instead of selecting opaque rendering.");
+
+        waterOitIndirectProg = capi.Shader.NewShaderProgram();
+        waterOitIndirectProg.AssetDomain = "dodenslandscapes";
+        waterOitIndirectProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
+        waterOitIndirectProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
+        RegisterShader("lodwateroitindirect", waterOitIndirectProg);
+        waterOitIndirectShaderOk = waterOitIndirectProg.Compile();
+        if (waterOitIndirectShaderOk)
+        {
+            LodTerrainSamplerLayout.Configure(waterOitIndirectProg);
+            waterOitIndirectShaderOk = InspectWaterOitIndirectActiveUniforms(waterOitIndirectProg);
+        }
+        if (waterOitIndirectShaderOk)
+            capi.Logger.Detail(
+                "[Landscapes] indirect dedicated water OIT shader ready.");
+        else
+            capi.Logger.Error(
+                "[Landscapes] indirect dedicated water OIT shader failed to compile or validate; "
+                + "indirect water will fail visibly (.dlwater indirect off uses per-section draws).");
     }
 
     void PrepareWaterSurfaceStage()
@@ -75,22 +98,35 @@ public partial class LodTerrainRenderer
         var target = buffers != null && buffers.Count > (int)EnumFrameBuffer.Transparent
             ? buffers[(int)EnumFrameBuffer.Transparent] : null;
         bool transparent = capi.World is ClientMain client && client.doTransparentRenderPass;
-        bool available = waterOitShaderOk && !waterOitFailed && waterOitProg != null
-            && !waterOitProg.LoadError && target != null && !target.Disposed
+        waterIndirectThisFrame = WaterIndirectEnabled && WaterOitEnabled;
+        IShaderProgram? activeOitProg = waterIndirectThisFrame ? waterOitIndirectProg : waterOitProg;
+        bool oitShaderReady = waterIndirectThisFrame
+            ? waterOitIndirectShaderOk && !waterOitIndirectFailed
+                && waterMirror != null && waterIndirectDrawer is { Ready: true }
+                && waterIndirectBuilder != null
+            : waterOitShaderOk && !waterOitFailed;
+        bool available = oitShaderReady && activeOitProg != null
+            && !activeOitProg.LoadError && target != null && !target.Disposed
             && target.FboId != 0 && target.Width > 0 && target.Height > 0;
         bool depthReady = RequiredWaterDepthPrerequisitesAvailable(out string depthFailure);
         waterPipelineFailedThisFrame = WaterOitEnabled
             && (!transparent || !available || !depthReady);
         waterFrame.Prepare(frameCounter, currentWorldEpoch(),
             WaterOitEnabled, transparent, available && depthReady);
-        WaterPipelineStatus = waterFrame.UseOit ? "oit"
+        WaterIndirectStatus = !WaterOitEnabled ? "inactive (opaque pipeline)"
+            : !WaterIndirectEnabled ? "off (A/B)"
+            : waterPipelineFailedThisFrame ? "FAILED"
+            : "active";
+        WaterPipelineStatus = waterFrame.UseOit ? (waterIndirectThisFrame ? "oit (indirect)" : "oit")
             : !WaterOitEnabled ? "opaque (requested)"
             : !depthReady ? "FAILED: " + depthFailure
             : !transparent ? "FAILED: engine transparency is disabled"
+            : waterIndirectThisFrame ? "FAILED: indirect OIT is unavailable"
             : "FAILED: dedicated OIT is unavailable";
         if (waterPipelineFailedThisFrame)
             ReportRequiredWaterFailure(!depthReady ? depthFailure
                 : !transparent ? "engine transparency is disabled while OIT is requested"
+                : waterIndirectThisFrame ? "the indirect OIT shader/arena/drawer is unavailable"
                 : "the dedicated OIT shader/framebuffer is unavailable");
         if (previousWaterOit != waterFrame.UseOit)
         {
@@ -105,13 +141,22 @@ public partial class LodTerrainRenderer
     void DrawWaterOit(float dt)
     {
         if (!waterFrame.TryClaimOit(frameCounter, currentWorldEpoch())) return;
+        bool useIndirect = waterIndirectThisFrame;
+        IShaderProgram? activeProg = useIndirect ? waterOitIndirectProg : waterOitProg;
         long started = Stopwatch.GetTimestamp();
         try
         {
+            if (useIndirect && waterDepthTransientMissingThisFrame)
+            {
+                // Depth already logged the exact missing-section cause via ReportRequiredWaterFailure;
+                // set the skip reason and return without alternating the deduplicated failure message.
+                WaterOitSkipReason = "indirect depth missing section";
+                return;
+            }
             if (!RequiredWaterDepthCompleted(out string depthFailure))
                 throw new InvalidOperationException(depthFailure);
             var target = capi.Render.FrameBuffers[(int)EnumFrameBuffer.Transparent];
-            if (waterOitProg == null || waterOitProg.LoadError || target.Disposed
+            if (activeProg == null || activeProg.LoadError || target.Disposed
                 || GL.GetInteger(GetPName.DrawFramebufferBinding) != target.FboId)
                 throw new InvalidOperationException("OIT framebuffer/program changed after preparation");
             if (ShaderProgramBase.CurrentShaderProgram != null)
@@ -163,8 +208,10 @@ public partial class LodTerrainRenderer
                 // No ordinary GlToggleBlend call here: it replaces those functions.
                 GL.Disable(EnableCap.CullFace);
                 GL.DepthMask(false);
-                prog = waterOitProg;
+                prog = activeProg;
                 indirectPassActive = false;
+                float approvedView = ApprovedViewDistance();
+                double waveReachCutoff = ActiveWaterWaveReachCutoff(approvedView);
                 LodHitchMarks.Scope uniformsPart = LodHitchMarks.EnterCapturePart(
                     HitchWaterOitBetween, HitchWaterOitUniforms);
                 try
@@ -174,7 +221,7 @@ public partial class LodTerrainRenderer
                     // is this frame's: read its placement again, now that the game has moved it.
                     cloudShadow = Render.FarCloudShadows.Read(capi, camPos);
                     cloudShadowReadsCurrentMap = true;
-                    ApplyFrameUniforms(prog, ApprovedViewDistance());
+                    ApplyFrameUniforms(prog, approvedView);
                     RebindOwnSamplers(prog);
                     prog.Uniform("waterJunctionDepth", junctionReady ? 1 : 0);
                     prog.Uniform("waterJunctionSurface", surfaceJunctionReady ? 1 : 0);
@@ -200,25 +247,51 @@ public partial class LodTerrainRenderer
                 }
                 finally { uniformsPart.Leave(); }
 
+                bool transientMissing = false;
+                string? transientReason = null;
                 LodHitchMarks.Scope drawPart = LodHitchMarks.EnterCapturePart(
                     HitchWaterOitBetween, HitchWaterOitDraw);
                 try
                 {
-                    Span<WaterDrawEntry> entries = EnsureWaterDrawEntries();
-                    for (int i = 0; i < entries.Length; i++)
+                    if (useIndirect)
                     {
-                        ref WaterDrawEntry entry = ref entries[i];
-                        if (!TrySetupWaterEntry(ref entry, renderCullDistanceSquared,
-                            needSurfaceUniforms: true, uploadNoiseOrigin: true,
-                            uploadSectionSize: true, uploadOpenEdges: true))
+                        var outcome = DrawWaterOitIndirectMeshes(renderCullDistanceSquared, waveReachCutoff, out string? reason);
+                        if (outcome == WaterIndirectSubmitOutcome.TransientMissing)
                         {
-                            continue;
+                            transientMissing = true;
+                            transientReason = reason;
                         }
-                        SubmitWaterMesh(entry.Key, entry.Mesh);
-                        WaterOitDraws++;
+                        else if (outcome == WaterIndirectSubmitOutcome.Failed)
+                        {
+                            throw new InvalidOperationException(reason ?? "indirect water OIT draw failed");
+                        }
+                    }
+                    else
+                    {
+                        Span<WaterDrawEntry> entries = EnsureWaterDrawEntries();
+                        for (int i = 0; i < entries.Length; i++)
+                        {
+                            ref WaterDrawEntry entry = ref entries[i];
+                            if (!TrySetupWaterEntry(ref entry, renderCullDistanceSquared, waveReachCutoff,
+                                needSurfaceUniforms: true, uploadNoiseOrigin: true,
+                                uploadSectionSize: true, uploadOpenEdges: true))
+                            {
+                                continue;
+                            }
+                            SubmitWaterMesh(entry.Key, entry.Mesh);
+                            WaterOitDraws++;
+                        }
                     }
                 }
                 finally { drawPart.Leave(); }
+                if (transientMissing)
+                {
+                    gpuTelemetry.EndWater();
+                    waterTimingStarted = false;
+                    WaterOitSkipReason = transientReason ?? "indirect water section unavailable";
+                    ReportRequiredWaterFailure(WaterOitSkipReason);
+                    return;
+                }
                 if (waterOitErrorChecksLeft > 0)
                 {
                     ErrorCode drawError = GL.GetError();
@@ -235,7 +308,7 @@ public partial class LodTerrainRenderer
             finally
             {
                 if (waterTimingStarted) gpuTelemetry.EndWater();
-                if (ShaderProgramBase.CurrentShaderProgram == waterOitProg) waterOitProg.Stop();
+                if (ShaderProgramBase.CurrentShaderProgram == activeProg) activeProg.Stop();
                 prog = previous;
                 indirectPassActive = previousIndirect;
                 GL.DepthMask(depthWrite);
@@ -252,11 +325,56 @@ public partial class LodTerrainRenderer
         }
         catch (Exception e)
         {
-            waterOitFailed = true;
+            if (useIndirect) waterOitIndirectFailed = true;
+            else waterOitFailed = true;
             WaterOitSkipReason = e.Message;
             ReportRequiredWaterFailure("dedicated OIT draw failed: " + e.Message);
         }
         finally { beforeStageTicks += Stopwatch.GetTimestamp() - started; }
+    }
+
+    WaterIndirectSubmitOutcome DrawWaterOitIndirectMeshes(
+        float cullSq, double waveReachCutoff, out string? failureReason)
+    {
+        if (waterMirror == null || waterIndirectBuilder == null || waterIndirectDrawer == null)
+        {
+            failureReason = "indirect water arena/builder/drawer is unavailable";
+            return WaterIndirectSubmitOutcome.Failed;
+        }
+
+        Span<WaterDrawEntry> entries = EnsureWaterDrawEntries();
+        var provider = new RendererWaterEntryProvider(this);
+        WaterIndirectSubmitOutcome outcome = SubmitWaterIndirect(
+            entries,
+            waterMirror,
+            waterIndirectBuilder,
+            waterIndirectDrawer,
+            camPos.X, camPos.Y, camPos.Z, worldHeight,
+            cullSq,
+            waveReachCutoff,
+            needSurfaceDetails: true,
+            ref culledThisFrame,
+            ref verticalCulledThisFrame,
+            ref provider,
+            out WaterIndirectSubmitStats stats,
+            out failureReason);
+
+        if (outcome == WaterIndirectSubmitOutcome.Empty)
+        {
+            WaterIndirectOitBatches = 0;
+            WaterIndirectOitCommands = 0;
+        }
+        else if (outcome == WaterIndirectSubmitOutcome.Submitted)
+        {
+            WaterOitDraws += stats.Sections;
+            WaterDrawCalls += stats.Batches;
+            WaterDrawVertices += stats.Vertices;
+            WaterDrawIndices += stats.Indices;
+            WaterIndirectOitBatches = stats.Batches;
+            WaterIndirectOitCommands = stats.Commands;
+        }
+
+        return outcome;
     }
 
     /// <summary>
@@ -469,7 +587,8 @@ public partial class LodTerrainRenderer
     {
         if (waterFrame.UseOit && WaterOitSkipReason == "awaiting OIT")
         {
-            waterOitFailed = true;
+            if (waterIndirectThisFrame) waterOitIndirectFailed = true;
+            else waterOitFailed = true;
             WaterOitSkipReason = "OIT callback missing";
             ReportRequiredWaterFailure("the dedicated OIT callback did not run");
         }
@@ -481,9 +600,20 @@ public partial class LodTerrainRenderer
     public string DescribeWaterPipeline()
     {
         gpuTelemetry.RequestTiming();
-        return $"{WaterPipelineStatus}; OIT draws {WaterOitDraws}, skip {WaterOitSkipReason}; "
-            + $"depth uniforms {WaterDepthUniformPath}; candidates {WaterCandidatesWalked}; "
-            + $"oceanity {OceanityLookups} lookups ({OceanityMisses} misses, {OceanityExceptions} errors); "
+        string depthUniforms = waterIndirectThisFrame
+            ? $"indirect:{WaterDepthIndirectUniformPath}"
+            : WaterDepthUniformPath;
+        string indirectInfo = waterMirror != null
+            ? $"indirect {WaterIndirectStatus} (depth {WaterIndirectDepthBatches}b/{WaterIndirectDepthCommands}c, "
+                + $"OIT {WaterIndirectOitBatches}b/{WaterIndirectOitCommands}c, "
+                + $"{waterMirror.LiveBytes / (1024.0 * 1024.0):0.00}/{waterMirror.CommittedBytes / (1024.0 * 1024.0):0.00} MiB in "
+                + $"{waterMirror.VertexArena.PageCount}+{waterMirror.IndexArena.PageCount} pages)"
+            : $"indirect {WaterIndirectStatus} (no mirror)";
+        return $"{WaterPipelineStatus}; {indirectInfo}; OIT draws {WaterOitDraws}, skip {WaterOitSkipReason}; "
+            + $"depth uniforms {depthUniforms}; candidates {WaterCandidatesWalked}; "
+            + $"oceanity {OceanityLookups} lookups ({OceanityHits} hits, {OceanitySkippedOutOfReach} out-of-reach, "
+            + $"{OceanityNoRegionMisses} no-region, {OceanityEmptyMapMisses} empty-map, "
+            + $"{OceanityCooldownSuppressed} cooldown, {OceanityExceptions} errors); "
             + $"junction depth {WaterJunctionStatus}, surface fill {WaterJunctionSurfaceStatus}; "
             + $"GPU surface p95 {gpuTelemetry.WaterCost.P95Us:0} us ({gpuTelemetry.WaterCost.Calls} samples), "
             + $"depth+repair p95 {gpuTelemetry.WaterDepthCost.P95Us:0} us ({gpuTelemetry.WaterDepthCost.Calls} samples); "

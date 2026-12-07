@@ -158,6 +158,9 @@ layout(location = 5) in vec4 vhRecordOpenEdges;  // -X, +X, -Z, +Z, 1 = open
 flat out float vhColumnBlocks;
 #ifndef VH_NO_SEAM
 flat out ivec2 vhMaskSectionOrigin;
+#ifdef VH_WATER_INDIRECT
+flat out int vhStandInQuartersRecord;
+#endif
 #endif
 
 #define columnBlocks vhRecordNoise.z
@@ -272,7 +275,11 @@ uniform float leafSeasonFadeBlocks;
 //
 // vhOceanity is the game's own oceanity for this section, which sets the amplitude - it is a
 // five-fold swing between a pond and the open sea and cannot be guessed.
+#ifdef VH_WATER_INDIRECT
+#define vhOceanity intBitsToFloat(vhRecordMask.w)
+#else
 uniform float vhOceanity;
+#endif
 
 // How many blocks past VANILLA'S OWN VIEW DISTANCE the wave fades to nothing.
 //

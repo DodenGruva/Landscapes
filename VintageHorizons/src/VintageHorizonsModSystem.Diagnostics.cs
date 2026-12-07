@@ -225,6 +225,7 @@ public partial class VintageHorizonsModSystem
         Entry(lines, ".dlwater edge", renderer.WaterEdgeChunks < 0
             ? "auto" : renderer.WaterEdgeChunks + " chunks");
         Entry(lines, ".dlwater pipeline", renderer.WaterOitEnabled ? "oit" : "opaque");
+        Entry(lines, ".dlwater indirect", renderer.WaterIndirectEnabled);
         Entry(lines, ".dlwater surface", renderer.WaterSurfaceVisible);
         Entry(lines, ".dlwater texture", renderer.WaterSurfaceTexture);
         Entry(lines, ".dlwater fresnel", renderer.WaterFresnel);

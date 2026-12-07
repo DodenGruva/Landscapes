@@ -279,9 +279,22 @@ internal sealed class LodFrameCapture(
             LodTerrainRenderer.WaterCaptureSnapshot waterStart = current.WaterStart ?? waterEnd;
             json.WriteStartObject("waterDiagnostics");
             json.WriteString("depthUniformPath", waterEnd.DepthUniformPath ?? "unavailable");
+            json.WriteString("indirectStatus", waterEnd.IndirectStatus ?? "unavailable");
+            json.WriteNumber("indirectDepthBatches", waterEnd.IndirectDepthBatches);
+            json.WriteNumber("indirectDepthCommands", waterEnd.IndirectDepthCommands);
+            json.WriteNumber("indirectOitBatches", waterEnd.IndirectOitBatches);
+            json.WriteNumber("indirectOitCommands", waterEnd.IndirectOitCommands);
+            json.WriteNumber("indirectMirrorLiveBytes", waterEnd.IndirectMirrorLiveBytes);
+            json.WriteNumber("indirectMirrorCommittedBytes", waterEnd.IndirectMirrorCommittedBytes);
+            json.WriteNumber("indirectMirrorPages", waterEnd.IndirectMirrorPages);
             json.WriteNumber("candidatesWalkedDelta", waterEnd.CandidatesWalked - waterStart.CandidatesWalked);
+            json.WriteNumber("oceanitySkippedOutOfReachDelta", waterEnd.OceanitySkippedOutOfReach - waterStart.OceanitySkippedOutOfReach);
             json.WriteNumber("oceanityLookupsDelta", waterEnd.OceanityLookups - waterStart.OceanityLookups);
+            json.WriteNumber("oceanityHitsDelta", waterEnd.OceanityHits - waterStart.OceanityHits);
             json.WriteNumber("oceanityMissesDelta", waterEnd.OceanityMisses - waterStart.OceanityMisses);
+            json.WriteNumber("oceanityNoRegionMissesDelta", waterEnd.OceanityNoRegionMisses - waterStart.OceanityNoRegionMisses);
+            json.WriteNumber("oceanityEmptyMapMissesDelta", waterEnd.OceanityEmptyMapMisses - waterStart.OceanityEmptyMapMisses);
+            json.WriteNumber("oceanityCooldownSuppressedDelta", waterEnd.OceanityCooldownSuppressed - waterStart.OceanityCooldownSuppressed);
             json.WriteNumber("oceanityExceptionsDelta", waterEnd.OceanityExceptions - waterStart.OceanityExceptions);
             json.WriteEndObject();
         }

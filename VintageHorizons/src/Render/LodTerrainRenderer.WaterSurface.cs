@@ -91,17 +91,30 @@ public partial class LodTerrainRenderer
     {
         failure = "";
         if (!WaterDepthRequired) return true;
-        if (!waterDepthShaderOk || waterDepthFailed || waterDepthProg == null
+        if (waterIndirectThisFrame)
+        {
+            if (!waterDepthIndirectShaderOk || waterDepthIndirectFailed || waterDepthIndirectProg == null
+                || waterDepthIndirectProg.LoadError)
+                failure = "the required indirect cached water-depth shader/pass is unavailable";
+            else if (waterMirror == null || waterIndirectBuilder == null || waterIndirectDrawer is not { Ready: true })
+                failure = "the required indirect water arena/drawer is unavailable";
+        }
+        else if (!waterDepthShaderOk || waterDepthFailed || waterDepthProg == null
             || waterDepthProg.LoadError)
+        {
             failure = "the required cached water-depth shader/pass is unavailable";
-        else if (WaterDepthRepair && (!waterRepairShaderOk || waterRepairFailed
-            || waterRepairProg == null || waterRepairProg.LoadError))
-            failure = "the requested water-depth repair shader/pass is unavailable";
-        else if (WaterDepthMajority && (!waterResolveShaderOk || waterResolveFailed
-            || waterResolveProg == null || waterResolveProg.LoadError))
-            failure = "the water-depth majority shader/pass is unavailable";
-        else if (WaterJunctionDepth && waterJunctionFailed)
-            failure = "the requested water junction-depth snapshot failed";
+        }
+        if (failure.Length == 0)
+        {
+            if (WaterDepthRepair && (!waterRepairShaderOk || waterRepairFailed
+                || waterRepairProg == null || waterRepairProg.LoadError))
+                failure = "the requested water-depth repair shader/pass is unavailable";
+            else if (WaterDepthMajority && (!waterResolveShaderOk || waterResolveFailed
+                || waterResolveProg == null || waterResolveProg.LoadError))
+                failure = "the water-depth majority shader/pass is unavailable";
+            else if (WaterJunctionDepth && waterJunctionFailed)
+                failure = "the requested water junction-depth snapshot failed";
+        }
         return failure.Length == 0;
     }
 

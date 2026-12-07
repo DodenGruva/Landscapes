@@ -1271,10 +1271,38 @@ public static class StaticAssetChecks
         // One #else per stage: the declaration block. The second vertex branch only fills
         // the varyings and has no established-path half, and the SSAO branches the engine
         // includes bring in are #if, not #ifdef, so they are not counted here.
-        c.Eq(3, Occurrences(vertex, "#else"),
-            "only the input, climate-uniform, and per-section declaration blocks have two halves");
-        c.Eq(6, Occurrences(fragment, "#else"),
-            "fragment alternatives map water coverage, post-Early-Z packed albedo, and pure-solid bypass");
+        c.Eq(4, Occurrences(vertex, "#else"),
+            "only the input, climate-uniform, per-section, and indirect water oceanity declaration blocks have two halves");
+        c.Eq(7, Occurrences(fragment, "#else"),
+            "fragment alternatives map water coverage, indirect water stand-in quarters, post-Early-Z packed albedo, and pure-solid bypass");
+
+        // Indirect water shader wrappers share the exact water bodies, stay ASCII-only (G10),
+        // and carry no trailing semicolons on #define macros.
+        string shadersDir = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes", "shaders");
+        foreach ((string file, string expectedInclude) in new[]
+        {
+            ("lodwaterdepthindirect.vsh", "#include lodwaterbody.vsh"),
+            ("lodwaterdepthindirect.fsh", "#include lodterrainbody.fsh"),
+            ("lodwateroitindirect.vsh", "#include lodwaterbody.vsh"),
+            ("lodwateroitindirect.fsh", "#include lodwaterfragment.fsh"),
+        })
+        {
+            string src = File.ReadAllText(Path.Combine(shadersDir, file));
+            c.True(src.Contains("#define VH_INDIRECT 1", StringComparison.Ordinal)
+                && src.Contains("#define VH_WATER_INDIRECT 1", StringComparison.Ordinal)
+                && src.Contains(expectedInclude, StringComparison.Ordinal),
+                $"{file} defines VH_INDIRECT/VH_WATER_INDIRECT and includes {expectedInclude}");
+            c.True(src.All(ch => ch < 128), $"{file} is ASCII-only (G10)");
+        }
+        foreach (string line in (vertex + "\n" + fragment).Split('\n'))
+        {
+            string trimmed = line.Trim();
+            if (trimmed.StartsWith("#define ", StringComparison.Ordinal))
+            {
+                c.False(trimmed.EndsWith(';'),
+                    $"shader #define must not end with a semicolon: {trimmed}");
+            }
+        }
     }
 
     /// <summary>Non-blank, non-comment lines: what a wrapper actually compiles.</summary>

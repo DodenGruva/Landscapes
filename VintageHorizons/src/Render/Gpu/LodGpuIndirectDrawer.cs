@@ -289,7 +289,7 @@ internal sealed class LodGpuIndirectDrawer : IDisposable
         // the horizon undrawn, and the caller's only useful response is to draw the whole
         // list the established way: the same opaque geometry submitted twice writes no
         // second pixel, while a batch that never went out is a hole.
-        if (batches != builder.Batches.Count) return false;
+        if (batches != builder.Batches.Count || Failed) return false;
 
         LastBatches = batches;
         LastCommands = commands;

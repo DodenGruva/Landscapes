@@ -46,7 +46,12 @@ uniform float cacheHandoffDistance;
 // qz * 2 + qx. Zero is the whole section - every ordinary draw, and what a program that never
 // sets it reads. Only the passes drawn section by section set it; opaque ground is limited by
 // selecting its clusters instead. See LodStandInPolicy and lodownershiptest.fsh.
+#ifdef VH_WATER_INDIRECT
+flat in int vhStandInQuartersRecord;
+#define vhStandInQuarters vhStandInQuartersRecord
+#else
 uniform int vhStandInQuarters;
+#endif
 
 // Per-cell vanilla ownership. One texel per 32x32x32 vanilla render chunk, stored as Y
 // slices stacked down a single 2D texture because the public client API binds 2D textures

@@ -22,7 +22,9 @@ internal readonly record struct LodGpuSectionFacts(
     byte OpenEdges,
     float BoxMinY = 0f,
     float BoxMaxY = 0f,
-    float LightTile = 0f)
+    float LightTile = 0f,
+    int StandInQuarters = 0,
+    float Oceanity = 0f)
 {
     public const byte OpenMinusX = 1 << 0;
     public const byte OpenPlusX = 1 << 1;
@@ -44,7 +46,9 @@ internal static class LodGpuSectionRecord
     public const int ColumnBlocksOffset = 24;   // float
     public const int LightTileOffset = 28;      // float, LodBlockLightTiles.TileNumber
     public const int MaskOriginOffset = 32;     // ivec2 whole vanilla chunks
-    public const int ReservedIntOffset = 40;    // ivec2, keeps the vec4 whole
+    public const int ReservedIntOffset = 40;    // ivec2: water stand-in quarters + oceanity bits (0 for opaque)
+    public const int StandInQuartersOffset = 40;
+    public const int OceanityBitsOffset = 44;
     public const int OpenEdgesOffset = 48;      // vec4 in -X, +X, -Z, +Z order
 
     public static void Encode(in LodGpuSectionFacts facts, Span<byte> destination)
@@ -64,8 +68,10 @@ internal static class LodGpuSectionRecord
             destination[MaskOriginOffset..], facts.MaskOriginX);
         BinaryPrimitives.WriteInt32LittleEndian(
             destination[(MaskOriginOffset + 4)..], facts.MaskOriginZ);
-        BinaryPrimitives.WriteInt32LittleEndian(destination[ReservedIntOffset..], 0);
-        BinaryPrimitives.WriteInt32LittleEndian(destination[(ReservedIntOffset + 4)..], 0);
+        BinaryPrimitives.WriteInt32LittleEndian(
+            destination[StandInQuartersOffset..], facts.StandInQuarters);
+        BinaryPrimitives.WriteInt32LittleEndian(
+            destination[OceanityBitsOffset..], BitConverter.SingleToInt32Bits(facts.Oceanity));
 
         // Expanded to one float per side so the shader can multiply without branching,
         // matching the openEdges uniform the established shader already consumes.
@@ -347,16 +353,20 @@ internal sealed class LodGpuIndirectBuilder
     byte[] boxes = [];
     LodGpuCullIdentity[] identities = [];
     int bucketCount;
+    long lastOrderedGroupId;
+    LodGpuBatchKind lastOrderedKind;
 
     public bool Packed { get; }
     public bool Clustered { get; }
+    public bool PreserveOrder { get; }
 
-    public LodGpuIndirectBuilder(bool packed = false, bool clustered = false)
+    public LodGpuIndirectBuilder(bool packed = false, bool clustered = false, bool preserveOrder = false)
     {
         if (clustered && !packed)
             throw new ArgumentException("cluster commands require packed geometry", nameof(clustered));
         Packed = packed;
         Clustered = clustered;
+        PreserveOrder = preserveOrder;
     }
 
     public IReadOnlyList<LodGpuDrawBatch> Batches => batches;
@@ -561,6 +571,16 @@ internal sealed class LodGpuIndirectBuilder
 
     int BucketFor(long groupId, LodGpuBatchKind kind)
     {
+        if (PreserveOrder)
+        {
+            if (bucketCount > 0 && lastOrderedGroupId == groupId && lastOrderedKind == kind)
+                return bucketCount - 1;
+            int orderedBucket = bucketCount++;
+            if (buckets.Count < bucketCount) buckets.Add(new List<ClusterEntry>());
+            lastOrderedGroupId = groupId;
+            lastOrderedKind = kind;
+            return orderedBucket;
+        }
         var key = (groupId, kind);
         if (bucketOfGroup.TryGetValue(key, out int bucket)) return bucket;
         bucket = bucketCount++;

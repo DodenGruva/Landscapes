@@ -66,6 +66,7 @@ internal sealed class LodGpuOpenGlDrawBackend : ILodGpuDrawBackend
             return Report("the driver refused a vertex array or buffer name");
 
         LodGlStateSnapshot incoming = LodGlStateGuard.Capture(stateApi, LodGlStateMask.VertexArray);
+        bool setupOk = false;
         try
         {
             GL.BindVertexArray(vertexArray);
@@ -113,14 +114,17 @@ internal sealed class LodGpuOpenGlDrawBackend : ILodGpuDrawBackend
 
             ErrorCode error = GL.GetError();
             if (error != ErrorCode.NoError)
-                return Report("vertex array setup raised " + error);
+                setupOk = Report("vertex array setup raised " + error);
+            else
+                setupOk = true;
         }
         finally
         {
-            Restore(incoming, "vertex array setup");
+            if (!Restore(incoming, "vertex array setup"))
+                setupOk = false;
         }
 
-        return true;
+        return setupOk;
     }
 
     public bool UploadFrame(ReadOnlySpan<byte> commands, ReadOnlySpan<byte> records)
@@ -129,15 +133,18 @@ internal sealed class LodGpuOpenGlDrawBackend : ILodGpuDrawBackend
 
         LodGlStateSnapshot incoming = LodGlStateGuard.Capture(
             stateApi, LodGlStateMask.CopyWriteBuffer);
+        bool uploaded = false;
         try
         {
-            return Stream(commandBuffer, commands, ref commandCapacity, "commands")
+            uploaded = Stream(commandBuffer, commands, ref commandCapacity, "commands")
                 && Stream(recordBuffer, records, ref recordCapacity, "records");
         }
         finally
         {
-            Restore(incoming, "frame upload");
+            if (!Restore(incoming, "frame upload"))
+                uploaded = false;
         }
+        return uploaded;
     }
 
     /// <summary>
@@ -172,14 +179,15 @@ internal sealed class LodGpuOpenGlDrawBackend : ILodGpuDrawBackend
         // disturb a binding the engine's renderer expects to still be its own.
         LodGlStateSnapshot incoming = LodGlStateGuard.Capture(
             stateApi, LodGlStateMask.CopyWriteBuffer);
-        bool uploaded;
+        bool uploaded = false;
         try
         {
             uploaded = Stream(boxBuffer, boxes, ref boxCapacity, "cull boxes");
         }
         finally
         {
-            Restore(incoming, "cull box upload");
+            if (!Restore(incoming, "cull box upload"))
+                uploaded = false;
         }
         if (!uploaded) return false;
 
@@ -218,13 +226,23 @@ internal sealed class LodGpuOpenGlDrawBackend : ILodGpuDrawBackend
             stateApi, LodGlStateMask.VertexArray | LodGlStateMask.DrawIndirectBuffer);
         inPass = true;
 
-        GL.BindVertexArray(vertexArray);
-        GL.BindVertexBuffer(RecordBinding, recordBuffer, IntPtr.Zero,
-            LodGpuSectionRecord.StrideBytes);
-        GL.BindBuffer(BufferTarget.DrawIndirectBuffer, commandBuffer);
+        try
+        {
+            GL.BindVertexArray(vertexArray);
+            GL.BindVertexBuffer(RecordBinding, recordBuffer, IntPtr.Zero,
+                LodGpuSectionRecord.StrideBytes);
+            GL.BindBuffer(BufferTarget.DrawIndirectBuffer, commandBuffer);
 
-        ErrorCode error = GL.GetError();
-        return error == ErrorCode.NoError || Report("binding the indirect pass raised " + error);
+            ErrorCode error = GL.GetError();
+            if (error == ErrorCode.NoError) return true;
+            EndDraw();
+            return Report("binding the indirect pass raised " + error);
+        }
+        catch (Exception e)
+        {
+            EndDraw();
+            return Report("binding the indirect pass raised " + e.Message);
+        }
     }
 
     public bool DrawBatch(int vertexPage, int indexPage, int firstCommand, int commandCount)

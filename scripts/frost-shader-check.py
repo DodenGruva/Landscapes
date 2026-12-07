@@ -75,8 +75,8 @@ try:
     for name in names:
         vsh = expand((ours / "shaders" / (name + ".vsh")).read_text())
         fsh = expand((ours / "shaders" / (name + ".fsh")).read_text())
-        if name == "lodwateroit":
-            fsh = re.sub(r'(#version[^\n]*\n)', r'\1#define USEOIT 1\n', fsh, count=1)
+        if name in ("lodwateroit", "lodwateroitindirect"):
+            fsh = re.sub(r'((?:#version[^\n]*\n)(?:#extension[^\n]*\n)*)', r'\1#define USEOIT 1\n', fsh, count=1)
         try:
             gl.program(vsh, fsh)
             print(f"  {name}: compiled and linked")

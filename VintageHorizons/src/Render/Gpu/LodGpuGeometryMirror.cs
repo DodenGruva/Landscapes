@@ -101,6 +101,7 @@ internal enum LodGpuMirrorFailureReason
     None,
     InvalidFormat,
     CapacityExhausted,
+    Oversize,
     BackendAllocationFailed,
     UploadRejected,
     VerificationMismatch,
@@ -189,6 +190,7 @@ internal sealed class LodGpuGeometryMirror : IDisposable
     /// </summary>
     readonly Dictionary<long, List<long>> regionGroups = new();
     readonly int regionShift;
+    readonly bool singleRegion;
     readonly bool verify;
     readonly LodGpuGeometryRetention retention;
     long nextGroupId;
@@ -248,7 +250,8 @@ internal sealed class LodGpuGeometryMirror : IDisposable
         LodGpuArenaLimits? indexLimits = null,
         LodGpuArenaLimits? packedLimits = null,
         LodGpuArenaLimits? clusteredPackedLimits = null,
-        LodGpuGeometryRetention retention = LodGpuGeometryRetention.All)
+        LodGpuGeometryRetention retention = LodGpuGeometryRetention.All,
+        bool singleRegion = false)
     {
         if (retention == LodGpuGeometryRetention.None
             || (retention & ~LodGpuGeometryRetention.All) != 0)
@@ -272,6 +275,7 @@ internal sealed class LodGpuGeometryMirror : IDisposable
             clusteredPackedLimits ?? LodGpuArenaPolicy.PackedClusterLimits(ceilingBytes));
         this.verify = verify;
         this.regionShift = regionShift;
+        this.singleRegion = singleRegion;
         this.retention = retention;
     }
 
@@ -343,8 +347,140 @@ internal sealed class LodGpuGeometryMirror : IDisposable
     /// Failed newly allocated spans are abandoned immediately rather than fenced, because no
     /// draw has ever referenced them.
     /// </summary>
+    /// <summary>
+    /// Stages an expanded vertex/index stream (for example, cached water meshes) without
+    /// mutating <see cref="sections"/> or retiring any previous span. Requires a mirror whose
+    /// retention is <see cref="LodGpuGeometryRetention.Expanded"/>.
+    /// </summary>
+    public StagedMirror StageExpanded(
+        LodRenderResourceIdentity identity,
+        float[]? xyz,
+        byte[]? rgba,
+        int[]? indicesArray,
+        int vertexCount,
+        int indexCount)
+    {
+        if (!RetainsExpanded)
+            throw new InvalidOperationException("expanded staging requires expanded retention");
+
+        long key = identity.SectionKey;
+        bool hadPrevious = sections.TryGetValue(key, out MirroredSection previous);
+        if (indexCount <= 0)
+        {
+            return new StagedMirror(
+                key, LodGpuMirrorOutcome.ClearedEmpty, default, hadPrevious, previous,
+                liveBytes: 0, transferredBytes: 0);
+        }
+
+        if (xyz == null || rgba == null || indicesArray == null || vertexCount <= 0
+            || xyz.Length < vertexCount * 3 || rgba.Length < vertexCount * 4
+            || indicesArray.Length < indexCount)
+        {
+            SkippedSections++;
+            return new StagedMirror(
+                key, LodGpuMirrorOutcome.Failed, default, hadPrevious, previous, 0, 0,
+                LodGpuMirrorFailureReason.InvalidFormat);
+        }
+
+        long region = singleRegion ? 0L : RegionId(key, regionShift);
+        long vertexBytes = LodGpuGeometryFormat.VertexBytes(vertexCount);
+        long indexBytes = LodGpuGeometryFormat.IndexBytes(indexCount);
+        if (vertexBytes > int.MaxValue || indexBytes > int.MaxValue)
+        {
+            SkippedSections++;
+            return new StagedMirror(
+                key, LodGpuMirrorOutcome.Failed, default, hadPrevious, previous, 0, 0,
+                LodGpuMirrorFailureReason.Oversize);
+        }
+
+        long prevBackendFailures = vertices.BackendFailures + indices.BackendFailures;
+        long prevOversize = vertices.OversizeRejections + indices.OversizeRejections;
+        if (!TryAllocatePair(region, vertexBytes, indexBytes,
+                out long group, out LodGpuArenaRange vertexRange, out LodGpuArenaRange indexRange))
+        {
+            SkippedSections++;
+            LodGpuMirrorFailureReason reason =
+                (vertices.OversizeRejections + indices.OversizeRejections) > prevOversize
+                    ? LodGpuMirrorFailureReason.Oversize
+                    : (vertices.BackendFailures + indices.BackendFailures) > prevBackendFailures
+                        ? LodGpuMirrorFailureReason.BackendAllocationFailed
+                        : LodGpuMirrorFailureReason.CapacityExhausted;
+            return new StagedMirror(
+                key, LodGpuMirrorOutcome.Failed, default, hadPrevious, previous, 0, 0, reason);
+        }
+
+        long transferredBytes = 0;
+        LodGpuMirrorFailureReason failure = LodGpuMirrorFailureReason.None;
+        try
+        {
+            EnsureScratch(Math.Max(vertexBytes, indexBytes));
+            LodGpuGeometryFormat.EncodeVertices(xyz, rgba, vertexCount, scratch);
+            bool verticesUploaded = vertices.Upload(
+                vertexRange, scratch.AsSpan(0, (int)vertexBytes));
+            if (verticesUploaded)
+                transferredBytes = SectionSnapshot.SaturatingAdd(transferredBytes, vertexBytes);
+
+            if (!verticesUploaded)
+            {
+                failure = LodGpuMirrorFailureReason.UploadRejected;
+            }
+            else if (!Matches(vertices, vertexRange, scratch.AsSpan(0, (int)vertexBytes)))
+            {
+                failure = LodGpuMirrorFailureReason.VerificationMismatch;
+            }
+            else
+            {
+                LodGpuGeometryFormat.EncodeIndices(indicesArray, indexCount, scratch);
+                bool indicesUploaded = indices.Upload(
+                    indexRange, scratch.AsSpan(0, (int)indexBytes));
+                if (indicesUploaded)
+                    transferredBytes = SectionSnapshot.SaturatingAdd(transferredBytes, indexBytes);
+                if (!indicesUploaded)
+                    failure = LodGpuMirrorFailureReason.UploadRejected;
+                else if (!Matches(indices, indexRange, scratch.AsSpan(0, (int)indexBytes)))
+                    failure = LodGpuMirrorFailureReason.VerificationMismatch;
+            }
+        }
+        catch
+        {
+            vertices.Abandon(vertexRange);
+            indices.Abandon(indexRange);
+            SkippedSections++;
+            throw;
+        }
+
+        if (failure != LodGpuMirrorFailureReason.None)
+        {
+            vertices.Abandon(vertexRange);
+            indices.Abandon(indexRange);
+            SkippedSections++;
+            return new StagedMirror(
+                key, LodGpuMirrorOutcome.Failed, default, hadPrevious, previous,
+                liveBytes: 0, transferredBytes, failure);
+        }
+
+        long liveBytes = SectionSnapshot.SaturatingAdd(vertexBytes, indexBytes);
+        var nextSection = new MirroredSection(
+            identity, region, group, vertexRange, indexRange, vertexCount, indexCount,
+            LodGpuArenaRange.None, 0, LodGpuArenaRange.None, Array.Empty<LodPackedCluster>());
+        return new StagedMirror(
+            key, LodGpuMirrorOutcome.Mirrored, nextSection, hadPrevious, previous,
+            liveBytes, transferredBytes);
+    }
+
     public StagedMirror StageMirror(in LodRenderPublication publication)
     {
+        if (retention == LodGpuGeometryRetention.Expanded)
+        {
+            return StageExpanded(
+                publication.Identity,
+                publication.OpaqueGeometry.Xyz,
+                publication.OpaqueGeometry.Rgba,
+                publication.OpaqueGeometry.Indices,
+                publication.OpaqueVertices,
+                publication.OpaqueIndices);
+        }
+
         long key = publication.Identity.SectionKey;
         LodRenderGeometry geometry = publication.OpaqueGeometry;
         int vertexCount = publication.OpaqueVertices;
@@ -361,7 +497,7 @@ internal sealed class LodGpuGeometryMirror : IDisposable
                 liveBytes: 0, transferredBytes: 0);
         }
 
-        long region = RegionId(key, regionShift);
+        long region = singleRegion ? 0L : RegionId(key, regionShift);
         bool expandedAvailable = geometry.Xyz != null && geometry.Rgba != null
             && geometry.Indices != null && vertexCount > 0 && indexCount > 0;
         long vertexBytes = expandedAvailable ? LodGpuGeometryFormat.VertexBytes(vertexCount) : 0;
@@ -791,7 +927,16 @@ internal sealed class LodGpuGeometryMirror : IDisposable
     {
         indexRange = LodGpuArenaRange.None;
         if (!vertices.TryAllocate(group, vertexBytes, out vertexRange)) return false;
-        if (indices.TryAllocate(group, indexBytes, out indexRange)) return true;
+        try
+        {
+            if (indices.TryAllocate(group, indexBytes, out indexRange)) return true;
+        }
+        catch
+        {
+            vertices.Abandon(vertexRange);
+            vertexRange = LodGpuArenaRange.None;
+            throw;
+        }
 
         vertices.Abandon(vertexRange);
         vertexRange = LodGpuArenaRange.None;

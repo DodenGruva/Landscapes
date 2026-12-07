@@ -1736,11 +1736,18 @@ public partial class LodTerrainRenderer : IRenderer
     readonly HashSet<long> opaqueWithheld = new();
     readonly HashSet<long> arenaRefused = new();
     readonly HashSet<long> arenaUploadFailed = new();
+    readonly HashSet<long> waterArenaRefused = new();
+    readonly HashSet<long> waterArenaFailed = new();
     readonly Dictionary<long, int> transientMirrorRetries = new();
+    readonly Dictionary<long, int> transientWaterMirrorRetries = new();
     readonly List<MeshRef> deferredWaterDisposals = new();
     bool deferWaterDisposal;
     bool shadowWasEnabled;
     long lastObservedMirrorReclaimGen;
+    long lastObservedWaterMirrorReclaimGen;
+    LodGpuGeometryMirror? waterMirror;
+    LodGpuIndirectBuilder? waterIndirectBuilder;
+    LodGpuIndirectDrawer? waterIndirectDrawer;
     readonly Dictionary<long, MeshRef> waterMeshes = new();
     readonly Dictionary<long, LodLiveMeshStats> liveMeshStats = new();
 
@@ -3293,7 +3300,8 @@ public partial class LodTerrainRenderer : IRenderer
 
     /// <summary>The quarters this frame draws of a section, or zero for all of it.</summary>
     int StandInQuartersFor(long key) =>
-        standInQuarters.TryGetValue(key, out byte quarters) ? quarters : 0;
+        standInQuarters.Count != 0 && standInQuarters.TryGetValue(key, out byte quarters)
+            ? quarters : 0;
 
     /// <summary>
     /// Two fixes for coarse distant terrain showing over the game's own ground, switchable
@@ -4126,7 +4134,7 @@ public partial class LodTerrainRenderer : IRenderer
             MeshUploadMaxBytesPerFrame, MeshUploadMaxMillisecondsPerFrame);
         while (itemBudget-- > 0
             && worker.MeshResults.TryPeek(out MeshResult? waiting)
-            && uploadBudget.TryStart(waiting.EstimatedUploadBytes)
+            && uploadBudget.TryStart(EstimateUploadBytesWithMirror(waiting))
             && worker.MeshResults.TryDequeue(out MeshResult? result))
         {
             long currentEpoch = currentWorldEpoch();
@@ -4164,6 +4172,8 @@ public partial class LodTerrainRenderer : IRenderer
             }
 
             MeshRef? newWater = null;
+            bool hasStagedWater = false;
+            LodGpuGeometryMirror.StagedMirror stagedWater = default;
             try
             {
                 if (result.WaterIndexCount > 0 && result.WaterXyz != null)
@@ -4180,6 +4190,46 @@ public partial class LodTerrainRenderer : IRenderer
                 world.RenderDirty.Add(result.Key);
                 result.ReturnPooledArrays();
                 throw;
+            }
+
+            // Stage the indirect water mirror in its own isolated try/catch so a thrown
+            // water-mirror exception NEVER vetoes terrain + MeshRef publication (CLAUDE.md).
+            if (waterMirror != null)
+            {
+                LodPhaseStart waterStageStart = LodPhaseCost.Start(TrackPhaseAllocations);
+                try
+                {
+                    stagedWater = waterMirror.StageExpanded(
+                        new LodRenderResourceIdentity(currentEpoch, result.Key, 0, 0, 0),
+                        result.WaterXyz, result.WaterRgba, result.WaterIndices,
+                        result.WaterVertexCount, result.WaterIndexCount);
+                    hasStagedWater = true;
+                    if (stagedWater.TransferredBytes > 0)
+                    {
+                        MeshUploadBytes = SectionSnapshot.SaturatingAdd(
+                            MeshUploadBytes, stagedWater.TransferredBytes);
+                    }
+                }
+                catch (Exception waterStageError)
+                {
+                    stagedWater = new LodGpuGeometryMirror.StagedMirror(
+                        result.Key, LodGpuMirrorOutcome.Failed, default,
+                        hadPrevious: false, previous: default,
+                        liveBytes: 0, transferredBytes: 0,
+                        failureReason: LodGpuMirrorFailureReason.UploadRejected);
+                    hasStagedWater = true;
+                    if (!waterArenaFailed.Contains(result.Key))
+                    {
+                        capi.Logger.Warning(
+                            "[Landscapes] indirect water arena staging threw for section {0}: {1}; "
+                            + "terrain remains live and .dlwater indirect off remains available.",
+                            result.Key, waterStageError.Message);
+                    }
+                }
+                finally
+                {
+                    GlUploadCost.Add(waterStageStart);
+                }
             }
 
             try
@@ -4216,6 +4266,7 @@ public partial class LodTerrainRenderer : IRenderer
                 }
                 catch
                 {
+                    if (hasStagedWater) waterMirror!.RollbackStaged(stagedWater);
                     // Dispose newWater only if ownership did not transfer into waterMeshes,
                     // and flush any superseded water queued before the failure.
                     if (newWater != null
@@ -4243,6 +4294,7 @@ public partial class LodTerrainRenderer : IRenderer
 
                 if (!published)
                 {
+                    if (hasStagedWater) waterMirror!.RollbackStaged(stagedWater);
                     // Staged packed upload failed: discard only the newly uploaded water and
                     // keep the previous valid publication live.
                     FlushDeferredWaterDisposals();
@@ -4285,6 +4337,42 @@ public partial class LodTerrainRenderer : IRenderer
                     continue;
                 }
 
+                // Commit water mirror after terrain + MeshRef publish succeeds. A water-mirror
+                // failure NEVER vetoes terrain publication (CLAUDE.md: no terrain/seabed hole);
+                // instead, retire any stale water span so indirect preflight fails visibly while
+                // `.dlwater indirect off` continues drawing MeshRef cleanly.
+                if (hasStagedWater && waterMirror != null)
+                {
+                    if (stagedWater.Outcome is LodGpuMirrorOutcome.Mirrored or LodGpuMirrorOutcome.ClearedEmpty)
+                    {
+                        waterMirror.CommitStaged(stagedWater);
+                        waterArenaRefused.Remove(result.Key);
+                        waterArenaFailed.Remove(result.Key);
+                        transientWaterMirrorRetries.Remove(result.Key);
+                    }
+                    else
+                    {
+                        waterMirror.Remove(result.Key);
+                        bool requeued = HandleWaterMirrorPublishFailure(
+                            result.Key,
+                            stagedWater.FailureReason,
+                            waterMirror.CapacityReclaimedGeneration,
+                            waterArenaRefused,
+                            ref lastObservedWaterMirrorReclaimGen,
+                            transientWaterMirrorRetries,
+                            waterArenaFailed,
+                            key => world.RenderDirty.Add(key),
+                            out bool haltedNow);
+                        if (!requeued && haltedNow)
+                        {
+                            capi.Logger.Warning(
+                                "[Landscapes] indirect water arena halted for section {0} ({1}); "
+                                + "terrain remains live and .dlwater indirect off remains available.",
+                                result.Key, stagedWater.FailureReason);
+                        }
+                    }
+                }
+
                 int footprint = LodWorld.KeyFootprintBlocks(result.Key);
                 shadowHeights.Put(result.Key, LodWorld.KeyLevel(result.Key),
                     LodWorld.KeySx(result.Key) * footprint, LodWorld.KeySz(result.Key) * footprint,
@@ -4307,6 +4395,18 @@ public partial class LodTerrainRenderer : IRenderer
         }
 
         MeshUploadItems += uploadBudget.Items;
+    }
+
+    long EstimateUploadBytesWithMirror(MeshResult waiting)
+    {
+        long bytes = waiting.EstimatedUploadBytes;
+        if (waterMirror != null && waiting.WaterIndexCount > 0)
+        {
+            long mirrorBytes = LodGpuGeometryFormat.VertexBytes(waiting.WaterVertexCount)
+                + LodGpuGeometryFormat.IndexBytes(waiting.WaterIndexCount);
+            bytes = SectionSnapshot.SaturatingAdd(bytes, mirrorBytes);
+        }
+        return bytes;
     }
 
     void FlushDeferredWaterDisposals()
@@ -4341,6 +4441,61 @@ public partial class LodTerrainRenderer : IRenderer
         lastObservedMirrorReclaimGen = mirror.CapacityReclaimedGeneration;
         foreach (long key in arenaRefused) world.RenderDirty.Add(key);
         arenaRefused.Clear();
+    }
+
+    internal static bool HandleWaterMirrorPublishFailure(
+        long key,
+        LodGpuMirrorFailureReason reason,
+        long currentReclaimGeneration,
+        HashSet<long> refused,
+        ref long lastObservedReclaimGen,
+        Dictionary<long, int> transientRetries,
+        HashSet<long> failed,
+        Action<long> markRenderDirty,
+        out bool haltedNow)
+    {
+        haltedNow = false;
+        if (reason == LodGpuMirrorFailureReason.CapacityExhausted)
+        {
+            transientRetries.Remove(key);
+            refused.Add(key);
+            lastObservedReclaimGen = currentReclaimGeneration;
+            return true;
+        }
+
+        if (reason is LodGpuMirrorFailureReason.Oversize or LodGpuMirrorFailureReason.InvalidFormat)
+        {
+            transientRetries.Remove(key);
+            haltedNow = failed.Add(key);
+            return false;
+        }
+
+        transientRetries.TryGetValue(key, out int attempts);
+        if (attempts < MaxTransientMirrorRetries)
+        {
+            transientRetries[key] = attempts + 1;
+            markRenderDirty(key);
+            return true;
+        }
+
+        transientRetries.Remove(key);
+        haltedNow = failed.Add(key);
+        return false;
+    }
+
+    void ReleaseWaterArenaRefusedIfReady()
+    {
+        if (waterArenaRefused.Count == 0) return;
+        if (waterMirror == null)
+        {
+            waterArenaRefused.Clear();
+            return;
+        }
+        if (waterMirror.CapacityReclaimedGeneration == lastObservedWaterMirrorReclaimGen) return;
+
+        lastObservedWaterMirrorReclaimGen = waterMirror.CapacityReclaimedGeneration;
+        foreach (long key in waterArenaRefused) world.RenderDirty.Add(key);
+        waterArenaRefused.Clear();
     }
 
     void SyncShadowLossInvalidation()
@@ -4435,6 +4590,13 @@ public partial class LodTerrainRenderer : IRenderer
     {
         RemoveLiveMeshStats(key);
         opaqueSections.Remove(key);
+        opaqueMaskOrSeamCache.Remove(key);
+        openEdgesCache.Remove(key);
+        oceanityBySection.Remove(key);
+        waterMirror?.Remove(key);
+        waterArenaRefused.Remove(key);
+        waterArenaFailed.Remove(key);
+        transientWaterMirrorRetries.Remove(key);
         if (waterMeshes.Remove(key, out MeshRef? water))
         {
             waterMeshesVersion++;
@@ -4553,6 +4715,7 @@ public partial class LodTerrainRenderer : IRenderer
         else if (waterMeshes.Remove(key))
         {
             waterMeshesVersion++;
+            oceanityBySection.Remove(key);
         }
 
         return oldWater;
@@ -7601,6 +7764,8 @@ public partial class LodTerrainRenderer : IRenderer
         // empty (cold start or after eviction) so capacity never strands behind unsampled fences.
         gpuShadow.Mirror?.Reclaim();
         ReleaseArenaRefusedIfReady();
+        waterMirror?.Reclaim();
+        ReleaseWaterArenaRefusedIfReady();
 
         // Timed apart: pruning/index refresh is normally incremental but deliberately
         // rebuilds when the camera crosses a coarse cell; scheduling then consumes a
@@ -8271,9 +8436,11 @@ public partial class LodTerrainRenderer : IRenderer
         // on units 10 and 17. VanillaShadowShaderPatcher binds vhCloudShadowBounds to unit 10
         // during vanilla opaque terrain (0.37), so Pass 1 must rebind unit 10/17 here rather
         // than relying on RebindOwnSamplers alone.
-        if (!ReferenceEquals(prog, waterDepthProg))
+        bool isWaterDepth = ReferenceEquals(prog, waterDepthProg)
+            || ReferenceEquals(prog, waterDepthIndirectProg);
+        if (!isWaterDepth)
             BindExactWaterDepth(prog);
-        if (!ReferenceEquals(prog, waterDepthProg))
+        if (!isWaterDepth)
             BindNoiseLut3d(prog);
     }
 
@@ -8582,6 +8749,32 @@ public partial class LodTerrainRenderer : IRenderer
                 new LodGpuOpenGlPackedDrawBackend(message => capi.Logger.Warning("{0}", message)),
                 message => capi.Logger.Warning("{0}", message),
                 emitOpaqueSubParts: true);
+            const long WaterVertexPageBytes = 8L * 1024 * 1024;
+            const long WaterIndexPageBytes = 4L * 1024 * 1024;
+            long waterCeiling = Math.Max(128L * 1024 * 1024, ceiling / 4);
+            long waterPageSets = Math.Max(1, waterCeiling / (WaterVertexPageBytes + WaterIndexPageBytes));
+            waterMirror?.Dispose();
+            waterIndirectDrawer?.Dispose();
+            waterMirror = new LodGpuGeometryMirror(
+                backend,
+                waterCeiling,
+                verify: mode == LodGpuArenaMode.Verify,
+                vertexLimits: new LodGpuArenaLimits(
+                    WaterVertexPageBytes, waterPageSets * WaterVertexPageBytes, LodGpuArenaPolicy.ReclaimPerFrame),
+                indexLimits: new LodGpuArenaLimits(
+                    WaterIndexPageBytes, waterPageSets * WaterIndexPageBytes, LodGpuArenaPolicy.ReclaimPerFrame),
+                retention: LodGpuGeometryRetention.Expanded,
+                singleRegion: true);
+            waterIndirectBuilder = new LodGpuIndirectBuilder(
+                packed: false, clustered: false, preserveOrder: true);
+            waterIndirectDrawer = new LodGpuIndirectDrawer(
+                new LodGpuOpenGlDrawBackend(message => capi.Logger.Warning("{0}", message)),
+                message => capi.Logger.Warning("{0}", message),
+                emitOpaqueSubParts: false);
+            waterArenaRefused.Clear();
+            waterArenaFailed.Clear();
+            transientWaterMirrorRetries.Clear();
+            lastObservedWaterMirrorReclaimGen = waterMirror.CapacityReclaimedGeneration;
             long packedCeiling = LodGpuArenaPolicy.PackedLimits(ceiling).CeilingBytes;
             long clusterCeiling = LodGpuArenaPolicy.PackedClusterLimits(ceiling).CeilingBytes;
             capi.Logger.Detail(
@@ -8683,6 +8876,14 @@ public partial class LodTerrainRenderer : IRenderer
             indirectDrawer = null;
             packedDrawer?.Dispose();
             packedDrawer = null;
+            waterMirror?.Dispose();
+            waterMirror = null;
+            waterIndirectBuilder = null;
+            waterIndirectDrawer?.Dispose();
+            waterIndirectDrawer = null;
+            waterArenaRefused.Clear();
+            waterArenaFailed.Clear();
+            transientWaterMirrorRetries.Clear();
             cullPass?.Dispose();
             cullPass = null;
             InvalidateOpaqueResources();
@@ -8802,6 +9003,9 @@ public partial class LodTerrainRenderer : IRenderer
         indirectFarLeftovers.Clear();
         indirectRecorded.Clear();
         indirectFarRecorded.Clear();
+        lastSectionFacts = default;
+        lastSectionStatsCaptured = false;
+        lastSectionHasStats = false;
         opaqueClassifyContext = BuildOpaqueClassifyContext(ApprovedViewDistance());
         try
         {
@@ -10287,6 +10491,7 @@ public partial class LodTerrainRenderer : IRenderer
         try
         {
             Span<WaterDrawEntry> entries = EnsureWaterDrawEntries();
+            double waveReachCutoff = ActiveWaterWaveReachCutoff(ApprovedViewDistance());
             for (int i = 0; i < entries.Length; i++)
             {
                 ref WaterDrawEntry entry = ref entries[i];
@@ -10294,7 +10499,7 @@ public partial class LodTerrainRenderer : IRenderer
                 // cutoff, and the per-fragment test expresses both that cutoff and the
                 // outward bound on ownership (G124) exactly, where a whole-section decision
                 // could express neither.
-                if (!TrySetupWaterEntry(ref entry, renderCullDistanceSquared,
+                if (!TrySetupWaterEntry(ref entry, renderCullDistanceSquared, waveReachCutoff,
                     needSurfaceUniforms: true, uploadNoiseOrigin: true,
                     uploadSectionSize: true, uploadOpenEdges: true))
                     continue;
@@ -10667,10 +10872,13 @@ public partial class LodTerrainRenderer : IRenderer
 
     void SubmitOpaqueMesh(long key)
     {
-        if (liveMeshStats.TryGetValue(key, out LodLiveMeshStats stats))
+        bool hasStats = lastSectionStatsCaptured && lastSectionFacts.SectionKey == key
+            ? lastSectionHasStats
+            : liveMeshStats.TryGetValue(key, out lastSectionStats);
+        if (hasStats)
         {
-            OpaqueDrawVertices += stats.OpaqueVertices;
-            OpaqueDrawIndices += stats.OpaqueIndices;
+            OpaqueDrawVertices += lastSectionStats.OpaqueVertices;
+            OpaqueDrawIndices += lastSectionStats.OpaqueIndices;
         }
 
         // In the required packed pass a section is submitted by writing its command; the
@@ -10890,9 +11098,20 @@ public partial class LodTerrainRenderer : IRenderer
     }
 
     readonly Dictionary<long, float> oceanityBySection = new();
+    readonly Dictionary<long, long> oceanityRegionRetryAfterMs = new();
+    const long OceanityMissCooldownMs = 250;
+    const int OceanityCooldownMaxEntries = 256;
+    public long OceanitySkippedOutOfReach { get; private set; }
     public long OceanityLookups { get; private set; }
-    public long OceanityMisses { get; private set; }
+    public long OceanityHits { get; private set; }
+    public long OceanityNoRegionMisses { get; private set; }
+    public long OceanityEmptyMapMisses { get; private set; }
+    public long OceanityCooldownSuppressed { get; private set; }
     public long OceanityExceptions { get; private set; }
+    public long OceanityMisses => OceanityNoRegionMisses + OceanityEmptyMapMisses + OceanityExceptions;
+
+    static long OceanityRegionKey(int rx, int rz) =>
+        ((long)rx << 32) | (uint)rz;
 
     /// <summary>
     /// The game's own oceanity where this section sits, 0 inland to 1 open sea.
@@ -10902,48 +11121,87 @@ public partial class LodTerrainRenderer : IRenderer
     /// up to 0.96. Read from `IMapRegion.OceanMap` through the engine's own lerped accessor, so
     /// it is the same field the engine's tesselator bilerps into its vertex flags.
     ///
-    /// Cached per section: it is a worldgen property and never changes, and an uncached miss
-    /// answers 0, which is the calm end and the safe direction to be wrong in.
+    /// Cached per section once sampled: it is a worldgen property and never changes. Misses
+    /// return 0 (calm water) and remain retryable after a short per-region cooldown so newly
+    /// arriving regions or ocean maps are picked up without per-frame miss spam.
     /// </summary>
     float SectionOceanity(long key, double originX, double originZ, int footprint)
     {
         if (oceanityBySection.TryGetValue(key, out float known)) return known;
 
-        OceanityLookups++;
-        float oceanity = 0f;
+        bool countedLookup = false;
         try
         {
             int blockX = (int)originX + footprint / 2;
             int blockZ = (int)originZ + footprint / 2;
-            int regionSize = capi.World.BlockAccessor.RegionSize;
-            // The two-int overload deliberately. The Vec2i one is banned repo-wide because
-            // the same-named uniform overload reaches glUniform2f and silently breaks integer
-            // uniforms (G42), and the check that enforces it matches the token, not the call.
-            IMapChunk? mapChunk = capi.World.BlockAccessor.GetMapChunk(
-                blockX / VanillaReadinessMask.ChunkBlocks,
-                blockZ / VanillaReadinessMask.ChunkBlocks);
-            IntDataMap2D? ocean = mapChunk?.MapRegion?.OceanMap;
+            IBlockAccessor blocks = capi.World.BlockAccessor;
+            int regionSize = blocks.RegionSize;
+            if (regionSize <= 0 || blockX < 0 || blockZ < 0
+                || blockX >= blocks.MapSizeX || blockZ >= blocks.MapSizeZ)
+            {
+                OceanityLookups++;
+                countedLookup = true;
+                OceanityNoRegionMisses++;
+                return 0f;
+            }
+
+            int rx = blockX / regionSize;
+            int rz = blockZ / regionSize;
+            long regionKey = OceanityRegionKey(rx, rz);
+            long nowMs = Environment.TickCount64;
+            if (oceanityRegionRetryAfterMs.TryGetValue(regionKey, out long retryAfter)
+                && nowMs < retryAfter)
+            {
+                OceanityCooldownSuppressed++;
+                return 0f;
+            }
+
+            OceanityLookups++;
+            countedLookup = true;
+            IMapRegion? region = blocks.GetMapRegion(rx, rz);
+            if (region == null)
+            {
+                OceanityNoRegionMisses++;
+                SetOceanityRegionCooldown(regionKey, nowMs + OceanityMissCooldownMs);
+                return 0f;
+            }
+
+            IntDataMap2D? ocean = region.OceanMap;
             if (ocean != null && ocean.Data != null && ocean.Data.Length > 0)
             {
-                oceanity = Math.Clamp(
+                float oceanity = Math.Clamp(
                     ocean.GetUnpaddedIntLerpedForBlockPos(blockX, blockZ, regionSize) / 255f,
                     0f, 1f);
                 oceanityBySection[key] = oceanity;
+                oceanityRegionRetryAfterMs.Remove(regionKey);
+                OceanityHits++;
                 return oceanity;
             }
-            OceanityMisses++;
+
+            OceanityEmptyMapMisses++;
+            SetOceanityRegionCooldown(regionKey, nowMs + OceanityMissCooldownMs);
         }
         catch
         {
             // A map region that is not loaded answers nothing; calm water is the safe answer
-            // and the next frame asks again rather than caching the miss.
-            OceanityMisses++;
+            // and the next retry asks again rather than caching the miss.
+            if (!countedLookup) OceanityLookups++;
             OceanityExceptions++;
         }
-        return oceanity;
+        return 0f;
     }
 
-    bool SetupSectionTransform(long key, float cullDistSq, bool waterPass = false)
+    void SetOceanityRegionCooldown(long regionKey, long retryAfterMs)
+    {
+        if (oceanityRegionRetryAfterMs.Count >= OceanityCooldownMaxEntries
+            && !oceanityRegionRetryAfterMs.ContainsKey(regionKey))
+        {
+            oceanityRegionRetryAfterMs.Clear();
+        }
+        oceanityRegionRetryAfterMs[regionKey] = retryAfterMs;
+    }
+
+    bool SetupSectionTransform(long key, float cullDistSq)
     {
         int footprint = LodWorld.KeyFootprintBlocks(key);
         double originX = LodWorld.KeySx(key) * (double)footprint;
@@ -10955,16 +11213,17 @@ public partial class LodTerrainRenderer : IRenderer
         double dz = originZ + footprint / 2.0 - camPos.Z;
         float horizontalDistance = (float)Math.Sqrt(dx * dx + dz * dz);
 
-        // Camera-relative box, matching the model matrix below. The Y range is the mesh's
-        // own, from the pass being drawn: opaque and water are submitted separately and a
-        // shoreline's water surface sits nowhere near the seabed under it. A section whose
-        // bounds are unknown - anything published without them - keeps the old
-        // bedrock-to-sky box, so a missing measurement can only ever draw too much.
+        // Camera-relative box, matching the model matrix below. Fetch liveMeshStats once here
+        // and carry it forward for SubmitOpaqueMesh so the hot opaque collect loop avoids a
+        // duplicate dictionary lookup per visible section.
         double relX = originX - camPos.X;
         double relZ = originZ - camPos.Z;
         double boxMinY = -camPos.Y;
         double boxMaxY = worldHeight - camPos.Y;
-        LodHeightSpan span = SectionSpan(key, waterPass);
+        bool hasStats = liveMeshStats.TryGetValue(key, out LodLiveMeshStats stats);
+        LodHeightSpan span = SectionHeightCulling && hasStats
+            ? stats.Heights.Opaque
+            : LodHeightSpan.Empty;
         if (span.HasGeometry)
         {
             boxMinY = span.MinY - camPos.Y;
@@ -10987,20 +11246,12 @@ public partial class LodTerrainRenderer : IRenderer
             return false;
         }
 
-        if (waterPass)
-        {
-            prog!.Uniform("vhOceanity", SectionOceanity(key, originX, originZ, footprint));
-        }
-
         // Recorded once the section has survived every cheaper rejection - distance and
         // frustum - so the population is exactly the sections this renderer would draw.
         // Collected before the ownership skip and the occlusion skip further down, because
         // the question being measured is what DEPTH alone would remove, and mixing in
         // sections another rule already dropped would flatter the answer.
-        //
-        // Opaque only: the water pass walks a subset of the same sections and would count
-        // them twice, and water is not an occluder.
-        if (hzbCollecting && !waterPass
+        if (hzbCollecting
             && (!depthSplitThisFrame || !LodGpuDepthSplitPolicy.IsNear(horizontalDistance)))
         {
             hzbBoxes.Add(new LodHzbSectionBox(
@@ -11012,11 +11263,7 @@ public partial class LodTerrainRenderer : IRenderer
 
         // Sides that border on never-captured area, so the shader can dissolve them
         // into the horizon instead of leaving a cliff at the edge of what we've seen.
-        byte openEdges = (byte)(
-            (HasNeighbourData(key, -1, 0) ? 0 : LodGpuSectionFacts.OpenMinusX)
-            | (HasNeighbourData(key, 1, 0) ? 0 : LodGpuSectionFacts.OpenPlusX)
-            | (HasNeighbourData(key, 0, -1) ? 0 : LodGpuSectionFacts.OpenMinusZ)
-            | (HasNeighbourData(key, 0, 1) ? 0 : LodGpuSectionFacts.OpenPlusZ));
+        byte openEdges = CachedOpenEdges(key);
         float lightTile = blockLightTiles.TileNumber(key);
 
         // Six uniform uploads per section, and they are most of what the indirect path
@@ -11075,6 +11322,9 @@ public partial class LodTerrainRenderer : IRenderer
             lastSectionOriginX = originX;
             lastSectionOriginZ = originZ;
             lastSectionFootprint = footprint;
+            lastSectionStatsCaptured = true;
+            lastSectionHasStats = hasStats;
+            lastSectionStats = stats;
             lastSectionFacts = new LodGpuSectionFacts(
                 key,
                 (float)relX, (float)-camPos.Y, (float)relZ,
@@ -11119,26 +11369,119 @@ public partial class LodTerrainRenderer : IRenderer
     IShaderProgram? ActiveIndirectProgram =>
         packedDrawingThisFrame ? packedProg : indirectProg;
     LodGpuSectionFacts lastSectionFacts;
+    bool lastSectionStatsCaptured;
+    bool lastSectionHasStats;
+    LodLiveMeshStats lastSectionStats;
     float lastSectionHorizontalDistance;
     double lastSectionOriginX;
     double lastSectionOriginZ;
     int lastSectionFootprint;
     OpaqueClassifyContext opaqueClassifyContext;
+    readonly LodOpaqueMaskSeamCache opaqueMaskOrSeamCache = new();
+    readonly Dictionary<long, byte> openEdgesCache = new();
+    LodWorld? openEdgesCacheWorld;
+    long openEdgesCacheRevision = -1;
 
-    readonly record struct OpaqueClassifyContext(
-        bool Eligible,
-        bool CanSolidShader,
-        bool CanOuterShader,
+    internal readonly record struct OpaqueMaskSeamStamp(
         bool MaskOwnsPixels,
-        double HandoffThreshold,
-        float DistStart,
-        float FarLimit,
-        bool BandActive,
-        int ActiveSeamCells,
+        VanillaReadinessMask? Mask,
+        long MaskRevision,
         int ActiveMinChunkX,
         int ActiveMinChunkZ,
         int ActiveWidth,
-        int ActiveDepth);
+        int ActiveDepth,
+        bool BandActive,
+        VanillaSeamDistanceField? SeamField,
+        long SeamBuildGeneration,
+        int ActiveSeamCells);
+
+    internal sealed class LodOpaqueMaskSeamCache
+    {
+        readonly Dictionary<long, bool> cache = new();
+        bool hasStamp;
+        OpaqueMaskSeamStamp stamp;
+
+        public int Count => cache.Count;
+
+        public void SyncStamp(in OpaqueMaskSeamStamp current)
+        {
+            if (hasStamp && stamp == current) return;
+            cache.Clear();
+            stamp = current;
+            hasStamp = true;
+        }
+
+        public void Remove(long key) => cache.Remove(key);
+
+        public void Clear()
+        {
+            cache.Clear();
+            hasStamp = false;
+            stamp = default;
+        }
+
+        public bool TouchesMaskOrSeam(
+            long key,
+            int footprint,
+            in OpaqueMaskSeamStamp current,
+            VanillaReadinessMask? mask,
+            VanillaSeamDistanceField? seam)
+        {
+            SyncStamp(in current);
+            if (cache.TryGetValue(key, out bool cached)) return cached;
+
+            bool touches = ComputeTouchesMaskOrSeam(key, footprint, in current, mask, seam);
+            cache[key] = touches;
+            return touches;
+        }
+
+        public static bool ComputeTouchesMaskOrSeam(
+            long key,
+            int footprint,
+            in OpaqueMaskSeamStamp current,
+            VanillaReadinessMask? mask,
+            VanillaSeamDistanceField? seam)
+        {
+            int edgeChunks = footprint / VanillaReadinessMask.ChunkBlocks;
+            int secMinChunkX = LodWorld.KeySx(key) * edgeChunks;
+            int secMaxChunkX = secMinChunkX + edgeChunks - 1;
+            int secMinChunkZ = LodWorld.KeySz(key) * edgeChunks;
+            int secMaxChunkZ = secMinChunkZ + edgeChunks - 1;
+
+            if (current.MaskOwnsPixels && mask != null)
+            {
+                if (mask.HasReadyInWindow(
+                    secMinChunkX - 1, secMaxChunkX + 1, secMinChunkZ - 1, secMaxChunkZ + 1,
+                    current.ActiveMinChunkX, current.ActiveMinChunkZ,
+                    current.ActiveWidth, current.ActiveDepth))
+                {
+                    return true;
+                }
+            }
+
+            if (current.BandActive && seam != null)
+            {
+                if (seam.HasCellBelow(
+                    secMinChunkX * 4 - 1, (secMaxChunkX + 1) * 4,
+                    secMinChunkZ * 4 - 1, (secMaxChunkZ + 1) * 4,
+                    current.ActiveSeamCells))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    internal readonly record struct OpaqueClassifyContext(
+        bool Eligible,
+        bool CanSolidShader,
+        bool CanOuterShader,
+        double HandoffThreshold,
+        float DistStart,
+        float FarLimit,
+        OpaqueMaskSeamStamp MaskSeamStamp);
 
     OpaqueClassifyContext BuildOpaqueClassifyContext(float viewDistance)
     {
@@ -11164,20 +11507,28 @@ public partial class LodTerrainRenderer : IRenderer
         int activeMinZ = readiness?.ActiveMinChunkZ ?? 0;
         int activeW = readiness?.ActiveWidth ?? 0;
         int activeD = readiness?.ActiveDepth ?? 0;
+        bool useMask = maskOwnsPixels && readiness != null;
+        var stamp = new OpaqueMaskSeamStamp(
+            MaskOwnsPixels: useMask,
+            Mask: useMask ? readinessMask : null,
+            MaskRevision: useMask ? readinessMask!.Revision : -1,
+            ActiveMinChunkX: activeMinX,
+            ActiveMinChunkZ: activeMinZ,
+            ActiveWidth: activeW,
+            ActiveDepth: activeD,
+            BandActive: bandActive,
+            SeamField: bandActive ? seamField : null,
+            SeamBuildGeneration: bandActive ? seamField!.BuildGeneration : -1,
+            ActiveSeamCells: activeSeamCells);
+        opaqueMaskOrSeamCache.SyncStamp(in stamp);
         return new OpaqueClassifyContext(
             Eligible: true,
             CanSolidShader: canSolid,
             CanOuterShader: canOuter,
-            MaskOwnsPixels: maskOwnsPixels && readiness != null,
             HandoffThreshold: handoff + 4.0,
             DistStart: distStart,
             FarLimit: farLimit,
-            BandActive: bandActive,
-            ActiveSeamCells: activeSeamCells,
-            ActiveMinChunkX: activeMinX,
-            ActiveMinChunkZ: activeMinZ,
-            ActiveWidth: activeW,
-            ActiveDepth: activeD);
+            MaskSeamStamp: stamp);
     }
 
     /// <summary>
@@ -11263,32 +11614,11 @@ public partial class LodTerrainRenderer : IRenderer
         double farthestDist = Math.Sqrt(farDx * farDx + farDz * farDz);
         if (farthestDist >= ctx.FarLimit) return LodGpuBatchKind.Cutout;
 
-        int edgeChunks = footprint / VanillaReadinessMask.ChunkBlocks;
-        int secMinChunkX = LodWorld.KeySx(key) * edgeChunks;
-        int secMaxChunkX = secMinChunkX + edgeChunks - 1;
-        int secMinChunkZ = LodWorld.KeySz(key) * edgeChunks;
-        int secMaxChunkZ = secMinChunkZ + edgeChunks - 1;
-
-        if (ctx.MaskOwnsPixels)
+        OpaqueMaskSeamStamp maskSeamStamp = ctx.MaskSeamStamp;
+        if (opaqueMaskOrSeamCache.TouchesMaskOrSeam(
+            key, footprint, in maskSeamStamp, readinessMask, seamField))
         {
-            if (readinessMask!.HasReadyInWindow(
-                secMinChunkX - 1, secMaxChunkX + 1, secMinChunkZ - 1, secMaxChunkZ + 1,
-                ctx.ActiveMinChunkX, ctx.ActiveMinChunkZ,
-                ctx.ActiveWidth, ctx.ActiveDepth))
-            {
-                return LodGpuBatchKind.Cutout;
-            }
-        }
-
-        if (ctx.BandActive)
-        {
-            if (seamField!.HasCellBelow(
-                secMinChunkX * 4 - 1, (secMaxChunkX + 1) * 4,
-                secMinChunkZ * 4 - 1, (secMaxChunkZ + 1) * 4,
-                ctx.ActiveSeamCells))
-            {
-                return LodGpuBatchKind.Cutout;
-            }
+            return LodGpuBatchKind.Cutout;
         }
 
         return canSolid ? LodGpuBatchKind.PureSolid : LodGpuBatchKind.OuterCutout;
@@ -12177,6 +12507,25 @@ public partial class LodTerrainRenderer : IRenderer
     bool HasNeighbourData(long key, int dx, int dz) =>
         world.HasDataSet.Contains(LodWorld.NeighborKey(key, dx, dz));
 
+    byte CachedOpenEdges(long key)
+    {
+        long rev = world.HasDataRevision;
+        if (!ReferenceEquals(openEdgesCacheWorld, world) || openEdgesCacheRevision != rev)
+        {
+            openEdgesCache.Clear();
+            openEdgesCacheWorld = world;
+            openEdgesCacheRevision = rev;
+        }
+        if (openEdgesCache.TryGetValue(key, out byte edges)) return edges;
+        edges = (byte)(
+            (HasNeighbourData(key, -1, 0) ? 0 : LodGpuSectionFacts.OpenMinusX)
+            | (HasNeighbourData(key, 1, 0) ? 0 : LodGpuSectionFacts.OpenPlusX)
+            | (HasNeighbourData(key, 0, -1) ? 0 : LodGpuSectionFacts.OpenMinusZ)
+            | (HasNeighbourData(key, 0, 1) ? 0 : LodGpuSectionFacts.OpenPlusZ));
+        openEdgesCache[key] = edges;
+        return edges;
+    }
+
     public void ClearMeshes()
     {
         renderPaths.Clear(currentWorldEpoch());
@@ -12208,12 +12557,21 @@ public partial class LodTerrainRenderer : IRenderer
         opaqueWithheld.Clear();
         arenaRefused.Clear();
         arenaUploadFailed.Clear();
+        waterArenaRefused.Clear();
+        waterArenaFailed.Clear();
+        transientWaterMirrorRetries.Clear();
+        waterMirror?.Clear();
+        lastObservedWaterMirrorReclaimGen = waterMirror?.CapacityReclaimedGeneration ?? 0;
         transientMirrorRetries.Clear();
         FlushDeferredWaterDisposals();
         waterMeshes.Clear();
         waterMeshesVersion++;
         InvalidateWaterDrawEntries();
         oceanityBySection.Clear();
+        oceanityRegionRetryAfterMs.Clear();
+        opaqueMaskOrSeamCache.Clear();
+        openEdgesCache.Clear();
+        openEdgesCacheRevision = -1;
         liveMeshStats.Clear();
         ClearSilhouetteCoverageCache();
         InvalidateLodShadowMap();
@@ -12286,6 +12644,11 @@ public partial class LodTerrainRenderer : IRenderer
         indirectDrawer = null;
         packedDrawer?.Dispose();
         packedDrawer = null;
+        waterMirror?.Dispose();
+        waterMirror = null;
+        waterIndirectBuilder = null;
+        waterIndirectDrawer?.Dispose();
+        waterIndirectDrawer = null;
         cullPass?.Dispose();
         cullPass = null;
         depthPyramid?.Dispose();

@@ -28,7 +28,7 @@ public static class TerrainSamplerChecks
         try
         {
             includes.SetValue(null, sources);
-            foreach (string variant in new[] { "lodterrain", "lodterrainindirect", "lodterrainpacked", "lodterrainpackedearlyz", "lodterrainpackedouter", "lodterrainpackedouterearlyz", "lodterrainpackedsolid", "lodwaterdepth", "lodwater", "lodwateroit" })
+            foreach (string variant in new[] { "lodterrain", "lodterrainindirect", "lodterrainpacked", "lodterrainpackedearlyz", "lodterrainpackedouter", "lodterrainpackedouterearlyz", "lodterrainpackedsolid", "lodwaterdepth", "lodwaterdepthindirect", "lodwater", "lodwateroit", "lodwateroitindirect" })
             {
                 var program = new ShaderProgram();
                 var names = new HashSet<string>();

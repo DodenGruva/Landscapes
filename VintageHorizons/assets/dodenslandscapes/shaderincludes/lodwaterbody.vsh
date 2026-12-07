@@ -9,4 +9,13 @@ void main()
     vhFaceAxis = 0;
     vhPlaneUv = vec2(0.0);
 #include lodvertexsurface.vsh
+#ifdef VH_INDIRECT
+    vhColumnBlocks = vhRecordNoise.z;
+#ifndef VH_NO_SEAM
+    vhMaskSectionOrigin = vhRecordMask.xy;
+#ifdef VH_WATER_INDIRECT
+    vhStandInQuartersRecord = vhRecordMask.z;
+#endif
+#endif
+#endif
 }

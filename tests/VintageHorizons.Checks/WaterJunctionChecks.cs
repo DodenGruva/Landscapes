@@ -181,7 +181,8 @@ public static class WaterJunctionChecks
             "the exception uses immutable coverage and adjacent cells without synthesizing depth");
 
         string pass = File.ReadAllText(Path.Combine(root, "VintageHorizons/src/Render/LodTerrainRenderer.WaterDepth.cs"));
-        c.True(pass.IndexOf("SnapshotWaterDepth(target, vanillaOnly: true);") < pass.IndexOf("DrawWaterDepthMeshes(cullSq);")
+        c.True(pass.IndexOf("SnapshotWaterDepth(target, vanillaOnly: true);") < pass.IndexOf("DrawWaterDepthMeshes(cullSq, waveReachCutoff);")
+            && pass.IndexOf("SnapshotWaterDepth(target, vanillaOnly: true);") < pass.IndexOf("DrawWaterDepthIndirectMeshes(cullSq, waveReachCutoff, out")
             && pass.Contains("prog.BindTexture2D(\"vanillaWaterDepth\", waterVanillaDepthTexture,")
             && pass.Contains("GL.BindTexture(TextureTarget.Texture2D, previousJunctionTexture)"),
             "the pass freezes vanilla coverage first and restores the new sampler binding");

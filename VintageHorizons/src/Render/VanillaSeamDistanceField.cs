@@ -83,6 +83,9 @@ internal sealed class VanillaSeamDistanceField
     public long Builds { get; private set; }
     public long Uploads { get; private set; }
 
+    /// <summary>Monotonic generation bumped whenever field texels change via Build or Clear.</summary>
+    public long BuildGeneration { get; private set; }
+
     /// <summary>
     /// Wrapped atlas address for one field cell, matching the addressing the fragment shader
     /// reconstructs. A static check holds the two together.
@@ -104,6 +107,7 @@ internal sealed class VanillaSeamDistanceField
         for (int i = 0; i < texels.Length; i++) texels[i] = far;
         Array.Fill(work, (ushort)Unreached);
         width = depth = 0;
+        BuildGeneration++;
         Dirty = true;
     }
 
@@ -150,6 +154,7 @@ internal sealed class VanillaSeamDistanceField
         WriteTexels();
 
         Builds++;
+        BuildGeneration++;
         Dirty = true;
     }
 
