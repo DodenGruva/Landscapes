@@ -26,6 +26,18 @@ public partial class LodTerrainRenderer
     /// <summary>Order after SystemRenderShadowMap's 1.0 finish callbacks on ShadowFarDone/ShadowNearDone.</summary>
     internal const double ShadowDoneWitnessOrder = 1.1;
 
+    /// <summary>
+    /// ShadowFar/ShadowNear order just ahead of SystemRenderShadowMap's pass setup (0.0): swaps the
+    /// calendar's sun for the clamped shadow sun (0.5.4-dev.56).
+    /// </summary>
+    internal const double LowSunSwapOrder = -0.1;
+
+    /// <summary>
+    /// ShadowFar/ShadowNear order just after SystemRenderShadowMap's setup (0.0) and strictly before
+    /// SystemRenderTerrain (0.37) and SystemRenderEntities (0.4) draw casters: restores the calendar.
+    /// </summary>
+    internal const double LowSunSwapRestoreOrder = 0.01;
+
     /// <summary>Vanilla engine's shadow-pass skip cutoff (ClientMain / SystemRenderShadowMap).</summary>
     internal const float VanillaShadowIntensityCutoff = LowSunShadowMath.VanillaShadowCutoff;
 
@@ -55,11 +67,35 @@ public partial class LodTerrainRenderer
     ShadowPassWitnessRenderer? lowSunBeforeRestore;
     ShadowPassWitnessRenderer? shadowFarDoneWitness;
     ShadowPassWitnessRenderer? shadowNearDoneWitness;
+    ShadowPassWitnessRenderer? shadowFarSwap;
+    ShadowPassWitnessRenderer? shadowFarSwapRestore;
+    ShadowPassWitnessRenderer? shadowNearSwap;
+    ShadowPassWitnessRenderer? shadowNearSwapRestore;
     long vanillaShadowFarDoneFrame = -1;
     long vanillaShadowNearDoneFrame = -1;
     long lowSunSnapshotFrame = -1;
     float lowSunAppliedFloor;
     LowSunAmbientHoldState lowSunHold;
+    LowSunCalendarSwapState lowSunCalendarSwap;
+
+    /// <summary>This frame's emergence ramp (0..1) on the apparent sun; 0 while low-sun is off.</summary>
+    float lowSunEmergence;
+
+    /// <summary>The engine casts from the sun this frame (never the moon); off or moon keeps every consumer at dev.54.</summary>
+    bool lowSunSunSelected;
+
+    /// <summary>The game's own DropShadowIntensity as this frame's Before left it (before any hold).</summary>
+    float lowSunStockDropShadow;
+
+    /// <summary>The shadow sun (sun selected, above -3 deg) is valid for far terrain, seam fog and the horizon map.</summary>
+    bool lowSunShadowSunActive;
+
+    /// <summary>The engine's shadow passes and vanilla hill shadows take the clamped sun (sun selected, -3..+1.5 deg).</summary>
+    bool lowSunClampSunActive;
+
+    /// <summary>Shadow-casting sun: the live azimuth held at or above sin(1.5 deg). Never the drawn sun.</summary>
+    readonly Vec3f lowSunShadowSun = new();
+    static readonly Vec3f NoShadowSun = new();
     readonly Vec3f vanillaShadowSun = new();
     string? vanillaShadowOffReason = "waiting for shader reload";
 
@@ -75,7 +111,7 @@ public partial class LodTerrainRenderer
         set
         {
             vanillaTerrainShadowsEnabled = value;
-            if (!value) RestoreLowSunAmbientHold();
+            if (!value) RestoreLowSunPassState();
         }
     }
 
@@ -88,7 +124,7 @@ public partial class LodTerrainRenderer
         set
         {
             lowSunShadowsEnabled = value;
-            if (!value) RestoreLowSunAmbientHold();
+            if (!value) RestoreLowSunPassState();
         }
     }
 
@@ -130,7 +166,9 @@ public partial class LodTerrainRenderer
         vanillaShadowNearDoneFrame = -1;
         lowSunSnapshotFrame = -1;
         lowSunAppliedFloor = 0f;
+        ClearLowSunShadowSun();
         lowSunHold.ResetWithoutWrite();
+        lowSunCalendarSwap.ResetWithoutWrite();
         vanillaShadowPatcher = new VanillaShadowShaderPatcher();
         if (!vanillaShadowPatcher.Install(capi.Logger, BindVanillaWorldShadows))
         {
@@ -144,35 +182,62 @@ public partial class LodTerrainRenderer
         // during a forced shadow pass can never leave 0.02 in AmbientManager for the next frame's
         // dt/4 decay.
         lowSunBeforeRestore = new ShadowPassWitnessRenderer(
-            RestoreLowSunAmbientHold, LowSunBeforeRestoreOrder);
+            RestoreLowSunPassState, LowSunBeforeRestoreOrder);
         shadowFarDoneWitness = new ShadowPassWitnessRenderer(
             OnShadowFarDoneWitness, ShadowDoneWitnessOrder);
         shadowNearDoneWitness = new ShadowPassWitnessRenderer(
             OnShadowNearDoneWitness, ShadowDoneWitnessOrder);
+        // Pass-only calendar swap (0.5.4-dev.56, no Harmony): only SystemRenderShadowMap's own setup at
+        // 0.0 sees the clamped sun; casters (0.37 terrain, 0.4 entities) and every later stage see the real one.
+        shadowFarSwap = new ShadowPassWitnessRenderer(ApplyLowSunCalendarSwap, LowSunSwapOrder);
+        shadowFarSwapRestore = new ShadowPassWitnessRenderer(RestoreLowSunCalendarSwap, LowSunSwapRestoreOrder);
+        shadowNearSwap = new ShadowPassWitnessRenderer(ApplyLowSunCalendarSwap, LowSunSwapOrder);
+        shadowNearSwapRestore = new ShadowPassWitnessRenderer(RestoreLowSunCalendarSwap, LowSunSwapRestoreOrder);
         capi.Event.RegisterRenderer(lowSunBeforeRestore, EnumRenderStage.Before,
             "dodenslandscapes-lowsun-restore");
         capi.Event.RegisterRenderer(shadowFarDoneWitness, EnumRenderStage.ShadowFarDone,
             "dodenslandscapes-shadowfar-witness");
         capi.Event.RegisterRenderer(shadowNearDoneWitness, EnumRenderStage.ShadowNearDone,
             "dodenslandscapes-shadownear-witness");
+        capi.Event.RegisterRenderer(shadowFarSwap, EnumRenderStage.ShadowFar,
+            "dodenslandscapes-lowsun-farswap");
+        capi.Event.RegisterRenderer(shadowFarSwapRestore, EnumRenderStage.ShadowFar,
+            "dodenslandscapes-lowsun-farswap-restore");
+        capi.Event.RegisterRenderer(shadowNearSwap, EnumRenderStage.ShadowNear,
+            "dodenslandscapes-lowsun-nearswap");
+        capi.Event.RegisterRenderer(shadowNearSwapRestore, EnumRenderStage.ShadowNear,
+            "dodenslandscapes-lowsun-nearswap-restore");
     }
 
     void UnregisterVanillaShadowStage()
     {
-        RestoreLowSunAmbientHold();
+        RestoreLowSunPassState();
         if (lowSunBeforeRestore != null)
             capi.Event.UnregisterRenderer(lowSunBeforeRestore, EnumRenderStage.Before);
         if (shadowFarDoneWitness != null)
             capi.Event.UnregisterRenderer(shadowFarDoneWitness, EnumRenderStage.ShadowFarDone);
         if (shadowNearDoneWitness != null)
             capi.Event.UnregisterRenderer(shadowNearDoneWitness, EnumRenderStage.ShadowNearDone);
+        if (shadowFarSwap != null)
+            capi.Event.UnregisterRenderer(shadowFarSwap, EnumRenderStage.ShadowFar);
+        if (shadowFarSwapRestore != null)
+            capi.Event.UnregisterRenderer(shadowFarSwapRestore, EnumRenderStage.ShadowFar);
+        if (shadowNearSwap != null)
+            capi.Event.UnregisterRenderer(shadowNearSwap, EnumRenderStage.ShadowNear);
+        if (shadowNearSwapRestore != null)
+            capi.Event.UnregisterRenderer(shadowNearSwapRestore, EnumRenderStage.ShadowNear);
         lowSunBeforeRestore = null;
         shadowFarDoneWitness = null;
         shadowNearDoneWitness = null;
+        shadowFarSwap = null;
+        shadowFarSwapRestore = null;
+        shadowNearSwap = null;
+        shadowNearSwapRestore = null;
         vanillaShadowFarDoneFrame = -1;
         vanillaShadowNearDoneFrame = -1;
         lowSunSnapshotFrame = -1;
         lowSunAppliedFloor = 0f;
+        ClearLowSunShadowSun();
         DisposeLodShadowMap();
         DisposeHorizonShadowMap();
         vanillaShadowPatcher?.Dispose();
@@ -184,6 +249,8 @@ public partial class LodTerrainRenderer
 
     void OnShadowFarDoneWitness()
     {
+        // Backstop: the +0.01 restore normally ran already; an aborted pass must not leak the clamped sun.
+        RestoreLowSunCalendarSwap();
         vanillaShadowFarDoneFrame = frameCounter;
         // ClientMain branches on AmbientManager.ShadowQuality > 1 immediately after ShadowFarDone.
         // Only restore here at quality 1; at quality 2..4, ShadowNear still reads DropShadowIntensity.
@@ -193,6 +260,7 @@ public partial class LodTerrainRenderer
 
     void OnShadowNearDoneWitness()
     {
+        RestoreLowSunCalendarSwap();
         vanillaShadowNearDoneFrame = frameCounter;
         if (lowSunHold.IsActive && ambientDropShadowRef != null && capi.Ambient is AmbientManager am)
             lowSunHold.OnShadowNearDone(ref ambientDropShadowRef(am));
@@ -207,18 +275,78 @@ public partial class LodTerrainRenderer
             lowSunHold.ResetWithoutWrite();
     }
 
+    /// <summary>Puts every temporary engine value back: the ambient hold and the calendar swap.</summary>
+    internal void RestoreLowSunPassState()
+    {
+        RestoreLowSunCalendarSwap();
+        RestoreLowSunAmbientHold();
+    }
+
+    /// <summary>
+    /// ShadowFar/ShadowNear at -0.1: hands SystemRenderShadowMap's light-view setup the clamped shadow
+    /// sun, so a sun at or under the horizon casts from 1.5 deg on its own azimuth instead of from below.
+    /// </summary>
+    void ApplyLowSunCalendarSwap()
+    {
+        if (!LowSunShadowMath.ShouldSwapCalendar(EffectiveLowSunShadowsEnabled,
+                lowSunSnapshotFrame == frameCounter, lowSunAppliedFloor, lowSunStockDropShadow, lowSunClampSunActive))
+            return;
+        if (capi.World?.Calendar is not IClientGameCalendar cal) return;
+        lowSunCalendarSwap.Apply(cal.SunPositionNormalized, cal.SunPosition, lowSunShadowSun);
+    }
+
+    void RestoreLowSunCalendarSwap()
+    {
+        if (!lowSunCalendarSwap.IsActive) return;
+        if (capi.World?.Calendar is IClientGameCalendar cal)
+            lowSunCalendarSwap.Restore(cal.SunPositionNormalized, cal.SunPosition);
+        else
+            lowSunCalendarSwap.ResetWithoutWrite();
+    }
+
+    void ClearLowSunShadowSun()
+    {
+        lowSunEmergence = 0f;
+        lowSunSunSelected = false;
+        lowSunStockDropShadow = 0f;
+        lowSunShadowSunActive = false;
+        lowSunClampSunActive = false;
+        lowSunShadowSun.Set(0f, 0f, 0f);
+    }
+
     /// <summary>
     /// Clears per-frame low-sun snapshot and cascade stamps on early-exit frames (such as
     /// <c>FrameWidth == 0</c> before <c>frameCounter++</c>) so prior-frame stamps can never look current.
     /// </summary>
     void InvalidateLowSunShadowFrame()
     {
-        RestoreLowSunAmbientHold();
+        RestoreLowSunPassState();
         lowSunSnapshotFrame = -1;
         lowSunAppliedFloor = 0f;
+        ClearLowSunShadowSun();
         vanillaShadowFarDoneFrame = -1;
         vanillaShadowNearDoneFrame = -1;
     }
+
+    /// <summary>
+    /// <c>vhFarShadowFade</c>: the emergence ramp while low-sun is on and the sun is selected, -1 (dev.54 ramp
+    /// on the real sun) while off or under the moon. Without this frame's snapshot it reads the calendar.
+    /// </summary>
+    internal float LowSunFarShadowFade()
+    {
+        if (!EffectiveLowSunShadowsEnabled) return -1f;
+        if (lowSunSnapshotFrame == frameCounter)
+            return LowSunShadowMath.FarShadowFadeUniform(true, lowSunSunSelected, lowSunEmergence);
+        IClientGameCalendar cal = capi.World.Calendar;
+        return LowSunShadowMath.FarShadowFadeUniform(true,
+            LowSunShadowMath.IsSunSelected(cal.SunLightStrength, cal.MoonLightStrength),
+            LowSunShadowMath.EmergenceRamp(cal.SunPositionNormalized.Y));
+    }
+
+    /// <summary><c>vhShadowSunPos</c>: the clamped shadow sun, or zero so shaders use <c>sunPosition</c>.</summary>
+    internal Vec3f LowSunShadowSunUniform() =>
+        EffectiveLowSunShadowsEnabled && lowSunSnapshotFrame == frameCounter && lowSunShadowSunActive
+            ? lowSunShadowSun : NoShadowSun;
 
     /// <summary>
     /// Runs once per non-minimized frame in Before (order 0.994, strictly after
@@ -229,12 +357,33 @@ public partial class LodTerrainRenderer
     /// </summary>
     void PrepareLowSunShadowFrame(bool allowAmbientHold)
     {
-        RestoreLowSunAmbientHold();
+        RestoreLowSunPassState();
         lowSunSnapshotFrame = frameCounter;
         lowSunAppliedFloor = 0f;
+        ClearLowSunShadowSun();
 
         if (!EffectiveLowSunShadowsEnabled)
             return;
+
+        IClientGameCalendar cal = capi.World.Calendar;
+        Vec3f rawSun = cal.SunPositionNormalized;
+        var player = capi.World.Player?.Entity;
+        float apparentSunY = player != null
+            ? LowSunShadowMath.ApparentSunY(rawSun.Y, player.Pos.Y, capi.World.SeaLevel)
+            : rawSun.Y;
+        // One decision for every consumer (0.5.4-dev.56): the moon selected, or the sun under -3 deg, gives no
+        // shadow sun, so the game's passes, hill shadows, cached terrain, seam fog and the horizon bake all keep
+        // dev.54's raw sun together. From -3 deg the direction leads in to the 1.5 deg clamp by -2.25 deg.
+        LowSunShadowMath.ShadowSunFrame sun = LowSunShadowMath.EvaluateShadowSun(
+            true, rawSun.X, rawSun.Y, rawSun.Z, apparentSunY, cal.SunLightStrength, cal.MoonLightStrength);
+        lowSunSunSelected = sun.SunSelected;
+        lowSunEmergence = sun.Emergence;
+        if (sun.ShadowSunActive)
+        {
+            lowSunShadowSun.Set(sun.X, sun.Y, sun.Z);
+            lowSunShadowSunActive = true;
+            lowSunClampSunActive = sun.ClampActive;
+        }
 
         AmbientManager? am = capi.Ambient as AmbientManager;
         int shadowQuality = am != null ? am.ShadowQuality : ClientSettings.ShadowMapQuality;
@@ -244,6 +393,13 @@ public partial class LodTerrainRenderer
         float stockAmbientDrop = ambientFieldReady
             ? ambientDropShadowRef!(am!)
             : capi.Render.ShaderUniforms.DropShadowIntensity;
+        // The swap follows the game's own live passes as well as forced ones (direction decoupled from the floor),
+        // but only while our shadows are in the game's shaders: switched off, the game's passes stay untouched.
+        lowSunStockDropShadow = vanillaInjectionReady && shadowQuality > 0 ? stockAmbientDrop : 0f;
+
+        // Under 1.5 deg the game's pass may only be forced when it can cast from the clamped sun.
+        if (!(rawSun.Y >= LowSunShadowMath.ShadowSunMinY) && !lowSunClampSunActive)
+            return;
 
         AmbientModifier? weatherMod = null;
         AmbientModifier? serverMod = null;
@@ -255,19 +411,19 @@ public partial class LodTerrainRenderer
         }
         float fogPenalty = LowSunShadowMath.VanillaFogPenalty(weatherMod, serverMod);
 
-        IClientGameCalendar cal = capi.World.Calendar;
         LowSunShadowMath.FrameDecision decision = LowSunShadowMath.EvaluateFrame(
             lowSunEnabled: true,
             vanillaInjectionReady: vanillaInjectionReady,
             ambientFieldReady: allowAmbientHold && ambientFieldReady,
             shadowQuality: shadowQuality,
             stockAmbientDropShadow: stockAmbientDrop,
-            sunY: cal.SunPositionNormalized.Y,
+            sunY: rawSun.Y,
             strength: LowSunShadowStrength,
             fogPenalty: fogPenalty,
             steadyWeatherBlend: steadyWeatherBlend,
             sunLightStrength: cal.SunLightStrength,
-            moonLightStrength: cal.MoonLightStrength);
+            moonLightStrength: cal.MoonLightStrength,
+            apparentSunY: apparentSunY);
 
         lowSunAppliedFloor = decision.AppliedFloor;
         if (decision.ApplyAmbientHold && allowAmbientHold && ambientFieldReady)
@@ -331,13 +487,14 @@ public partial class LodTerrainRenderer
     /// darkness to the low-sun floor while leaving <see cref="EffectiveSeamShadowIntensity"/>
     /// untouched for daylight boost, normal floor, and water specular.
     /// </summary>
-    float EffectiveMapShadowIntensity()
-    {
-        float baseIntensity = EffectiveSeamShadowIntensity();
-        if (!EffectiveLowSunShadowsEnabled || lowSunSnapshotFrame != frameCounter)
-            return baseIntensity;
-        return Math.Max(baseIntensity, lowSunAppliedFloor);
-    }
+    float EffectiveMapShadowIntensity() =>
+        LowSunShadowMath.EffectiveHillShadowIntensity(
+            EffectiveLowSunShadowsEnabled,
+            lowSunSnapshotFrame == frameCounter,
+            lowSunSunSelected,
+            EffectiveSeamShadowIntensity(),
+            lowSunEmergence,
+            lowSunAppliedFloor);
 
     /// <summary>
     /// Terrain shadow strength at the vanilla/LOD seam: matches the game's own shadow darkness
@@ -351,10 +508,16 @@ public partial class LodTerrainRenderer
         float strength = CurrentShadowQuality() > 0
             ? GameShadowDarkness * EffectiveMapShadowIntensity()
                 * TerrainShadowStrength / CloudLook.Default.TerrainShadows
-            : TerrainShadowStrength * SmoothStep(LowSunShadowMath.RampMinSunY,
-                LowSunShadowMath.FarTerrainRampTop(EffectiveLowSunShadowsEnabled), sun.Y);
+            : TerrainShadowStrength * FarTerrainShadowFade(sun);
         return Math.Clamp(strength, 0f, 1f);
     }
+
+    /// <summary>
+    /// Sun fade shared by far terrain (<c>vhFarShadowFade</c>), seam fog and the quality-0 seam: the
+    /// apparent-sun emergence ramp while low-sun is on and the sun selected, otherwise dev.54's exact
+    /// <c>smoothstep(0.003, 0.05, sun.y)</c> on the raw sun.
+    /// </summary>
+    float FarTerrainShadowFade(Vec3f sun) => LowSunShadowMath.FarTerrainShadowFade(LowSunFarShadowFade(), sun.Y);
 
     bool SeamBandOwnsPixels => blendPipelineEnabled && readinessMaskActive && readinessMask != null
         && seamFieldActive && seamField != null && seamFieldTexture != null;
@@ -490,8 +653,12 @@ public partial class LodTerrainRenderer
         if (!preparedFrameReady)
             return;
 
+        // Clouds keep the real sun; hill shadows take the clamped shadow sun while the clamp is active
+        // (sun selected, under 1.5 deg), matching the horizon map and the game's swapped shadow passes.
         vanillaShadowSun.Set(capi.World.Calendar.SunPositionNormalized);
-        float direct = SeamTerrainShadow(vanillaShadowSun);
+        Vec3f shadowSun = lowSunSnapshotCurrent && lowSunClampSunActive && lowSunShadowSunActive
+            ? lowSunShadowSun : vanillaShadowSun;
+        float direct = SeamTerrainShadow(shadowSun);
         float cloudMixScale = VanillaCloudMixScale(vanillaShadowSun);
         bool cloudFade = cloudMixScale > 0f;
         float cloudStrength = cloudFade ? VanillaCloudShadowStrength() : 0f;
@@ -517,12 +684,12 @@ public partial class LodTerrainRenderer
             SetUniform(program, "vhSeamShadowIntensity", EffectiveSeamShadowIntensity());
         }
         SetUniform(program, "vhCameraY", (float)camPos.Y);
-        SetUniform(program, "vhSunPos", vanillaShadowSun);
+        SetUniform(program, "vhSunPos", shadowSun);
         SetUniform(program, "vhDirectShadow", terrainOn ? direct : 0f);
         SetUniform(program, "vhShadowContrast", Math.Clamp(ShadowFaceContrast, 0f, 1f));
         SetUniform(program, "vhShadowSplitDebug", ShadowSplitDebug ? 1 : 0);
-        bool lowSunHorizon = lowSunSnapshotCurrent && SmallShadowsDrawable
-            && HorizonShadowMapReady && vanillaShadowSun.Y < LowSunShadowMath.HorizonBlendMaxSunY;
+        bool lowSunHorizon = lowSunSnapshotCurrent && lowSunSunSelected && SmallShadowsDrawable
+            && shadowSun.Y < LowSunShadowMath.HorizonBlendMaxSunY;
         SetUniform(program, "vhLowSunHorizon", lowSunHorizon ? 1 : 0);
 
         // Cloud shadow projection (shared with cached LOD terrain).

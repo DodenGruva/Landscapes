@@ -779,14 +779,14 @@ public static class TerrainShadowChecks
 
     static void LowSunShadows(Check c, string patcherSrc, string vanillaShadowsSrc)
     {
-        // 1. Curve monotonicity: max(vanilla, floor) must never dip as sun climbs from 0 to 30 deg.
+        // 1. Curve monotonicity: max(vanilla, floor) must never dip as sun climbs from -2.25 to 30 deg.
         foreach (float peak in new[] { 0.45f, 0.80f, 1.00f })
         {
             float prev = -1f;
             bool monotonic = true;
-            for (int step = 0; step <= 120; step++)
+            for (int step = 0; step <= 129; step++)
             {
-                float deg = step * 0.25f;
+                float deg = -2.25f + step * 0.25f;
                 float sunY = MathF.Sin(deg * MathF.PI / 180f);
                 float vanilla = Math.Clamp(2.5f * sunY, 0f, 1f);
                 if (vanilla < 0.12f) vanilla = 0f;
@@ -795,17 +795,58 @@ public static class TerrainShadowChecks
                 if (combined + 1e-6f < prev) monotonic = false;
                 prev = combined;
             }
-            c.True(monotonic, $"low-sun floor peak {peak:0.00} stays strictly monotonic from 0 to 30 deg");
+            c.True(monotonic, $"low-sun floor peak {peak:0.00} stays strictly monotonic from -2.25 to 30 deg");
         }
 
-        // Exact reference checkpoints at 0, 0.5, 1, 2, 5 deg.
-        c.Eq(0f, LowSunShadowMath.RawSolarFloor(0.003f, 0.80f), "floor is 0 at horizon cutoff 0.003");
-        float at1Deg = LowSunShadowMath.RawSolarFloor(MathF.Sin(MathF.PI / 180f), 0.80f);
-        c.True(at1Deg > 0.32f && at1Deg < 0.37f, $"1 deg at 0.80 peak gives ~0.344 intensity (~17.2% darkening, got {at1Deg:0.000})");
-        c.True(Math.Abs(LowSunShadowMath.RawSolarFloor(MathF.Sin(2f * MathF.PI / 180f), 0.80f) - 0.80f) < 1e-4f,
-            "2 deg reaches full 0.80 peak");
-        c.True(Math.Abs(LowSunShadowMath.RawSolarFloor(MathF.Sin(5f * MathF.PI / 180f), 0.45f) - 0.45f) < 1e-4f,
+        // dev.56 emergence checkpoints: 0 at and below -2.25 deg, half way at the ramp's sine midpoint,
+        // full strength from +1.5 deg and flat above (the dev.55 plateau, now reached sooner).
+        static float SinDeg(float deg) => MathF.Sin(deg * MathF.PI / 180f);
+        c.True(Math.Abs(LowSunShadowMath.EmergenceStartSunY + SinDeg(2.25f)) < 1e-6f
+                && Math.Abs(LowSunShadowMath.ShadowSunMinY - SinDeg(1.5f)) < 1e-6f,
+            "emergence runs from -sin(2.25 deg) to sin(1.5 deg)");
+        c.True(LowSunShadowMath.RawSolarFloor(SinDeg(-2.25f), 0.80f) < 1e-6f, "floor is 0 at -2.25 deg");
+        c.Eq(0f, LowSunShadowMath.RawSolarFloor(SinDeg(-6f), 0.80f), "floor is 0 in twilight below -2.25 deg");
+        float midY = 0.5f * (LowSunShadowMath.EmergenceStartSunY + LowSunShadowMath.ShadowSunMinY);
+        c.True(Math.Abs(LowSunShadowMath.RawSolarFloor(midY, 0.80f) - 0.40f) < 1e-4f, "ramp midpoint gives half the 0.80 peak");
+        float atHorizon = LowSunShadowMath.RawSolarFloor(0f, 0.80f);
+        c.True(atHorizon > 0.45f && atHorizon < 0.58f,
+            $"the sun's centre on the horizon already gives part of the floor (got {atHorizon:0.000})");
+        float atMinus1 = LowSunShadowMath.RawSolarFloor(SinDeg(-1f), 0.80f);
+        c.True(atMinus1 > 0.15f && atMinus1 < 0.26f, $"-1 deg emerges gently (got {atMinus1:0.000})");
+        c.True(Math.Abs(LowSunShadowMath.RawSolarFloor(SinDeg(1.5f), 0.80f) - 0.80f) < 1e-4f
+                && Math.Abs(LowSunShadowMath.RawSolarFloor(SinDeg(2f), 0.80f) - 0.80f) < 1e-4f,
+            "1.5 deg reaches the full 0.80 peak and it stays flat at 2 deg");
+        c.True(Math.Abs(LowSunShadowMath.RawSolarFloor(SinDeg(5f), 0.45f) - 0.45f) < 1e-4f,
             "5 deg holds 0.45 peak");
+        // Gentler than dev.55: the steepest 0.1 deg step is about half of the old 0.17..2 deg ramp's.
+        float steepest = 0f;
+        for (int step = 0; step < 60; step++)
+        {
+            float a = LowSunShadowMath.RawSolarFloor(SinDeg(-3f + step * 0.1f), 1f);
+            float b = LowSunShadowMath.RawSolarFloor(SinDeg(-3f + (step + 1) * 0.1f), 1f);
+            steepest = Math.Max(steepest, b - a);
+        }
+        c.True(steepest > 0.03f && steepest < 0.045f,
+            $"steepest 0.1 deg emergence step stays gentle (got {steepest:0.0000}, dev.55 was ~0.082)");
+
+        // Apparent sun: the game draws the disc at 50 * sunY - (Pos.Y - SeaLevel) / 10000 (SystemRenderSunMoon.cs:294)
+        // with SunPosition = SunPositionNormalized * 50, so the normalized dip is (Pos.Y - SeaLevel) / 500000.
+        c.Eq(500000f, LowSunShadowMath.ApparentDipDivisor, "apparent dip divisor is 50 * 10000");
+        foreach ((float sunY, double playerY) in new[] { (0.01f, 360.0), (-0.02f, 30.0), (0.003f, 110.0), (0.0f, 2110.0) })
+        {
+            float gameDrawn = (50f * sunY - ((float)playerY - 110f) / 10000f) / 50f;
+            float apparent = LowSunShadowMath.ApparentSunY(sunY, playerY, 110.0);
+            c.True(Math.Abs(apparent - gameDrawn) < 1e-6f,
+                $"apparent sun at Y {playerY} matches the game's drawn disc ({apparent:0.000000} vs {gameDrawn:0.000000})");
+        }
+        c.True(Math.Abs(LowSunShadowMath.ApparentSunY(0.01f, 360.0, 110.0) - 0.0095f) < 1e-6f,
+            "250 blocks above sea level lowers the sun by 0.0005");
+        c.True(Math.Abs(LowSunShadowMath.ApparentSunY(0.01f, 1e12, 110.0) - (0.01f - LowSunShadowMath.ApparentDipLimit)) < 1e-6f
+                && LowSunShadowMath.ApparentSunY(0.01f, double.NaN, 110.0) == 0.01f
+                && LowSunShadowMath.ApparentSunY(0.01f, double.PositiveInfinity, 110.0) == 0.01f,
+            "apparent dip is clamped and non-finite heights add no dip");
+        c.Eq(0f, LowSunShadowMath.EmergenceRamp(LowSunShadowMath.ApparentSunY(float.NaN, 110.0, 110.0)),
+            "non-finite sun gives no emergence");
 
         // 2. Exact SystemRenderShadowMap fog penalty parity.
         c.Eq(0f, LowSunShadowMath.VanillaFogPenalty(null, null), "missing weather and serverambient yields 0 penalty");
@@ -1014,14 +1055,448 @@ public static class TerrainShadowChecks
                 && waterDepthSrc.Contains("finally { preparingFromBeforeStage = false; }", StringComparison.Ordinal)
                 && modSystemSrc.Contains("TryParseSetting(mode, out float dial) && float.IsFinite(dial)", StringComparison.Ordinal),
             "zero-width early exit invalidates stamps before frameCounter++, ambient hold is allowed only inside Before (never Opaque fallback), and .dlclouds lowsun rejects NaN/Infinity");
-        c.Eq(0.05f, LowSunShadowMath.FarTerrainRampTop(false), "lowsun off preserves exact 0.05 far-terrain ramp top");
-        c.True(Math.Abs(LowSunShadowMath.FarTerrainRampTop(true) - MathF.Sin(2f * MathF.PI / 180f)) < 1e-6f,
-            "lowsun on uses sin(2 deg) far-terrain ramp top");
+        c.Eq(0.05f, LowSunShadowMath.LegacyRampMaxSunY, "lowsun off preserves exact 0.05 far-terrain ramp top");
         c.Eq(0.80f, CloudLook.Default.LowSunShadows, "Developer dial defaults to 0.80");
         c.Eq(1f, (CloudLook.Default with { LowSunShadows = 2f }).Normalize().LowSunShadows, "LowSunShadows clamps high to 1");
         c.Eq(0f, (CloudLook.Default with { LowSunShadows = -0.5f }).Normalize().LowSunShadows, "LowSunShadows clamps low to 0");
         c.Eq(0.80f, (CloudLook.Default with { LowSunShadows = 0.2f }).WithShadowDefaults().LowSunShadows,
             "WithShadowDefaults resets LowSunShadows");
+
+        LowSunEmergenceShadowSun(c, vanillaShadowsSrc, mainRendererSrc);
+    }
+
+    /// <summary>
+    /// 0.5.4-dev.56: the 1.5 deg shadow-sun clamp, the pass-only calendar swap around SystemRenderShadowMap's
+    /// setup, the horizon map and far-terrain/seam-fog emergence, moon-night non-interference and off/0% parity.
+    /// </summary>
+    static void LowSunEmergenceShadowSun(Check c, string vanillaShadowsSrc, string mainRendererSrc)
+    {
+        static float SinDeg(float deg) => MathF.Sin(deg * MathF.PI / 180f);
+        string root = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons");
+        string horizonSrc = File.ReadAllText(Path.Combine(root, "src", "Render", "LodTerrainRenderer.HorizonShadowMap.cs"));
+        string fogSrc = File.ReadAllText(Path.Combine(root, "src", "Render", "LodTerrainRenderer.SilhouetteFog.cs"));
+        string inputs = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaderincludes", "lodfragmentinputs.fsh"));
+        string finish = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaderincludes", "lodsurfacefinish.fsh"));
+        string fogFsh = File.ReadAllText(Path.Combine(root, "assets", "dodenslandscapes", "shaders", "lodsilhouettefogvolume.fsh"));
+
+        // 1. ClampShadowSunDirection: live azimuth kept, unit length, never below sin(1.5 deg); identity above.
+        foreach ((float deg, float azimuthDeg) in new[] { (-2f, 30f), (-0.5f, 200f), (0f, 95f), (1f, -40f), (1.49f, 310f) })
+        {
+            float az = azimuthDeg * MathF.PI / 180f;
+            float y = SinDeg(deg), flat = MathF.Sqrt(1f - y * y);
+            var raw = new Vintagestory.API.MathTools.Vec3f(flat * MathF.Cos(az), y, flat * MathF.Sin(az));
+            bool ok = LowSunShadowMath.ClampShadowSunDirection(raw, out var clamped);
+            float len = MathF.Sqrt(clamped.X * clamped.X + clamped.Y * clamped.Y + clamped.Z * clamped.Z);
+            float rawAz = MathF.Atan2(raw.Z, raw.X), clampedAz = MathF.Atan2(clamped.Z, clamped.X);
+            c.True(ok && Math.Abs(len - 1f) < 1e-5f && clamped.Y >= LowSunShadowMath.ShadowSunMinY - 1e-7f
+                    && Math.Abs(clamped.Y - LowSunShadowMath.ShadowSunMinY) < 1e-6f
+                    && Math.Abs(MathF.IEEERemainder(rawAz - clampedAz, 2f * MathF.PI)) < 1e-5f,
+                $"sun at {deg} deg, azimuth {azimuthDeg}: clamped to 1.5 deg on the same azimuth at unit length");
+        }
+        {
+            var high = new Vintagestory.API.MathTools.Vec3f(0.6f, 0.8f, 0f);
+            bool ok = LowSunShadowMath.ClampShadowSunDirection(high, out var same);
+            c.True(ok && Math.Abs(same.X - 0.6f) < 1e-6f && Math.Abs(same.Y - 0.8f) < 1e-6f && same.Z == 0f,
+                "a sun above 1.5 deg passes through unchanged");
+            var unnormalized = new Vintagestory.API.MathTools.Vec3f(0f, -0.5f, 25f);
+            ok = LowSunShadowMath.ClampShadowSunDirection(unnormalized, out var fromLong);
+            c.True(ok && Math.Abs(fromLong.Z - MathF.Sqrt(1f - LowSunShadowMath.ShadowSunMinY * LowSunShadowMath.ShadowSunMinY)) < 1e-5f
+                    && fromLong.X == 0f && Math.Abs(fromLong.Y - LowSunShadowMath.ShadowSunMinY) < 1e-7f,
+                "an unnormalized SunPosition-sized input still clamps to a unit vector");
+            c.True(!LowSunShadowMath.ClampShadowSunDirection(new Vintagestory.API.MathTools.Vec3f(0f, -1f, 0f), out var straightDown)
+                    && straightDown.X == 0f && straightDown.Y == 0f && straightDown.Z == 0f,
+                "a sun straight below with no azimuth is rejected (zero vector) rather than invented");
+            c.True(LowSunShadowMath.ClampShadowSunDirection(new Vintagestory.API.MathTools.Vec3f(0f, 1f, 0f), out var zenith)
+                    && zenith.Y == 1f,
+                "a zenith sun (zero XZ, above 1.5 deg) passes through");
+            c.True(!LowSunShadowMath.ClampShadowSunDirection(new Vintagestory.API.MathTools.Vec3f(0f, 0f, 0f), out _)
+                    && !LowSunShadowMath.ClampShadowSunDirection(new Vintagestory.API.MathTools.Vec3f(float.NaN, 0f, 1f), out _)
+                    && !LowSunShadowMath.ClampShadowSunDirection(new Vintagestory.API.MathTools.Vec3f(1f, float.PositiveInfinity, 0f), out _),
+                "zero and non-finite suns are rejected");
+        }
+        // Continuity at 1.5 deg: the clamp meets the live sun exactly, so nothing jumps as it crosses.
+        LowSunShadowMath.ClampShadowSunDirection(MathF.Cos(1.4999f * MathF.PI / 180f), SinDeg(1.4999f), 0f, out _, out float justBelow, out _);
+        LowSunShadowMath.ClampShadowSunDirection(MathF.Cos(1.5001f * MathF.PI / 180f), SinDeg(1.5001f), 0f, out _, out float justAbove, out _);
+        c.True(Math.Abs(justAbove - justBelow) < 1e-5f, "shadow-sun height is continuous across 1.5 deg");
+
+        // 2. Clamp predicate and moon-night non-interference.
+        c.True(LowSunShadowMath.IsClampSunActive(true, SinDeg(-1f), SinDeg(-1f), 0.4f, 0.1f),
+            "sun at -1 deg, sun selected: clamp active");
+        c.True(!LowSunShadowMath.IsClampSunActive(true, SinDeg(-1f), SinDeg(-1f), 0.2f, 0.4f),
+            "moon selected: clamp never touches the game's moon shadows");
+        c.True(!LowSunShadowMath.IsClampSunActive(true, SinDeg(-3.1f), SinDeg(-3.1f), 0.4f, 0f),
+            "below -3 deg (before the direction lead-in) the clamp stays off, even on a moonless night where the sun wins the tie");
+        c.True(LowSunShadowMath.IsClampSunActive(true, SinDeg(-2.5f), SinDeg(-2.5f), 0.4f, 0f)
+                && LowSunShadowMath.EmergenceRamp(SinDeg(-2.5f)) == 0f,
+            "inside the -3..-2.25 deg lead-in the clamp is active while the emergence (darkness) is still 0");
+        c.True(!LowSunShadowMath.IsClampSunActive(true, SinDeg(2f), SinDeg(2f), 0.6f, 0f),
+            "above 1.5 deg the live sun is used");
+        c.True(!LowSunShadowMath.IsClampSunActive(false, SinDeg(-1f), SinDeg(-1f), 0.4f, 0.1f)
+                && !LowSunShadowMath.IsClampSunActive(true, float.NaN, SinDeg(-1f), 0.4f, 0.1f),
+            "off or non-finite: no clamp");
+        var moonNight = LowSunShadowMath.EvaluateFrame(true, true, true, 2, 0f, SinDeg(-1f), 0.80f, 0f, 0f,
+            sunLightStrength: 0.2f, moonLightStrength: 0.4f);
+        c.True(!moonNight.ApplyAmbientHold && moonNight.AppliedFloor == 0f
+                && !LowSunShadowMath.ShouldSwapCalendar(true, true, moonNight.AppliedFloor, 0.3f, false),
+            "moon-selected twilight applies no hold, no floor and no calendar swap, even with the game's (moon) passes live");
+        // The values bound for cached terrain, seam fog and the horizon bake on a moon-selected twilight: no shadow
+        // sun (vhShadowSunPos zero), fade -1 (dev.54's ramp on the real sun) and a raw-sun bake, at -1 deg and +1.2 deg.
+        foreach (float deg in new[] { -1f, 1.2f })
+        {
+            float y = SinDeg(deg), flat = MathF.Sqrt(1f - y * y);
+            var moonFrame = LowSunShadowMath.EvaluateShadowSun(true, flat, y, 0f, y, 0.2f, 0.4f);
+            float moonFade = LowSunShadowMath.FarShadowFadeUniform(true, moonFrame.SunSelected, moonFrame.Emergence);
+            bool moonBakeUsable = LowSunShadowMath.HorizonBakeSun(moonFrame.ShadowSunActive, moonFrame.X, moonFrame.Y, moonFrame.Z,
+                flat, y, 0f, out _, out float moonBakeY, out _);
+            float legacy = SmoothStepRef(0.003f, 0.05f, y);
+            c.True(!moonFrame.SunSelected && !moonFrame.ShadowSunActive && !moonFrame.ClampActive
+                    && moonFrame.X == 0f && moonFrame.Y == 0f && moonFrame.Z == 0f
+                    && moonFade == -1f
+                    && Math.Abs(LowSunShadowMath.FarTerrainShadowFade(moonFade, y) - legacy) < 1e-7f
+                    && moonBakeY == y && moonBakeUsable == (y > LowSunShadowMath.RampMinSunY),
+                $"moon selected at {deg} deg: zero shadow sun, fade -1 (legacy {legacy:0.000}), raw-sun horizon bake (usable {y > 0.003f})");
+            var sunFrame = LowSunShadowMath.EvaluateShadowSun(true, flat, y, 0f, y, 0.4f, 0.2f);
+            float sunFade = LowSunShadowMath.FarShadowFadeUniform(true, sunFrame.SunSelected, sunFrame.Emergence);
+            bool sunBakeUsable = LowSunShadowMath.HorizonBakeSun(sunFrame.ShadowSunActive, sunFrame.X, sunFrame.Y, sunFrame.Z,
+                flat, y, 0f, out _, out float sunBakeY, out _);
+            c.True(sunFrame.SunSelected && sunFrame.ShadowSunActive && sunFrame.ClampActive
+                    && Math.Abs(sunFrame.Y - LowSunShadowMath.ShadowSunMinY) < 1e-6f
+                    && Math.Abs(sunFade - LowSunShadowMath.EmergenceRamp(y)) < 1e-7f
+                    && sunBakeUsable && sunBakeY == sunFrame.Y,
+                $"sun selected at {deg} deg: clamped shadow sun, emergence fade and a clamped bake");
+        }
+        c.True(LowSunShadowMath.EvaluateShadowSun(false, 1f, SinDeg(-1f), 0f, SinDeg(-1f), 0.4f, 0.2f) == default,
+            "off or 0%: no shadow-sun state at all");
+
+        // 3. Negative raw sun: the floor and forced passes emerge before sunrise; the apparent sun drives the floor.
+        var preDawn = LowSunShadowMath.EvaluateFrame(true, true, true, 2, 0f, SinDeg(-1f), 0.80f, 0f, 0f, 0.4f, 0.1f);
+        c.True(preDawn.ApplyAmbientHold && Math.Abs(preDawn.AppliedFloor - LowSunShadowMath.RawSolarFloor(SinDeg(-1f), 0.80f)) < 1e-6f,
+            "sun at -1 deg in clear sky forces the shadow pass with the emergence floor");
+        var night = LowSunShadowMath.EvaluateFrame(true, true, true, 2, 0f, SinDeg(-2.5f), 0.80f, 0f, 0f, 0.4f, 0.1f);
+        c.True(!night.ApplyAmbientHold && night.AppliedFloor == 0f, "below -2.25 deg nothing is forced");
+        var apparentLower = LowSunShadowMath.EvaluateFrame(true, true, true, 2, 0f, SinDeg(-1f), 0.80f, 0f, 0f, 0.4f, 0.1f,
+            apparentSunY: SinDeg(-1f) - 0.004f);
+        c.True(apparentLower.AppliedFloor < preDawn.AppliedFloor
+                && Math.Abs(apparentLower.AppliedFloor - LowSunShadowMath.RawSolarFloor(SinDeg(-1f) - 0.004f, 0.80f)) < 1e-6f,
+            "the floor follows the apparent (drawn) sun when given");
+        // Dawn and dusk sweep -3..6 deg in clear sky and in 0.06 fog: the applied floor never jumps.
+        foreach (float fog in new[] { 0f, 0.06f })
+        {
+            float prevApplied = -1f, maxStep = 0f;
+            for (int step = 0; step <= 900; step++)
+            {
+                float sunY = SinDeg(-3f + step * 0.01f);
+                float num2 = Math.Clamp(2.5f * sunY, 0f, 1f) - fog;
+                float stock = num2 < 0.12f ? 0f : num2;
+                float applied = LowSunShadowMath.EvaluateFrame(true, true, true, 2, stock, sunY, 0.80f, fog, 0f, 0.4f, 0.1f).AppliedFloor;
+                if (prevApplied >= 0f) maxStep = Math.Max(maxStep, Math.Abs(applied - prevApplied));
+                prevApplied = applied;
+            }
+            c.True(maxStep < 0.01f, $"dawn/dusk sweep -3..6 deg in fog {fog:0.00} has no jump (max step {maxStep:0.0000} per 0.01 deg)");
+        }
+        {
+            float cut = LowSunShadowMath.VanillaShadowCutoff;
+            c.True(LowSunShadowMath.CutoffFade(cut) == 0f && LowSunShadowMath.CutoffFade(cut + 1e-5f) < 1e-4f
+                    && LowSunShadowMath.CutoffFade(2f * cut) == 2f * cut && LowSunShadowMath.CutoffFade(0.5f) == 0.5f
+                    && LowSunShadowMath.CutoffFade(0f) == 0f && LowSunShadowMath.CutoffFade(float.NaN) == 0f,
+                "the floor turns on from 0 just above the 0.01 cutoff and is untouched from 0.02 up");
+        }
+
+        // 4. Calendar swap lifecycle: ShadowFar -0.1 -> +0.01, ShadowNear -0.1 -> +0.01, abort backstops.
+        c.True(LodTerrainRenderer.LowSunSwapOrder < 0.0 && LodTerrainRenderer.LowSunSwapRestoreOrder > 0.0
+                && LodTerrainRenderer.LowSunSwapRestoreOrder < 0.37,
+            "swap wraps only SystemRenderShadowMap's setup (0.0), restoring before terrain (0.37) and entity (0.4) casters");
+        LowSunShadowMath.ClampShadowSunDirection(0.9998f, SinDeg(-1f), 0.02f, out float sx, out float sy, out float sz);
+        var clampedSun = new Vintagestory.API.MathTools.Vec3f(sx, sy, sz);
+        var liveNorm = new Vintagestory.API.MathTools.Vec3f(0.9998f, SinDeg(-1f), 0.02f);
+        var livePos = new Vintagestory.API.MathTools.Vec3f(liveNorm.X * 50f, liveNorm.Y * 50f, liveNorm.Z * 50f);
+        float n0x = liveNorm.X, n0y = liveNorm.Y, n0z = liveNorm.Z, p0x = livePos.X, p0y = livePos.Y, p0z = livePos.Z;
+        bool LiveRestored() => liveNorm.X == n0x && liveNorm.Y == n0y && liveNorm.Z == n0z
+            && livePos.X == p0x && livePos.Y == p0y && livePos.Z == p0z;
+        bool Swapped() => liveNorm.X == sx && liveNorm.Y == sy && liveNorm.Z == sz
+            && livePos.X == sx * 50f && livePos.Y == sy * 50f && livePos.Z == sz * 50f;
+        var swap = new LowSunCalendarSwapState();
+        bool gate = LowSunShadowMath.ShouldSwapCalendar(true, true, 0.2f, 0f, true);
+        c.True(gate, "current snapshot, live floor and active clamp allow the swap");
+        swap.Apply(liveNorm, livePos, clampedSun);
+        c.True(swap.IsActive && Swapped(), "ShadowFar -0.1 swaps SunPositionNormalized and SunPosition (x50) in place");
+        swap.Restore(liveNorm, livePos);
+        c.True(!swap.IsActive && LiveRestored(), "ShadowFar +0.01 restores the exact engine values");
+        swap.Apply(liveNorm, livePos, clampedSun);
+        swap.Apply(liveNorm, livePos, clampedSun);
+        c.True(swap.IsActive && Swapped(), "a repeated Apply keeps the swap");
+        swap.Restore(liveNorm, livePos);
+        c.True(LiveRestored(), "and still restores the engine's values, never its own swapped ones");
+        swap.Restore(liveNorm, livePos);
+        c.True(!swap.IsActive && LiveRestored(), "a repeated Restore (+0.01, then ShadowNearDone 1.1) is harmless");
+        // Abort inside ShadowFar after the swap: ShadowFarDone (1.1) or next frame's Before (-0.1) restores.
+        swap.Apply(liveNorm, livePos, clampedSun);
+        swap.Restore(liveNorm, livePos);
+        c.True(LiveRestored(), "aborted pass: the ShadowFarDone / Before backstop puts the real sun back");
+        // A calendar update that landed after the swap is never clobbered by a late restore.
+        swap.Apply(liveNorm, livePos, clampedSun);
+        liveNorm.Set(0.99f, 0.1f, 0f);
+        livePos.Set(49.5f, 5f, 0f);
+        swap.Restore(liveNorm, livePos);
+        c.True(!swap.IsActive && liveNorm.Y == 0.1f && livePos.Y == 5f, "restore never overwrites a newer calendar value");
+        liveNorm.Set(n0x, n0y, n0z);
+        livePos.Set(p0x, p0y, p0z);
+        swap.Apply(liveNorm, livePos, clampedSun);
+        swap.ResetWithoutWrite();
+        c.True(!swap.IsActive, "ResetWithoutWrite drops a swap when the calendar is gone");
+        c.True(!LowSunShadowMath.ShouldSwapCalendar(false, true, 0.2f, 0.3f, true)
+                && !LowSunShadowMath.ShouldSwapCalendar(true, false, 0.2f, 0.3f, true)
+                && !LowSunShadowMath.ShouldSwapCalendar(true, true, 0f, 0f, true)
+                && !LowSunShadowMath.ShouldSwapCalendar(true, true, 0f, LowSunShadowMath.VanillaShadowCutoff, true)
+                && !LowSunShadowMath.ShouldSwapCalendar(true, true, float.NaN, float.NaN, true)
+                && !LowSunShadowMath.ShouldSwapCalendar(true, true, 0.2f, 0.3f, false),
+            "no swap when off or 0%, on a stale snapshot, when no pass will run (no floor, stock at or under 0.01), or without the clamp (moon / above 1.5 deg / below -3 deg)");
+        c.True(LowSunShadowMath.ShouldSwapCalendar(true, true, 0f, 0.3f, true)
+                && LowSunShadowMath.ShouldSwapCalendar(true, true, float.NaN, 0.3f, true),
+            "the game's own live pass (stock above 0.01) is swapped with no floor: the direction is decoupled from floor eligibility");
+
+        // 4b. Sunrise and sunset with the game's passes already live (its intensity carries a moon term): the
+        // direction those passes cast from never jumps. Each frame replays PrepareLowSunShadowFrame's decision and
+        // ApplyLowSunCalendarSwap's gate, then reads the sun the pass would see (swapped or live).
+        foreach (float stock in new[] { 0.3f, 0.05f })
+        foreach (bool sunrise in new[] { true, false })
+        {
+            float az = 70f * MathF.PI / 180f;
+            float prevElev = float.NaN, maxStep = 0f, prevAz = float.NaN, maxAzStep = 0f;
+            bool swappedSomewhere = false, noSwapBeforeLeadIn = true;
+            for (int step = 0; step <= 700; step++)
+            {
+                float deg = sunrise ? -4f + step * 0.01f : 3f - step * 0.01f;
+                float y = SinDeg(deg), flat = MathF.Sqrt(1f - y * y);
+                float rx = flat * MathF.Cos(az), rz = flat * MathF.Sin(az);
+                var frame = LowSunShadowMath.EvaluateShadowSun(true, rx, y, rz, y, 0.4f, 0.1f);
+                var decision = LowSunShadowMath.EvaluateFrame(true, true, true, 2, stock, y, 0.80f, 0f, 0f, 0.4f, 0.1f, y);
+                bool swapNow = LowSunShadowMath.ShouldSwapCalendar(true, true, decision.AppliedFloor, stock, frame.ClampActive);
+                float py = swapNow ? frame.Y : y, px = swapNow ? frame.X : rx, pz = swapNow ? frame.Z : rz;
+                float elev = MathF.Asin(Math.Clamp(py, -1f, 1f)) * 180f / MathF.PI;
+                float pAz = MathF.Atan2(pz, px);
+                if (!float.IsNaN(prevElev)) maxStep = Math.Max(maxStep, Math.Abs(elev - prevElev));
+                if (!float.IsNaN(prevAz)) maxAzStep = Math.Max(maxAzStep, Math.Abs(MathF.IEEERemainder(pAz - prevAz, 2f * MathF.PI)));
+                prevElev = elev;
+                prevAz = pAz;
+                swappedSomewhere |= swapNow;
+                if (deg < -3.05f && swapNow) noSwapBeforeLeadIn = false;
+            }
+            c.True(swappedSomewhere && noSwapBeforeLeadIn && maxStep < 0.15f && maxAzStep < 1e-4f,
+                $"{(sunrise ? "sunrise" : "sunset")} with stock {stock:0.00} live: the pass's sun turns at most {maxStep:0.000} deg per 0.01 deg (was a ~3.5 deg jump), azimuth kept");
+        }
+        // Stock passes not live below -2.25 deg: nothing is forced and nothing is swapped in the lead-in.
+        {
+            float y = SinDeg(-2.5f), flat = MathF.Sqrt(1f - y * y);
+            var frame = LowSunShadowMath.EvaluateShadowSun(true, flat, y, 0f, y, 0.4f, 0.1f);
+            var decision = LowSunShadowMath.EvaluateFrame(true, true, true, 2, 0f, y, 0.80f, 0f, 0f, 0.4f, 0.1f, y);
+            c.True(frame.ClampActive && !decision.ApplyAmbientHold && decision.AppliedFloor == 0f
+                    && !LowSunShadowMath.ShouldSwapCalendar(true, true, decision.AppliedFloor, 0f, frame.ClampActive),
+                "-2.5 deg with the game's passes off: the lead-in forces and swaps nothing");
+        }
+        // The lead-in direction: raw at -3 deg, the clamp from -2.25 deg, monotonic in between, unit length.
+        {
+            float az = 30f * MathF.PI / 180f;
+            float prev = float.NegativeInfinity;
+            bool monotonic = true, unit = true;
+            for (int step = 0; step <= 75; step++)
+            {
+                float y = SinDeg(-3f + step * 0.01f), flat = MathF.Sqrt(1f - y * y);
+                LowSunShadowMath.ShadowSunDirection(flat * MathF.Cos(az), y, flat * MathF.Sin(az),
+                    LowSunShadowMath.DirectionLeadIn(y), out float lx, out float ly, out float lz);
+                monotonic &= ly >= prev - 1e-7f;
+                unit &= Math.Abs(lx * lx + ly * ly + lz * lz - 1f) < 1e-5f;
+                prev = ly;
+            }
+            float startY = LowSunShadowMath.DirectionLeadInStartSunY, endY = LowSunShadowMath.EmergenceStartSunY;
+            LowSunShadowMath.ShadowSunDirection(MathF.Sqrt(1f - startY * startY), startY, 0f,
+                LowSunShadowMath.DirectionLeadIn(startY), out _, out float atStart, out _);
+            LowSunShadowMath.ShadowSunDirection(MathF.Sqrt(1f - endY * endY), endY, 0f,
+                LowSunShadowMath.DirectionLeadIn(endY), out _, out float atEnd, out _);
+            c.True(monotonic && unit
+                    && Math.Abs(atStart - LowSunShadowMath.DirectionLeadInStartSunY) < 1e-6f
+                    && Math.Abs(atEnd - LowSunShadowMath.ShadowSunMinY) < 1e-6f
+                    && Math.Abs(LowSunShadowMath.DirectionLeadInStartSunY + SinDeg(3f)) < 1e-6f
+                    && LowSunShadowMath.EmergenceRamp(LowSunShadowMath.DirectionLeadInStartSunY) == 0f,
+                "the lead-in eases the shadow sun from the live sun at -3 deg to 1.5 deg at -2.25 deg, monotonic and unit length, with no emergence");
+        }
+        // 4c. Paired hill-shadow vs cascade-darkness checks across the -2.54 deg (lead-in crosses 0.003) and
+        //     -2.25 deg (emergence opens) gates with live stock passes (0.30 from moonlight): hill intensity stays
+        //     0 at -2.54 deg and fades smoothly from 0 at -2.25 deg, while stock cascade darkness stays 0.30.
+        foreach (bool sunrise in new[] { true, false })
+        {
+            float prevHill = float.NaN, maxHillStep = 0f;
+            for (int step = 0; step <= 450; step++)
+            {
+                float deg = sunrise ? -3.5f + step * 0.01f : 1.0f - step * 0.01f;
+                float y = SinDeg(deg), flat = MathF.Sqrt(1f - y * y);
+                var sun = LowSunShadowMath.EvaluateShadowSun(true, flat, y, 0f, y, 0.4f, 0.1f);
+                var decision = LowSunShadowMath.EvaluateFrame(true, true, true, 2, 0.30f, y, 0.80f, 0f, 0f, 0.4f, 0.1f, y);
+                float hill = LowSunShadowMath.EffectiveHillShadowIntensity(
+                    true, true, sun.SunSelected, 0.30f, sun.Emergence, decision.AppliedFloor);
+                if (!float.IsNaN(prevHill)) maxHillStep = Math.Max(maxHillStep, Math.Abs(hill - prevHill));
+                prevHill = hill;
+            }
+            c.True(maxHillStep < 0.01f,
+                $"{(sunrise ? "sunrise" : "sunset")} hill intensity with live 0.30 stock has no snap across -2.54/-2.25 deg (max step {maxHillStep:0.0000})");
+        }
+        {
+            float y260 = SinDeg(-2.60f), y245 = SinDeg(-2.45f), y224 = SinDeg(-2.24f);
+            var sun245 = LowSunShadowMath.EvaluateShadowSun(true, MathF.Sqrt(1f - y245 * y245), y245, 0f, y245, 0.4f, 0.1f);
+            var sun224 = LowSunShadowMath.EvaluateShadowSun(true, MathF.Sqrt(1f - y224 * y224), y224, 0f, y224, 0.4f, 0.1f);
+            c.True(sun245.Y > LowSunShadowMath.RampMinSunY && sun245.Emergence == 0f
+                    && LowSunShadowMath.EffectiveHillShadowIntensity(true, true, sun245.SunSelected, 0.30f, sun245.Emergence, 0f) == 0f
+                    && LowSunShadowMath.EffectiveHillShadowIntensity(true, true, true, 0.30f, LowSunShadowMath.EmergenceRamp(y260), 0f) == 0f
+                    && LowSunShadowMath.EffectiveHillShadowIntensity(true, true, sun224.SunSelected, 0.30f, sun224.Emergence, 0f) < 0.001f,
+                "live 0.30 stock keeps hill intensity at 0 across -2.54 deg (where lead-in crosses 0.003) and continuous past -2.25 deg");
+            c.Eq(0.30f, LowSunShadowMath.EffectiveHillShadowIntensity(true, true, false, 0.30f, 0f, 0f),
+                "moon-selected twilight preserves base hill intensity (dev.54 parity)");
+            c.Eq(0.30f, LowSunShadowMath.EffectiveHillShadowIntensity(false, true, true, 0.30f, 0f, 0f),
+                "low-sun off preserves base hill intensity (dev.54 parity)");
+            c.Eq(0.80f, LowSunShadowMath.EffectiveHillShadowIntensity(true, true, true, 0.30f, 1f, 0.80f),
+                "above 1.5 deg (emergence=1) takes max(baseIntensity, appliedFloor)");
+        }
+
+        // Wiring: ShadowFar and ShadowNear both get the -0.1 / +0.01 pair, backstops at Before, the Done witnesses,
+        // unregister and both toggles; no Harmony patch on the shadow system.
+        foreach (string stage in new[] { "ShadowFar", "ShadowNear" })
+        {
+            string lower = stage == "ShadowFar" ? "shadowFar" : "shadowNear";
+            c.True(vanillaShadowsSrc.Contains($"capi.Event.RegisterRenderer({lower}Swap, EnumRenderStage.{stage},", StringComparison.Ordinal)
+                    && vanillaShadowsSrc.Contains($"capi.Event.RegisterRenderer({lower}SwapRestore, EnumRenderStage.{stage},", StringComparison.Ordinal)
+                    && vanillaShadowsSrc.Contains($"UnregisterRenderer({lower}Swap, EnumRenderStage.{stage})", StringComparison.Ordinal)
+                    && vanillaShadowsSrc.Contains($"UnregisterRenderer({lower}SwapRestore, EnumRenderStage.{stage})", StringComparison.Ordinal)
+                    && vanillaShadowsSrc.Contains($"{lower}Swap = new ShadowPassWitnessRenderer(ApplyLowSunCalendarSwap, LowSunSwapOrder);", StringComparison.Ordinal)
+                    && vanillaShadowsSrc.Contains($"{lower}SwapRestore = new ShadowPassWitnessRenderer(RestoreLowSunCalendarSwap, LowSunSwapRestoreOrder);", StringComparison.Ordinal),
+                $"{stage} registers and unregisters the swap at -0.1 and the restore at +0.01");
+        }
+        int farDoneAt = vanillaShadowsSrc.IndexOf("void OnShadowFarDoneWitness()", StringComparison.Ordinal);
+        int nearDoneAt = vanillaShadowsSrc.IndexOf("void OnShadowNearDoneWitness()", StringComparison.Ordinal);
+        c.True(farDoneAt > 0 && vanillaShadowsSrc.IndexOf("RestoreLowSunCalendarSwap();", farDoneAt, StringComparison.Ordinal) < nearDoneAt
+                && vanillaShadowsSrc.IndexOf("RestoreLowSunCalendarSwap();", nearDoneAt, StringComparison.Ordinal) > nearDoneAt
+                && vanillaShadowsSrc.Contains("new ShadowPassWitnessRenderer(\n            RestoreLowSunPassState, LowSunBeforeRestoreOrder);", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("void UnregisterVanillaShadowStage()\n    {\n        RestoreLowSunPassState();", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("vanillaTerrainShadowsEnabled = value;\n            if (!value) RestoreLowSunPassState();", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("lowSunShadowsEnabled = value;\n            if (!value) RestoreLowSunPassState();", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("void PrepareLowSunShadowFrame(bool allowAmbientHold)\n    {\n        RestoreLowSunPassState();", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("LowSunShadowMath.ShouldSwapCalendar(EffectiveLowSunShadowsEnabled,", StringComparison.Ordinal)
+                && !vanillaShadowsSrc.Contains("HarmonyPatch", StringComparison.Ordinal),
+            "ShadowFarDone/ShadowNearDone, Before -0.1, unregister, both toggles and each frame's prepare restore the calendar; no Harmony patch");
+
+        // 5. Shadow sun feeds vanilla hill shadows, the horizon map, cached terrain and seam fog; clouds keep the real sun.
+        c.True(vanillaShadowsSrc.Contains("SetUniform(program, \"vhSunPos\", shadowSun);", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("float cloudMixScale = VanillaCloudMixScale(vanillaShadowSun);", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("lowSunSnapshotCurrent && lowSunClampSunActive && lowSunShadowSunActive", StringComparison.Ordinal),
+            "vanilla hill shadows take the clamped sun only while the clamp is active; cloud fade keeps the real sun");
+        c.True(LowSunShadowMath.ShadowSunMinY < 0.03f
+                && Math.Abs((1f - SmoothStepRef(0.015f, 0.03f, LowSunShadowMath.ShadowSunMinY)) - 0.1615f) < 0.002f,
+            "clamped vhSunPos.y (sin 1.5 deg) stays inside vhLowSunHorizon's < 0.03 window, with the fine share continuous into 1.72 deg");
+        c.True(horizonSrc.Contains("Vec3f shadowSun = LowSunShadowSunUniform();", StringComparison.Ordinal)
+                && horizonSrc.Contains("bool lowSunBake = !ReferenceEquals(shadowSun, NoShadowSun);", StringComparison.Ordinal)
+                && horizonSrc.Contains("bool sunUsable = LowSunShadowMath.HorizonBakeSun(lowSunBake,", StringComparison.Ordinal)
+                && !horizonSrc.Contains("horizonShadowTempSun.Y <= 0.003f", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("internal Vec3f LowSunShadowSunUniform() =>\n        EffectiveLowSunShadowsEnabled && lowSunSnapshotFrame == frameCounter && lowSunShadowSunActive", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("LowSunShadowMath.ShadowSunFrame sun = LowSunShadowMath.EvaluateShadowSun(", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("bool lowSunHorizon = lowSunSnapshotCurrent && lowSunSunSelected && SmallShadowsDrawable", StringComparison.Ordinal),
+            "the horizon map bakes from the frame's shadow sun (sun selected) and otherwise the raw sun, both behind dev.54's 0.003 cutoff; moon frames keep vanilla's horizon mix off");
+        {
+            float y = SinDeg(-0.5f), flat = MathF.Sqrt(1f - y * y);
+            c.True(!LowSunShadowMath.HorizonBakeSun(false, 0f, 0f, 0f, flat, y, 0f, out _, out _, out _)
+                    && !LowSunShadowMath.HorizonBakeSun(true, flat, 0.002f, 0f, flat, y, 0f, out _, out _, out _)
+                    && LowSunShadowMath.HorizonBakeSun(true, flat, LowSunShadowMath.ShadowSunMinY, 0f, flat, y, 0f, out _, out float by, out _)
+                    && by == LowSunShadowMath.ShadowSunMinY,
+                "the bake needs a sun above 0.003 either way: a raw sun under the horizon or a lead-in sun still under 0.003 bakes nothing");
+        }
+        c.True(mainRendererSrc.Contains("prog.Uniform(\"vhFarShadowFade\", LowSunFarShadowFade());", StringComparison.Ordinal)
+                && mainRendererSrc.Contains("prog.Uniform(\"vhShadowSunPos\", LowSunShadowSunUniform());", StringComparison.Ordinal)
+                && mainRendererSrc.Contains("prog.Uniform(\"sunPosition\", capi.World.Calendar.SunPositionNormalized);", StringComparison.Ordinal)
+                && fogSrc.Contains("p.Uniform(\"vhFarShadowFade\", LowSunFarShadowFade());", StringComparison.Ordinal)
+                && fogSrc.Contains("p.Uniform(\"sunPosition\", capi.World.Calendar.SunPositionNormalized);", StringComparison.Ordinal),
+            "cached terrain and seam fog get the shadow-only uniforms while sunPosition stays the real sun");
+        c.True(inputs.Contains("uniform vec3 vhShadowSunPos = vec3(0.0);", StringComparison.Ordinal)
+                && inputs.Contains("uniform float vhFarShadowFade = -1.0;", StringComparison.Ordinal)
+                && fogFsh.Contains("uniform float vhFarShadowFade = -1.0;", StringComparison.Ordinal)
+                && !inputs.Contains("vhLowSunRampTop", StringComparison.Ordinal)
+                && !finish.Contains("vhLowSunRampTop", StringComparison.Ordinal)
+                && !fogFsh.Contains("vhLowSunRampTop", StringComparison.Ordinal)
+                && !vanillaShadowsSrc.Contains("FarTerrainRampTop", StringComparison.Ordinal),
+            "shadow uniforms default to dev.54 behaviour (zero sun, fade -1) and the dev.55 ramp-top uniform is gone");
+        c.True(finish.Contains("vec3 vhSun = dot(vhShadowSunPos, vhShadowSunPos) > 0.0001 ? normalize(vhShadowSunPos) : normalize(sunPosition);", StringComparison.Ordinal)
+                && finish.Contains("* (vhLowSunOn ? vhFarShadowFade : smoothstep(0.003, 0.05, vhSun.y));", StringComparison.Ordinal)
+                && finish.Contains("vhHorizonBoxFade *= vhSun3dFade;", StringComparison.Ordinal)
+                && finish.Contains("vhHorizonNearBlend = mix(1.0, vhHorizonNearBlend, vhSun3dFade);", StringComparison.Ordinal)
+                && finish.Contains("if (vhLowSunOn && vhHorizonUsed && vhSun.y < 0.03)", StringComparison.Ordinal)
+                && finish.Contains("float vhFallbackKeep = vhLowSunOn && vhUse3dMap && vhHorizonShadowReady != 1 ? 1.0 - vhSun3dFade : 0.0;", StringComparison.Ordinal)
+                && finish.Contains("int vhStartStep = vhUse3dMap && vhFallbackKeep <= 0.0 && vhBoxDist", StringComparison.Ordinal)
+                && finish.Contains("float vhFineKeep = vhUse3dMap ? vhFallbackKeep : 1.0;", StringComparison.Ordinal)
+                && finish.Contains("float vhFineShare = vhSmallShadowShare * vhFineKeep;", StringComparison.Ordinal)
+                && finish.Contains("float vhCloudSun = smoothstep(0.0, 0.15, sunPosition.y)", StringComparison.Ordinal),
+            "cached terrain casts from the shadow sun with the emergence fade and hands the horizon to the 3D map smoothly at 1.72 deg; clouds keep sunPosition");
+        c.True(fogFsh.Contains("float sunFade = lowSunOn ? vhFarShadowFade : smoothstep(0.003, 0.05, sun.y);", StringComparison.Ordinal)
+                && fogFsh.Contains("bool sunCasts = lowSunOn ? vhFarShadowFade > 0.0 : sun.y > 0.003;", StringComparison.Ordinal)
+                && fogFsh.Contains("vec3 sunDirection = normalize(vec3(sunPosition.x, max(sunPosition.y, 0.08), sunPosition.z));", StringComparison.Ordinal),
+            "seam fog's mountain shade fades with the emergence and its phase keeps the real sun");
+
+        // 6. Off and 0% parity with dev.54: fade -1 (legacy smoothstep), zero shadow sun, no clamp, no swap.
+        c.Eq(-1f, LowSunShadowMath.FarShadowFadeUniform(false, true, 0.7f), "off sends fade -1 (dev.54 ramp)");
+        c.Eq(-1f, LowSunShadowMath.FarShadowFadeUniform(true, false, 0.7f), "the moon selected sends fade -1 (dev.54 ramp)");
+        c.Eq(0.7f, LowSunShadowMath.FarShadowFadeUniform(true, true, 0.7f), "on with the sun selected sends the emergence ramp");
+        c.Eq(0f, LowSunShadowMath.FarShadowFadeUniform(true, true, float.NaN), "non-finite emergence sends 0");
+        c.True(!LowSunShadowMath.IsEffectivelyEnabled(true, 0f)
+                && LowSunShadowMath.FarTerrainShadowFade(0.7f, 0.01f) == 0.7f
+                && LowSunShadowMath.FarTerrainShadowFade(-1f, 0.01f) == SmoothStepRef(0.003f, 0.05f, 0.01f)
+                && vanillaShadowsSrc.Contains("float FarTerrainShadowFade(Vec3f sun) => LowSunShadowMath.FarTerrainShadowFade(LowSunFarShadowFade(), sun.Y);", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains(": TerrainShadowStrength * FarTerrainShadowFade(sun);", StringComparison.Ordinal),
+            "quality-0 seam uses the bound far fade: emergence when on with the sun, dev.54's smoothstep(0.003, 0.05) at 0%, off or under the moon");
+
+        // 7. Horizon bake cache: the bake mode is part of its key. At a fixed 1.2 deg sun and camera, on bakes from
+        // 1.5 deg and off / 0% / the moon from 1.2 deg; 0.3 deg is inside the 0.5 deg reuse tolerance, so without the
+        // mode in the key the first off frame would keep the on-mode ceilings (~13 blocks at 2,560).
+        {
+            float y = SinDeg(1.2f), flat = MathF.Sqrt(1f - y * y);
+            bool Bake(LowSunShadowMath.ShadowSunFrame f, out float bx, out float by, out float bz, out bool lowSunBake)
+            {
+                lowSunBake = f.ShadowSunActive;
+                return LowSunShadowMath.HorizonBakeSun(f.ShadowSunActive, f.X, f.Y, f.Z, flat, y, 0f, out bx, out by, out bz);
+            }
+            var on = LowSunShadowMath.EvaluateShadowSun(LowSunShadowMath.IsEffectivelyEnabled(true, 0.80f), flat, y, 0f, y, 0.4f, 0.1f);
+            var off = LowSunShadowMath.EvaluateShadowSun(LowSunShadowMath.IsEffectivelyEnabled(false, 0.80f), flat, y, 0f, y, 0.4f, 0.1f);
+            var zero = LowSunShadowMath.EvaluateShadowSun(LowSunShadowMath.IsEffectivelyEnabled(true, 0f), flat, y, 0f, y, 0.4f, 0.1f);
+            var moon = LowSunShadowMath.EvaluateShadowSun(true, flat, y, 0f, y, 0.1f, 0.4f);
+            Bake(on, out float ox, out float oy, out float oz, out bool onMode);
+            foreach ((string name, var frame) in new[] { ("off", off), ("0%", zero), ("moon selected", moon) })
+            {
+                Bake(frame, out float fx, out float fy, out float fz, out bool mode);
+                float dot = ox * fx + oy * fy + oz * fz;
+                c.True(onMode && !mode && Math.Abs(fy - y) < 1e-7f && Math.Abs(oy - LowSunShadowMath.ShadowSunMinY) < 1e-6f
+                        && dot >= LodShadowMapMath.SunDotThreshold
+                        && !LodTerrainRenderer.HorizonShadowBakeReusable(true, onMode, mode, dot, false, false)
+                        && !LodTerrainRenderer.HorizonShadowBakeReusable(true, mode, onMode, dot, false, false),
+                    $"on -> {name} (and back) at a fixed 1.2 deg sun and camera rebuilds the horizon bake though the sun is within tolerance");
+            }
+            c.True(LodTerrainRenderer.HorizonShadowBakeReusable(true, true, true, 1f, false, false)
+                    && LodTerrainRenderer.HorizonShadowBakeReusable(true, false, false, 1f, false, false)
+                    && !LodTerrainRenderer.HorizonShadowBakeReusable(false, true, true, 1f, false, false)
+                    && !LodTerrainRenderer.HorizonShadowBakeReusable(true, true, true, 0.99f, false, false)
+                    && !LodTerrainRenderer.HorizonShadowBakeReusable(true, true, true, 1f, true, false)
+                    && !LodTerrainRenderer.HorizonShadowBakeReusable(true, true, true, 1f, false, true),
+                "same mode, still sun, camera and heights reuse the bake; anything else rebuilds");
+            c.True(horizonSrc.Contains("if (horizonShadowValid && horizonShadowLowSunBake != lowSunBake)\n            horizonShadowValid = false;", StringComparison.Ordinal)
+                    && horizonSrc.Contains("horizonShadowLowSunBake = lowSunBake;", StringComparison.Ordinal)
+                    && horizonSrc.Contains("if (HorizonShadowBakeReusable(horizonShadowValid, horizonShadowLowSunBake, lowSunBake,", StringComparison.Ordinal),
+                "a bake-mode change invalidates the map before reuse or the one-frame deferral, and each bake records its mode");
+        }
+        // The legacy fade the shaders keep for fade < 0 equals the quality-0 seam's off branch everywhere.
+        foreach (float y in new[] { -0.02f, 0.003f, 0.01f, 0.03f, 0.05f, 0.2f })
+            c.True(Math.Abs(SmoothStepRef(0.003f, 0.05f, y)
+                    - LowSunShadowMath.SmoothStep(LowSunShadowMath.RampMinSunY, LowSunShadowMath.LegacyRampMaxSunY, y)) < 1e-7f,
+                $"legacy far fade at sunY {y} is unchanged");
+    }
+
+    static float SmoothStepRef(float edge0, float edge1, float x)
+    {
+        float t = Math.Clamp((x - edge0) / (edge1 - edge0), 0f, 1f);
+        return t * t * (3f - 2f * t);
     }
 
     static void Haze(Check c)
@@ -1129,7 +1604,7 @@ public static class TerrainShadowChecks
     {
         string finish = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes",
             "shaderincludes", "lodsurfacefinish.fsh"));
-        int start = finish.IndexOf("vec3 vhSun = normalize(sunPosition);", StringComparison.Ordinal);
+        int start = finish.IndexOf("vec3 vhSun = dot(vhShadowSunPos, vhShadowSunPos) > 0.0001 ? normalize(vhShadowSunPos) : normalize(sunPosition);", StringComparison.Ordinal);
         int end = finish.IndexOf("vec4 terraColor", StringComparison.Ordinal);
         string march = start >= 0 && end > start ? finish[start..end] : "";
         c.True(march.Length > 0 && !march.Contains("shadowIntensity", StringComparison.Ordinal),
@@ -1349,10 +1824,11 @@ public static class TerrainShadowChecks
         int gate = finish.IndexOf("if (vhCloudMix < 1.0 && vhTerrainShadowStrength > 0.0", StringComparison.Ordinal);
         int read = finish.IndexOf("texture(vhShadowHeights", StringComparison.Ordinal);
         c.True(gate >= 0 && read > gate, "the shader reads the coarse map only behind its strength");
-        int fineGate = finish.IndexOf("else if (!vhUse3dMap && vhSmallShadowShare > vhShadowed", StringComparison.Ordinal);
+        int fineKeep = finish.IndexOf("float vhFineKeep = vhUse3dMap ? vhFallbackKeep : 1.0;", StringComparison.Ordinal);
+        int fineGate = finish.IndexOf("if (vhFineKeep > 0.0 && vhSmallShadowShare > vhShadowed", StringComparison.Ordinal);
         int fineRead = finish.IndexOf("texture(vhFineShadowHeights", StringComparison.Ordinal);
-        c.True(fineGate > gate && fineRead > fineGate,
-            "and the fine height-map raymarch runs only behind both strengths and !vhUse3dMap");
+        c.True(fineKeep > gate && fineGate > fineKeep && fineRead > fineGate,
+            "and the fine height-map raymarch runs only behind both strengths and !vhUse3dMap (or the low-sun no-horizon fallback's fading share)");
         c.True(CloudLook.Default.TerrainShadows > 0f && CloudLook.Default.SmallShadows > 0f,
             "terrain shadows and small ones are on by default");
     }

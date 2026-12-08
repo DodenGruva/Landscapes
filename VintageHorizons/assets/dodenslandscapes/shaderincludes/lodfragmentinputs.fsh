@@ -359,8 +359,12 @@ uniform sampler2D vhShadowHeights;
 uniform float vhTerrainShadowStrength;
 // Terrain shadow strength at the vanilla seam (matches vanilla's shadow darkness and sun fade; dev.52).
 uniform float vhSeamTerrainShadow;
-// Upper sun-Y edge of the far-terrain horizon ramp (sin(2 deg) when low-sun shadows are on, 0.05 when off).
-uniform float vhLowSunRampTop = 0.05;
+// Low-sun shadows (0.5.4-dev.56). The shadow-casting sun: the live azimuth held at or above
+// sin(1.5 deg); zero means use sunPosition. sunPosition itself stays the real sun for lighting.
+uniform vec3 vhShadowSunPos = vec3(0.0);
+// Far-terrain sun fade: the -2.25..+1.5 deg emergence ramp (>= 0) while low-sun shadows are on;
+// below 0 keeps dev.54's smoothstep(0.003, 0.05, sun.y).
+uniform float vhFarShadowFade = -1.0;
 // Sky-dome top-vs-side facing contrast preserved inside cloud and terrain shadows (0-1, 0 off).
 uniform float vhShadowContrast;
 uniform vec2 vhShadowWrap;

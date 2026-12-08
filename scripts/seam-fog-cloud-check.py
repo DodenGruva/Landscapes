@@ -87,15 +87,16 @@ void main()
 """
     sp = gl.program(probe_vertex, shade_probe)
 
-    def shade(dial, clouds, mountains, blocked=1.0, ceiling=300.0):
+    def shade(dial, clouds, mountains, blocked=1.0, ceiling=300.0, sun=(0.3, 0.8, 0.2), far_fade=-1.0,
+              seam_shadow=0.3, steady_from=0.0):
         gl.fn("UseProgram", None, h.C.c_uint)(sp)
         values = {"cameraInField": (0.0, 100.0, 0.0), "testPoint": (10.0, 0.0, 10.0),
-                  "sunPosition": (0.3, 0.8, 0.2), "dayLight": 1.0, "fogTerrainShade": dial,
+                  "sunPosition": sun, "vhFarShadowFade": far_fade, "dayLight": 1.0, "fogTerrainShade": dial,
                   "vhCloudProjection": (0.0, 0.0, 1.0 / 64.0, 32.0), "vhCloudOrigin": (0.0, 0.0),
                   "vhCloudLevel": 200.0, "vhCloudTileSize": 50.0, "vhCloudShadowDepth": 0.55,
                   "vhLocalWeatherDim": 0.0, "vhShadowWrap": (0.0, 0.0), "vhShadowSpan": 8192.0,
-                  "vhShadowReach": 4096.0, "vhTerrainShadowStrength": 0.6, "vhSeamTerrainShadow": 0.3,
-                  "vhSteadyFrom": 0.0, "vhSteadySpan": 1.0}
+                  "vhShadowReach": 4096.0, "vhTerrainShadowStrength": 0.6, "vhSeamTerrainShadow": seam_shadow,
+                  "vhSteadyFrom": steady_from, "vhSteadySpan": 1.0}
         for k, v in values.items():
             gl.uniform(sp, k, v)
         gl.uniform(sp, "vhCloudShadeReady", 1 if clouds else 0, integer=True)
@@ -129,6 +130,39 @@ void main()
     assert abs(both - 0.45) < 0.01, "under cloud a ridge's shadow is already in the cloud's, the darker wins"
     assert abs(cloud_edge_ridge - 0.425) < 0.01, "a 50% cloud edge over a ridge stays monotonic without a bright halo"
     assert abs(clear - 1.0) < 1e-4, "in clear sun nothing changes"
+
+    # 0.5.4-dev.56 low-sun emergence: with the sun's centre 1 deg under the horizon, the horizon map (baked from
+    # the clamped 1.5 deg shadow sun) shades the fog at the emergence fade; off keeps dev.54 (nothing below 0.003).
+    def emergence(sun_y):
+        lo, hi = -math.sin(math.radians(2.25)), math.sin(math.radians(1.5))
+        t = min(1.0, max(0.0, (sun_y - lo) / (hi - lo)))
+        return t * t * (3.0 - 2.0 * t)
+
+    def sun_at(deg):
+        y = math.sin(math.radians(deg))
+        return (math.sqrt(1.0 - y * y), y, 0.0)
+
+    fade_m1 = emergence(sun_at(-1.0)[1])
+    legacy_m1 = shade(1.0, False, True, sun=sun_at(-1.0))
+    emerging = shade(1.0, False, True, sun=sun_at(-1.0), far_fade=fade_m1)
+    night = shade(1.0, False, True, sun=sun_at(-3.0), far_fade=0.0)
+    plateau = shade(1.0, False, True, sun=sun_at(2.0), far_fade=1.0)
+    t = (sun_at(2.0)[1] - 0.003) / 0.047
+    legacy_2 = shade(1.0, False, True, sun=sun_at(2.0))
+    print(f"low sun: -1 deg off {legacy_m1:.3f} (1.000), on {emerging:.3f} ({1.0 - 0.6 * fade_m1:.3f}),"
+          f" -3 deg {night:.3f} (1.000), 2 deg on {plateau:.3f} (0.400), 2 deg off {legacy_2:.3f}")
+    assert abs(legacy_m1 - 1.0) < 1e-4, "low-sun off: a sun under the horizon shades nothing (dev.54)"
+    assert abs(emerging - (1.0 - 0.6 * fade_m1)) < 0.01, "low-sun on: mountain shade emerges before sunrise"
+    assert abs(night - 1.0) < 1e-4, "below -2.25 deg nothing emerges"
+    assert abs(plateau - 0.4) < 0.01, "from 1.5 deg the fade is full"
+    assert abs(legacy_2 - (1.0 - 0.6 * t * t * (3.0 - 2.0 * t))) < 0.01, "off keeps smoothstep(0.003, 0.05, sun.y)"
+    # Paired gate check around -2.25 deg with live 0.30 stock pass (steady=0): vhSeamTerrainShadow fades with emergence,
+    # so seam fog has zero snap when vhFarShadowFade > 0 opens sunCasts.
+    fade_m224 = emergence(sun_at(-2.24)[1])
+    fog_before = shade(1.0, False, True, sun=sun_at(-2.45), far_fade=0.0, seam_shadow=0.0, steady_from=100.0)
+    fog_after = shade(1.0, False, True, sun=sun_at(-2.24), far_fade=fade_m224,
+                      seam_shadow=0.30 * 0.5 * fade_m224, steady_from=100.0)
+    assert abs(fog_before - 1.0) < 1e-4 and abs(fog_before - fog_after) < 1e-3, (fog_before, fog_after)
 
     # 0.5.4-dev.16: verify vhFieldSampleUv matches exact CLAMP_TO_EDGE filtering when fogField
     # and fogResidual borrow padded bucket textures of different physical capacities with hostile

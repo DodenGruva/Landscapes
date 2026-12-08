@@ -8251,7 +8251,9 @@ public partial class LodTerrainRenderer : IRenderer
         prog.Uniform("vhTerrainShadowStrength", terrainShadows ? TerrainShadowStrength : 0f);
         prog.Uniform("vhSeamTerrainShadow", terrainShadows
             ? SeamTerrainShadow(capi.World.Calendar.SunPositionNormalized) : 0f);
-        prog.Uniform("vhLowSunRampTop", Render.LowSunShadowMath.FarTerrainRampTop(EffectiveLowSunShadowsEnabled));
+        // Shadow-only sun and emergence fade (0.5.4-dev.56); sunPosition stays the real sun for lighting.
+        prog.Uniform("vhFarShadowFade", LowSunFarShadowFade());
+        prog.Uniform("vhShadowSunPos", LowSunShadowSunUniform());
         prog.Uniform("vhShadowContrast", Math.Clamp(ShadowFaceContrast, 0f, 1f));
         if (terrainShadows)
         {

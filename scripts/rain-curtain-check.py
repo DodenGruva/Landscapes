@@ -1178,6 +1178,11 @@ void main()
     return report
 
 
+def uniform_name(line):
+    """The declared name of a `uniform TYPE NAME;` line, also when it carries a default (`= value;`)."""
+    return line.split(';')[0].split('=')[0].split()[-1]
+
+
 def projected_cloud_shadow_checks(gl, shaders, vertex):
     includes = shaders.parent / 'shaderincludes'
     ray = (includes / 'lodcloudshadow.fsh').read_text()
@@ -1185,7 +1190,7 @@ def projected_cloud_shadow_checks(gl, shaders, vertex):
     receiver = finish[finish.index('        vec2 vhCloudHeights'):finish.index('        vhCloudMix =')]
     used = set(re.findall(r'\bvh\w+\b', receiver))
     uniforms = [line for line in (includes / 'lodfragmentinputs.fsh').read_text().splitlines()
-                if line.startswith('uniform ') and line.split(';')[0].split()[-1] in used]
+                if line.startswith('uniform ') and uniform_name(line) in used]
     bake = gl.program((shaders / 'lodcloudshadowprojection.vsh').read_text(),
                       (shaders / 'lodcloudshadowprojection.fsh').read_text().replace('#include lodcloudshadow.fsh', ray))
     sample = gl.program(vertex, '\n'.join(['#version 330 core', ray, *uniforms, '''
@@ -1256,7 +1261,7 @@ def overlapping_shadow_checks(gl, shaders, vertex):
     shade_body = finish[finish.index('    float vhCloudBright'):finish.index('    vec4 terraColor')]
     used = set(re.findall(r'\bvh\w+\b', shade_body))
     uniforms = [line for line in (includes / 'lodfragmentinputs.fsh').read_text().splitlines()
-                if line.startswith('uniform ') and line.split(';')[0].split()[-1] in used]
+                if line.startswith('uniform ') and uniform_name(line) in used]
     program = gl.program(vertex, '\n'.join(['#version 330 core', ray, *uniforms, '''
 uniform float facingShade;
 uniform vec3 testWorldPos;
@@ -1430,9 +1435,11 @@ void main()
     def eval_wall(prog, world_pos=(-520., 0., 0.), offset=(0., 0., 0.), normal=(-1., 0., 0.),
                   sun=(0.6, 0.8, 0.0), y_level=100.0, face_axis=2, band=0, share=1.0,
                   map3d=1, horizon=1, r_ceil=0., g_ceil=0., coarse_h=0., lod_depth=0.9,
-                  baked_horizon=None, shadow_wrap=(4096., 4096.)):
+                  baked_horizon=None, shadow_wrap=(4096., 4096.),
+                  shadow_sun=(0., 0., 0.), far_fade=-1.0, fine_h=0.):
         gl.fn('UseProgram', None, C.c_uint)(prog)
         for k, v in {'testWorldPos': world_pos, 'testNormal': normal, 'testSunPos': sun, 'testYLevel': y_level,
+                     'vhShadowSunPos': shadow_sun, 'vhFarShadowFade': far_fade,
                      'vhCloudOrigin': (-500., -500.), 'vhCloudTileSize': 50., 'vhCloudLevel': 250.,
                      'vhShadowWrap': shadow_wrap, 'vhShadowSpan': 8192., 'vhShadowReach': 4096.,
                      'vhFineShadowWrap': (1024., 1024.), 'vhFineShadowSpan': 2048., 'vhFineShadowReach': 1024.,
@@ -1450,7 +1457,7 @@ void main()
             ('vhCloudMap', 20, 20, [0., 0., 0., 1.] * 400),
             ('vhCloudShadowBounds', 1, 1, [0., 1., 0., 0.]),
             ('vhShadowHeights', 1, 1, [coarse_h / 4096., 0., 0., 0.], None, 0x822A),
-            ('vhFineShadowHeights', 1, 1, [0., 0., 0., 0.], None, 0x822A),
+            ('vhFineShadowHeights', 1, 1, [fine_h / 4096., 0., 0., 0.], None, 0x822A),
             hor_tex,
             ('vhLodShadowMap', 2, 2, [lod_depth] * 4, None, 0x81A6),
         ])[2][0]
@@ -1494,6 +1501,91 @@ void main()
     # (horizon=1, map3d=0) and (horizon=0, map3d=0): 3D map off -> NO wall term at 520m!
     assert_wall('horizon_only_3d_off_no_wall_ring', eval_wall(prog_packed, world_pos=(-520., 0., 0.), horizon=1, map3d=0), 0.0)
     assert_wall('fallback_only_3d_off_no_wall_ring', eval_wall(prog_packed, world_pos=(-520., 0., 0.), horizon=0, map3d=0), 0.0)
+
+    # 0.5.4-dev.56 low-sun emergence on cached terrain. Shadows cast from vhShadowSunPos (clamped to
+    # sin(1.5 deg), live azimuth) and fade with vhFarShadowFade; sunPosition stays the real sun.
+    def low_sun(deg):
+        y = math.sin(math.radians(deg))
+        return (math.sqrt(1.0 - y * y), y, 0.0)
+
+    def emergence(sun_y):
+        lo, hi = -math.sin(math.radians(2.25)), math.sin(math.radians(1.5))
+        t = min(1.0, max(0.0, (sun_y - lo) / (hi - lo)))
+        return t * t * (3.0 - 2.0 * t)
+
+    clamp_y = math.sin(math.radians(1.5))
+    clamp_sun = (math.sqrt(1.0 - clamp_y * clamp_y), clamp_y, 0.0)
+    raw_m1 = low_sun(-1.0)
+    fade_m1 = emergence(raw_m1[1])
+    # Legacy (fade -1, no shadow sun): a sun under the horizon casts nothing, as in dev.54.
+    assert_wall('lowsun_off_negative_sun_unshadowed',
+                eval_wall(prog_packed, world_pos=(-520., 0., 0.), sun=raw_m1, map3d=0, horizon=1, g_ceil=300.), 0.0)
+    # Low-sun on: the horizon ceiling (baked from the clamped sun) shades at the emergence fade.
+    assert_wall('lowsun_on_negative_sun_emerges',
+                eval_wall(prog_packed, world_pos=(-520., 0., 0.), sun=raw_m1, map3d=0, horizon=1, g_ceil=300.,
+                          shadow_sun=clamp_sun, far_fade=fade_m1), fade_m1)
+    assert_wall('lowsun_on_below_emergence_unshadowed',
+                eval_wall(prog_packed, world_pos=(-520., 0., 0.), sun=low_sun(-3.0), map3d=0, horizon=1, g_ceil=300.,
+                          far_fade=0.0), 0.0)
+    # Full fade from 1.5 deg on; the shadow sun is the live sun there.
+    assert_wall('lowsun_on_plateau_2deg',
+                eval_wall(prog_packed, world_pos=(-520., 0., 0.), sun=low_sun(2.0), map3d=0, horizon=1, g_ceil=300.,
+                          shadow_sun=low_sun(2.0), far_fade=1.0), 1.0)
+
+    # 1.72 deg (sun.y 0.03) handoff to the 3D map near the camera (-200, inside the lit 3D box, R = 0):
+    # below it the horizon G ceiling plus fading fine shadows, above it the 3D map at smoothstep(0.03, 0.08).
+    below, above = (math.sqrt(1.0 - 0.0299 ** 2), 0.0299, 0.0), (math.sqrt(1.0 - 0.0301 ** 2), 0.0301, 0.0)
+    for name, g_ceil, fine_h in (('mountain', 300., 0.), ('fine_only', 0., 500.)):
+        lo = eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=below, map3d=0, horizon=1, g_ceil=g_ceil,
+                       fine_h=fine_h, lod_depth=0.9, shadow_sun=below, far_fade=1.0)
+        hi = eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=above, map3d=1, horizon=1, g_ceil=g_ceil,
+                       fine_h=fine_h, lod_depth=0.9, shadow_sun=above, far_fade=1.0)
+        assert abs(lo - hi) < 0.01, ('lowsun_172_continuous_' + name, lo, hi)
+        report['lowsun_172_' + name] = (lo, hi)
+    # Off keeps dev.54 exactly, including its step at 1.72 deg under a mountain.
+    lo_off = eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=below, map3d=0, horizon=1, g_ceil=300., lod_depth=0.9)
+    hi_off = eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=above, map3d=1, horizon=1, g_ceil=300., lod_depth=0.9)
+    t = (0.0299 - 0.003) / (0.05 - 0.003)
+    legacy_fade = t * t * (3.0 - 2.0 * t)
+    assert abs(lo_off - (1.0 - 0.60 * legacy_fade)) < 2e-3, ('lowsun_off_below_legacy_fade', lo_off)
+    assert abs(hi_off - 1.0) < 2e-3, ('lowsun_off_above_uses_lit_3d', hi_off)
+    report['lowsun_off_172'] = (lo_off, hi_off)
+    # Clamped sun below 1.5 deg: fine shadows keep 1 - smoothstep(0.015, 0.03, sin 1.5 deg) ~ 0.16 of their share.
+    fine_clamped = eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=raw_m1, map3d=0, horizon=1, g_ceil=0.,
+                             fine_h=500., shadow_sun=clamp_sun, far_fade=fade_m1)
+    t = (clamp_y - 0.015) / 0.015
+    assert_wall('lowsun_clamped_fine_share', fine_clamped, fade_m1 * (1.0 - t * t * (3.0 - 2.0 * t)))
+
+    # Same 1.72 deg handoff with NO horizon map (horizon=0) and a lit 3D sample: the 3D map's readiness at
+    # sun.y 0.03 must not drop the coarse ladder's inner steps or the fine march before smoothstep(0.03, 0.08)
+    # brings the 3D map in. coarse_h 110 blocks only the inner steps (ray 101.5 + 0.03 * along), fine_h 500
+    # blocks the fine march; both shade fully below the cutoff.
+    for name, coarse_h, fine_h in (('coarse', 110., 0.), ('fine', 0., 500.), ('both', 110., 500.)):
+        lo = eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=below, map3d=0, horizon=0,
+                       coarse_h=coarse_h, fine_h=fine_h, lod_depth=0.9, shadow_sun=below, far_fade=1.0)
+        hi = eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=above, map3d=1, horizon=0,
+                       coarse_h=coarse_h, fine_h=fine_h, lod_depth=0.9, shadow_sun=above, far_fade=1.0)
+        assert abs(lo - (1.0 - 0.60)) < 2e-3, ('lowsun_172_no_horizon_shaded_below_' + name, lo)
+        assert abs(lo - hi) < 0.01, ('lowsun_172_no_horizon_continuous_' + name, lo, hi)
+        report['lowsun_172_no_horizon_' + name] = (lo, hi)
+    # Halfway into the 3D fade (sun.y 0.055) the fallback keeps half its share while the lit 3D map adds nothing.
+    mid = (math.sqrt(1.0 - 0.055 ** 2), 0.055, 0.0)
+    assert_wall('lowsun_no_horizon_fallback_half',
+                eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=mid, map3d=1, horizon=0, coarse_h=0., fine_h=500.,
+                          lod_depth=0.9, shadow_sun=mid, far_fade=1.0), 0.5)
+    # Off keeps dev.54 exactly: the 3D map's readiness drops both fallbacks at once.
+    for name, coarse_h, fine_h in (('coarse', 110., 0.), ('fine', 0., 500.)):
+        assert_wall('lowsun_off_no_horizon_above_' + name,
+                    eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=above, map3d=1, horizon=0,
+                              coarse_h=coarse_h, fine_h=fine_h, lod_depth=0.9), 0.0)
+    # Once the 3D map is fully in (sun.y 0.1) on and off agree: the fallback has handed over completely.
+    day = (math.sqrt(1.0 - 0.1 ** 2), 0.1, 0.0)
+    for name, coarse_h, fine_h in (('coarse', 110., 0.), ('fine', 0., 500.)):
+        on_day = eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=day, map3d=1, horizon=0, coarse_h=coarse_h,
+                           fine_h=fine_h, lod_depth=0.9, shadow_sun=day, far_fade=1.0)
+        off_day = eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=day, map3d=1, horizon=0, coarse_h=coarse_h,
+                            fine_h=fine_h, lod_depth=0.9)
+        assert abs(on_day - off_day) < 1e-5, ('lowsun_no_horizon_day_parity_' + name, on_day, off_day)
 
     # End-to-end RG16 bake -> packed receiver stepped-ridge fixture across 350 / 440 / 520m (sunRise=0.75, sun=(0.8,0.6,0)):
     # Summit cell (512,512) y=200; downwind slope cell (511,512) y=188 (G=200-6=194); isolated 4-block step at (550,512) y=104 -> (549,512) y=100 (G=98).

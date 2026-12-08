@@ -520,7 +520,7 @@ public partial class LodTerrainRenderer
             p.Uniform("vhShadowSpan", (float)coarse.SpanBlocks);
             p.Uniform("vhShadowReach", coarse.ReachBlocks);
             p.Uniform("vhSeamTerrainShadow", SeamTerrainShadow(capi.World.Calendar.SunPositionNormalized));
-            p.Uniform("vhLowSunRampTop", Render.LowSunShadowMath.FarTerrainRampTop(EffectiveLowSunShadowsEnabled));
+            p.Uniform("vhFarShadowFade", LowSunFarShadowFade());
         }
         p.Uniform("vhSteadyFrom", ApprovedViewDistance());
         p.Uniform("vhSteadySpan", SteadyLightBlendBlocks);

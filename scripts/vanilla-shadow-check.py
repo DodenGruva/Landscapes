@@ -5,6 +5,7 @@ Usage: python scripts/vanilla-shadow-check.py --game GAME
 import argparse
 import ctypes as C
 import importlib.util
+import math
 import re
 from pathlib import Path
 
@@ -826,6 +827,134 @@ void main() {
     check("SQ1 1.71 deg fine-only caster has no pop at 1.72 deg", b_171_fine, 1.000)
     check("SQ1 1.29 deg (sunY=0.0225) fine-only caster hits 0.800 midpoint", b_mid_fine, 0.800)
     check("SQ1 0.8 deg fine-only caster smoothly reaches full strength", b_08_fine, 0.600)
+
+    # 4c. Low-sun emergence below the horizon (0.5.4-dev.56). The sun's centre sits 1 deg under the horizon:
+    #     the floor follows the -2.25..+1.5 deg emergence ramp, the game's own pass (cast from the swapped
+    #     1.5 deg calendar sun) darkens by 0.5 * floor, and hill shadows march along the clamped vhSunPos.
+    def emergence(sun_y):
+        lo, hi = -math.sin(math.radians(2.25)), math.sin(math.radians(1.5))
+        t = min(1.0, max(0.0, (sun_y - lo) / (hi - lo)))
+        return t * t * (3.0 - 2.0 * t)
+
+    raw_m1_y = math.sin(math.radians(-1.0))
+    raw_m1 = (math.sqrt(1.0 - raw_m1_y * raw_m1_y), raw_m1_y, 0.0)
+    clamp_y = math.sin(math.radians(1.5))
+    clamp_sun = (math.sqrt(1.0 - clamp_y * clamp_y), clamp_y, 0.0)
+    floor_m1 = 0.80 * emergence(raw_m1_y)
+    b, _, _ = eval_real(
+        sq1_prog, (0., 0., 0.), far_depth=0.0, live_cascades=1,
+        on=0, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=floor_m1, direct=0.0)
+    check("SQ1 -1 deg forced pass darkens at the emergence floor", b, 1.0 - 0.5 * floor_m1)
+    b, _, _ = eval_real(
+        sq1_prog, (250., 0., 0.), shadow_range_far=200.0, cast_reach=170.0, lod_depth=1.0, far_depth=1.0,
+        live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=floor_m1,
+        low_sun_horizon=1, sun_pos=raw_m1, direct=0.5 * floor_m1, small=1.0, map3d=0,
+        horizon_ready=1, horizon_ceil=80.0, horizon_full_ceil=140.0)
+    check("SQ1 -1 deg raw vhSunPos (dev.54 binding) casts no hill shadow", b, 1.000)
+    b, _, _ = eval_real(
+        sq1_prog, (250., 0., 0.), shadow_range_far=200.0, cast_reach=170.0, lod_depth=1.0, far_depth=1.0,
+        live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=floor_m1,
+        low_sun_horizon=1, sun_pos=clamp_sun, direct=0.5 * floor_m1, small=1.0, map3d=0,
+        horizon_ready=1, horizon_ceil=80.0, horizon_full_ceil=140.0)
+    check("SQ1 -1 deg clamped vhSunPos casts the horizon hill shadow at the seam strength", b, 1.0 - 0.5 * floor_m1)
+    # Fine-only caster under the clamped sun keeps 1 - smoothstep(0.015, 0.03, sin 1.5 deg) of its share,
+    # the value it then fades from to zero at 1.72 deg (the fixtures above).
+    t = (clamp_y - 0.015) / 0.015
+    fine_keep = 1.0 - t * t * (3.0 - 2.0 * t)
+    b, _, _ = eval_real(
+        sq1_prog, (250., 0., 0.), shadow_range_far=200.0, cast_reach=170.0, lod_depth=1.0, far_depth=1.0,
+        live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
+        low_sun_horizon=1, sun_pos=clamp_sun, direct=0.40, small=1.0, map3d=0,
+        horizon_ready=1, horizon_ceil=80.0, horizon_full_ceil=80.0, fine=200.0)
+    check("SQ1 clamped 1.5 deg fine-only caster keeps its continuous share", b, 1.0 - 0.40 * fine_keep)
+
+    # Paired missing-horizon (horizon_ready=0) 1.71 deg vs 1.73 deg continuity with lit 3D sample (cov=0, direct=0.40):
+    # Fine-only and coarse inner casters must not pop from 0.600 to 1.000 at 1.72 deg when low_sun_horizon == 1.
+    for label, pos, coarse_h, fine_h in (
+        ("fine-only", (250., 0., 0.), None, 200.0),
+        ("coarse-inner", (0., 0., 0.), 110.0, None),
+    ):
+        b_171_nh, _, _ = eval_real(
+            sq1_prog, pos, shadow_range_far=200.0, cast_reach=0.0, lod_depth=1.0, far_depth=1.0,
+            live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
+            low_sun_horizon=1, sun_pos=sun_171, direct=0.40, small=1.0, map3d=0,
+            horizon_ready=0, coarse=coarse_h, fine=fine_h)
+        b_173_nh, _, _ = eval_real(
+            sq1_prog, pos, shadow_range_far=200.0, cast_reach=0.0, lod_depth=1.0, far_depth=1.0,
+            live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
+            low_sun_horizon=1, sun_pos=sun_173, direct=0.40, small=1.0, map3d=1,
+            horizon_ready=0, coarse=coarse_h, fine=fine_h)
+        check(f"SQ1 horizon_ready == 0 1.71 deg {label} shades at 0.600", b_171_nh, 0.600)
+        check(f"SQ1 horizon_ready == 0 1.73 deg {label} stays continuous (no 0.60->1.00 pop)", b_173_nh, 0.600)
+        b_173_nh_off, _, _ = eval_real(
+            sq1_prog, pos, shadow_range_far=200.0, cast_reach=0.0, lod_depth=1.0, far_depth=1.0,
+            live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.0,
+            low_sun_horizon=0, sun_pos=sun_173, direct=0.40, small=1.0, map3d=1,
+            horizon_ready=0, coarse=coarse_h, fine=fine_h)
+        check(f"SQ1 horizon_ready == 0 off 1.73 deg {label} keeps dev.54 lit 3D drop", b_173_nh_off, 1.000)
+
+    # Paired missing-horizon (horizon_ready=0) 1.71 deg vs 1.73 deg vs midpoint (sunY=0.055) continuity
+    # inside live vanilla shadow coverage (full cov=1.0 and partial cov=0.5) with casters inside vanilla's reach:
+    # the retained coarse fallback keeps the caster check so covered walls do not pop from 1.000/0.800 to 0.600 at 1.72 deg,
+    # and blends smoothly into the existing 3D-era coarse result across 0.03..0.08.
+    sun_mid_3d = (math.sqrt(1.0 - 0.055 * 0.055), 0.055, 0.0)
+    for label, pos, s_far, c_reach, coarse_h, cov_lo, cov_hi, exp_edge, exp_mid, exp_off in (
+        ("full-cov wall (160m)", (0., 0., 0.), 500.0, 1000.0, 160.0, 0.99, 1.01, 1.000, 0.800, 0.600),
+        ("partial-cov wall (160m)", (130., 0., 0.), 200.0, 1000.0, 160.0, 0.45, 0.55, 0.800, 0.700, 0.600),
+        ("full-cov inner wall (110m)", (0., 0., 0.), 500.0, 400.0, 110.0, 0.99, 1.01, 1.000, 1.000, 1.000),
+        ("partial-cov inner wall (110m)", (130., 0., 0.), 200.0, 400.0, 110.0, 0.45, 0.55, 0.800, 0.900, 1.000),
+    ):
+        b_171_cov, cov_171_c, _ = eval_real(
+            sq1_prog, pos, shadow_range_far=s_far, cast_reach=c_reach, lod_depth=1.0, far_depth=1.0,
+            live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
+            low_sun_horizon=1, sun_pos=sun_171, direct=0.40, small=1.0, map3d=0,
+            horizon_ready=0, coarse=coarse_h)
+        b_173_cov, cov_173_c, _ = eval_real(
+            sq1_prog, pos, shadow_range_far=s_far, cast_reach=c_reach, lod_depth=1.0, far_depth=1.0,
+            live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
+            low_sun_horizon=1, sun_pos=sun_173, direct=0.40, small=1.0, map3d=1,
+            horizon_ready=0, coarse=coarse_h)
+        b_mid_cov, _, _ = eval_real(
+            sq1_prog, pos, shadow_range_far=s_far, cast_reach=c_reach, lod_depth=1.0, far_depth=1.0,
+            live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
+            low_sun_horizon=1, sun_pos=sun_mid_3d, direct=0.40, small=1.0, map3d=1,
+            horizon_ready=0, coarse=coarse_h)
+        b_off_cov, _, _ = eval_real(
+            sq1_prog, pos, shadow_range_far=s_far, cast_reach=c_reach, lod_depth=1.0, far_depth=1.0,
+            live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.0,
+            low_sun_horizon=0, sun_pos=sun_173, direct=0.40, small=1.0, map3d=1,
+            horizon_ready=0, coarse=coarse_h)
+        assert cov_lo <= cov_171_c <= cov_hi and cov_lo <= cov_173_c <= cov_hi, \
+            f"{label}: expected cov in [{cov_lo}, {cov_hi}], got {cov_171_c}, {cov_173_c}"
+        check(f"SQ1 horizon_ready == 0 1.71 deg {label} respects caster check", b_171_cov, exp_edge)
+        check(f"SQ1 horizon_ready == 0 1.73 deg {label} stays continuous across 1.72 deg", b_173_cov, exp_edge)
+        check(f"SQ1 horizon_ready == 0 midpoint (0.055) {label} blends cleanly into 3D-era coarse", b_mid_cov, exp_mid)
+        check(f"SQ1 horizon_ready == 0 off 1.73 deg {label} keeps dev.54 3D-era coarse", b_off_cov, exp_off)
+
+    # Paired lead-in brightness fixtures (-2.60 deg -> -2.45 deg -> -2.24 deg) with 0.30 live stock pass (moonlight):
+    # Stock cascade darkness stays 0.850 across all three, while hill shadow stays unlit (1.000) across -2.54 deg
+    # (lead-in crossing 0.003) and barely starts at -2.24 deg instead of snapping by 15 percentage points.
+    def lead_in_sun(deg):
+        y = math.sin(math.radians(deg))
+        t = min(1.0, max(0.0, (y - (-math.sin(math.radians(3.0)))) / (-math.sin(math.radians(2.25)) - (-math.sin(math.radians(3.0))))))
+        w = t * t * (3.0 - 2.0 * t)
+        sy = y + (clamp_y - y) * w
+        return (math.sqrt(1.0 - sy * sy), sy, 0.0), emergence(y)
+
+    for deg in (-2.60, -2.45, -2.24):
+        s_sun, em = lead_in_sun(deg)
+        # Stock cascade receiver at origin (far_depth=0): stock cascade stays 1 - 0.5 * 0.30 = 0.850.
+        b_cas, _, _ = eval_real(
+            sq1_prog, (0., 0., 0.), far_depth=0.0, live_cascades=1,
+            on=0, steady=0, shadow_intensity=0.30, seam_shadow=0.30, low_sun_floor=0.0, direct=0.0)
+        check(f"SQ1 {deg:.2f} deg live stock 0.30 cascade stays 0.850", b_cas, 0.850)
+        # Hill receiver outside coverage (cov=0) under shadowed horizon: direct uses faded stock (0.5 * 0.30 * em).
+        b_hill, _, _ = eval_real(
+            sq1_prog, (250., 0., 0.), shadow_range_far=200.0, cast_reach=170.0, lod_depth=1.0, far_depth=1.0,
+            live_cascades=1, on=1, steady=0, shadow_intensity=0.30, seam_shadow=0.30, low_sun_floor=0.0,
+            low_sun_horizon=1, sun_pos=s_sun, direct=0.5 * 0.30 * em, small=1.0, map3d=0,
+            horizon_ready=1, horizon_ceil=80.0, horizon_full_ceil=140.0)
+        check(f"SQ1 {deg:.2f} deg live stock 0.30 hill stays smooth across -2.54/-2.25", b_hill, 1.0 - 0.5 * 0.30 * em)
 
     # 4. Functional pixel fixtures exercising vhGroundFlash (cave sky gate, hue-preserving albedo cap,
     #    live vhCameraY facing on cloud-only flashes, and bolt hill occlusion via textureLod).

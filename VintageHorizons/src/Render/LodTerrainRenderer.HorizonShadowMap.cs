@@ -31,6 +31,9 @@ public partial class LodTerrainRenderer
     long horizonShadowLastBuildMs;
     bool horizonShadowDeferred;
 
+    /// <summary>The valid bake was made from the low-sun shadow sun (true) or the raw sun (false).</summary>
+    bool horizonShadowLowSunBake;
+
     /// <summary>True when the 1-tap horizon mountain shadow map holds valid ceilings for this frame.</summary>
     internal bool HorizonShadowMapReady => horizonShadowValid && !horizonShadowFailed
         && horizonShadowTexture != 0 && TerrainShadowsDrawable;
@@ -92,15 +95,28 @@ public partial class LodTerrainRenderer
             return;
         }
 
-        horizonShadowTempSun.Set(capi.World.Calendar.SunPositionNormalized);
+        // Low-sun bake (0.5.4-dev.56): while this frame has a shadow sun (low-sun on, the sun selected, above
+        // -3 deg) bake from it, the same direction cached terrain, seam fog and vanilla hill shadows cast from.
+        // Otherwise (off, 0%, the moon selected) dev.54's raw sun. Both need dev.54's 0.003 cutoff.
+        Vec3f shadowSun = LowSunShadowSunUniform();
+        Vec3f rawSun = capi.World.Calendar.SunPositionNormalized;
+        bool lowSunBake = !ReferenceEquals(shadowSun, NoShadowSun);
+        bool sunUsable = LowSunShadowMath.HorizonBakeSun(lowSunBake, shadowSun.X, shadowSun.Y, shadowSun.Z,
+            rawSun.X, rawSun.Y, rawSun.Z, out float bakeX, out float bakeY, out float bakeZ);
+        horizonShadowTempSun.Set(bakeX, bakeY, bakeZ);
         float sunFlat = MathF.Sqrt(horizonShadowTempSun.X * horizonShadowTempSun.X
             + horizonShadowTempSun.Z * horizonShadowTempSun.Z);
-        if (horizonShadowTempSun.Y <= 0.003f || sunFlat <= 0.001f)
+        if (!sunUsable || sunFlat <= 0.001f)
         {
             horizonShadowValid = false;
             horizonShadowDeferred = false;
             return;
         }
+
+        // A bake-mode change (on/off, 0%, moon/sun selection) is never reused or deferred: the clamped and raw
+        // suns can sit inside the 0.5 deg reuse tolerance and still move a distant ceiling by tens of blocks.
+        if (horizonShadowValid && horizonShadowLowSunBake != lowSunBake)
+            horizonShadowValid = false;
 
         long nowMs = Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency;
         if (horizonShadowValid)
@@ -108,12 +124,12 @@ public partial class LodTerrainRenderer
             float sunDot = horizonShadowTempSun.X * horizonShadowSun.X
                 + horizonShadowTempSun.Y * horizonShadowSun.Y
                 + horizonShadowTempSun.Z * horizonShadowSun.Z;
-            bool sunMoved = sunDot < LodShadowMapMath.SunDotThreshold;
             bool camMoved = Math.Abs(camPos.X - horizonShadowCamX) > HorizonShadowRecentreBlocks
                 || Math.Abs(camPos.Z - horizonShadowCamZ) > HorizonShadowRecentreBlocks;
             bool heightsDirty = shadowHeights.UploadGeneration != horizonShadowHeightGen
                 && (nowMs - horizonShadowLastBuildMs) >= HorizonShadowDirtyIntervalMs;
-            if (!sunMoved && !camMoved && !heightsDirty)
+            if (HorizonShadowBakeReusable(horizonShadowValid, horizonShadowLowSunBake, lowSunBake,
+                    sunDot, camMoved, heightsDirty))
             {
                 horizonShadowDeferred = false;
                 return;
@@ -127,10 +143,19 @@ public partial class LodTerrainRenderer
         }
 
         horizonShadowDeferred = false;
-        RenderHorizonShadowMapPass(horizonShadowTempSun, sunFlat, nowMs);
+        RenderHorizonShadowMapPass(horizonShadowTempSun, sunFlat, nowMs, lowSunBake);
     }
 
-    void RenderHorizonShadowMapPass(Vec3f sun, float sunFlat, long nowMs)
+    /// <summary>
+    /// Whether a valid horizon bake can be kept: same bake mode (low-sun shadow sun vs raw sun), the sun within
+    /// the 0.5 deg tolerance, the camera within its recentre distance and no due height upload.
+    /// </summary>
+    internal static bool HorizonShadowBakeReusable(
+        bool valid, bool cachedLowSunBake, bool lowSunBake, float sunDot, bool camMoved, bool heightsDirty) =>
+        valid && cachedLowSunBake == lowSunBake && !(sunDot < LodShadowMapMath.SunDotThreshold)
+        && !camMoved && !heightsDirty;
+
+    void RenderHorizonShadowMapPass(Vec3f sun, float sunFlat, long nowMs, bool lowSunBake)
     {
         LodGlStateSnapshot saved = LodGlStateGuard.Capture(rainStateApi,
             LodGlStateMask.Program | LodGlStateMask.VertexArray
@@ -184,6 +209,7 @@ public partial class LodTerrainRenderer
             }
 
             horizonShadowSun.Set(sun.X, sun.Y, sun.Z);
+            horizonShadowLowSunBake = lowSunBake;
             horizonShadowCamX = camPos.X;
             horizonShadowCamZ = camPos.Z;
             horizonShadowHeightGen = shadowHeights.UploadGeneration;
