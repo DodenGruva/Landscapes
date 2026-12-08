@@ -786,7 +786,7 @@ public partial class LodTerrainRenderer
 
     void RegisterWaterDepthStages()
     {
-        prepareStageRenderer = new BeforeStageRenderer(PrepareBeforeFrame, PrepareBeforeOrder, "prepare");
+        prepareStageRenderer = new BeforeStageRenderer(RunBeforePrepareStage, PrepareBeforeOrder, "prepare");
         waterDepthStageRenderer = new BeforeStageRenderer(CaptureWaterDepthStage, WaterDepthBeforeOrder, "waterdepth");
         waterCaptureEndRenderer = new BeforeStageRenderer(FinishWaterFrame, 0.99, "watercapture");
         waterOitRenderer = new BeforeStageRenderer(DrawWaterOit, WaterOitOrder, "water");
@@ -825,6 +825,15 @@ public partial class LodTerrainRenderer
         DisposeWaterOitCoverageResources();
         DisposeWaterRepairResources();
         DisposeWaterFullDepthResources();
+    }
+
+    bool preparingFromBeforeStage;
+
+    void RunBeforePrepareStage(float dt)
+    {
+        preparingFromBeforeStage = true;
+        try { PrepareBeforeFrame(dt); }
+        finally { preparingFromBeforeStage = false; }
     }
 
     void PrepareBeforeFrame(float dt)

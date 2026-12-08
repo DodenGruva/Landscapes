@@ -359,6 +359,7 @@ uniform float vhShadowSpan;
 uniform float vhShadowReach;
 uniform float vhTerrainShadowStrength;
 uniform float vhSeamTerrainShadow;
+uniform float vhLowSunRampTop = 0.05;
 uniform float vhSteadyFrom;
 uniform float vhSteadySpan;
 
@@ -394,7 +395,7 @@ float vhFogTerrainShade(vec3 point)
     if (cloudMix < 1.0 && vhHorizonShadowReady == 1 && vhTerrainShadowStrength > 0.0 && sun.y > 0.003)
     {
         float fade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, length(point.xz));
-        float direct = mix(vhSeamTerrainShadow, vhTerrainShadowStrength * smoothstep(0.003, 0.05, sun.y), steady);
+        float direct = mix(vhSeamTerrainShadow, vhTerrainShadowStrength * smoothstep(0.003, max(0.004, vhLowSunRampTop), sun.y), steady);
         // G holds the full t >= 8 mountain shadow ceiling (seam fog has no 3D shadow map behind it).
         float ceiling = textureLod(vhHorizonShadowMap, (point.xz + vhShadowWrap) / vhShadowSpan, 0.0).g * 4096.0;
         float shadowed = clamp((ceiling - (worldY + 0.5)) / 3.0, 0.0, 1.0);

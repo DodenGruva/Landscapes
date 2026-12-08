@@ -139,7 +139,7 @@
         float vhSunFlat = length(vhSun.xz);
         float vhFromCamera = vhHorizDist;
         float vhShadowFade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, vhFromCamera);
-        float vhFarDirectShadow = vhTerrainShadowStrength * smoothstep(0.003, 0.05, vhSun.y);
+        float vhFarDirectShadow = vhTerrainShadowStrength * smoothstep(0.003, max(0.004, vhLowSunRampTop), vhSun.y);
         float vhDirectShadow = mix(vhSeamTerrainShadow, vhFarDirectShadow, vhSteady);
         float vhMinClearCap = (1.0 - vhDirectShadow * vhShadowFade) * vhFaceFactor;
         // Both height maps can block at most all the remaining direct sun. If even the darkest

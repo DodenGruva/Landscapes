@@ -573,14 +573,14 @@ public static class TerrainShadowChecks
                 && patcherSrc.Contains(VanillaShadowShaderPatcher.LodDepthSpanToken, StringComparison.Ordinal)
                 && patcherSrc.Contains("LodShadowMapMath.DepthHalfBlocks", StringComparison.Ordinal),
             "both LOD and vanilla support 1-tap horizon mountain shadows and tapered 2D-cylinder depth-skip on near vanilla");
-        string[] sharedHorizonHandoff =
-        [
-            "vhHorizonBoxFade = smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, vhBoxDist);",
-            "vhShadowed = mix(vhHorizonFarShadow, vhHorizonFullShadow, vhHorizonNearBlend);",
-        ];
-        foreach (string line in sharedHorizonHandoff)
-            c.True(finish.Contains(line, StringComparison.Ordinal) && patcherSrc.Contains(line, StringComparison.Ordinal),
-                "vanilla world shaders and cached LOD terrain share the dual-channel horizon handoff: " + line);
+        c.True(finish.Contains("vhHorizonBoxFade = smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, vhBoxDist);", StringComparison.Ordinal)
+                && patcherSrc.Contains("vhHorizonBoxFade = smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, vhBoxDist);", StringComparison.Ordinal)
+                && finish.Contains("vhShadowed = mix(vhHorizonFarShadow, vhHorizonFullShadow, vhHorizonNearBlend);", StringComparison.Ordinal)
+                && patcherSrc.Contains("float vhFullTarget = vhLowSunHorizon == 1 ? mix(1.0 - vhVanillaCov, vhHorizonNearBlend, vhSun3dFade) : vhHorizonNearBlend;", StringComparison.Ordinal)
+                && patcherSrc.Contains("if (vhLowSunHorizon == 1) vhHorizonBoxFade *= vhSun3dFade;", StringComparison.Ordinal)
+                && patcherSrc.Contains("if (vhLowSunHorizonMix) vhFineShare *= (1.0 - smoothstep(0.015, 0.03, vhSunPos.y));", StringComparison.Ordinal)
+                && patcherSrc.Contains("vhShadowed = mix(vhHorizonFarShadow, vhHorizonFullShadow, vhFullTarget);", StringComparison.Ordinal),
+            "vanilla world shaders and cached LOD terrain share the dual-channel horizon handoff (with smooth low-sun 1.72 deg blend on vanilla)");
         c.True(finish.Contains("vhHorizonFullShadow = clamp((vhHorizonRg.y - (yLevel + 0.5)) / 3.0, 0.0, 1.0);", StringComparison.Ordinal)
                 && patcherSrc.Contains("vhHorizonFullShadow = clamp((vhHorizonRg.y - (vhYLevel + 0.5)) / 3.0, 0.0, 1.0);", StringComparison.Ordinal),
             "both LOD and vanilla share the dev.19 full-horizon ceiling threshold (+0.5 / 3.0)");
@@ -620,7 +620,7 @@ public static class TerrainShadowChecks
         string gameLight = File.ReadAllText(Path.Combine(gameAssets, "shaderincludes", "fogandlight.fsh"));
         c.True(gameLight.Contains("shadowIntensity * totalFar * shadowCoordsFar.w * 0.5", StringComparison.Ordinal)
                 && LodTerrainRenderer.GameShadowDarkness == 0.5f
-                && vanillaShadowsSrc.Contains("GameShadowDarkness * EffectiveSeamShadowIntensity()", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("GameShadowDarkness * EffectiveMapShadowIntensity()", StringComparison.Ordinal)
                 && vanillaShadowsSrc.Contains("blend = CloudSunFade(vanillaShadowSun);", StringComparison.Ordinal)
                 && vanillaShadowsSrc.Contains("float sunFade = CloudSunFade(sun);", StringComparison.Ordinal)
                 && vanillaShadowsSrc.Contains("bool active = terrainOn || cloudFade || steadyWeatherActive;", StringComparison.Ordinal)
@@ -636,57 +636,63 @@ public static class TerrainShadowChecks
             "vanilla shadow shader patcher follows the renderer lifecycle");
 
         VanillaShadowFreshness(c, gameLight, patcherSrc, vanillaShadowsSrc);
+        LowSunShadows(c, patcherSrc, vanillaShadowsSrc);
     }
 
     static void VanillaShadowFreshness(Check c, string gameLight, string patcherSrc, string vanillaShadowsSrc)
     {
-        // 1. Live-cascade witness + DropShadowIntensity cutoff matrix.
-        c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(1, 1f, -1, -1, 1),
+        // 1. Live-cascade witness matrix (keyed strictly on quality and current-frame completion so
+        //    low-sun forced passes with shader DropShadowIntensity == 0 still qualify).
+        c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(1, -1, -1, 1),
             "cold start before ShadowFarDone reports 0 live cascades");
-        c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(0, 1f, 5, 5, 5),
+        c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(0, 5, 5, 5),
             "shadow quality 0 reports 0 live cascades even with current stamps");
-        foreach (float lowDrop in new[] { -0.1f, 0f, 0.0099999998f, 0.01f })
-            c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(2, lowDrop, 5, 5, 5),
-                $"DropShadowIntensity <= 0.01 ({lowDrop:R}) reports 0 live cascades");
-        c.Eq(1, LodTerrainRenderer.VanillaShadowLiveCascades(1, 0.011f, 5, -1, 5),
-            "quality 1 with DropShadowIntensity > 0.01 and current far stamp reports 1 live cascade");
-        c.Eq(2, LodTerrainRenderer.VanillaShadowLiveCascades(2, 0.5f, 5, 5, 5),
-            "quality 2 with current far and near stamps reports 2 live cascades");
-        c.Eq(1, LodTerrainRenderer.VanillaShadowLiveCascades(2, 0.5f, 5, 4, 5),
-            "quality 2 with missing near completion reports only 1 cascade so SHADOWQUALITY > 1 falls back");
+        c.Eq(1, LodTerrainRenderer.VanillaShadowLiveCascades(1, 5, -1, 5),
+            "quality 1 with current far stamp reports 1 live cascade");
+        c.Eq(1, LodTerrainRenderer.VanillaShadowLiveCascades(1, 5, 5, 5),
+            "quality 1 never reports 2 cascades even if near stamp matches");
+        foreach (int q in new[] { 2, 3, 4 })
+        {
+            c.Eq(2, LodTerrainRenderer.VanillaShadowLiveCascades(q, 5, 5, 5),
+                $"quality {q} with current far and near stamps reports 2 live cascades");
+            c.Eq(1, LodTerrainRenderer.VanillaShadowLiveCascades(q, 5, 4, 5),
+                $"quality {q} with missing near completion reports only 1 cascade so SHADOWQUALITY > 1 falls back");
+        }
         // Live -> skipped (rain/fog/dusk cutoff) -> live across consecutive frames.
-        c.Eq(2, LodTerrainRenderer.VanillaShadowLiveCascades(2, 0.8f, 10, 10, 10),
+        c.Eq(2, LodTerrainRenderer.VanillaShadowLiveCascades(2, 10, 10, 10),
             "live frame 10 reports 2 cascades");
-        c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(2, 0.8f, 10, 10, 11),
-            "frame 11 without new ShadowFarDone completion reports 0 even if DropShadowIntensity stayed high");
-        c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(2, 0f, 10, 10, 12),
-            "skipped frame 12 at DropShadowIntensity == 0 reports 0 cascades");
-        c.Eq(2, LodTerrainRenderer.VanillaShadowLiveCascades(2, 0.6f, 13, 13, 13),
+        c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(2, 10, 10, 11),
+            "frame 11 without new ShadowFarDone completion reports 0");
+        c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(2, 10, 10, 12),
+            "skipped frame 12 reports 0 cascades");
+        c.Eq(2, LodTerrainRenderer.VanillaShadowLiveCascades(2, 13, 13, 13),
             "recovered frame 13 reports 2 cascades");
         // Quality 0 -> 1 -> 2 -> 1 transitions and world rejoin reset.
-        c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(0, 0.7f, 20, 20, 20), "quality 0 reports 0");
-        c.Eq(1, LodTerrainRenderer.VanillaShadowLiveCascades(1, 0.7f, 21, 20, 21), "quality 0->1 reports 1");
-        c.Eq(2, LodTerrainRenderer.VanillaShadowLiveCascades(2, 0.7f, 22, 22, 22), "quality 1->2 reports 2");
-        c.Eq(1, LodTerrainRenderer.VanillaShadowLiveCascades(1, 0.7f, 23, 22, 23), "quality 2->1 reports 1");
-        c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(2, 0.7f, -1, -1, 0),
+        c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(0, 20, 20, 20), "quality 0 reports 0");
+        c.Eq(1, LodTerrainRenderer.VanillaShadowLiveCascades(1, 21, 20, 21), "quality 0->1 reports 1");
+        c.Eq(2, LodTerrainRenderer.VanillaShadowLiveCascades(2, 22, 22, 22), "quality 1->2 reports 2");
+        c.Eq(1, LodTerrainRenderer.VanillaShadowLiveCascades(1, 23, 22, 23), "quality 2->1 reports 1");
+        c.Eq(0, LodTerrainRenderer.VanillaShadowLiveCascades(2, -1, -1, 0),
             "unregistered/rejoined world with -1 stamps reports 0 even at frame 0");
 
         // 2. Patcher contract: required anchors fail open, optional loop guards degrade safely,
         //    and non-map weather-free lighting terms stay untouched.
         c.True(VanillaShadowShaderPatcher.TryPatchFragment(gameLight, out string patchedLight, out string reason),
             $"fogandlight.fsh patches cleanly ({reason})");
-        c.True(patchedLight.Contains("bool vhVanillaMapOk = vhVanillaShadowsOn == 0 || vhVanillaLiveCascades >= 2;", StringComparison.Ordinal)
-                && patchedLight.Contains("bool vhVanillaMapOk = vhVanillaShadowsOn == 0 || vhVanillaLiveCascades >= 1;", StringComparison.Ordinal)
+        c.True(patchedLight.Contains("bool vhVanillaMapOk = (vhVanillaShadowsOn == 0 && vhLowSunFloor == 0.0) || vhVanillaLiveCascades >= 2;", StringComparison.Ordinal)
+                && patchedLight.Contains("bool vhVanillaMapOk = (vhVanillaShadowsOn == 0 && vhLowSunFloor == 0.0) || vhVanillaLiveCascades >= 1;", StringComparison.Ordinal)
                 && patchedLight.Contains("if (vhVanillaMapOk && shadowCoordsFar.w > 0)", StringComparison.Ordinal)
                 && patchedLight.Contains("if (vhVanillaMapOk && shadowCoordsNear.w > 0)", StringComparison.Ordinal)
-                && patchedLight.Contains("(vhVanillaMapOk ? (vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity) : 0.0) * totalFar", StringComparison.Ordinal)
-                && patchedLight.Contains("(vhVanillaMapOk ? (vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity) : 0.0) * totalNear", StringComparison.Ordinal)
+                && patchedLight.Contains("(vhVanillaMapOk ? max((vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity), vhLowSunFloor) : 0.0) * totalFar", StringComparison.Ordinal)
+                && patchedLight.Contains("(vhVanillaMapOk ? max((vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity), vhLowSunFloor) : 0.0) * totalNear", StringComparison.Ordinal)
                 && patchedLight.Contains("float vhVanillaCov = vhVanillaMapOk ? clamp(shadowCoordsFar.w + shadowCoordsNear.w, 0.0, 1.0) : 0.0;", StringComparison.Ordinal)
                 && patchedLight.Contains("float vhVanillaCov = vhVanillaMapOk ? clamp(shadowCoordsFar.w, 0.0, 1.0) : 0.0;", StringComparison.Ordinal),
-            "patched getBrightnessFromShadowMap gates far/near loops, map intensity terms, and coverage on vhVanillaMapOk");
+            "patched getBrightnessFromShadowMap gates far/near loops, low-sun map intensity terms, and coverage on vhVanillaMapOk");
         int normalFnAt = patchedLight.IndexOf("float getBrightnessFromNormal(", StringComparison.Ordinal);
-        c.True(normalFnAt > 0 && !patchedLight[normalFnAt..].Contains("vhVanillaMapOk", StringComparison.Ordinal),
-            "daylight boost, normal floor, and water specular stay weather-free without gating on shadow-map freshness");
+        c.True(normalFnAt > 0
+                && !patchedLight[normalFnAt..].Contains("vhVanillaMapOk", StringComparison.Ordinal)
+                && !patchedLight[normalFnAt..].Contains("vhLowSunFloor", StringComparison.Ordinal),
+            "daylight boost, normal floor, and water specular stay on stock/steady intensity without low-sun boost or freshness gating");
         c.True(patchedLight.Contains("#if SHADOWQUALITY == 0\n\treturn clamp(vhApplyWorldShadows(1.0, 0.0,", StringComparison.Ordinal),
             "SHADOWQUALITY == 0 path remains intact");
 
@@ -709,21 +715,26 @@ public static class TerrainShadowChecks
             .Replace("if (shadowCoordsFar.w > 0)", "if (shadowCoordsFar.w >= 0.0001)", StringComparison.Ordinal)
             .Replace("if (shadowCoordsNear.w > 0)", "if (shadowCoordsNear.w >= 0.0001)", StringComparison.Ordinal);
         c.True(VanillaShadowShaderPatcher.TryPatchFragment(noLoopGuards, out string patchedNoGuards, out _)
-                && patchedNoGuards.Contains("(vhVanillaMapOk ? (vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity) : 0.0) * totalFar", StringComparison.Ordinal)
-                && patchedNoGuards.Contains("(vhVanillaMapOk ? (vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity) : 0.0) * totalNear", StringComparison.Ordinal),
+                && patchedNoGuards.Contains("(vhVanillaMapOk ? max((vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity), vhLowSunFloor) : 0.0) * totalFar", StringComparison.Ordinal)
+                && patchedNoGuards.Contains("(vhVanillaMapOk ? max((vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity), vhLowSunFloor) : 0.0) * totalNear", StringComparison.Ordinal),
             "optional loop-guard miss still succeeds with safe zeroed map strength");
 
         // 3. Witness registration lifecycle and fail-open bind ordering.
-        c.True(LodTerrainRenderer.ShadowDoneWitnessOrder > 1.0
+        c.True(LodTerrainRenderer.LowSunBeforeRestoreOrder < 0.0
+                && LodTerrainRenderer.ShadowDoneWitnessOrder > 1.0
+                && vanillaShadowsSrc.Contains("EnumRenderStage.Before", StringComparison.Ordinal)
                 && vanillaShadowsSrc.Contains("EnumRenderStage.ShadowFarDone", StringComparison.Ordinal)
                 && vanillaShadowsSrc.Contains("EnumRenderStage.ShadowNearDone", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("UnregisterRenderer(lowSunBeforeRestore, EnumRenderStage.Before)", StringComparison.Ordinal)
                 && vanillaShadowsSrc.Contains("UnregisterRenderer(shadowFarDoneWitness, EnumRenderStage.ShadowFarDone)", StringComparison.Ordinal)
                 && vanillaShadowsSrc.Contains("UnregisterRenderer(shadowNearDoneWitness, EnumRenderStage.ShadowNearDone)", StringComparison.Ordinal),
-            "ShadowFarDone and ShadowNearDone completion witnesses register after order 1.0 and unregister cleanly");
+            "Before pre-restore (< 0.0) and ShadowFarDone/ShadowNearDone (> 1.0) callbacks register and unregister cleanly");
 
         int clearOnAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhVanillaShadowsOn\", 0);", StringComparison.Ordinal);
         int clearSteadyAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhSteadyWeatherOn\", 0);", StringComparison.Ordinal);
         int clearLiveAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhVanillaLiveCascades\", 0);", StringComparison.Ordinal);
+        int clearLowSunAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhLowSunFloor\", 0f);", StringComparison.Ordinal);
+        int clearHorizonAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhLowSunHorizon\", 0);", StringComparison.Ordinal);
         int clearFlashAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhGroundFlashCount\", 0);", StringComparison.Ordinal);
         int clearCallAt = vanillaShadowsSrc.IndexOf("ClearVanillaWorldEnableUniforms(program);", StringComparison.Ordinal);
         int firstSamplerAt = vanillaShadowsSrc.IndexOf("AssignSamplerUnit(program, \"vhShadowHeights\");", StringComparison.Ordinal);
@@ -733,12 +744,13 @@ public static class TerrainShadowChecks
         int bindTexAt = vanillaShadowsSrc.IndexOf("BindSampler2D(program, \"vhHorizonShadowMap\"", StringComparison.Ordinal);
         int enableOnAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhVanillaShadowsOn\", 1);", StringComparison.Ordinal);
         int enableSteadyAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhSteadyWeatherOn\", steadyWeatherActive ? 1 : 0);", StringComparison.Ordinal);
-        c.True(clearOnAt > 0 && clearSteadyAt > clearOnAt && clearLiveAt > clearSteadyAt && clearFlashAt > clearLiveAt
+        c.True(clearOnAt > 0 && clearSteadyAt > clearOnAt && clearLiveAt > clearSteadyAt
+                && clearLowSunAt > clearLiveAt && clearHorizonAt > clearLowSunAt && clearFlashAt > clearHorizonAt
                 && clearCallAt > clearFlashAt && firstSamplerAt > clearCallAt && rollbackAt > firstSamplerAt
                 && shadowBindAt > rollbackAt && lightningAt > shadowBindAt
                 && bindTexAt > lightningAt && enableSteadyAt > bindTexAt && enableOnAt > enableSteadyAt
                 && vanillaShadowsSrc.Contains("finally\n        {\n            GL.ActiveTexture((TextureUnit)prevActive);\n        }", StringComparison.Ordinal),
-            "BindVanillaWorldShadows clears all enable/flash flags before sampler writes and fallible work, rolls back on throw, restores ActiveTexture in finally, and enables shadows only after all binds succeed");
+            "BindVanillaWorldShadows clears all enable/lowsun/flash flags before sampler writes and fallible work, rolls back on throw, restores ActiveTexture in finally, and enables shadows only after all binds succeed");
 
         // 4. Patcher hook failure path: a throwing bind callback drops the failed program from activeProgramIds.
         var patcher = new VanillaShadowShaderPatcher();
@@ -763,6 +775,253 @@ public static class TerrainShadowChecks
             "bind exception removes failed program from active set");
         onAfterUse.Invoke(patcher, [dummyProg]);
         c.Eq(2, calls, "dropped program is not invoked on later frames");
+    }
+
+    static void LowSunShadows(Check c, string patcherSrc, string vanillaShadowsSrc)
+    {
+        // 1. Curve monotonicity: max(vanilla, floor) must never dip as sun climbs from 0 to 30 deg.
+        foreach (float peak in new[] { 0.45f, 0.80f, 1.00f })
+        {
+            float prev = -1f;
+            bool monotonic = true;
+            for (int step = 0; step <= 120; step++)
+            {
+                float deg = step * 0.25f;
+                float sunY = MathF.Sin(deg * MathF.PI / 180f);
+                float vanilla = Math.Clamp(2.5f * sunY, 0f, 1f);
+                if (vanilla < 0.12f) vanilla = 0f;
+                float floor = LowSunShadowMath.RawSolarFloor(sunY, peak);
+                float combined = Math.Max(vanilla, floor);
+                if (combined + 1e-6f < prev) monotonic = false;
+                prev = combined;
+            }
+            c.True(monotonic, $"low-sun floor peak {peak:0.00} stays strictly monotonic from 0 to 30 deg");
+        }
+
+        // Exact reference checkpoints at 0, 0.5, 1, 2, 5 deg.
+        c.Eq(0f, LowSunShadowMath.RawSolarFloor(0.003f, 0.80f), "floor is 0 at horizon cutoff 0.003");
+        float at1Deg = LowSunShadowMath.RawSolarFloor(MathF.Sin(MathF.PI / 180f), 0.80f);
+        c.True(at1Deg > 0.32f && at1Deg < 0.37f, $"1 deg at 0.80 peak gives ~0.344 intensity (~17.2% darkening, got {at1Deg:0.000})");
+        c.True(Math.Abs(LowSunShadowMath.RawSolarFloor(MathF.Sin(2f * MathF.PI / 180f), 0.80f) - 0.80f) < 1e-4f,
+            "2 deg reaches full 0.80 peak");
+        c.True(Math.Abs(LowSunShadowMath.RawSolarFloor(MathF.Sin(5f * MathF.PI / 180f), 0.45f) - 0.45f) < 1e-4f,
+            "5 deg holds 0.45 peak");
+
+        // 2. Exact SystemRenderShadowMap fog penalty parity.
+        c.Eq(0f, LowSunShadowMath.VanillaFogPenalty(null, null), "missing weather and serverambient yields 0 penalty");
+        var lightServer = new Vintagestory.API.Common.AmbientModifier().EnsurePopulated();
+        lightServer.FogDensity.Weight = 1f;
+        lightServer.FogDensity.Value = 0.005f; // * 12 = 0.06; with weather == null, -0.1 + 0.06 <= 0
+        c.Eq(0f, LowSunShadowMath.VanillaFogPenalty(null, lightServer),
+            "absent weather preserves engine -0.1 baseline before serverambient");
+        var lightWeather = new Vintagestory.API.Common.AmbientModifier().EnsurePopulated();
+        lightWeather.FogDensity.Weight = 1f;
+        lightWeather.FogDensity.Value = 0.005f;
+        c.True(Math.Abs(LowSunShadowMath.VanillaFogPenalty(lightWeather, null) - 0.06f) < 1e-5f,
+            "present weather overwrites -0.1 baseline (* 12)");
+        lightWeather.FlatFogDensity.Weight = 1f;
+        lightWeather.FlatFogDensity.Value = 0.01f;
+        lightWeather.FlatFogYPos.Weight = 0.5f;
+        lightWeather.FlatFogYPos.Value = 10f;
+        c.True(Math.Abs(LowSunShadowMath.VanillaFogPenalty(lightWeather, lightServer) - 0.18f) < 1e-5f,
+            "weather + positive flat fog + serverambient accumulate identically to SystemRenderShadowMap");
+        lightWeather.FlatFogYPos.Value = -5f;
+        c.True(Math.Abs(LowSunShadowMath.VanillaFogPenalty(lightWeather, lightServer) - 0.12f) < 1e-5f,
+            "negative FlatFogYPos contributes zero flat-fog penalty");
+
+        // 3. Sun vs moon selection (matches MoonLightStrength > SunLightStrength, including ties).
+        c.True(LowSunShadowMath.IsSunSelected(0.5f, 0.5f), "sun/moon tie still selects sun");
+        c.True(!LowSunShadowMath.IsSunSelected(0.3f, 0.31f), "moonLight > sunLight suppresses solar floor");
+        float moonBlocked = LowSunShadowMath.WeatherWeightedSolarFloor(
+            MathF.Sin(2f * MathF.PI / 180f), 0.80f, 0f, 0f, sunLightStrength: 0.2f, moonLightStrength: 0.4f);
+        c.Eq(0f, moonBlocked, "moon takeover returns zero solar floor");
+
+        // 4. Ambient-hold eligibility, quality 0..4, noon rain protection (G456), and 2.5-5.5 deg fog fade continuity.
+        float y2Deg = MathF.Sin(2f * MathF.PI / 180f);
+        var q0 = LowSunShadowMath.EvaluateFrame(true, true, true, 0, 0f, y2Deg, 0.80f, 0f, 0f, 0.8f, 0.1f);
+        c.True(!q0.ApplyAmbientHold && q0.AppliedFloor == 0f, "quality 0 never applies hold or floor");
+        foreach (int q in new[] { 1, 2, 3, 4 })
+        {
+            var forced = LowSunShadowMath.EvaluateFrame(true, true, true, q, 0f, y2Deg, 0.80f, 0f, 0f, 0.8f, 0.1f);
+            c.True(forced.ApplyAmbientHold && Math.Abs(forced.AppliedFloor - 0.80f) < 1e-4f,
+                $"quality {q} at 2 deg clear sky forces ambient hold with 0.80 floor");
+        }
+        var noonRain = LowSunShadowMath.EvaluateFrame(
+            true, true, true, 2, 0f, MathF.Sin(15f * MathF.PI / 180f), 0.80f, fogPenalty: 0.9f, steadyWeatherBlend: 1f, 0.8f, 0.1f);
+        c.True(!noonRain.ApplyAmbientHold && noonRain.AppliedFloor == 0f,
+            "heavy noon rainstorm with steady weather never wakes ambient hold (preserves G456)");
+        var stockRunning = LowSunShadowMath.EvaluateFrame(
+            true, true, true, 2, 0.22f, MathF.Sin(5f * MathF.PI / 180f), 0.80f, 0f, 0f, 0.9f, 0.1f);
+        c.True(!stockRunning.ApplyAmbientHold && Math.Abs(stockRunning.AppliedFloor - 0.80f) < 1e-4f,
+            "at 5 deg with stock passes already running, no hold is applied and full 0.80 contrast floor applies");
+        var noFieldStock = LowSunShadowMath.EvaluateFrame(
+            true, true, ambientFieldReady: false, 2, 0.22f, MathF.Sin(5f * MathF.PI / 180f), 0.80f, 0f, 0f, 0.9f, 0.1f);
+        c.True(!noFieldStock.ApplyAmbientHold && Math.Abs(noFieldStock.AppliedFloor - 0.80f) < 1e-4f,
+            "missing ambient field ref fails open for hold while keeping 5 deg contrast floor");
+        var noFieldForced = LowSunShadowMath.EvaluateFrame(
+            true, true, ambientFieldReady: false, 2, 0f, y2Deg, 0.80f, 0f, 0f, 0.9f, 0.1f);
+        c.True(!noFieldForced.ApplyAmbientHold && noFieldForced.AppliedFloor == 0f,
+            "missing ambient field ref suppresses forced floor when stock passes are skipped");
+
+        // Fog sweep 2.5..5.5 deg with stock == 0: applied floor must taper smoothly to 0 without a big single-frame step.
+        float prevFogFloor = -1f;
+        float maxFogStep = 0f;
+        for (int step = 0; step <= 30; step++)
+        {
+            float deg = 2.5f + step * 0.1f;
+            float sunY = MathF.Sin(deg * MathF.PI / 180f);
+            var d = LowSunShadowMath.EvaluateFrame(true, true, true, 2, 0f, sunY, 0.80f, fogPenalty: 0.15f, steadyWeatherBlend: 0f, 0.8f, 0.1f);
+            if (prevFogFloor >= 0f)
+                maxFogStep = Math.Max(maxFogStep, Math.Abs(d.AppliedFloor - prevFogFloor));
+            prevFogFloor = d.AppliedFloor;
+        }
+        c.True(maxFogStep < 0.06f && prevFogFloor == 0f,
+            $"fog sweep 2.5-5.5 deg fades smoothly to 0 with no snap (max step {maxFogStep:0.000}, end {prevFogFloor:0.000})");
+
+        // Exact engine-simulated fog continuity sweeps (SystemRenderShadowMap.cs:58-66):
+        // (a) Clear sky: ContinuityFactor stays 1.0 across 2.75..5 deg (exact complement sum).
+        bool clearFactorUnity = true;
+        for (int step = 0; step <= 40; step++)
+        {
+            float deg = 2.5f + step * 0.1f;
+            float sunY = MathF.Sin(deg * MathF.PI / 180f);
+            float stock = 2.5f * sunY >= 0.12f ? 2.5f * sunY : 0f;
+            if (Math.Abs(LowSunShadowMath.ContinuityFactor(sunY, stock) - 1f) > 1e-4f)
+                clearFactorUnity = false;
+        }
+        c.True(clearFactorUnity, "clear-sky ContinuityFactor is identically 1.0 across 2.5-6.5 deg");
+
+        // (b) Fog penalty sweep 0..0.30 in 0.001 steps at 3, 4, 4.5 deg (Claude's 4 deg 0.05 vs 0.06 fog step check):
+        //     AppliedFloor must stay smooth across vanilla's 0.12 cutoff with no discontinuity (max step bounded by smoothstep slope).
+        foreach (float deg in new[] { 3.0f, 4.0f, 4.5f })
+        {
+            float sunY = MathF.Sin(deg * MathF.PI / 180f);
+            float prevApplied = -1f;
+            float maxDelta = 0f;
+            for (int step = 0; step <= 300; step++)
+            {
+                float fog = step * 0.001f;
+                float num2 = Math.Clamp(2.5f * sunY, 0f, 1f) - fog;
+                float stock = num2 < 0.12f ? 0f : num2;
+                var d = LowSunShadowMath.EvaluateFrame(true, true, true, 2, stock, sunY, 0.80f, fog, 0f, 0.8f, 0.1f);
+                if (prevApplied >= 0f)
+                    maxDelta = Math.Max(maxDelta, Math.Abs(d.AppliedFloor - prevApplied));
+                prevApplied = d.AppliedFloor;
+            }
+            c.True(maxDelta < 0.02f, $"fine fog sweep at {deg:0.0} deg has no discontinuity across vanilla 0.12 cutoff (max delta {maxDelta:0.000})");
+        }
+        // Explicitly check Claude's 4 deg 0.05 -> 0.06 fog step directly:
+        float y4Check = MathF.Sin(4.0f * MathF.PI / 180f);
+        float f4At05 = LowSunShadowMath.EvaluateFrame(true, true, true, 2, 2.5f * y4Check - 0.05f, y4Check, 0.80f, 0.05f, 0f, 0.8f, 0.1f).AppliedFloor;
+        float f4At06 = LowSunShadowMath.EvaluateFrame(true, true, true, 2, 0f, y4Check, 0.80f, 0.06f, 0f, 0.8f, 0.1f).AppliedFloor;
+        c.True(Math.Abs(f4At05 - f4At06) < 0.02f,
+            $"4 deg 0.05 -> 0.06 fog transition across vanilla cutoff stays continuous ({f4At05:0.000} -> {f4At06:0.000})");
+
+        // (c) Rising/falling sun at fog = 0.09 across 4.818 -> 4.819 deg (Sol's P1 resume-in-fog snap check):
+        //     When stock jumps 0 -> 0.12 at 4.819 deg, AppliedFloor must not snap to 0.71.
+        float yBefore = MathF.Sin(4.818f * MathF.PI / 180f);
+        float yAfter = MathF.Sin(4.819f * MathF.PI / 180f);
+        var beforeResume = LowSunShadowMath.EvaluateFrame(true, true, true, 2, 0f, yBefore, 0.80f, 0.09f, 0f, 0.8f, 0.1f);
+        var afterResume = LowSunShadowMath.EvaluateFrame(true, true, true, 2, 0.12f, yAfter, 0.80f, 0.09f, 0f, 0.8f, 0.1f);
+        c.True(Math.Abs(afterResume.AppliedFloor - beforeResume.AppliedFloor) < 0.02f,
+            $"stock resume in fog at 4.819 deg does not snap AppliedFloor ({beforeResume.AppliedFloor:0.000} -> {afterResume.AppliedFloor:0.000})");
+        // Dusk decay in fog at 4.0 deg (stock decaying 0.12 -> 0 by dt/4): AppliedFloor stays constant.
+        float y4Deg = MathF.Sin(4.0f * MathF.PI / 180f);
+        float decayBase = LowSunShadowMath.EvaluateFrame(true, true, true, 2, 0.12f, y4Deg, 0.80f, 0.06f, 0f, 0.8f, 0.1f).AppliedFloor;
+        bool decayFlat = true;
+        foreach (float s in new[] { 0.10f, 0.05f, 0.011f, 0.01f, 0.005f, 0f })
+        {
+            float f = LowSunShadowMath.EvaluateFrame(true, true, true, 2, s, y4Deg, 0.80f, 0.06f, 0f, 0.8f, 0.1f).AppliedFloor;
+            if (Math.Abs(f - decayBase) > 1e-4f) decayFlat = false;
+        }
+        c.True(decayFlat, "dusk dt/4 decay from 0.12 to 0 in fog keeps AppliedFloor continuous across 0.01");
+
+        // 4b. Behavioral ambient-hold lifecycle tests (quality 1..4, abort -> Before/-0.1 restore, toggle-off).
+        var hold = new LowSunAmbientHoldState();
+        float ambientVal = 0.004f;
+        hold.Apply(ref ambientVal);
+        c.True(hold.IsActive && ambientVal == LowSunShadowMath.AmbientHoldIntensity,
+            "Apply sets AmbientManager.DropShadowIntensity to 0.02");
+        hold.OnShadowFarDone(ref ambientVal, currentShadowQuality: 1);
+        c.True(!hold.IsActive && Math.Abs(ambientVal - 0.004f) < 1e-6f,
+            "quality 1 restores exact saved ambient value at ShadowFarDone");
+        foreach (int q in new[] { 2, 3, 4 })
+        {
+            ambientVal = 0.003f;
+            hold.Apply(ref ambientVal);
+            hold.OnShadowFarDone(ref ambientVal, currentShadowQuality: q);
+            c.True(hold.IsActive && ambientVal == LowSunShadowMath.AmbientHoldIntensity,
+                $"quality {q} keeps 0.02 hold alive across ShadowFarDone for ShadowNear");
+            hold.OnShadowNearDone(ref ambientVal);
+            c.True(!hold.IsActive && Math.Abs(ambientVal - 0.003f) < 1e-6f,
+                $"quality {q} restores exact saved value at ShadowNearDone");
+        }
+        // Interrupted pass (abort during ShadowFar): next frame's Before/-0.1 Restore clears 0.02 before engine update.
+        ambientVal = 0f;
+        hold.Apply(ref ambientVal);
+        c.Eq(0.02f, ambientVal, "forced pass raises ambient to 0.02");
+        hold.Restore(ref ambientVal);
+        c.True(!hold.IsActive && ambientVal == 0f, "Before/-0.1 backstop restores exact 0f after aborted shadow pass");
+
+        // 4c. NaN / Infinity safety and 0% dial vs session-off parity.
+        foreach (float bad in new[] { float.NaN, float.PositiveInfinity, float.NegativeInfinity })
+        {
+            c.Eq(CloudLook.DefaultLowSunShadows, (CloudLook.Default with { LowSunShadows = bad }).Normalize().LowSunShadows,
+                $"CloudLook.Normalize resets non-finite LowSunShadows ({bad}) to default");
+            var badStrength = LowSunShadowMath.EvaluateFrame(true, true, true, 2, 0f, MathF.Sin(15f * MathF.PI / 180f), bad, 0.9f, 1f, 0.8f, 0.1f);
+            c.True(!badStrength.ApplyAmbientHold && badStrength.AppliedFloor == 0f,
+                $"non-finite strength ({bad}) never wakes daytime ambient hold");
+            c.Eq(0f, LowSunShadowMath.RawSolarFloor(bad, 0.80f), $"non-finite sunY ({bad}) returns 0 floor");
+        }
+        c.True(!LowSunShadowMath.IsEffectivelyEnabled(true, 0f)
+                && !LowSunShadowMath.IsEffectivelyEnabled(false, 0.80f)
+                && LowSunShadowMath.IsEffectivelyEnabled(true, 0.45f),
+            "0% dial and session off share one effective-enable predicate");
+        var zeroDial = LowSunShadowMath.EvaluateFrame(true, true, true, 2, 0f, y2Deg, 0f, 0f, 0f, 0.8f, 0.1f);
+        c.True(!zeroDial.ApplyAmbientHold && zeroDial.AppliedFloor == 0f,
+            "0% dial never applies hold or floor");
+
+        // 5. 3-state vhLowSunFloor encoding (0 = off, -1 = missing cascade proof, > 0 = live boost).
+        c.Eq(0f, LowSunShadowMath.ComputeShaderLowSunFloor(false, 0.80f, 2, 2), "off encodes 0");
+        c.Eq(0f, LowSunShadowMath.ComputeShaderLowSunFloor(true, 0f, 0, 2), "zero floor encodes 0");
+        c.Eq(-1f, LowSunShadowMath.ComputeShaderLowSunFloor(true, 0.80f, 0, 1), "SQ1 missing far encodes -1");
+        c.Eq(-1f, LowSunShadowMath.ComputeShaderLowSunFloor(true, 0.80f, 0, 2), "SQ2 missing both encodes -1");
+        c.Eq(-1f, LowSunShadowMath.ComputeShaderLowSunFloor(true, 0.80f, 1, 2), "SQ2 missing near encodes -1");
+        c.Eq(0.80f, LowSunShadowMath.ComputeShaderLowSunFloor(true, 0.80f, 1, 1), "SQ1 live encodes boost");
+        c.Eq(0.80f, LowSunShadowMath.ComputeShaderLowSunFloor(true, 0.80f, 2, 2), "SQ2 live encodes boost");
+
+        // 6. Binder ordering, separate seam-vs-map intensity, horizon mix < 1.72 deg gate, and dial/ramp defaults.
+        int lowSunBindAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhLowSunFloor\", shaderLowSunFloor);", StringComparison.Ordinal);
+        int preparedGateAt = vanillaShadowsSrc.IndexOf("if (!preparedFrameReady)", StringComparison.Ordinal);
+        int activeGateAt = vanillaShadowsSrc.IndexOf("if (!active && !ShadowSplitDebug)", StringComparison.Ordinal);
+        c.True(lowSunBindAt > 0 && preparedGateAt > lowSunBindAt && activeGateAt > preparedGateAt,
+            "vhVanillaLiveCascades and vhLowSunFloor bind before preparedFrameReady and terrain/cloud early returns");
+        c.True(vanillaShadowsSrc.Contains("SetUniform(program, \"vhSeamShadowIntensity\", EffectiveSeamShadowIntensity());", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("EffectiveMapShadowIntensity()", StringComparison.Ordinal),
+            "vhSeamShadowIntensity keeps unfloored lighting while SeamTerrainShadow uses EffectiveMapShadowIntensity");
+        c.True(patcherSrc.Contains("vhLowSunHorizon == 1 && vhHorizonShadowReady == 1 && !vhUse3dMap && vhSmallShadowShare > 0.0 && vhSunPos.y < 0.03", StringComparison.Ordinal),
+            "horizon far-channel mix is explicitly gated to lowSunOn && horizonReady && SmallShadows && !vhUse3dMap && sunY < 0.03");
+        string mainRendererSrc = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render", "LodTerrainRenderer.cs"));
+        string modSystemSrc = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "VintageHorizonsModSystem.cs"));
+        int frameWidthAt = mainRendererSrc.IndexOf("if (rapi.FrameWidth == 0)", StringComparison.Ordinal);
+        int invalidateAt = frameWidthAt > 0 ? mainRendererSrc.IndexOf("InvalidateLowSunShadowFrame();", frameWidthAt, StringComparison.Ordinal) : -1;
+        int frameIncAt = mainRendererSrc.IndexOf("frameCounter++;", StringComparison.Ordinal);
+        string waterDepthSrc = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render", "LodTerrainRenderer.WaterDepth.cs"));
+        c.True(frameWidthAt > 0 && invalidateAt > frameWidthAt && invalidateAt < frameIncAt
+                && mainRendererSrc.Contains("PrepareLowSunShadowFrame(allowAmbientHold: preparingFromBeforeStage);", StringComparison.Ordinal)
+                && waterDepthSrc.Contains("prepareStageRenderer = new BeforeStageRenderer(RunBeforePrepareStage, PrepareBeforeOrder, \"prepare\");", StringComparison.Ordinal)
+                && waterDepthSrc.Contains("preparingFromBeforeStage = true;", StringComparison.Ordinal)
+                && waterDepthSrc.Contains("finally { preparingFromBeforeStage = false; }", StringComparison.Ordinal)
+                && modSystemSrc.Contains("TryParseSetting(mode, out float dial) && float.IsFinite(dial)", StringComparison.Ordinal),
+            "zero-width early exit invalidates stamps before frameCounter++, ambient hold is allowed only inside Before (never Opaque fallback), and .dlclouds lowsun rejects NaN/Infinity");
+        c.Eq(0.05f, LowSunShadowMath.FarTerrainRampTop(false), "lowsun off preserves exact 0.05 far-terrain ramp top");
+        c.True(Math.Abs(LowSunShadowMath.FarTerrainRampTop(true) - MathF.Sin(2f * MathF.PI / 180f)) < 1e-6f,
+            "lowsun on uses sin(2 deg) far-terrain ramp top");
+        c.Eq(0.80f, CloudLook.Default.LowSunShadows, "Developer dial defaults to 0.80");
+        c.Eq(1f, (CloudLook.Default with { LowSunShadows = 2f }).Normalize().LowSunShadows, "LowSunShadows clamps high to 1");
+        c.Eq(0f, (CloudLook.Default with { LowSunShadows = -0.5f }).Normalize().LowSunShadows, "LowSunShadows clamps low to 0");
+        c.Eq(0.80f, (CloudLook.Default with { LowSunShadows = 0.2f }).WithShadowDefaults().LowSunShadows,
+            "WithShadowDefaults resets LowSunShadows");
     }
 
     static void Haze(Check c)

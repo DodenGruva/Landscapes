@@ -37,7 +37,8 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
     float LightningBolts = StormLightning.DefaultBolts, float GroundGlow = CloudLook.DefaultGroundGlow,
     float ThunderVolume = 1f, float SkyGlow = CloudLook.DefaultSkyGlow, float GroundGlowArea = CloudLook.DefaultGroundGlowArea,
     float BoltGlowArea = CloudLook.DefaultBoltGlowArea, bool Shadows = true,
-    float ShadowContrast = CloudLook.DefaultShadowContrast)
+    float ShadowContrast = CloudLook.DefaultShadowContrast,
+    float LowSunShadows = CloudLook.DefaultLowSunShadows)
 {
     /// <summary>
     /// The Shadows switch on General (0.5.3-dev.101, owner): off, terrain shadows are not drawn and no
@@ -64,6 +65,9 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
     /// <summary>Overhead sky-dome face contrast under cloud and terrain shadows (0-1, default 65%).</summary>
     internal const float DefaultShadowContrast = 0.65f;
 
+    /// <summary>Low-sun shadow intensity floor near sunrise and sunset (0-1, default 80% = 40% darkening).</summary>
+    internal const float DefaultLowSunShadows = LowSunShadowMath.DefaultStrength;
+
     /// <summary>Shadow depth 0.55 and rain tone 0.35 are the owner's own, set by hand against his reference screenshots (2026-11-17).</summary>
     internal static readonly CloudLook Default = new(0.55f, 0f, 0.35f, 1f, 1f, 0.6f, 1f, 0.6f, 3f, 1f, 1f, 1f);
 
@@ -76,7 +80,8 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
         Lightning, Math.Clamp(LightningRate, 0f, 4f), Math.Clamp(LightningBrightness, 0f, 3f),
         Math.Clamp(LightningSize, 0.25f, 3f), Math.Clamp(LightningBolts, 0f, 1f), Math.Clamp(GroundGlow, 0f, 6f),
         Math.Clamp(ThunderVolume, 0f, 2f), Math.Clamp(SkyGlow, 0f, 3f), Math.Clamp(GroundGlowArea, 0.25f, 10f),
-        Math.Clamp(BoltGlowArea, 0.25f, 10f), Shadows, Math.Clamp(ShadowContrast, 0f, 1f));
+        Math.Clamp(BoltGlowArea, 0.25f, 10f), Shadows, Math.Clamp(ShadowContrast, 0f, 1f),
+        float.IsFinite(LowSunShadows) ? Math.Clamp(LowSunShadows, 0f, 1f) : DefaultLowSunShadows);
 
     /// <summary>Developer > Clouds' dials (rain and storm clouds) back to their defaults; shadows, haze
     /// and lightning are left as they are.</summary>
@@ -94,7 +99,7 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
         {
             Shadows = Default.Shadows, ShadowDepth = Default.ShadowDepth, ShadowSeamFade = Default.ShadowSeamFade,
             TerrainShadows = Default.TerrainShadows, SmallShadows = Default.SmallShadows,
-            ShadowContrast = Default.ShadowContrast
+            ShadowContrast = Default.ShadowContrast, LowSunShadows = Default.LowSunShadows
         };
 
     /// <summary>Developer > Lightning back to its defaults, everything else left as it is.</summary>

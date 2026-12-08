@@ -1424,6 +1424,11 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             + "east/west walls, inside cloud and terrain shadows so blocks do not blend into a flat sheet. "
             + "Sunlit surfaces are untouched. 0% is off. (.dlclouds shadowcontrast)",
             100, look => look.ShadowContrast, (look, v) => look with { ShadowContrast = v }),
+        new("low-sun-shadows", "Low-sun shadows",
+            "Keeps drop shadows visible near sunrise and sunset instead of fading them out as the sun "
+            + "drops toward the horizon. 80% is the default (40% shadow darkening; noon is 50%). "
+            + "0% restores vanilla's low-sun fade. (.dlclouds lowsun)",
+            100, look => look.LowSunShadows, (look, v) => look with { LowSunShadows = v }),
     };
 
     void ComposeShadowDials(GuiComposer composer)

@@ -7621,7 +7621,11 @@ public partial class LodTerrainRenderer : IRenderer
 
         var rapi = capi.Render;
         gpuTelemetry.BeginFrame();
-        if (rapi.FrameWidth == 0) return;
+        if (rapi.FrameWidth == 0)
+        {
+            InvalidateLowSunShadowFrame();
+            return;
+        }
 
         camPos = capi.World.Player.Entity.CameraPos;
         // Once a frame, before any cached terrain draws: where the game's last cloud map lies.
@@ -7660,6 +7664,7 @@ public partial class LodTerrainRenderer : IRenderer
         }
         finally { shadowHeightsPart.Leave(); }
         frameCounter++;
+        PrepareLowSunShadowFrame(allowAmbientHold: preparingFromBeforeStage);
         ConfigureRenderPaths();
         // Before anything reads a threshold: radial demand, residency and traversal all do.
         UpdateAutoThresholds();
@@ -8246,6 +8251,7 @@ public partial class LodTerrainRenderer : IRenderer
         prog.Uniform("vhTerrainShadowStrength", terrainShadows ? TerrainShadowStrength : 0f);
         prog.Uniform("vhSeamTerrainShadow", terrainShadows
             ? SeamTerrainShadow(capi.World.Calendar.SunPositionNormalized) : 0f);
+        prog.Uniform("vhLowSunRampTop", Render.LowSunShadowMath.FarTerrainRampTop(EffectiveLowSunShadowsEnabled));
         prog.Uniform("vhShadowContrast", Math.Clamp(ShadowFaceContrast, 0f, 1f));
         if (terrainShadows)
         {

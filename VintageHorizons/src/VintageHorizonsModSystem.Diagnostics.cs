@@ -250,6 +250,7 @@ public partial class VintageHorizonsModSystem
         Entry(lines, ".dlclouds groupskip", renderer.WeatherGroupSkip.ToString().ToLowerInvariant());
         Entry(lines, ".dlclouds columns", renderer.RainColumnsEnabled);
         Entry(lines, ".dlclouds vanillashadows", renderer.VanillaTerrainShadowsEnabled);
+        Entry(lines, ".dlclouds lowsun", renderer.LowSunShadowsEnabled);
         Entry(lines, ".dlclouds shadowsplit", renderer.ShadowSplitDebug);
     }
 

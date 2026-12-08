@@ -359,6 +359,8 @@ uniform sampler2D vhShadowHeights;
 uniform float vhTerrainShadowStrength;
 // Terrain shadow strength at the vanilla seam (matches vanilla's shadow darkness and sun fade; dev.52).
 uniform float vhSeamTerrainShadow;
+// Upper sun-Y edge of the far-terrain horizon ramp (sin(2 deg) when low-sun shadows are on, 0.05 when off).
+uniform float vhLowSunRampTop = 0.05;
 // Sky-dome top-vs-side facing contrast preserved inside cloud and terrain shadows (0-1, 0 off).
 uniform float vhShadowContrast;
 uniform vec2 vhShadowWrap;

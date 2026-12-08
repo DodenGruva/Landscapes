@@ -350,6 +350,8 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "uniform int vhVanillaShadowsOn;\n"
         + "uniform int vhSteadyWeatherOn;\n"
         + "uniform int vhVanillaLiveCascades;\n"
+        + "uniform float vhLowSunFloor;\n"
+        + "uniform int vhLowSunHorizon;\n"
         + "uniform float vhSeamShadowIntensity;\n"
         + "uniform float vhCameraY;\n"
         + "uniform vec3 vhSunPos;\n"
@@ -438,7 +440,8 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "            float vhSunRise = vhSunPos.y / vhSunFlat;\n"
         + "            float vhReachSq = vhShadowReach * vhShadowReach;\n"
         + "            bool vhUse3dMap = vhLodShadowMapReady == 1 && vhSmallShadowShare > 0.0;\n"
-        + "            bool vhCheckGame = !vhUse3dMap && vhVanillaCov > 0.0 && vhVanillaCastReach > 0.0;\n"
+        + "            bool vhLowSunHorizonMix = vhLowSunHorizon == 1 && vhHorizonShadowReady == 1 && !vhUse3dMap && vhSmallShadowShare > 0.0 && vhSunPos.y < 0.03;\n"
+        + "            bool vhCheckGame = !vhUse3dMap && !vhLowSunHorizonMix && vhVanillaCov > 0.0 && vhVanillaCastReach > 0.0;\n"
         + "            float vhCastReachSq = vhVanillaCastReach * vhVanillaCastReach;\n"
         + "            float vhBoxDist = vhUse3dMap ? length(vhWorldPos.xz + vhLodShadowOffset.xz) : 0.0;\n"
         + "            float vhShadowed = 0.0;\n"
@@ -451,10 +454,15 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "                float vhHorizonFarShadow = clamp((vhHorizonRg.x - (vhYLevel + 1.0)) / 4.0, 0.0, 1.0);\n"
         + "                vhHorizonFullShadow = clamp((vhHorizonRg.y - (vhYLevel + 0.5)) / 3.0, 0.0, 1.0);\n"
         + "                if (vhUse3dMap) {\n"
+        + "                    float vhSun3dFade = smoothstep(0.03, 0.08, vhSunPos.y);\n"
         + "                    float vhNearOccluderBox = length(vhWorldPos.xz + vhSunDir * 48.0 + vhLodShadowOffset.xz);\n"
         + "                    vhHorizonBoxFade = smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, vhBoxDist);\n"
+        + "                    if (vhLowSunHorizon == 1) vhHorizonBoxFade *= vhSun3dFade;\n"
         + "                    float vhHorizonNearBlend = smoothstep(vhLodShadowFade.x, vhLodShadowFade.y, max(vhBoxDist, vhNearOccluderBox));\n"
-        + "                    vhShadowed = mix(vhHorizonFarShadow, vhHorizonFullShadow, vhHorizonNearBlend);\n"
+        + "                    float vhFullTarget = vhLowSunHorizon == 1 ? mix(1.0 - vhVanillaCov, vhHorizonNearBlend, vhSun3dFade) : vhHorizonNearBlend;\n"
+        + "                    vhShadowed = mix(vhHorizonFarShadow, vhHorizonFullShadow, vhFullTarget);\n"
+        + "                } else if (vhLowSunHorizonMix) {\n"
+        + "                    vhShadowed = mix(vhHorizonFullShadow, vhHorizonFarShadow, vhVanillaCov);\n"
         + "                } else {\n"
         + "                    vhShadowed = vhHorizonFullShadow;\n"
         + "                }\n"
@@ -489,6 +497,7 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         + "                }\n"
         + "            }\n"
         + "            float vhFineShare = vhSmallShadowShare * (1.0 - vhVanillaCov);\n"
+        + "            if (vhLowSunHorizonMix) vhFineShare *= (1.0 - smoothstep(0.015, 0.03, vhSunPos.y));\n"
         + "            float vhShadow3d = 0.0;\n"
         + "            if (vhUse3dMap && vhSmallShadowShare > vhShadowed && vhBoxDist < vhLodShadowFade.y) {\n"
         + "                vec3 vhLs = (vhLodShadowMatrix * vec4(vhWorldPos.xyz + vhLodShadowOffset, 1.0)).xyz;\n"
@@ -697,12 +706,12 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
             : "vec3(0.0, 1.0, 0.0)";
 
         const string effShadow = "(vhSteadyWeatherOn == 1 ? vhSeamShadowIntensity : shadowIntensity)";
-        const string effMapShadow = "(vhVanillaMapOk ? " + effShadow + " : 0.0)";
+        const string effMapShadow = "(vhVanillaMapOk ? max(" + effShadow + ", vhLowSunFloor) : 0.0)";
         string patchedFnBody = ReplaceOnce(fnBody, ShadowFarInitAnchor,
             "#if SHADOWQUALITY > 1\n"
-            + "\tbool vhVanillaMapOk = vhVanillaShadowsOn == 0 || vhVanillaLiveCascades >= 2;\n"
+            + "\tbool vhVanillaMapOk = (vhVanillaShadowsOn == 0 && vhLowSunFloor == 0.0) || vhVanillaLiveCascades >= 2;\n"
             + "\t#else\n"
-            + "\tbool vhVanillaMapOk = vhVanillaShadowsOn == 0 || vhVanillaLiveCascades >= 1;\n"
+            + "\tbool vhVanillaMapOk = (vhVanillaShadowsOn == 0 && vhLowSunFloor == 0.0) || vhVanillaLiveCascades >= 1;\n"
             + "\t#endif\n"
             + "\t" + ShadowFarInitAnchor)
             .Replace(ShadowFarTerm, effMapShadow + " * totalFar", StringComparison.Ordinal)

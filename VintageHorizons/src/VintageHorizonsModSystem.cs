@@ -345,6 +345,7 @@ public class VintageHorizonsConfig
     public bool TerrainShadowsOn = true;
     public float SmallTerrainShadows = Render.CloudLook.Default.SmallShadows;
     public float ShadowFaceContrast = Render.CloudLook.DefaultShadowContrast;
+    public float LowSunShadows = Render.CloudLook.DefaultLowSunShadows;
     public float HazeStrength = Render.CloudLook.Default.HazeStrength;
     public float HazeDistanceKm = Render.CloudLook.Default.HazeDistanceKm;
 
@@ -4755,7 +4756,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         config.DistantLightning, config.LightningRate, config.LightningBrightness, config.LightningSize,
         config.LightningBolts, config.LightningGroundGlow, config.ThunderVolume, config.LightningSkyGlow,
         config.LightningGroundGlowArea, config.LightningBoltGlowArea, config.TerrainShadowsOn,
-        config.ShadowFaceContrast).Normalize();
+        config.ShadowFaceContrast, config.LowSunShadows).Normalize();
 
     /// <summary>Puts a cloud look in force at once, without saving it: the dials preview with this.</summary>
     void ApplyCloudLook(CloudLook look)
@@ -4770,6 +4771,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         renderer.TerrainShadowStrength = look.TerrainShadowsInForce;
         renderer.SmallShadowShare = look.SmallShadows;
         renderer.ShadowFaceContrast = look.ShadowContrast;
+        renderer.LowSunShadowStrength = look.LowSunShadows;
         renderer.HazeStrength = look.HazeStrength;
         renderer.HazeDistanceBlocks = look.HazeDistanceKm * 1000f;
         renderer.WetGroundDarkening = look.WetGround;
@@ -4795,6 +4797,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         config.TerrainShadowsOn = look.Shadows;
         config.SmallTerrainShadows = look.SmallShadows;
         config.ShadowFaceContrast = look.ShadowContrast;
+        config.LowSunShadows = look.LowSunShadows;
         config.HazeStrength = look.HazeStrength;
         config.HazeDistanceKm = look.HazeDistanceKm;
         config.WetGround = look.WetGround;
@@ -4816,11 +4819,12 @@ public partial class VintageHorizonsModSystem : ModSystem
     static string CloudLookText(CloudLook look) => string.Format(System.Globalization.CultureInfo.InvariantCulture,
         "cloud shadow depth {0:0.00}, shadow fade at the seam {1:0.00}, rain tone {2:0.00}, rain density {3:0.00}, "
             + "storm clouds {4:0.00}, coverage {5:0.00}, thickness {6:0.00}, darkening {7:0.00}, "
-            + "terrain shadows {8:0.00}, small terrain shadows {9:0.00}, shadow face contrast {15:0.00}, haze {10:0.00} reaching two thirds at {11:0.0} km, "
+            + "terrain shadows {8:0.00}, small terrain shadows {9:0.00}, shadow face contrast {15:0.00}, low-sun shadows {16:0.00}, haze {10:0.00} reaching two thirds at {11:0.0} km, "
             + "wet ground {12:0.00}, snow on ground {13:0.00}, hail on ground {14:0.00}",
         look.ShadowDepth, look.ShadowSeamFade, look.RainTone, look.RainDensity, look.RainClouds,
         look.StormCoverage, look.StormThickness, look.StormDarkening, look.TerrainShadows, look.SmallShadows,
-        look.HazeStrength, look.HazeDistanceKm, look.WetGround, look.SnowGround, look.HailGround, look.ShadowContrast);
+        look.HazeStrength, look.HazeDistanceKm, look.WetGround, look.SnowGround, look.HailGround, look.ShadowContrast,
+        look.LowSunShadows);
 
     LodWorldGenPreferences ConfiguredWorldGenPreferences()
     {
@@ -5791,7 +5795,8 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "| stormcoverage 0-1 | stormthickness 0-1 | stormdarkening 0-1 | terrainshadows 0-1 "
                 + "(land and forests shading distant ground; 0 off) | smallshadows 0-1 (small hills and trees within level 0, "
                 + "as a share of that; 0 off) | shadowcontrast 0-1 (top-vs-side face contrast under cloud and terrain shadows; "
-                + "0 off) | vanillashadows on|off (terrain and cloud shadows inside the game's world shaders; "
+                + "0 off) | lowsun on|off|0-1 (keeps drop shadows visible near sunrise and sunset; on/off is session "
+                + "only, 0-1 saves the strength dial) | vanillashadows on|off (terrain and cloud shadows inside the game's world shaders; "
                 + "session only) | shadowsplit on|off (tints vanilla shadow map blue, distant hills red, clouds green; session "
                 + "only) | haze 0-1 (distance haze at the horizon; 0 off) "
                 + "| hazedistance 0.5-16 (kilometres past vanilla to two thirds of it) | wetground 0-1 (rain darkens "
@@ -5806,7 +5811,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 string value = args.Parsers[0].IsMissing ? "" : ((string)args[0]).ToLowerInvariant();
                 // Not installed, nothing is changed or saved: the reply says why.
                 if (value == "" || (!FarClouds.Installed && value != "climate" && value != "terrainshadows" && value != "smallshadows"
-                    && value != "shadowcontrast" && value != "vanillashadows" && value != "shadowsplit"
+                    && value != "shadowcontrast" && value != "lowsun" && value != "vanillashadows" && value != "shadowsplit"
                     && value != "haze" && value != "hazedistance"))
                     return TextCommandResult.Success("[Landscapes] " + CloudsStatus());
 
@@ -5907,6 +5912,34 @@ public partial class VintageHorizonsModSystem : ModSystem
                             + "green for cloud shadows (this session only).");
                     renderer.ShadowSplitDebug = mode == "on";
                     return TextCommandResult.Success("[Landscapes] shadow split view " + mode + " for this session.");
+                }
+
+                if (value == "lowsun")
+                {
+                    string mode = args.Parsers[1].IsMissing ? "" : ((string)args[1]).ToLowerInvariant();
+                    if (renderer == null)
+                        return TextCommandResult.Success("[Landscapes] the distant-terrain renderer did not start; the client log says why.");
+                    if (mode is "on" or "off")
+                    {
+                        renderer.LowSunShadowsEnabled = mode == "on";
+                        string lowSunReply = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                            "[Landscapes] low-sun shadows {0} for this session (strength {1:0.00}).",
+                            mode, ConfiguredCloudLook().LowSunShadows);
+                        Mod.Logger.Notification(lowSunReply);
+                        return TextCommandResult.Success(lowSunReply);
+                    }
+                    if (mode != "" && TryParseSetting(mode, out float dial) && float.IsFinite(dial))
+                    {
+                        SaveCloudLook(ConfiguredCloudLook() with { LowSunShadows = dial });
+                        string lowSunReply = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                            "[Landscapes] low-sun shadows {0}, strength {1:0.00}. Saved.",
+                            renderer.LowSunShadowsEnabled ? "on" : "off", ConfiguredCloudLook().LowSunShadows);
+                        Mod.Logger.Notification(lowSunReply);
+                        return TextCommandResult.Success(lowSunReply);
+                    }
+                    return TextCommandResult.Success(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                        "[Landscapes] low-sun shadows {0}, strength {1:0.00}. Use .dlclouds lowsun on|off (session) or .dlclouds lowsun 0-1 (saved).",
+                        renderer.LowSunShadowsEnabled ? "on" : "off", ConfiguredCloudLook().LowSunShadows));
                 }
 
                 if (value == "vanillashadows")
