@@ -122,6 +122,8 @@ public static class StaticAssetChecks
             string displayRead = member switch
             {
                 "HalfBlockLevels" or "SurfaceHalfBlocksOnly" => "HalfBlockMode(renderer)",
+                // The session override is shown through the radius in force (saved value in parentheses).
+                "SunDiscSessionRadiusDeg" => "renderer.EffectiveSunDiscRadiusDeg",
                 _ => "renderer." + member,
             };
             c.True(inventory.Contains(displayRead, StringComparison.Ordinal),

@@ -1178,6 +1178,80 @@ void main()
     return report
 
 
+# --- Python reference of HorizonSunDiscMath.cs (sun-disc penumbra), used for expected values -----------------
+def disc_area_above(u):
+    u = max(-1., min(1., u))
+    return (math.acos(u) - u * math.sqrt(max(0., 1. - u * u))) / math.pi
+
+
+def disc_shadow_from_rise(rise, alpha, radius):
+    theta = math.atan(rise)
+    a_flat = disc_area_above(-alpha / radius)
+    if a_flat <= 1e-4:
+        return 1. if theta > 1e-5 else 0.
+    return max(0., min(1., (a_flat - disc_area_above((theta - alpha) / radius)) / a_flat))
+
+
+def blocker_rise(c, s, y):
+    if y >= c[0]: return s[0]
+    if y >= c[1]: return s[0] + (s[1] - s[0]) * ((c[0] - y) / max(c[0] - c[1], 1e-4))
+    if y >= c[2]: return s[1] + (s[2] - s[1]) * ((c[1] - y) / max(c[1] - c[2], 1e-4))
+    if y >= c[3]: return s[2] + (s[3] - s[2]) * ((c[2] - y) / max(c[2] - c[3], 1e-4))
+    return s[3]
+
+
+def sample_horizon(c, s, y, bias, ramp, alpha, radius):
+    """alpha/radius in radians; radius <= 0 is the dev.56 point sun."""
+    if not radius > 0.:
+        return max(0., min(1., (c[0] - (y + bias)) / ramp))
+    yc = y + bias
+    return 0.5 * (disc_shadow_from_rise(blocker_rise(c, s, yc + 0.25 * ramp), alpha, radius)
+                  + disc_shadow_from_rise(blocker_rise(c, s, yc + 0.75 * ramp), alpha, radius))
+
+
+def coarse_disc_shadow(land, ray_base, along, alpha, radius):
+    return 0.5 * (disc_shadow_from_rise((land - (ray_base + 1.5)) / along, alpha, radius)
+                  + disc_shadow_from_rise((land - (ray_base + 4.5)) / along, alpha, radius))
+
+
+def baked_slopes(alpha_deg, radius_deg, pad=0.55):
+    hi = min(alpha_deg + radius_deg + pad, 89.)
+    lo = max(0., alpha_deg - radius_deg - pad)
+    hi = max(hi, 2. * pad)
+    lo = min(lo, hi - 2. * pad)
+    step = (hi - lo) / 3.
+    return tuple(math.tan(math.radians(a)) for a in (lo, lo + step, lo + 2. * step, hi))
+
+
+def ridge_ceilings(slopes, top, distance):
+    """Ceilings C(s) = max(0, top - s * distance) of one ridge `distance` blocks sunward."""
+    return tuple(max(0., top - s * distance) for s in slopes)
+
+
+def horizon_texture(far, full, size=2):
+    """vhHorizonShadowMap as a 2-layer RGBA16 array. far/full: 4 ceilings in blocks (one texel repeated) or,
+    for a size x size grid, a ready-made flat float list (4 floats per texel, already /4096)."""
+    def layer(c):
+        return list(c) if len(c) == size * size * 4 else [v / 4096. for v in c] * (size * size)
+    return ('vhHorizonShadowMap', size, size, layer(far) + layer(full), 2, 0x805B)
+
+
+def horizon_unready():
+    """What the game binds when the map is not ready: a zeroed 1x1x2 array, never a 2D texture."""
+    return ('vhHorizonShadowMap', 1, 1, [0.] * 8, 2, 0x805B)
+
+
+def point_sun(gl, program, rise=0.01):
+    """dev.56 behaviour: radius 0 (point sun) with every knot at one slope."""
+    gl.uniform(program, 'vhSunDiscParams', (0., 0.))
+    gl.uniform(program, 'vhHorizonSlopes', (rise, rise, rise, rise))
+
+
+def sun_disc_helpers(includes):
+    text = (includes / 'lodfragmentinputs.fsh').read_text()
+    return text[text.index('float vhDiscAreaAbove'):text.index('uniform float blockTextureStrength')]
+
+
 def uniform_name(line):
     """The declared name of a `uniform TYPE NAME;` line, also when it carries a default (`= value;`)."""
     return line.split(';')[0].split('=')[0].split()[-1]
@@ -1259,9 +1333,10 @@ def overlapping_shadow_checks(gl, shaders, vertex):
     ray = (includes / 'lodcloudshadow.fsh').read_text()
     finish = (includes / 'lodsurfacefinish.fsh').read_text()
     shade_body = finish[finish.index('    float vhCloudBright'):finish.index('    vec4 terraColor')]
-    used = set(re.findall(r'\bvh\w+\b', shade_body))
+    used = set(re.findall(r'\bvh\w+\b', shade_body)) | {'vhHorizonSlopes', 'vhSunDiscParams'}
     uniforms = [line for line in (includes / 'lodfragmentinputs.fsh').read_text().splitlines()
                 if line.startswith('uniform ') and uniform_name(line) in used]
+    uniforms.append(sun_disc_helpers(includes))
     program = gl.program(vertex, '\n'.join(['#version 330 core', ray, *uniforms, '''
 uniform float facingShade;
 uniform vec3 testWorldPos;
@@ -1289,6 +1364,7 @@ void main()
     for name, value in {'vhCloudShadowEnabled': 1, 'vhCloudShadowBoundsReady': 1, 'vhCloudWidth': 20,
                         'vhLodShadowMapReady': 0, 'vhHorizonShadowReady': 0}.items():
         gl.uniform(program, name, value, integer=True)
+    point_sun(gl, program)
 
     report = {}
     for name, density, coarse, fine, facing in (
@@ -1304,7 +1380,7 @@ void main()
             ('vhCloudShadowBounds', 1, 1, [0., 1., 0., 0.]),
             ('vhShadowHeights', 1, 1, [coarse / 4096., 0., 0., 0.], None, 0x822A),
             ('vhFineShadowHeights', 1, 1, [fine / 4096., 0., 0., 0.], None, 0x822A),
-            ('vhHorizonShadowMap', 2, 2, [0., 0., 0., 0.] * 4),
+            horizon_texture((0.,) * 4, (0.,) * 4),
             ('vhLodShadowMap', 2, 2, [1.0] * 4, None, 0x81A6),
         ])[2][0]
         blocked = 1. - math.exp(-density / 0.8)
@@ -1345,7 +1421,7 @@ void main()
             ('vhCloudShadowBounds', 1, 1, [0., 1., 0., 0.]),
             ('vhShadowHeights', 1, 1, [0., 0., 0., 0.], None, 0x822A),
             ('vhFineShadowHeights', 1, 1, [0., 0., 0., 0.], None, 0x822A),
-            ('vhHorizonShadowMap', 2, 2, [r_ceil / 4096., g_ceil / 4096., 0., 0.] * 4),
+            horizon_texture((r_ceil, 0., 0., 0.), (g_ceil, 0., 0., 0.)),
             ('vhLodShadowMap', 2, 2, [lod_depth] * 4, None, 0x81A6),
         ])[2][0]
         expected = 1.0 - 0.60 * expected_shadowed
@@ -1353,6 +1429,13 @@ void main()
         report[name] = shade
 
     # 0.5.4-dev.19: Real lodhorizonshadow.fsh bake verification (unbiased G, bit-identical R +4/384 cutoff, G >= R).
+    def run_bake(prog, hf):
+        # MRT: layer 0 (far) and layer 1 (full) as two RGBA16 attachments, returned as (far, full) float lists.
+        _, _, layers = gl.render_target(prog, 1024, 1024, [
+            ('vhHeightField', 1024, 1024, hf, None, 0x822A),
+        ], outputs=2, output_format=0x805B)
+        return layers[0], layers[1]
+
     bake_prog = gl.program((shaders / 'lodhorizonshadow.vsh').read_text(),
                            (shaders / 'lodhorizonshadow.fsh').read_text())
     gl.fn('UseProgram', None, C.c_uint)(bake_prog)
@@ -1362,15 +1445,13 @@ void main()
     hf_data = [100.0 / 4096.0, 0.0, 0.0, 0.0] * (1024 * 1024)
     hf_data[(512 * 1024 + 512) * 4] = 400.0 / 4096.0
     hf_data[(512 * 1024 + 614) * 4] = 400.0 / 4096.0
-    for k, v in {'vhSunDir': (1.0, 0.0), 'vhSunRise': 0.47, 'vhWrapUv': (0.5, 0.5),
+    for k, v in {'vhSunDir': (1.0, 0.0), 'vhHorizonSlopes': (0.47,) * 4, 'vhWrapUv': (0.5, 0.5),
                  'vhSpanBlocks': 8192.0, 'vhReachBlocks': 3568.0}.items():
         gl.uniform(bake_prog, k, v)
-    _, _, baked = gl.render_target(bake_prog, 1024, 1024, [
-        ('vhHeightField', 1024, 1024, hf_data, None, 0x822A),
-    ], output_format=0x822C)
+    baked = run_bake(bake_prog, hf_data)
     def baked_rg(cx, cz):
         off = (cz * 1024 + cx) * 4
-        return baked[off] * 4096.0, baked[off + 1] * 4096.0
+        return baked[0][off] * 4096.0, baked[1][off] * 4096.0
     # 1 cell (t=8) west of spire at (512,512) -> cell (511,512): G = 400 - 0.47*8 = 396.24 (unbiased!), R comes from flat plain/far spire.
     r_crest, g_crest = baked_rg(511, 512)
     assert abs(g_crest - (400.0 - 0.47 * 8.0)) < 0.2, ('bake_crest_G', g_crest)
@@ -1378,26 +1459,118 @@ void main()
     # Zero-floor plain with ONLY the t=816 spire: climbFull=383.52<=384 gives G=16.48, climbFar=385.4>384 gives R=0!
     hf_far = [0.0] * (1024 * 1024 * 4)
     hf_far[(512 * 1024 + 614) * 4] = 400.0 / 4096.0
-    _, _, baked_far = gl.render_target(bake_prog, 1024, 1024, [
-        ('vhHeightField', 1024, 1024, hf_far, None, 0x822A),
-    ], output_format=0x822C)
+    baked_far = run_bake(bake_prog, hf_far)
     off_512 = (512 * 1024 + 512) * 4
-    r_cut, g_cut = baked_far[off_512] * 4096.0, baked_far[off_512 + 1] * 4096.0
+    r_cut, g_cut = baked_far[0][off_512] * 4096.0, baked_far[1][off_512] * 4096.0
     assert r_cut < 0.05, ('bake_R_cutoff_384_preserved', r_cut)
     assert abs(g_cut - (400.0 - 0.47 * 816.0)) < 0.25, ('bake_G_816_kept', g_cut)
     assert g_cut >= r_cut, ('bake_G_ge_R_cutoff', r_cut, g_cut)
     # Flat plain (h=100 everywhere) + 0.5-block slab step at (513,512) (h=100.5) at low sun (rise=0.01): G <= 100.5 - 0.08 = 100.42 < 100.5 -> zero FP!
     hf_slab = [100.0 / 4096.0, 0.0, 0.0, 0.0] * (1024 * 1024)
     hf_slab[(512 * 1024 + 513) * 4] = 100.5 / 4096.0
-    gl.uniform(bake_prog, 'vhSunRise', 0.01)
-    _, _, baked_slab = gl.render_target(bake_prog, 1024, 1024, [
-        ('vhHeightField', 1024, 1024, hf_slab, None, 0x822A),
-    ], output_format=0x822C)
-    g_slab = baked_slab[off_512 + 1] * 4096.0
+    gl.uniform(bake_prog, 'vhHorizonSlopes', (0.01,) * 4)
+    baked_slab = run_bake(bake_prog, hf_slab)
+    g_slab = baked_slab[1][off_512] * 4096.0
     assert g_slab < 100.5, ('bake_slab_no_self_shadow', g_slab)
     report['bake_crest_G'] = g_crest
     report['bake_R_cutoff'] = r_cut
     report['bake_G_cutoff'] = g_cut
+
+    # 0.5.4-dev.57 MRT bake: the real lodhorizonshadow.fsh into two RGBA16 attachments (layer 0 far, layer 1 full).
+    # A CPU emulation of the shader (and, for the point sun, of the dev.56 single-slope bake) is the reference.
+    def hf_height(x, z):
+        v = (140. + 90. * math.sin(x * 0.021) * math.cos(z * 0.017) + 60. * math.sin(x * 0.05 + z * 0.03)
+             + 40. * math.sin(z * 0.11))
+        if (x * 7 + z * 13) % 97 == 0:
+            v += 220.  # isolated spires
+        return max(0., v)
+
+    def q16(v):
+        return round(v / 4096. * 65535.) / 65535. * 4096.
+
+    hf_mrt = [q16(hf_height(x, z)) for z in range(1024) for x in range(1024)]
+    hf_mrt_data = [v for height in hf_mrt for v in (height / 4096., 0., 0., 0.)]
+
+    def emulate_bake(cx, cz, slopes):
+        """The shader's loop in double precision. Returns (far, full) lists of 4 ceilings in blocks."""
+        rel = ((cx + 0.5) / 1024. - 0.5) * 8192., ((cz + 0.5) / 1024. - 0.5) * 8192.
+        if max(abs(rel[0]), abs(rel[1])) > 3568.:
+            return [0.] * 4, [0.] * 4
+        far, full, t = [0.] * 4, [0.] * 4, 8.
+        for _ in range(230):
+            if slopes[0] * t > 384.:
+                break
+            if max(abs(rel[0] + t), abs(rel[1])) > 3568.:
+                break
+            hv = hf_mrt[cz * 1024 + ((cx + int(t) // 8) & 1023)]
+            for k, s in enumerate(slopes):
+                if s * t <= 384.:
+                    full[k] = max(full[k], hv - s * t)
+                if t >= 48. and s * (t + 4.) <= 384.:
+                    far[k] = max(far[k], hv - s * (t + 4.))
+            t += 8. if t < 1024. else 16.
+            if t > 2560.:
+                break
+        for c in (far, full):
+            for k in (1, 2, 3):
+                c[k] = min(c[k], c[k - 1])
+        full = [max(a, b) for a, b in zip(full, far)]
+        return far, full
+
+    def emulate_old_bake(cx, cz, rise):
+        """dev.56's single-slope bake: R = far, G = full."""
+        rel = ((cx + 0.5) / 1024. - 0.5) * 8192., ((cz + 0.5) / 1024. - 0.5) * 8192.
+        if max(abs(rel[0]), abs(rel[1])) > 3568.:
+            return 0., 0.
+        far = full = 0.
+        t = 8.
+        for _ in range(230):
+            if rise * t > 384.:
+                break
+            if max(abs(rel[0] + t), abs(rel[1])) > 3568.:
+                break
+            hv = hf_mrt[cz * 1024 + ((cx + int(t) // 8) & 1023)]
+            full = max(full, hv - rise * t)
+            if t >= 48. and rise * (t + 4.) <= 384.:
+                far = max(far, hv - rise * (t + 4.))
+            t += 8. if t < 1024. else 16.
+            if t > 2560.:
+                break
+        return far, full
+
+    probes = [(512, 512), (511, 512), (300, 700), (700, 300), (100, 100), (900, 900), (640, 180), (200, 620),
+              (40, 500), (1000, 20), (97, 5), (850, 400)]
+    gl.fn('UseProgram', None, C.c_uint)(bake_prog)
+    gl.uniform(bake_prog, 'vhSunDir', (1.0, 0.0))
+    mrt = {}
+    for label, slopes in (('point', (0.47,) * 4), ('point_low', (0.02,) * 4),
+                          ('disc_2deg', baked_slopes(2.0, 2.2)),
+                          ('disc_30deg', baked_slopes(30.0, 2.2))):
+        gl.uniform(bake_prog, 'vhHorizonSlopes', tuple(slopes))
+        far, full = run_bake(bake_prog, hf_mrt_data)
+        # Invariants over every texel: full >= far per knot, and x >= y >= z >= w within each layer.
+        bad = 0
+        for k in range(4):
+            bad += sum(1 for a, b in zip(far[k::4], full[k::4]) if b < a - 1e-6)
+        for layer in (far, full):
+            for k in range(3):
+                bad += sum(1 for a, b in zip(layer[k::4], layer[k + 1::4]) if b > a + 1e-6)
+        assert bad == 0, ('bake_mrt_invariants', label, bad)
+        worst = 0.
+        for cx, cz in probes:
+            off = (cz * 1024 + cx) * 4
+            e_far, e_full = emulate_bake(cx, cz, slopes)
+            for k in range(4):
+                worst = max(worst, abs(far[off + k] * 4096. - e_far[k]), abs(full[off + k] * 4096. - e_full[k]))
+            if label.startswith('point'):
+                o_far, o_full = emulate_old_bake(cx, cz, slopes[0])
+                assert abs(far[off] * 4096. - o_far) < 0.2 and abs(full[off] * 4096. - o_full) < 0.2, (
+                    'bake_mrt_point_matches_dev56', label, cx, cz, far[off] * 4096., o_far, full[off] * 4096., o_full)
+                assert all(abs(far[off + k] - far[off]) < 1e-9 and abs(full[off + k] - full[off]) < 1e-9
+                           for k in (1, 2, 3)), ('bake_mrt_point_knots_equal', label, cx, cz)
+        assert worst < 0.2, ('bake_mrt_matches_cpu', label, worst)
+        mrt[label] = worst
+    report['bake_mrt_worst_error_blocks'] = mrt
 
     # 0.5.4-dev.19: Packed, VH_PURE_SOLID, and Expanded wall self-shadow checks across all 4 readiness combos,
     # snapped vhLodShadowOffset, 440m no-dip, fractional share, dawn, grazing wall, roofs/undersides/foliage/water.
@@ -1435,7 +1608,7 @@ void main()
     def eval_wall(prog, world_pos=(-520., 0., 0.), offset=(0., 0., 0.), normal=(-1., 0., 0.),
                   sun=(0.6, 0.8, 0.0), y_level=100.0, face_axis=2, band=0, share=1.0,
                   map3d=1, horizon=1, r_ceil=0., g_ceil=0., coarse_h=0., lod_depth=0.9,
-                  baked_horizon=None, shadow_wrap=(4096., 4096.),
+                  baked_horizon=None, disc=None, shadow_wrap=(4096., 4096.),
                   shadow_sun=(0., 0., 0.), far_fade=-1.0, fine_h=0.):
         gl.fn('UseProgram', None, C.c_uint)(prog)
         for k, v in {'testWorldPos': world_pos, 'testNormal': normal, 'testSunPos': sun, 'testYLevel': y_level,
@@ -1451,8 +1624,18 @@ void main()
                      'vhLodShadowMapReady': map3d, 'vhHorizonShadowReady': horizon,
                      'testFaceAxis': face_axis, 'testBand': band}.items():
             gl.uniform(prog, k, v, integer=True)
-        hor_tex = (('vhHorizonShadowMap', 1024, 1024, baked_horizon, None, 0x822C) if baked_horizon is not None
-                   else ('vhHorizonShadowMap', 2, 2, [r_ceil / 4096., g_ceil / 4096., 0., 0.] * 4, None, 0x822C))
+        if disc is None:
+            point_sun(gl, prog)
+        else:
+            gl.uniform(prog, 'vhSunDiscParams', (disc[0], disc[1]))
+            gl.uniform(prog, 'vhHorizonSlopes', disc[2])
+        if not horizon:
+            hor_tex = horizon_unready()
+        elif baked_horizon is not None:
+            hor_tex = horizon_texture(baked_horizon[0], baked_horizon[1], 1024)
+        else:
+            hor_tex = horizon_texture(r_ceil if isinstance(r_ceil, tuple) else (r_ceil, 0., 0., 0.),
+                                      g_ceil if isinstance(g_ceil, tuple) else (g_ceil, 0., 0., 0.))
         return gl.render_target(prog, 1, 1, [
             ('vhCloudMap', 20, 20, [0., 0., 0., 1.] * 400),
             ('vhCloudShadowBounds', 1, 1, [0., 1., 0., 0.]),
@@ -1532,6 +1715,38 @@ void main()
                 eval_wall(prog_packed, world_pos=(-520., 0., 0.), sun=low_sun(2.0), map3d=0, horizon=1, g_ceil=300.,
                           shadow_sun=low_sun(2.0), far_fade=1.0), 1.0)
 
+    # 0.5.4-dev.57 cached-terrain copy of the sun-disc math (lodsurfacefinish.fsh + lodfragmentinputs.fsh helpers):
+    # horizon-only path (no 3D map) at -520, yLevel 100, full fade; same ridge scenarios as the vanilla patch.
+    disc_r = math.radians(2.2)
+    for label, alpha, ridge in (('top_rim', -0.2, 2.0), ('centre', 2.0, 2.0), ('bottom_rim', 4.2, 2.0),
+                                ('low_sun_peek', -0.2, 0.8)):
+        knots = baked_slopes(alpha, 2.2)
+        ridge_c = ridge_ceilings(knots, 100.5 + 500. * math.tan(math.radians(ridge)), 500.)
+        far_c = ridge_ceilings(knots, 100.5 + 500. * math.tan(math.radians(ridge)), 504.)
+        expected = sample_horizon(ridge_c, knots, 100., 0.5, 3.0, math.radians(alpha), disc_r)
+        sun = low_sun(2.0)
+        disc = (math.radians(alpha), disc_r, knots)
+        assert_wall('disc_' + label, eval_wall(prog_packed, world_pos=(-520., 0., 0.), sun=sun, map3d=0, horizon=1,
+                    r_ceil=far_c, g_ceil=ridge_c, shadow_sun=sun, far_fade=1.0, disc=disc), expected)
+        assert_wall('disc_layer0_only_' + label, eval_wall(
+            prog_packed, world_pos=(-520., 0., 0.), sun=sun, map3d=0, horizon=1, r_ceil=ridge_c,
+            g_ceil=(0., 0., 0., 0.), shadow_sun=sun, far_fade=1.0, disc=disc), 0.0)
+        assert_wall('disc_not_ready_' + label, eval_wall(
+            prog_packed, world_pos=(-520., 0., 0.), sun=sun, map3d=0, horizon=0, r_ceil=far_c, g_ceil=ridge_c,
+            shadow_sun=sun, far_fade=1.0, disc=disc), 0.0)
+    assert_wall('disc_flat_ground', eval_wall(
+        prog_packed, world_pos=(-520., 0., 0.), sun=low_sun(2.0), map3d=0, horizon=1, r_ceil=(0.,) * 4,
+        g_ceil=(0.,) * 4, shadow_sun=low_sun(2.0), far_fade=1.0,
+        disc=(math.radians(2.0), disc_r, baked_slopes(2.0, 2.2))), 0.0)
+    for alpha in (1.0, 3.0):  # flat ground at low sun: quantized ceiling == receiver height (yLevel 100)
+        knots = baked_slopes(alpha, 2.2)
+        q = round(100. / 4096. * 65535.) / 65535. * 4096.
+        for label, flat_c in (('eq', (q,) * 4), ('plain', tuple(q - k * 8. for k in knots))):
+            assert_wall(f'disc_flat_low_sun_{alpha:g}_{label}', eval_wall(
+                prog_packed, world_pos=(-520., 0., 0.), sun=low_sun(2.0), map3d=0, horizon=1, r_ceil=flat_c,
+                g_ceil=flat_c, shadow_sun=low_sun(2.0), far_fade=1.0,
+                disc=(math.radians(alpha), disc_r, knots)), 0.0)
+
     # 1.72 deg (sun.y 0.03) handoff to the 3D map near the camera (-200, inside the lit 3D box, R = 0):
     # below it the horizon G ceiling plus fading fine shadows, above it the 3D map at smoothstep(0.03, 0.08).
     below, above = (math.sqrt(1.0 - 0.0299 ** 2), 0.0299, 0.0), (math.sqrt(1.0 - 0.0301 ** 2), 0.0301, 0.0)
@@ -1595,10 +1810,8 @@ void main()
     hf_ridge[(512 * 1024 + 550) * 4] = 104.0 / 4096.0
     gl.fn('UseProgram', None, C.c_uint)(bake_prog)
     gl.uniform(bake_prog, 'vhSunDir', (1.0, 0.0))
-    gl.uniform(bake_prog, 'vhSunRise', 0.75)
-    _, _, baked_ridge = gl.render_target(bake_prog, 1024, 1024, [
-        ('vhHeightField', 1024, 1024, hf_ridge, None, 0x822A),
-    ], output_format=0x822C)
+    gl.uniform(bake_prog, 'vhHorizonSlopes', (0.75,) * 4)
+    baked_ridge = run_bake(bake_prog, hf_ridge)
     ridge_sun = (0.8, 0.6, 0.0)
     for label, wx, depth in (('350', -350., 0.2), ('440', -440., 0.2), ('520', -520., 0.9)):
         # Upper-slope horizontal tread at cell center 8 blocks downwind of summit (y=188, baked G=194 -> full 1.0 shadow across fade).

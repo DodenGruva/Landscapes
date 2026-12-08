@@ -249,9 +249,11 @@ public partial class VintageHorizonsModSystem
         Entry(lines, ".dlclouds volume", renderer.OrderedWeatherEnabled);
         Entry(lines, ".dlclouds groupskip", renderer.WeatherGroupSkip.ToString().ToLowerInvariant());
         Entry(lines, ".dlclouds columns", renderer.RainColumnsEnabled);
-        Entry(lines, ".dlclouds vanillashadows", renderer.VanillaTerrainShadowsEnabled);
-        Entry(lines, ".dlclouds lowsun", renderer.LowSunShadowsEnabled);
-        Entry(lines, ".dlclouds shadowsplit", renderer.ShadowSplitDebug);
+        Entry(lines, ".dlshadows vanilla", renderer.VanillaTerrainShadowsEnabled);
+        Entry(lines, ".dlshadows lowsun", renderer.LowSunShadowsEnabled);
+        Entry(lines, ".dlshadows sundisc", string.Format(System.Globalization.CultureInfo.InvariantCulture,
+            "{0:0.0#} deg (saved {1:0.0#} deg)", renderer.EffectiveSunDiscRadiusDeg, renderer.SunDiscSoftnessDeg));
+        Entry(lines, ".dlshadows split", renderer.ShadowSplitDebug);
     }
 
     void AddGpuConfiguration(List<string> lines)

@@ -607,7 +607,7 @@ public partial class LodTerrainRenderer
         AssignSamplerUnit(program, "vhCloudShadowBounds");
         AssignSamplerUnit(program, "vhCloudShadowProjection");
         AssignSamplerUnit(program, "vhLodShadowMap");
-        AssignSamplerUnit(program, "vhHorizonShadowMap");
+        AssignHorizonSamplerUnit(program);
 
         // Bind shadows first (may return early at night or when shadows are off), then bind
         // distant lightning's ground glow LAST so bolt shadows can never be overwritten by a
@@ -725,6 +725,9 @@ public partial class LodTerrainRenderer
         SetUniform(program, "vhFineShadowReach", fine.ReachBlocks);
         SetUniform(program, "vhLodShadowMapReady", map3d ? 1 : 0);
         SetUniform(program, "vhHorizonShadowReady", horizon ? 1 : 0);
+        HorizonSunDiscUniforms(out float discAlpha, out float discRadius, out System.Numerics.Vector4 discSlopes);
+        SetUniform(program, "vhSunDiscParams", discAlpha, discRadius);
+        SetUniform(program, "vhHorizonSlopes", discSlopes.X, discSlopes.Y, discSlopes.Z, discSlopes.W);
         if (map3d)
         {
             SetUniformMatrix(program, "vhLodShadowMatrix", lodShadowSampleMatrix);
@@ -760,7 +763,8 @@ public partial class LodTerrainRenderer
             BindSampler2D(program, "vhCloudShadowProjection", cloudFade ? cloudShadowProjectionTexture : fallbackTex);
             int depthTex = SafeLodShadowDepthTextureId();
             if (depthTex != 0) BindSampler2D(program, "vhLodShadowMap", depthTex);
-            BindSampler2D(program, "vhHorizonShadowMap", horizon ? horizonShadowTexture : fallbackTex);
+            // A sampler2DArray since 0.5.4-dev.57: never a 2D texture, even as the not-ready fallback.
+            BindHorizonSamplerArray(program, horizon);
         }
         finally
         {
@@ -771,6 +775,27 @@ public partial class LodTerrainRenderer
         SetUniform(program, "vhSteadyWeatherOn", steadyWeatherActive ? 1 : 0);
         SetUniform(program, "vhVanillaShadowsOn", 1);
         vanillaShadowOffReason = null;
+    }
+
+    /// <summary>
+    /// Points the hidden <c>sampler2DArray vhHorizonShadowMap</c> at its reserved unit (15) by location; the engine's
+    /// scanner never lists it, so <see cref="AssignSamplerUnit"/> cannot.
+    /// </summary>
+    bool AssignHorizonSamplerUnit(ShaderProgramBase program, out int unit)
+    {
+        if (!program.textureLocations.TryGetValue("vhHorizonShadowMap", out unit)) return false;
+        int loc = HorizonArraySamplerLocation(program);
+        if (loc < 0) return false;
+        GL.Uniform1(loc, unit);
+        return true;
+    }
+
+    void AssignHorizonSamplerUnit(ShaderProgramBase program) => AssignHorizonSamplerUnit(program, out _);
+
+    void BindHorizonSamplerArray(ShaderProgramBase program, bool ready)
+    {
+        if (AssignHorizonSamplerUnit(program, out int unit))
+            BindHorizonShadowArray(unit, ready);
     }
 
     static void AssignSamplerUnit(ShaderProgramBase program, string name)

@@ -25,10 +25,13 @@ LOD_DEPTH_SPAN = f"{2.0 * float(depth_half_match.group(1)):.1f}"
 
 
 def extract_cs_string(name):
-    m = re.search(rf'const string {name} =\s*((?:"(?:[^"\\]|\\.)*"(?:\s*\+\s*)?)+);', patcher_cs, re.S)
+    """A const string made of string literals and other const strings joined by '+'."""
+    m = re.search(rf'const string {name} =\s*((?:(?:"(?:[^"\\]|\\.)*"|[A-Za-z_]\w*)\s*\+?\s*)+);', patcher_cs, re.S)
     assert m, f"could not extract {name} from VanillaShadowShaderPatcher.cs"
-    parts = re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1))
-    return "".join(bytes(p, "utf-8").decode("unicode_escape") for p in parts)
+    out = []
+    for lit, ident in re.findall(r'"((?:[^"\\]|\\.)*)"|([A-Za-z_]\w*)', m.group(1)):
+        out.append(extract_cs_string(ident) if ident else bytes(lit, "utf-8").decode("unicode_escape"))
+    return "".join(out)
 
 
 VERTEX_DECLS = extract_cs_string("VertexDecls")
@@ -262,6 +265,20 @@ void main() {
     )
     prog = gl.program(harness_vert, harness_frag)
 
+    def ceil4(c):
+        return c if isinstance(c, tuple) else (c, 0., 0., 0.)
+
+    def set_sun_disc(program, disc):
+        """disc None: dev.56 point sun. Else (apparent angle rad, radius rad, 4 knot slopes)."""
+        if disc is None:
+            h.point_sun(gl, program)
+        else:
+            gl.uniform(program, "vhSunDiscParams", (disc[0], disc[1]))
+            gl.uniform(program, "vhHorizonSlopes", tuple(disc[2]))
+
+    def horizon_tex(ready, far, full):
+        return h.horizon_texture(ceil4(far), ceil4(full)) if ready else h.horizon_unready()
+
     def shadow_box(half_width):
         scale = 0.5 / half_width
         return [scale, 0., 0., 0., 0., 0., 0., 0., 0., scale, 0., 0., 0.5, 0.5, 0.5, 1.]
@@ -292,6 +309,7 @@ void main() {
         steady_weather=0,
         contrast=0.0,
         normal=(0., 1., 0.),
+        disc=None,
     ):
         if horizon_full_ceil is None:
             horizon_full_ceil = horizon_ceil
@@ -303,6 +321,7 @@ void main() {
             else [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 2.0, 2.0, 0.5, 1.]
         )
         gl.fn("UseProgram", None, C.c_uint)(prog)
+        set_sun_disc(prog, disc)
         for k, v in {
             "testWorldPos": world_pos,
             "testSkyLight": sky,
@@ -351,7 +370,7 @@ void main() {
             ("vhFineShadowHeights", 64, 1, [fine / 4096.] * 256 if fine else data),
             ("vhCloudShadowBounds", 1, 1, [-1.25, 11., 0., 0.]),
             ("vhCloudShadowProjection", 2, 2, [cloud or 0., 0., 0., 0.] * 4),
-            ("vhHorizonShadowMap", 2, 2, [horizon_ceil / 4096., horizon_full_ceil / 4096., 0., 0.] * 4),
+            horizon_tex(horizon_ready, horizon_ceil, horizon_full_ceil),
             ("vhLodShadowMap", 2, 2, [1.0 if lod_depth is None else lod_depth] * 4, None, 0x81A6),
         ])[2]
         return out[0]
@@ -384,6 +403,134 @@ void main() {
     check("dual-ch horizon G ramp (+0.5/3.0) unsaturated midpoint", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=80., horizon_full_ceil=92.0, lod_depth=0.9, world_pos=(520., -10., 0.)), 0.75)
     check("dual-ch horizon G ramp (+0.5/3.0) zero at +0.5 threshold", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=80., horizon_full_ceil=90.5, lod_depth=0.9, world_pos=(520., -10., 0.)), 1.0)
     check("dual-ch horizon without 3D map uses G", eval_shadow(small=0.0, map3d=0, vanilla_cov=0.0, wall=90., horizon_ready=1, horizon_ceil=80., horizon_full_ceil=140., world_pos=(100., -10., 0.)), 0.5)
+    # 0.5.4-dev.57 sun-disc penumbra (r = 2.2 deg). Expected values come from a Python reference of
+    # HorizonSunDiscMath (rain-curtain-check.py); direct shadow 0.5 -> output = 1 - 0.5 * shadowed.
+    DISC_R = math.radians(2.2)
+
+    def disc_horizon(alpha_deg, ridge_deg, distance=500.0, y_level=90.0, flat=False, label=None):
+        knots = h.baked_slopes(alpha_deg, 2.2)
+        top = y_level + 0.5 + distance * math.tan(math.radians(ridge_deg))
+        full = (0., 0., 0., 0.) if flat else h.ridge_ceilings(knots, top, distance)
+        far = h.ridge_ceilings(knots, top, distance + 4.0) if not flat else full
+        # layer 0 (far) deliberately lower than layer 1 so a wrong layer read is visible.
+        disc = (math.radians(alpha_deg), DISC_R, knots)
+        got = eval_shadow(small=0.0, map3d=0, vanilla_cov=0.0, wall=90., horizon_ready=1,
+                          horizon_ceil=far, horizon_full_ceil=full, world_pos=(100., -10., 0.), disc=disc)
+        shadowed = h.sample_horizon(full, knots, y_level, 0.5, 3.0, math.radians(alpha_deg), DISC_R)
+        return got, 1.0 - 0.5 * shadowed, shadowed
+
+    disc_report = {}
+    for label, alpha, ridge, lo_s, hi_s in (
+        ("disc ridge top rim (alpha -0.2, ridge 2.0)", -0.2, 2.0, 0.9, 1.0),
+        ("disc ridge centre (alpha 2.0, ridge 2.0)", 2.0, 2.0, 0.4, 0.6),
+        ("disc ridge bottom rim clear (alpha 4.2, ridge 2.0)", 4.2, 2.0, 0.0, 0.02),
+        ("disc low-sun ridge peek (alpha -0.2, ridge 0.8)", -0.2, 0.8, 0.2, 0.8),
+    ):
+        got, expected, shadowed = disc_horizon(alpha, ridge)
+        assert lo_s <= shadowed <= hi_s, f"{label}: reference shadow {shadowed:.3f} outside [{lo_s}, {hi_s}]"
+        check(label, got, expected)
+    for alpha in (-0.2, 1.0, 2.0, 4.2, 20.0):
+        got, expected, shadowed = disc_horizon(alpha, 0.0, flat=True)
+        assert shadowed == 0.0, (alpha, shadowed)
+        check(f"disc flat ground never shadows (alpha {alpha})", got, 1.0)
+    # Low-sun flat ground (alpha 1 and 3 deg, r 2.2): the receiver stands on the ground the ceiling describes
+    # (RGBA16-quantized ceiling == receiver height, and the bake's own flat-plain ceilings y - s_k * 8).
+    for alpha in (1.0, 3.0):
+        knots = h.baked_slopes(alpha, 2.2)
+        disc = (math.radians(alpha), DISC_R, knots)
+        q = round(90. / 4096. * 65535.) / 65535. * 4096.
+        for label, full in (("ceiling == ground", (q,) * 4), ("bake flat-plain ceilings", tuple(q - s * 8. for s in knots))):
+            assert h.sample_horizon(full, knots, 90., 0.5, 3.0, math.radians(alpha), DISC_R) == 0.0
+            check(f"disc flat ground low sun alpha {alpha:g}: {label}",
+                  eval_shadow(small=0.0, map3d=0, vanilla_cov=0.0, wall=90., horizon_ready=1, horizon_ceil=full,
+                              horizon_full_ceil=full, world_pos=(100., -10., 0.), disc=disc), 1.0)
+        check(f"disc flat ground coarse fallback alpha {alpha:g}",
+              eval_shadow(wall=90., horizon_ready=0, disc=disc), 1.0)
+    # The point sun on the same data stays dev.56: ceiling x vs y + bias over a 3-block ramp.
+    knots = h.baked_slopes(2.0, 2.2)
+    far_c = h.ridge_ceilings(knots, 108.0, 504.0)
+    full_c = h.ridge_ceilings(knots, 108.0, 500.0)
+    check("disc params radius 0 equals point sun (ramp)",
+          eval_shadow(small=0.0, map3d=0, vanilla_cov=0.0, wall=90., horizon_ready=1, horizon_ceil=far_c,
+                      horizon_full_ceil=(92.0, 0., 0., 0.), world_pos=(100., -10., 0.),
+                      disc=(math.radians(2.0), 0.0, knots)), 0.75)
+    # Layer choice: far (layer 0) must not leak into the no-3D-map path that reads layer 1 (full).
+    check("disc reads layer 1 (full) when no 3D map",
+          eval_shadow(small=0.0, map3d=0, vanilla_cov=0.0, wall=90., horizon_ready=1,
+                      horizon_ceil=(500., 0., 0., 0.), horizon_full_ceil=(0., 0., 0., 0.),
+                      world_pos=(100., -10., 0.)), 1.0)
+
+    # Coarse fallback (horizon map not ready), disc vs point. Receiver at yLevel 90, sun along +x; the coarse
+    # ladder reads 64 linear texels of the height ring (128 blocks each).
+    COARSE_STEPS = (12.0, 17.4, 25.23, 36.58, 53.05, 76.92, 111.53, 161.72, 234.49, 340.01, 493.02, 714.88)
+
+    def ring_height(texels, x):
+        f = (x + 4096.0) / 8192.0 * 64.0 - 0.5
+        i0 = math.floor(f)
+        t = f - i0
+        a = texels[min(63, max(0, i0))]
+        b = texels[min(63, max(0, i0 + 1))]
+        return a + (b - a) * t
+
+    def coarse_expect(texels, y_level, x0, alpha_deg, point_rise, game, weight_fn, start=0):
+        """max over steps of raw * weight * (1 - game); raw is the disc or the dev.56 point ladder."""
+        out = 0.0
+        for along in COARSE_STEPS[start:]:
+            land = ring_height(texels, x0 + along)
+            if alpha_deg is None:
+                raw = max(0., min(1., (land - (y_level + 1.5 + point_rise * along)) / 6.0))
+            else:
+                raw = h.coarse_disc_shadow(land, y_level + 1.5, along, math.radians(alpha_deg), DISC_R)
+            out = max(out, raw * weight_fn(x0 + along) * (1.0 - game(x0 + along)))
+        return out
+
+    sun_alpha = math.degrees(math.asin(0.3162278))
+    sun_rise = 0.3162278 / 0.9486833
+    wall_texels = [205. if 34 <= i < 37 else 90. for i in range(64)]
+    wall_h = 205.
+    one = lambda x: 1.0
+    zero = lambda x: 0.0
+    cov4 = lambda x: 0.4
+    # Wall 205 sits at the sun disc's lower rim from yLevel 90 (partial disc shadow at the 340/493 steps).
+    d_cov = coarse_expect(wall_texels, 90., 0., sun_alpha, sun_rise, zero, one)
+    p_cov = coarse_expect(wall_texels, 90., 0., None, sun_rise, zero, one)
+    assert 0.05 < d_cov < 0.95, f"coarse disc fixture must be partial, got {d_cov:.3f}"
+    disc_sun = (math.radians(sun_alpha), DISC_R, h.baked_slopes(sun_alpha, 2.2))
+    check("coarse fallback point sun unchanged (dev.56 ladder)",
+          eval_shadow(wall=wall_h, horizon_ready=0), 1.0 - 0.5 * p_cov)
+    check("coarse fallback disc partial shadow",
+          eval_shadow(wall=wall_h, horizon_ready=0, disc=disc_sun), 1.0 - 0.5 * d_cov)
+    check("coarse fallback disc radius 0 equals point",
+          eval_shadow(wall=wall_h, horizon_ready=0, disc=(math.radians(sun_alpha), 0.0, disc_sun[2])),
+          1.0 - 0.5 * p_cov)
+    # vhCheckGame path: game coverage 0.4 inside the vanilla box scales the disc shadow, applied before coverage.
+    g_cov = coarse_expect(wall_texels, 90., 0., sun_alpha, sun_rise, cov4, one)
+    check("coarse fallback disc under vhCheckGame (cov 0.4)",
+          eval_shadow(wall=wall_h, horizon_ready=0, vanilla_cov=0.4, cast_reach=1000.0, box=1000.0, disc=disc_sun),
+          1.0 - 0.5 * g_cov)
+    assert abs(g_cov - 0.6 * d_cov) < 1e-6
+    check("coarse fallback disc fully held by vanilla map (cov 1)",
+          eval_shadow(wall=wall_h, horizon_ready=0, vanilla_cov=1.0, cast_reach=1000.0, box=1000.0, disc=disc_sun), 1.0)
+    check("coarse fallback point under vhCheckGame (cov 0.4) unchanged",
+          eval_shadow(wall=wall_h, horizon_ready=0, vanilla_cov=0.4, cast_reach=1000.0, box=1000.0),
+          1.0 - 0.5 * coarse_expect(wall_texels, 90., 0., None, sun_rise, cov4, one))
+    # 3D map on: coarse weight smoothstep(400, 480, |at|) multiplies the disc shadow (no game term). Receiver at
+    # x=-60: the 493 step lands at 433 (weight 0.37) and start step skips the inner ladder.
+    def sstep(a, b, x):
+        t = max(0., min(1., (x - a) / (b - a)))
+        return t * t * (3. - 2. * t)
+    w3 = lambda x: sstep(400., 480., abs(x))
+    wall_w = 255.
+    wall_texels_w = [wall_w if 34 <= i < 37 else 90. for i in range(64)]
+    d_w = coarse_expect(wall_texels_w, 90., -60., sun_alpha, sun_rise, zero, w3, start=9)
+    p_w = coarse_expect(wall_texels_w, 90., -60., None, sun_rise, zero, w3, start=9)
+    assert 0.05 < d_w < 0.95, f"weighted disc fixture must be partial, got {d_w:.3f}"
+    check("coarse fallback + 3D map: disc scaled by coarse weight",
+          eval_shadow(small=1.0, map3d=1, vanilla_cov=0.0, wall=wall_w, horizon_ready=0, lod_depth=1.0,
+                      world_pos=(-60., -10., 0.), disc=disc_sun), 1.0 - 0.5 * d_w)
+    check("coarse fallback + 3D map: point weight unchanged",
+          eval_shadow(small=1.0, map3d=1, vanilla_cov=0.0, wall=wall_w, horizon_ready=0, lod_depth=1.0,
+                      world_pos=(-60., -10., 0.)), 1.0 - 0.5 * p_w)
     check("steady weather fades vanilla shadow under cloud", eval_shadow(wall=90., vanilla_b=0.5, cloud=1.0, cloud_strength=0.35, steady_weather=1), 0.65)
     check("steady weather keeps sunlit vanilla shadow", eval_shadow(wall=90., vanilla_b=0.5, cloud=0.0, cloud_strength=0.35, steady_weather=1), 0.50)
     check("cave / indoor pixel untouched", eval_shadow(sky=0.0, cloud=1.0, cloud_strength=0.55), 1.0)
@@ -505,8 +652,11 @@ void main() {
         coarse=None,
         fine=None,
         with_near=False,
+        coarse_texels=None,
+        disc=None,
     ):
         gl.fn("UseProgram", None, C.c_uint)(target_prog)
+        set_sun_disc(target_prog, disc)
         for k, v in {
             "testWorldPos": world_pos,
             "testSkyLight": 1.0,
@@ -557,11 +707,13 @@ void main() {
             gl.uniform(target_prog, k, v, integer=True)
         textures = [
             ("shadowMapFar", 2, 2, [far_depth] * 4, None, 0x81A6),
-            ("vhShadowHeights", 64, 1, [coarse / 4096.] * 256 if coarse is not None else flat_data),
+            ("vhShadowHeights", 64, 1,
+             [v / 4096. for t in coarse_texels for v in (t,) * 4] if coarse_texels is not None
+             else [coarse / 4096.] * 256 if coarse is not None else flat_data),
             ("vhFineShadowHeights", 64, 1, [fine / 4096.] * 256 if fine is not None else flat_data),
             ("vhCloudShadowBounds", 1, 1, [-1.25, 11., 0., 0.]),
             ("vhCloudShadowProjection", 2, 2, [0., 0., 0., 0.] * 4),
-            ("vhHorizonShadowMap", 2, 2, [horizon_ceil / 4096., horizon_full_ceil / 4096., 0., 0.] * 4),
+            horizon_tex(horizon_ready, horizon_ceil, horizon_full_ceil),
             ("vhLodShadowMap", 2, 2, [lod_depth] * 4, None, 0x81A6),
         ]
         if with_near:
@@ -677,6 +829,32 @@ void main() {
         sq0_prog, (0., 0., 0.), live_cascades=0,
         steady=1, direct=0.5, small=0.0, map3d=0, horizon_ready=1, horizon_full_ceil=80.0)
     check("SQ0 path stays lit when unoccluded", b, 1.000)
+    # 0.5.4-dev.57 low-sun fallback keep (vhFallbackKeep = 1: sun below 0.03, 3D map on, horizon map not ready):
+    # the disc shadow feeds the (1 - game) fallback ladder. Sun y = 0.02 (alpha ~1.15 deg); the receiver sits at
+    # the origin, where the real shadow coordinates give the vanilla map full coverage.
+    ls_sun = (0.9998, 0.02, 0.0)
+    ls_alpha = math.degrees(math.asin(0.02))
+    ls_rise = 0.02 / 0.9998
+    ls_texels = [106. if 34 <= i < 37 else 90. for i in range(64)]
+    ls_disc = (math.radians(ls_alpha), DISC_R, h.baked_slopes(ls_alpha, 2.2))
+    d_keep = coarse_expect(ls_texels, 100., 0., ls_alpha, ls_rise, zero, one)
+    p_keep = coarse_expect(ls_texels, 100., 0., None, ls_rise, zero, one)
+    assert 0.05 < d_keep < 0.95, f"low-sun keep disc fixture must be partial, got {d_keep:.3f}"
+
+    def keep(disc, cast_reach):
+        return eval_real(
+            sq1_prog, (0., 0., 0.), cast_reach=cast_reach, lod_depth=1.0, live_cascades=1, steady=0, direct=0.5,
+            small=1.0, map3d=1, horizon_ready=0, low_sun_horizon=1, sun_pos=ls_sun,
+            coarse_texels=ls_texels, disc=disc)
+    check("low-sun fallback keep point unchanged", keep(None, 0.0)[0], 1.0 - 0.5 * p_keep)
+    check("low-sun fallback keep disc partial", keep(ls_disc, 0.0)[0], 1.0 - 0.5 * d_keep)
+    b_pt, cov_pt, _ = keep(None, 1000.0)
+    b_dc, cov_dc, _ = keep(ls_disc, 1000.0)
+    assert cov_dc > 0.99, f"expected full vanilla coverage at the origin, got {cov_dc}"
+    check("low-sun fallback keep point under vhCheckFallbackGame",
+          b_pt, 1.0 - 0.5 * coarse_expect(ls_texels, 100., 0., None, ls_rise, lambda x: cov_pt, one))
+    check("low-sun fallback keep disc under vhCheckFallbackGame (disc applied before 1 - game)",
+          b_dc, 1.0 - 0.5 * coarse_expect(ls_texels, 100., 0., ls_alpha, ls_rise, lambda x: cov_dc, one))
 
     # 4b. Low-sun shadow fixtures (0.5.4-dev.55):
     #     - Dials at zero (vhVanillaShadowsOn == 0) with stock intensity 0 + completed cascades cast shadows.

@@ -51,7 +51,12 @@ public static class TerrainSamplerChecks
                 LodTerrainSamplerLayout.Configure(program);
                 c.Eq(program.textureLocations.Count, program.textureLocations.Values.Distinct().Count(),
                     variant + " has no sampler aliases after layout configuration");
-                foreach (var binding in LodTerrainSamplerLayout.Bindings)
+                // The horizon array sampler is hidden from the engine's uniform scanner on purpose (0.5.4-dev.57:
+                // it would read "sampler2DArray" as a sampler2D named "Array"), so the renderer binds it by location.
+                c.True(!program.textureLocations.ContainsKey("vhHorizonShadowMap")
+                        && !program.textureLocations.ContainsKey("Array"),
+                    variant + " hides the horizon array sampler from the engine scanner");
+                foreach (var binding in LodTerrainSamplerLayout.Bindings.Where(b => b.Name != "vhHorizonShadowMap"))
                 {
                     c.Eq(binding.Unit, program.textureLocations[binding.Name],
                         variant + " assigns " + binding.Name + " consistently for engine and explicit binds");

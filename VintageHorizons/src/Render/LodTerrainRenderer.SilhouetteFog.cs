@@ -511,11 +511,13 @@ public partial class LodTerrainRenderer
         }
         bool mountains = dial > 0f && TerrainShadowsDrawable && HorizonShadowMapReady;
         p.Uniform("vhHorizonShadowReady", mountains ? 1 : 0);
+        // The fog reads the full layer through the shared sun-disc helper; the array (or its zeroed fallback)
+        // is always bound so the sampler2DArray never meets a 2D texture.
+        BindHorizonSunDisc(p, 7, mountains);
         p.Uniform("vhTerrainShadowStrength", mountains ? TerrainShadowStrength : 0f);
         if (mountains)
         {
             LodShadowHeightField.Shape coarse = LodShadowHeightField.Coarse;
-            p.BindTexture2D("vhHorizonShadowMap", horizonShadowTexture, 7);
             p.Uniform("vhShadowWrap", (float)RainWrap(cam.X, coarse.SpanBlocks), (float)RainWrap(cam.Z, coarse.SpanBlocks));
             p.Uniform("vhShadowSpan", (float)coarse.SpanBlocks);
             p.Uniform("vhShadowReach", coarse.ReachBlocks);
@@ -1231,6 +1233,7 @@ public partial class LodTerrainRenderer
         int textureUnit6 = GL.GetInteger(GetPName.TextureBinding2D);
         GL.ActiveTexture(TextureUnit.Texture7);
         int textureUnit7 = GL.GetInteger(GetPName.TextureBinding2D);
+        int textureUnit7Array = GL.GetInteger(GetPName.TextureBinding2DArray);
         GL.ActiveTexture((TextureUnit)activeTexture);
         IShaderProgram? incoming = ShaderProgramBase.CurrentShaderProgram;
         bool depthTest = GL.IsEnabled(EnableCap.DepthTest);
@@ -1574,6 +1577,7 @@ public partial class LodTerrainRenderer
             GL.BindTexture(TextureTarget.Texture2D, textureUnit6);
             GL.ActiveTexture(TextureUnit.Texture7);
             GL.BindTexture(TextureTarget.Texture2D, textureUnit7);
+            GL.BindTexture(TextureTarget.Texture2DArray, textureUnit7Array);
             GL.ActiveTexture((TextureUnit)state.ActiveTexture);
             if (!LodGlStateGuard.TryRestore(silhouetteFogStateApi, state, out string restoreFailure))
                 failure ??= new InvalidOperationException(

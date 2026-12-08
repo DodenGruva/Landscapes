@@ -47,7 +47,8 @@ internal sealed record DeveloperOptionsTuning(bool Initial, Action<bool> Remembe
 /// closing without Save puts back <paramref name="Look"/>.
 internal sealed record CloudTuning(bool FarClouds, bool Fill, bool Shadows, bool Rain, int CloudReach, int RainReach,
     Func<string> Status, Action<bool, bool, bool, bool, int, int> Save, CloudLook Look,
-    Action<CloudLook> PreviewLook, Action<CloudLook> SaveLook);
+    Action<CloudLook> PreviewLook, Action<CloudLook> SaveLook,
+    float? SunDiscSessionOverride = null, Action<float?>? SetSunDiscSessionOverride = null);
 
 /// <summary>
 /// <summary>
@@ -315,6 +316,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     readonly CollectorTuning collector;
     readonly DeveloperOptionsTuning developerOptions;
     readonly CloudTuning clouds;
+    HorizonSunDiscMath.SunDiscEditorSession sunDiscSession;
     bool pendingFarClouds;
     bool pendingCloudFill;
     bool pendingCloudShadows;
@@ -423,6 +425,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         this.collector = collector;
         this.developerOptions = developerOptions;
         this.clouds = clouds;
+        sunDiscSession = new HorizonSunDiscMath.SunDiscEditorSession(clouds.SunDiscSessionOverride);
         pendingFarClouds = clouds.FarClouds;
         pendingCloudFill = clouds.Fill;
         pendingCloudShadows = clouds.Shadows;
@@ -1214,7 +1217,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     const string CloudShadowsTip =
         "Distant cached ground and water darken under the clouds above them: at most as dark as a "
         + "vanilla shadow, fading out toward vanilla terrain, at low sun and at night. Independent "
-        + "of the game's own shadow setting. Needs Far Clouds. (.dlclouds shadows)";
+        + "of the game's own shadow setting. Needs Far Clouds. (.dlshadows clouds)";
 
     const string RainShaftsTip =
         "Shows distant rain, snow and hail with Far Clouds, up to the Rain distance on the Thresholds scale. "
@@ -1227,7 +1230,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     /// </summary>
     sealed record CloudDial(string Key, string Title, string Tip, int Max,
         Func<CloudLook, float> Read, Func<CloudLook, float, CloudLook> Write, int Min = 0,
-        Func<int, string>? Label = null);
+        Func<int, string>? Label = null, int Step = 1);
 
     /// <summary>Developer > Haze (dev.20): distance haze's two dials.</summary>
     static readonly CloudDial[] HazeDials =
@@ -1372,7 +1375,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         foreach (CloudDial dial in dials)
         {
             GuiElementSlider slider = activeComposer!.GetSlider(dial.Key);
-            slider.SetValues(CloudDialPercent(dial, pendingCloudLook), dial.Min, dial.Max, 1);
+            slider.SetValues(CloudDialPercent(dial, pendingCloudLook), dial.Min, dial.Max, dial.Step);
             slider.ShowTextWhenResting = false;
             CloudDial shown = dial;
             slider.OnSliderTooltip = value => shown.Label?.Invoke(value) ?? $"{value}%";
@@ -1402,33 +1405,39 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     {
         new("cloud-shadow-depth", "Cloud shadow depth",
             "How much light a cloud that fully covers the sky takes from ground while the sun is up. "
-            + "55% is the default. (.dlclouds shadowdepth)",
+            + "55% is the default. (.dlshadows depth)",
             100, look => look.ShadowDepth, (look, v) => look with { ShadowDepth = v }),
         new("cloud-shadow-seam", "Shadow fade at seam",
             "How much of a cloud's shadow fades out across the seam band toward vanilla terrain. "
             + "0% keeps it to the seam, so shaded ground does not brighten as you come near; raise it "
-            + "if a hard edge shows at the seam. (.dlclouds seamfade)",
+            + "if a hard edge shows at the seam. (.dlshadows seamfade)",
             100, look => look.ShadowSeamFade, (look, v) => look with { ShadowSeamFade = v }),
         new("terrain-shadows", "Terrain shadows",
             "How dark ground gets where hills, mountains or forests stand between it and the sun. "
             + "They stay until the sun is nearly down, longest at sunrise and sunset, and fade under a cloud "
-            + "that hides the sun there. 0% is off. Works without Far Clouds. (.dlclouds terrainshadows)",
+            + "that hides the sun there. 0% is off. Works without Far Clouds. (.dlshadows terrain)",
             100, look => look.TerrainShadows, (look, v) => look with { TerrainShadows = v }),
         new("small-shadows", "Small terrain shadows",
             "Shadows of small hills, bumps and trees on distant ground within level 0 (about the first "
             + "kilometre past vanilla), as a share of Terrain shadows. Trees cast canopy-sized blobs. "
-            + "0% is off and saves their extra work. (.dlclouds smallshadows)",
+            + "0% is off and saves their extra work. (.dlshadows small)",
             100, look => look.SmallShadows, (look, v) => look with { SmallShadows = v }),
         new("shadow-contrast", "Shadow face contrast",
             "Keeps block tops brighter than side walls, and subtly separates north/south walls from "
             + "east/west walls, inside cloud and terrain shadows so blocks do not blend into a flat sheet. "
-            + "Sunlit surfaces are untouched. 0% is off. (.dlclouds shadowcontrast)",
+            + "Sunlit surfaces are untouched. 0% is off. (.dlshadows contrast)",
             100, look => look.ShadowContrast, (look, v) => look with { ShadowContrast = v }),
         new("low-sun-shadows", "Low-sun shadows",
             "Keeps drop shadows visible near sunrise and sunset instead of fading them out as the sun "
             + "drops toward the horizon. 80% is the default (40% shadow darkening; noon is 50%). "
-            + "0% restores vanilla's low-sun fade. (.dlclouds lowsun)",
+            + "0% restores vanilla's low-sun fade. (.dlshadows lowsun)",
             100, look => look.LowSunShadows, (look, v) => look with { LowSunShadows = v }),
+        new("sun-disc-softness", "Sun-disc softness",
+            "Treats the sun as a disc instead of a point for distant ridge shadows, so land brightens as the "
+            + "sun's edge clears a ridge. 0 restores the point sun. (.dlshadows sundisc)",
+            250, look => look.SunDiscSoftnessDeg, (look, v) => look with { SunDiscSoftnessDeg = v },
+            Label: value => value <= 0 ? "Off" : string.Create(CultureInfo.InvariantCulture, $"{value / 100f:0.0#}°"),
+            Step: 10),
     };
 
     void ComposeShadowDials(GuiComposer composer)
@@ -1538,6 +1547,11 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     bool OnCloudDialChanged(CloudDial dial, int percent)
     {
         pendingCloudLook = dial.Write(pendingCloudLook, Math.Clamp(percent, dial.Min, dial.Max) / 100f).Normalize();
+        if (dial.Key == "sun-disc-softness")
+        {
+            sunDiscSession.MarkEdited();
+            clouds.SetSunDiscSessionOverride?.Invoke(sunDiscSession.PreviewOverride());
+        }
         clouds.PreviewLook(pendingCloudLook);
         if (ShowingGroup(CloudsGroup) || ShowingGroup(ShadowsGroup) || ShowingGroup(HazeGroup) || ShowingGroup(LightningGroup))
             activeComposer!.GetDynamicText($"{dial.Key}-label").SetNewText(CloudDialLabel(dial), false, true, false);
@@ -2840,6 +2854,8 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         {
             pendingCloudShadows = true;
             pendingCloudLook = pendingCloudLook.WithShadowDefaults();
+            sunDiscSession.MarkEdited();
+            clouds.SetSunDiscSessionOverride?.Invoke(sunDiscSession.PreviewOverride());
             clouds.PreviewLook(pendingCloudLook);
             SetShadowValues();
             return true;
@@ -2968,6 +2984,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         collector.Save(pendingAllCores);
         clouds.Save(pendingFarClouds, pendingCloudFill, pendingCloudShadows, pendingRainShafts,
             pendingCloudReach, pendingRainReach);
+        clouds.SetSunDiscSessionOverride?.Invoke(sunDiscSession.SaveOverride());
         clouds.SaveLook(pendingCloudLook);
         save(pendingThresholds, pendingAutomatic, pendingFarCap, pendingLoadWhilePaused,
             pendingVisuals, pendingTaa, pendingSilhouettes.Normalize(), pendingTargetPixels);
@@ -3026,6 +3043,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         activeComposer = null;
         if (!saved) taa.Preview(taa.Initial, taa.ShowInitial);
         if (!saved) silhouettes.Preview(silhouettes.Initial);
+        if (!saved) clouds.SetSunDiscSessionOverride?.Invoke(sunDiscSession.CancelOverride());
         if (!saved) clouds.PreviewLook(clouds.Look);
     }
 

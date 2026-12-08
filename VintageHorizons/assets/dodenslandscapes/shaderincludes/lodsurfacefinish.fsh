@@ -167,16 +167,18 @@
             bool vhHorizonUsed = false;
             float vhHorizonFullShadow = 0.0;
             float vhHorizonBoxFade = 0.0;
-            // Pre-baked 1-tap dual-channel Horizon Mountain Shadow Map (dev.59, RG16 0.5.4-dev.15):
-            // R holds far ceilings (t >= 48) for crisp 3D shadows near the camera; G holds full
-            // ceilings (t >= 8) so steep mountain faces beyond 480 blocks never lose self-shadowing
-            // from their own summit crest. Falls back to the 12-step ladder if unavailable.
+            // Pre-baked 1-tap Horizon Mountain Shadow Map (dev.59, RG16 0.5.4-dev.15, sun-disc array
+            // 0.5.4-dev.57): layer 0 holds far ceilings (t >= 48) for crisp 3D shadows near the camera;
+            // layer 1 holds full ceilings (t >= 8) so steep mountain faces beyond 480 blocks never lose
+            // self-shadowing from their own summit crest. Falls back to the 12-step ladder if unavailable.
             if (vhHorizonShadowReady == 1)
             {
                 vhHorizonUsed = true;
-                vec2 vhHorizonRg = texture(vhHorizonShadowMap, (worldPos.xz + vhShadowWrap) / vhShadowSpan).rg * 4096.0;
-                float vhHorizonFarShadow = clamp((vhHorizonRg.x - (yLevel + 1.0)) / 4.0, 0.0, 1.0);
-                vhHorizonFullShadow = clamp((vhHorizonRg.y - (yLevel + 0.5)) / 3.0, 0.0, 1.0);
+                vec2 vhHorizonUv = (worldPos.xz + vhShadowWrap) / vhShadowSpan;
+                vec4 vhHorizonFar = texture(vhHorizonShadowMap, vec3(vhHorizonUv, 0.0)) * 4096.0;
+                vec4 vhHorizonFull = texture(vhHorizonShadowMap, vec3(vhHorizonUv, 1.0)) * 4096.0;
+                float vhHorizonFarShadow = vhSampleHorizonShadow(vhHorizonFar, yLevel, 1.0, 4.0);
+                vhHorizonFullShadow = vhSampleHorizonShadow(vhHorizonFull, yLevel, 0.5, 3.0);
                 if (vhUse3dMap)
                 {
                     float vhNearOccluderBox = length(worldPos.xz + vhSunDir * 48.0 + vhLodShadowOffset.xz);
@@ -216,7 +218,11 @@
                     {
                         float vhLand = texture(vhShadowHeights, (vhAt + vhShadowWrap) / vhShadowSpan).r * 4096.0;
                         float vhRay = yLevel + 1.5 + vhSunRise * vhAlong;
-                        vhShadowed = max(vhShadowed, clamp((vhLand - vhRay) / 6.0, 0.0, 1.0) * vhCoarseWeight);
+                        // Sun disc (0.5.4-dev.57): the disc shadow per step, before its coverage weight.
+                        float vhRawBlock = vhSunDiscParams.y > 0.0
+                            ? vhCoarseDiscShadow(vhLand, yLevel + 1.5, vhAlong)
+                            : clamp((vhLand - vhRay) / 6.0, 0.0, 1.0);
+                        vhShadowed = max(vhShadowed, vhRawBlock * vhCoarseWeight);
                         if (vhShadowed >= 1.0) break;
                     }
                 }

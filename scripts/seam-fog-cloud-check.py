@@ -102,11 +102,12 @@ void main()
         gl.uniform(sp, "vhCloudShadeReady", 1 if clouds else 0, integer=True)
         gl.uniform(sp, "vhCloudShadowBoundsReady", 0, integer=True)
         gl.uniform(sp, "vhHorizonShadowReady", 1 if mountains else 0, integer=True)
+        h.point_sun(gl, sp)
         return gl.render_target(sp, 1, 1, [
             ("vhCloudShadowProjection", 4, 4, [blocked, 0.0, 0.0, 1.0] * 16),
             ("vhCloudShadowBounds", 1, 1, [0.0, 0.0, 0.0, 0.0]),
-            # R=0 (far >=48) and G=ceiling (full >=8) proves seam fog reads G.
-            ("vhHorizonShadowMap", 4, 4, [0.0, ceiling / 4096.0, 0.0, 1.0] * 16)])[2][0]
+            # layer 0 x = 0 (far >=48) and layer 1 x = ceiling (full >=8) proves seam fog reads the full layer.
+            h.horizon_texture((0.0,) * 4, (ceiling, 0.0, 0.0, 0.0), 4)])[2][0]
 
     overcast = shade(1.0, True, False)
     half = shade(0.5, True, False)
@@ -126,7 +127,7 @@ void main()
     assert abs(off - 1.0) < 1e-4, "the dial at 0 leaves the fog as it was"
     assert abs(ridge - 0.4) < 0.01, "behind a ridge it takes the mountain shadow"
     assert abs(ridge_mid - 0.70) < 0.01, "unsaturated G ramp (+0.5/3.0) at ceiling=worldY+2.0 matches terrain (50% shadow -> 0.70)"
-    assert abs(ridge_zero - 1.0) < 1e-4, "G ramp (+0.5/3.0) stays 0 at ceiling=worldY+0.5"
+    assert abs(ridge_zero - 1.0) < 1e-3, "(RGBA16 quantization 0.06 block) G ramp (+0.5/3.0) stays 0 at ceiling=worldY+0.5"
     assert abs(both - 0.45) < 0.01, "under cloud a ridge's shadow is already in the cloud's, the darker wins"
     assert abs(cloud_edge_ridge - 0.425) < 0.01, "a 50% cloud edge over a ridge stays monotonic without a bright halo"
     assert abs(clear - 1.0) < 1e-4, "in clear sun nothing changes"
@@ -163,6 +164,62 @@ void main()
     fog_after = shade(1.0, False, True, sun=sun_at(-2.24), far_fade=fade_m224,
                       seam_shadow=0.30 * 0.5 * fade_m224, steady_from=100.0)
     assert abs(fog_before - 1.0) < 1e-4 and abs(fog_before - fog_after) < 1e-3, (fog_before, fog_after)
+
+    # 0.5.4-dev.57 sun-disc penumbra: the fog reads layer 1 (full set) of the horizon array only.
+    def fog_ridge(layer0, layer1, disc=None, ready=True):
+        gl.fn("UseProgram", None, h.C.c_uint)(sp)
+        if disc is None:
+            h.point_sun(gl, sp)
+        else:
+            gl.uniform(sp, "vhSunDiscParams", (disc[0], disc[1]))
+            gl.uniform(sp, "vhHorizonSlopes", tuple(disc[2]))
+        gl.uniform(sp, "vhHorizonShadowReady", 1 if ready else 0, integer=True)
+        return gl.render_target(sp, 1, 1, [
+            ("vhCloudShadowProjection", 4, 4, [1.0, 0.0, 0.0, 1.0] * 16),
+            ("vhCloudShadowBounds", 1, 1, [0.0, 0.0, 0.0, 0.0]),
+            h.horizon_texture(layer0, layer1, 4)])[2][0]
+
+    # The cloud-shade fixtures are not under test here; set the setup the earlier `shade` call left in place,
+    # but with no cloud shadow (blocked = 0) so only the mountain term can darken.
+    def fog_scene(layer0, layer1, disc=None, ready=True):
+        # reuse shade()'s uniform block by calling it once, then override horizon inputs
+        shade(1.0, False, True)
+        gl.uniform(sp, "vhCloudShadeReady", 0, integer=True)
+        return fog_ridge(layer0, layer1, disc, ready)
+
+    for alpha in (1.0, 3.0):  # flat ground at low sun: receiver y = 100, quantized ceiling == y
+        knots = h.baked_slopes(alpha, 2.2)
+        q = round(100. / 4096. * 65535.) / 65535. * 4096.
+        for label, flat_c in (("ceiling == ground", (q,) * 4), ("bake flat-plain", tuple(q - s * 8. for s in knots))):
+            v = fog_scene(flat_c, flat_c, (math.radians(alpha), math.radians(2.2), knots))
+            print(f"disc flat ground alpha {alpha:g} {label}: {v:.4f} (1.000)")
+            assert abs(v - 1.0) < 1e-4, f"flat ground self-shadows the fog at alpha {alpha}: {v}"
+    rd = math.radians(2.2)
+    flat4, ridge4 = (0.0,) * 4, (300.0, 0.0, 0.0, 0.0)
+    got_l1 = fog_scene(flat4, ridge4)
+    got_l0 = fog_scene(ridge4, flat4)
+    got_off = fog_scene(ridge4, ridge4, ready=False)
+    print(f"point sun: ridge only in layer 1 {got_l1:.3f} (0.400), ridge only in layer 0 {got_l0:.3f} (1.000),"
+          f" map not ready {got_off:.3f} (1.000)")
+    assert abs(got_l1 - 0.4) < 0.01 and abs(got_l0 - 1.0) < 1e-4 and abs(got_off - 1.0) < 1e-4, \
+        "point sun: the fog reads layer 1 only and nothing when the map is not ready"
+    for label, alpha, ridge in (("top rim", -0.2, 2.0), ("centre", 2.0, 2.0), ("bottom rim", 4.2, 2.0),
+                                ("low-sun peek", -0.2, 0.8)):
+        knots = h.baked_slopes(alpha, 2.2)
+        top = 100.5 + 500.0 * math.tan(math.radians(ridge))
+        ridge_c = h.ridge_ceilings(knots, top, 500.0)
+        disc = (math.radians(alpha), rd, knots)
+        expected = 1.0 - 0.6 * h.sample_horizon(ridge_c, knots, 100.0, 0.5, 3.0, math.radians(alpha), rd)
+        l1 = fog_scene(flat4, ridge_c, disc)
+        l0 = fog_scene(ridge_c, flat4, disc)
+        off = fog_scene(ridge_c, ridge_c, disc, ready=False)
+        flat = fog_scene(flat4, flat4, disc)
+        print(f"disc {label}: layer 1 {l1:.4f} (expected {expected:.4f}), layer 0 only {l0:.4f} (1.000),"
+              f" not ready {off:.4f} (1.000), flat {flat:.4f} (1.000)")
+        assert abs(l1 - expected) < 0.01, f"disc {label}: layer 1 shade {l1}, expected {expected}"
+        assert abs(l0 - 1.0) < 1e-4, f"disc {label}: layer 0 must not shade the fog"
+        assert abs(off - 1.0) < 1e-4, f"disc {label}: no mountain shade when the map is not ready"
+        assert abs(flat - 1.0) < 1e-4, f"disc {label}: flat ground never shades the fog"
 
     # 0.5.4-dev.16: verify vhFieldSampleUv matches exact CLAMP_TO_EDGE filtering when fogField
     # and fogResidual borrow padded bucket textures of different physical capacities with hostile

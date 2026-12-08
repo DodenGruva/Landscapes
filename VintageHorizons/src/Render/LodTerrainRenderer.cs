@@ -8271,8 +8271,8 @@ public partial class LodTerrainRenderer : IRenderer
         prog.Uniform("vhSmallShadowShare", (map3dShadows || smallShadows) ? SmallShadowShare : 0f);
         prog.Uniform("vhLodShadowMapReady", map3dShadows ? 1 : 0);
         prog.Uniform("vhHorizonShadowReady", horizonShadows ? 1 : 0);
-        if (horizonShadows)
-            prog.BindTexture2D("vhHorizonShadowMap", horizonShadowTexture, LodTerrainSamplerLayout.HorizonShadowMap);
+        // Sun-disc penumbra (0.5.4-dev.57): the array (or its zeroed 1x1x2 fallback) with the published knots.
+        BindHorizonSunDisc(prog, LodTerrainSamplerLayout.HorizonShadowMap, horizonShadows);
         if (map3dShadows)
         {
             prog.BindTexture2D("vhLodShadowMap", lodShadowTarget.DepthTextureId, LodTerrainSamplerLayout.LodShadowMap);
@@ -10455,8 +10455,7 @@ public partial class LodTerrainRenderer : IRenderer
             target.BindTexture2D("vhFineShadowHeights", fineShadowHeights.TextureId, FineShadowHeightsUnit);
         if (LodShadowMapReady)
             target.BindTexture2D("vhLodShadowMap", lodShadowTarget.DepthTextureId, LodTerrainSamplerLayout.LodShadowMap);
-        if (HorizonShadowMapReady)
-            target.BindTexture2D("vhHorizonShadowMap", horizonShadowTexture, LodTerrainSamplerLayout.HorizonShadowMap);
+        BindHorizonSunDisc(target, LodTerrainSamplerLayout.HorizonShadowMap, HorizonShadowMapReady);
         RebindWeatherGround(target);
         BindNoiseLut3d(target);
         BindExactWaterDepth(target);

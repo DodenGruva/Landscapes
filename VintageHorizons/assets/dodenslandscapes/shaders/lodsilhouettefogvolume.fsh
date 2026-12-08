@@ -353,7 +353,11 @@ uniform float vhCloudTileSize;
 uniform float vhCloudShadowDepth;
 uniform float vhLocalWeatherDim;
 uniform int vhHorizonShadowReady;
-uniform sampler2D vhHorizonShadowMap;
+// The engine's uniform scanner reads "sampler2DArray" as a sampler2D named "Array", so the comment hides this
+// declaration from it and the renderer sets the unit by location (as for vhNoiseLut3d).
+uniform /*by location*/ sampler2DArray vhHorizonShadowMap;
+uniform vec4 vhHorizonSlopes;
+uniform vec2 vhSunDiscParams;
 uniform vec2 vhShadowWrap;
 uniform float vhShadowSpan;
 uniform float vhShadowReach;
@@ -365,6 +369,42 @@ uniform float vhSeamTerrainShadow;
 uniform float vhFarShadowFade = -1.0;
 uniform float vhSteadyFrom;
 uniform float vhSteadySpan;
+
+// Sun-disc penumbra helpers: a verbatim copy of VanillaShadowShaderPatcher.SunDiscGlslHelpers (checked).
+float vhDiscAreaAbove(float u)
+{
+    u = clamp(u, -1.0, 1.0);
+    return (acos(u) - u * sqrt(max(0.0, 1.0 - u * u))) * 0.3183098862;
+}
+float vhDiscShadowFromRise(float rise)
+{
+    float vhTheta = atan(rise);
+    float vhAFlat = vhDiscAreaAbove(-vhSunDiscParams.x / vhSunDiscParams.y);
+    if (vhAFlat <= 1e-4) return vhTheta > 1e-5 ? 1.0 : 0.0;
+    float vhARidge = vhDiscAreaAbove((vhTheta - vhSunDiscParams.x) / vhSunDiscParams.y);
+    return clamp((vhAFlat - vhARidge) / vhAFlat, 0.0, 1.0);
+}
+float vhDiscBlockerRise(vec4 c, float y)
+{
+    vec4 s = vhHorizonSlopes;
+    if (y >= c.x) return s.x;
+    if (y >= c.y) return mix(s.x, s.y, (c.x - y) / max(c.x - c.y, 1e-4));
+    if (y >= c.z) return mix(s.y, s.z, (c.y - y) / max(c.y - c.z, 1e-4));
+    if (y >= c.w) return mix(s.z, s.w, (c.z - y) / max(c.z - c.w, 1e-4));
+    return s.w;
+}
+float vhSampleHorizonShadow(vec4 c, float y, float bias, float ramp)
+{
+    if (vhSunDiscParams.y <= 0.0) return clamp((c.x - (y + bias)) / ramp, 0.0, 1.0);
+    float vhYc = y + bias;
+    return 0.5 * (vhDiscShadowFromRise(vhDiscBlockerRise(c, vhYc + 0.25 * ramp))
+        + vhDiscShadowFromRise(vhDiscBlockerRise(c, vhYc + 0.75 * ramp)));
+}
+float vhCoarseDiscShadow(float land, float rayBase, float along)
+{
+    return 0.5 * (vhDiscShadowFromRise((land - (rayBase + 1.5)) / along)
+        + vhDiscShadowFromRise((land - (rayBase + 4.5)) / along));
+}
 
 float vhFogTerrainShade(vec3 point)
 {
@@ -402,9 +442,9 @@ float vhFogTerrainShade(vec3 point)
     {
         float fade = 1.0 - smoothstep(0.85 * vhShadowReach, vhShadowReach, length(point.xz));
         float direct = mix(vhSeamTerrainShadow, vhTerrainShadowStrength * sunFade, steady);
-        // G holds the full t >= 8 mountain shadow ceiling (seam fog has no 3D shadow map behind it).
-        float ceiling = textureLod(vhHorizonShadowMap, (point.xz + vhShadowWrap) / vhShadowSpan, 0.0).g * 4096.0;
-        float shadowed = clamp((ceiling - (worldY + 0.5)) / 3.0, 0.0, 1.0);
+        // Layer 1 holds the full t >= 8 mountain shadow ceilings (seam fog has no 3D shadow map behind it).
+        vec4 ceilings = textureLod(vhHorizonShadowMap, vec3((point.xz + vhShadowWrap) / vhShadowSpan, 1.0), 0.0) * 4096.0;
+        float shadowed = vhSampleHorizonShadow(ceilings, worldY, 0.5, 3.0);
         clearCap = 1.0 - direct * shadowed * fade;
     }
     float shade = mix(clearCap, cloudCap, cloudMix);

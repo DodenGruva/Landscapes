@@ -10,7 +10,7 @@ namespace VintageHorizons.Checks;
 /// ring follows the camera without stale cells, and every terrain program declares what the
 /// renderer hands it. The GPU half (upload, the march) is only read here.
 /// </summary>
-public static class TerrainShadowChecks
+public static partial class TerrainShadowChecks
 {
     static readonly LodShadowHeightField.Shape Coarse = LodShadowHeightField.Coarse;
     static readonly LodShadowHeightField.Shape Fine = LodShadowHeightField.Fine;
@@ -28,6 +28,7 @@ public static class TerrainShadowChecks
         OnVanillaTerrain(c);
         Lod3dShadowMap(c);
         PrepareStaggerAndBlockTableStaging(c);
+        SunDiscPenumbra(c);
     }
 
     static void Lod3dShadowMap(Check c)
@@ -494,11 +495,11 @@ public static class TerrainShadowChecks
         try
         {
             includesField.SetValue(null, incMap);
-            string[] requiredSamplers = ["vhShadowHeights", "vhFineShadowHeights", "vhCloudShadowBounds", "vhCloudShadowProjection", "vhHorizonShadowMap"];
+            string[] requiredSamplers = ["vhShadowHeights", "vhFineShadowHeights", "vhCloudShadowBounds", "vhCloudShadowProjection"];
             string[] requiredUniforms = ["vhVanillaShadowsOn", "vhVanillaLiveCascades", "vhCameraY", "vhSunPos", "vhDirectShadow",
                 "vhCloudFadeOn", "vhCloudShadowStrength", "vhCloudMixScale", "vhShadowWrap", "vhShadowSpan", "vhShadowReach",
                 "vhSmallShadowShare", "vhFineShadowWrap", "vhFineShadowSpan", "vhFineShadowReach",
-                "vhHorizonShadowReady", "vhVanillaCastReach", "vhVanillaShadowMatrix", "vhShadowSplitDebug"];
+                "vhHorizonShadowReady", "vhVanillaCastReach", "vhVanillaShadowMatrix", "vhShadowSplitDebug", "vhHorizonSlopes", "vhSunDiscParams"];
 
             foreach (string passName in VanillaShadowShaderPatcher.TargetPrograms)
             {
@@ -514,6 +515,10 @@ public static class TerrainShadowChecks
                     $"fragment patch succeeds for {passName} ({fReason})");
                 c.True(patchedVert.All(ch => ch < 128) && patchedFrag.All(ch => ch < 128),
                     $"patched {passName} shaders remain pure ASCII (G10)");
+                SunDiscHelpersOnce(c, patchedFrag, $"patched {passName}");
+                ScannerHidesHorizonArray(c, patchedFrag, $"patched {passName}", true);
+                c.True(patchedFrag.Contains("uniform /*by location*/ sampler2DArray vhHorizonShadowMap;", StringComparison.Ordinal),
+                    $"patched {passName} hides the horizon array sampler from the engine scanner");
                 if (passName == "chunkopaque")
                     c.True(patchedFrag.Contains("vhEarlyAlpha", StringComparison.Ordinal),
                         "chunkopaque discards transparent leaf-cutout pixels before shadow work");
@@ -581,9 +586,12 @@ public static class TerrainShadowChecks
                 && patcherSrc.Contains("if (vhLowSunHorizonMix) vhFineShare *= (1.0 - smoothstep(0.015, 0.03, vhSunPos.y));", StringComparison.Ordinal)
                 && patcherSrc.Contains("vhShadowed = mix(vhHorizonFarShadow, vhHorizonFullShadow, vhFullTarget);", StringComparison.Ordinal),
             "vanilla world shaders and cached LOD terrain share the dual-channel horizon handoff (with smooth low-sun 1.72 deg blend on vanilla)");
-        c.True(finish.Contains("vhHorizonFullShadow = clamp((vhHorizonRg.y - (yLevel + 0.5)) / 3.0, 0.0, 1.0);", StringComparison.Ordinal)
-                && patcherSrc.Contains("vhHorizonFullShadow = clamp((vhHorizonRg.y - (vhYLevel + 0.5)) / 3.0, 0.0, 1.0);", StringComparison.Ordinal),
-            "both LOD and vanilla share the dev.19 full-horizon ceiling threshold (+0.5 / 3.0)");
+        c.True(finish.Contains("vhHorizonFullShadow = vhSampleHorizonShadow(vhHorizonFull, yLevel, 0.5, 3.0);", StringComparison.Ordinal)
+                && patcherSrc.Contains("vhHorizonFullShadow = vhSampleHorizonShadow(vhHorizonFull, vhYLevel, 0.5, 3.0);", StringComparison.Ordinal)
+                && finish.Contains("float vhHorizonFarShadow = vhSampleHorizonShadow(vhHorizonFar, yLevel, 1.0, 4.0);", StringComparison.Ordinal)
+                && patcherSrc.Contains("float vhHorizonFarShadow = vhSampleHorizonShadow(vhHorizonFar, vhYLevel, 1.0, 4.0);", StringComparison.Ordinal)
+                && patcherSrc.Contains("if (vhSunDiscParams.y <= 0.0) return clamp((c.x - (y + bias)) / ramp, 0.0, 1.0);", StringComparison.Ordinal),
+            "both LOD and vanilla share the dev.19 full-horizon ceiling threshold (+0.5 / 3.0) and far one (+1.0 / 4.0), exact at radius 0");
         c.True(finish.Contains("vhShadowed = mix(max(vhShadowed, vhShadow3d), max(vhHorizonFullShadow, vhWallShadow), vhHorizonBoxFade);", StringComparison.Ordinal)
                 && finish.Contains("vhShadowed = max(vhShadowed, mix(vhShadow3d, vhWallShadow, vhWallFade));", StringComparison.Ordinal)
                 && finish.Contains("smoothstep(0.0, 0.05, -dot(normal, vhSun))", StringComparison.Ordinal)
@@ -601,10 +609,13 @@ public static class TerrainShadowChecks
         c.True(horizonVsh.All(ch => ch < 128) && horizonFsh.All(ch => ch < 128)
                 && horizonFsh.Contains("vhHeightField", StringComparison.Ordinal)
                 && horizonFsh.Contains("texelFetch", StringComparison.Ordinal)
-                && horizonFsh.Contains("float climbFull = vhSunRise * t;", StringComparison.Ordinal)
-                && horizonFsh.Contains("if (climbFull > 384.0) break;", StringComparison.Ordinal)
-                && horizonFsh.Contains("float climbFar = vhSunRise * (t + 4.0);", StringComparison.Ordinal)
-                && horizonFsh.Contains("if (climbFar <= 384.0) farCeil = max(farCeil, h - climbFar);", StringComparison.Ordinal)
+                && horizonFsh.Contains("vec4 climbFull = vhHorizonSlopes * t;", StringComparison.Ordinal)
+                && horizonFsh.Contains("if (vhHorizonSlopes.x * t > 384.0) break;", StringComparison.Ordinal)
+                && horizonFsh.Contains("vec4 climbFar = vhHorizonSlopes * (t + 4.0);", StringComparison.Ordinal)
+                && horizonFsh.Contains("lessThanEqual(climbFar, vec4(384.0))", StringComparison.Ordinal)
+                && horizonFsh.Contains("lessThanEqual(climbFull, vec4(384.0))", StringComparison.Ordinal)
+                && horizonFsh.Contains("fullCeil = max(fullCeil, farCeil);", StringComparison.Ordinal)
+                && !horizonFsh.Contains("vhSunRise", StringComparison.Ordinal)
                 && !horizonFsh.Contains("vhLodCenterRel", StringComparison.Ordinal)
                 && LodTerrainRenderer.HorizonShadowMapResolution == 1024,
             "lodhorizonshadow shaders are pure ASCII, sweep via texelFetch at 1024x1024, use unbiased t for fullCeil, and preserve +4 / 384 cutoff on farCeil");
@@ -741,8 +752,11 @@ public static class TerrainShadowChecks
         int rollbackAt = vanillaShadowsSrc.IndexOf("BindVanillaWorldWithRollback(", StringComparison.Ordinal);
         int shadowBindAt = vanillaShadowsSrc.IndexOf("BindVanillaShadowUniforms(s.Program)", rollbackAt > 0 ? rollbackAt : 0, StringComparison.Ordinal);
         int lightningAt = vanillaShadowsSrc.IndexOf("ApplyGroundLightning(s.Program, vanilla: true)", shadowBindAt > 0 ? shadowBindAt : 0, StringComparison.Ordinal);
-        int bindTexAt = vanillaShadowsSrc.IndexOf("BindSampler2D(program, \"vhHorizonShadowMap\"", StringComparison.Ordinal);
-        int enableOnAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhVanillaShadowsOn\", 1);", StringComparison.Ordinal);
+        int bindTexAt = vanillaShadowsSrc.IndexOf("BindHorizonSamplerArray(program, horizon);", StringComparison.Ordinal);
+        int assignHorizonAt = vanillaShadowsSrc.IndexOf("        AssignHorizonSamplerUnit(program);", StringComparison.Ordinal);
+        c.True(assignHorizonAt > firstSamplerAt && assignHorizonAt < rollbackAt && firstSamplerAt > 0,
+            "BindVanillaWorldShadows assigns the hidden horizon array sampler's unit by location before the early-return path (and before the rollback binds)");
+        int enableOnAt =vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhVanillaShadowsOn\", 1);", StringComparison.Ordinal);
         int enableSteadyAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhSteadyWeatherOn\", steadyWeatherActive ? 1 : 0);", StringComparison.Ordinal);
         c.True(clearOnAt > 0 && clearSteadyAt > clearOnAt && clearLiveAt > clearSteadyAt
                 && clearLowSunAt > clearLiveAt && clearHorizonAt > clearLowSunAt && clearFlashAt > clearHorizonAt
@@ -1470,20 +1484,21 @@ public static class TerrainShadowChecks
                 float dot = ox * fx + oy * fy + oz * fz;
                 c.True(onMode && !mode && Math.Abs(fy - y) < 1e-7f && Math.Abs(oy - LowSunShadowMath.ShadowSunMinY) < 1e-6f
                         && dot >= LodShadowMapMath.SunDotThreshold
-                        && !LodTerrainRenderer.HorizonShadowBakeReusable(true, onMode, mode, dot, false, false)
-                        && !LodTerrainRenderer.HorizonShadowBakeReusable(true, mode, onMode, dot, false, false),
+                        && !HorizonSunDiscMath.CanReuseHorizonBake(true, onMode, mode, 0f, 0f, default, y, dot, false, false)
+                        && !HorizonSunDiscMath.CanReuseHorizonBake(true, mode, onMode, 0f, 0f, default, y, dot, false, false)
+                        && HorizonSunDiscMath.MustRebuildNow(true, onMode, mode, 0f, 0f, default, y),
                     $"on -> {name} (and back) at a fixed 1.2 deg sun and camera rebuilds the horizon bake though the sun is within tolerance");
             }
-            c.True(LodTerrainRenderer.HorizonShadowBakeReusable(true, true, true, 1f, false, false)
-                    && LodTerrainRenderer.HorizonShadowBakeReusable(true, false, false, 1f, false, false)
-                    && !LodTerrainRenderer.HorizonShadowBakeReusable(false, true, true, 1f, false, false)
-                    && !LodTerrainRenderer.HorizonShadowBakeReusable(true, true, true, 0.99f, false, false)
-                    && !LodTerrainRenderer.HorizonShadowBakeReusable(true, true, true, 1f, true, false)
-                    && !LodTerrainRenderer.HorizonShadowBakeReusable(true, true, true, 1f, false, true),
+            c.True(HorizonSunDiscMath.CanReuseHorizonBake(true, true, true, 0f, 0f, default, 0.02f, 1f, false, false)
+                    && HorizonSunDiscMath.CanReuseHorizonBake(true, false, false, 0f, 0f, default, 0.02f, 1f, false, false)
+                    && !HorizonSunDiscMath.CanReuseHorizonBake(false, true, true, 0f, 0f, default, 0.02f, 1f, false, false)
+                    && !HorizonSunDiscMath.CanReuseHorizonBake(true, true, true, 0f, 0f, default, 0.02f, 0.99f, false, false)
+                    && !HorizonSunDiscMath.CanReuseHorizonBake(true, true, true, 0f, 0f, default, 0.02f, 1f, true, false)
+                    && !HorizonSunDiscMath.CanReuseHorizonBake(true, true, true, 0f, 0f, default, 0.02f, 1f, false, true),
                 "same mode, still sun, camera and heights reuse the bake; anything else rebuilds");
-            c.True(horizonSrc.Contains("if (horizonShadowValid && horizonShadowLowSunBake != lowSunBake)\n            horizonShadowValid = false;", StringComparison.Ordinal)
+            c.True(horizonSrc.Contains("if (horizonShadowValid && HorizonSunDiscMath.MustRebuildNow(true, horizonShadowLowSunBake, lowSunBake,", StringComparison.Ordinal)
                     && horizonSrc.Contains("horizonShadowLowSunBake = lowSunBake;", StringComparison.Ordinal)
-                    && horizonSrc.Contains("if (HorizonShadowBakeReusable(horizonShadowValid, horizonShadowLowSunBake, lowSunBake,", StringComparison.Ordinal),
+                    && horizonSrc.Contains("HorizonSunDiscMath.CanReuseHorizonBake(horizonShadowValid, horizonShadowLowSunBake, lowSunBake,", StringComparison.Ordinal),
                 "a bake-mode change invalidates the map before reuse or the one-frame deferral, and each bake records its mode");
         }
         // The legacy fade the shaders keep for fade < 0 equals the quality-0 seam's off branch everywhere.
@@ -1864,15 +1879,17 @@ public static class TerrainShadowChecks
             GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes", "shaders", "lodhorizonshadow.fsh"));
         string fogVolFsh = File.ReadAllText(Path.Combine(
             GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes", "shaders", "lodsilhouettefogvolume.fsh"));
-        c.True(horizonCs.Contains("PixelInternalFormat.Rg16", StringComparison.Ordinal)
-                && horizonCs.Contains("PixelFormat.Rg", StringComparison.Ordinal)
+        c.True(horizonCs.Contains("PixelInternalFormat.Rgba16,", StringComparison.Ordinal)
+                && horizonCs.Contains("TextureTarget.Texture2DArray", StringComparison.Ordinal)
+                && horizonCs.Contains("FramebufferAttachment.ColorAttachment1", StringComparison.Ordinal)
+                && !horizonCs.Contains("PixelInternalFormat.Rg16", StringComparison.Ordinal)
                 && !horizonCs.Contains("vhUse3dMap", StringComparison.Ordinal),
-            "horizon shadow target is RG16 and mode-independent");
+            "horizon shadow target is a two-layer RGBA16 array written by one MRT pass and mode-independent");
         c.True(!horizonFsh.Contains("vhUse3dMap", StringComparison.Ordinal)
                 && horizonFsh.Contains("float t = 8.0;", StringComparison.Ordinal)
-                && horizonFsh.Contains("if (climbFar <= 384.0) farCeil = max(farCeil, h - climbFar);", StringComparison.Ordinal)
-                && fogVolFsh.Contains("vhHorizonShadowMap, (point.xz + vhShadowWrap) / vhShadowSpan, 0.0).g * 4096.0", StringComparison.Ordinal)
-                && fogVolFsh.Contains("float shadowed = clamp((ceiling - (worldY + 0.5)) / 3.0, 0.0, 1.0);", StringComparison.Ordinal)
+                && horizonFsh.Contains("farCeil = mix(farCeil, max(farCeil, vec4(h) - climbFar), lessThanEqual(climbFar, vec4(384.0)));", StringComparison.Ordinal)
+                && fogVolFsh.Contains("vec3((point.xz + vhShadowWrap) / vhShadowSpan, 1.0), 0.0) * 4096.0", StringComparison.Ordinal)
+                && fogVolFsh.Contains("float shadowed = vhSampleHorizonShadow(ceilings, worldY, 0.5, 3.0);", StringComparison.Ordinal)
                 && fogVolFsh.Contains("float shade = mix(clearCap, cloudCap, cloudMix);", StringComparison.Ordinal),
             "lodhorizonshadow bakes R=far(>=48) and G=full(>=8) in one pass and seam fog matches terrain G ramp (+0.5/3.0) and clear/cloud blend");
 
