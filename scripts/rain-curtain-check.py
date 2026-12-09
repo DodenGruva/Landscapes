@@ -1804,17 +1804,18 @@ void main()
             g_ceil=flat_tex, normalized_horizon=True, shadow_sun=low_sun(2.0), far_fade=1.0,
             disc=(math.radians(alpha), disc_r)), 0.0)
 
-    # 1.72 deg (sun.y 0.03) handoff to the 3D map near the camera (-200, inside the lit 3D box, R = 0):
-    # below it the horizon G ceiling plus fading fine shadows, above it the 3D map at smoothstep(0.03, 0.08).
+    # Low-sun mode uses the same live 3D map on both sides of the old elevation cutoff.
     below, above = (math.sqrt(1.0 - 0.0299 ** 2), 0.0299, 0.0), (math.sqrt(1.0 - 0.0301 ** 2), 0.0301, 0.0)
-    for name, g_ceil, fine_h in (('mountain', 300., 0.), ('fine_only', 0., 500.)):
-        lo = eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=below, map3d=0, horizon=1, g_ceil=g_ceil,
-                       fine_h=fine_h, lod_depth=0.9, shadow_sun=below, far_fade=1.0)
-        hi = eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=above, map3d=1, horizon=1, g_ceil=g_ceil,
-                       fine_h=fine_h, lod_depth=0.9, shadow_sun=above, far_fade=1.0)
-        assert abs(lo - hi) < 0.01, ('lowsun_172_continuous_' + name, lo, hi)
-        report['lowsun_172_' + name] = (lo, hi)
-    # Off keeps dev.54 exactly, including its step at 1.72 deg under a mountain.
+    for degrees, sun in ((1.5, clamp_sun), (1.71, below), (1.73, above), (2.5, low_sun(2.5))):
+        for horizon in (0, 1):
+            common = dict(world_pos=(-200., 0., 0.), sun=sun, horizon=horizon, shadow_sun=sun, far_fade=1.0)
+            assert_wall(f'lowsun_3d_{degrees:g}_horizon{horizon}_blocked',
+                        eval_wall(prog_packed, lod_depth=0.2, fine_h=500., **common), 1.0)
+            assert_wall(f'lowsun_3d_{degrees:g}_horizon{horizon}_lit',
+                        eval_wall(prog_packed, lod_depth=0.9, fine_h=500., **common), 0.0)
+            assert_wall(f'lowsun_fine_fallback_{degrees:g}_horizon{horizon}',
+                        eval_wall(prog_packed, map3d=0, fine_h=500., **common), 1.0)
+    # Off preserves the legacy response on both sides of 1.72 deg.
     lo_off = eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=below, map3d=0, horizon=1, g_ceil=300., lod_depth=0.9)
     hi_off = eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=above, map3d=1, horizon=1, g_ceil=300., lod_depth=0.9)
     t = (0.0299 - 0.003) / (0.05 - 0.003)
@@ -1822,29 +1823,16 @@ void main()
     assert abs(lo_off - (1.0 - 0.60 * legacy_fade)) < 2e-3, ('lowsun_off_below_legacy_fade', lo_off)
     assert abs(hi_off - 1.0) < 2e-3, ('lowsun_off_above_uses_lit_3d', hi_off)
     report['lowsun_off_172'] = (lo_off, hi_off)
-    # Clamped sun below 1.5 deg: fine shadows keep 1 - smoothstep(0.015, 0.03, sin 1.5 deg) ~ 0.16 of their share.
-    fine_clamped = eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=raw_m1, map3d=0, horizon=1, g_ceil=0.,
-                             fine_h=500., shadow_sun=clamp_sun, far_fade=fade_m1)
-    t = (clamp_y - 0.015) / 0.015
-    assert_wall('lowsun_clamped_fine_share', fine_clamped, fade_m1 * (1.0 - t * t * (3.0 - 2.0 * t)))
+    # The direct term already holds emergence for fine fallback, 3D PCF and the packed wall.
+    for horizon in (0, 1):
+        common = dict(sun=raw_m1, shadow_sun=clamp_sun, far_fade=fade_m1, horizon=horizon)
+        assert_wall(f'lowsun_emerging_fine_horizon{horizon}',
+                    eval_wall(prog_packed, world_pos=(-200., 0., 0.), map3d=0, fine_h=500., **common), fade_m1)
+        assert_wall(f'lowsun_emerging_3d_horizon{horizon}',
+                    eval_wall(prog_packed, world_pos=(-200., 0., 0.), lod_depth=0.2, **common), fade_m1)
+        assert_wall(f'lowsun_emerging_wall_horizon{horizon}',
+                    eval_wall(prog_packed, world_pos=(-520., 0., 0.), lod_depth=0.9, **common), fade_m1)
 
-    # Same 1.72 deg handoff with NO horizon map (horizon=0) and a lit 3D sample: the 3D map's readiness at
-    # sun.y 0.03 must not drop the coarse ladder's inner steps or the fine march before smoothstep(0.03, 0.08)
-    # brings the 3D map in. coarse_h 110 blocks only the inner steps (ray 101.5 + 0.03 * along), fine_h 500
-    # blocks the fine march; both shade fully below the cutoff.
-    for name, coarse_h, fine_h in (('coarse', 110., 0.), ('fine', 0., 500.), ('both', 110., 500.)):
-        lo = eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=below, map3d=0, horizon=0,
-                       coarse_h=coarse_h, fine_h=fine_h, lod_depth=0.9, shadow_sun=below, far_fade=1.0)
-        hi = eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=above, map3d=1, horizon=0,
-                       coarse_h=coarse_h, fine_h=fine_h, lod_depth=0.9, shadow_sun=above, far_fade=1.0)
-        assert abs(lo - (1.0 - 0.60)) < 2e-3, ('lowsun_172_no_horizon_shaded_below_' + name, lo)
-        assert abs(lo - hi) < 0.01, ('lowsun_172_no_horizon_continuous_' + name, lo, hi)
-        report['lowsun_172_no_horizon_' + name] = (lo, hi)
-    # Halfway into the 3D fade (sun.y 0.055) the fallback keeps half its share while the lit 3D map adds nothing.
-    mid = (math.sqrt(1.0 - 0.055 ** 2), 0.055, 0.0)
-    assert_wall('lowsun_no_horizon_fallback_half',
-                eval_wall(prog_packed, world_pos=(-200., 0., 0.), sun=mid, map3d=1, horizon=0, coarse_h=0., fine_h=500.,
-                          lod_depth=0.9, shadow_sun=mid, far_fade=1.0), 0.5)
     # Off keeps dev.54 exactly: the 3D map's readiness drops both fallbacks at once.
     for name, coarse_h, fine_h in (('coarse', 110., 0.), ('fine', 0., 500.)):
         assert_wall('lowsun_off_no_horizon_above_' + name,

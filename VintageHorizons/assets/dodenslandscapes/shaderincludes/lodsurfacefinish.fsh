@@ -134,9 +134,8 @@
     // full distant dial following the sun's own height so far ridges keep long sunrise/sunset
     // shadows without creating a step at the vanilla handoff (dev.52).
     //
-    // Low-sun shadows (0.5.4-dev.56): shadows are cast from vhShadowSunPos (never below 1.5 deg) and
-    // fade in with the sun's emergence (vhFarShadowFade, -2.25..+1.5 deg). Across the 3D map's 1.72 deg
-    // start, the horizon map stands in for it until smoothstep(0.03, 0.08) brings it in, as on vanilla.
+    // Low-sun direct strength already includes emergence (vhFarShadowFade, -2.25..+1.5 deg).
+    // While the sun emerges, the 3D map uses the same shadow sun, held at or above 1.5 deg.
     float vhHillDark = 0.0;
     vec3 vhSun = dot(vhShadowSunPos, vhShadowSunPos) > 0.0001 ? normalize(vhShadowSunPos) : normalize(sunPosition);
     bool vhLowSunOn = vhFarShadowFade >= 0.0;
@@ -160,10 +159,7 @@
             float vhShadowed = 0.0;
             bool vhUse3dMap = vhLodShadowMapReady == 1 && vhSmallShadowShare > 0.0;
             float vhBoxDist = vhUse3dMap ? length(worldPos.xz + vhLodShadowOffset.xz) : 0.0;
-            float vhSun3dFade = smoothstep(0.03, 0.08, vhSun.y);
-            // Low sun without the horizon map: the 3D map is ready from 1.72 deg but adds nothing until
-            // smoothstep(0.03, 0.08) brings it in, so the coarse ladder's inner steps and the fine march keep
-            // their share and hand it over as the 3D map fades in. 0 when off or with the horizon map (dev.54).
+            float vhSun3dFade = vhLowSunOn ? 1.0 : smoothstep(0.03, 0.08, vhSun.y);
             float vhFallbackKeep = vhLowSunOn && vhUse3dMap && vhHorizonShadowReady != 1 ? 1.0 - vhSun3dFade : 0.0;
             bool vhHorizonUsed = false;
             float vhHorizonFullShadow = 0.0;
@@ -254,7 +250,7 @@
                             texture(vhLodShadowMap, vec3(vhLs.xy + vec2( 0.75,  0.25) * vhTexel, vhZ)) +
                             texture(vhLodShadowMap, vec3(vhLs.xy + vec2(-0.25,  0.75) * vhTexel, vhZ)));
                     }
-                    vhShadow3d = (1.0 - vhLit) * smoothstep(0.03, 0.08, vhSun.y) * vhSmallShadowShare;
+                    vhShadow3d = (1.0 - vhLit) * vhSun3dFade * vhSmallShadowShare;
                 }
             }
             float vhFineKeep = vhUse3dMap ? vhFallbackKeep : 1.0;
@@ -274,9 +270,6 @@
                     vhNear *= 1.55;
                 }
                 float vhFineShare = vhSmallShadowShare * vhFineKeep;
-                // Low sun: hand fine shadows to the 3D map's zero start at 1.72 deg, as vanilla does.
-                if (vhLowSunOn && vhHorizonUsed && vhSun.y < 0.03)
-                    vhFineShare *= 1.0 - smoothstep(0.015, 0.03, vhSun.y);
                 vhShadowed = max(vhShadowed, vhSmall * vhFineShare
                     * (1.0 - smoothstep(0.85 * vhFineShadowReach, vhFineShadowReach, vhFromCamera)));
             }
@@ -291,7 +284,7 @@
             if (!translucent && band != 1 && vhFaceAxis < 4 && abs(normal.y) < 0.5)
             {
                 vhWallShadow = smoothstep(0.0, 0.05, -dot(normal, vhSun))
-                    * smoothstep(0.03, 0.08, vhSun.y) * vhSmallShadowShare;
+                    * vhSun3dFade * vhSmallShadowShare;
             }
 #endif
             if (vhHorizonUsed && vhUse3dMap)

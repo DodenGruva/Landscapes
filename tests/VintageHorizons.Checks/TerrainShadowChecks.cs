@@ -29,8 +29,121 @@ public static partial class TerrainShadowChecks
         Haze(c);
         OnVanillaTerrain(c);
         Lod3dShadowMap(c);
+        Lod3dShadowSunAdmission(c);
+        ShadowProbeReport(c);
         PrepareStaggerAndBlockTableStaging(c);
         SunDiscPenumbra(c);
+    }
+
+    static void Lod3dShadowSunAdmission(Check c)
+    {
+        static float SinDeg(float degrees) => MathF.Sin(degrees * MathF.PI / 180f);
+        const float azimuthX = 0.6f, azimuthZ = 0.8f;
+        foreach (var (degrees, rawY, expectedLowSun, legacyAdmits) in new[]
+        {
+            (-3f, LowSunShadowMath.DirectionLeadInStartSunY, false, false),
+            (-2.25f, LowSunShadowMath.EmergenceStartSunY, false, false),
+            (-1f, SinDeg(-1f), true, false),
+            (0f, 0f, true, false),
+            (1.5f, LowSunShadowMath.ShadowSunMinY, true, false),
+            (1.72f, SinDeg(1.72f), true, true),
+            (2.5f, SinDeg(2.5f), true, true),
+            (4.6f, SinDeg(4.6f), true, true)
+        })
+        {
+            float flat = MathF.Sqrt(1f - rawY * rawY);
+            float rawX = flat * azimuthX, rawZ = flat * azimuthZ;
+            var sun = LowSunShadowMath.EvaluateShadowSun(true, rawX, rawY, rawZ, rawY, 1f, 0f);
+            foreach (var (enabled, current, selected, directionActive, label) in new[]
+            {
+                (true, true, sun.SunSelected, sun.ShadowSunActive, "current solar snapshot"),
+                (false, true, sun.SunSelected, sun.ShadowSunActive, "session off"),
+                (LowSunShadowMath.IsEffectivelyEnabled(true, 0f), true, sun.SunSelected, sun.ShadowSunActive, "zero strength"),
+                (true, true, LowSunShadowMath.IsSunSelected(0f, 1f), sun.ShadowSunActive, "moon selected"),
+                (true, false, sun.SunSelected, sun.ShadowSunActive, "stale snapshot"),
+                (true, true, sun.SunSelected, false, "unusable shadow direction")
+            })
+            {
+                bool admitted = LowSunShadowMath.Lod3dShadowSun(
+                    enabled, current, selected, directionActive, sun.Emergence, sun.X, sun.Y, sun.Z, rawX, rawY, rawZ,
+                    out float x, out float y, out float z, out float minSunY, out bool lowSunMode);
+                bool expectMode = label == "current solar snapshot" && expectedLowSun;
+                c.Eq(expectMode || legacyAdmits, admitted, $"3D map admission at {degrees} deg, {label}");
+                c.Eq(expectMode, lowSunMode, $"3D map direction mode at {degrees} deg, {label}");
+                c.Eq(expectMode ? LowSunShadowMath.ShadowSunMinY - 1e-4f : LodShadowMapMath.MinSunY, minSunY,
+                    $"3D map elevation floor at {degrees} deg, {label}");
+                c.Eq(expectMode ? (sun.X, sun.Y, sun.Z) : (rawX, rawY, rawZ), (x, y, z),
+                    $"3D map direction at {degrees} deg, {label}");
+                if (expectMode)
+                {
+                    c.Near(Math.Max(rawY, LowSunShadowMath.ShadowSunMinY), y, 1e-6, $"3D map shadow elevation at {degrees} deg");
+                    c.Near(azimuthX / azimuthZ, x / z, 1e-6, $"3D map preserves azimuth at {degrees} deg");
+                }
+            }
+        }
+
+        foreach ((float x, float y, float z) in new[]
+        {
+            (float.NaN, 1f, 0f), (0f, float.PositiveInfinity, 0f), (0f, 1f, float.NegativeInfinity),
+            (0f, 0f, 0f), (0f, 1e-5f, 0f), (4f, 0.1f, 0f)
+        })
+        {
+            c.True(!LowSunShadowMath.Lod3dShadowSun(false, true, true, true, 1f, 0f, 1f, 0f, x, y, z,
+                out _, out _, out _, out _, out _), $"3D map rejects invalid or too-low raw direction ({x}, {y}, {z})");
+            c.True(!LowSunShadowMath.Lod3dShadowSun(true, true, true, true, 1f, x, y, z, 0f, 1f, 0f,
+                out _, out _, out _, out _, out _), $"3D map rejects invalid or too-low shadow direction ({x}, {y}, {z})");
+        }
+
+        float floor = LowSunShadowMath.ShadowSunMinY;
+        var direction = new Vec3f(MathF.Sqrt(1f - floor * floor), floor, 0f);
+        var render = new float[16];
+        var sample = new float[16];
+        c.True(!LodShadowMapMath.BuildMatrices(direction, new Vec3d(), out _, render, sample),
+            "default 3D matrix floor rejects the 1.5 deg shadow sun below 0.03");
+        c.True(LodShadowMapMath.BuildMatrices(direction, new Vec3d(), out _, render, sample, floor - 1e-4f)
+                && render.All(float.IsFinite) && sample.All(float.IsFinite),
+            "low-sun 3D matrix floor admits the clamped sun and produces finite matrices");
+    }
+
+    static void ShadowProbeReport(Check c)
+    {
+        // Uninitialized renderer and shaders with empty uniform tables let the diagnostic exercise
+        // off-mode and rollback without a world or an OpenGL context.
+        var renderer = (LodTerrainRenderer)System.Runtime.CompilerServices.RuntimeHelpers
+            .GetUninitializedObject(typeof(LodTerrainRenderer));
+        const System.Reflection.BindingFlags privateInstance =
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var type = typeof(LodTerrainRenderer);
+        var bind = type.GetMethod("BindVanillaShadowUniforms", privateInstance)!;
+        var rollback = type.GetMethod("RollbackVanillaWorldShadows", privateInstance)!;
+        var frameCounter = type.GetField("frameCounter", privateInstance)!;
+        var standard = new Vintagestory.Client.NoObf.ShaderProgram { PassName = "standard", ProgramId = 11 };
+        var opaque = new Vintagestory.Client.NoObf.ShaderProgram { PassName = "chunkopaque", ProgramId = 22 };
+        var topsoil = new Vintagestory.Client.NoObf.ShaderProgram { PassName = "chunktopsoil", ProgramId = 33 };
+        frameCounter.SetValue(renderer, 42L);
+        bind.Invoke(renderer, [standard]);
+        c.True(renderer.FormatShadowProbe().Contains("bind frame=42 outcome=Off pass=standard programId=11", StringComparison.Ordinal),
+            "shadow probe reports the latest program before a terrain bind");
+        bind.Invoke(renderer, [opaque]);
+        bind.Invoke(renderer, [standard]);
+        rollback.Invoke(renderer, [standard]);
+        c.True(renderer.FormatShadowProbe().Contains("bind frame=42 outcome=Off pass=chunkopaque programId=22", StringComparison.Ordinal),
+            "a later non-terrain bind or rollback does not replace the terrain probe");
+        bind.Invoke(renderer, [topsoil]);
+        rollback.Invoke(renderer, [topsoil]);
+        string report = renderer.FormatShadowProbe();
+        string[] lines = report.Split('\n');
+        c.True(lines.Length == 3 && lines[0].StartsWith("prepare frame=", StringComparison.Ordinal)
+                && lines[0].Contains("currentFrame=42", StringComparison.Ordinal)
+                && lines[0].Contains("rawSunDeg=0.00", StringComparison.Ordinal)
+                && lines[1].StartsWith("bind frame=42 outcome=RolledBack pass=chunktopsoil programId=33", StringComparison.Ordinal)
+                && lines[1].Contains("vanillaShadowsOn=False lowSun3d=False", StringComparison.Ordinal)
+                && lines[2].StartsWith("lod frame=", StringComparison.Ordinal),
+            "shadow probe formats three stage lines with frame IDs, degrees and cleared enables after rollback");
+        frameCounter.SetValue(renderer, 43L);
+        bind.Invoke(renderer, [standard]);
+        c.True(renderer.FormatShadowProbe().Contains("bind frame=43 outcome=Off pass=standard programId=11", StringComparison.Ordinal),
+            "the previous frame's terrain probe does not mask the new frame's bind");
     }
 
     static void Lod3dShadowMap(Check c)
@@ -498,7 +611,7 @@ public static partial class TerrainShadowChecks
         {
             includesField.SetValue(null, incMap);
             string[] requiredSamplers = ["vhShadowHeights", "vhFineShadowHeights", "vhCloudShadowBounds", "vhCloudShadowProjection"];
-            string[] requiredUniforms = ["vhVanillaShadowsOn", "vhVanillaLiveCascades", "vhCameraY", "vhSunPos", "vhDirectShadow",
+            string[] requiredUniforms = ["vhVanillaShadowsOn", "vhVanillaLiveCascades", "vhLowSun3d", "vhCameraY", "vhSunPos", "vhDirectShadow",
                 "vhCloudFadeOn", "vhCloudShadowStrength", "vhCloudMixScale", "vhShadowWrap", "vhShadowSpan", "vhShadowReach",
                 "vhSmallShadowShare", "vhFineShadowWrap", "vhFineShadowSpan", "vhFineShadowReach",
                 "vhHorizonShadowReady", "vhVanillaCastReach", "vhVanillaShadowMatrix", "vhShadowSplitDebug", "vhSunDiscParams"];
@@ -585,9 +698,11 @@ public static partial class TerrainShadowChecks
                 && finish.Contains("vhShadowed = mix(vhHorizonFarShadow, vhHorizonFullShadow, vhHorizonNearBlend);", StringComparison.Ordinal)
                 && patcherSrc.Contains("float vhFullTarget = vhLowSunHorizon == 1 ? mix(1.0 - vhVanillaCov, vhHorizonNearBlend, vhSun3dFade) : vhHorizonNearBlend;", StringComparison.Ordinal)
                 && patcherSrc.Contains("if (vhLowSunHorizon == 1) vhHorizonBoxFade *= vhSun3dFade;", StringComparison.Ordinal)
-                && patcherSrc.Contains("if (vhLowSunHorizonMix) vhFineShare *= (1.0 - smoothstep(0.015, 0.03, vhSunPos.y));", StringComparison.Ordinal)
+                && patcherSrc.Contains("float vhSun3dFade = vhLowSun3d == 1 ? 1.0 : smoothstep(0.03, 0.08, vhSunPos.y);", StringComparison.Ordinal)
+                && patcherSrc.Contains("vhShadow3d = (1.0 - vhLit) * vhSun3dFade * vhSmallShadowShare;", StringComparison.Ordinal)
+                && !patcherSrc.Contains("smoothstep(0.015, 0.03, vhSunPos.y)", StringComparison.Ordinal)
                 && patcherSrc.Contains("vhShadowed = mix(vhHorizonFarShadow, vhHorizonFullShadow, vhFullTarget);", StringComparison.Ordinal),
-            "vanilla world shaders and cached LOD terrain share the dual-channel horizon handoff (with smooth low-sun 1.72 deg blend on vanilla)");
+            "vanilla world shaders share the spatial horizon handoff and preserve full fine fallback through sunrise");
         c.True(finish.Contains("vhHorizonFullShadow = vhSampleHorizonShadow(vhHorizonFull, yLevel, 0.5, 3.0);", StringComparison.Ordinal)
                 && patcherSrc.Contains("vhHorizonFullShadow = vhSampleHorizonShadow(vhHorizonFull, vhYLevel, 0.5, 3.0);", StringComparison.Ordinal)
                 && finish.Contains("float vhHorizonFarShadow = vhSampleHorizonShadow(vhHorizonFar, yLevel, 1.0, 4.0);", StringComparison.Ordinal)
@@ -748,23 +863,28 @@ public static partial class TerrainShadowChecks
         int clearLiveAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhVanillaLiveCascades\", 0);", StringComparison.Ordinal);
         int clearLowSunAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhLowSunFloor\", 0f);", StringComparison.Ordinal);
         int clearHorizonAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhLowSunHorizon\", 0);", StringComparison.Ordinal);
+        int clear3dAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhLowSun3d\", 0);", StringComparison.Ordinal);
         int clearFlashAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhGroundFlashCount\", 0);", StringComparison.Ordinal);
-        int clearCallAt = vanillaShadowsSrc.IndexOf("ClearVanillaWorldEnableUniforms(program);", StringComparison.Ordinal);
+        int bindMethodAt = vanillaShadowsSrc.IndexOf("void BindVanillaShadowUniforms(ShaderProgramBase program)", StringComparison.Ordinal);
+        int clearCallAt = vanillaShadowsSrc.IndexOf("ClearVanillaWorldEnableUniforms(program);", Math.Max(0, bindMethodAt), StringComparison.Ordinal);
         int firstSamplerAt = vanillaShadowsSrc.IndexOf("AssignSamplerUnit(program, \"vhShadowHeights\");", StringComparison.Ordinal);
         int rollbackAt = vanillaShadowsSrc.IndexOf("BindVanillaWorldWithRollback(", StringComparison.Ordinal);
         int shadowBindAt = vanillaShadowsSrc.IndexOf("BindVanillaShadowUniforms(s.Program)", rollbackAt > 0 ? rollbackAt : 0, StringComparison.Ordinal);
         int lightningAt = vanillaShadowsSrc.IndexOf("ApplyGroundLightning(s.Program, vanilla: true)", shadowBindAt > 0 ? shadowBindAt : 0, StringComparison.Ordinal);
         int bindTexAt = vanillaShadowsSrc.IndexOf("BindHorizonSamplerArray(program, horizon);", StringComparison.Ordinal);
         int assignHorizonAt = vanillaShadowsSrc.IndexOf("        AssignHorizonSamplerUnit(program);", StringComparison.Ordinal);
-        c.True(assignHorizonAt > firstSamplerAt && assignHorizonAt < rollbackAt && firstSamplerAt > 0,
-            "BindVanillaWorldShadows assigns the hidden horizon array sampler's unit by location before the early-return path (and before the rollback binds)");
+        int offGateAt = vanillaShadowsSrc.IndexOf("if (!VanillaTerrainShadowsEnabled)", Math.Max(0, bindMethodAt), StringComparison.Ordinal);
+        c.True(assignHorizonAt > firstSamplerAt && assignHorizonAt < offGateAt && firstSamplerAt > 0,
+            "the vanilla binder assigns the hidden horizon array sampler's unit by location before any early return");
         int enableOnAt =vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhVanillaShadowsOn\", 1);", StringComparison.Ordinal);
         int enableSteadyAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhSteadyWeatherOn\", weatherLighting ? 1 : 0);", StringComparison.Ordinal);
         c.True(clearOnAt > 0 && clearSteadyAt > clearOnAt && clearLiveAt > clearSteadyAt
-                && clearLowSunAt > clearLiveAt && clearHorizonAt > clearLowSunAt && clearFlashAt > clearHorizonAt
-                && clearCallAt > clearFlashAt && firstSamplerAt > clearCallAt && rollbackAt > firstSamplerAt
-                && shadowBindAt > rollbackAt && lightningAt > shadowBindAt
-                && bindTexAt > lightningAt && enableSteadyAt > bindTexAt && enableOnAt > enableSteadyAt
+                && clearLowSunAt > clearLiveAt && clearHorizonAt > clearLowSunAt && clear3dAt > clearHorizonAt && clearFlashAt > clear3dAt
+                && clearCallAt > bindMethodAt && firstSamplerAt > clearCallAt && bindMethodAt > lightningAt
+                && shadowBindAt > rollbackAt && lightningAt > shadowBindAt && bindTexAt > firstSamplerAt
+                && vanillaShadowsSrc.Contains("static s => s.Self.RollbackVanillaWorldShadows(s.Program),", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("try { ClearVanillaWorldEnableUniforms(program); }", StringComparison.Ordinal)
+                && enableSteadyAt > bindTexAt && enableOnAt > enableSteadyAt
                 && vanillaShadowsSrc.Contains("finally\n        {\n            GL.ActiveTexture((TextureUnit)prevActive);\n        }", StringComparison.Ordinal),
             "BindVanillaWorldShadows clears all enable/lowsun/flash flags before sampler writes and fallible work, rolls back on throw, restores ActiveTexture in finally, and enables shadows only after all binds succeed");
 
@@ -1051,8 +1171,13 @@ public static partial class TerrainShadowChecks
         int lowSunBindAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhLowSunFloor\", shaderLowSunFloor);", StringComparison.Ordinal);
         int preparedGateAt = vanillaShadowsSrc.IndexOf("if (!preparedFrameReady)", StringComparison.Ordinal);
         int activeGateAt = vanillaShadowsSrc.IndexOf("if (!active && !ShadowSplitDebug)", StringComparison.Ordinal);
+        int noFallbackGateAt = vanillaShadowsSrc.IndexOf("if (fallbackTex == 0)", StringComparison.Ordinal);
+        int lowSun3dBindAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhLowSun3d\", lowSun3d ? 1 : 0);", StringComparison.Ordinal);
         c.True(lowSunBindAt > 0 && preparedGateAt > lowSunBindAt && activeGateAt > preparedGateAt,
             "vhVanillaLiveCascades and vhLowSunFloor bind before preparedFrameReady and terrain/cloud early returns");
+        c.True(noFallbackGateAt > activeGateAt && lowSun3dBindAt > noFallbackGateAt
+                && vanillaShadowsSrc.Contains("bool lowSun3d = lowSunSnapshotCurrent && lowSunSunSelected && lowSunShadowSunActive && lowSunEmergence > 0f;", StringComparison.Ordinal),
+            "vhLowSun3d stays cleared on floor-only paths and binds only for an emerging current solar snapshot");
         c.True(vanillaShadowsSrc.Contains("SetUniform(program, \"vhSeamShadowIntensity\", EffectiveSeamShadowIntensity());", StringComparison.Ordinal)
                 && vanillaShadowsSrc.Contains("EffectiveMapShadowIntensity()", StringComparison.Ordinal),
             "vhSeamShadowIntensity keeps unfloored lighting while SeamTerrainShadow uses EffectiveMapShadowIntensity");
@@ -1482,9 +1607,8 @@ public static partial class TerrainShadowChecks
                 && vanillaShadowsSrc.Contains("cloudSunFade = CloudSunFade(cal.SunPositionNormalized.Y);", StringComparison.Ordinal)
                 && vanillaShadowsSrc.Contains("lowSunSnapshotCurrent && lowSunClampSunActive && lowSunShadowSunActive", StringComparison.Ordinal),
             "vanilla hill shadows take the clamped sun only while the clamp is active; cloud fade keeps the real sun");
-        c.True(LowSunShadowMath.ShadowSunMinY < 0.03f
-                && Math.Abs((1f - SmoothStepRef(0.015f, 0.03f, LowSunShadowMath.ShadowSunMinY)) - 0.1615f) < 0.002f,
-            "clamped vhSunPos.y (sin 1.5 deg) stays inside vhLowSunHorizon's < 0.03 window, with the fine share continuous into 1.72 deg");
+        c.True(LowSunShadowMath.ShadowSunMinY < LodShadowMapMath.MinSunY,
+            "the clamped 1.5 deg direction sits below the legacy 3D floor and qualifies for the low-sun horizon fallback");
         c.True(horizonSrc.Contains("Vec3f shadowSun = LowSunShadowSunUniform();", StringComparison.Ordinal)
                 && horizonSrc.Contains("bool lowSunBake = !ReferenceEquals(shadowSun, NoShadowSun);", StringComparison.Ordinal)
                 && horizonSrc.Contains("bool sunUsable = LowSunShadowMath.HorizonBakeSun(lowSunBake,", StringComparison.Ordinal)
@@ -1519,7 +1643,11 @@ public static partial class TerrainShadowChecks
                 && finish.Contains("* (vhLowSunOn ? vhFarShadowFade : smoothstep(0.003, 0.05, vhSun.y));", StringComparison.Ordinal)
                 && finish.Contains("vhHorizonBoxFade *= vhSun3dFade;", StringComparison.Ordinal)
                 && finish.Contains("vhHorizonNearBlend = mix(1.0, vhHorizonNearBlend, vhSun3dFade);", StringComparison.Ordinal)
-                && finish.Contains("if (vhLowSunOn && vhHorizonUsed && vhSun.y < 0.03)", StringComparison.Ordinal)
+                && finish.Contains("float vhSun3dFade = vhLowSunOn ? 1.0 : smoothstep(0.03, 0.08, vhSun.y);", StringComparison.Ordinal)
+                && finish.Contains("vhShadow3d = (1.0 - vhLit) * vhSun3dFade * vhSmallShadowShare;", StringComparison.Ordinal)
+                && finish.ReplaceLineEndings("\n").Contains(
+                    "vhWallShadow = smoothstep(0.0, 0.05, -dot(normal, vhSun))\n                    * vhSun3dFade * vhSmallShadowShare;", StringComparison.Ordinal)
+                && !finish.Contains("smoothstep(0.015, 0.03, vhSun.y)", StringComparison.Ordinal)
                 && finish.Contains("float vhFallbackKeep = vhLowSunOn && vhUse3dMap && vhHorizonShadowReady != 1 ? 1.0 - vhSun3dFade : 0.0;", StringComparison.Ordinal)
                 && finish.Contains("int vhStartStep = vhUse3dMap && vhFallbackKeep <= 0.0 && vhBoxDist", StringComparison.Ordinal)
                 && finish.Contains("float vhFineKeep = vhUse3dMap ? vhFallbackKeep : 1.0;", StringComparison.Ordinal)
@@ -1528,7 +1656,7 @@ public static partial class TerrainShadowChecks
                 && mainRendererSrc.Contains("prog.Uniform(\"vhCloudSunFade\", cloudSunFade);", StringComparison.Ordinal)
                 && fogSrc.Contains("p.Uniform(\"vhCloudSunFade\", cloudSunFade);", StringComparison.Ordinal)
                 && fogFsh.Contains("cloudMix = blocked * vhCloudSunFade;", StringComparison.Ordinal),
-            "cached terrain casts from the shadow sun with the emergence fade and hands the horizon to the 3D map smoothly at 1.72 deg; clouds keep sunPosition");
+            "cached terrain uses one emergence fade, with a shared 3D and wall fade and full fine fallback through sunrise");
         c.True(fogFsh.Contains("float sunFade = lowSunOn ? vhFarShadowFade : smoothstep(0.003, 0.05, sun.y);", StringComparison.Ordinal)
                 && fogFsh.Contains("bool sunCasts = lowSunOn ? vhFarShadowFade > 0.0 : sun.y > 0.003;", StringComparison.Ordinal)
                 && fogFsh.Contains("vec3 sunDirection = normalize(vec3(sunPosition.x, max(sunPosition.y, 0.08), sunPosition.z));", StringComparison.Ordinal),

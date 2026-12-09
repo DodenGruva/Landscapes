@@ -22,6 +22,7 @@ public partial class LodTerrainRenderer
     LodGpuIndirectBuilder? lodShadowBuilder;
     bool lodShadowBuilderClustered;
     bool lodShadowShaderOk, lodShadowFailed, lodShadowValid, lodShadowSectionsDirty;
+    bool lodShadowLowSunMode;
     Vec3d lodShadowCenter = new();
     readonly Vec3f lodShadowSun = new();
     readonly Vec3f lodShadowTempSun = new();
@@ -97,39 +98,49 @@ public partial class LodTerrainRenderer
     /// </summary>
     bool UpdateLodShadowMap()
     {
+        long nowMs = Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency;
+        shadowProbe.Lod.Frame = frameCounter;
+        shadowProbe.Lod.LowSunMode = false;
+        shadowProbe.Lod.SunY = float.NaN;
         if (lodShadowFailed || !lodShadowShaderOk || lodShadowProg is not { LoadError: false, Disposed: false })
         {
             lodShadowValid = false;
-            return false;
+            return RecordLodShadowOutcome(ShadowLodOutcome.FailedOrNoShader, nowMs);
         }
         if (TerrainShadowStrength <= 0f || SmallShadowShare <= 0f)
         {
             lodShadowValid = false;
-            return false;
+            return RecordLodShadowOutcome(ShadowLodOutcome.Disabled, nowMs);
         }
         LodGpuGeometryMirror? mirror = gpuShadow.Mirror;
         if (mirror == null || opaqueSections.Count == 0)
         {
             lodShadowValid = false;
-            return false;
+            return RecordLodShadowOutcome(ShadowLodOutcome.NoMirrorOrSections, nowMs);
         }
         bool useClustered = (mirror.Retention & LodGpuGeometryRetention.ClusteredPacked) != 0;
         bool usePacked = (mirror.Retention & LodGpuGeometryRetention.Packed) != 0;
         if (!useClustered && !usePacked)
         {
             lodShadowValid = false;
-            return false;
+            return RecordLodShadowOutcome(ShadowLodOutcome.NoRetention, nowMs);
         }
 
-        lodShadowTempSun.Set(capi.World.Calendar.SunPositionNormalized);
-        if (lodShadowTempSun.Y < LodShadowMapMath.MinSunY)
+        Vec3f rawSun = capi.World.Calendar.SunPositionNormalized;
+        bool admitted = LowSunShadowMath.Lod3dShadowSun(
+            EffectiveLowSunShadowsEnabled, lowSunSnapshotFrame == frameCounter, lowSunSunSelected,
+            lowSunShadowSunActive, lowSunEmergence, lowSunShadowSun.X, lowSunShadowSun.Y, lowSunShadowSun.Z,
+            rawSun.X, rawSun.Y, rawSun.Z, out float x, out float y, out float z, out float minSunY, out bool lowSunMode);
+        shadowProbe.Lod.LowSunMode = lowSunMode;
+        shadowProbe.Lod.SunY = y;
+        if (!admitted)
         {
             lodShadowValid = false;
-            return false;
+            return RecordLodShadowOutcome(ShadowLodOutcome.SunBelowFloor, nowMs);
         }
+        lodShadowTempSun.Set(x, y, z);
 
-        long nowMs = Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency;
-        if (lodShadowValid)
+        if (lodShadowValid && lodShadowLowSunMode == lowSunMode)
         {
             double dx = camPos.X - lodShadowCenter.X;
             double dy = camPos.Y - lodShadowCenter.Y;
@@ -143,14 +154,14 @@ public partial class LodTerrainRenderer
             bool dirtyReady = lodShadowSectionsDirty
                 && (nowMs - lodShadowLastBuildMs) >= LodShadowMapMath.DirtyRefreshIntervalMs;
             if (!moved && !sunMoved && !dirtyReady)
-                return false;
+                return RecordLodShadowOutcome(ShadowLodOutcome.Cached, nowMs);
         }
 
         if (!LodShadowMapMath.BuildMatrices(lodShadowTempSun, camPos, out Vec3d snappedCenter,
-                lodShadowRenderMatrix, lodShadowSampleMatrix))
+                lodShadowRenderMatrix, lodShadowSampleMatrix, minSunY))
         {
             lodShadowValid = false;
-            return false;
+            return RecordLodShadowOutcome(ShadowLodOutcome.MatrixFailed, nowMs);
         }
 
         if (lodShadowBuilder == null || lodShadowBuilderClustered != useClustered)
@@ -165,14 +176,14 @@ public partial class LodTerrainRenderer
         {
             lodShadowFailed = true;
             lodShadowValid = false;
-            return false;
+            return RecordLodShadowOutcome(ShadowLodOutcome.NoDrawer, nowMs);
         }
 
         int added = PopulateLodShadowBuilder(mirror, snappedCenter, useClustered, out int partialFallbacks);
         if (added == 0)
         {
             lodShadowValid = false;
-            return false;
+            return RecordLodShadowOutcome(ShadowLodOutcome.NoSectionsAdded, nowMs);
         }
 
         try
@@ -183,11 +194,23 @@ public partial class LodTerrainRenderer
         {
             lodShadowValid = false;
             capi.Logger.Warning("[Landscapes] 3D LOD shadow map batch build skipped: {0}", e.Message);
-            return false;
+            return RecordLodShadowOutcome(ShadowLodOutcome.BuilderFailed, nowMs);
         }
 
-        RenderLodShadowMapPass(snappedCenter, lodShadowTempSun, nowMs, added, partialFallbacks);
-        return true;
+        RenderLodShadowMapPass(snappedCenter, lodShadowTempSun, lowSunMode, nowMs, added, partialFallbacks);
+        return RecordLodShadowOutcome(
+            lodShadowValid ? ShadowLodOutcome.Built : ShadowLodOutcome.FailedOrNoShader, nowMs, rendered: true);
+    }
+
+    bool RecordLodShadowOutcome(ShadowLodOutcome outcome, long nowMs, bool rendered = false)
+    {
+        ref var probe = ref shadowProbe.Lod;
+        probe.Outcome = outcome;
+        probe.Valid = lodShadowValid;
+        probe.Sections = LodShadowMapLastSections;
+        probe.Builds = LodShadowMapBuilds;
+        probe.AgeMs = LodShadowMapBuilds == 0 ? -1 : nowMs - lodShadowLastBuildMs;
+        return rendered;
     }
 
     struct LodShadowSectionSink : LodShadowMapMath.IShadowSectionSink
@@ -259,7 +282,7 @@ public partial class LodTerrainRenderer
     }
 
     void RenderLodShadowMapPass(
-        Vec3d snappedCenter, Vec3f sun, long nowMs, int sectionsAdded, int partialFallbacks)
+        Vec3d snappedCenter, Vec3f sun, bool lowSunMode, long nowMs, int sectionsAdded, int partialFallbacks)
     {
         LodGlStateSnapshot state = LodGlStateGuard.Capture(rainStateApi,
             LodGlStateMask.Program | LodGlStateMask.Framebuffers
@@ -312,6 +335,7 @@ public partial class LodTerrainRenderer
 
             lodShadowCenter.Set(snappedCenter.X, snappedCenter.Y, snappedCenter.Z);
             lodShadowSun.Set(sun.X, sun.Y, sun.Z);
+            lodShadowLowSunMode = lowSunMode;
             lodShadowLastBuildMs = nowMs;
             lodShadowSectionsDirty = false;
             lodShadowValid = true;

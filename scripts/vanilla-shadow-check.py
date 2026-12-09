@@ -635,6 +635,7 @@ void main() {
         seam_shadow=1.0,
         low_sun_floor=0.0,
         low_sun_horizon=0,
+        low_sun_3d=0,
         sun_pos=(0.9486833, 0.3162278, 0.0),
         direct=0.5,
         small=1.0,
@@ -697,6 +698,7 @@ void main() {
             "vhSteadyWeatherOn": steady,
             "vhVanillaLiveCascades": live_cascades,
             "vhLowSunHorizon": low_sun_horizon,
+            "vhLowSun3d": low_sun_3d,
             "vhCloudFadeOn": int(cloud_fade > 0.0),
             "vhCloudShadowBoundsReady": 0,
             "vhShadowSplitDebug": 0,
@@ -961,76 +963,47 @@ void main() {
         low_sun_horizon=1, sun_pos=low_sun_1deg, direct=0.40, small=1.0, map3d=0,
         horizon_ready=0, coarse=160.0)
     check("SQ1 horizon_ready == 0 with low_sun_horizon == 1 keeps caster check", b_no_hor_cov, 1.000)
-    # Paired 1.73 deg (map3d=1, sunY=0.0301) vs 1.71 deg (map3d=0, sunY=0.0299) continuity across partial and zero coverage:
-    # (a) Partial coverage (shadowRangeFar=200, x=130 -> far_cov == 0.500), lit R (80), shadowed G (140): both give 0.800.
-    sun_173 = (0.9995469, 0.0301, 0.0)
-    sun_171 = (0.9995529, 0.0299, 0.0)
-    b_173_half, cov_173, _ = eval_real(
-        sq1_prog, (130., 0., 0.), shadow_range_far=200.0, cast_reach=170.0, lod_depth=1.0, far_depth=1.0,
-        live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
-        low_sun_horizon=1, sun_pos=sun_173, direct=0.40, small=1.0, map3d=1,
-        horizon_ready=1, horizon_ceil=80.0, horizon_full_ceil=140.0)
-    b_171_half, cov_171, _ = eval_real(
-        sq1_prog, (130., 0., 0.), shadow_range_far=200.0, cast_reach=170.0, lod_depth=1.0, far_depth=1.0,
-        live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
-        low_sun_horizon=1, sun_pos=sun_171, direct=0.40, small=1.0, map3d=0,
-        horizon_ready=1, horizon_ceil=80.0, horizon_full_ceil=140.0)
-    assert 0.45 < cov_173 < 0.55 and 0.45 < cov_171 < 0.55, f"expected ~0.50 cov, got {cov_173}, {cov_171}"
-    check("SQ1 1.73 deg partial-cov (0.5) horizon blend matches below-cutoff", b_173_half, 0.800)
-    check("SQ1 1.71 deg partial-cov (0.5) horizon mix matches above-cutoff", b_171_half, 0.800)
-    # (b) Outer band (x=250 -> far_cov == 0.0, still inside 400m 3D box): both give 0.600 (zero pop at 1.72 deg).
-    b_173_out, cov_out_hi, _ = eval_real(
-        sq1_prog, (250., 0., 0.), shadow_range_far=200.0, cast_reach=170.0, lod_depth=1.0, far_depth=1.0,
-        live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
-        low_sun_horizon=1, sun_pos=sun_173, direct=0.40, small=1.0, map3d=1,
-        horizon_ready=1, horizon_ceil=80.0, horizon_full_ceil=140.0)
-    b_171_out, cov_out_lo, _ = eval_real(
-        sq1_prog, (250., 0., 0.), shadow_range_far=200.0, cast_reach=170.0, lod_depth=1.0, far_depth=1.0,
-        live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
-        low_sun_horizon=1, sun_pos=sun_171, direct=0.40, small=1.0, map3d=0,
-        horizon_ready=1, horizon_ceil=80.0, horizon_full_ceil=140.0)
-    assert cov_out_hi < 0.01 and cov_out_lo < 0.01, f"expected 0 cov at x=250, got {cov_out_hi}, {cov_out_lo}"
-    check("SQ1 1.73 deg outer-band (cov=0) matches below-cutoff", b_173_out, 0.600)
-    check("SQ1 1.71 deg outer-band (cov=0) matches above-cutoff", b_171_out, 0.600)
-    # (c) 400-480m 3D fade band (x=440, shadowRangeFar=677 -> far_cov ~= 0.500): vhHorizonBoxFade scales by vhSun3dFade.
-    b_173_fade, cov_fade_hi, _ = eval_real(
-        sq1_prog, (440., 0., 0.), shadow_range_far=677.0, cast_reach=575.0, lod_depth=1.0, far_depth=1.0,
-        live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
-        low_sun_horizon=1, sun_pos=sun_173, direct=0.40, small=1.0, map3d=1,
-        horizon_ready=1, horizon_ceil=80.0, horizon_full_ceil=140.0)
-    b_171_fade, cov_fade_lo, _ = eval_real(
-        sq1_prog, (440., 0., 0.), shadow_range_far=677.0, cast_reach=575.0, lod_depth=1.0, far_depth=1.0,
-        live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
-        low_sun_horizon=1, sun_pos=sun_171, direct=0.40, small=1.0, map3d=0,
-        horizon_ready=1, horizon_ceil=80.0, horizon_full_ceil=140.0)
-    assert 0.45 < cov_fade_hi < 0.55 and 0.45 < cov_fade_lo < 0.55, f"expected ~0.50 cov at x=440, got {cov_fade_hi}, {cov_fade_lo}"
-    check("SQ1 1.73 deg 400-480m fade band (cov=0.5) matches below-cutoff", b_173_fade, 0.800)
-    check("SQ1 1.71 deg 400-480m fade band (cov=0.5) matches above-cutoff", b_171_fade, 0.800)
-    # (d) Fine-only caster (R=80, G=80, fine=200, cov=0): no pop at 1.72 deg, then smoothly fades in by 0.8 deg.
-    b_173_fine, _, _ = eval_real(
-        sq1_prog, (250., 0., 0.), shadow_range_far=200.0, cast_reach=170.0, lod_depth=1.0, far_depth=1.0,
-        live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
-        low_sun_horizon=1, sun_pos=sun_173, direct=0.40, small=1.0, map3d=1,
-        horizon_ready=1, horizon_ceil=80.0, horizon_full_ceil=80.0, fine=200.0)
-    b_171_fine, _, _ = eval_real(
-        sq1_prog, (250., 0., 0.), shadow_range_far=200.0, cast_reach=170.0, lod_depth=1.0, far_depth=1.0,
-        live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
-        low_sun_horizon=1, sun_pos=sun_171, direct=0.40, small=1.0, map3d=0,
-        horizon_ready=1, horizon_ceil=80.0, horizon_full_ceil=80.0, fine=200.0)
-    b_mid_fine, _, _ = eval_real(
-        sq1_prog, (250., 0., 0.), shadow_range_far=200.0, cast_reach=170.0, lod_depth=1.0, far_depth=1.0,
-        live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
-        low_sun_horizon=1, sun_pos=(0.9997468, 0.0225, 0.0), direct=0.40, small=1.0, map3d=0,
-        horizon_ready=1, horizon_ceil=80.0, horizon_full_ceil=80.0, fine=200.0)
-    b_08_fine, _, _ = eval_real(
-        sq1_prog, (250., 0., 0.), shadow_range_far=200.0, cast_reach=170.0, lod_depth=1.0, far_depth=1.0,
-        live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
-        low_sun_horizon=1, sun_pos=(0.999902, 0.014, 0.0), direct=0.40, small=1.0, map3d=0,
-        horizon_ready=1, horizon_ceil=80.0, horizon_full_ceil=80.0, fine=200.0)
-    check("SQ1 1.73 deg fine-only caster stays continuous", b_173_fine, 1.000)
-    check("SQ1 1.71 deg fine-only caster has no pop at 1.72 deg", b_171_fine, 1.000)
-    check("SQ1 1.29 deg (sunY=0.0225) fine-only caster hits 0.800 midpoint", b_mid_fine, 0.800)
-    check("SQ1 0.8 deg fine-only caster smoothly reaches full strength", b_08_fine, 0.600)
+    # At 2.5 deg the legacy map has begun its elevation fade. An emerging shadow sun
+    # uses the whole 3D sample, with darkness set by direct strength and spatial coverage.
+    for degrees in (1.5, 2.5):
+        angle = math.radians(degrees)
+        sun = (math.cos(angle), math.sin(angle), 0.0)
+        common = dict(shadow_range_far=200.0, cast_reach=170.0, lod_depth=0.0,
+                      live_cascades=1, direct=0.40, sun_pos=sun,
+                      horizon_ceil=80.0, horizon_full_ceil=80.0)
+        if degrees == 2.5:
+            legacy, cov, _ = eval_real(sq1_prog, (250., 0., 0.), low_sun_3d=0, **common)
+            assert cov < 0.01, f"expected the receiver outside vanilla coverage, got {cov}"
+            legacy_expected = 1.0 - 0.40 * sstep(0.03, 0.08, sun[1])
+            check("SQ1 2.5 deg 3D map keeps legacy elevation fade", legacy, legacy_expected)
+        lit, _, _ = eval_real(sq1_prog, (250., 0., 0.), low_sun_3d=1, low_sun_horizon=1, **common)
+        check(f"SQ1 {degrees:g} deg 3D map casts at full direct strength", lit, 0.600)
+        no_horizon, _, _ = eval_real(
+            sq1_prog, (250., 0., 0.), low_sun_3d=1, low_sun_horizon=1, horizon_ready=0, **common)
+        check(f"SQ1 {degrees:g} deg live 3D map works without a horizon bake", no_horizon, 0.600)
+        fine, _, _ = eval_real(
+            sq1_prog, (250., 0., 0.), low_sun_3d=1, low_sun_horizon=1, map3d=0, fine=200.0, **common)
+        check(f"SQ1 {degrees:g} deg fine-only fallback keeps full strength", fine, 0.600)
+
+    sun_y = math.sin(math.radians(1.5))
+    sun_15 = (math.sqrt(1.0 - sun_y * sun_y), sun_y, 0.0)
+    for distance, expected in ((400., 0.600), (440., 0.800), (480., 1.000)):
+        b, _, _ = eval_real(
+            sq1_prog, (distance, 0., 0.), shadow_range_far=200.0, cast_reach=170.0, lod_depth=0.0,
+            low_sun_3d=1, low_sun_horizon=1, sun_pos=sun_15, direct=0.40,
+            horizon_ceil=80.0, horizon_full_ceil=80.0)
+        check(f"SQ1 1.5 deg 3D-to-horizon spatial handoff at {distance:g}m", b, expected)
+    b, cov, _ = eval_real(
+        sq1_prog, (130., 0., 0.), shadow_range_far=200.0, cast_reach=170.0, lod_depth=1.0,
+        low_sun_3d=1, low_sun_horizon=1, sun_pos=sun_15, direct=0.40,
+        horizon_ceil=80.0, horizon_full_ceil=140.0)
+    assert 0.45 < cov < 0.55, f"expected ~0.50 vanilla coverage, got {cov}"
+    check("SQ1 1.5 deg inner 3D map uses far horizon layer", b, 1.000)
+    b, _, _ = eval_real(
+        sq1_prog, (480., 0., 0.), shadow_range_far=200.0, cast_reach=170.0, lod_depth=1.0,
+        low_sun_3d=1, low_sun_horizon=1, sun_pos=sun_15, direct=0.40,
+        horizon_ceil=80.0, horizon_full_ceil=140.0)
+    check("SQ1 1.5 deg at 480m uses full horizon layer", b, 0.600)
 
     # 4c. Low-sun emergence below the horizon (0.5.4-dev.56). The sun's centre sits 1 deg under the horizon:
     #     the floor follows the -2.25..+1.5 deg emergence ramp, the game's own pass (cast from the swapped
@@ -1061,79 +1034,16 @@ void main() {
         low_sun_horizon=1, sun_pos=clamp_sun, direct=0.5 * floor_m1, small=1.0, map3d=0,
         horizon_ready=1, horizon_ceil=80.0, horizon_full_ceil=140.0)
     check("SQ1 -1 deg clamped vhSunPos casts the horizon hill shadow at the seam strength", b, 1.0 - 0.5 * floor_m1)
-    # Fine-only caster under the clamped sun keeps 1 - smoothstep(0.015, 0.03, sin 1.5 deg) of its share,
-    # the value it then fades from to zero at 1.72 deg (the fixtures above).
-    t = (clamp_y - 0.015) / 0.015
-    fine_keep = 1.0 - t * t * (3.0 - 2.0 * t)
-    b, _, _ = eval_real(
-        sq1_prog, (250., 0., 0.), shadow_range_far=200.0, cast_reach=170.0, lod_depth=1.0, far_depth=1.0,
-        live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
-        low_sun_horizon=1, sun_pos=clamp_sun, direct=0.40, small=1.0, map3d=0,
-        horizon_ready=1, horizon_ceil=80.0, horizon_full_ceil=80.0, fine=200.0)
-    check("SQ1 clamped 1.5 deg fine-only caster keeps its continuous share", b, 1.0 - 0.40 * fine_keep)
-
-    # Paired missing-horizon (horizon_ready=0) 1.71 deg vs 1.73 deg continuity with lit 3D sample (cov=0, direct=0.40):
-    # Fine-only and coarse inner casters must not pop from 0.600 to 1.000 at 1.72 deg when low_sun_horizon == 1.
-    for label, pos, coarse_h, fine_h in (
-        ("fine-only", (250., 0., 0.), None, 200.0),
-        ("coarse-inner", (0., 0., 0.), 110.0, None),
-    ):
-        b_171_nh, _, _ = eval_real(
-            sq1_prog, pos, shadow_range_far=200.0, cast_reach=0.0, lod_depth=1.0, far_depth=1.0,
-            live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
-            low_sun_horizon=1, sun_pos=sun_171, direct=0.40, small=1.0, map3d=0,
-            horizon_ready=0, coarse=coarse_h, fine=fine_h)
-        b_173_nh, _, _ = eval_real(
-            sq1_prog, pos, shadow_range_far=200.0, cast_reach=0.0, lod_depth=1.0, far_depth=1.0,
-            live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
-            low_sun_horizon=1, sun_pos=sun_173, direct=0.40, small=1.0, map3d=1,
-            horizon_ready=0, coarse=coarse_h, fine=fine_h)
-        check(f"SQ1 horizon_ready == 0 1.71 deg {label} shades at 0.600", b_171_nh, 0.600)
-        check(f"SQ1 horizon_ready == 0 1.73 deg {label} stays continuous (no 0.60->1.00 pop)", b_173_nh, 0.600)
-        b_173_nh_off, _, _ = eval_real(
-            sq1_prog, pos, shadow_range_far=200.0, cast_reach=0.0, lod_depth=1.0, far_depth=1.0,
-            live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.0,
-            low_sun_horizon=0, sun_pos=sun_173, direct=0.40, small=1.0, map3d=1,
-            horizon_ready=0, coarse=coarse_h, fine=fine_h)
-        check(f"SQ1 horizon_ready == 0 off 1.73 deg {label} keeps dev.54 lit 3D drop", b_173_nh_off, 1.000)
-
-    # Paired missing-horizon (horizon_ready=0) 1.71 deg vs 1.73 deg vs midpoint (sunY=0.055) continuity
-    # inside live vanilla shadow coverage (full cov=1.0 and partial cov=0.5) with casters inside vanilla's reach:
-    # the retained coarse fallback keeps the caster check so covered walls do not pop from 1.000/0.800 to 0.600 at 1.72 deg,
-    # and blends smoothly into the existing 3D-era coarse result across 0.03..0.08.
-    sun_mid_3d = (math.sqrt(1.0 - 0.055 * 0.055), 0.055, 0.0)
-    for label, pos, s_far, c_reach, coarse_h, cov_lo, cov_hi, exp_edge, exp_mid, exp_off in (
-        ("full-cov wall (160m)", (0., 0., 0.), 500.0, 1000.0, 160.0, 0.99, 1.01, 1.000, 0.800, 0.600),
-        ("partial-cov wall (160m)", (130., 0., 0.), 200.0, 1000.0, 160.0, 0.45, 0.55, 0.800, 0.700, 0.600),
-        ("full-cov inner wall (110m)", (0., 0., 0.), 500.0, 400.0, 110.0, 0.99, 1.01, 1.000, 1.000, 1.000),
-        ("partial-cov inner wall (110m)", (130., 0., 0.), 200.0, 400.0, 110.0, 0.45, 0.55, 0.800, 0.900, 1.000),
-    ):
-        b_171_cov, cov_171_c, _ = eval_real(
-            sq1_prog, pos, shadow_range_far=s_far, cast_reach=c_reach, lod_depth=1.0, far_depth=1.0,
-            live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
-            low_sun_horizon=1, sun_pos=sun_171, direct=0.40, small=1.0, map3d=0,
-            horizon_ready=0, coarse=coarse_h)
-        b_173_cov, cov_173_c, _ = eval_real(
-            sq1_prog, pos, shadow_range_far=s_far, cast_reach=c_reach, lod_depth=1.0, far_depth=1.0,
-            live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
-            low_sun_horizon=1, sun_pos=sun_173, direct=0.40, small=1.0, map3d=1,
-            horizon_ready=0, coarse=coarse_h)
-        b_mid_cov, _, _ = eval_real(
-            sq1_prog, pos, shadow_range_far=s_far, cast_reach=c_reach, lod_depth=1.0, far_depth=1.0,
-            live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.80,
-            low_sun_horizon=1, sun_pos=sun_mid_3d, direct=0.40, small=1.0, map3d=1,
-            horizon_ready=0, coarse=coarse_h)
-        b_off_cov, _, _ = eval_real(
-            sq1_prog, pos, shadow_range_far=s_far, cast_reach=c_reach, lod_depth=1.0, far_depth=1.0,
-            live_cascades=1, on=1, steady=0, shadow_intensity=0.0, seam_shadow=0.0, low_sun_floor=0.0,
-            low_sun_horizon=0, sun_pos=sun_173, direct=0.40, small=1.0, map3d=1,
-            horizon_ready=0, coarse=coarse_h)
-        assert cov_lo <= cov_171_c <= cov_hi and cov_lo <= cov_173_c <= cov_hi, \
-            f"{label}: expected cov in [{cov_lo}, {cov_hi}], got {cov_171_c}, {cov_173_c}"
-        check(f"SQ1 horizon_ready == 0 1.71 deg {label} respects caster check", b_171_cov, exp_edge)
-        check(f"SQ1 horizon_ready == 0 1.73 deg {label} stays continuous across 1.72 deg", b_173_cov, exp_edge)
-        check(f"SQ1 horizon_ready == 0 midpoint (0.055) {label} blends cleanly into 3D-era coarse", b_mid_cov, exp_mid)
-        check(f"SQ1 horizon_ready == 0 off 1.73 deg {label} keeps dev.54 3D-era coarse", b_off_cov, exp_off)
+    # At -1 deg, direct light already includes emergence. The map and fine fallback
+    # both use that intensity once with the same 1.5 deg shadow direction.
+    for built in (0, 1):
+        b, _, _ = eval_real(
+            sq1_prog, (250., 0., 0.), shadow_range_far=200.0, cast_reach=170.0, lod_depth=0.0,
+            live_cascades=1, shadow_intensity=0.0, low_sun_floor=floor_m1,
+            low_sun_3d=1, low_sun_horizon=1, sun_pos=clamp_sun, direct=0.5 * floor_m1, map3d=built,
+            horizon_ceil=80.0, horizon_full_ceil=80.0, fine=200.0)
+        label = "3D map" if built else "fine-only fallback"
+        check(f"SQ1 -1 deg {label} applies emergence once", b, 1.0 - 0.5 * floor_m1)
 
     # Paired lead-in brightness fixtures (-2.60 deg -> -2.45 deg -> -2.24 deg) with 0.30 live stock pass (moonlight):
     # Stock cascade darkness stays 0.850 across all three, while hill shadow stays unlit (1.000) across -2.54 deg

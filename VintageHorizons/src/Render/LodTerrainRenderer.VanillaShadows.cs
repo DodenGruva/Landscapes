@@ -363,49 +363,82 @@ public partial class LodTerrainRenderer
         ClearLowSunShadowSun();
 
         bool lowSunEnabled = EffectiveLowSunShadowsEnabled;
-        if (!lowSunEnabled && steadyWeatherBlend <= 0f)
-            return;
-
         IClientGameCalendar cal = capi.World.Calendar;
         Vec3f rawSun = cal.SunPositionNormalized;
         var player = capi.World.Player?.Entity;
         float apparentSunY = player != null
             ? LowSunShadowMath.ApparentSunY(rawSun.Y, player.Pos.Y, capi.World.SeaLevel)
             : rawSun.Y;
-        // One decision for every consumer (0.5.4-dev.56): the moon selected, or the sun under -3 deg, gives no
-        // shadow sun, so the game's passes, hill shadows, cached terrain, seam fog and the horizon bake all keep
-        // dev.54's raw sun together. From -3 deg the direction leads in to the 1.5 deg clamp by -2.25 deg.
-        LowSunShadowMath.ShadowSunFrame sun = LowSunShadowMath.EvaluateShadowSun(
-            lowSunEnabled, rawSun.X, rawSun.Y, rawSun.Z, apparentSunY, cal.SunLightStrength, cal.MoonLightStrength);
-        lowSunSunSelected = sun.SunSelected;
-        lowSunEmergence = sun.Emergence;
-        if (sun.ShadowSunActive)
-        {
-            lowSunShadowSun.Set(sun.X, sun.Y, sun.Z);
-            lowSunShadowSunActive = true;
-            lowSunClampSunActive = sun.ClampActive;
-        }
-
+        float sunLight = cal.SunLightStrength;
+        float moonLight = cal.MoonLightStrength;
         AmbientManager? am = capi.Ambient as AmbientManager;
         int shadowQuality = am != null ? am.ShadowQuality : ClientSettings.ShadowMapQuality;
+        int patchedPrograms = vanillaShadowPatcher?.PatchedProgramCount ?? 0;
         bool vanillaInjectionReady = VanillaTerrainShadowsEnabled
-            && vanillaShadowPatcher is { Installed: true, PatchedProgramCount: > 0 };
+            && vanillaShadowPatcher is { Installed: true } && patchedPrograms > 0;
         bool ambientFieldReady = am != null && ambientDropShadowRef != null;
         float stockAmbientDrop = ambientFieldReady
             ? ambientDropShadowRef!(am!)
             : capi.Render.ShaderUniforms.DropShadowIntensity;
+        float fogPenalty = LowSunShadowMath.VanillaFogPenalty(weatherMod, serverMod);
+        ref var probe = ref shadowProbe.Prepare;
+        probe = new LowSunShadowProbe.PrepareState
+        {
+            Frame = frameCounter,
+            Branch = ShadowPrepareBranch.Disabled,
+            SessionOn = LowSunShadowsEnabled,
+            Strength = LowSunShadowStrength,
+            Effective = lowSunEnabled,
+            RawSunY = rawSun.Y,
+            ApparentSunY = apparentSunY,
+            ShadowSunY = rawSun.Y,
+            SunLight = sunLight,
+            MoonLight = moonLight,
+            ShadowQuality = shadowQuality,
+            VanillaInjectionReady = vanillaInjectionReady,
+            PatchedPrograms = patchedPrograms,
+            AmbientFieldReady = ambientFieldReady,
+            AllowAmbientHold = allowAmbientHold,
+            StockAmbientDrop = stockAmbientDrop,
+            FogPenalty = fogPenalty,
+            ServerFogPenalty = serverFogPenalty,
+            SteadyBlend = steadyWeatherBlend,
+            WeatherFreeIntensity = weatherFreeSeamShadowIntensity
+        };
+        if (!lowSunEnabled && steadyWeatherBlend <= 0f)
+            return;
+
+        // One decision for every consumer (0.5.4-dev.56): the moon selected, or the sun under -3 deg, gives no
+        // shadow sun, so the game's passes, hill shadows, cached terrain, seam fog and the horizon bake all keep
+        // dev.54's raw sun together. From -3 deg the direction leads in to the 1.5 deg clamp by -2.25 deg.
+        LowSunShadowMath.ShadowSunFrame sun = LowSunShadowMath.EvaluateShadowSun(
+            lowSunEnabled, rawSun.X, rawSun.Y, rawSun.Z, apparentSunY, sunLight, moonLight);
+        probe.SunSelected = lowSunSunSelected = sun.SunSelected;
+        probe.Emergence = lowSunEmergence = sun.Emergence;
+        if (sun.ShadowSunActive)
+        {
+            lowSunShadowSun.Set(sun.X, sun.Y, sun.Z);
+            lowSunShadowSunActive = true;
+            probe.ClampActive = lowSunClampSunActive = sun.ClampActive;
+            probe.ShadowSunY = sun.Y;
+        }
+
         // The swap follows the game's own live passes as well as forced ones (direction decoupled from the floor),
         // but only while our shadows are in the game's shaders: switched off, the game's passes stay untouched.
         lowSunStockDropShadow = vanillaInjectionReady && shadowQuality > 0 ? stockAmbientDrop : 0f;
 
         // Under 1.5 deg the game's pass may only be forced when it can cast from the clamped sun.
         if (!(rawSun.Y >= LowSunShadowMath.ShadowSunMinY) && !lowSunClampSunActive)
+        {
+            probe.Branch = ShadowPrepareBranch.BelowClamp;
             return;
+        }
 
-        float fogPenalty = LowSunShadowMath.VanillaFogPenalty(weatherMod, serverMod);
+        probe.Branch = ShadowPrepareBranch.Evaluated;
         bool weatherSuppressesStock = steadyWeatherBlend > 0f && fogPenalty > serverFogPenalty
             && LodSteadyFogColour.SteadyShadowIntensity(cal.SunPosition.Y, cal.MoonPosition.Y,
                 cal.MoonPhaseBrightness, fogPenalty) == 0f;
+        probe.WeatherSuppressesStock = weatherSuppressesStock;
 
         LowSunShadowMath.FrameDecision decision = LowSunShadowMath.EvaluateFrame(
             lowSunEnabled: lowSunEnabled,
@@ -417,16 +450,19 @@ public partial class LodTerrainRenderer
             strength: LowSunShadowStrength,
             fogPenalty: fogPenalty,
             steadyWeatherBlend: steadyWeatherBlend,
-            sunLightStrength: cal.SunLightStrength,
-            moonLightStrength: cal.MoonLightStrength,
+            sunLightStrength: sunLight,
+            moonLightStrength: moonLight,
             apparentSunY: apparentSunY,
             steadyDropShadow: weatherFreeSeamShadowIntensity,
             serverFogPenalty: serverFogPenalty,
             weatherSuppressesStock: weatherSuppressesStock);
 
-        lowSunAppliedFloor = decision.AppliedFloor;
+        probe.AppliedFloor = lowSunAppliedFloor = decision.AppliedFloor;
         if (decision.ApplyAmbientHold && allowAmbientHold && ambientFieldReady)
+        {
             lowSunHold.Apply(ref ambientDropShadowRef!(am!));
+            probe.HoldApplied = true;
+        }
     }
 
     /// <summary>
@@ -558,6 +594,7 @@ public partial class LodTerrainRenderer
         SetUniform(program, "vhVanillaLiveCascades", 0);
         SetUniform(program, "vhLowSunFloor", 0f);
         SetUniform(program, "vhLowSunHorizon", 0);
+        SetUniform(program, "vhLowSun3d", 0);
         SetUniform(program, "vhGroundFlashCount", 0);
     }
 
@@ -582,6 +619,46 @@ public partial class LodTerrainRenderer
 
     void BindVanillaWorldShadows(ShaderProgramBase program)
     {
+        // Bind lightning last so bolt shadows keep their own texture bindings.
+        BindVanillaWorldWithRollback(
+            (Self: this, Program: program),
+            static s => s.Self.RollbackVanillaWorldShadows(s.Program),
+            static s => s.Self.BindVanillaShadowUniforms(s.Program),
+            static s => s.Self.ApplyGroundLightning(s.Program, vanilla: true));
+    }
+
+    void RollbackVanillaWorldShadows(ShaderProgramBase program)
+    {
+        try { ClearVanillaWorldEnableUniforms(program); }
+        finally
+        {
+            ShadowProgramPass pass = GetShadowProgramPass(program.PassName);
+            if (CaptureShadowBind(pass))
+            {
+                ref var probe = ref shadowProbe.Bind;
+                probe.Outcome = ShadowBindOutcome.RolledBack;
+                probe.VanillaShadowsOn = false;
+                probe.LowSun3d = false;
+                probe.BoundLowSunFloor = 0f;
+                probe.LiveCascades = 0;
+            }
+        }
+    }
+
+    void BindVanillaShadowUniforms(ShaderProgramBase program)
+    {
+        ShadowProgramPass pass = GetShadowProgramPass(program.PassName);
+        LowSunShadowProbe.BindState ignored = default;
+        ref var probe = ref (CaptureShadowBind(pass) ? ref shadowProbe.Bind : ref ignored);
+        probe = new LowSunShadowProbe.BindState
+        {
+            Frame = frameCounter,
+            Pass = pass,
+            ProgramId = program.ProgramId,
+            FarDoneFrame = vanillaShadowFarDoneFrame,
+            NearDoneFrame = vanillaShadowNearDoneFrame
+        };
+
         // Fail-open up front and on any exception: clear every enable flag before fallible bind
         // work (and roll all of them back if either shadow or lightning binding throws) so dropping
         // this program from the active set can never leave sticky uniforms from an earlier bind.
@@ -596,36 +673,35 @@ public partial class LodTerrainRenderer
         AssignSamplerUnit(program, "vhLodShadowMap");
         AssignHorizonSamplerUnit(program);
 
-        // Bind shadows first (may return early at night or when shadows are off), then bind
-        // distant lightning's ground glow LAST so bolt shadows can never be overwritten by a
-        // daytime fallbackTex bind, rolling back all enable flags if either stage throws.
-        BindVanillaWorldWithRollback(
-            (Self: this, Program: program),
-            static s => ClearVanillaWorldEnableUniforms(s.Program),
-            static s => s.Self.BindVanillaShadowUniforms(s.Program),
-            static s => s.Self.ApplyGroundLightning(s.Program, vanilla: true));
-    }
-
-    void BindVanillaShadowUniforms(ShaderProgramBase program)
-    {
         if (!VanillaTerrainShadowsEnabled)
         {
+            probe.Outcome = ShadowBindOutcome.Off;
             vanillaShadowOffReason = "switched off";
             return;
         }
         if (capi.World?.Player?.Entity == null)
+        {
+            probe.Outcome = ShadowBindOutcome.NoPlayer;
             return;
+        }
 
         var uniforms = capi.Render.ShaderUniforms;
         int shadowQuality = CurrentShadowQuality();
         int liveCascades = VanillaShadowLiveCascades(
             shadowQuality, vanillaShadowFarDoneFrame, vanillaShadowNearDoneFrame, frameCounter);
         int requiredCascades = shadowQuality > 1 ? 2 : 1;
+        probe.LiveCascades = liveCascades;
+        probe.RequiredCascades = requiredCascades;
+        probe.ShaderDropShadow = uniforms.DropShadowIntensity;
+        probe.ShadowRangeFar = uniforms.ShadowRangeFar;
+        bool hasVanillaMatrix = uniforms.ToShadowMapSpaceMatrixFar is { Length: 16 };
+        probe.HasVanillaMatrix = hasVanillaMatrix;
 
         // Bind low-sun map darkness and live-cascade proof BEFORE the preparedFrameReady, dial, and
         // fallbackTex early returns so low-sun shadows still apply on fresh worlds (empty LOD draw
         // list) and with Terrain/Cloud dials at zero, while rejecting frozen uncompleted shadow maps.
         bool lowSunSnapshotCurrent = EffectiveLowSunShadowsEnabled && lowSunSnapshotFrame == frameCounter;
+        bool lowSun3d = lowSunSnapshotCurrent && lowSunSunSelected && lowSunShadowSunActive && lowSunEmergence > 0f;
         if (lowSunSnapshotCurrent && shadowQuality > 0)
         {
             SetUniform(program, "vhVanillaLiveCascades", liveCascades);
@@ -635,10 +711,14 @@ public partial class LodTerrainRenderer
                 liveCascades: liveCascades,
                 requiredCascades: requiredCascades);
             SetUniform(program, "vhLowSunFloor", shaderLowSunFloor);
+            probe.BoundLowSunFloor = shaderLowSunFloor;
         }
 
         if (!preparedFrameReady)
+        {
+            probe.Outcome = ShadowBindOutcome.FloorOnlyUnprepared;
             return;
+        }
 
         // Clouds keep the real sun; hill shadows take the clamped shadow sun while the clamp is active
         // (sun selected, under 1.5 deg), matching the horizon map and the game's swapped shadow passes.
@@ -657,6 +737,7 @@ public partial class LodTerrainRenderer
 
         if (!active && !ShadowSplitDebug)
         {
+            probe.Outcome = ShadowBindOutcome.FloorOnlyInactive;
             vanillaShadowOffReason = !TerrainShadowsDrawable && !cloudShadow.On
                 ? "terrain and cloud shadows are off"
                 : "the sun is down or hidden";
@@ -666,7 +747,10 @@ public partial class LodTerrainRenderer
         int fallbackTex = shadowHeights.TextureId != 0 ? shadowHeights.TextureId
             : cloudShadowProjectionTexture != 0 ? cloudShadowProjectionTexture : 0;
         if (fallbackTex == 0)
+        {
+            probe.Outcome = ShadowBindOutcome.FloorOnlyNoFallback;
             return;
+        }
 
         if (weatherLighting)
         {
@@ -675,12 +759,16 @@ public partial class LodTerrainRenderer
         }
         SetUniform(program, "vhCameraY", (float)camPos.Y);
         SetUniform(program, "vhSunPos", shadowSun);
-        SetUniform(program, "vhDirectShadow", terrainOn ? direct : 0f);
+        float directShadow = terrainOn ? direct : 0f;
+        SetUniform(program, "vhDirectShadow", directShadow);
+        probe.DirectShadow = directShadow;
         SetUniform(program, "vhShadowContrast", Math.Clamp(ShadowFaceContrast, 0f, 1f));
         SetUniform(program, "vhShadowSplitDebug", ShadowSplitDebug ? 1 : 0);
         bool lowSunHorizon = lowSunSnapshotCurrent && lowSunSunSelected && SmallShadowsDrawable
             && shadowSun.Y < LowSunShadowMath.HorizonBlendMaxSunY;
         SetUniform(program, "vhLowSunHorizon", lowSunHorizon ? 1 : 0);
+        SetUniform(program, "vhLowSun3d", lowSun3d ? 1 : 0);
+        probe.LowSun3d = lowSun3d;
 
         // Cloud shadow projection (shared with cached LOD terrain).
         SetUniform(program, "vhCloudFadeOn", cloudFade ? 1 : 0);
@@ -718,6 +806,10 @@ public partial class LodTerrainRenderer
         SetUniform(program, "vhHorizonShadowReady", horizon ? 1 : 0);
         HorizonSunDiscUniforms(out float discAlpha, out float discRadius);
         SetUniform(program, "vhSunDiscParams", discAlpha, discRadius);
+        probe.Lod3dReady = map3d;
+        probe.HorizonReady = horizon;
+        probe.DiscAlphaDeg = discAlpha * (180f / MathF.PI);
+        probe.DiscRadiusDeg = discRadius * (180f / MathF.PI);
         if (map3d)
         {
             SetUniformMatrix(program, "vhLodShadowMatrix", lodShadowSampleMatrix);
@@ -735,12 +827,13 @@ public partial class LodTerrainRenderer
         SetUniform(program, "vhVanillaLiveCascades", liveCascades);
         bool hasVanillaShadowMap = shadowQuality > 0
             && liveCascades >= requiredCascades
-            && uniforms.ToShadowMapSpaceMatrixFar is { Length: 16 };
+            && hasVanillaMatrix;
         float farRange = uniforms.ShadowRangeFar > 0f ? uniforms.ShadowRangeFar * 0.85f : float.MaxValue;
         float castReach = hasVanillaShadowMap
             ? Math.Max(0f, Math.Min(ApprovedViewDistance() - 48f, farRange))
             : 0f;
         SetUniform(program, "vhVanillaCastReach", castReach);
+        probe.CastReach = castReach;
         if (hasVanillaShadowMap)
             SetUniformMatrix(program, "vhVanillaShadowMatrix", uniforms.ToShadowMapSpaceMatrixFar);
 
@@ -764,6 +857,8 @@ public partial class LodTerrainRenderer
         // Enable injected shadows only after every uniform, matrix and sampler bound cleanly.
         SetUniform(program, "vhSteadyWeatherOn", weatherLighting ? 1 : 0);
         SetUniform(program, "vhVanillaShadowsOn", 1);
+        probe.VanillaShadowsOn = true;
+        probe.Outcome = ShadowBindOutcome.BoundFull;
         vanillaShadowOffReason = null;
     }
 

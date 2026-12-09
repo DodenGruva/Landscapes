@@ -38,6 +38,9 @@ internal static class LowSunShadowMath
     /// </summary>
     internal const float ShadowSunMinY = 0.02617695f;
 
+    /// <summary>3D map admission floor with room for rounding when normalizing the clamped sun.</summary>
+    internal const float Lod3dMinSunY = ShadowSunMinY - 1e-4f;
+
     /// <summary>
     /// <c>SystemRenderSunMoon.prepareSunMat</c> draws the sun at <c>SunPosition.Y - (Pos.Y - SeaLevel) / 10000</c>
     /// with <c>SunPosition = SunPositionNormalized * 50</c>, so in normalized units the dip is
@@ -214,6 +217,20 @@ internal static class LowSunShadowMath
         if (shadowSunActive) { x = shadowX; y = shadowY; z = shadowZ; }
         else { x = rawX; y = rawY; z = rawZ; }
         return float.IsFinite(x) && float.IsFinite(y) && float.IsFinite(z) && y > RampMinSunY;
+    }
+
+    /// <summary>Selects the 3D map's direction and elevation floor for this frame.</summary>
+    internal static bool Lod3dShadowSun(
+        bool lowSunEnabled, bool snapshotCurrent, bool sunSelected, bool shadowSunActive, float emergence,
+        float shadowX, float shadowY, float shadowZ, float rawX, float rawY, float rawZ,
+        out float x, out float y, out float z, out float minSunY, out bool lowSunMode)
+    {
+        lowSunMode = lowSunEnabled && snapshotCurrent && sunSelected && shadowSunActive && emergence > 0f;
+        (x, y, z) = lowSunMode ? (shadowX, shadowY, shadowZ) : (rawX, rawY, rawZ);
+        minSunY = lowSunMode ? Lod3dMinSunY : LodShadowMapMath.MinSunY;
+        if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z)) return false;
+        double len = Math.Sqrt(x * (double)x + y * (double)y + z * (double)z);
+        return len > 1e-5f && y / len >= minSunY;
     }
 
     internal static bool ClampShadowSunDirection(Vec3f sunNorm, out Vec3f clampedNorm)

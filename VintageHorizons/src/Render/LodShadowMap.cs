@@ -34,11 +34,12 @@ internal static class LodShadowMapMath
         Vec3d camPos,
         out Vec3d snappedCenter,
         float[] renderMatrix,
-        float[] sampleMatrix)
+        float[] sampleMatrix,
+        float minSunY = MinSunY)
     {
         snappedCenter = new Vec3d(camPos.X, camPos.Y, camPos.Z);
         double len = Math.Sqrt(sunDir.X * (double)sunDir.X + sunDir.Y * (double)sunDir.Y + sunDir.Z * (double)sunDir.Z);
-        if (len < 1e-5 || sunDir.Y / len < MinSunY) return false;
+        if (len < 1e-5 || sunDir.Y / len < minSunY) return false;
 
         double lx = sunDir.X / len, ly = sunDir.Y / len, lz = sunDir.Z / len;
 

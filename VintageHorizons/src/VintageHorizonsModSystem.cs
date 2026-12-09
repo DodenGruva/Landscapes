@@ -6054,7 +6054,8 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "| lowsun on|off|0-1 (drop shadows near sunrise and sunset; on/off is session only, 0-1 saves) "
                 + "| sundisc on|off|0-2.5 (treats the sun as a disc, in degrees, for distant ridge shadows; on/off is session only, 0-2.5 saves; 0 is a point sun) "
                 + "| vanilla on|off (terrain and cloud shadows inside the game's world shaders; session only) "
-                + "| split on|off (tints vanilla shadow map blue, distant hills red, clouds green; session only).")
+                + "| split on|off (tints vanilla shadow map blue, distant hills red, clouds green; session only) "
+                + "| probe (report the latest shadow stages in chat and the log).")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("part"),
                       capi.ChatCommands.Parsers.OptionalWord("value"))
             .HandleWith(args =>
@@ -6062,6 +6063,13 @@ public partial class VintageHorizonsModSystem : ModSystem
                 string part = args.Parsers[0].IsMissing ? "" : ((string)args[0]).ToLowerInvariant();
                 if (part == "")
                     return TextCommandResult.Success("[Landscapes] " + ShadowsStatus());
+
+                if (part == "probe")
+                {
+                    string report = "[Landscapes] " + (renderer?.FormatShadowProbe() ?? "Shadow probe unavailable without the terrain renderer.");
+                    Mod.Logger.Notification(report);
+                    return TextCommandResult.Success(report);
+                }
 
                 if (part is "clouds" or "cloudshadows")
                 {
@@ -6194,7 +6202,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 }
 
                 return TextCommandResult.Success(
-                    "[Landscapes] use .dlshadows clouds|depth|seamfade|terrain|small|contrast|lowsun|sundisc|vanilla|split (see .help dlshadows).");
+                    "[Landscapes] use .dlshadows clouds|depth|seamfade|terrain|small|contrast|lowsun|sundisc|vanilla|split|probe (see .help dlshadows).");
             });
 
         capi.ChatCommands.Create("dltexture")
