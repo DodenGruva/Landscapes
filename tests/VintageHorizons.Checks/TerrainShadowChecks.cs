@@ -30,6 +30,7 @@ public static partial class TerrainShadowChecks
         OnVanillaTerrain(c);
         Lod3dShadowMap(c);
         Lod3dShadowSunAdmission(c);
+        Lod3dShadowSunLock(c);
         ShadowProbeReport(c);
         PrepareStaggerAndBlockTableStaging(c);
         SunDiscPenumbra(c);
@@ -138,12 +139,73 @@ public static partial class TerrainShadowChecks
                 && lines[0].Contains("rawSunDeg=0.00", StringComparison.Ordinal)
                 && lines[1].StartsWith("bind frame=42 outcome=RolledBack pass=chunktopsoil programId=33", StringComparison.Ordinal)
                 && lines[1].Contains("vanillaShadowsOn=False lowSun3d=False", StringComparison.Ordinal)
-                && lines[2].StartsWith("lod frame=", StringComparison.Ordinal),
+                && lines[2].StartsWith("lod frame=", StringComparison.Ordinal)
+                && lines[2].Contains("SunLocked=false", StringComparison.Ordinal),
             "shadow probe formats three stage lines with frame IDs, degrees and cleared enables after rollback");
         frameCounter.SetValue(renderer, 43L);
         bind.Invoke(renderer, [standard]);
         c.True(renderer.FormatShadowProbe().Contains("bind frame=43 outcome=Off pass=standard programId=11", StringComparison.Ordinal),
             "the previous frame's terrain probe does not mask the new frame's bind");
+    }
+
+    static void Lod3dShadowSunLock(Check c)
+    {
+        static Vec3f Sun(float azimuthDeg)
+        {
+            float yaw = azimuthDeg * D2R, elevation = 2f * D2R;
+            return new Vec3f(MathF.Cos(yaw) * MathF.Cos(elevation), MathF.Sin(elevation),
+                MathF.Sin(yaw) * MathF.Cos(elevation));
+        }
+
+        var camera = new Vec3d(512000, 120, 512000);
+        var recentered = new Vec3d(camera.X + 60, camera.Y, camera.Z);
+        var worldPoint = new Vec3d(camera.X + 10.375, camera.Y + 5.25, camera.Z + 17.125);
+        Vec3f baked = Sun(31f), live = Sun(31.06f);
+        bool SunMoved(Vec3f candidate) =>
+            candidate.X * baked.X + candidate.Y * baked.Y + candidate.Z * baked.Z < LodShadowMapMath.SunDotThreshold;
+        c.False(SunMoved(live), "a 0.06 degree drift is below the rebuild threshold");
+        c.Eq(500L, LodShadowMapMath.DirtyRefreshIntervalMs, "3D shadow dirty refresh remains at 500 ms");
+
+        var render = new float[16];
+        var sample = new float[16];
+        (double U, double V) Bake(Vec3f sun, Vec3d cameraPosition)
+        {
+            c.True(LodShadowMapMath.BuildMatrices(sun, cameraPosition, out var center, render, sample),
+                "admitted low sun produces a light-space grid at large world coordinates");
+            var uv = LodShadowMapMath.Transform(sample, (float)(worldPoint.X - center.X),
+                (float)(worldPoint.Y - center.Y), (float)(worldPoint.Z - center.Z));
+            return (uv.X * (double)LodShadowMapMath.Resolution, uv.Y * (double)LodShadowMapMath.Resolution);
+        }
+
+        var first = Bake(baked, camera);
+        float[] firstRender = (float[])render.Clone(), firstSample = (float[])sample.Clone();
+        Vec3f chosen = LodShadowMapMath.ChooseBuildSun(live, baked, true, true, true, SunMoved(live), out bool locked);
+        c.True(locked && ReferenceEquals(baked, chosen), "dirty and recenter builds choose the baked sun");
+        c.Eq(first, Bake(chosen, camera), "dirty rebuild at a stationary camera keeps the sampled texel");
+        c.True(firstRender.SequenceEqual(render) && firstSample.SequenceEqual(sample),
+            "dirty rebuild at a stationary camera keeps both matrices bit-for-bit");
+
+        var moved = Bake(chosen, recentered);
+        static double PhaseDelta(double a, double b) => Math.Abs((b - a) - Math.Round(b - a));
+        c.True(Math.Abs(first.U - moved.U) >= 1, "60-block recenter actually shifts the light-space grid");
+        c.Near(0, PhaseDelta(first.U, moved.U), 2e-4, "locked recenter preserves U phase by an integer texel shift");
+        c.Near(0, PhaseDelta(first.V, moved.V), 2e-4, "locked recenter preserves V phase by an integer texel shift");
+        var drifted = Bake(live, recentered);
+        c.True(PhaseDelta(first.U, drifted.U) > 0.1,
+            "counter-check: rebaking with the live 0.06 degree drift rephases the grid");
+
+        Vec3f stepped = Sun(31.6f);
+        foreach (var (valid, oldMode, mode, sun, reason) in new[]
+        {
+            (false, true, true, live, "invalid map or first build"),
+            (true, false, true, live, "low-sun mode enabled"),
+            (true, true, false, live, "low-sun mode disabled"),
+            (true, true, true, stepped, "accumulated sun movement"),
+        })
+        {
+            Vec3f rebuild = LodShadowMapMath.ChooseBuildSun(sun, baked, valid, oldMode, mode, SunMoved(sun), out locked);
+            c.True(!locked && ReferenceEquals(sun, rebuild), $"{reason} selects the admitted live sun");
+        }
     }
 
     static void Lod3dShadowMap(Check c)
@@ -195,6 +257,18 @@ public static partial class TerrainShadowChecks
         c.True(vsh.Contains("uniform vec3 vhSunDir;", StringComparison.Ordinal)
                 && vsh.Contains("vhFace == 0u", StringComparison.Ordinal),
             "lodshadowmap skips bottom faces (LodPackedFace.Bottom == 0) and sun-backfacing walls in the vertex stage");
+        c.True(vsh.Contains("vhTwigCode(vhFace, vhGeometry) < VH_TWIG_CODES", StringComparison.Ordinal)
+                && vsh.Contains("vhX0 == vhX1 && vhZ0 == vhZ1", StringComparison.Ordinal)
+                && vsh.Contains("vhX0 == vhX1 || vhZ0 == vhZ1", StringComparison.Ordinal),
+            "lodshadowmap explicitly excludes twigs, zero-footprint markers and standing edge planes");
+        c.True(vsh.Contains("vhFace >= 6u && vhY0 != vhY1", StringComparison.Ordinal)
+                && vsh.Contains("(vhGeometry & 0x80000000u) == 0u", StringComparison.Ordinal)
+                && vsh.Contains("(vhPackedWords[vhBase + 2u] & 0x1000u) == 0u", StringComparison.Ordinal),
+            "lodshadowmap rejects standing diagonals missing either the texture flag or the canopy flag");
+        c.True(!vsh.Contains("vhEyeRel", StringComparison.Ordinal)
+                && !vsh.Contains("vhEyeOffset", StringComparison.Ordinal)
+                && !vsh.Contains("plantTextureEnabled", StringComparison.Ordinal),
+            "lodshadowmap canopy geometry stays independent of the camera and cutout appearance");
         c.True(LodTerrainSamplerLayout.Bindings.Count(b => b.Name == "vhLodShadowMap") == 1
                 && LodTerrainSamplerLayout.Bindings.Count(b => b.Unit == LodTerrainSamplerLayout.LodShadowMap) == 1,
             "vhLodShadowMap has its own unique sampler unit in LodTerrainSamplerLayout");

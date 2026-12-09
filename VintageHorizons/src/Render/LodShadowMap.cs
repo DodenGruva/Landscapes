@@ -21,6 +21,14 @@ internal static class LodShadowMapMath
     internal const float MinSunY = 0.03f;
     internal const long DirtyRefreshIntervalMs = 500;
 
+    /// <summary>Keep the world-anchored light grid on the last baked sun until a sun or mode update.</summary>
+    internal static Vec3f ChooseBuildSun(
+        Vec3f live, Vec3f baked, bool valid, bool bakedLowSunMode, bool lowSunMode, bool sunMoved, out bool sunLocked)
+    {
+        sunLocked = valid && bakedLowSunMode == lowSunMode && !sunMoved;
+        return sunLocked ? baked : live;
+    }
+
     /// <summary>
     /// Builds texel-snapped orthographic light matrices for sun direction <paramref name="sunDir"/>
     /// (pointing from world toward the sun) centered near <paramref name="camPos"/>.

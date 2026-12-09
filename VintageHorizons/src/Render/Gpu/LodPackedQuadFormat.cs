@@ -80,6 +80,9 @@ internal static class LodPackedQuadFormat
     public const int DepthShadeShift = 12;
     public const int MaximumDepthShade = 255;
 
+    /// <summary>Word 2's bit 12 marks a textured standing canopy diagonal as a 3D shadow caster.</summary>
+    public const uint CanopyShadowFlag = 1u << 12;
+
     /// <summary>
     /// How buried a leaf plane is (<see cref="LodMesher"/>'s LeafBuried), in the top of that
     /// field. A slot is twelve bits, so a slot and this share it, and the vertex stage takes

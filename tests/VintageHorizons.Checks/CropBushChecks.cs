@@ -95,7 +95,7 @@ public static class CropBushChecks
     {
         var crop = new BlockCrop();
         c.True(LodBlockPolicy.IsCrossedPlant(crop), "a crop draws as crossed planes");
-        c.False(LodBlockPolicy.ReedTable(new Block?[] { crop })[0],
+        c.False(LodBlockPolicy.ReedTable(new Block[] { crop })[0],
             "but capture does not look above the rain map for one: crops stop rain, and are captured");
         c.Eq((byte)LodBlockPolicy.CrossedQuartersPerBlock, LodBlockPolicy.CrossedShapeOf(crop),
             "a crop stands a block tall");

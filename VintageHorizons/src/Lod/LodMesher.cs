@@ -2339,11 +2339,10 @@ public static class LodMesher
         byte alpha = AlphaFor(self.PaletteFlags[pid], self.PaletteTintSlots[pid]);
         int textureSlot = self.PaletteTextureSlots[pid];
         int shade = LeafBuried(job, self, x, z, BushSheetBlocks, y0, y0 + 1);
-        float x1 = x + BushSheetBlocks, z1 = z + BushSheetBlocks, y1 = y0 + BushSheetHeight;
-        AddQuad(buf, LodPackedFace.DiagonalRising, 1, color, alpha,
-            x, y0, z, x1, y0, z1, x1, y1, z1, x, y1, z, textureSlot, shade);
-        AddQuad(buf, LodPackedFace.DiagonalFalling, 1, color, alpha,
-            x, y0, z1, x1, y0, z, x1, y1, z, x, y1, z1, textureSlot, shade);
+        int x1 = x + BushSheetBlocks, z1 = z + BushSheetBlocks;
+        float y1 = y0 + BushSheetHeight;
+        AddCanopyDiagonalPlane(buf, false, color, alpha, x, x1, z, z1, y0, y1, textureSlot, shade);
+        AddCanopyDiagonalPlane(buf, true, color, alpha, x, x1, z, z1, y0, y1, textureSlot, shade);
         AddFlatPlane(buf, color, alpha, x, y0 + 0.75f, z, x1, z1, textureSlot, shade);
     }
 
@@ -2465,11 +2464,8 @@ public static class LodMesher
         byte alpha = AlphaFor(self.PaletteFlags[pid], self.PaletteTintSlots[pid]);
         int textureSlot = self.PaletteTextureSlots[pid];
         int shade = LeafBuried(job, self, x, z, size, y0, y1);
-        float x1 = x + size, z1 = z + size;
-        AddQuad(buf, LodPackedFace.DiagonalRising, 1, color, alpha,
-            x, y0, z, x1, y0, z1, x1, y1, z1, x, y1, z, textureSlot, shade);
-        AddQuad(buf, LodPackedFace.DiagonalFalling, 1, color, alpha,
-            x, y0, z1, x1, y0, z, x1, y1, z, x, y1, z1, textureSlot, shade);
+        AddCanopyDiagonalPlane(buf, false, color, alpha, x, x + size, z, z + size, y0, y1, textureSlot, shade);
+        AddCanopyDiagonalPlane(buf, true, color, alpha, x, x + size, z, z + size, y0, y1, textureSlot, shade);
         return shade;
     }
 
@@ -2502,22 +2498,23 @@ public static class LodMesher
         float y0 = Math.Max(0f, y - 0.5f), y1 = y + 1.5f;
         // A rising plane long in X meets a falling one long in Z square on, and the other way round.
         bool turned = (hash & 4u) != 0;
-        AddDiagonalPlane(buf, turned, color, alpha, x0, x0 + 2, cz, cz + 1, y0, y1, textureSlot, shade);
-        AddDiagonalPlane(buf, !turned, color, alpha, cx, cx + 1, z0, z0 + 2, y0, y1, textureSlot, shade);
+        AddCanopyDiagonalPlane(buf, turned, color, alpha, x0, x0 + 2, cz, cz + 1, y0, y1, textureSlot, shade);
+        AddCanopyDiagonalPlane(buf, !turned, color, alpha, cx, cx + 1, z0, z0 + 2, y0, y1, textureSlot, shade);
     }
 
-    static void AddDiagonalPlane(Buffers buf, bool falling, int color, byte alpha,
+    static void AddCanopyDiagonalPlane(Buffers buf, bool falling, int color, byte alpha,
         int x0, int x1, int z0, int z1, float y0, float y1, int textureSlot, int leafShade)
     {
+        bool canopyShadow = textureSlot > 0;
         if (falling)
         {
             AddQuad(buf, LodPackedFace.DiagonalFalling, 1, color, alpha,
-                x0, y0, z1, x1, y0, z0, x1, y1, z0, x0, y1, z1, textureSlot, leafShade);
+                x0, y0, z1, x1, y0, z0, x1, y1, z0, x0, y1, z1, textureSlot, leafShade, canopyShadow: canopyShadow);
         }
         else
         {
             AddQuad(buf, LodPackedFace.DiagonalRising, 1, color, alpha,
-                x0, y0, z0, x1, y0, z1, x1, y1, z1, x0, y1, z0, textureSlot, leafShade);
+                x0, y0, z0, x1, y0, z1, x1, y1, z1, x0, y1, z0, textureSlot, leafShade, canopyShadow: canopyShadow);
         }
     }
 
@@ -2533,7 +2530,8 @@ public static class LodMesher
     static void AddQuad(Buffers buf, LodPackedFace face, int columnBlocks, int color, byte alpha,
         float x0, float y0, float z0, float x1, float y1, float z1,
         float x2, float y2, float z2, float x3, float y3, float z3,
-        int textureSlot = 0, int leafShade = 0, int profile = 0, bool snowable = false, bool snowObserved = false)
+        int textureSlot = 0, int leafShade = 0, int profile = 0, bool snowable = false, bool snowObserved = false,
+        bool canopyShadow = false)
     {
         buf.QuadCount++;
         float minY = Math.Min(Math.Min(y0, y1), Math.Min(y2, y3));
@@ -2582,6 +2580,7 @@ public static class LodMesher
             int gz0 = (int)MathF.Round(minZ / columnBlocks);
             int gz1 = (int)MathF.Round(maxZ / columnBlocks);
             int packedSlot = textureSlot | leafShade << LodPackedQuadFormat.LeafShadeShift;
+            if (canopyShadow) packedSlot |= (int)LodPackedQuadFormat.CanopyShadowFlag;
             if (buf.EmitFlatPacked)
             {
                 LodPackedQuadFormat.Append(

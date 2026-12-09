@@ -107,6 +107,13 @@ internal static class HorizonSunDiscMath
         !MustRebuildNow(valid, cachedLowSunBake, lowSunBake, cachedDiscMode, discMode)
         && !(sunDot < LodShadowMapMath.SunDotThreshold) && !camMoved && !heightsDirty;
 
+    /// <summary>Choose the build key: a horizontal unit azimuth in disc mode, or a 3D unit sun in point mode.</summary>
+    internal static Vector3 ChooseBuildSun(
+        Vector3 live, Vector3 baked, bool valid, bool cachedLowSunBake, bool lowSunBake,
+        bool cachedDiscMode, bool discMode, float sunDot) =>
+        !MustRebuildNow(valid, cachedLowSunBake, lowSunBake, cachedDiscMode, discMode)
+        && !(sunDot < LodShadowMapMath.SunDotThreshold) ? baked : live;
+
     /// <summary>
     /// Fraction of the game's level flat-topped square sun above a horizontal line at <c>u</c> half-heights
     /// from its centre (<c>prepareSunMat</c> uses pure yaw-then-pitch with zero roll, so the top edge stays

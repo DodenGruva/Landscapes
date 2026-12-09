@@ -209,7 +209,8 @@ public static class StormLightningChecks
         for (double r = 0; r < 8; r += 0.05) falls &= FlashShape((r + 0.05) * (r + 0.05)) <= FlashShape(r * r) + 1e-12;
         c.True(falls, "always dimmer further from the source");
 
-        c.True(StormLightning.GameBoltShare is > 0.4f and < 0.8f,
+        float gameBoltShare = StormLightning.GameBoltShare;
+        c.True(gameBoltShare is > 0.4f and < 0.8f,
             "the game's thin bolt lights a little less than ours (owner: proportionally off)");
         string renderer = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render",
             "LodTerrainRenderer.Lightning.cs"));
@@ -283,7 +284,7 @@ public static class StormLightningChecks
         var layers = new List<StormLightning.ThunderLayer>();
         var farFirsts = new HashSet<(string, float)>();
         var nearFirsts = new HashSet<(string, float)>();
-        int rolls = 0, claps = 0, missing = 0, loud = 0;
+        int rolls = 0, claps = 0, loud = 0;
         var seen = new HashSet<string>();
         for (ulong seed = 1; seed < 2000; seed++)
         {

@@ -45,7 +45,7 @@ public partial class LodTerrainRenderer
         {
             internal long Frame, Builds, AgeMs;
             internal ShadowLodOutcome Outcome;
-            internal bool LowSunMode, Valid;
+            internal bool LowSunMode, Valid, SunLocked;
             internal float SunY;
             internal int Sections;
         }
@@ -95,7 +95,7 @@ public partial class LodTerrainRenderer
             + $" directShadow={b.DirectShadow:F3} shadowRangeFar={b.ShadowRangeFar:F1} hasVanillaMatrix={b.HasVanillaMatrix} castReach={b.CastReach:F1}"
             + $" lod3dReady={b.Lod3dReady} horizonReady={b.HorizonReady} discAlphaDeg={b.DiscAlphaDeg:F3} discRadiusDeg={b.DiscRadiusDeg:F3}\n"
             + $"lod frame={l.Frame} outcome={l.Outcome} lowSunMode={l.LowSunMode} sunDeg={SunDegrees(l.SunY)}"
-            + $" valid={l.Valid} sections={l.Sections} builds={l.Builds} ageMs={l.AgeMs}");
+            + $" valid={l.Valid} SunLocked={(l.SunLocked ? "true" : "false")} sections={l.Sections} builds={l.Builds} ageMs={l.AgeMs}");
     }
 
     static string SunDegrees(float y) => float.IsFinite(y)

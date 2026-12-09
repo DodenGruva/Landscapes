@@ -9,6 +9,7 @@ public static class PackedQuadChecks
         AllFacesMatchExpandedMesh(c);
         LevelsAndCoordinateLimits(c);
         TextureSlotSharesTheColourWord(c);
+        CanopyShadowPayload(c);
         TextureSlotEmissionFollowsTheJob(c);
         SubmergedFacesKeepTheirTexture(c);
         SubmergedLightIsTheGames(c);
@@ -80,6 +81,31 @@ public static class PackedQuadChecks
         c.Eq(1f, y, "Y never scales with LOD");
         c.Eq(4096f, z, "L6 reaches the exact far Z edge");
         c.Eq(0x3F332211u, color, "the full colour/tint word survives");
+    }
+
+    static void CanopyShadowPayload(Check c)
+    {
+        const int slot = 0xFFF, leafShade = 13, alpha = 0xA5;
+        uint flag = LodPackedQuadFormat.CanopyShadowFlag;
+        c.Eq(0x1000u, flag, "standing canopy uses exactly word 2 bit 12");
+
+        var baseline = new uint[3];
+        var flagged = new uint[3];
+        int payload = slot | (leafShade << LodPackedQuadFormat.LeafShadeShift);
+        LodPackedQuadFormat.Encode(baseline, LodPackedFace.DiagonalFalling, 2, 4, 6, 9, 3, 4, 0, alpha, payload);
+        LodPackedQuadFormat.Encode(flagged, LodPackedFace.DiagonalFalling, 2, 4, 6, 9, 3, 4, 0, alpha,
+            payload | (int)flag);
+        c.Eq(baseline[0], flagged[0], "canopy flag leaves the orientation and geometry intact");
+        c.Eq(baseline[1], flagged[1], "canopy flag leaves the heights intact");
+        c.Eq(baseline[2] | flag, flagged[2], "canopy flag is the only changed payload bit");
+        c.Eq(slot, LodPackedQuadFormat.TextureSlot(flagged[2]), "canopy payload retains all twelve slot bits");
+        c.Eq(leafShade, LodPackedQuadFormat.LeafShade(flagged[2]), "canopy payload retains leaf shade");
+        c.Eq((uint)alpha, flagged[2] >> 24, "canopy payload retains the tint and material byte");
+
+        LodPackedQuadFormat.Encode(flagged, LodPackedFace.DiagonalFalling, 2, 4, 6, 9, 3, 4, 0x125678, alpha);
+        c.True(!LodPackedQuadFormat.IsTextured(flagged[0]) && (flagged[2] & flag) != 0
+                && flagged[2] == 0xA5125678u,
+            "an untextured diagonal preserves its RGB even when its green byte overlaps the canopy bit");
     }
 
     /// <summary>
@@ -238,6 +264,8 @@ public static class PackedQuadChecks
             c.Eq(LodMesher.SubmergedShade(4, absorption),
                 LodPackedQuadFormat.DepthShade(mesh.PackedOpaqueQuads[word + 2]),
                 "and the darkening of the four blocks of water above it");
+            c.True((mesh.PackedOpaqueQuads[word + 2] & LodPackedQuadFormat.CanopyShadowFlag) != 0,
+                "on a solid top the shared bit belongs to the odd-valued depth shade");
         }
         c.Eq(1, tops, "the bed has one top");
         c.Eq(51, LodMesher.SubmergedShade(4, absorption), "0.8 bright is 51 of 255 darker");

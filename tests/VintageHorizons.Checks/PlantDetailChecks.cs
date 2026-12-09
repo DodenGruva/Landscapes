@@ -20,6 +20,7 @@ public static class PlantDetailChecks
     {
         Switches(c);
         LeafShapes(c);
+        CanopyShadowFlags(c);
         LeavesCoverNothing(c);
         BuriedLeaves(c);
         VineSheets(c);
@@ -128,6 +129,74 @@ public static class PlantDetailChecks
             "clusters are the cheapest in faces");
     }
 
+    static void CanopyShadowFlags(Check c)
+    {
+        // One leaf at a cluster boundary exercises splits of the two-block VanillaStyle sheets.
+        LodSection leaf = Fixtures.Section(
+            (LodSection.ColumnIndex(16, 15), new[] { LodSection.PackRun(0, 104, 100) }));
+        leaf.Palette.Clear();
+        leaf.Palette.Add(new LodPaletteEntry { BlockId = Leaf, Color = 0x336633, TextureSlot = 7 });
+        foreach (LodLeafShape shape in Enum.GetValues<LodLeafShape>())
+        {
+            MeshResult mesh = Mesh(leaf, shape);
+            CheckCanopyFlags(c, mesh, shape != LodLeafShape.Cubes, shape.ToString());
+            if (shape == LodLeafShape.VanillaStyle)
+                c.True(mesh.ClusteredPackedOpaqueQuadCount > mesh.PackedOpaqueQuadCount,
+                    "VanillaStyle fixture splits standing diagonals across cluster boundaries");
+        }
+
+        leaf.Palette.Add(new LodPaletteEntry { BlockId = Stone, Color = 0x444444 });
+        leaf.SetColumn(LodSection.ColumnIndex(16, 15),
+            [LodSection.PackRun(0, 101, 100), LodSection.PackRun(1, 100, 99)]);
+        var reed = new BlockReeds
+        {
+            Code = new AssetLocation("game", "reeds-normal-free"),
+            BlockMaterial = EnumBlockMaterial.Plant,
+        };
+        foreach (Block plant in new[] { reed, Named("tallgrass-medium-free", EnumBlockMaterial.Plant) })
+        {
+            leaf.Palette[0] = leaf.Palette[0] with { Flags = LodBlockPolicy.FlagsFor(plant) };
+            var mesh = LodMesher.BuildMesh(new MeshJob
+            {
+                Self = SectionSnapshot.Of(leaf, crossedShapes: _ => LodBlockPolicy.CrossedShapeByFlags),
+                Neighbors = new SectionSnapshot?[4],
+                EmitTextureSlots = true,
+            });
+            c.Eq(plant == reed, Planes(mesh) > 0, $"{plant.Code} uses the expected crossed planes or mat");
+            CheckCanopyFlags(c, mesh, false, plant.Code.Path);
+        }
+    }
+
+    static void CheckCanopyFlags(Check c, MeshResult mesh, bool standingCanopy, string plant)
+    {
+        CheckStream(mesh.PackedOpaqueQuads, mesh.PackedOpaqueQuadCount, "flat");
+        CheckStream(mesh.ClusteredPackedOpaqueQuads, mesh.ClusteredPackedOpaqueQuadCount, "clustered");
+
+        void CheckStream(uint[] words, int count, string stream)
+        {
+            c.True(count > 0, $"{plant} has {stream} packed geometry");
+            int flaggedFaces = 0;
+            for (int q = 0; q < count; q++)
+            {
+                int word = q * LodPackedQuadFormat.WordsPerQuad;
+                LodPackedFace face = LodPackedQuadFormat.FaceOf(words, q);
+                bool textured = LodPackedQuadFormat.IsTextured(words[word]);
+                uint heights = words[word + 1];
+                bool expected = standingCanopy && face >= LodPackedFace.DiagonalRising
+                    && (heights & 0xFFFFu) != heights >> 16;
+                bool flagged = textured && (words[word + 2] & LodPackedQuadFormat.CanopyShadowFlag) != 0;
+                c.Eq(expected, flagged, $"{plant} {stream} quad {q} canopy flag");
+                if (flagged)
+                {
+                    flaggedFaces |= 1 << (int)face;
+                    c.Eq(7, LodPackedQuadFormat.TextureSlot(words[word + 2]), $"{plant} {stream} caster keeps its slot");
+                }
+            }
+            c.Eq(standingCanopy ? (1 << 6) | (1 << 7) : 0, flaggedFaces,
+                $"{plant} {stream} stream has the expected caster orientations");
+        }
+    }
+
     static void LeavesCoverNothing(Check c)
     {
         // A stone pillar beside a leaf block: as cubes the leaf hides its side, as planes it must not.
@@ -219,6 +288,7 @@ public static class PlantDetailChecks
         c.Eq((10, 10, 10, 11), Span(Build(LodBlockPolicy.CrossedShapeVineEast)), "east on the west edge");
         c.Eq((11, 11, 10, 11), Span(Build(LodBlockPolicy.CrossedShapeVineWest)), "and west on the east edge");
         c.Eq(7, LodPackedQuadFormat.TextureSlot(north.PackedOpaqueQuads[2]), "it wears its own sheet");
+        CheckCanopyFlags(c, north, false, "vine");
 
         c.Eq(0, Planes(Build(LodBlockPolicy.CrossedShapeAsMat)), "switched off it draws no sheet");
         c.Eq(0, Build(LodBlockPolicy.CrossedShapeVineNorth, LodWorld.SectionKey(1, 0, 0)).PackedOpaqueQuadCount,
@@ -290,6 +360,7 @@ public static class PlantDetailChecks
         c.Eq((mushroom.PackedOpaqueQuads[1] >> 16) * 0.25f, 100.5f, "half a block tall from the ground");
         c.Eq(0x2244AAu, mushroom.PackedOpaqueQuads[2] & 0xFFFFFFu, "in the block's own colour");
         c.True((mushroom.PackedOpaqueQuads[2] >> 24) < LodTintRegistry.MaxSlots, "and opaque");
+        CheckCanopyFlags(c, mushroom, false, "mushroom marker");
         c.Eq(0, Planes(Build(LodBlockPolicy.CrossedShapeAsMat)), "switched off it is the flat patch");
 
         LodSection log = Fixtures.Section(
@@ -304,6 +375,7 @@ public static class PlantDetailChecks
                 Self = SectionSnapshot.Of(log, resinLogs: table),
                 Neighbors = new SectionSnapshot?[4],
             });
+            if (table != null && key == 0) CheckCanopyFlags(c, mesh, false, "resin markers");
             return Planes(mesh);
         }
         bool[] logs = { false, false, true };
@@ -350,6 +422,7 @@ public static class PlantDetailChecks
         c.Eq(1, sheet.PackedOpaqueQuadCount, "one quad, the same as the patch it replaces");
         c.Eq(9, LodPackedQuadFormat.TextureSlot(sheet.PackedOpaqueQuads[2]), "wearing the flower's picture");
         c.Eq(101f, (sheet.PackedOpaqueQuads[1] >> 16) * 0.25f, "a block tall");
+        CheckCanopyFlags(c, sheet, false, "flower");
         MeshResult tall = Build(LodBlockPolicy.CrossedShapeTallFlower);
         c.Eq(9, LodPackedQuadFormat.TextureSlot(tall.PackedOpaqueQuads[2]), "a lupine wears its picture the same way");
         c.Eq(101.5f, (tall.PackedOpaqueQuads[1] >> 16) * 0.25f, "a block and a half tall");
@@ -393,6 +466,7 @@ public static class PlantDetailChecks
 
         MeshResult sheets = Build(table);
         c.Eq(3 * 2, Planes(sheets), "two crossing planes and one lying through them, for each bush");
+        CheckCanopyFlags(c, sheets, true, "berry bush");
         c.Eq(0, Planes(Build(null)), "and with the switch off, a block");
 
         int widest = 0;

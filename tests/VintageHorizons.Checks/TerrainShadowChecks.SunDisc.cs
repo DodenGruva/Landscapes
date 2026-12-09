@@ -186,6 +186,7 @@ public static partial class TerrainShadowChecks
     static void SunDiscPenumbra(Check c)
     {
         string root = GameAssemblies.RepoRoot;
+        HorizonSunLock(c);
 
         // 1. Reuse and invalidation: disc mode depends only on azimuth, never on sun elevation or positive radius tweaks.
         {
@@ -605,6 +606,42 @@ public static partial class TerrainShadowChecks
                     && !dialog.Contains("(.dlclouds sundisc)", StringComparison.Ordinal)
                     && !dialog.Contains("(.dlclouds shadows)", StringComparison.Ordinal),
                 "Developer > Shadows tooltips point to .dlshadows");
+        }
+    }
+
+    static void HorizonSunLock(Check c)
+    {
+        static Vector3 Sun(float azimuthDeg, float elevationDeg)
+        {
+            float yaw = azimuthDeg * D2R, elevation = elevationDeg * D2R;
+            return new Vector3(MathF.Cos(yaw) * MathF.Cos(elevation), MathF.Sin(elevation),
+                MathF.Sin(yaw) * MathF.Cos(elevation));
+        }
+
+        foreach (bool disc in new[] { true, false })
+        {
+            string mode = disc ? "disc azimuth" : "point direction";
+            Vector3 baked = Sun(31f, disc ? 0f : 2f);
+            Vector3 live = Sun(31.06f, disc ? 0f : 2.06f);
+            Vector3 stepped = Sun(31.6f, disc ? 0f : 2.06f);
+            float dot = Vector3.Dot(live, baked);
+            c.True(dot >= LodShadowMapMath.SunDotThreshold, $"{mode} fixture is within the sun step");
+            foreach (bool recenter in new[] { true, false })
+            {
+                c.False(HorizonSunDiscMath.CanReuseHorizonBake(true, true, true, disc, disc, dot, recenter, !recenter),
+                    $"{mode} rebuild is due after {(recenter ? "camera recenter" : "height upload")}");
+                c.Eq(baked, HorizonSunDiscMath.ChooseBuildSun(live, baked, true, true, true, disc, disc, dot),
+                    $"{mode} rebuild retains the original baked key");
+            }
+
+            c.Eq(stepped, HorizonSunDiscMath.ChooseBuildSun(stepped, baked, true, true, true, disc, disc,
+                Vector3.Dot(stepped, baked)), $"{mode} admits accumulated sun movement");
+            c.Eq(live, HorizonSunDiscMath.ChooseBuildSun(live, baked, false, true, true, disc, disc, dot),
+                $"{mode} reads live sun when invalidated");
+            c.Eq(live, HorizonSunDiscMath.ChooseBuildSun(live, baked, true, false, true, disc, disc, dot),
+                $"{mode} reads live sun when its low-sun source changes");
+            c.Eq(live, HorizonSunDiscMath.ChooseBuildSun(live, baked, true, true, true, !disc, disc, dot),
+                $"{mode} reads live sun when switching bake formats");
         }
     }
 }

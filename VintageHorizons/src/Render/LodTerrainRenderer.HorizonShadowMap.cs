@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using OpenTK.Graphics.OpenGL4;
+using Vector3 = System.Numerics.Vector3;
 using Vector4 = System.Numerics.Vector4;
 using Vintagestory.API.Client;
 using Vintagestory.API.MathTools;
@@ -31,10 +32,7 @@ public partial class LodTerrainRenderer
     IShaderProgram? horizonShadowProg;
     int horizonShadowFramebuffer, horizonShadowTexture, horizonShadowFallbackArray;
     bool horizonShadowShaderOk, horizonShadowFailed, horizonShadowValid;
-    readonly Vec3f horizonShadowSun = new();
-    readonly Vec3f horizonShadowTempSun = new();
-    readonly Vec3f horizonShadowApparentSun = new();
-    readonly Vec3f horizonShadowTempApparent = new();
+    Vector3 horizonShadowSun;
     readonly bool[] horizonColorMask1 = new bool[4];
     readonly ConditionalWeakTable<ShaderProgramBase, StrongBox<(int ProgramId, int Location)>> horizonArrayLocations = new();
 
@@ -129,9 +127,7 @@ public partial class LodTerrainRenderer
         bool lowSunBake = !ReferenceEquals(shadowSun, NoShadowSun);
         bool sunUsable = LowSunShadowMath.HorizonBakeSun(lowSunBake, shadowSun.X, shadowSun.Y, shadowSun.Z,
             rawSun.X, rawSun.Y, rawSun.Z, out float bakeX, out float bakeY, out float bakeZ);
-        horizonShadowTempSun.Set(bakeX, bakeY, bakeZ);
-        float sunFlat = MathF.Sqrt(horizonShadowTempSun.X * horizonShadowTempSun.X
-            + horizonShadowTempSun.Z * horizonShadowTempSun.Z);
+        float sunFlat = MathF.Sqrt(bakeX * bakeX + bakeZ * bakeZ);
         if (!sunUsable || sunFlat <= 0.001f)
         {
             horizonShadowValid = false;
@@ -144,7 +140,7 @@ public partial class LodTerrainRenderer
         // (0, 3.5] trigger a rebuild. Radius 0 keeps dev.56's 3D bake-sun key and single ceiling slope.
         float radiusDeg = EffectiveSunDiscRadiusDeg;
         bool disc = HorizonSunDiscMath.IsDiscMode(radiusDeg);
-        horizonShadowTempApparent.Set(horizonShadowTempSun.X / sunFlat, 0f, horizonShadowTempSun.Z / sunFlat);
+        Vector3 liveSun = disc ? new(bakeX / sunFlat, 0f, bakeZ / sunFlat) : new(bakeX, bakeY, bakeZ);
 
         // A bake-sun mode change (on/off, 0%, moon/sun selection) or point<->disc switch is never reused
         // or deferred so no consumer ever reads one bake format with the other's decoding rule.
@@ -153,11 +149,10 @@ public partial class LodTerrainRenderer
             horizonShadowValid = false;
 
         long nowMs = Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency;
+        float sunDot = 0f;
         if (horizonShadowValid)
         {
-            Vec3f now = disc ? horizonShadowTempApparent : horizonShadowTempSun;
-            Vec3f baked = disc ? horizonShadowApparentSun : horizonShadowSun;
-            float sunDot = now.X * baked.X + now.Y * baked.Y + now.Z * baked.Z;
+            sunDot = Vector3.Dot(liveSun, horizonShadowSun);
             bool camMoved = Math.Abs(camPos.X - horizonShadowCamX) > HorizonShadowRecentreBlocks
                 || Math.Abs(camPos.Z - horizonShadowCamZ) > HorizonShadowRecentreBlocks;
             bool heightsDirty = shadowHeights.UploadGeneration != horizonShadowHeightGen
@@ -177,7 +172,9 @@ public partial class LodTerrainRenderer
         }
 
         horizonShadowDeferred = false;
-        RenderHorizonShadowMapPass(horizonShadowTempSun, sunFlat, nowMs, lowSunBake, disc);
+        Vector3 buildSun = HorizonSunDiscMath.ChooseBuildSun(liveSun, horizonShadowSun, horizonShadowValid,
+            horizonShadowLowSunBake, lowSunBake, horizonShadowDiscBaked, disc, sunDot);
+        RenderHorizonShadowMapPass(buildSun, nowMs, lowSunBake, disc);
     }
 
     /// <summary>The sun's height as the game draws its disc for this player (dip-corrected), or the calendar's.</summary>
@@ -265,7 +262,7 @@ public partial class LodTerrainRenderer
         return tex;
     }
 
-    void RenderHorizonShadowMapPass(Vec3f sun, float sunFlat, long nowMs, bool lowSunBake, bool discMode)
+    void RenderHorizonShadowMapPass(Vector3 sun, long nowMs, bool lowSunBake, bool discMode)
     {
         LodGlStateSnapshot saved = LodGlStateGuard.Capture(rainStateApi,
             LodGlStateMask.Program | LodGlStateMask.VertexArray
@@ -305,6 +302,7 @@ public partial class LodTerrainRenderer
             GL.BindSampler(0, 0);
             shader.BindTexture2D("vhHeightField", shadowHeights.TextureId, 0);
             LodShadowHeightField.Shape coarse = LodShadowHeightField.Coarse;
+            float sunFlat = discMode ? 1f : MathF.Sqrt(sun.X * sun.X + sun.Z * sun.Z);
             shader.Uniform("vhSunDir", sun.X / sunFlat, sun.Z / sunFlat);
             shader.Uniform("vhSunRise", sun.Y / sunFlat);
             shader.Uniform("vhHorizonDiscMode", discMode ? 1 : 0);
@@ -325,9 +323,7 @@ public partial class LodTerrainRenderer
             }
 
             // Published together: the texture, its bake mode and the sun/camera key it was baked for.
-            horizonShadowSun.Set(sun.X, sun.Y, sun.Z);
-            horizonShadowApparentSun.Set(horizonShadowTempApparent.X, horizonShadowTempApparent.Y,
-                horizonShadowTempApparent.Z);
+            horizonShadowSun = sun;
             horizonShadowDiscBaked = discMode;
             horizonShadowLowSunBake = lowSunBake;
             horizonShadowCamX = camPos.X;

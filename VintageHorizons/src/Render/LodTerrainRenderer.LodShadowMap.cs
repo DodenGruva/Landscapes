@@ -140,6 +140,7 @@ public partial class LodTerrainRenderer
         }
         lodShadowTempSun.Set(x, y, z);
 
+        bool sunMoved = false;
         if (lodShadowValid && lodShadowLowSunMode == lowSunMode)
         {
             double dx = camPos.X - lodShadowCenter.X;
@@ -150,14 +151,16 @@ public partial class LodTerrainRenderer
             float sunDot = lodShadowTempSun.X * lodShadowSun.X
                 + lodShadowTempSun.Y * lodShadowSun.Y
                 + lodShadowTempSun.Z * lodShadowSun.Z;
-            bool sunMoved = sunDot < LodShadowMapMath.SunDotThreshold;
+            sunMoved = sunDot < LodShadowMapMath.SunDotThreshold;
             bool dirtyReady = lodShadowSectionsDirty
                 && (nowMs - lodShadowLastBuildMs) >= LodShadowMapMath.DirtyRefreshIntervalMs;
             if (!moved && !sunMoved && !dirtyReady)
                 return RecordLodShadowOutcome(ShadowLodOutcome.Cached, nowMs);
         }
 
-        if (!LodShadowMapMath.BuildMatrices(lodShadowTempSun, camPos, out Vec3d snappedCenter,
+        Vec3f buildSun = LodShadowMapMath.ChooseBuildSun(lodShadowTempSun, lodShadowSun,
+            lodShadowValid, lodShadowLowSunMode, lowSunMode, sunMoved, out bool sunLocked);
+        if (!LodShadowMapMath.BuildMatrices(buildSun, camPos, out Vec3d snappedCenter,
                 lodShadowRenderMatrix, lodShadowSampleMatrix, minSunY))
         {
             lodShadowValid = false;
@@ -197,7 +200,8 @@ public partial class LodTerrainRenderer
             return RecordLodShadowOutcome(ShadowLodOutcome.BuilderFailed, nowMs);
         }
 
-        RenderLodShadowMapPass(snappedCenter, lodShadowTempSun, lowSunMode, nowMs, added, partialFallbacks);
+        RenderLodShadowMapPass(snappedCenter, buildSun, lowSunMode, nowMs, added, partialFallbacks);
+        shadowProbe.Lod.SunLocked = sunLocked;
         return RecordLodShadowOutcome(
             lodShadowValid ? ShadowLodOutcome.Built : ShadowLodOutcome.FailedOrNoShader, nowMs, rendered: true);
     }
@@ -207,6 +211,7 @@ public partial class LodTerrainRenderer
         ref var probe = ref shadowProbe.Lod;
         probe.Outcome = outcome;
         probe.Valid = lodShadowValid;
+        if (!lodShadowValid) probe.SunLocked = false;
         probe.Sections = LodShadowMapLastSections;
         probe.Builds = LodShadowMapBuilds;
         probe.AgeMs = LodShadowMapBuilds == 0 ? -1 : nowMs - lodShadowLastBuildMs;

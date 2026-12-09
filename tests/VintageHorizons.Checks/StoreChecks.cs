@@ -1137,7 +1137,7 @@ public static class StoreChecks
         var sink = new byte[600];
         c.Eq(600, bounded.Read(sink, 0, 600), "a bounded stream delivers up to its limit");
         c.Eq(400, bounded.Read(sink, 0, 600), "and stops exactly there");
-        c.Throws<InvalidDataException>(() => bounded.Read(sink, 0, 1),
+        c.Throws<InvalidDataException>(() => bounded.ReadByte(),
             "asking for more than the limit fails instead of unpacking it");
     }
 

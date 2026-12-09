@@ -213,8 +213,8 @@ public static class TwigChecks
         c.True(body.Contains("vhLogicalCorner < 2u && !vhIsTwig", StringComparison.Ordinal),
             "a twig card takes no reed-foot shade");
         string shadow = File.ReadAllText(Path.Combine(root, "shaders", "lodshadowmap.vsh"));
-        c.True(shadow.Contains("(vhFace >= 6u && vhY0 != vhY1)", StringComparison.Ordinal),
-            "the shadow pass passes over twig cards with the other standing planes");
+        c.True(shadow.Contains("vhTwigCode(vhFace, vhGeometry) < VH_TWIG_CODES", StringComparison.Ordinal),
+            "the shadow pass explicitly skips twig cards");
     }
 
     static void RecordRoundTrip(Check c)
@@ -329,6 +329,22 @@ public static class TwigChecks
         MeshResult m = Mesh(TwigFixture(7), key);
         var twigs = Twigs(m);
         c.Eq(3 * 2 + 1 * 3, twigs.Count, "three upright crown cells of two cards each, one sideways cell of three");
+        foreach (var (words, count) in new[]
+        {
+            (m.PackedOpaqueQuads, m.PackedOpaqueQuadCount),
+            (m.ClusteredPackedOpaqueQuads, m.ClusteredPackedOpaqueQuadCount),
+        })
+        {
+            int cards = 0;
+            for (int q = 0; q < count; q++)
+            {
+                int i = q * LodPackedQuadFormat.WordsPerQuad;
+                if (LodPackedQuadFormat.TwigCode(words[i]) < 0) continue;
+                cards++;
+                c.Eq(0u, words[i + 2] & LodPackedQuadFormat.CanopyShadowFlag, "twig card carries no canopy flag");
+            }
+            c.Eq(twigs.Count, cards, "each packed stream contains the twig cards");
+        }
         c.True(twigs.Where(t => t.X == 10).Select(t => t.Y / 4).Distinct().OrderBy(y => y).SequenceEqual(new uint[] { 103, 104, 105 })
                 && twigs.Where(t => t.X == 10).All(t => t.Code is 0 or 1),
             "an upright crown's cards stand in each of its cells");

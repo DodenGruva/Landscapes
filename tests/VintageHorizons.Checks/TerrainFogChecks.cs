@@ -176,13 +176,14 @@ public static class TerrainFogChecks
                 && draw.Contains("p.Uniform(\"fogCurtainActive\", silhouetteFogCurtain ? 1 : 0);",
                     StringComparison.Ordinal),
             "the curtain is drawn only for a field that follows the cached terrain's edge");
+        float eddyFallRatio = LodSilhouetteFogVolume.CurtainEddyFallRatio;
         c.True(draw.Contains("silhouetteFogFallBlocks = (silhouetteFogFallBlocks", StringComparison.Ordinal)
                 && draw.Contains("+ seconds * SilhouetteFogFallBlocksPerSecond)", StringComparison.Ordinal)
                 && draw.Contains("p.Uniform(\"fogFallBlocks\", silhouetteFogFallBlocks);",
                     StringComparison.Ordinal)
                 && shader.Contains("path + eddy.y * 1.5 * CurtainBendBlocks - fogFallBlocks", StringComparison.Ordinal)
                 && shader.Contains("path - fogFallBlocks * CurtainEddyFallRatio,", StringComparison.Ordinal)
-                && LodSilhouetteFogVolume.CurtainEddyFallRatio is >= 0f and < 1f,
+                && eddyFallRatio is >= 0f and < 1f,
             "the tendrils flow by an integrated distance the drift dial scales, so drift 0 holds them, "
                 + "and the slower eddies bend the streams so they change shape as they fall");
         // 0.4.149's tendrils rode the wind as well as falling, and were stretched four times

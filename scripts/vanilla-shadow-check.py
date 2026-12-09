@@ -205,6 +205,115 @@ def engine_prefix(shadow_quality, use_ssbo=0, oit=0):
     )
 
 
+def check_lod_shadow_depth(gl, program):
+    """Draw production packed casters into a depth-only target at two low sun angles."""
+    size = 65
+    framebuffer, texture_2d = 0x8D40, 0x0DE1
+    storage_buffer, element_buffer = 0x90D2, 0x8893
+    depth_test, depth_bit = 0x0B71, 0x0100
+    depth_component, float_type = 0x1902, 0x1406
+    u32, i32, f32 = C.c_uint, C.c_int, C.c_float
+    depth = gl.texture(size, size, internal_format=0x81A6)  # DEPTH_COMPONENT24
+    fbo, vao = gl.make("Framebuffers"), gl.make("VertexArrays")
+    ssbo, ebo = gl.make("Buffers"), gl.make("Buffers")
+    bind_fbo = gl.fn("BindFramebuffer", None, u32, u32)
+    bind_vao = gl.fn("BindVertexArray", None, u32)
+    bind_buffer = gl.fn("BindBuffer", None, u32, u32)
+    buffer_data = gl.fn("BufferData", None, u32, C.c_ssize_t, C.c_void_p, u32)
+    bind_fbo(framebuffer, fbo)
+    gl.fn("FramebufferTexture2D", None, u32, u32, u32, u32, i32)(
+        framebuffer, 0x8D00, texture_2d, depth, 0)
+    gl.fn("DrawBuffer", None, u32)(0)
+    gl.fn("ReadBuffer", None, u32)(0)
+    assert gl.fn("CheckFramebufferStatus", u32, u32)(framebuffer) == 0x8CD5, "LOD depth FBO incomplete"
+    bind_vao(vao)
+    bind_buffer(element_buffer, ebo)
+    indices = (u32 * 6)(0, 1, 2, 0, 2, 3)
+    buffer_data(element_buffer, C.sizeof(indices), indices, 0x88E4)
+    bind_buffer(storage_buffer, ssbo)
+    gl.fn("BindBufferBase", None, u32, u32, u32)(storage_buffer, 0, ssbo)
+
+    attrib = gl.fn("VertexAttrib4f", None, u32, f32, f32, f32, f32)
+    attrib(2, -4., -4., -4., 0.)  # vhRecordOrigin
+    attrib(3, 0., 0., 1., 0.)    # vhRecordNoise.z: one block per column
+    gl.fn("UseProgram", None, u32)(program)
+    gl.fn("Enable", None, u32)(depth_test)
+    gl.fn("Viewport", None, i32, i32, i32, i32)(0, 0, size, size)
+    gl.fn("ClearDepth", None, C.c_double)(1.)
+    draw = gl.fn("DrawElements", None, u32, i32, u32, C.c_void_p)
+    read = gl.fn("ReadPixels", None, i32, i32, i32, i32, u32, u32, C.c_void_p)
+    clear = gl.fn("Clear", None, u32)
+    pixels = (f32 * (size * size))()
+
+    def packed(face, *, x=(2, 6), y=(2, 6), z=(2, 6), textured=True, payload=7, profile=0):
+        geometry = x[0] | x[1] << 7 | z[0] << 14 | z[1] << 21 | face << 28 | int(textured) << 31
+        heights = int(y[0] * 4) | (int(y[1] * 4) ^ profile) << 16
+        return (u32 * 3)(geometry, heights, payload)
+
+    def render(record):
+        buffer_data(storage_buffer, C.sizeof(record), record, 0x88E8)
+        clear(depth_bit)
+        draw(4, 6, 0x1405, None)
+        read(0, 0, size, size, depth_component, float_type, pixels)
+        assert gl.fn("GetError", u32)() == 0, "OpenGL error drawing packed LOD depth"
+        return sum(value < 1.0 for value in pixels)
+
+    canopy = 0x1000 | 7
+    excluded = {
+        "twig card": packed(6, x=(2, 100), z=(2, 2)),
+        "twig tag with canopy flag and footprint": packed(6, x=(2, 100), payload=canopy),
+        "reed or crossed grass": packed(6),
+        "flower": packed(7),
+        "X-edge vine with canopy flag": packed(6, x=(4, 4), payload=canopy),
+        "Z-edge vine with canopy flag": packed(7, z=(4, 4), payload=canopy),
+        "zero-footprint marker": packed(6, x=(4, 4), z=(4, 4), payload=canopy),
+        "untextured RGB with bit 12": packed(7, textured=False, payload=0x125678),
+        "sun-backfacing wall": packed(2, x=(4, 4), payload=canopy),
+        "bottom": packed(0, y=(4, 4)),
+    }
+
+    for degrees in (2, 8):
+        sine, cosine = math.sin(math.radians(degrees)), math.cos(math.radians(degrees))
+        # Light-space right is -Z, up is (-sin, cos, 0), and depth is -sun.
+        # Sample XY at the production density of two texels per block.
+        scale = 4. / size
+        gl.uniform(program, "vhSunDir", (cosine, sine, 0.))
+        gl.uniform(program, "vhLightMatrix", [
+            0., -sine * scale, -cosine / 8., 0.,
+            0., cosine * scale, -sine / 8., 0.,
+            -scale, 0., 0., 0.,
+            0., 0., 0., 1.,
+        ])
+        center = (size // 2) * (size + 1)
+        for face, x in ((6, 1.), (7, -1.)):
+            coverage = render(packed(face, payload=canopy))
+            assert coverage >= 49, f"{degrees} deg face {face}: expected standing coverage, got {coverage} pixels"
+            # Two pixels left of center is z=1. The two diagonals cross that ray at opposite X.
+            expected = 0.5 - x / (16. * cosine)
+            assert abs(pixels[center - 2] - expected) < 2e-5, f"{degrees} deg face {face}: wrong diagonal depth"
+        for label, quad in excluded.items():
+            assert render(quad) == 0, f"{degrees} deg {label}: depth should stay clear"
+
+        cap = render(packed(6, y=(4, 4)))
+        assert 0 < cap < 32 and abs(pixels[center] - 0.5) < 2e-5, f"{degrees} deg: flat canopy cap"
+        assert render(packed(1, y=(4, 4))) == cap, f"{degrees} deg: solid top matches flat cap coverage"
+        wall = render(packed(3, x=(4, 4), payload=canopy))
+        assert wall >= 49 and abs(pixels[center] - 0.5) < 2e-5, f"{degrees} deg: sun-facing wall"
+        subblock = render(packed(3, x=(65, 4)))  # Profile 1: right face inset by 5/16.
+        expected = 0.5 + (5. / 16.) / (16. * cosine)
+        assert 0 < subblock <= wall and abs(pixels[center] - expected) < 2e-5, (
+            f"{degrees} deg inset wall: coverage {subblock}/{wall}, depth {pixels[center]:.6f} vs {expected:.6f}"
+        )
+        print(f"LOD shadow depth at {degrees} deg: {len(excluded) + 6} fixtures passed")
+
+    gl.fn("Disable", None, u32)(depth_test)
+    bind_fbo(framebuffer, 0)
+    bind_vao(0)
+    for kind, objects in (("Buffers", (ssbo, ebo)), ("Framebuffers", (fbo,)),
+                          ("VertexArrays", (vao,)), ("Textures", (depth,))):
+        gl.fn("Delete" + kind, None, i32, C.POINTER(u32))(len(objects), (u32 * len(objects))(*objects))
+
+
 game_assets = game / "assets" / "game"
 includes = load_includes(game_assets)
 targets = ["chunkopaque", "chunktopsoil", "chunktransparent", "chunkliquid", "entityanimated", "instanced", "standard"]
@@ -217,9 +326,11 @@ try:
     # Our shadow vertex shader includes lodsubblock.vsh (sub-blocks, 0.5.4); the engine expands
     # includes from our own shaderincludes as it does the game's.
     mod_includes = load_includes(repo / "VintageHorizons/assets/dodenslandscapes")
-    gl.program(expand_includes((mod_shaders / "lodshadowmap.vsh").read_text(encoding="utf-8"), mod_includes),
-               (mod_shaders / "lodshadowmap.fsh").read_text(encoding="utf-8"))
-    compiled = 1
+    lod_depth_program = gl.program(
+        expand_includes((mod_shaders / "lodshadowmap.vsh").read_text(encoding="ascii"), mod_includes),
+        (mod_shaders / "lodshadowmap.fsh").read_text(encoding="ascii"))
+    check_lod_shadow_depth(gl, lod_depth_program)
+    compiled = 0
     for name in targets:
         raw_v = expand_includes((game_assets / "shaders" / f"{name}.vsh").read_text(encoding="utf-8"), includes)
         raw_f = expand_includes((game_assets / "shaders" / f"{name}.fsh").read_text(encoding="utf-8"), includes)
@@ -234,7 +345,7 @@ try:
             pref = engine_prefix(2, use_ssbo=1, oit=0)
             gl.program(with_prefix(pv, pref, version="430 core"), with_prefix(pf, pref))
             compiled += 1
-    print(f"compiled and linked all {compiled} patched vanilla world shaders on {game.name}")
+    print(f"compiled and linked {compiled} patched vanilla world shader variants and the LOD depth pair on {game.name}")
 
     # 2. Functional pixel fixtures exercising vhApplyWorldShadows directly in OpenGL.
     harness_vert = """#version 330 core
