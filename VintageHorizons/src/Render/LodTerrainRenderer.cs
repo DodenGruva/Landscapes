@@ -653,7 +653,7 @@ public partial class LodTerrainRenderer : IRenderer
     readonly Vec3f weatherFreeAmbient = new();
     readonly Vec3f seamAmbient = new();
     float steadyShadowIntensity;
-    float seamShadowIntensity;
+    float weatherFreeSeamShadowIntensity;
     float localWeatherDim;
     float effectiveLocalWeatherDim;
     bool steadyWeatherActive;
@@ -7642,9 +7642,6 @@ public partial class LodTerrainRenderer : IRenderer
         localWeatherDim = LodSteadyFogColour.LocalWeatherDimming(capi.Ambient.Base, capi.Ambient.CurrentModifiers);
         LodSteadyFogColour.Blend(capi.Ambient.Base, capi.Ambient.CurrentModifiers, LodSteadyFogColour.LocalShare, hazeColour);
         hazeRgb.Set(hazeColour.X, hazeColour.Y, hazeColour.Z);
-        steadyShadowIntensity = LodSteadyFogColour.SteadyShadowIntensity(capi.World.Calendar.SunPosition.Y,
-            capi.World.Calendar.MoonPosition.Y, capi.World.Calendar.MoonPhaseBrightness);
-        UpdateSeamWeatherLighting();
         // Terrain shadows' height map: follow the camera, then send changed rows only when dirty
         // or uninitialized so steady frames avoid a redundant GL.GetInteger(ActiveTexture) query.
         LodHitchMarks.Scope shadowHeightsPart = LodHitchMarks.EnterPart(
@@ -7664,7 +7661,13 @@ public partial class LodTerrainRenderer : IRenderer
         }
         finally { shadowHeightsPart.Leave(); }
         frameCounter++;
-        PrepareLowSunShadowFrame(allowAmbientHold: preparingFromBeforeStage);
+        // Validate the previous projection against this frame's ID, before deciding to restore light.
+        var modifiers = capi.Ambient.CurrentModifiers;
+        modifiers.TryGetValue("weather", out var weatherMod);
+        modifiers.TryGetValue("serverambient", out var serverMod);
+        float serverFogPenalty = Render.LowSunShadowMath.ServerFogPenalty(weatherMod, serverMod);
+        UpdateSeamWeatherLighting(serverFogPenalty);
+        PrepareLowSunShadowFrame(preparingFromBeforeStage, weatherMod, serverMod, serverFogPenalty);
         ConfigureRenderPaths();
         // Before anything reads a threshold: radial demand, residency and traversal all do.
         UpdateAutoThresholds();
@@ -8312,6 +8315,8 @@ public partial class LodTerrainRenderer : IRenderer
             prog.Uniform("vhCloudTileSize", cloudShadow.TileSize);
             prog.Uniform("vhCloudWidth", cloudShadow.Width);
             prog.Uniform("vhCloudShadowDepth", VintageHorizons.Render.FarCloudShadows.Depth);
+            prog.Uniform("vhCloudSunFade", cloudSunFade);
+            prog.Uniform("vhCloudWeatherLoss", cloudWeatherLoss);
             prog.Uniform("vhCloudShadowSeamFade", VintageHorizons.Render.FarCloudShadows.SeamFade);
             prog.Uniform("vhCloudPlayerCover", VintageHorizons.Render.RainClouds.Installed
                 ? VintageHorizons.Render.RainClouds.PlayerCover : 0f);

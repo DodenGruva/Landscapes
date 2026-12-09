@@ -327,6 +327,8 @@ uniform float vhCloudShadowSeamFade;
 uniform float vhCloudPlayerCover;
 // How much local weather ambient modifiers already dim the view at the seam, 0-1 (dev.52).
 uniform float vhLocalWeatherDim;
+uniform float vhCloudSunFade;
+uniform float vhCloudWeatherLoss;
 #include lodcloudshadow.fsh
 
 // Ground under far weather (dev.43): the falling weather's own cells (FarRainTable), one texel per

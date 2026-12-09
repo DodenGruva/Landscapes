@@ -88,12 +88,13 @@ void main()
     sp = gl.program(probe_vertex, shade_probe)
 
     def shade(dial, clouds, mountains, blocked=1.0, ceiling=300.0, sun=(0.3, 0.8, 0.2), far_fade=-1.0,
-              seam_shadow=0.3, steady_from=0.0):
+              seam_shadow=0.3, steady_from=0.0, cloud_fade=1.0, weather_loss=0.0, cloud_depth=0.55):
         gl.fn("UseProgram", None, h.C.c_uint)(sp)
         values = {"cameraInField": (0.0, 100.0, 0.0), "testPoint": (10.0, 0.0, 10.0),
                   "sunPosition": sun, "vhFarShadowFade": far_fade, "dayLight": 1.0, "fogTerrainShade": dial,
                   "vhCloudProjection": (0.0, 0.0, 1.0 / 64.0, 32.0), "vhCloudOrigin": (0.0, 0.0),
-                  "vhCloudLevel": 200.0, "vhCloudTileSize": 50.0, "vhCloudShadowDepth": 0.55,
+                  "vhCloudLevel": 200.0, "vhCloudTileSize": 50.0, "vhCloudShadowDepth": cloud_depth,
+                  "vhCloudSunFade": cloud_fade, "vhCloudWeatherLoss": weather_loss,
                   "vhLocalWeatherDim": 0.0, "vhShadowWrap": (0.0, 0.0), "vhShadowSpan": 8192.0,
                   "vhShadowReach": 4096.0, "vhTerrainShadowStrength": 0.6, "vhSeamTerrainShadow": seam_shadow,
                   "vhSteadyFrom": steady_from, "vhSteadySpan": 1.0}
@@ -142,6 +143,19 @@ void main()
     def sun_at(deg):
         y = math.sin(math.radians(deg))
         return (math.sqrt(1.0 - y * y), y, 0.0)
+
+    for degrees in h.RAIN_LIGHT_SUN_DEGREES:
+        fade, ambient, weather_loss = h.localized_rain_light(degrees)
+        values = dict(sun=sun_at(degrees), steady_from=100., cloud_fade=fade,
+                      weather_loss=weather_loss, cloud_depth=h.RAIN_CLOUD_DIAL)
+        dry = shade(1.0, True, False, blocked=0.0, **values)
+        wet = shade(1.0, True, False, **values)
+        assert abs(dry - 1.0) < 1e-5, (degrees, dry)
+        assert abs(ambient * wet - h.RAIN_AMBIENT) < 1e-5, (degrees, ambient, wet)
+        if fade == 1.0:
+            wet_ridge = shade(1.0, True, True, **values)
+            assert abs(wet_ridge - wet) < 1e-5, (degrees, wet_ridge, wet)
+    print(f"localized rain shade across {len(h.RAIN_LIGHT_SUN_DEGREES)} sun elevations matches the terrain fade")
 
     fade_m1 = emergence(sun_at(-1.0)[1])
     legacy_m1 = shade(1.0, False, True, sun=sun_at(-1.0))

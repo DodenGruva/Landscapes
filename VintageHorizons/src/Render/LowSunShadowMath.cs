@@ -262,10 +262,15 @@ internal static class LowSunShadowMath
     /// overwrites it before <c>"serverambient"</c> is added, then clamps to <c>&gt;= 0</c>.
     /// </summary>
     internal static float VanillaFogPenalty(AmbientModifier? weather, AmbientModifier? serverAmbient)
+        => FogPenalty(weather, serverAmbient, includeWeather: true);
+
+    // Preserve the engine's -0.1 fallback only when the weather slot is absent.
+    internal static float ServerFogPenalty(AmbientModifier? weather, AmbientModifier? serverAmbient)
+        => FogPenalty(weather, serverAmbient, includeWeather: false);
+
+    static float FogPenalty(AmbientModifier? weather, AmbientModifier? serverAmbient, bool includeWeather)
     {
-        double num = -0.1;
-        if (weather != null)
-            num = ModifierFogTerm(weather);
+        double num = weather == null ? -0.1 : includeWeather ? ModifierFogTerm(weather) : 0.0;
         if (serverAmbient != null)
             num += ModifierFogTerm(serverAmbient);
         return double.IsFinite(num) ? (float)Math.Max(0.0, num) : 0f;
@@ -297,13 +302,12 @@ internal static class LowSunShadowMath
     }
 
     /// <summary>
-    /// Blends the fog-penalized local solar floor toward the clear-sky solar floor using the
-    /// existing steady-weather weight (0 when cloud shadows are off or at very low sun).
+    /// Blends the local solar floor toward the floor with only server fog using the cloud sun fade.
     /// Returns 0 when the moon is selected as the shadow-map light source.
     /// </summary>
     internal static float WeatherWeightedSolarFloor(
         float sunY, float strength, float fogPenalty, float steadyWeatherBlend,
-        float sunLightStrength, float moonLightStrength)
+        float sunLightStrength, float moonLightStrength, float serverFogPenalty = 0f)
     {
         if (!IsSunSelected(sunLightStrength, moonLightStrength))
             return 0f;
@@ -313,8 +317,9 @@ internal static class LowSunShadowMath
         if (clearFloor <= 0f)
             return 0f;
         float localFloor = Math.Max(0f, clearFloor - Math.Max(0f, fogPenalty));
+        float steadyFloor = Math.Max(0f, clearFloor - serverFogPenalty);
         float blend = Math.Clamp(steadyWeatherBlend, 0f, 1f);
-        return Math.Clamp(localFloor + (clearFloor - localFloor) * blend, 0f, 1f);
+        return Math.Clamp(localFloor + (steadyFloor - localFloor) * blend, 0f, 1f);
     }
 
     /// <summary>
@@ -330,8 +335,7 @@ internal static class LowSunShadowMath
     ///   their sum is identically <c>1.0</c> across every elevation (strictly monotonic, zero dip).
     /// - In fog, crossing vanilla's <c>0.12</c> turn-on/decay threshold or the <c>0.01</c> hold
     ///   cutoff produces zero step because <c>stockRecovery == 0</c> at <c>stock &lt;= 0.12</c>.
-    /// - During heavy daytime rain (<c>sunY &gt;= sin(5 deg)</c>, <c>stock &lt;= 0.01</c>), the
-    ///   factor is <c>0</c>, preserving G456 without waking vanilla shadow passes.
+    /// - With no localized weather recovery, daytime fog can reduce the factor to zero.
     /// </summary>
     internal static float ContinuityFactor(float sunY, float stockAmbientDropShadow)
     {
@@ -371,23 +375,39 @@ internal static class LowSunShadowMath
         float steadyWeatherBlend,
         float sunLightStrength,
         float moonLightStrength,
-        float? apparentSunY = null)
+        float? apparentSunY = null,
+        float steadyDropShadow = 0f,
+        float serverFogPenalty = 0f,
+        bool weatherSuppressesStock = false)
     {
-        if (!IsEffectivelyEnabled(lowSunEnabled, strength) || !vanillaInjectionReady || shadowQuality <= 0)
+        if (!vanillaInjectionReady || shadowQuality <= 0)
             return default;
         if (!float.IsFinite(stockAmbientDropShadow) || !float.IsFinite(sunY))
             return default;
 
-        float weightedFloor = WeatherWeightedSolarFloor(
-            apparentSunY ?? sunY, strength, fogPenalty, steadyWeatherBlend, sunLightStrength, moonLightStrength);
-        if (weightedFloor <= 0f)
-            return default;
+        bool stockLive = stockAmbientDropShadow > VanillaShadowCutoff;
+        // Recover the passes only when camera weather suppresses an otherwise viable solar shadow.
+        // This serves the unfloored daytime intensity even with Low-Sun Shadows switched off.
+        float restoredIntensity = stockLive || weatherSuppressesStock ? steadyDropShadow * steadyWeatherBlend : 0f;
+        bool localizedHold = ambientFieldReady && !stockLive && weatherSuppressesStock
+            && restoredIntensity > VanillaShadowCutoff && sunY >= ShadowSunMinY
+            && IsSunSelected(sunLightStrength, moonLightStrength);
 
-        float effectiveFloor = CutoffFade(weightedFloor * ContinuityFactor(sunY, stockAmbientDropShadow));
-        if (stockAmbientDropShadow > VanillaShadowCutoff)
+        float effectiveFloor = 0f;
+        if (IsEffectivelyEnabled(lowSunEnabled, strength))
+        {
+            float weightedFloor = WeatherWeightedSolarFloor(
+                apparentSunY ?? sunY, strength, fogPenalty, steadyWeatherBlend,
+                sunLightStrength, moonLightStrength, serverFogPenalty);
+            // As the low-sun window closes, the weather-free stock curve carries the floor
+            // through the handoff just as live stock contrast does in clear weather.
+            float continuityStock = Math.Max(stockAmbientDropShadow, restoredIntensity);
+            effectiveFloor = CutoffFade(weightedFloor * ContinuityFactor(sunY, continuityStock));
+        }
+        if (stockLive)
             return new FrameDecision(ApplyAmbientHold: false, AppliedFloor: effectiveFloor);
 
-        if (!ambientFieldReady || effectiveFloor <= 0f)
+        if (!ambientFieldReady || !(localizedHold || effectiveFloor > 0f))
             return default;
 
         return new FrameDecision(ApplyAmbientHold: true, AppliedFloor: effectiveFloor);

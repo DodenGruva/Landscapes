@@ -19,6 +19,21 @@ WEATHER_TEXTURE_UNITS = dict(farseerGround=FARSEER_GROUND_UNIT, weatherGroups=10
 RAIN_FOLD_UNIT = 12
 LOCAL_PRECIPITATION_RADIUS = 104.
 
+# Common camera-rain fixture for the three lighting paths. C# checks the producer, these GPU
+# checks feed its expected uniform values into the real shader consumers.
+RAIN_LIGHT_SUN_DEGREES = (-3., -2.25, -2.24, -1., 0., 1., 1.5, 2.75, 5., 8.6, 15.)
+RAIN_AMBIENT = 0.4
+RAIN_CLOUD_DIAL = 0.28
+
+
+def localized_rain_light(degrees):
+    sin = math.sin
+    rad = math.radians
+    t = max(0., min(1., (sin(rad(degrees)) - sin(rad(-2.25))) / (sin(rad(1.5)) - sin(rad(-2.25)))))
+    fade = t * t * (3. - 2. * t)
+    ambient = RAIN_AMBIENT + (1. - RAIN_AMBIENT) * fade
+    return fade, ambient, 1. - RAIN_AMBIENT / ambient
+
 
 def weather_fragment(shaders, name):
     def expand(source):
@@ -1283,11 +1298,10 @@ void main()
     width = 12
     size = (width + 32) * 2
     bounds = [1.4, 3.8, 0., 0.]
-    grid = [value for z in range(width) for x in range(width)
-            for value in (1. if (x, z) == (7, 6) else 0., 0., bounds[0], bounds[1])]
     use = gl.fn('UseProgram', None, C.c_uint)
     diagonal = (math.sqrt(0.5), math.sqrt(0.5), 0.)
     low = (math.sqrt(1. - 0.12 ** 2), 0.12, 0.)
+    dawn_bounds = [-1.25, -0.25, 0., 0.]
     report = {}
 
     for name, sun, envelope, cases in (
@@ -1299,9 +1313,14 @@ void main()
                                            ('clear_tile', (8.5, -2., 6.5), False)]),
         ('low_sun', low, bounds, [('outside_cloud_grid', (-15.75, -1.25, 6.5), True),
                                    ('beyond_projection', (-1.4, 1.4, 6.5), True)]),
+        ('dawn', (math.cos(math.radians(-2.25)), math.sin(math.radians(-2.25)), 0.), dawn_bounds,
+         [('blocked', (0.5, -1.25, 6.5), True), ('dry', (0.5, -1.25, 7.5), False)]),
         ('unavailable_bounds', diagonal, None, [('under_cloud', (3.5, -2., 6.5), True)]),
         ('empty', diagonal, [1e20, -1e20, 0., 0.], [('clear_sky', (3.5, -2., 6.5), False)]),
     ):
+        slab = dawn_bounds if name == 'dawn' else bounds
+        grid = [value for z in range(width) for x in range(width)
+                for value in (1. if (x, z) == (7, 6) else 0., 0., slab[0], slab[1])]
         has_bounds = envelope is not None
         texture_bounds = envelope if has_bounds else [0.] * 4
         use(bake)
@@ -1344,13 +1363,15 @@ def overlapping_shadow_checks(gl, shaders, vertex):
     uniforms.append(sun_disc_helpers(includes))
     program = gl.program(vertex, '\n'.join(['#version 330 core', ray, *uniforms, '''
 uniform float facingShade;
+uniform float testSteady;
+uniform vec3 testSun;
 uniform vec3 testWorldPos;
 out vec4 color;
 void main()
 {
     vec3 worldPos = testWorldPos;
-    vec3 sunPosition = vec3(0.6, 0.8, 0.0);
-    float yLevel = 100.0, dayLight = 1.0, bandWeight = 0.0, vhSteady = 1.0;
+    vec3 sunPosition = testSun;
+    float yLevel = 100.0, bandWeight = 0.0, vhSteady = testSteady;
     float vhHorizDist = length(worldPos.xz);
     float vhFaceFactor = 1.0;
     int vhFaceAxis = 0;
@@ -1358,11 +1379,12 @@ void main()
 ''', shade_body, '    color = vec4(shade);\n}']))
 
     gl.fn('UseProgram', None, C.c_uint)(program)
-    for name, value in {'testWorldPos': (0., 0., 0.),
+    for name, value in {'testWorldPos': (0., 0., 0.), 'testSun': (0.6, 0.8, 0.0), 'testSteady': 1.0,
                         'vhCloudOrigin': (-500., -500.), 'vhCloudTileSize': 50., 'vhCloudLevel': 250.,
                         'vhShadowWrap': (4096., 4096.), 'vhShadowSpan': 8192., 'vhShadowReach': 4096.,
                         'vhFineShadowWrap': (1024., 1024.), 'vhFineShadowSpan': 2048., 'vhFineShadowReach': 1024.,
-                        'vhCloudShadowDepth': 0.55, 'vhTerrainShadowStrength': 0.60, 'vhSmallShadowShare': 0.75,
+                        'vhCloudSunFade': 1.0, 'vhCloudShadowDepth': 0.55,
+                        'vhTerrainShadowStrength': 0.60, 'vhSmallShadowShare': 0.75,
                         'vhLodShadowOffset': (0., 0., 0.), 'vhLodShadowFade': (400., 480.),
                         'vhLodShadowMatrix': [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.5, 0.5, 0.5, 1.]}.items():
         gl.uniform(program, name, value)
@@ -1871,10 +1893,34 @@ void main()
     assert_wall('e2e_subcell_tread_520_coarse_limit', eval_wall(
         prog_packed, world_pos=(-520., 0., 0.), normal=(0., 1., 0.), face_axis=1, sun=ridge_sun,
         y_level=100.0, lod_depth=0.9, baked_horizon=baked_ridge, shadow_wrap=(549.5 * 8.0 + 3.0 + 520.0, 4100.0)), 0.0)
+
+    # The cached receiver at the vanilla edge consumes the same frame fade and weather cap.
+    gl.fn('UseProgram', None, C.c_uint)(program)
+    for key, value in {'testWorldPos': (0., 0., 0.), 'testSteady': 0., 'facingShade': 1.,
+                       'vhCloudProjection': (0., 0., 1. / 64., 0.),
+                       'vhCloudShadowDepth': RAIN_CLOUD_DIAL, 'vhTerrainShadowStrength': 0.}.items():
+        gl.uniform(program, key, value)
+    for key in ('vhLodShadowMapReady', 'vhHorizonShadowReady'):
+        gl.uniform(program, key, 0, integer=True)
+    for degrees in RAIN_LIGHT_SUN_DEGREES:
+        fade, ambient, weather_loss = localized_rain_light(degrees)
+        angle = math.radians(degrees)
+        for key, value in {'testSun': (math.cos(angle), math.sin(angle), 0.),
+                           'vhCloudSunFade': fade, 'vhCloudWeatherLoss': weather_loss}.items():
+            gl.uniform(program, key, value)
+        for blocked, expected in ((0., ambient), (1., RAIN_AMBIENT)):
+            shade = gl.render_target(program, 1, 1, [
+                ('vhCloudShadowProjection', 2, 2, [blocked, 0., 0., 1.] * 4),
+                ('vhCloudShadowBounds', 1, 1, [0., 1., 0., 0.]),
+            ])[2][0]
+            lit = ambient * shade
+            label = f'localized_rain_{degrees:g}_' + ('cloud' if blocked else 'dry')
+            assert abs(lit - expected) < 1e-5, (label, lit, expected)
+            report[label] = lit
     return report
 
 
-def volume_checks(gl, shaders, destination, game_assets):
+def volume_checks(gl, shaders, destination, game_assets, report_path):
     gl.weather_bounds_program = gl.program((shaders / 'lodweatherbounds.vsh').read_text(),
                                           (shaders / 'lodweatherbounds.fsh').read_text())
     vertex = (shaders / 'lodprecipitationvolume.vsh').read_text()
@@ -2033,22 +2079,25 @@ def volume_checks(gl, shaders, destination, game_assets):
                                                resolve_vertex, resolve_fragment,
                                                clouds_vertex, clouds_fragment,
                                                program, compose)
-    (destination / 'volume-results.json').write_text(json.dumps(report, indent=2) + '\n')
+    report_path.write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report, indent=2))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--game', type=Path, required=True)
-    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--out', type=Path, required=True, help='output directory or a .json report path with --volume')
     parser.add_argument('--volume', action='store_true')
     args = parser.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
+    report_file = args.volume and args.out.suffix.lower() == '.json' and not args.out.is_dir()
+    destination = args.out.with_suffix('') if report_file else args.out
+    destination.mkdir(parents=True, exist_ok=True)
     shaders = Path(__file__).resolve().parents[1] / 'VintageHorizons/assets/dodenslandscapes/shaders'
     gl = GL(args.game)
     try:
         if args.volume:
-            volume_checks(gl, shaders, args.out, args.game / 'assets/game')
+            report_path = args.out if report_file else destination / 'volume-results.json'
+            volume_checks(gl, shaders, destination, args.game / 'assets/game', report_path)
             return
         program = gl.program((shaders / 'lodrainshafts.vsh').read_text(),
                              weather_fragment(shaders, 'lodrainshafts.fsh'))

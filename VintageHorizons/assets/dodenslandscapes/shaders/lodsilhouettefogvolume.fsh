@@ -352,6 +352,8 @@ uniform float vhCloudLevel;
 uniform float vhCloudTileSize;
 uniform float vhCloudShadowDepth;
 uniform float vhLocalWeatherDim;
+uniform float vhCloudSunFade;
+uniform float vhCloudWeatherLoss;
 uniform int vhHorizonShadowReady;
 // The engine's uniform scanner reads "sampler2DArray" as a sampler2D named "Array", so the comment hides this
 // declaration from it and the renderer sets the unit by location (as for vhNoiseLut3d).
@@ -412,24 +414,26 @@ float vhFogTerrainShade(vec3 point)
     float steady = smoothstep(vhSteadyFrom, vhSteadyFrom + vhSteadySpan, length(point.xz));
     float cloudMix = 0.0;
     float cloudCap = 1.0;
-    if (vhCloudShadeReady == 1 && vhCloudShadowDepth > 0.0)
+    float cloudWeatherCap = 1.0;
+    if (vhCloudShadeReady == 1 && vhCloudShadowDepth > 0.0 && vhCloudSunFade > 0.0)
     {
         float localDim = vhLocalWeatherDim * (1.0 - steady);
         float depthHere = vhCloudShadowDepth > localDim
             ? clamp((vhCloudShadowDepth - localDim) / max(1.0 - localDim, 0.01), 0.0, 1.0) : 0.0;
-        float cloudSun = smoothstep(0.0, 0.15, sunPosition.y) * smoothstep(0.15, 0.5, dayLight);
         vec2 heights = vhCloudShadowBoundsReady == 1
             ? texelFetch(vhCloudShadowBounds, ivec2(0), 0).xy : vec2(-1.25, 11.0);
         float receiver = (worldY - vhCloudLevel) / vhCloudTileSize;
-        if (cloudSun > 0.0 && heights.x < heights.y && receiver <= heights.x)
+        if (heights.x < heights.y && receiver <= heights.x)
         {
             vec2 position = (point.xz - vhCloudOrigin) / vhCloudTileSize;
             vec2 uv = (position + (min(-1.25, heights.x) - receiver) * vhCloudProjection.xy
                 + vhCloudProjection.w) * vhCloudProjection.z;
             if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0))))
             {
-                cloudMix = textureLod(vhCloudShadowProjection, uv, 0.0).r * cloudSun;
+                float blocked = textureLod(vhCloudShadowProjection, uv, 0.0).r;
+                cloudMix = blocked * vhCloudSunFade;
                 cloudCap = 1.0 - depthHere;
+                cloudWeatherCap = 1.0 - blocked * vhCloudWeatherLoss * (1.0 - steady);
             }
         }
     }
@@ -448,7 +452,7 @@ float vhFogTerrainShade(vec3 point)
         clearCap = 1.0 - direct * shadowed * fade;
     }
     float shade = mix(clearCap, cloudCap, cloudMix);
-    return mix(1.0, shade, clamp(fogTerrainShade, 0.0, 1.0));
+    return mix(1.0, min(shade, cloudWeatherCap), clamp(fogTerrainShade, 0.0, 1.0));
 }
 
 // Mip level at which one noise texel covers a pixel, for a lookup scaled by cellsPerBlock.

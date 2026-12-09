@@ -201,15 +201,24 @@ internal static class LodSteadyFogColour
         return Math.Clamp((depth - dim) / (1f - dim), 0f, 1f);
     }
 
+    internal static float RestoredWeatherCloudLoss(Vec3f local, Vec3f seam)
+    {
+        // At full cover cap the restored light at the original rain brightness, even when
+        // the cloud depth dial is below the weather dim. The seam already includes the sun fade.
+        float seamLight = seam.X + seam.Y + seam.Z;
+        float localLight = local.X + local.Y + local.Z;
+        return seamLight > 0f ? 1f - Math.Clamp(localLight / seamLight, 0f, 1f) : 0f;
+    }
+
     /// <summary>
-    /// The game's drop-shadow intensity from the sun and moon alone (SystemRenderShadowMap, decompiled
-    /// 1.22.7), without its fog term, which is the weather where the player stands. Below 0.12 the
-    /// game fades its own to nothing; this is 0 there.
+    /// The game's target drop-shadow intensity from the sun and moon with the chosen fog terms.
+    /// Below 0.12 the engine decays toward zero instead of setting the target.
     /// </summary>
-    internal static float SteadyShadowIntensity(float sunY, float moonY, float moonPhaseBrightness)
+    internal static float SteadyShadowIntensity(float sunY, float moonY, float moonPhaseBrightness,
+        float fogPenalty = 0f)
     {
         float intensity = Math.Max(Math.Clamp(sunY / 20f, 0f, 1f),
-            Math.Clamp(moonY / 4f, 0f, 1f) * Math.Min(1f, 2f * moonPhaseBrightness - 0.2f));
+            Math.Clamp(moonY / 4f, 0f, 1f) * Math.Min(1f, 2f * moonPhaseBrightness - 0.2f)) - fogPenalty;
         return intensity < 0.12f ? 0f : intensity;
     }
 }

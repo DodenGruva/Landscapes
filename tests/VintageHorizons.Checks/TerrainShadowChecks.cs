@@ -1,5 +1,6 @@
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
+using Vintagestory.API.MathTools;
 using VintageHorizons.Render;
 
 namespace VintageHorizons.Checks;
@@ -24,6 +25,7 @@ public static partial class TerrainShadowChecks
         Wiring(c);
         SteadyLight(c);
         LowSun(c);
+        LocalizedRain(c);
         Haze(c);
         OnVanillaTerrain(c);
         Lod3dShadowMap(c);
@@ -632,9 +634,9 @@ public static partial class TerrainShadowChecks
         c.True(gameLight.Contains("shadowIntensity * totalFar * shadowCoordsFar.w * 0.5", StringComparison.Ordinal)
                 && LodTerrainRenderer.GameShadowDarkness == 0.5f
                 && vanillaShadowsSrc.Contains("GameShadowDarkness * EffectiveMapShadowIntensity()", StringComparison.Ordinal)
-                && vanillaShadowsSrc.Contains("blend = CloudSunFade(vanillaShadowSun);", StringComparison.Ordinal)
-                && vanillaShadowsSrc.Contains("float sunFade = CloudSunFade(sun);", StringComparison.Ordinal)
-                && vanillaShadowsSrc.Contains("bool active = terrainOn || cloudFade || steadyWeatherActive;", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("blend = cloudSunFade;", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("weatherLighting ? steadyWeatherBlend * cloudKeep : 0f;", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("bool active = terrainOn || cloudFade || weatherLighting;", StringComparison.Ordinal)
                 && vanillaShadowsSrc.Contains("SetUniform(program, \"vhCloudMixScale\", cloudMixScale);", StringComparison.Ordinal)
                 && patcherSrc.Contains("if (vhSteadyWeatherOn == 1) ambientColor = vhSeamAmbient;", StringComparison.Ordinal)
                 && patcherSrc.Contains("vhCloudMix = clamp(vhSunCloudBlocked * vhCloudMixScale * vhOpenSky, 0.0, 1.0);", StringComparison.Ordinal)
@@ -757,7 +759,7 @@ public static partial class TerrainShadowChecks
         c.True(assignHorizonAt > firstSamplerAt && assignHorizonAt < rollbackAt && firstSamplerAt > 0,
             "BindVanillaWorldShadows assigns the hidden horizon array sampler's unit by location before the early-return path (and before the rollback binds)");
         int enableOnAt =vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhVanillaShadowsOn\", 1);", StringComparison.Ordinal);
-        int enableSteadyAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhSteadyWeatherOn\", steadyWeatherActive ? 1 : 0);", StringComparison.Ordinal);
+        int enableSteadyAt = vanillaShadowsSrc.IndexOf("SetUniform(program, \"vhSteadyWeatherOn\", weatherLighting ? 1 : 0);", StringComparison.Ordinal);
         c.True(clearOnAt > 0 && clearSteadyAt > clearOnAt && clearLiveAt > clearSteadyAt
                 && clearLowSunAt > clearLiveAt && clearHorizonAt > clearLowSunAt && clearFlashAt > clearHorizonAt
                 && clearCallAt > clearFlashAt && firstSamplerAt > clearCallAt && rollbackAt > firstSamplerAt
@@ -891,7 +893,7 @@ public static partial class TerrainShadowChecks
             MathF.Sin(2f * MathF.PI / 180f), 0.80f, 0f, 0f, sunLightStrength: 0.2f, moonLightStrength: 0.4f);
         c.Eq(0f, moonBlocked, "moon takeover returns zero solar floor");
 
-        // 4. Ambient-hold eligibility, quality 0..4, noon rain protection (G456), and 2.5-5.5 deg fog fade continuity.
+        // 4. Low-sun hold eligibility and fog continuity when no localized shadow recovery is available.
         float y2Deg = MathF.Sin(2f * MathF.PI / 180f);
         var q0 = LowSunShadowMath.EvaluateFrame(true, true, true, 0, 0f, y2Deg, 0.80f, 0f, 0f, 0.8f, 0.1f);
         c.True(!q0.ApplyAmbientHold && q0.AppliedFloor == 0f, "quality 0 never applies hold or floor");
@@ -902,9 +904,9 @@ public static partial class TerrainShadowChecks
                 $"quality {q} at 2 deg clear sky forces ambient hold with 0.80 floor");
         }
         var noonRain = LowSunShadowMath.EvaluateFrame(
-            true, true, true, 2, 0f, MathF.Sin(15f * MathF.PI / 180f), 0.80f, fogPenalty: 0.9f, steadyWeatherBlend: 1f, 0.8f, 0.1f);
+            true, true, true, 2, 0f, MathF.Sin(15f * MathF.PI / 180f), 0.80f, fogPenalty: 0.9f, steadyWeatherBlend: 0f, 0.8f, 0.1f);
         c.True(!noonRain.ApplyAmbientHold && noonRain.AppliedFloor == 0f,
-            "heavy noon rainstorm with steady weather never wakes ambient hold (preserves G456)");
+            "noon rain without a localized cloud mask leaves skipped passes idle");
         var stockRunning = LowSunShadowMath.EvaluateFrame(
             true, true, true, 2, 0.22f, MathF.Sin(5f * MathF.PI / 180f), 0.80f, 0f, 0f, 0.9f, 0.1f);
         c.True(!stockRunning.ApplyAmbientHold && Math.Abs(stockRunning.AppliedFloor - 0.80f) < 1e-4f,
@@ -1063,7 +1065,7 @@ public static partial class TerrainShadowChecks
         int frameIncAt = mainRendererSrc.IndexOf("frameCounter++;", StringComparison.Ordinal);
         string waterDepthSrc = File.ReadAllText(Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render", "LodTerrainRenderer.WaterDepth.cs"));
         c.True(frameWidthAt > 0 && invalidateAt > frameWidthAt && invalidateAt < frameIncAt
-                && mainRendererSrc.Contains("PrepareLowSunShadowFrame(allowAmbientHold: preparingFromBeforeStage);", StringComparison.Ordinal)
+                && mainRendererSrc.Contains("PrepareLowSunShadowFrame(preparingFromBeforeStage, weatherMod, serverMod, serverFogPenalty);", StringComparison.Ordinal)
                 && waterDepthSrc.Contains("prepareStageRenderer = new BeforeStageRenderer(RunBeforePrepareStage, PrepareBeforeOrder, \"prepare\");", StringComparison.Ordinal)
                 && waterDepthSrc.Contains("preparingFromBeforeStage = true;", StringComparison.Ordinal)
                 && waterDepthSrc.Contains("finally { preparingFromBeforeStage = false; }", StringComparison.Ordinal)
@@ -1077,6 +1079,84 @@ public static partial class TerrainShadowChecks
             "WithShadowDefaults resets LowSunShadows");
 
         LowSunEmergenceShadowSun(c, vanillaShadowsSrc, mainRendererSrc);
+    }
+
+    static void LocalizedRain(Check c)
+    {
+        static float SunY(float degrees) => MathF.Sin(degrees * MathF.PI / 180f);
+
+        var rain = new AmbientModifier().EnsurePopulated();
+        rain.FogDensity.Weight = 1f;
+        rain.FogDensity.Value = 0.075f; // 0.90 total camera rain penalty
+        var server = new AmbientModifier().EnsurePopulated();
+        server.FlatFogDensity.Weight = server.FlatFogYPos.Weight = 1f;
+        server.FlatFogYPos.Value = 80f;
+        float localPenalty = LowSunShadowMath.VanillaFogPenalty(rain, null);
+        float daytimeSun = SunY(15f);
+        float daytimeClear = LodSteadyFogColour.SteadyShadowIntensity(50f * daytimeSun, -4f, 1f);
+        LowSunShadowMath.FrameDecision Daytime(float blend = 1f, bool enabled = false,
+            float strength = 0.8f, float stock = 0f, float serverFog = 0f, bool patched = true,
+            bool ambientReady = true, int quality = 2, float moonLight = 0f,
+            bool weatherSuppressesStock = true)
+        {
+            float steady = LodSteadyFogColour.SteadyShadowIntensity(50f * daytimeSun, -4f, 1f, serverFog);
+            return LowSunShadowMath.EvaluateFrame(enabled, patched, ambientReady, quality, stock, daytimeSun,
+                strength, localPenalty + serverFog, blend, 0.8f, moonLight,
+                steadyDropShadow: steady, serverFogPenalty: serverFog, weatherSuppressesStock: weatherSuppressesStock);
+        }
+
+        c.Eq(0f, LodSteadyFogColour.SteadyShadowIntensity(50f * daytimeSun, -4f, 1f, localPenalty),
+            "camera rain alone suppresses the stock shadow target");
+        c.True(Daytime().ApplyAmbientHold && Daytime().AppliedFloor == 0f,
+            "Far Clouds daytime rain holds the pass with Low-Sun Shadows switched off and no floor");
+        c.True(Daytime(enabled: true, strength: 0f).ApplyAmbientHold
+            && Daytime(enabled: true, strength: 0f).AppliedFloor == 0f,
+            "0% Low-Sun Shadows still holds the daytime pass with no floor");
+        c.True(!Daytime(blend: 0f).ApplyAmbientHold && !Daytime(blend: 0f, enabled: true).ApplyAmbientHold,
+            "Far Clouds off keeps the daytime passes idle under rain at either Low-Sun Shadows setting");
+        c.True(!Daytime(stock: 0.2f).ApplyAmbientHold && !Daytime(weatherSuppressesStock: false).ApplyAmbientHold
+            && !Daytime(enabled: true, weatherSuppressesStock: false).ApplyAmbientHold,
+            "localized hold requires both an idle pass and a weather-suppressed target");
+        c.True(!Daytime(patched: false).ApplyAmbientHold && !Daytime(ambientReady: false).ApplyAmbientHold
+            && !Daytime(quality: 0).ApplyAmbientHold && !Daytime(moonLight: 0.9f).ApplyAmbientHold,
+            "require patched shaders, the Before-stage ambient field, a shadow cascade, and the solar caster");
+        server.FlatFogDensity.Value = (daytimeClear - 0.10f) / 12f;
+        float serverFog = LowSunShadowMath.ServerFogPenalty(rain, server);
+        c.Near(daytimeClear - 0.10f, serverFog, 1e-6, "server flat fog survives removal of camera rain");
+        c.True(!Daytime(serverFog: serverFog).ApplyAmbientHold
+            && !Daytime(serverFog: serverFog, enabled: true).ApplyAmbientHold,
+            "server fog below the engine's 0.12 target prevents a daytime hold even with rain");
+        c.True(Daytime(serverFog: daytimeClear - 0.13f).ApplyAmbientHold,
+            "rain still holds when the target after server fog can run stock passes");
+
+        float previous = 0f;
+        float previousFloor = 0f;
+        var local = new Vec3f(0.4f, 0.4f, 0.4f);
+        foreach (float degrees in new[] { -3f, -2.25f, -2.24f, -1f, 0f, 1f, 1.5f, 2.75f, 4f, 5f, 8.6f, 15f })
+        {
+            float sunY = SunY(degrees);
+            float blend = LodTerrainRenderer.CloudSunFade(sunY);
+            float steady = LodSteadyFogColour.SteadyShadowIntensity(50f * sunY, -4f, 1f);
+            var dawn = LowSunShadowMath.EvaluateFrame(true, true, true, 2, 0f, sunY,
+                0.8f, localPenalty, blend, 0.8f, 0f, steadyDropShadow: steady, weatherSuppressesStock: true);
+            c.True(blend >= previous && dawn.AppliedFloor >= previousFloor - 1e-5f,
+                $"rain-removal ramp and solar floor rise without a dip at {degrees} degrees");
+            if (degrees >= 1.5f)
+                c.True(blend == 1f && dawn.ApplyAmbientHold && Math.Abs(dawn.AppliedFloor - 0.8f) < 1e-5f,
+                    $"full restoration and solar floor at {degrees} degrees");
+            float seamLight = 0.4f + 0.6f * blend;
+            var seam = new Vec3f(seamLight, seamLight, seamLight);
+            float cloudLoss = LodSteadyFogColour.RestoredWeatherCloudLoss(local, seam);
+            c.Near(0.4f, seamLight * (1f - cloudLoss), 1e-6,
+                $"full cloud compensates for restored ambient at {degrees} degrees");
+            previous = blend;
+            previousFloor = dawn.AppliedFloor;
+        }
+        c.True(LodTerrainRenderer.CloudSunFade(SunY(0f)) > 0.6f
+            && LodTerrainRenderer.CloudSunFade(SunY(-2.24f)) < 0.001f
+            && LodTerrainRenderer.CloudSunFade(LowSunShadowMath.EmergenceStartSunY) == 0f
+            && LodTerrainRenderer.CloudSunFade(SunY(-20f)) == 0f,
+            "restoration is already active at the horizon and returns smoothly to zero at night");
     }
 
     /// <summary>
@@ -1392,14 +1472,14 @@ public static partial class TerrainShadowChecks
                 && vanillaShadowsSrc.Contains("void UnregisterVanillaShadowStage()\n    {\n        RestoreLowSunPassState();", StringComparison.Ordinal)
                 && vanillaShadowsSrc.Contains("vanillaTerrainShadowsEnabled = value;\n            if (!value) RestoreLowSunPassState();", StringComparison.Ordinal)
                 && vanillaShadowsSrc.Contains("lowSunShadowsEnabled = value;\n            if (!value) RestoreLowSunPassState();", StringComparison.Ordinal)
-                && vanillaShadowsSrc.Contains("void PrepareLowSunShadowFrame(bool allowAmbientHold)\n    {\n        RestoreLowSunPassState();", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("AmbientModifier? serverMod, float serverFogPenalty)\n    {\n        RestoreLowSunPassState();", StringComparison.Ordinal)
                 && vanillaShadowsSrc.Contains("LowSunShadowMath.ShouldSwapCalendar(EffectiveLowSunShadowsEnabled,", StringComparison.Ordinal)
                 && !vanillaShadowsSrc.Contains("HarmonyPatch", StringComparison.Ordinal),
             "ShadowFarDone/ShadowNearDone, Before -0.1, unregister, both toggles and each frame's prepare restore the calendar; no Harmony patch");
 
         // 5. Shadow sun feeds vanilla hill shadows, the horizon map, cached terrain and seam fog; clouds keep the real sun.
         c.True(vanillaShadowsSrc.Contains("SetUniform(program, \"vhSunPos\", shadowSun);", StringComparison.Ordinal)
-                && vanillaShadowsSrc.Contains("float cloudMixScale = VanillaCloudMixScale(vanillaShadowSun);", StringComparison.Ordinal)
+                && vanillaShadowsSrc.Contains("cloudSunFade = CloudSunFade(cal.SunPositionNormalized.Y);", StringComparison.Ordinal)
                 && vanillaShadowsSrc.Contains("lowSunSnapshotCurrent && lowSunClampSunActive && lowSunShadowSunActive", StringComparison.Ordinal),
             "vanilla hill shadows take the clamped sun only while the clamp is active; cloud fade keeps the real sun");
         c.True(LowSunShadowMath.ShadowSunMinY < 0.03f
@@ -1444,7 +1524,10 @@ public static partial class TerrainShadowChecks
                 && finish.Contains("int vhStartStep = vhUse3dMap && vhFallbackKeep <= 0.0 && vhBoxDist", StringComparison.Ordinal)
                 && finish.Contains("float vhFineKeep = vhUse3dMap ? vhFallbackKeep : 1.0;", StringComparison.Ordinal)
                 && finish.Contains("float vhFineShare = vhSmallShadowShare * vhFineKeep;", StringComparison.Ordinal)
-                && finish.Contains("float vhCloudSun = smoothstep(0.0, 0.15, sunPosition.y)", StringComparison.Ordinal),
+                && finish.Contains("vhCloudBlocked * vhCloudKeep * vhCloudSunFade", StringComparison.Ordinal)
+                && mainRendererSrc.Contains("prog.Uniform(\"vhCloudSunFade\", cloudSunFade);", StringComparison.Ordinal)
+                && fogSrc.Contains("p.Uniform(\"vhCloudSunFade\", cloudSunFade);", StringComparison.Ordinal)
+                && fogFsh.Contains("cloudMix = blocked * vhCloudSunFade;", StringComparison.Ordinal),
             "cached terrain casts from the shadow sun with the emergence fade and hands the horizon to the 3D map smoothly at 1.72 deg; clouds keep sunPosition");
         c.True(fogFsh.Contains("float sunFade = lowSunOn ? vhFarShadowFade : smoothstep(0.003, 0.05, sun.y);", StringComparison.Ordinal)
                 && fogFsh.Contains("bool sunCasts = lowSunOn ? vhFarShadowFade > 0.0 : sun.y > 0.003;", StringComparison.Ordinal)

@@ -648,6 +648,10 @@ void main() {
         coarse_texels=None,
         disc=None,
         normalized_horizon=False,
+        cloud_blocked=0.0,
+        cloud_fade=0.0,
+        cloud_depth=0.0,
+        weather_loss=0.0,
     ):
         gl.fn("UseProgram", None, C.c_uint)(target_prog)
         set_sun_disc(target_prog, disc)
@@ -667,8 +671,9 @@ void main() {
             "vhSunPos": sun_pos,
             "vhDirectShadow": direct,
             "vhShadowContrast": 0.0,
-            "vhCloudShadowStrength": 0.0,
-            "vhCloudMixScale": 0.0,
+            "vhCloudShadowStrength": cloud_depth,
+            "vhCloudMixScale": cloud_fade,
+            "vhCloudWeatherLoss": weather_loss,
             "vhCloudProjection": (0., 0., 1. / 64., 0.),
             "vhCloudOrigin": (-1000., -1000.),
             "vhCloudLevel": 200.,
@@ -692,7 +697,7 @@ void main() {
             "vhSteadyWeatherOn": steady,
             "vhVanillaLiveCascades": live_cascades,
             "vhLowSunHorizon": low_sun_horizon,
-            "vhCloudFadeOn": 0,
+            "vhCloudFadeOn": int(cloud_fade > 0.0),
             "vhCloudShadowBoundsReady": 0,
             "vhShadowSplitDebug": 0,
             "vhLodShadowMapReady": map3d,
@@ -706,7 +711,7 @@ void main() {
              else [coarse / 4096.] * 256 if coarse is not None else flat_data),
             ("vhFineShadowHeights", 64, 1, [fine / 4096.] * 256 if fine is not None else flat_data),
             ("vhCloudShadowBounds", 1, 1, [-1.25, 11., 0., 0.]),
-            ("vhCloudShadowProjection", 2, 2, [0., 0., 0., 0.] * 4),
+            ("vhCloudShadowProjection", 2, 2, [cloud_blocked, 0., 0., 0.] * 4),
             horizon_tex(horizon_ready, horizon_ceil, horizon_full_ceil, normalized=normalized_horizon),
             ("vhLodShadowMap", 2, 2, [lod_depth] * 4, None, 0x81A6),
         ]
@@ -849,6 +854,33 @@ void main() {
           b_pt, 1.0 - 0.5 * coarse_expect(ls_texels, 100., 0., None, ls_rise, lambda x: cov_pt, one))
     check("low-sun fallback keep disc under vhCheckFallbackGame (disc applied before 1 - game)",
           b_dc, 1.0 - 0.5 * coarse_expect(ls_texels, 100., 0., ls_alpha, ls_rise, lambda x: cov_dc, one))
+
+    # Daytime rain with Low-Sun Shadows off: only completed passes supply local shadow contrast.
+    # The shader's stock shadowIntensity is still 0, including with Far Clouds off or server fog.
+    for quality, program, with_near in ((1, sq1_prog, False), (2, sq2_prog, True)):
+        common = dict(far_depth=0.0, near_depth=0.0, shadow_intensity=0.0,
+                      low_sun_floor=0.0, direct=0.0, with_near=with_near)
+        for label, live, steady, seam, blocked, expected in (
+            ('held dry', quality, 1, 0.70, 0.0, 0.65),
+            ('held cloud', quality, 1, 0.70, 1.0, 0.40),
+            ('aborted dry', quality - 1, 1, 0.70, 0.0, 1.0),
+            ('server fog dry', 0, 1, 0.0, 0.0, 1.0),
+            ('Far Clouds off', 0, 0, 0.0, 0.0, 1.0),
+        ):
+            b, _, _ = eval_real(program, (0., 0., 0.), live_cascades=live, steady=steady, seam_shadow=seam,
+                                cloud_blocked=blocked, cloud_fade=float(steady), cloud_depth=0.60, **common)
+            check(f"SQ{quality} daytime rain {label}", b, expected)
+
+    for degrees in h.RAIN_LIGHT_SUN_DEGREES:
+        fade, ambient, weather_loss = h.localized_rain_light(degrees)
+        angle = math.radians(degrees)
+        common = dict(live_cascades=0, steady=int(fade > 0.0), shadow_intensity=0.0, seam_shadow=0.0,
+                      sun_pos=(math.cos(angle), math.sin(angle), 0.), direct=0.0,
+                      cloud_fade=fade, cloud_depth=h.RAIN_CLOUD_DIAL, weather_loss=weather_loss)
+        dry, _, _ = eval_real(sq1_prog, (0., 0., 0.), **common)
+        wet, _, _ = eval_real(sq1_prog, (0., 0., 0.), cloud_blocked=1.0, **common)
+        check(f"SQ1 rain at {degrees:g} deg dry lighting", ambient * dry, ambient)
+        check(f"SQ1 rain at {degrees:g} deg cloud lighting", ambient * wet, h.RAIN_AMBIENT)
 
     # 4b. Low-sun shadow fixtures (0.5.4-dev.55):
     #     - Dials at zero (vhVanillaShadowsOn == 0) with stock intensity 0 + completed cascades cast shadows.

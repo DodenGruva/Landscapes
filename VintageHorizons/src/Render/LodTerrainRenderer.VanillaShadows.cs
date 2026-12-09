@@ -351,18 +351,19 @@ public partial class LodTerrainRenderer
     /// <summary>
     /// Runs once per non-minimized frame in Before (order 0.994, strictly after
     /// SystemRenderShadowMap.OnRenderBefore at 0.0 and right after <c>frameCounter++</c>).
-    /// Snapshots the low-sun floor independent of LOD draw-list emptiness and, when stock shadow
-    /// passes would skip in the low-sun window, applies an ambient-only 0.02 hold that is restored
-    /// immediately after the last required shadow cascade finishes.
+    /// Snapshots the low-sun floor independent of LOD draw-list emptiness and holds skipped solar
+    /// passes for low sun or localized weather. The last required cascade restores the ambient value.
     /// </summary>
-    void PrepareLowSunShadowFrame(bool allowAmbientHold)
+    void PrepareLowSunShadowFrame(bool allowAmbientHold, AmbientModifier? weatherMod,
+        AmbientModifier? serverMod, float serverFogPenalty)
     {
         RestoreLowSunPassState();
         lowSunSnapshotFrame = frameCounter;
         lowSunAppliedFloor = 0f;
         ClearLowSunShadowSun();
 
-        if (!EffectiveLowSunShadowsEnabled)
+        bool lowSunEnabled = EffectiveLowSunShadowsEnabled;
+        if (!lowSunEnabled && steadyWeatherBlend <= 0f)
             return;
 
         IClientGameCalendar cal = capi.World.Calendar;
@@ -375,7 +376,7 @@ public partial class LodTerrainRenderer
         // shadow sun, so the game's passes, hill shadows, cached terrain, seam fog and the horizon bake all keep
         // dev.54's raw sun together. From -3 deg the direction leads in to the 1.5 deg clamp by -2.25 deg.
         LowSunShadowMath.ShadowSunFrame sun = LowSunShadowMath.EvaluateShadowSun(
-            true, rawSun.X, rawSun.Y, rawSun.Z, apparentSunY, cal.SunLightStrength, cal.MoonLightStrength);
+            lowSunEnabled, rawSun.X, rawSun.Y, rawSun.Z, apparentSunY, cal.SunLightStrength, cal.MoonLightStrength);
         lowSunSunSelected = sun.SunSelected;
         lowSunEmergence = sun.Emergence;
         if (sun.ShadowSunActive)
@@ -401,18 +402,13 @@ public partial class LodTerrainRenderer
         if (!(rawSun.Y >= LowSunShadowMath.ShadowSunMinY) && !lowSunClampSunActive)
             return;
 
-        AmbientModifier? weatherMod = null;
-        AmbientModifier? serverMod = null;
-        var modifiers = capi.Ambient?.CurrentModifiers;
-        if (modifiers != null)
-        {
-            modifiers.TryGetValue("weather", out weatherMod);
-            modifiers.TryGetValue("serverambient", out serverMod);
-        }
         float fogPenalty = LowSunShadowMath.VanillaFogPenalty(weatherMod, serverMod);
+        bool weatherSuppressesStock = steadyWeatherBlend > 0f && fogPenalty > serverFogPenalty
+            && LodSteadyFogColour.SteadyShadowIntensity(cal.SunPosition.Y, cal.MoonPosition.Y,
+                cal.MoonPhaseBrightness, fogPenalty) == 0f;
 
         LowSunShadowMath.FrameDecision decision = LowSunShadowMath.EvaluateFrame(
-            lowSunEnabled: true,
+            lowSunEnabled: lowSunEnabled,
             vanillaInjectionReady: vanillaInjectionReady,
             ambientFieldReady: allowAmbientHold && ambientFieldReady,
             shadowQuality: shadowQuality,
@@ -423,7 +419,10 @@ public partial class LodTerrainRenderer
             steadyWeatherBlend: steadyWeatherBlend,
             sunLightStrength: cal.SunLightStrength,
             moonLightStrength: cal.MoonLightStrength,
-            apparentSunY: apparentSunY);
+            apparentSunY: apparentSunY,
+            steadyDropShadow: weatherFreeSeamShadowIntensity,
+            serverFogPenalty: serverFogPenalty,
+            weatherSuppressesStock: weatherSuppressesStock);
 
         lowSunAppliedFloor = decision.AppliedFloor;
         if (decision.ApplyAmbientHold && allowAmbientHold && ambientFieldReady)
@@ -447,7 +446,9 @@ public partial class LodTerrainRenderer
         return shadowQuality > 1 && nearDoneFrame == currentFrame ? 2 : 1;
     }
 
+    float cloudSunFade;
     float steadyWeatherBlend;
+    float cloudWeatherLoss;
 
     /// <summary>
     /// Computes the shared vanilla/LOD seam lighting once per frame: when per-pixel cloud shadows
@@ -455,31 +456,41 @@ public partial class LodTerrainRenderer
     /// "weather" ambient dimming and rain-collapsed DropShadowIntensity so sunlit valleys beside
     /// a rainstorm stay bright with full mountain/tree shadows while clouds darken per pixel.
     /// </summary>
-    void UpdateSeamWeatherLighting()
+    void UpdateSeamWeatherLighting(float serverFogPenalty)
     {
         Vec3f blended = capi.Ambient.BlendedAmbientColor;
-        vanillaShadowSun.Set(capi.World.Calendar.SunPositionNormalized);
+        IClientGameCalendar cal = capi.World.Calendar;
+        cloudSunFade = CloudSunFade(cal.SunPositionNormalized.Y);
         float blend = 0f;
         if (VanillaTerrainShadowsEnabled
             && vanillaShadowPatcher is { Installed: true, PatchedProgramCount: > 0 }
-            && cloudShadow.On && VanillaCloudProjectionReady && FarCloudShadows.Depth > 0f)
+            && FarClouds.Enabled && cloudShadow.On && VanillaCloudProjectionReady && FarCloudShadows.Depth > 0f)
         {
-            blend = CloudSunFade(vanillaShadowSun);
+            blend = cloudSunFade;
         }
         steadyWeatherBlend = blend;
         steadyWeatherActive = blend > 0f;
+        float sunY = cal.SunPosition.Y;
+        float moonY = cal.MoonPosition.Y;
+        float moonPhase = cal.MoonPhaseBrightness;
+        steadyShadowIntensity = LodSteadyFogColour.SteadyShadowIntensity(sunY, moonY, moonPhase);
+        weatherFreeSeamShadowIntensity = steadyWeatherActive && serverFogPenalty > 0f
+            ? LodSteadyFogColour.SteadyShadowIntensity(sunY, moonY, moonPhase, serverFogPenalty)
+            : steadyShadowIntensity;
         seamAmbient.Set(
             blended.X + (weatherFreeAmbient.X - blended.X) * blend,
             blended.Y + (weatherFreeAmbient.Y - blended.Y) * blend,
             blended.Z + (weatherFreeAmbient.Z - blended.Z) * blend);
         effectiveLocalWeatherDim = localWeatherDim * (1f - blend);
-        seamShadowIntensity = EffectiveSeamShadowIntensity();
+        cloudWeatherLoss = steadyWeatherActive
+            ? LodSteadyFogColour.RestoredWeatherCloudLoss(blended, seamAmbient)
+            : 0f;
     }
 
     float EffectiveSeamShadowIntensity()
     {
         float dropShadow = Math.Clamp(capi.Render.ShaderUniforms.DropShadowIntensity, 0f, 1f);
-        return dropShadow + (steadyShadowIntensity - dropShadow) * steadyWeatherBlend;
+        return dropShadow + (weatherFreeSeamShadowIntensity - dropShadow) * steadyWeatherBlend;
     }
 
     /// <summary>
@@ -525,44 +536,20 @@ public partial class LodTerrainRenderer
     /// <summary>
     /// Full overcast cloud shadow darkness on vanilla world geometry after accounting for how much
     /// the game's local weather ambient is still dimming the scene (<see cref="effectiveLocalWeatherDim"/>).
-    /// Matches <c>vhCloudDepthHere</c> on cached LOD terrain at <c>vhSteady == 0</c>; sun height and
-    /// <see cref="FarCloudShadows.SeamFade"/> travel separately in <see cref="VanillaCloudMixScale"/>
-    /// so partial cloud cover and seam fade interpolate cleanly between clear-sky and overcast caps.
+    /// Matches <c>vhCloudDepthHere</c> on cached LOD terrain at <c>vhSteady == 0</c>.
     /// </summary>
     internal float VanillaCloudShadowStrength()
     {
         if (!cloudShadow.On || !VanillaCloudProjectionReady || FarCloudShadows.Depth <= 0f) return 0f;
         float remaining = LodSteadyFogColour.RemainingCloudDepth(FarCloudShadows.Depth, effectiveLocalWeatherDim);
-        return Math.Clamp(remaining, 0f, 1f);
+        return remaining;
     }
 
     /// <summary>
-    /// Shared sun-elevation and daylight ramp for cloud shadow blending and steady-weather
-    /// restoration, keeping both ramps locked together at dawn and dusk.
+    /// Use the actual sun for both weather restoration and cloud shade. Share the low-sun
+    /// emergence endpoints even when the Low-Sun Shadows dial is off.
     /// </summary>
-    internal float CloudSunFade(Vec3f sun) =>
-        SmoothStep(0f, 0.15f, sun.Y)
-        * SmoothStep(0.15f, 0.5f, Math.Max(0f, capi.World.Calendar.DayLightStrength));
-
-    /// <summary>
-    /// Cloud blend weight scale on vanilla world geometry (sun height times seam keep). Applies
-    /// <see cref="FarCloudShadows.SeamFade"/> only when the seam band actually owns pixels
-    /// (<c>bandWeight == 1</c> at the edge on LOD); when the seam band is off, keeps full blend on both sides.
-    /// </summary>
-    internal float VanillaCloudMixScale(Vec3f sun)
-    {
-        if (!cloudShadow.On || !VanillaCloudProjectionReady || FarCloudShadows.Depth <= 0f) return 0f;
-        float sunFade = CloudSunFade(sun);
-        if (sunFade <= 0f) return 0f;
-        float seamKeep = SeamBandOwnsPixels ? 1f - Math.Clamp(FarCloudShadows.SeamFade, 0f, 1f) : 1f;
-        return Math.Clamp(sunFade * seamKeep, 0f, 1f);
-    }
-
-    static float SmoothStep(float from, float to, float x)
-    {
-        float t = Math.Clamp((x - from) / (to - from), 0f, 1f);
-        return t * t * (3f - 2f * t);
-    }
+    internal static float CloudSunFade(float sunY) => LowSunShadowMath.EmergenceRamp(sunY);
 
     static void ClearVanillaWorldEnableUniforms(ShaderProgramBase program)
     {
@@ -659,11 +646,14 @@ public partial class LodTerrainRenderer
         Vec3f shadowSun = lowSunSnapshotCurrent && lowSunClampSunActive && lowSunShadowSunActive
             ? lowSunShadowSun : vanillaShadowSun;
         float direct = SeamTerrainShadow(shadowSun);
-        float cloudMixScale = VanillaCloudMixScale(vanillaShadowSun);
+        bool weatherLighting = steadyWeatherActive && VanillaCloudProjectionReady;
+        // Only apply seam fade when the band owns pixels (bandWeight == 1 at the LOD edge).
+        float cloudKeep = SeamBandOwnsPixels ? 1f - Math.Clamp(FarCloudShadows.SeamFade, 0f, 1f) : 1f;
+        float cloudMixScale = weatherLighting ? steadyWeatherBlend * cloudKeep : 0f;
         bool cloudFade = cloudMixScale > 0f;
         float cloudStrength = cloudFade ? VanillaCloudShadowStrength() : 0f;
         bool terrainOn = direct > 0f && TerrainShadowsDrawable;
-        bool active = terrainOn || cloudFade || steadyWeatherActive;
+        bool active = terrainOn || cloudFade || weatherLighting;
 
         if (!active && !ShadowSplitDebug)
         {
@@ -678,7 +668,7 @@ public partial class LodTerrainRenderer
         if (fallbackTex == 0)
             return;
 
-        if (steadyWeatherActive)
+        if (weatherLighting)
         {
             SetUniform(program, "vhSeamAmbient", seamAmbient);
             SetUniform(program, "vhSeamShadowIntensity", EffectiveSeamShadowIntensity());
@@ -696,6 +686,7 @@ public partial class LodTerrainRenderer
         SetUniform(program, "vhCloudFadeOn", cloudFade ? 1 : 0);
         SetUniform(program, "vhCloudShadowStrength", cloudStrength);
         SetUniform(program, "vhCloudMixScale", cloudMixScale);
+        SetUniform(program, "vhCloudWeatherLoss", cloudWeatherLoss * cloudKeep);
         bool currentProj = cloudShadowProjectionFrame == frameCounter;
         bool bounds = cloudFade && projectedCloudBounds && weatherBoundsTexture != 0;
         SetUniform(program, "vhCloudShadowBoundsReady", bounds ? 1 : 0);
@@ -771,7 +762,7 @@ public partial class LodTerrainRenderer
         }
 
         // Enable injected shadows only after every uniform, matrix and sampler bound cleanly.
-        SetUniform(program, "vhSteadyWeatherOn", steadyWeatherActive ? 1 : 0);
+        SetUniform(program, "vhSteadyWeatherOn", weatherLighting ? 1 : 0);
         SetUniform(program, "vhVanillaShadowsOn", 1);
         vanillaShadowOffReason = null;
     }

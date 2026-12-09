@@ -507,6 +507,8 @@ public partial class LodTerrainRenderer
             p.Uniform("vhCloudLevel", cloudShadow.CloudLevel);
             p.Uniform("vhCloudTileSize", cloudShadow.TileSize);
             p.Uniform("vhCloudShadowDepth", Render.FarCloudShadows.Depth);
+            p.Uniform("vhCloudSunFade", cloudSunFade);
+            p.Uniform("vhCloudWeatherLoss", cloudWeatherLoss);
             p.Uniform("vhLocalWeatherDim", effectiveLocalWeatherDim);
         }
         bool mountains = dial > 0f && TerrainShadowsDrawable && HorizonShadowMapReady;

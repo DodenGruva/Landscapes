@@ -209,6 +209,7 @@ decision 54), and the game's chunk thread rests when it has nothing to do (0.4.1
   sunlit valleys stay bright, mountain and tree shadows stay crisp outside the rain cloud, ground beneath thick rain clouds
   darkens cleanly without double-darkening or fake sun shadows, and caves (`blackfogincaves`) plus sunrise/sunset transitions
   stay natural.
+- Localized rain lighting and shadow decoupling with Far Clouds off could be fleshed out later.
 - **Occasional forest-flight hitches:** Owner noted a few major hitches during dense-forest flight on dev.57; if they still
   appear on dev.61, capture `.dlhitch` logs to isolate the phase.
 - **Low sun (sunrise/sunset) across the seam:** Check the handoff from the 3D shadow map to the Horizon Mountain Shadow Map

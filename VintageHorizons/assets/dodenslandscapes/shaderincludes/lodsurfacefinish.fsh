@@ -81,15 +81,15 @@
     // terrain shadows and overcast without bright cloud-edge halos or shadow erasure.
     float vhCloudMix = 0.0;
     float vhCloudCap = 1.0;
+    float vhCloudWeatherCap = 1.0;
     // At the seam (vhSteady == 0), subtract local weather ambient dimming identically to vanilla
     // world shaders so passing clouds glide across the handoff and storms never double-darken;
     // beyond vhSteadySpan, full steady cloud depth applies regardless of weather over the player.
     float vhLocalDim = vhLocalWeatherDim * (1.0 - vhSteady);
     float vhCloudDepthHere = vhCloudShadowDepth > vhLocalDim
         ? clamp((vhCloudShadowDepth - vhLocalDim) / max(1.0 - vhLocalDim, 0.01), 0.0, 1.0) : 0.0;
-    float vhCloudSun = smoothstep(0.0, 0.15, sunPosition.y) * smoothstep(0.15, 0.5, dayLight);
     float vhCloudKeep = 1.0 - vhCloudShadowSeamFade * bandWeight;
-    if (vhCloudShadowEnabled == 1 && vhCloudShadowDepth > 0.0 && vhCloudSun > 0.0 && vhCloudKeep > 0.0)
+    if (vhCloudShadowEnabled == 1 && vhCloudShadowDepth > 0.0 && vhCloudSunFade > 0.0 && vhCloudKeep > 0.0)
     {
         // Fallback envelope covers the game's cloud slabs even before a reduction is available.
         vec2 vhCloudHeights = vhCloudShadowBoundsReady == 1
@@ -117,8 +117,9 @@
                     vhCloudMap, vhCloudWidth, vhCloudHeights);
             }
         }
-        vhCloudMix = clamp(vhCloudBlocked * vhCloudKeep * vhCloudSun, 0.0, 1.0);
-        vhCloudBright = 1.0 - vhCloudDepthHere * vhCloudMix;
+        vhCloudMix = clamp(vhCloudBlocked * vhCloudKeep * vhCloudSunFade, 0.0, 1.0);
+        vhCloudWeatherCap = 1.0 - vhCloudBlocked * vhCloudKeep * vhCloudWeatherLoss * (1.0 - vhSteady);
+        vhCloudBright = min(1.0 - vhCloudDepthHere * vhCloudMix, vhCloudWeatherCap);
         float vhCloudFace = mix(1.0, vhFaceFactor, clamp(vhCloudDepthHere * 2.0, 0.0, 1.0));
         vhCloudCap = (1.0 - vhCloudDepthHere) * vhCloudFace;
     }
@@ -314,6 +315,7 @@
             ? mix(vhClearCap, vhCloudCap, vhCloudMix)
             : vhClearCap;
         shade = min(shade, vhCombinedCap);
+        shade = min(shade, vhCloudWeatherCap);
     }
 
     vec4 terraColor = vec4(albedo, outAlpha);

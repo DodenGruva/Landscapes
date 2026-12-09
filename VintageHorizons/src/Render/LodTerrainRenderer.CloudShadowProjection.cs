@@ -74,7 +74,9 @@ public partial class LodTerrainRenderer
             return;
         var calendar = capi.World.Calendar;
         Vec3f sun = calendar.SunPositionNormalized;
-        if (sun.Y <= 0f || calendar.DayLightStrength <= 0.15f) return;
+        // Warm the previous-frame projection before the emergence ramp starts. The ray and
+        // receiver projection both clamp the light height, including while the sun is below zero.
+        if (sun.Y < LowSunShadowMath.DirectionLeadInStartSunY) return;
         var source = FarCloudShadows.Read(capi, camPos);
         if (!source.On) return;
 
