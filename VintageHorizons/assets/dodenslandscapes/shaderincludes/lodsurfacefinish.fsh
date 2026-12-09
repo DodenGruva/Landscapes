@@ -175,8 +175,8 @@
             {
                 vhHorizonUsed = true;
                 vec2 vhHorizonUv = (worldPos.xz + vhShadowWrap) / vhShadowSpan;
-                vec4 vhHorizonFar = texture(vhHorizonShadowMap, vec3(vhHorizonUv, 0.0)) * 4096.0;
-                vec4 vhHorizonFull = texture(vhHorizonShadowMap, vec3(vhHorizonUv, 1.0)) * 4096.0;
+                vec4 vhHorizonFar = texture(vhHorizonShadowMap, vec3(vhHorizonUv, 0.0));
+                vec4 vhHorizonFull = texture(vhHorizonShadowMap, vec3(vhHorizonUv, 1.0));
                 float vhHorizonFarShadow = vhSampleHorizonShadow(vhHorizonFar, yLevel, 1.0, 4.0);
                 vhHorizonFullShadow = vhSampleHorizonShadow(vhHorizonFull, yLevel, 0.5, 3.0);
                 if (vhUse3dMap)

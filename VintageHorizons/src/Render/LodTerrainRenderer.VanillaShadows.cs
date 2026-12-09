@@ -725,9 +725,8 @@ public partial class LodTerrainRenderer
         SetUniform(program, "vhFineShadowReach", fine.ReachBlocks);
         SetUniform(program, "vhLodShadowMapReady", map3d ? 1 : 0);
         SetUniform(program, "vhHorizonShadowReady", horizon ? 1 : 0);
-        HorizonSunDiscUniforms(out float discAlpha, out float discRadius, out System.Numerics.Vector4 discSlopes);
+        HorizonSunDiscUniforms(out float discAlpha, out float discRadius);
         SetUniform(program, "vhSunDiscParams", discAlpha, discRadius);
-        SetUniform(program, "vhHorizonSlopes", discSlopes.X, discSlopes.Y, discSlopes.Z, discSlopes.W);
         if (map3d)
         {
             SetUniformMatrix(program, "vhLodShadowMatrix", lodShadowSampleMatrix);

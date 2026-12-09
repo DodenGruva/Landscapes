@@ -499,7 +499,7 @@ public static partial class TerrainShadowChecks
             string[] requiredUniforms = ["vhVanillaShadowsOn", "vhVanillaLiveCascades", "vhCameraY", "vhSunPos", "vhDirectShadow",
                 "vhCloudFadeOn", "vhCloudShadowStrength", "vhCloudMixScale", "vhShadowWrap", "vhShadowSpan", "vhShadowReach",
                 "vhSmallShadowShare", "vhFineShadowWrap", "vhFineShadowSpan", "vhFineShadowReach",
-                "vhHorizonShadowReady", "vhVanillaCastReach", "vhVanillaShadowMatrix", "vhShadowSplitDebug", "vhHorizonSlopes", "vhSunDiscParams"];
+                "vhHorizonShadowReady", "vhVanillaCastReach", "vhVanillaShadowMatrix", "vhShadowSplitDebug", "vhSunDiscParams"];
 
             foreach (string passName in VanillaShadowShaderPatcher.TargetPrograms)
             {
@@ -590,7 +590,7 @@ public static partial class TerrainShadowChecks
                 && patcherSrc.Contains("vhHorizonFullShadow = vhSampleHorizonShadow(vhHorizonFull, vhYLevel, 0.5, 3.0);", StringComparison.Ordinal)
                 && finish.Contains("float vhHorizonFarShadow = vhSampleHorizonShadow(vhHorizonFar, yLevel, 1.0, 4.0);", StringComparison.Ordinal)
                 && patcherSrc.Contains("float vhHorizonFarShadow = vhSampleHorizonShadow(vhHorizonFar, vhYLevel, 1.0, 4.0);", StringComparison.Ordinal)
-                && patcherSrc.Contains("if (vhSunDiscParams.y <= 0.0) return clamp((c.x - (y + bias)) / ramp, 0.0, 1.0);", StringComparison.Ordinal),
+                && patcherSrc.Contains("if (vhSunDiscParams.y <= 0.0) return clamp((vhTex.x * 4096.0 - (y + bias)) / ramp, 0.0, 1.0);", StringComparison.Ordinal),
             "both LOD and vanilla share the dev.19 full-horizon ceiling threshold (+0.5 / 3.0) and far one (+1.0 / 4.0), exact at radius 0");
         c.True(finish.Contains("vhShadowed = mix(max(vhShadowed, vhShadow3d), max(vhHorizonFullShadow, vhWallShadow), vhHorizonBoxFade);", StringComparison.Ordinal)
                 && finish.Contains("vhShadowed = max(vhShadowed, mix(vhShadow3d, vhWallShadow, vhWallFade));", StringComparison.Ordinal)
@@ -609,16 +609,16 @@ public static partial class TerrainShadowChecks
         c.True(horizonVsh.All(ch => ch < 128) && horizonFsh.All(ch => ch < 128)
                 && horizonFsh.Contains("vhHeightField", StringComparison.Ordinal)
                 && horizonFsh.Contains("texelFetch", StringComparison.Ordinal)
-                && horizonFsh.Contains("vec4 climbFull = vhHorizonSlopes * t;", StringComparison.Ordinal)
-                && horizonFsh.Contains("if (vhHorizonSlopes.x * t > 384.0) break;", StringComparison.Ordinal)
-                && horizonFsh.Contains("vec4 climbFar = vhHorizonSlopes * (t + 4.0);", StringComparison.Ordinal)
-                && horizonFsh.Contains("lessThanEqual(climbFar, vec4(384.0))", StringComparison.Ordinal)
-                && horizonFsh.Contains("lessThanEqual(climbFull, vec4(384.0))", StringComparison.Ordinal)
+                && horizonFsh.Contains("vhHorizonDiscMode", StringComparison.Ordinal)
+                && horizonFsh.Contains("if (vhSunRise * t > 384.0) break;", StringComparison.Ordinal)
+                && horizonFsh.Contains("float climbFar = vhSunRise * (t + 4.0);", StringComparison.Ordinal)
                 && horizonFsh.Contains("fullCeil = max(fullCeil, farCeil);", StringComparison.Ordinal)
-                && !horizonFsh.Contains("vhSunRise", StringComparison.Ordinal)
+                && horizonFsh.Contains("float baseY = h0 + 2.0;", StringComparison.Ordinal)
+                && horizonFsh.Contains("float sFull = (h - baseY) / t;", StringComparison.Ordinal)
+                && horizonFsh.Contains("float scFull = h - 0.005 * t;", StringComparison.Ordinal)
                 && !horizonFsh.Contains("vhLodCenterRel", StringComparison.Ordinal)
                 && LodTerrainRenderer.HorizonShadowMapResolution == 1024,
-            "lodhorizonshadow shaders are pure ASCII, sweep via texelFetch at 1024x1024, use unbiased t for fullCeil, and preserve +4 / 384 cutoff on farCeil");
+            "lodhorizonshadow shaders are pure ASCII, sweep via texelFetch at 1024x1024, keep dev.56 +4 / 384 point mode, and bake two (H, d) blocker pairs in disc mode");
 
         c.True(finish.Contains("float vhDirectShadow = mix(vhSeamTerrainShadow, vhFarDirectShadow, vhSteady);", StringComparison.Ordinal)
                 && finish.Contains("mix(vhClearCap, vhCloudCap, vhCloudMix)", StringComparison.Ordinal)
@@ -1484,17 +1484,17 @@ public static partial class TerrainShadowChecks
                 float dot = ox * fx + oy * fy + oz * fz;
                 c.True(onMode && !mode && Math.Abs(fy - y) < 1e-7f && Math.Abs(oy - LowSunShadowMath.ShadowSunMinY) < 1e-6f
                         && dot >= LodShadowMapMath.SunDotThreshold
-                        && !HorizonSunDiscMath.CanReuseHorizonBake(true, onMode, mode, 0f, 0f, default, y, dot, false, false)
-                        && !HorizonSunDiscMath.CanReuseHorizonBake(true, mode, onMode, 0f, 0f, default, y, dot, false, false)
-                        && HorizonSunDiscMath.MustRebuildNow(true, onMode, mode, 0f, 0f, default, y),
+                        && !HorizonSunDiscMath.CanReuseHorizonBake(true, onMode, mode, false, false, dot, false, false)
+                        && !HorizonSunDiscMath.CanReuseHorizonBake(true, mode, onMode, false, false, dot, false, false)
+                        && HorizonSunDiscMath.MustRebuildNow(true, onMode, mode, false, false),
                     $"on -> {name} (and back) at a fixed 1.2 deg sun and camera rebuilds the horizon bake though the sun is within tolerance");
             }
-            c.True(HorizonSunDiscMath.CanReuseHorizonBake(true, true, true, 0f, 0f, default, 0.02f, 1f, false, false)
-                    && HorizonSunDiscMath.CanReuseHorizonBake(true, false, false, 0f, 0f, default, 0.02f, 1f, false, false)
-                    && !HorizonSunDiscMath.CanReuseHorizonBake(false, true, true, 0f, 0f, default, 0.02f, 1f, false, false)
-                    && !HorizonSunDiscMath.CanReuseHorizonBake(true, true, true, 0f, 0f, default, 0.02f, 0.99f, false, false)
-                    && !HorizonSunDiscMath.CanReuseHorizonBake(true, true, true, 0f, 0f, default, 0.02f, 1f, true, false)
-                    && !HorizonSunDiscMath.CanReuseHorizonBake(true, true, true, 0f, 0f, default, 0.02f, 1f, false, true),
+            c.True(HorizonSunDiscMath.CanReuseHorizonBake(true, true, true, false, false, 1f, false, false)
+                    && HorizonSunDiscMath.CanReuseHorizonBake(true, false, false, false, false, 1f, false, false)
+                    && !HorizonSunDiscMath.CanReuseHorizonBake(false, true, true, false, false, 1f, false, false)
+                    && !HorizonSunDiscMath.CanReuseHorizonBake(true, true, true, false, false, 0.99f, false, false)
+                    && !HorizonSunDiscMath.CanReuseHorizonBake(true, true, true, false, false, 1f, true, false)
+                    && !HorizonSunDiscMath.CanReuseHorizonBake(true, true, true, false, false, 1f, false, true),
                 "same mode, still sun, camera and heights reuse the bake; anything else rebuilds");
             c.True(horizonSrc.Contains("if (horizonShadowValid && HorizonSunDiscMath.MustRebuildNow(true, horizonShadowLowSunBake, lowSunBake,", StringComparison.Ordinal)
                     && horizonSrc.Contains("horizonShadowLowSunBake = lowSunBake;", StringComparison.Ordinal)
@@ -1887,9 +1887,11 @@ public static partial class TerrainShadowChecks
             "horizon shadow target is a two-layer RGBA16 array written by one MRT pass and mode-independent");
         c.True(!horizonFsh.Contains("vhUse3dMap", StringComparison.Ordinal)
                 && horizonFsh.Contains("float t = 8.0;", StringComparison.Ordinal)
-                && horizonFsh.Contains("farCeil = mix(farCeil, max(farCeil, vec4(h) - climbFar), lessThanEqual(climbFar, vec4(384.0)));", StringComparison.Ordinal)
-                && fogVolFsh.Contains("vec3((point.xz + vhShadowWrap) / vhShadowSpan, 1.0), 0.0) * 4096.0", StringComparison.Ordinal)
-                && fogVolFsh.Contains("float shadowed = vhSampleHorizonShadow(ceilings, worldY, 0.5, 3.0);", StringComparison.Ordinal)
+                && horizonFsh.Contains("if (t >= 48.0)", StringComparison.Ordinal)
+                && horizonFsh.Contains("farCeil = max(farCeil, h - climbFar);", StringComparison.Ordinal)
+                && horizonFsh.Contains("float sFar = (h - baseY) / dFar;", StringComparison.Ordinal)
+                && fogVolFsh.Contains("vec3((point.xz + vhShadowWrap) / vhShadowSpan, 1.0), 0.0);", StringComparison.Ordinal)
+                && fogVolFsh.Contains("float shadowed = vhSampleHorizonShadow(horizonTex, worldY, 0.5, 3.0);", StringComparison.Ordinal)
                 && fogVolFsh.Contains("float shade = mix(clearCap, cloudCap, cloudMix);", StringComparison.Ordinal),
             "lodhorizonshadow bakes R=far(>=48) and G=full(>=8) in one pass and seam fog matches terrain G ramp (+0.5/3.0) and clear/cloud blend");
 

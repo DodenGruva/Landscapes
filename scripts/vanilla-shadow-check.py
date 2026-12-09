@@ -269,15 +269,14 @@ void main() {
         return c if isinstance(c, tuple) else (c, 0., 0., 0.)
 
     def set_sun_disc(program, disc):
-        """disc None: dev.56 point sun. Else (apparent angle rad, radius rad, 4 knot slopes)."""
+        """disc None: dev.56 point sun. Else (apparent angle rad, radius rad)."""
         if disc is None:
             h.point_sun(gl, program)
         else:
             gl.uniform(program, "vhSunDiscParams", (disc[0], disc[1]))
-            gl.uniform(program, "vhHorizonSlopes", tuple(disc[2]))
 
-    def horizon_tex(ready, far, full):
-        return h.horizon_texture(ceil4(far), ceil4(full)) if ready else h.horizon_unready()
+    def horizon_tex(ready, far, full, normalized=False):
+        return h.horizon_texture(ceil4(far), ceil4(full), normalized=normalized) if ready else h.horizon_unready()
 
     def shadow_box(half_width):
         scale = 0.5 / half_width
@@ -310,6 +309,7 @@ void main() {
         contrast=0.0,
         normal=(0., 1., 0.),
         disc=None,
+        normalized_horizon=False,
     ):
         if horizon_full_ceil is None:
             horizon_full_ceil = horizon_ceil
@@ -370,7 +370,7 @@ void main() {
             ("vhFineShadowHeights", 64, 1, [fine / 4096.] * 256 if fine else data),
             ("vhCloudShadowBounds", 1, 1, [-1.25, 11., 0., 0.]),
             ("vhCloudShadowProjection", 2, 2, [cloud or 0., 0., 0., 0.] * 4),
-            horizon_tex(horizon_ready, horizon_ceil, horizon_full_ceil),
+            horizon_tex(horizon_ready, horizon_ceil, horizon_full_ceil, normalized=normalized_horizon),
             ("vhLodShadowMap", 2, 2, [1.0 if lod_depth is None else lod_depth] * 4, None, 0x81A6),
         ])[2]
         return out[0]
@@ -403,62 +403,55 @@ void main() {
     check("dual-ch horizon G ramp (+0.5/3.0) unsaturated midpoint", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=80., horizon_full_ceil=92.0, lod_depth=0.9, world_pos=(520., -10., 0.)), 0.75)
     check("dual-ch horizon G ramp (+0.5/3.0) zero at +0.5 threshold", eval_shadow(small=1.0, map3d=1, vanilla_cov=1.0, wall=90., horizon_ready=1, horizon_ceil=80., horizon_full_ceil=90.5, lod_depth=0.9, world_pos=(520., -10., 0.)), 1.0)
     check("dual-ch horizon without 3D map uses G", eval_shadow(small=0.0, map3d=0, vanilla_cov=0.0, wall=90., horizon_ready=1, horizon_ceil=80., horizon_full_ceil=140., world_pos=(100., -10., 0.)), 0.5)
-    # 0.5.4-dev.57 sun-disc penumbra (r = 2.2 deg). Expected values come from a Python reference of
-    # HorizonSunDiscMath (rain-curtain-check.py); direct shadow 0.5 -> output = 1 - 0.5 * shadowed.
-    DISC_R = math.radians(2.2)
+    # 0.5.4-dev.58 two-blocker (H, d) square-sun penumbra (r = 2.5 deg). Expected values come from a Python
+    # reference of HorizonSunDiscMath (rain-curtain-check.py); direct shadow 0.5 -> output = 1 - 0.5 * shadowed.
+    DISC_R = math.radians(2.5)
 
-    def disc_horizon(alpha_deg, ridge_deg, distance=500.0, y_level=90.0, flat=False, label=None):
-        knots = h.baked_slopes(alpha_deg, 2.2)
-        top = y_level + 0.5 + distance * math.tan(math.radians(ridge_deg))
-        full = (0., 0., 0., 0.) if flat else h.ridge_ceilings(knots, top, distance)
-        far = h.ridge_ceilings(knots, top, distance + 4.0) if not flat else full
-        # layer 0 (far) deliberately lower than layer 1 so a wrong layer read is visible.
-        disc = (math.radians(alpha_deg), DISC_R, knots)
+    def disc_horizon(alpha_deg, ridge_deg, distance=1000.0, y_level=90.0, flat=False, label=None):
+        top = y_level + distance * math.tan(math.radians(ridge_deg))
+        full = h.encode_blocker_texel(y_level, 8., y_level, 8.) if flat else h.ridge_blocker_texel(top, distance)
+        far = h.encode_blocker_texel(y_level, 52., y_level, 52.) if flat else h.ridge_blocker_texel(top, distance + 4.0)
+        disc = (math.radians(alpha_deg), DISC_R)
         got = eval_shadow(small=0.0, map3d=0, vanilla_cov=0.0, wall=90., horizon_ready=1,
-                          horizon_ceil=far, horizon_full_ceil=full, world_pos=(100., -10., 0.), disc=disc)
-        shadowed = h.sample_horizon(full, knots, y_level, 0.5, 3.0, math.radians(alpha_deg), DISC_R)
+                          horizon_ceil=far, horizon_full_ceil=full, normalized_horizon=True,
+                          world_pos=(100., -10., 0.), disc=disc)
+        shadowed = h.sample_horizon(full, y_level, 0.5, 3.0, math.radians(alpha_deg), DISC_R)
         return got, 1.0 - 0.5 * shadowed, shadowed
 
-    disc_report = {}
     for label, alpha, ridge, lo_s, hi_s in (
-        ("disc ridge top rim (alpha -0.2, ridge 2.0)", -0.2, 2.0, 0.9, 1.0),
+        ("disc ridge top rim (alpha -0.4, ridge 2.0)", -0.4, 2.0, 0.85, 0.95),
         ("disc ridge centre (alpha 2.0, ridge 2.0)", 2.0, 2.0, 0.4, 0.6),
-        ("disc ridge bottom rim clear (alpha 4.2, ridge 2.0)", 4.2, 2.0, 0.0, 0.02),
+        ("disc ridge bottom rim clear (alpha 4.5, ridge 2.0)", 4.5, 2.0, 0.0, 0.02),
         ("disc low-sun ridge peek (alpha -0.2, ridge 0.8)", -0.2, 0.8, 0.2, 0.8),
     ):
         got, expected, shadowed = disc_horizon(alpha, ridge)
         assert lo_s <= shadowed <= hi_s, f"{label}: reference shadow {shadowed:.3f} outside [{lo_s}, {hi_s}]"
         check(label, got, expected)
-    for alpha in (-0.2, 1.0, 2.0, 4.2, 20.0):
+    for alpha in (-0.2, 1.0, 2.0, 4.5, 20.0):
         got, expected, shadowed = disc_horizon(alpha, 0.0, flat=True)
         assert shadowed == 0.0, (alpha, shadowed)
         check(f"disc flat ground never shadows (alpha {alpha})", got, 1.0)
-    # Low-sun flat ground (alpha 1 and 3 deg, r 2.2): the receiver stands on the ground the ceiling describes
-    # (RGBA16-quantized ceiling == receiver height, and the bake's own flat-plain ceilings y - s_k * 8).
     for alpha in (1.0, 3.0):
-        knots = h.baked_slopes(alpha, 2.2)
-        disc = (math.radians(alpha), DISC_R, knots)
-        q = round(90. / 4096. * 65535.) / 65535. * 4096.
-        for label, full in (("ceiling == ground", (q,) * 4), ("bake flat-plain ceilings", tuple(q - s * 8. for s in knots))):
-            assert h.sample_horizon(full, knots, 90., 0.5, 3.0, math.radians(alpha), DISC_R) == 0.0
-            check(f"disc flat ground low sun alpha {alpha:g}: {label}",
-                  eval_shadow(small=0.0, map3d=0, vanilla_cov=0.0, wall=90., horizon_ready=1, horizon_ceil=full,
-                              horizon_full_ceil=full, world_pos=(100., -10., 0.), disc=disc), 1.0)
+        disc = (math.radians(alpha), DISC_R)
+        flat_t = h.encode_blocker_texel(90., 8., 90., 8.)
+        assert h.sample_horizon(flat_t, 90., 0.5, 3.0, math.radians(alpha), DISC_R) == 0.0
+        check(f"disc flat ground low sun alpha {alpha:g}",
+              eval_shadow(small=0.0, map3d=0, vanilla_cov=0.0, wall=90., horizon_ready=1, horizon_ceil=flat_t,
+                          horizon_full_ceil=flat_t, normalized_horizon=True, world_pos=(100., -10., 0.), disc=disc), 1.0)
         check(f"disc flat ground coarse fallback alpha {alpha:g}",
               eval_shadow(wall=90., horizon_ready=0, disc=disc), 1.0)
-    # The point sun on the same data stays dev.56: ceiling x vs y + bias over a 3-block ramp.
-    knots = h.baked_slopes(2.0, 2.2)
-    far_c = h.ridge_ceilings(knots, 108.0, 504.0)
-    full_c = h.ridge_ceilings(knots, 108.0, 500.0)
+    # The point sun on ceiling data stays dev.56: ceiling x vs y + bias over a 3-block ramp.
     check("disc params radius 0 equals point sun (ramp)",
-          eval_shadow(small=0.0, map3d=0, vanilla_cov=0.0, wall=90., horizon_ready=1, horizon_ceil=far_c,
+          eval_shadow(small=0.0, map3d=0, vanilla_cov=0.0, wall=90., horizon_ready=1, horizon_ceil=80.0,
                       horizon_full_ceil=(92.0, 0., 0., 0.), world_pos=(100., -10., 0.),
-                      disc=(math.radians(2.0), 0.0, knots)), 0.75)
+                      disc=(math.radians(2.0), 0.0)), 0.75)
     # Layer choice: far (layer 0) must not leak into the no-3D-map path that reads layer 1 (full).
     check("disc reads layer 1 (full) when no 3D map",
           eval_shadow(small=0.0, map3d=0, vanilla_cov=0.0, wall=90., horizon_ready=1,
-                      horizon_ceil=(500., 0., 0., 0.), horizon_full_ceil=(0., 0., 0., 0.),
-                      world_pos=(100., -10., 0.)), 1.0)
+                      horizon_ceil=h.encode_blocker_texel(500., 100., 500., 100.),
+                      horizon_full_ceil=h.encode_blocker_texel(90., 8., 90., 8.),
+                      normalized_horizon=True, world_pos=(100., -10., 0.),
+                      disc=(math.radians(2.0), DISC_R)), 1.0)
 
     # Coarse fallback (horizon map not ready), disc vs point. Receiver at yLevel 90, sun along +x; the coarse
     # ladder reads 64 linear texels of the height ring (128 blocks each).
@@ -495,13 +488,13 @@ void main() {
     d_cov = coarse_expect(wall_texels, 90., 0., sun_alpha, sun_rise, zero, one)
     p_cov = coarse_expect(wall_texels, 90., 0., None, sun_rise, zero, one)
     assert 0.05 < d_cov < 0.95, f"coarse disc fixture must be partial, got {d_cov:.3f}"
-    disc_sun = (math.radians(sun_alpha), DISC_R, h.baked_slopes(sun_alpha, 2.2))
+    disc_sun = (math.radians(sun_alpha), DISC_R)
     check("coarse fallback point sun unchanged (dev.56 ladder)",
           eval_shadow(wall=wall_h, horizon_ready=0), 1.0 - 0.5 * p_cov)
     check("coarse fallback disc partial shadow",
           eval_shadow(wall=wall_h, horizon_ready=0, disc=disc_sun), 1.0 - 0.5 * d_cov)
     check("coarse fallback disc radius 0 equals point",
-          eval_shadow(wall=wall_h, horizon_ready=0, disc=(math.radians(sun_alpha), 0.0, disc_sun[2])),
+          eval_shadow(wall=wall_h, horizon_ready=0, disc=(math.radians(sun_alpha), 0.0)),
           1.0 - 0.5 * p_cov)
     # vhCheckGame path: game coverage 0.4 inside the vanilla box scales the disc shadow, applied before coverage.
     g_cov = coarse_expect(wall_texels, 90., 0., sun_alpha, sun_rise, cov4, one)
@@ -654,6 +647,7 @@ void main() {
         with_near=False,
         coarse_texels=None,
         disc=None,
+        normalized_horizon=False,
     ):
         gl.fn("UseProgram", None, C.c_uint)(target_prog)
         set_sun_disc(target_prog, disc)
@@ -713,7 +707,7 @@ void main() {
             ("vhFineShadowHeights", 64, 1, [fine / 4096.] * 256 if fine is not None else flat_data),
             ("vhCloudShadowBounds", 1, 1, [-1.25, 11., 0., 0.]),
             ("vhCloudShadowProjection", 2, 2, [0., 0., 0., 0.] * 4),
-            horizon_tex(horizon_ready, horizon_ceil, horizon_full_ceil),
+            horizon_tex(horizon_ready, horizon_ceil, horizon_full_ceil, normalized=normalized_horizon),
             ("vhLodShadowMap", 2, 2, [lod_depth] * 4, None, 0x81A6),
         ]
         if with_near:
@@ -836,7 +830,7 @@ void main() {
     ls_alpha = math.degrees(math.asin(0.02))
     ls_rise = 0.02 / 0.9998
     ls_texels = [106. if 34 <= i < 37 else 90. for i in range(64)]
-    ls_disc = (math.radians(ls_alpha), DISC_R, h.baked_slopes(ls_alpha, 2.2))
+    ls_disc = (math.radians(ls_alpha), DISC_R)
     d_keep = coarse_expect(ls_texels, 100., 0., ls_alpha, ls_rise, zero, one)
     p_keep = coarse_expect(ls_texels, 100., 0., None, ls_rise, zero, one)
     assert 0.05 < d_keep < 0.95, f"low-sun keep disc fixture must be partial, got {d_keep:.3f}"

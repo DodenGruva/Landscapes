@@ -69,7 +69,7 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
     /// <summary>Low-sun shadow intensity floor near sunrise and sunset (0-1, default 80% = 40% darkening).</summary>
     internal const float DefaultLowSunShadows = LowSunShadowMath.DefaultStrength;
 
-    /// <summary>Sun-disc softness for distant ridge shadows, in degrees (0 = point sun, max 2.5).</summary>
+    /// <summary>Sun-disc softness for distant ridge shadows, in degrees (0 = point sun, max 3.5).</summary>
     internal const float DefaultSunDiscSoftnessDeg = HorizonSunDiscMath.DefaultSunDiscRadiusDeg;
 
     /// <summary>Shadow depth 0.55 and rain tone 0.35 are the owner's own, set by hand against his reference screenshots (2026-11-17).</summary>

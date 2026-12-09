@@ -6160,13 +6160,13 @@ public partial class VintageHorizonsModSystem : ModSystem
                     {
                         if (!float.TryParse(mode, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float deg)
                             || !float.IsFinite(deg) || deg < 0f || deg > HorizonSunDiscMath.MaxSunDiscRadiusDeg)
-                            return TextCommandResult.Success("[Landscapes] use .dlshadows sundisc on|off (session) or a number from 0 to 2.5 degrees (saved).");
+                            return TextCommandResult.Success("[Landscapes] use .dlshadows sundisc on|off (session) or a number from 0 to 3.5 degrees (saved).");
                         SaveCloudLook(ConfiguredCloudLook() with { SunDiscSoftnessDeg = deg });
                         renderer.SunDiscSessionRadiusDeg = null;
                     }
                     string sunDiscReply = "[Landscapes] sun-disc softness " + Deg(renderer.EffectiveSunDiscRadiusDeg)
                         + " (saved " + Deg(ConfiguredCloudLook().SunDiscSoftnessDeg)
-                        + "). Use .dlshadows sundisc on|off (session) or .dlshadows sundisc 0-2.5 (saved).";
+                        + "). Use .dlshadows sundisc on|off (session) or .dlshadows sundisc 0-3.5 (saved).";
                     if (mode != "") Mod.Logger.Notification(sunDiscReply);
                     return TextCommandResult.Success(sunDiscReply);
                 }

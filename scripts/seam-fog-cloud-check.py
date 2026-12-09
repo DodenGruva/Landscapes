@@ -165,36 +165,33 @@ void main()
                       seam_shadow=0.30 * 0.5 * fade_m224, steady_from=100.0)
     assert abs(fog_before - 1.0) < 1e-4 and abs(fog_before - fog_after) < 1e-3, (fog_before, fog_after)
 
-    # 0.5.4-dev.57 sun-disc penumbra: the fog reads layer 1 (full set) of the horizon array only.
-    def fog_ridge(layer0, layer1, disc=None, ready=True):
+    # 0.5.4-dev.58 height-indexed square-sun penumbra: the fog reads layer 1 (full set) of the horizon array only.
+    def fog_ridge(layer0, layer1, disc=None, ready=True, normalized=False):
         gl.fn("UseProgram", None, h.C.c_uint)(sp)
         if disc is None:
             h.point_sun(gl, sp)
         else:
             gl.uniform(sp, "vhSunDiscParams", (disc[0], disc[1]))
-            gl.uniform(sp, "vhHorizonSlopes", tuple(disc[2]))
         gl.uniform(sp, "vhHorizonShadowReady", 1 if ready else 0, integer=True)
         return gl.render_target(sp, 1, 1, [
             ("vhCloudShadowProjection", 4, 4, [1.0, 0.0, 0.0, 1.0] * 16),
             ("vhCloudShadowBounds", 1, 1, [0.0, 0.0, 0.0, 0.0]),
-            h.horizon_texture(layer0, layer1, 4)])[2][0]
+            h.horizon_texture(layer0, layer1, 4, normalized=normalized)])[2][0]
 
     # The cloud-shade fixtures are not under test here; set the setup the earlier `shade` call left in place,
     # but with no cloud shadow (blocked = 0) so only the mountain term can darken.
-    def fog_scene(layer0, layer1, disc=None, ready=True):
+    def fog_scene(layer0, layer1, disc=None, ready=True, normalized=False):
         # reuse shade()'s uniform block by calling it once, then override horizon inputs
         shade(1.0, False, True)
         gl.uniform(sp, "vhCloudShadeReady", 0, integer=True)
-        return fog_ridge(layer0, layer1, disc, ready)
+        return fog_ridge(layer0, layer1, disc, ready, normalized=normalized)
 
-    for alpha in (1.0, 3.0):  # flat ground at low sun: receiver y = 100, quantized ceiling == y
-        knots = h.baked_slopes(alpha, 2.2)
-        q = round(100. / 4096. * 65535.) / 65535. * 4096.
-        for label, flat_c in (("ceiling == ground", (q,) * 4), ("bake flat-plain", tuple(q - s * 8. for s in knots))):
-            v = fog_scene(flat_c, flat_c, (math.radians(alpha), math.radians(2.2), knots))
-            print(f"disc flat ground alpha {alpha:g} {label}: {v:.4f} (1.000)")
-            assert abs(v - 1.0) < 1e-4, f"flat ground self-shadows the fog at alpha {alpha}: {v}"
-    rd = math.radians(2.2)
+    rd = math.radians(2.5)
+    flat_tex = h.encode_blocker_texel(100.0, 8.0, 100.0, 8.0)
+    for alpha in (1.0, 3.0):
+        v = fog_scene(flat_tex, flat_tex, (math.radians(alpha), rd), normalized=True)
+        print(f"disc flat ground alpha {alpha:g}: {v:.4f} (1.000)")
+        assert abs(v - 1.0) < 1e-4, f"flat ground self-shadows the fog at alpha {alpha}: {v}"
     flat4, ridge4 = (0.0,) * 4, (300.0, 0.0, 0.0, 0.0)
     got_l1 = fog_scene(flat4, ridge4)
     got_l0 = fog_scene(ridge4, flat4)
@@ -203,17 +200,16 @@ void main()
           f" map not ready {got_off:.3f} (1.000)")
     assert abs(got_l1 - 0.4) < 0.01 and abs(got_l0 - 1.0) < 1e-4 and abs(got_off - 1.0) < 1e-4, \
         "point sun: the fog reads layer 1 only and nothing when the map is not ready"
-    for label, alpha, ridge in (("top rim", -0.2, 2.0), ("centre", 2.0, 2.0), ("bottom rim", 4.2, 2.0),
+    for label, alpha, ridge in (("top rim", -0.4, 2.0), ("centre", 2.0, 2.0), ("bottom rim", 4.5, 2.0),
                                 ("low-sun peek", -0.2, 0.8)):
-        knots = h.baked_slopes(alpha, 2.2)
-        top = 100.5 + 500.0 * math.tan(math.radians(ridge))
-        ridge_c = h.ridge_ceilings(knots, top, 500.0)
-        disc = (math.radians(alpha), rd, knots)
-        expected = 1.0 - 0.6 * h.sample_horizon(ridge_c, knots, 100.0, 0.5, 3.0, math.radians(alpha), rd)
-        l1 = fog_scene(flat4, ridge_c, disc)
-        l0 = fog_scene(ridge_c, flat4, disc)
-        off = fog_scene(ridge_c, ridge_c, disc, ready=False)
-        flat = fog_scene(flat4, flat4, disc)
+        top = 100.0 + 1000.0 * math.tan(math.radians(ridge))
+        ridge_tex = h.ridge_blocker_texel(top, 1000.0)
+        disc = (math.radians(alpha), rd)
+        expected = 1.0 - 0.6 * h.sample_horizon(ridge_tex, 100.0, 0.5, 3.0, math.radians(alpha), rd)
+        l1 = fog_scene(flat4, ridge_tex, disc, normalized=True)
+        l0 = fog_scene(ridge_tex, flat4, disc, normalized=True)
+        off = fog_scene(ridge_tex, ridge_tex, disc, ready=False, normalized=True)
+        flat = fog_scene(flat_tex, flat_tex, disc, normalized=True)
         print(f"disc {label}: layer 1 {l1:.4f} (expected {expected:.4f}), layer 0 only {l0:.4f} (1.000),"
               f" not ready {off:.4f} (1.000), flat {flat:.4f} (1.000)")
         assert abs(l1 - expected) < 0.01, f"disc {label}: layer 1 shade {l1}, expected {expected}"

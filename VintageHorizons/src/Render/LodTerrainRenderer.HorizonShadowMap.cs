@@ -11,8 +11,9 @@ namespace VintageHorizons;
 
 /// <summary>
 /// Pre-baked 1-tap Horizon Mountain Shadow Map (0.5.3-dev.59, refined dev.60; sun-disc penumbra
-/// 0.5.4-dev.57: a 1024x1024x2 RGBA16 array, layer 0 the far caster set and layer 1 the full set,
-/// each holding four ceilings at the four published knot slopes, see <see cref="HorizonSunDiscMath"/>).
+/// 0.5.4-dev.57; height-indexed exact blocker angles 0.5.4-dev.58: a 1024x1024x2 RGBA16 array, layer 0
+/// the far caster set and layer 1 the full set, holding three height-indexed blocker angles + baked h0
+/// in disc mode or dev.56's single ceiling in .x in point mode, see <see cref="HorizonSunDiscMath"/>).
 /// Sweeps the bare-earth coarse 8-block terrain peak field (1024x1024 wrapping ring, 8192x8192
 /// blocks) into a matching 1024x1024 R16 shadow-ceiling texture (8-block cells, 2560-block reach)
 /// whenever the sun shifts, the camera travels 256 blocks, or terrain uploads finish -- 0 ms on
@@ -37,11 +38,11 @@ public partial class LodTerrainRenderer
     readonly bool[] horizonColorMask1 = new bool[4];
     readonly ConditionalWeakTable<ShaderProgramBase, StrongBox<(int ProgramId, int Location)>> horizonArrayLocations = new();
 
-    /// <summary>Disc radius (deg, 0 = point sun) and knot slopes of the published bake; bound with the texture.</summary>
-    float horizonShadowRadiusDeg;
-    Vector4 publishedHorizonSlopes;
+    /// <summary>Whether the published bake holds height-indexed disc angles (true) or dev.56 point ceilings (false).</summary>
+    bool horizonShadowDiscBaked;
+    float horizonShadowLastDiscRadiusDeg = HorizonSunDiscMath.DefaultSunDiscRadiusDeg;
 
-    /// <summary>Saved Developer dial "Sun-disc softness" (deg): 0 = point sun (exact dev.56), up to 2.5.</summary>
+    /// <summary>Saved Developer dial "Sun-disc softness" (deg): 0 = point sun (exact dev.56), up to 3.5.</summary>
     public float SunDiscSoftnessDeg { get; set; } = HorizonSunDiscMath.DefaultSunDiscRadiusDeg;
 
     /// <summary>Session override from <c>.dlclouds sundisc off|on</c> (not saved); null follows the dial.</summary>
@@ -138,21 +139,17 @@ public partial class LodTerrainRenderer
             return;
         }
 
-        // Sun-disc penumbra (0.5.4-dev.57): the bake depends only on horizontal sun azimuth and the four
-        // overlapping fixed angular grid knots (whose coverage of the live apparent disc is checked by
-        // LiveBracketContained). Keying sunDot on normalized XZ azimuth in disc mode avoids unnecessary
-        // elevation rebakes inside a window, while window-step rebuilds share all three active knots for
-        // zero brightness jump. Radius 0 keeps dev.56's 3D bake-sun key and single slope.
+        // Sun-disc penumbra (0.5.4-dev.58): the height-indexed angle bake depends only on horizontal sun
+        // azimuth and the bare-earth heightfield, so neither sun elevation changes nor slider tweaks within
+        // (0, 3.5] trigger a rebuild. Radius 0 keeps dev.56's 3D bake-sun key and single ceiling slope.
         float radiusDeg = EffectiveSunDiscRadiusDeg;
-        bool disc = radiusDeg > 0f;
-        float apparentY = Math.Clamp(LiveApparentSunY(), -1f, 1f);
+        bool disc = HorizonSunDiscMath.IsDiscMode(radiusDeg);
         horizonShadowTempApparent.Set(horizonShadowTempSun.X / sunFlat, 0f, horizonShadowTempSun.Z / sunFlat);
 
-        // A bake-mode change (on/off, 0%, moon/sun selection), a disc mode or radius change, or the live disc
-        // leaving the published knot range is never reused or deferred: the clamped and raw suns can sit inside
-        // the 0.5 deg reuse tolerance and still move a distant ceiling by tens of blocks.
+        // A bake-sun mode change (on/off, 0%, moon/sun selection) or point<->disc switch is never reused
+        // or deferred so no consumer ever reads one bake format with the other's decoding rule.
         if (horizonShadowValid && HorizonSunDiscMath.MustRebuildNow(true, horizonShadowLowSunBake, lowSunBake,
-                horizonShadowRadiusDeg, radiusDeg, publishedHorizonSlopes, apparentY))
+                horizonShadowDiscBaked, disc))
             horizonShadowValid = false;
 
         long nowMs = Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency;
@@ -166,7 +163,7 @@ public partial class LodTerrainRenderer
             bool heightsDirty = shadowHeights.UploadGeneration != horizonShadowHeightGen
                 && (nowMs - horizonShadowLastBuildMs) >= HorizonShadowDirtyIntervalMs;
             if (HorizonSunDiscMath.CanReuseHorizonBake(horizonShadowValid, horizonShadowLowSunBake, lowSunBake,
-                    horizonShadowRadiusDeg, radiusDeg, publishedHorizonSlopes, apparentY, sunDot, camMoved, heightsDirty))
+                    horizonShadowDiscBaked, disc, sunDot, camMoved, heightsDirty))
             {
                 horizonShadowDeferred = false;
                 return;
@@ -180,10 +177,7 @@ public partial class LodTerrainRenderer
         }
 
         horizonShadowDeferred = false;
-        Vector4 slopes = disc
-            ? HorizonSunDiscMath.ComputeBakedSlopes(apparentY, radiusDeg)
-            : HorizonSunDiscMath.PointSlopes(horizonShadowTempSun.Y / sunFlat);
-        RenderHorizonShadowMapPass(horizonShadowTempSun, sunFlat, nowMs, lowSunBake, radiusDeg, slopes);
+        RenderHorizonShadowMapPass(horizonShadowTempSun, sunFlat, nowMs, lowSunBake, disc);
     }
 
     /// <summary>The sun's height as the game draws its disc for this player (dip-corrected), or the calendar's.</summary>
@@ -197,19 +191,20 @@ public partial class LodTerrainRenderer
     }
 
     /// <summary>
-    /// Sun-disc uniforms for every horizon-map consumer: <c>vhSunDiscParams</c> = (live apparent sun angle, radius)
-    /// in radians and <c>vhHorizonSlopes</c>. While the map is ready the radius and slopes are the published bake's,
-    /// so a shader never reads one bake mode's ceilings with another's rule; otherwise (coarse fallback) the
-    /// radius in force.
+    /// Sun-disc uniform for every horizon-map consumer: <c>vhSunDiscParams</c> = (live apparent sun angle, radius)
+    /// in radians. Keeps the decoder mode strictly locked to the currently published horizon map (point vs disc)
+    /// while updating positive radii live with zero rebake.
     /// </summary>
-    internal void HorizonSunDiscUniforms(out float alphaRad, out float radiusRad, out Vector4 slopes)
+    internal void HorizonSunDiscUniforms(out float alphaRad, out float radiusRad)
     {
         bool ready = HorizonShadowMapReady;
-        float radiusDeg = ready ? horizonShadowRadiusDeg : EffectiveSunDiscRadiusDeg;
+        float liveRadiusDeg = EffectiveSunDiscRadiusDeg;
+        if (liveRadiusDeg > 0f) horizonShadowLastDiscRadiusDeg = liveRadiusDeg;
+        float radiusDeg = HorizonSunDiscMath.UniformRadiusDeg(
+            ready, horizonShadowDiscBaked, liveRadiusDeg, horizonShadowLastDiscRadiusDeg);
         radiusRad = radiusDeg * (MathF.PI / 180f);
         alphaRad = MathF.Asin(Math.Clamp(LiveApparentSunY(), -1f, 1f));
         if (!float.IsFinite(alphaRad)) alphaRad = 0f;
-        slopes = ready ? publishedHorizonSlopes : Vector4.Zero;
     }
 
     /// <summary>
@@ -225,17 +220,15 @@ public partial class LodTerrainRenderer
     }
 
     /// <summary>
-    /// Cached-terrain and seam-fog binding: <c>vhSunDiscParams</c>, <c>vhHorizonSlopes</c> and the horizon array (or
-    /// its fallback) on <paramref name="unit"/>, each only where the program declares it.
+    /// Cached-terrain and seam-fog binding: <c>vhSunDiscParams</c> and the horizon array (or its fallback)
+    /// on <paramref name="unit"/>, each only where the program declares it.
     /// </summary>
     internal void BindHorizonSunDisc(IShaderProgram prog, int unit, bool ready)
     {
         ShaderProgramBase? declared = prog as ShaderProgramBase;
-        HorizonSunDiscUniforms(out float alphaRad, out float radiusRad, out Vector4 slopes);
+        HorizonSunDiscUniforms(out float alphaRad, out float radiusRad);
         if (declared == null || declared.HasUniform("vhSunDiscParams"))
             prog.Uniform("vhSunDiscParams", alphaRad, radiusRad);
-        if (declared == null || declared.HasUniform("vhHorizonSlopes"))
-            prog.Uniform("vhHorizonSlopes", slopes.X, slopes.Y, slopes.Z, slopes.W);
         if (declared != null)
         {
             int loc = HorizonArraySamplerLocation(declared);
@@ -272,7 +265,7 @@ public partial class LodTerrainRenderer
         return tex;
     }
 
-    void RenderHorizonShadowMapPass(Vec3f sun, float sunFlat, long nowMs, bool lowSunBake, float radiusDeg, Vector4 slopes)
+    void RenderHorizonShadowMapPass(Vec3f sun, float sunFlat, long nowMs, bool lowSunBake, bool discMode)
     {
         LodGlStateSnapshot saved = LodGlStateGuard.Capture(rainStateApi,
             LodGlStateMask.Program | LodGlStateMask.VertexArray
@@ -313,7 +306,8 @@ public partial class LodTerrainRenderer
             shader.BindTexture2D("vhHeightField", shadowHeights.TextureId, 0);
             LodShadowHeightField.Shape coarse = LodShadowHeightField.Coarse;
             shader.Uniform("vhSunDir", sun.X / sunFlat, sun.Z / sunFlat);
-            shader.Uniform("vhHorizonSlopes", slopes.X, slopes.Y, slopes.Z, slopes.W);
+            shader.Uniform("vhSunRise", sun.Y / sunFlat);
+            shader.Uniform("vhHorizonDiscMode", discMode ? 1 : 0);
             shader.Uniform("vhWrapUv",
                 (float)(RainWrap(camPos.X, coarse.SpanBlocks) / coarse.SpanBlocks),
                 (float)(RainWrap(camPos.Z, coarse.SpanBlocks) / coarse.SpanBlocks));
@@ -330,12 +324,11 @@ public partial class LodTerrainRenderer
                     throw new InvalidOperationException("horizon mountain shadow map GL error: " + error);
             }
 
-            // Published together: the texture, its knot slopes, its disc radius and the key it was baked for.
+            // Published together: the texture, its bake mode and the sun/camera key it was baked for.
             horizonShadowSun.Set(sun.X, sun.Y, sun.Z);
             horizonShadowApparentSun.Set(horizonShadowTempApparent.X, horizonShadowTempApparent.Y,
                 horizonShadowTempApparent.Z);
-            publishedHorizonSlopes = slopes;
-            horizonShadowRadiusDeg = radiusDeg;
+            horizonShadowDiscBaked = discMode;
             horizonShadowLowSunBake = lowSunBake;
             horizonShadowCamX = camPos.X;
             horizonShadowCamZ = camPos.Z;

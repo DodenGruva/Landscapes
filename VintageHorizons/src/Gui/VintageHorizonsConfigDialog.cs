@@ -1435,7 +1435,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         new("sun-disc-softness", "Sun-disc softness",
             "Treats the sun as a disc instead of a point for distant ridge shadows, so land brightens as the "
             + "sun's edge clears a ridge. 0 restores the point sun. (.dlshadows sundisc)",
-            250, look => look.SunDiscSoftnessDeg, (look, v) => look with { SunDiscSoftnessDeg = v },
+            350, look => look.SunDiscSoftnessDeg, (look, v) => look with { SunDiscSoftnessDeg = v },
             Label: value => value <= 0 ? "Off" : string.Create(CultureInfo.InvariantCulture, $"{value / 100f:0.0#}°"),
             Step: 10),
     };
