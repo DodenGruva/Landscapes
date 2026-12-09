@@ -7879,4 +7879,44 @@ today in either direction (`day == held.Day` is the only skip).
 
 **Found:** 2026-12-06, Session 152 (3-AI Rounds 3–5 code review of `dev.53`; covered by `WaterDepthPassChecks`).
 
+### G470 - Calendar sun mutations must stay strictly inside vanilla shadow passes, never leaking into world rendering
+
+**Symptom:** Temporarily raising the sun vector on `capi.World.Calendar` for low-sun shadow projection can shift sky/cloud/specular lighting or cause sudden shadow-direction jumps near sunrise/sunset if left active outside vanilla's shadow cascade passes.
+
+**Cause:** Vanilla renders sky, clouds, water reflections, and world shading from the live calendar sun, whereas shadow projection near the horizon needs a clamped elevation (`+1.5°`) and smooth direction lead-in (`-3°..-2.25°`).
+
+**Safer action:** Scope calendar sun swaps and temporary `AmbientManager.DropShadowIntensity` holds strictly around vanilla shadow stages (`ShadowFar`/`ShadowNear`), drive cached terrain, seam fog, and the Horizon Mountain Shadow Map from separate `vhShadowSunPos` and `vhFarShadowFade` uniforms, and require `ShadowFarDone`/`ShadowNearDone` completion proof (3-state `vhLowSunFloor` with `-1` missing-cascade sentinel) before applying the low-sun floor (`0.5.4-dev.55`–`dev.56`, decision 155).
+
+**Found:** 2026-12-08, Session 153 (3-AI design/review of `dev.55`–`dev.56`; covered by `TerrainShadowChecks` and `scripts/vanilla-shadow-check.py`).
+
+### G471 - Lock Horizon Mountain Shadow Map shader decoding to the published map format; bake azimuth-only `(H, d)` blockers
+
+**Symptom:** Toggling sun-disc softness between `0` (point-sun ceiling bake) and `> 0` (two-blocker `(H, d)` bake) from a slider or chat command can misinterpret the currently published texture for one frame if shaders read the live dial before the next `PrepareFrame` rebake. Elevation-knot bakes also force periodic rebakes or subtle angle discontinuities as the sun climbs.
+
+**Cause:** `RGBA16` encodes raw elevation ceilings in point mode (`r = 0`) vs normalized `(H1, d1, H2, d2) / 4096` blockers in disc mode (`r > 0`).
+
+**Safer action:** Bake azimuth-only two-blocker `(H, d)` pairs so neither sun elevation changes nor slider tweaks in `(0, 3.5]` trigger a rebake, and compute the shader's `vhSunDiscParams.y` via `HorizonSunDiscMath.UniformRadiusDeg(mapReady, bakedDiscMode, liveRadiusDeg, lastDiscRadiusDeg)` so the shader decoder always matches the published texture format (`0.5.4-dev.58`, decision 156).
+
+**Found:** 2026-12-08, Session 153 (3-AI design/review of `dev.57`–`dev.58`; covered by `TerrainShadowChecks.SunDisc.cs` and `scripts/vanilla-shadow-check.py`).
+
+### G472 - Camera-local rain zeros `AmbientManager.DropShadowIntensity` globally, stripping shadows from dry sunlit valleys
+
+**Symptom:** Standing inside a local rain shower while Far Clouds steady-weather lighting is on removes drop shadows and normalizes lighting across distant dry, sunlit terrain outside the storm — especially when Low-Sun Shadows is off or at midday past the low-sun hold window.
+
+**Cause:** Vanilla computes `AmbientManager.DropShadowIntensity` from the player's local weather; when rain pushes it `<= 0.01`, `ClientMain` skips vanilla shadow passes entirely even though Far Clouds steady-weather lighting restores bright sunlight outside the rain cloud.
+
+**Safer action:** Keep daytime vanilla shadow passes active during camera-local rain whenever Far Clouds steady-weather lighting is active (even with Low-Sun Shadows off/0%), holding only `AmbientManager.DropShadowIntensity` across shadow cascades while subtracting `serverambient` fog and preserving stale-map guards; unify dawn/dusk steady-weather restoration and cloud shadow fade on `LowSunShadowMath.EmergenceRamp` and cap cloud-covered rain pixels with `vhCloudWeatherLoss` (`0.5.4-dev.59`, decision 157).
+
+**Found:** 2026-12-08, Session 153 (owner playtest report + 3-AI design/review of `dev.59`; covered by `TerrainShadowChecks`, `FarCloudShadowChecks`, `scripts/vanilla-shadow-check.py`, `scripts/seam-fog-cloud-check.py`, `scripts/rain-curtain-check.py`).
+
+### G473 - `vhLodShadowMap` (`MinSunY = 0.03`) and `smoothstep(0.03, 0.08)` / `0.015..0.03` fades create a sunrise dead zone for trees and small objects
+
+**Symptom:** Right after sunrise (`~1.5°–4°`), big mountain shadows from `vhHorizonShadowMap` cast cleanly across valley slopes while trees, bushes, and houses cast no visible shadows until the sun climbs past `~4.5°`.
+
+**Cause:** At `shadowMapQuality = 1` (`ShadowRangeFar = 60`, fading `24..54` blocks), trees beyond ~35–50 blocks rely on `vhLodShadowMap` (`LodShadowMapMath.MinSunY = 0.03` / `1.72°` checked against raw sun), both vanilla patched shaders and `lodsurfacefinish.fsh` scaled `vhShadow3d`/`vhWallShadow` by `smoothstep(0.03, 0.08, sun.y)` (`16%` at `2.5°`), and the fine height-map tree fallback faded out across `1.0 - smoothstep(0.015, 0.03, vhSunPos.y)`, choking to `16%` at the `1.5°` (`0.02618`) clamped sun.
+
+**Safer action:** Feed `LodTerrainRenderer.LodShadowMap` via `LowSunShadowMath.Lod3dShadowSun` (clamped shadow sun + `Lod3dMinSunY` admission floor, rebuilding on mode switch), bind `vhLowSun3d = 1` when low-sun solar shadow mode is active (cleared in `ClearVanillaWorldEnableUniforms`), set `vhSun3dFade = 1.0` (avoiding double `emergence` since `vhDirectShadow` already carries it), and bypass the `0.015..0.03` fine-shadow choke while preserving exact legacy behavior when off (`0.5.4-dev.60`, decision 155).
+
+**Found:** 2026-12-09, Session 153 (owner sunrise valley screenshots + VS 1.22.7 decompilation + Opus/Sol audit of `dev.60`; covered by `TerrainShadowChecks` and `scripts/vanilla-shadow-check.py`).
+
 

@@ -1344,6 +1344,36 @@ live until the exact replacement persistence revision is acknowledged.
     **-72% to -75%**, `vh:waterdepth:draw` **-54% to -60%**, `vh:lod opaque:collect` **-31% to -36%**, total `vh:*` CPU **-26% to -28%**
     (`1.056 -> 0.765 ms`, cave **411 FPS**).
 
+155. **Low-sun shadow emergence, pass-scoped shadow hold, and sunrise 3D/fine tree shadow parity** (`0.5.4-dev.55`, `dev.56`, `dev.60`, [Session 153](sessions/SESSION_153.md)).
+    Near sunrise and sunset, `LowSunShadowMath` evaluates a smooth `EmergenceRamp` over `-2.25°..+1.5°` on the player's `ApparentSunY`
+    (matching `SystemRenderSunMoon.prepareSunMat`'s `(playerY - seaLevel) / 500000` dip), clamps shadow-casting sun elevation to `+1.5°`
+    (`ShadowSunMinY`) with a `-3°..-2.25°` direction lead-in, and temporarily holds `AmbientManager.DropShadowIntensity` (`0.02`) and
+    calendar sun swaps strictly inside vanilla shadow stages (G470), guarded by `ShadowFarDone`/`ShadowNearDone` completion witnesses
+    and the 3-state `vhLowSunFloor` sentinel (`0` off, `-1` stale/missing cascade, `> 0` active floor). Cached terrain, seam fog, and
+    the Horizon Mountain Shadow Map consume dedicated `vhShadowSunPos` and `vhFarShadowFade` uniforms, preserving exact `dev.54` parity
+    when disabled or set to `0%` (default `LowSunShadows = 0.80`). To prevent a sunrise dead zone on 3D and fine tree/small-object shadows
+    (`dev.60`, G473), `LowSunShadowMath.Lod3dShadowSun` feeds `LodTerrainRenderer.LodShadowMap` the clamped sun with `Lod3dMinSunY`
+    admission (`BuildMatrices(..., minSunY)`), while `vhLowSun3d` sets `vhSun3dFade = 1.0` (avoiding double emergence) and drops the
+    `0.015..0.03` fine-shadow choke across vanilla world shaders and `lodsurfacefinish.fsh`; `.dlshadows probe` (`LodTerrainRenderer.ShadowProbe`)
+    exposes zero-allocation live shadow/cascade/LOD telemetry.
+
+156. **Two-blocker `(H, d)` Horizon Mountain Shadow Map, level square sun-disc penumbra, and `.dlshadows` namespace** (`0.5.4-dev.57`–`dev.58`, [Session 153](sessions/SESSION_153.md)).
+    In disc mode (`SunDiscSoftnessDeg > 0`, default `2.5°`, range `0..3.5°`), `lodhorizonshadow.fsh` bakes a single-layer `1024×1024`
+    `RGBA16` texture storing two normalized `(height, distance) / 4096` blockers per cell: `.xy` maximizes blocker slope from ground
+    (`h0 + 2`) and `.zw` maximizes `h - 0.005 * d` (with `0.025` duplicate-slot fallback) so receivers at any height `y` evaluate
+    `atan(max(0, (H - y) / d))` against analytical flat-topped square sun-disc transmittance (`HorizonSunDiscMath.DiscAreaAbove`,
+    matching Vintage Story's `sun.png` `2.501°` bright core). Because the blockers depend only on horizontal azimuth, sun elevation
+    changes and slider tweaks in `(0, 3.5]` never require a rebake; `UniformRadiusDeg` locks the shader decoder to the published map's
+    format (G471), and `r = 0` keeps `dev.56`'s single-slope ceiling bake for bit-exact parity. All shadow commands live under
+    `.dlshadows` (`.dlclouds` redirects legacy shadow subcommands).
+
+157. **Localized rain shadow and sunlit-ground decoupling with Far Clouds on** (`0.5.4-dev.59`, [Session 153](sessions/SESSION_153.md)).
+    When Far Clouds steady-weather lighting is active, daytime vanilla shadow passes stay live during camera-local rain even when
+    Low-Sun Shadows is off/0%, holding only `AmbientManager.DropShadowIntensity` across shadow cascades while subtracting `serverambient`
+    fog and preserving stale-map guards (G472). Dawn/dusk steady-weather restoration and cloud shadow fade share `LowSunShadowMath.EmergenceRamp`
+    (`-2.25°..+1.5°`, warming cloud projection at `-3°`) across C#, cached LOD, and seam fog, with `vhCloudWeatherLoss` capping
+    cloud-covered rain pixels at their original rain darkness while sunlit dry valleys outside the storm remain bright and shadowed.
+
 ## Concurrency invariants
 
 - No worker mutates `LodWorld` or a live section.

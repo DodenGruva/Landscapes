@@ -110,9 +110,9 @@ who answered the earlier three-preset prompt are asked once more in 0.5.2, becau
 **Far Clouds** is opt-in. The cloud and water-drop handles on the Thresholds scale set separate distances for clouds
 and falling weather, up to 5,000 blocks. Storms render rain, snow or hail according to local weather and intensity.
 Nearby precipitation uses the game's particles. Clouds can extend over Farseer, where falling precipitation is masked.
-The **Clouds** group on the Developer tab has the storm appearance and shadow controls. Distant terrain and water
-share a shadow map built from the cloud layers. Use `.dlclouds shadows on` or `.dlclouds shadows off` to compare
-shadows with Far Clouds still enabled. The terrain import popup has a saved **Don't Show Again** option.
+The **Clouds** and **Shadows** groups on the Developer tab have the storm appearance and shadow controls. Distant terrain and water
+share a shadow map built from the cloud layers. Use `.dlshadows clouds on` or `.dlshadows clouds off` to compare
+cloud shadows with Far Clouds still enabled. The terrain import popup has a saved **Don't Show Again** option.
 
 ## In-game commands
 
@@ -122,6 +122,7 @@ shadows with Far Clouds still enabled. The terrain import popup has a saved **Do
 | `.dldiag [on\|off]` | Show or hide the diagnostics side panel for this session. Off by default. |
 | `.dlconfig [general\|plants\|generate\|developer]` | Open the settings window, optionally on a tab (see Settings and presets). Changes preview live where applicable, Save keeps them and Cancel restores the previous values. In singleplayer the game's own Settings pauses the world, so its Generate tab offers **Open Live Controls + Unpause**, which leaves Settings, unpauses and opens this window. |
 | `.dlclouds here` | Compare vanilla precipitation at the player with the published distant weather cell, including amount, type, sample height and age. `rain on` and `rain off` switch falling weather, and `columns on` shows opaque rain cells for the current session. |
+| `.dlshadows [clouds\|depth\|seamfade\|terrain\|small\|contrast\|lowsun\|sundisc\|vanilla\|split\|probe]` | Shadow switches, dials, and diagnostics (migrated from `.dlclouds`): cloud shadows (`clouds`, `depth`, `seamfade`), distant mountain/tree terrain shadows (`terrain`, `small`), shadow face contrast (`contrast`), sunrise/sunset low-sun drop shadows (`lowsun`), distant-ridge sun-disc softness (`sundisc`, `0–3.5°`), vanilla shader injection (`vanilla`), shadow-source tint split (`split`), and live shadow telemetry (`probe`). |
 | `.dlclouds lightning [on\|off\|test]` | Distant lightning: flashes that light their whole storm cloud, bolts to the ground beyond the game's own weather, thunder that arrives later and quieter with distance, and a faint glow over the dark land and sky. Needs Far Clouds. No argument reports it (thunderstorm regions in range, strokes, bolts, thunderclaps, and strokes dropped and why); a summary also goes to `client-debug.log` once a minute while a storm is in range. `on`/`off` is saved; `test` lights a stroke with a bolt 1,500 blocks ahead whatever the weather. |
 | `.dlclouds lightningtest [1\|2\|<blocks>]` | A test stroke ahead: `1` stays in the cloud, `2` ends in a bolt, a larger number puts the stroke (with its bolt) that many blocks away. |
 | `.dlclouds lightningrate\|lightningbrightness\|lightningsize\|lightningbolts\|groundglow\|glowarea\|boltglowarea\|thunder\|skyglow <n>` | The dials on Developer > Lightning, saved: how often strokes come (0-4), flash brightness (0-3), flash size (0.25-3), the share of distant strokes that end in a bolt (0-1), how bright the ground glows under a flash or bolt (0-6), how far that glow spreads under a cloud flash and under a bolt (0.25-10 each), thunder volume (0-2, 0 silent) and how much the dark scene lifts (0-3). |

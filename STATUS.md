@@ -3,17 +3,29 @@
 > Tier 2: current state and verification evidence. Historical measurements and development
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
-**Status date:** `2026-12-06`
-**Mod version:** `0.5.4-dev.54` ([Session 152](dev/sessions/SESSION_152.md), commit `997710b`; `dev.53` `7056d5c`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, owner-played on RX 9070 XT (*"Water looks the same"*; indirect water collapsed to **2 batches/pass**, total `vh:*` CPU **-26–28%** from `dev.52`, cave **411 FPS** even with vanilla shadows active), not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
+**Status date:** `2026-12-09`
+**Mod version:** `0.5.4-dev.60` ([Session 153](dev/sessions/SESSION_153.md), commit `d5efa88`; `dev.55` `c27a2d4` through `dev.59` `aa2254f`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, owner-played on RX 9070 XT (*"It looked good, mostly."*), not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
-**Source files:** `207` C# files under `VintageHorizons/src`
+**Source files:** `210` C# files under `VintageHorizons/src`
 **Assist protocol:** `1` (feature bit 3 and append-only far-climate pair since `0.5.3-dev.6`; `AssistHello.MaxBlobFormat` field 7 since `0.5.4-dev.11`)
 **Blob format:** `5` (native `libzstd` SoA delta format since `0.5.4-dev.11`; backward-compatible format-4 reads and background v5->v4 transcoding for `0.5.3` assist clients)
 **Database schema:** `6` (column fingerprints carry their own rule version, now `2`)
 
 ## Current result
+
+**0.5.4-dev.55-dev.60 (`c27a2d4` to `d5efa88`, Session 153): low-sun sunrise/sunset shadows, two-blocker square sun-disc penumbra, localized rain shadow/light decoupling (Far Clouds on), sunrise 3D/fine tree shadow parity, and `.dlshadows`.** 3-AI designed and code-reviewed (Antigravity, Claude Opus, ChatGPT Sol; `[APPROVE]` across builds). Verified on both `1.22.0` and `1.22.7` (`35,987` fast-check assertions, `0` failures, `0` Release warnings), `scripts/vanilla-shadow-check.py` (`23` patched world shaders, `182/182` GPU/shader fixtures), `scripts/seam-fog-cloud-check.py`, and `scripts/rain-curtain-check.py --volume`. Packaged (`dist/dodenslandscapes_0.5.4-dev.60.zip`, `98` entries, `1,300,790` bytes, SHA-256 `62919A0D80EF98DBD7D09BA6C39F04533D955813FB0ADEB4105F3E26B09DD77A`) and copy-installed in both local Mods profiles. Owner-played `dev.56`–`dev.60` on RX 9070 XT (`dev.60`: *"It looked good, mostly."*).
+
+- **Low-sun drop shadows & smooth emergence (`dev.55`–`dev.56`, decision 155, G470):** `LowSunShadowMath` evaluates a smooth `-2.25°..+1.5°` `EmergenceRamp` on `ApparentSunY` (matching `prepareSunMat`'s altitude dip) with a `+1.5°` shadow-casting elevation clamp, `-3°..-2.25°` direction lead-in, pass-scoped `AmbientManager.DropShadowIntensity` hold (`0.02`) and calendar swap strictly inside vanilla shadow cascades, 3-state `vhLowSunFloor` stale-cascade guard (`-1`), separate `vhShadowSunPos`/`vhFarShadowFade` uniforms, continuous `1.72°` missing-horizon fallback, Developer > Shadows `LowSunShadows` dial (default `80%`), and bit-exact `dev.54` parity when off/0%.
+- **Two-blocker `(H, d)` horizon map, square sun-disc penumbra & `.dlshadows` (`dev.57`–`dev.58`, decision 156, G471):** migrated all shadow chat commands from `.dlclouds` to `.dlshadows` (with redirect). Replaced `dev.57`'s 4-knot bake with a single-layer `1024×1024` `RGBA16` two-blocker `(H1, d1, H2, d2) / 4096` Horizon Mountain Shadow Map (`HorizonSunDiscMath`, `lodhorizonshadow.fsh`) and analytical level `2.5°` square sun-disc transmittance matching `sun.png`'s bright core (`SunDiscSoftnessDeg` slider `0..3.5°`, default `2.5°`, zero rebakes on elevation/slider changes, `UniformRadiusDeg` locked decode mode, exact `dev.56` `r = 0` parity).
+- **Localized rain lighting & shadow decoupling (`dev.59`, decision 157, G472):** with Far Clouds ON, daytime vanilla shadow passes stay live during camera-local rain even with Low-Sun Shadows off/0% (holding only `DropShadowIntensity` across shadow cascades while subtracting `serverambient` fog), keeping dry sunlit valleys bright and shadowed while rain-covered areas stay dimmed/shadowless (`vhCloudWeatherLoss` cap); unified dawn/dusk steady-weather restoration and cloud shadow fade on `EmergenceRamp`.
+- **Sunrise 3D/fine tree shadow parity & `.dlshadows probe` (`dev.60`, decision 155, G473):** fixed the sunrise tree/house shadow dead zone (`1.5°–4.5°`) by routing `LodTerrainRenderer.LodShadowMap` through `LowSunShadowMath.Lod3dShadowSun` (`BuildMatrices(..., minSunY)`), binding `vhLowSun3d` (`vhSun3dFade = 1.0`, removing the `0.015..0.03` fine-shadow choke across vanilla world shaders and `lodsurfacefinish.fsh`), and adding zero-allocation `.dlshadows probe` live telemetry.
+- **Open:** follow-up on any remaining details behind *"mostly"* on `dev.60` (grazing-angle flat-ground acne check at `1.5°–2.5°`, close `< 30`-block vanilla shadow probe if needed, near forested-ridge penumbra check), live localized-rain verification with Far Clouds ON, optional future Far-Clouds-OFF rain decoupling, and NVIDIA RTX 3060 Ti check ([TODO](dev/TODO.md), "What Session 153 left open").
+
+[Session 153](dev/sessions/SESSION_153.md) records `0.5.4-dev.55` through `0.5.4-dev.60`.
+
+## Previous checkpoints
 
 **0.5.4-dev.53-dev.54 (`7056d5c`, `997710b`, Session 152): page-grouped regional indirect water batching, wave-reach oceanity gating, and opaque collect caching.** `dev.53` was 3-AI designed and code-reviewed (Antigravity, Claude Opus 5.5, ChatGPT Sol 6.2; unanimous `[APPROVE]` across 6 rounds); `dev.54` applied the page-grouping follow-up proven by live `dev.53` captures. Verified on both `1.22.0` and `1.22.7` (`35,388` / `35,381` fast-check assertions, `0` failures, `0` Release warnings), `scripts/frost-shader-check.py` (`17` shader programs compiled & linked, `69` GPU pixel fixtures), and real AMD RX 9070 XT OpenGL depth + 6-MRT OIT bit-exact parity (`WAVINGSTUFF=0/1`, `0` forbidden uniforms, `lean` confirmed, `max_diff = 0.0`). Packaged (`dist/dodenslandscapes_0.5.4-dev.54.zip`, `98` entries, `1,260,294` bytes, SHA-256 `F2D6328F775249491820749BE350F52C57837AF4BC2CEA37D186CFBEF6D80034`) and copy-installed in both local Mods profiles.
 
@@ -27,8 +39,6 @@
 - **Open:** ocean-shore check with `WaterSeamStripBlocks > 0` (`oceanityHits > 0`), NVIDIA RTX 3060 Ti check, and minor preflight wording polish for halted water sections ([TODO](dev/TODO.md), "What Session 152 left open").
 
 [Session 152](dev/sessions/SESSION_152.md) records `0.5.4-dev.53` and `0.5.4-dev.54`.
-
-## Previous checkpoints
 
 **0.5.4-dev.51-dev.52 (`0b91e26`, `72f536a`, Session 151): cave lightning sky-light gating and opaque/water CPU optimization.** 3-AI designed and code-reviewed (Antigravity, Claude Opus 5.5, ChatGPT Sol 6.2; unanimous `[APPROVE]` on both builds). Verified on both `1.22.0` (`34,708` assertions) and `1.22.7` (`34,692` assertions, `0` failures, `0` Release warnings), `scripts/vanilla-shadow-check.py` (`23` patched shaders + `16` new `vhGroundFlash` GPU pixel fixtures), `scripts/lightning-glow-check.py`, `scripts/lightning-bolt-cloud-check.py`, `scripts/rain-curtain-check.py --volume`, and bit-exact OpenGL water-depth parity (`WAVINGSTUFF=0/1`). Packaged (`dist/dodenslandscapes_0.5.4-dev.52.zip`, `94` entries, `1,266,799` bytes, SHA-256 `8f7a272fef7227102b0b7b8c3b47d1f551b91d8efabf95544091aad441fde7fb`) and copy-installed in both local Mods profiles.
 
