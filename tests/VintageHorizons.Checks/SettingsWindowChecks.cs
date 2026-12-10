@@ -14,7 +14,7 @@ public static class SettingsWindowChecks
     {
         DeveloperIsOptIn(c);
         DeveloperGroupsCoverEveryDial(c);
-        RainTuftDials(c);
+        RainDials(c);
         FarseerRowOnGeneral(c);
         GenerateReadsAsAFlow(c);
         NoticePointsAtTheSettings(c);
@@ -84,33 +84,49 @@ public static class SettingsWindowChecks
             "Defaults on Developer resets only the group on show");
     }
 
-    static void RainTuftDials(Check c)
+    static void RainDials(Check c)
     {
         string dialog = Source("Gui", "VintageHorizonsConfigDialog.cs");
         string clouds = Regex.Match(dialog, @"CloudDial\[\] CloudDials =\s*\{([\s\S]*?)\};").Groups[1].Value;
-        c.True(clouds.Contains("new(\"rain-tufts\", \"Rain tufts\",", StringComparison.Ordinal)
-            && clouds.Contains("100, look => look.RainTuftGain, (look, v) => look with { RainTuftGain = v }", StringComparison.Ordinal)
-            && clouds.Contains("new(\"rain-tuft-speed\", \"Rain tuft fall\",", StringComparison.Ordinal)
-            && Regex.IsMatch(clouds, "6400, look => look\\.RainTuftFallSpeed, \\(look, v\\) => look with \\{ RainTuftFallSpeed = v \\},\\s*"
-                + "Label: value => \\$\"\\{value / 100\\} b/s\", Step: 100")
-            && clouds.Contains("new(\"rain-tuft-bend\", \"Rain tuft bend\",", StringComparison.Ordinal)
-            && clouds.Contains("200, look => look.RainTuftBend, (look, v) => look with { RainTuftBend = v }", StringComparison.Ordinal),
-            "Developer > Clouds exposes tuft gain and bend as percentages, and fall speed in whole blocks/s");
+        (string Key, string Title, string Field, int Max, string Command, string Range)[] expected =
+        [
+            ("rain-tone", "Rain tone", "RainTone", 150, "raintone", "0-1.5"),
+            ("rain-density", "Rain density", "RainDensity", 400, "raindensity", "0-4"),
+            ("rain-tufts", "Rain tufts", "RainTuftGain", 100, "tufts", "0-1"),
+            ("rain-tuft-speed", "Rain tuft fall", "RainTuftFallSpeed", 12800, "tuftspeed", "0-128"),
+            ("rain-tuft-bend", "Rain tuft bend", "RainTuftBend", 200, "tuftbend", "0-2"),
+            ("rain-eddy-speed", "Rain eddy speed", "RainEddySpeed", 300, "eddies", "0-3"),
+            ("rain-shaft-weave", "Rain shaft weave", "RainShaftWeave", 200, "shaftweave", "0-2"),
+        ];
+        string mod = Source("VintageHorizonsModSystem.cs");
+        var entries = Regex.Split(clouds, @"(?=\bnew\("")").Where(entry => entry.TrimStart().StartsWith("new(")).ToArray();
+        c.Eq(expected.Length, entries.Length, "Developer > Clouds shows seven rain dials");
+        foreach (var ((key, title, field, max, command, range), entry) in expected.Zip(entries))
+        {
+            c.True(entry.StartsWith($"new(\"{key}\", \"{title}\",", StringComparison.Ordinal)
+                && entry.Contains($"(.dlclouds {command})", StringComparison.Ordinal)
+                && entry.Contains($"{max}, look => look.{field}, (look, v) => look with {{ {field} = v }}", StringComparison.Ordinal),
+                $"{title} has the expected order, key, maximum and CloudLook binding");
+            c.True(mod.Contains($"\"{command}\" => look with {{ {field} = dial }}", StringComparison.Ordinal)
+                && mod.Contains($"{command} {range}", StringComparison.Ordinal),
+                $".dlclouds {command} sets the same value and reports its range in help");
+        }
+        c.True(clouds.Contains("Label: value => $\"{value / 100} b/s\", Step: 100", StringComparison.Ordinal),
+            "the fall slider displays whole blocks/s and advances one block/s per step");
 
         string storms = Regex.Match(dialog, @"CloudDial\[\] StormCloudDials =\s*\{([\s\S]*?)\};").Groups[1].Value;
-        int rainRows = Regex.Matches(clouds, "new\\(\"").Count;
+        int rainRows = (entries.Length + 1) / 2;
         int stormRows = (Regex.Matches(storms, "new\\(\"").Count + 1) / 2;
-        c.True(rainRows >= 5 && stormRows >= 2
+        string layout = Regex.Match(dialog, @"void ComposeCloudSwitches\(GuiComposer composer\)([\s\S]*?)void ComposeCloudDial\(").Groups[1].Value;
+        c.True(Regex.IsMatch(layout, @"for \(int i = 0; i < CloudDials.Length; i\+\+\)\s*\{\s*double x = VintageHorizonsConfigLayout.ColumnX\(i % 2\);"
+            + @"\s*ComposeCloudDial\(composer, CloudDials\[i\], y \+ i / 2 \* CloudDialRowHeight, x, x \+ 168, 165\);\s*\}"
+            + @"\s*y \+= \(\(CloudDials.Length \+ 1\) / 2\) \* CloudDialRowHeight;\s*for \(int i = 0; i < StormCloudDials.Length;"),
+            "rain uses two columns and advances by its full row count before the storm dials");
+        c.True(rainRows + stormRows == 6 && VintageHorizonsConfigLayout.Height == 640 && VintageHorizonsConfigLayout.VersionY == 566
             && VintageHorizonsConfigLayout.DialRowsY + 2 * VintageHorizonsConfigLayout.VisualRowHeight + 18
-                + (rainRows + stormRows - 1) * VintageHorizonsConfigDialog.CloudDialRowHeight + 34
+                + (rainRows + stormRows - 1) * VintageHorizonsConfigDialog.CloudDialRowHeight + 30
                 <= VintageHorizonsConfigLayout.VersionY,
             "the Rain and Storm dials fit above the version line in Developer > Clouds");
-
-        string mod = Source("VintageHorizonsModSystem.cs");
-        c.True(mod.Contains("\"tufts\" => look with { RainTuftGain = dial }", StringComparison.Ordinal)
-            && mod.Contains("\"tuftspeed\" => look with { RainTuftFallSpeed = dial }", StringComparison.Ordinal)
-            && mod.Contains("\"tuftbend\" => look with { RainTuftBend = dial }", StringComparison.Ordinal),
-            ".dlclouds sets the same three tuft values as Developer > Clouds");
     }
 
     static void FarseerRowOnGeneral(Check c)

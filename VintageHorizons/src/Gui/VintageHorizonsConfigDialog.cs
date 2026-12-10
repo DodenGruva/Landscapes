@@ -1395,15 +1395,21 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             "Density of rain, snow and hail with the ordered volume enabled. (.dlclouds raindensity)",
             400, look => look.RainDensity, (look, v) => look with { RainDensity = v }),
         new("rain-tufts", "Rain tufts",
-            "Strength of the moving detail in distant rain. 0% restores the static rain pattern. (.dlclouds tufts)",
+            "Strength of the falling detail in distant rain. (.dlclouds tufts)",
             100, look => look.RainTuftGain, (look, v) => look with { RainTuftGain = v }),
         new("rain-tuft-speed", "Rain tuft fall",
             "How fast the tufts fall, in whole blocks per second. (.dlclouds tuftspeed)",
-            6400, look => look.RainTuftFallSpeed, (look, v) => look with { RainTuftFallSpeed = v },
+            12800, look => look.RainTuftFallSpeed, (look, v) => look with { RainTuftFallSpeed = v },
             Label: value => $"{value / 100} b/s", Step: 100),
         new("rain-tuft-bend", "Rain tuft bend",
-            "How far the tufts bend sideways and vertically as they fall. (.dlclouds tuftbend)",
+            "How far the tufts bend as they fall. Vertical bend gently caps above about 150% to avoid folding. (.dlclouds tuftbend)",
             200, look => look.RainTuftBend, (look, v) => look with { RainTuftBend = v }),
+        new("rain-eddy-speed", "Rain eddy speed",
+            "How fast rain tufts and broad shafts bunch together and part. (.dlclouds eddies)",
+            300, look => look.RainEddySpeed, (look, v) => look with { RainEddySpeed = v }),
+        new("rain-shaft-weave", "Rain shaft weave",
+            "How far broad rain shafts weave sideways inside a storm. 0% keeps the broad shafts static. (.dlclouds shaftweave)",
+            200, look => look.RainShaftWeave, (look, v) => look with { RainShaftWeave = v }),
     };
 
     /// <summary>
@@ -1520,11 +1526,12 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             });
 
         y += 2 * RowHeight + 18;
-        foreach (CloudDial dial in CloudDials)
+        for (int i = 0; i < CloudDials.Length; i++)
         {
-            ComposeCloudDial(composer, dial, y, Margin, DialSliderX, DialSliderWidth);
-            y += CloudDialRowHeight;
+            double x = VintageHorizonsConfigLayout.ColumnX(i % 2);
+            ComposeCloudDial(composer, CloudDials[i], y + i / 2 * CloudDialRowHeight, x, x + 168, 165);
         }
+        y += ((CloudDials.Length + 1) / 2) * CloudDialRowHeight;
         for (int i = 0; i < StormCloudDials.Length; i++)
         {
             double x = VintageHorizonsConfigLayout.ColumnX(i % 2);

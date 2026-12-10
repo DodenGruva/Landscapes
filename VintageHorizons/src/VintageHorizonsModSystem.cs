@@ -329,7 +329,7 @@ public class VintageHorizonsConfig
 
     /// <summary>
     /// The look of far cloud shadows and rain shafts (<see cref="Render.CloudLook"/>): Developer >
-    /// Clouds' dials and `.dlclouds raintone|raindensity|tufts|tuftspeed|tuftbend|rainclouds`.
+    /// Clouds' dials and `.dlclouds raintone|raindensity|tufts|tuftspeed|tuftbend|eddies|shaftweave|rainclouds`.
     /// </summary>
     public float FarCloudsShadowDepth = Render.CloudLook.Default.ShadowDepth;
     public float FarCloudsShadowSeamFade = Render.CloudLook.Default.ShadowSeamFade;
@@ -338,6 +338,8 @@ public class VintageHorizonsConfig
     public float FarCloudsRainTuftGain = Render.CloudLook.Default.RainTuftGain;
     public float FarCloudsRainTuftFallSpeed = Render.CloudLook.Default.RainTuftFallSpeed;
     public float FarCloudsRainTuftBend = Render.CloudLook.Default.RainTuftBend;
+    public float FarCloudsRainEddySpeed = Render.CloudLook.Default.RainEddySpeed;
+    public float FarCloudsRainShaftWeave = Render.CloudLook.Default.RainShaftWeave;
     public float FarCloudsRainClouds = Render.CloudLook.Default.RainClouds;
     public float FarCloudsStormCoverage = Render.CloudLook.Default.StormCoverage;
     public float FarCloudsStormThickness = Render.CloudLook.Default.StormThickness;
@@ -405,7 +407,8 @@ public class VintageHorizonsConfig
         LightningBolts, LightningGroundGlow, ThunderVolume, LightningSkyGlow,
         LightningGroundGlowArea, LightningBoltGlowArea, TerrainShadowsOn,
         ShadowFaceContrast, LowSunShadows, SunDiscSoftnessDeg,
-        FarCloudsRainTuftGain, FarCloudsRainTuftFallSpeed, FarCloudsRainTuftBend).Normalize();
+        FarCloudsRainTuftGain, FarCloudsRainTuftFallSpeed, FarCloudsRainTuftBend,
+        FarCloudsRainEddySpeed, FarCloudsRainShaftWeave).Normalize();
 
     internal void ApplyCloudLook(CloudLook look)
     {
@@ -417,6 +420,8 @@ public class VintageHorizonsConfig
         FarCloudsRainTuftGain = look.RainTuftGain;
         FarCloudsRainTuftFallSpeed = look.RainTuftFallSpeed;
         FarCloudsRainTuftBend = look.RainTuftBend;
+        FarCloudsRainEddySpeed = look.RainEddySpeed;
+        FarCloudsRainShaftWeave = look.RainShaftWeave;
         FarCloudsRainClouds = look.RainClouds;
         FarCloudsStormCoverage = look.StormCoverage;
         FarCloudsStormThickness = look.StormThickness;
@@ -4838,6 +4843,8 @@ public partial class VintageHorizonsModSystem : ModSystem
         renderer.OrderedRainTuftGain = look.RainTuftGain;
         renderer.OrderedRainTuftFallSpeed = look.RainTuftFallSpeed;
         renderer.OrderedRainTuftBend = look.RainTuftBend;
+        renderer.OrderedRainEddySpeed = look.RainEddySpeed;
+        renderer.OrderedRainShaftWeave = look.RainShaftWeave;
         renderer.TerrainShadowStrength = look.TerrainShadowsInForce;
         renderer.SmallShadowShare = look.SmallShadows;
         renderer.ShadowFaceContrast = look.ShadowContrast;
@@ -4867,8 +4874,8 @@ public partial class VintageHorizonsModSystem : ModSystem
         look.SunDiscSoftnessDeg <= 0f ? "off" : look.SunDiscSoftnessDeg.ToString("0.0#", System.Globalization.CultureInfo.InvariantCulture) + "°");
 
     static string RainTuftLookText(CloudLook look) => string.Format(System.Globalization.CultureInfo.InvariantCulture,
-        "rain tufts {0:0.00}, tuft fall {1:0} b/s, tuft bend {2:0.00}",
-        look.RainTuftGain, look.RainTuftFallSpeed, look.RainTuftBend);
+        "rain tufts {0:0.00}, tuft fall {1:0} b/s, tuft bend {2:0.00}, eddy speed {3:0.00}, shaft weave {4:0.00}",
+        look.RainTuftGain, look.RainTuftFallSpeed, look.RainTuftBend, look.RainEddySpeed, look.RainShaftWeave);
 
     static string CloudLookText(CloudLook look) => string.Format(System.Globalization.CultureInfo.InvariantCulture,
         "rain tone {0:0.00}, rain density {1:0.00}, {11}, "
@@ -5844,8 +5851,10 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | rain on|off | volume on|off | groupskip auto|on|off (session only) | columns on|off (session diagnostic) | climate on|off | fill on|local|off "
                 + "(where the game has no weather: on follows the land's climate, local copies yours) | here (the rain where "
                 + "you stand, the game's against the far weather's; logged). Saved. The look, also on Developer &gt; Clouds: "
-                + "raintone 0-1.5 | raindensity 0-4 | tufts 0-1 (0 restores static rain) "
-                + "| tuftspeed 0-64 (whole blocks/s) | tuftbend 0-2 (bend multiplier) | rainclouds 0-1 (storm cloud strength) "
+                + "raintone 0-1.5 | raindensity 0-4 | tufts 0-1 (falling detail) "
+                + "| tuftspeed 0-128 (whole blocks/s) | tuftbend 0-2 (bend multiplier) "
+                + "| eddies 0-3 (eddy speed multiplier) | shaftweave 0-2 (0 keeps broad shafts static) "
+                + "| rainclouds 0-1 (storm cloud strength) "
                 + "| stormcoverage 0-1 | stormthickness 0-1 | stormdarkening 0-1 | haze 0-1 (distance haze at the horizon; 0 off) "
                 + "| hazedistance 0.5-16 (kilometres past vanilla to two thirds of it) | wetground 0-1 (rain darkens "
                 + "distant ground under it; 0 off) | snowground 0-1 (snow lightens it) | hailground 0-1 (hail lightens "
@@ -5865,7 +5874,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 if (value == "" || (!FarClouds.Installed && value != "climate" && value != "haze" && value != "hazedistance"))
                     return TextCommandResult.Success("[Landscapes] " + CloudsStatus());
 
-                if (value is "raintone" or "raindensity" or "tufts" or "tuftspeed" or "tuftbend" or "rainclouds"
+                if (value is "raintone" or "raindensity" or "tufts" or "tuftspeed" or "tuftbend" or "eddies" or "shaftweave" or "rainclouds"
                     or "stormcoverage" or "stormthickness" or "stormdarkening"
                     or "haze" or "hazedistance" or "wetground" or "snowground" or "hailground")
                 {
@@ -5881,6 +5890,8 @@ public partial class VintageHorizonsModSystem : ModSystem
                         "tufts" => look with { RainTuftGain = dial },
                         "tuftspeed" => look with { RainTuftFallSpeed = dial },
                         "tuftbend" => look with { RainTuftBend = dial },
+                        "eddies" => look with { RainEddySpeed = dial },
+                        "shaftweave" => look with { RainShaftWeave = dial },
                         "rainclouds" => look with { RainClouds = dial },
                         "stormcoverage" => look with { StormCoverage = dial },
                         "stormthickness" => look with { StormThickness = dial },

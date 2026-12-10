@@ -94,6 +94,7 @@ uniform float fallSeconds; // Wrapped at 4096 seconds.
 uniform vec2 windSlant; // Horizontal blocks per block of fall.
 uniform vec4 rainTuft; // Fall offset, two eddy phases, and density gain.
 uniform vec2 rainTuftBend; // Lateral and vertical bend, in blocks.
+uniform vec4 rainWeave; // Two weave phases, amplitude in blocks, unused.
 uniform float rainTone;
 uniform float precipitationDensity;
 uniform int hasWeather;
@@ -272,6 +273,7 @@ void marchFallSpan(inout vec4 result, float from, float to, vec3 ray,
 
             vec3 typeW = w.rgb / wetCover;
             vec3 slantedWorld = vec3(slantedXZ.x + cameraNoiseXZ.x, worldY, slantedXZ.y + cameraNoiseXZ.y);
+            vec3 sw = slantedWorld;
             bool onEdge = wetCover < 0.999;
 
             float lod = clamp(log2(max(1.0, distance * 0.0020)), 0.0, 3.5);
@@ -280,7 +282,15 @@ void marchFallSpan(inout vec4 result, float from, float to, vec3 ray,
 
             if (onEdge || typeW.x > 0.0)
             {
-                n = textureLod(rainFoldNoise, slantedWorld * (1.0 / 512.0), lod);
+                if (rainWeave.z > 0.0 && typeW.x > 0.0 && wetCover > 0.95 && below > 24.0)
+                {
+                    const float TwoPi = 6.2831853;
+                    float ww = rainWeave.z * smoothstep(0.95, 1.0, wetCover) * smoothstep(24.0, 48.0, below);
+                    float pA = TwoPi * (sw.x * (1.0 / 1024.0) + sw.z * (1.0 / 2048.0) + worldY * (1.0 / 768.0) + rainWeave.x);
+                    float pB = TwoPi * (sw.z * (1.0 / 1024.0) - sw.x * (1.0 / 2048.0) + worldY * (1.0 / 768.0) + rainWeave.y);
+                    sw.xz += ww * vec2(sin(pA), sin(pB));
+                }
+                n = textureLod(rainFoldNoise, sw * (1.0 / 512.0), lod);
                 if (onEdge)
                 {
                     // Deep inside a storm (wetCover == 1), edgeMask stays 1. Across the 50-block edge
@@ -319,13 +329,13 @@ void marchFallSpan(inout vec4 result, float from, float to, vec3 ray,
                     {
                         // The static noise seeds two slower downward eddies around the falling tufts.
                         const float TwoPi = 6.2831853;
-                        float ex = sin(TwoPi * (slantedWorld.x * (1.0 / 512.0) + worldY * (1.0 / 256.0) + rainTuft.y) + n.r * TwoPi);
-                        float ez = sin(TwoPi * (slantedWorld.z * (1.0 / 512.0) + worldY * (1.0 / 256.0) + rainTuft.z) + n.a * TwoPi);
+                        float ex = sin(TwoPi * (sw.x * (1.0 / 512.0) + worldY * (1.0 / 256.0) + rainTuft.y) + n.r * TwoPi);
+                        float ez = sin(TwoPi * (sw.z * (1.0 / 512.0) + worldY * (1.0 / 256.0) + rainTuft.z) + n.a * TwoPi);
                         float ev = 0.5 * (ex + ez);
                         vec3 tuftWorld = vec3(
-                            slantedWorld.x + ex * rainTuftBend.x,
+                            sw.x + ex * rainTuftBend.x,
                             worldY + rainTuft.x + ev * rainTuftBend.y,
-                            slantedWorld.z + ez * rainTuftBend.x);
+                            sw.z + ez * rainTuftBend.x);
                         float fb = textureLod(rainFoldNoise,
                             tuftWorld * vec3(1.0 / 2048.0, 1.0 / 512.0, 1.0 / 2048.0),
                             max(0.0, lod - 2.0)).b;

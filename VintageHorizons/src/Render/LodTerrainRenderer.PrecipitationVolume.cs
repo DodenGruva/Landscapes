@@ -16,9 +16,9 @@ public partial class LodTerrainRenderer
     const string OrderedWeatherHookId = FarClouds.HarmonyId + ".orderedweather";
     const double OrderedWeatherClockPeriod = 4096.0;
     internal const float RainSlantSmoothSeconds = 4.0f;
-    internal const double RainTuftEddyCycles1 = 48.0;
-    internal const double RainTuftEddyCycles2 = 64.0;
     internal const float DefaultRainTuftLateralBend = 28.0f, DefaultRainTuftVerticalBend = 24.0f;
+    internal const float MaxRainTuftVerticalBend = 36.7f;
+    internal const float DefaultRainShaftWeaveBlocks = 40.0f;
     static LodTerrainRenderer? orderedWeatherOwner;
     static Harmony? orderedWeatherHarmony;
     static MethodInfo? orderedWeatherTarget;
@@ -40,6 +40,7 @@ public partial class LodTerrainRenderer
     bool precipitationReportedPendingError;
     int verifiedWeatherFramebuffer;
     double orderedWeatherClock;
+    double rainTuftFallOffset, rainEddyPhase1, rainEddyPhase2, rainWeavePhaseA, rainWeavePhaseB;
     long nextOrderedWindSample;
     bool orderedWindInitialized;
     (float X, float Z) orderedWindTarget;
@@ -62,6 +63,8 @@ public partial class LodTerrainRenderer
     internal float OrderedRainTuftGain { get; set; } = CloudLook.Default.RainTuftGain;
     internal float OrderedRainTuftFallSpeed { get; set; } = CloudLook.Default.RainTuftFallSpeed;
     internal float OrderedRainTuftBend { get; set; } = CloudLook.Default.RainTuftBend;
+    internal float OrderedRainEddySpeed { get; set; } = CloudLook.Default.RainEddySpeed;
+    internal float OrderedRainShaftWeave { get; set; } = CloudLook.Default.RainShaftWeave;
 
     // Horizontal drift in blocks per vertical block of fall. Keeps a subtle ~8 deg base lean
     // in prevailing cloud-drift (+X) when calm so distant rain never looks ruler-vertical,
@@ -95,15 +98,43 @@ public partial class LodTerrainRenderer
                 (float)(prevZ + (targetZ - (double)prevZ) * alpha));
     }
 
-    internal static (float FallOffset, float EddyPhase1, float EddyPhase2, float Gain) ComputeRainTuftParams(
-        double clockSeconds, float fallSpeed = CloudLook.DefaultRainTuftFallSpeed, float gain = CloudLook.DefaultRainTuftGain) => (
-            (float)((clockSeconds * fallSpeed) % 512.0),
-            (float)((clockSeconds * RainTuftEddyCycles1 / OrderedWeatherClockPeriod) % 1.0),
-            (float)((clockSeconds * RainTuftEddyCycles2 / OrderedWeatherClockPeriod) % 1.0),
-            Math.Max(0f, gain));
+    internal static (double EddyRate1, double EddyRate2, double WeaveRateA, double WeaveRateB)
+        ComputeRainAnimationRates(float fallSpeed, float eddySpeed)
+    {
+        double m = Math.Max(0.0, eddySpeed) * Math.Sqrt(Math.Max(fallSpeed, 8.0) / 32.0);
+        return (m / 19.0, m / 14.2, m / 40.0, m / 52.0);
+    }
 
-    internal static (float Lateral, float Vertical) ComputeRainTuftBend(float bendScale) =>
-        (DefaultRainTuftLateralBend * bendScale, DefaultRainTuftVerticalBend * bendScale);
+    // Integrate only the elapsed time at the current settings to preserve phase when a dial changes.
+    internal static (double FallOffset, double EddyPhase1, double EddyPhase2, double WeavePhaseA, double WeavePhaseB)
+        StepRainAnimation(
+            (double FallOffset, double EddyPhase1, double EddyPhase2, double WeavePhaseA, double WeavePhaseB) previous,
+            double dt, float fallSpeed, float eddySpeed)
+    {
+        if (dt <= 0.0) return previous;
+        var (eddyRate1, eddyRate2, weaveRateA, weaveRateB) = ComputeRainAnimationRates(fallSpeed, eddySpeed);
+        return ((previous.FallOffset + fallSpeed * dt) % 512.0,
+            (previous.EddyPhase1 + eddyRate1 * dt) % 1.0,
+            (previous.EddyPhase2 + eddyRate2 * dt) % 1.0,
+            (previous.WeavePhaseA + weaveRateA * dt) % 1.0,
+            (previous.WeavePhaseB + weaveRateB * dt) % 1.0);
+    }
+
+    internal static (float Lateral, float Vertical) ComputeRainTuftBend(float bendScale,
+        float fallSpeed = CloudLook.DefaultRainTuftFallSpeed, float eddySpeed = CloudLook.DefaultRainEddySpeed)
+    {
+        float lateral = DefaultRainTuftLateralBend * bendScale;
+        if (fallSpeed <= 0f) return (lateral, 0f);
+
+        float vertical = MathF.Min(DefaultRainTuftVerticalBend * bendScale, MaxRainTuftVerticalBend);
+        var (eddyRate1, eddyRate2, _, _) = ComputeRainAnimationRates(fallSpeed, eddySpeed);
+        double eddyRate = eddyRate1 + eddyRate2;
+        if (eddyRate > 0.0)
+            vertical = MathF.Min(vertical, (float)(0.6 * fallSpeed / (Math.PI * eddyRate)));
+        return (lateral, vertical);
+    }
+
+    internal static float ComputeRainWeaveAmplitude(float shaftWeave) => DefaultRainShaftWeaveBlocks * shaftWeave;
 
     internal static MethodInfo? ResolveOrderedWeatherTarget()
     {
@@ -268,7 +299,12 @@ public partial class LodTerrainRenderer
 
             bool advanceWeather = !capi.IsGamePaused && dt > 0f;
             if (advanceWeather)
+            {
                 orderedWeatherClock = (orderedWeatherClock + dt) % OrderedWeatherClockPeriod;
+                (rainTuftFallOffset, rainEddyPhase1, rainEddyPhase2, rainWeavePhaseA, rainWeavePhaseB) =
+                    StepRainAnimation((rainTuftFallOffset, rainEddyPhase1, rainEddyPhase2, rainWeavePhaseA, rainWeavePhaseB),
+                        dt, OrderedRainTuftFallSpeed, OrderedRainEddySpeed);
+            }
 
             if (field == null) orderedWindInitialized = false;
             else
@@ -470,11 +506,13 @@ public partial class LodTerrainRenderer
                 shader.Uniform("rainOrigin", rainOriginXZ);
                 shader.Uniform("rainTileBlocks", (float)FarRainTable.TileBlocks);
                 shader.Uniform("fallSeconds", (float)orderedWeatherClock);
-                var (fallOffset, eddyPhase1, eddyPhase2, tuftGain) = ComputeRainTuftParams(
-                    orderedWeatherClock, OrderedRainTuftFallSpeed, OrderedRainTuftGain);
-                var (lateralBend, verticalBend) = ComputeRainTuftBend(OrderedRainTuftBend);
-                shader.Uniform("rainTuft", fallOffset, eddyPhase1, eddyPhase2, tuftGain);
+                var (lateralBend, verticalBend) = ComputeRainTuftBend(
+                    OrderedRainTuftBend, OrderedRainTuftFallSpeed, OrderedRainEddySpeed);
+                shader.Uniform("rainTuft", (float)rainTuftFallOffset, (float)rainEddyPhase1, (float)rainEddyPhase2,
+                    OrderedRainTuftGain);
                 shader.Uniform("rainTuftBend", lateralBend, verticalBend);
+                shader.Uniform("rainWeave", (float)rainWeavePhaseA, (float)rainWeavePhaseB,
+                    ComputeRainWeaveAmplitude(OrderedRainShaftWeave), 0f);
                 shader.Uniform("windSlant", orderedWind);
                 shader.Uniform("rainTone", OrderedRainTone);
                 shader.Uniform("precipitationDensity", OrderedPrecipitationDensity);

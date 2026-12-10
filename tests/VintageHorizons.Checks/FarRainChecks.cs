@@ -275,66 +275,107 @@ public static class FarRainChecks
 
     static void RainTuftParameters(Check c)
     {
-        const double wrap = 4096.0;
-        double fall = CloudLook.Default.RainTuftFallSpeed;
-        double eddy1 = LodTerrainRenderer.RainTuftEddyCycles1;
-        double eddy2 = LodTerrainRenderer.RainTuftEddyCycles2;
-        c.Eq(48.0, eddy1, "the first eddy completes 48 cycles per weather clock wrap");
-        c.Eq(64.0, eddy2, "the second eddy completes 64 cycles per weather clock wrap");
-        c.True(eddy1 % 1.0 == 0 && eddy2 % 1.0 == 0, "both eddies wrap on whole cycles");
-        var defaultBend = LodTerrainRenderer.ComputeRainTuftBend(CloudLook.Default.RainTuftBend);
-        c.Eq((28f, 24f), defaultBend, "tufts default to a 28-block lateral and 24-block vertical bend");
+        c.Eq((1.0 / 19, 1.0 / 14.2, 1.0 / 40, 1.0 / 52),
+            LodTerrainRenderer.ComputeRainAnimationRates(32f, 1f), "default eddy and weave cycle rates");
+        c.Eq((42f, 36f), LodTerrainRenderer.ComputeRainTuftBend(1.5f), "approved tuft bend at 150%");
         c.Eq((0f, 0f), LodTerrainRenderer.ComputeRainTuftBend(0f), "zero bend disables both axes");
-        c.Eq((56f, 48f), LodTerrainRenderer.ComputeRainTuftBend(2f), "maximum bend doubles both axes");
-        c.True(defaultBend.Vertical * Math.Tau * (eddy1 + eddy2) / (2.0 * wrap) < 0.5 * fall,
-            "at default speed and bend, the vertical eddy cannot reverse the fall");
+        c.Eq((56f, 36.7f), LodTerrainRenderer.ComputeRainTuftBend(2f), "vertical bend saturates before folding");
+        c.Eq((42f, 0f), LodTerrainRenderer.ComputeRainTuftBend(1.5f, 0f), "zero fall keeps only lateral bend");
+        c.Eq((0f, 40f, 80f), (LodTerrainRenderer.ComputeRainWeaveAmplitude(0f),
+            LodTerrainRenderer.ComputeRainWeaveAmplitude(1f), LodTerrainRenderer.ComputeRainWeaveAmplitude(2f)),
+            "weave amplitude is 40 blocks per unit of the dial");
 
-        c.Eq((0f, 0f, 0f, 0.65f), LodTerrainRenderer.ComputeRainTuftParams(0), "tuft phases start at zero");
-        c.Eq(LodTerrainRenderer.ComputeRainTuftParams(0), LodTerrainRenderer.ComputeRainTuftParams(wrap),
-            "every tuft parameter exactly matches across the clock wrap");
-        c.Eq((16f, 48f / 4096f, 64f / 4096f, 0.65f), LodTerrainRenderer.ComputeRainTuftParams(1),
-            "tuft offset and slow eddies advance by the requested rates");
-        c.Eq((16f, 48f / 4096f, 64f / 4096f, 0f), LodTerrainRenderer.ComputeRainTuftParams(1, gain: 0f),
-            "the baseline override disables the tuft contribution without affecting its phases");
-        c.Eq((32f, 48f / 4096f, 64f / 4096f, 0.25f), LodTerrainRenderer.ComputeRainTuftParams(1, 32f, 0.25f),
-            "speed changes fall offset independently of the two eddies and gain");
-        c.Eq(0f, LodTerrainRenderer.ComputeRainTuftParams(1, gain: -1f).Gain,
-            "a negative gain also sends zero to the shader");
+        foreach (float fall in new[] { 0f, 1f, 8f, 32f, 128f })
+        foreach (float eddy in new[] { 0f, 1f, 3f })
+        foreach (float bend in new[] { 0f, 1.5f, 2f })
+        {
+            var (r1, r2, _, _) = LodTerrainRenderer.ComputeRainAnimationRates(fall, eddy);
+            float vertical = LodTerrainRenderer.ComputeRainTuftBend(bend, fall, eddy).Vertical;
+            c.True(vertical * Math.PI * (r1 + r2) <= 0.6 * fall + 1e-4 && (fall != 0f || vertical == 0f),
+                $"tufts cannot rise at fall {fall}, eddy {eddy}, bend {bend}");
+        }
 
-        for (int speed = 0; speed <= 64; speed++)
-            c.Eq(LodTerrainRenderer.ComputeRainTuftParams(0, speed), LodTerrainRenderer.ComputeRainTuftParams(wrap, speed),
-                $"rain tufts wrap on a whole texture period at {speed} blocks per second");
+        var first = LodTerrainRenderer.StepRainAnimation(default, 1.0, 32f, 1f);
+        c.Eq((32.0, 1.0 / 19, 1.0 / 14.2, 1.0 / 40, 1.0 / 52), first, "one second advances all five accumulators");
+        c.Eq(first, LodTerrainRenderer.StepRainAnimation(first, 0.0, 128f, 3f),
+            "live speed changes leave paused phases unchanged");
+        var zeroFall = LodTerrainRenderer.StepRainAnimation(first, 1.0, 0f, 1f);
+        c.True(zeroFall.FallOffset == first.FallOffset && zeroFall.EddyPhase1 > first.EddyPhase1
+            && zeroFall.WeavePhaseA > first.WeavePhaseA, "eddies and weaving continue at zero fall");
+        var zeroEddy = LodTerrainRenderer.StepRainAnimation(first, 1.0, 32f, 0f);
+        c.Eq((64.0, first.EddyPhase1, first.EddyPhase2, first.WeavePhaseA, first.WeavePhaseB), zeroEddy,
+            "zero eddy speed freezes eddies and weave while rain falls");
+
+        // Start near each wrap and vary both speeds repeatedly. Measure forward deltas across wraps.
+        var previous = (FallOffset: 511.9, EddyPhase1: 0.999, EddyPhase2: 0.999, WeavePhaseA: 0.999, WeavePhaseB: 0.999);
+        const double dt = 0.1;
+        static bool Advanced(double before, double after, double period, double expected) =>
+            after >= 0.0 && after < period && Math.Abs((after - before + period) % period - expected) < 1e-10;
+        for (int frame = 0; frame < 200; frame++)
+        {
+            float fall = frame % 2 == 0 ? 128f : 8f;
+            float eddy = frame % 2 == 0 ? 3f : 1f;
+            var (r1, r2, rA, rB) = LodTerrainRenderer.ComputeRainAnimationRates(fall, eddy);
+            var next = LodTerrainRenderer.StepRainAnimation(previous, dt, fall, eddy);
+            c.True(Advanced(previous.FallOffset, next.FallOffset, 512.0, fall * dt)
+                && Advanced(previous.EddyPhase1, next.EddyPhase1, 1.0, r1 * dt)
+                && Advanced(previous.EddyPhase2, next.EddyPhase2, 1.0, r2 * dt)
+                && Advanced(previous.WeavePhaseA, next.WeavePhaseA, 1.0, rA * dt)
+                && Advanced(previous.WeavePhaseB, next.WeavePhaseB, 1.0, rB * dt),
+                $"frame {frame} advances only by the current rates and keeps all phases wrapped");
+            previous = next;
+        }
     }
 
     static void RainTuftSettings(Check c)
     {
-        static (float Gain, float Speed, float Bend) Tufts(CloudLook look) =>
-            (look.RainTuftGain, look.RainTuftFallSpeed, look.RainTuftBend);
+        static (float Gain, float Speed, float Bend, float Eddy, float Weave) Animation(CloudLook look) =>
+            (look.RainTuftGain, look.RainTuftFallSpeed, look.RainTuftBend, look.RainEddySpeed, look.RainShaftWeave);
 
-        var defaults = Tufts(CloudLook.Default);
-        c.Eq((0.65f, 16f, 1f), defaults, "rain tuft dials default to 65%, 16 blocks/s, and 100% bend");
+        var defaults = Animation(CloudLook.Default);
+        c.Eq((0.65f, 32f, 1.5f, 1f, 1f), defaults, "default rain animation dials");
         var legacy = Newtonsoft.Json.JsonConvert.DeserializeObject<VintageHorizonsConfig>("{\"FarCloudsRainTone\":0.5}")!;
-        c.Eq(defaults, Tufts(legacy.ToCloudLook()), "a saved config without tuft dials uses the defaults");
+        c.Eq(defaults, Animation(legacy.ToCloudLook()), "a saved config without animation dials uses the defaults");
         c.Eq(0.5f, legacy.ToCloudLook().RainTone, "the legacy config retains its saved rain tone");
+        var dev62 = Newtonsoft.Json.JsonConvert.DeserializeObject<VintageHorizonsConfig>(
+            "{\"FarCloudsRainTuftGain\":0.5,\"FarCloudsRainTuftFallSpeed\":64,\"FarCloudsRainTuftBend\":1.25}")!;
+        c.Eq((0.5f, 64f, 1.25f, 1f, 1f), Animation(dev62.ToCloudLook()),
+            "dev.62 retains its saved tuft dials and defaults the two new dials");
 
-        CloudLook lower = CloudLook.Default with { RainTuftGain = -1f, RainTuftFallSpeed = -2f, RainTuftBend = -3f };
-        CloudLook upper = CloudLook.Default with { RainTuftGain = 2f, RainTuftFallSpeed = 65f, RainTuftBend = 3f };
-        CloudLook invalid = CloudLook.Default with { RainTuftGain = float.NaN, RainTuftFallSpeed = float.PositiveInfinity, RainTuftBend = float.NaN };
-        c.Eq((0f, 0f, 0f), Tufts(lower.Normalize()), "the tuft dials clamp to zero");
-        c.Eq((1f, 64f, 2f), Tufts(upper.Normalize()), "the tuft dials clamp to full gain, 64 blocks/s, and double bend");
-        c.Eq(defaults, Tufts(invalid.Normalize()), "non-finite values restore the tuft defaults");
+        CloudLook lower = CloudLook.Default with
+            { RainTuftGain = -1f, RainTuftFallSpeed = -2f, RainTuftBend = -3f, RainEddySpeed = -1f, RainShaftWeave = -1f };
+        CloudLook upper = CloudLook.Default with
+            { RainTuftGain = 2f, RainTuftFallSpeed = 129f, RainTuftBend = 3f, RainEddySpeed = 4f, RainShaftWeave = 3f };
+        CloudLook invalid = CloudLook.Default with
+        {
+            RainTuftGain = float.NaN, RainTuftFallSpeed = float.NaN, RainTuftBend = float.NaN,
+            RainEddySpeed = float.NaN, RainShaftWeave = float.NaN
+        };
+        var zeros = (0f, 0f, 0f, 0f, 0f);
+        c.Eq(zeros, Animation(lower.Normalize()), "all five animation dials clamp to zero");
+        c.Eq((1f, 128f, 2f, 3f, 2f), Animation(upper.Normalize()), "all five animation dials clamp to their maxima");
+        c.Eq(defaults, Animation(invalid.Normalize()), "non-finite values restore the animation defaults");
 
-        CloudLook custom = legacy.ToCloudLook() with { RainTuftGain = 0f, RainTuftFallSpeed = 23.6f, RainTuftBend = 1.75f, HazeStrength = 0.3f };
+        CloudLook custom = legacy.ToCloudLook() with
+        {
+            RainTuftGain = 0f, RainTuftFallSpeed = 23.6f, RainTuftBend = 1.75f,
+            RainEddySpeed = 2.25f, RainShaftWeave = 1.25f, HazeStrength = 0.3f
+        };
         CloudLook normalized = custom.Normalize();
-        c.Eq((0f, 24f, 1.75f), Tufts(normalized), "normalize rounds fractional fall speed to whole blocks per second");
-        c.Eq(defaults, Tufts(custom.WithCloudDefaults()), "Developer > Clouds resets all three tuft dials");
+        c.Eq((0f, 24f, 1.75f, 2.25f, 1.25f), Animation(normalized), "normalize rounds fall speed to whole blocks per second");
+        c.Eq(defaults, Animation(custom.WithCloudDefaults()), "Developer > Clouds resets all five animation dials");
         c.Eq(0.3f, custom.WithCloudDefaults().HazeStrength, "resetting Clouds preserves the user's haze dial");
 
         legacy.ApplyCloudLook(custom);
         c.Eq(24f, legacy.FarCloudsRainTuftFallSpeed, "the rounded fall speed is stored in the config");
         string json = Newtonsoft.Json.JsonConvert.SerializeObject(legacy);
         var reloaded = Newtonsoft.Json.JsonConvert.DeserializeObject<VintageHorizonsConfig>(json)!;
-        c.Eq(normalized, reloaded.ToCloudLook(), "the saved CloudLook round-trips with gain zero and custom speed and bend");
+        c.Eq(normalized, reloaded.ToCloudLook(), "the saved CloudLook round-trips custom animation values");
+        legacy.ApplyCloudLook(custom with
+            { RainTuftGain = 0f, RainTuftFallSpeed = 0f, RainTuftBend = 0f, RainEddySpeed = 0f, RainShaftWeave = 0f });
+        json = Newtonsoft.Json.JsonConvert.SerializeObject(legacy);
+        reloaded = Newtonsoft.Json.JsonConvert.DeserializeObject<VintageHorizonsConfig>(json)!;
+        c.Eq(zeros, Animation(reloaded.ToCloudLook()), "explicit zeroes survive saving and reloading");
     }
 
     static void OrderedRainWiring(Check c)
@@ -365,16 +406,16 @@ public static class FarRainChecks
         int submit = update.IndexOf("DrawOrderedWeather(shader,", StringComparison.Ordinal);
         c.True(sample >= 0 && smooth > sample && submit > smooth,
             "wind sampling and smoothing finish before ordered weather submits its bounds and trace");
-        c.True(Regex.IsMatch(update, @"bool advanceWeather = !capi\.IsGamePaused && dt > 0f;\s*if \(advanceWeather\)\s*orderedWeatherClock =")
+        c.True(Regex.IsMatch(update, @"bool advanceWeather = !capi\.IsGamePaused && dt > 0f;\s*if \(advanceWeather\)\s*\{\s*orderedWeatherClock = [^;]+;\s*\([^;]+ =\s*StepRainAnimation\(")
             && update.Contains("if (!orderedWindInitialized || (advanceWeather && now >= nextOrderedWindSample))", StringComparison.Ordinal)
             && Regex.IsMatch(update, @"orderedWindTarget = ComputeRainSlant\(skyWind\.X, skyWind\.Z\);\s*nextOrderedWindSample = now \+ 250;")
             && Regex.IsMatch(update, @"if \(!orderedWindInitialized\)\s*\{\s*\(orderedWind\.X, orderedWind\.Y\) = orderedWindTarget;\s*orderedWindInitialized = true;\s*\}\s*else if \(advanceWeather\)\s*\(orderedWind\.X, orderedWind\.Y\) = StepRainSlant"),
             "a first rain frame snaps to sampled sky wind even paused; only active frames advance, resample or smooth thereafter");
-        c.True(Regex.IsMatch(draw, @"ComputeRainTuftParams\(\s*orderedWeatherClock, OrderedRainTuftFallSpeed, OrderedRainTuftGain\)")
-            && draw.Contains("ComputeRainTuftBend(OrderedRainTuftBend)", StringComparison.Ordinal)
-            && draw.Contains("shader.Uniform(\"rainTuft\", fallOffset, eddyPhase1, eddyPhase2, tuftGain);", StringComparison.Ordinal)
-            && draw.Contains("shader.Uniform(\"rainTuftBend\", lateralBend, verticalBend);", StringComparison.Ordinal),
-            "the shared ordered weather draw binds all three tuft settings for both tracing paths");
+        c.True(Regex.IsMatch(draw, @"ComputeRainTuftBend\(\s*OrderedRainTuftBend, OrderedRainTuftFallSpeed, OrderedRainEddySpeed\)")
+            && Regex.IsMatch(draw, "shader.Uniform\\(\"rainTuft\", \\(float\\)rainTuftFallOffset, \\(float\\)rainEddyPhase1, \\(float\\)rainEddyPhase2,\\s*OrderedRainTuftGain\\);")
+            && draw.Contains("shader.Uniform(\"rainTuftBend\", lateralBend, verticalBend);", StringComparison.Ordinal)
+            && Regex.IsMatch(draw, "shader.Uniform\\(\"rainWeave\", \\(float\\)rainWeavePhaseA, \\(float\\)rainWeavePhaseB,\\s*ComputeRainWeaveAmplitude\\(OrderedRainShaftWeave\\), 0f\\);"),
+            "the shared ordered weather draw binds the accumulated phases, tuft controls and weave strength");
     }
 
     static void ShaderWiring(Check c)
@@ -549,8 +590,8 @@ public static class FarRainChecks
                 "lodweatherresolve" => ["sceneDepth", "liquidDepth", "weatherBounds", "halfNear", "halfMiddle",
                     "halfFar", "halfDepth", "invProjection", "invView", "cameraY", "cloudTileBlocks", "cloudLevel",
                     "precipitationPlayerOffset"],
-                "lodprecipitationvolume" => ["weatherGroups", "weatherBounds", "rainTuft", "rainTuftBend"],
-                "lodprecipitationdirect" => ["weatherBounds", "rainTuft", "rainTuftBend"],
+                "lodprecipitationvolume" => ["weatherGroups", "weatherBounds", "rainTuft", "rainTuftBend", "rainWeave"],
+                "lodprecipitationdirect" => ["weatherBounds", "rainTuft", "rainTuftBend", "rainWeave"],
                 "lodprecipitationclouds" => ["weatherGroups", "weatherBounds"],
                 _ => ["weatherBounds"],
             };
@@ -563,8 +604,22 @@ public static class FarRainChecks
         c.True(Regex.IsMatch(precipBody, @"\buniform\s+vec4\s+rainTuft\s*;"),
             "the falling rain shader receives the tuft offset, two eddy phases and gain");
         c.True(Regex.IsMatch(precipBody, @"\buniform\s+vec2\s+rainTuftBend\s*;")
-            && Regex.IsMatch(precipBody, @"vec3 tuftWorld = vec3\(\s*slantedWorld\.x \+ ex \* rainTuftBend\.x,\s*worldY \+ rainTuft\.x \+ ev \* rainTuftBend\.y,\s*slantedWorld\.z \+ ez \* rainTuftBend\.x\s*\);"),
-            "the tuft lookup uses the bound lateral bend in XZ and vertical bend in Y");
+            && Regex.IsMatch(precipBody, @"vec3 tuftWorld = vec3\(\s*sw\.x \+ ex \* rainTuftBend\.x,\s*worldY \+ rainTuft\.x \+ ev \* rainTuftBend\.y,\s*sw\.z \+ ez \* rainTuftBend\.x\s*\);"),
+            "the tuft lookup applies the lateral bend to woven XZ and vertical bend in Y");
+        c.True(precipBody.Contains("uniform vec4 rainWeave;", StringComparison.Ordinal)
+            && precipBody.Contains("if (rainWeave.z > 0.0 && typeW.x > 0.0 && wetCover > 0.95 && below > 24.0)", StringComparison.Ordinal)
+            && precipBody.Contains("smoothstep(0.95, 1.0, wetCover) * smoothstep(24.0, 48.0, below)", StringComparison.Ordinal),
+            "weaving starts deep inside the wet footprint and below the cloud-base fade");
+        c.True(precipBody.Contains("n = textureLod(rainFoldNoise, sw * (1.0 / 512.0), lod);", StringComparison.Ordinal)
+            && precipBody.Contains("float ex = sin(TwoPi * (sw.x", StringComparison.Ordinal)
+            && precipBody.Contains("float ez = sin(TwoPi * (sw.z", StringComparison.Ordinal),
+            "the broad noise and both eddy phases use the same woven position");
+        c.True(Regex.IsMatch(precipBody, @"vec2 uv = \(slantedXZ - rainOrigin\) \* invRainSpan;\s*vec4 w = textureLod\(rainTable, uv, 0\.0\);")
+            && precipBody.Contains("floor((point.xz - cloudOrigin) / cloudTileBlocks)", StringComparison.Ordinal)
+            && precipBody.Contains("vec2 fromPlayer = point.xz - precipitationPlayerOffset;", StringComparison.Ordinal),
+            "the weather table, cloud attachment and local precipitation handoff ignore shaft weave");
+        c.Eq(4, Regex.Matches(precipBody, @"textureLod\(rainFoldNoise,").Count,
+            "shaft weave leaves the four rain noise lookups unchanged");
         c.True(Regex.IsMatch(precipBody, @"float e = 0\.0048 \* mix\(0\.12, 1\.0, n\.g\) \* typeW\.x;\s*if \(rainTuft\.w > 0\.0\)"),
             "zero tuft gain skips modulation and retains the static rain extinction calculation");
         c.True(precipBody.Contains("void marchFallGroups(", StringComparison.Ordinal),

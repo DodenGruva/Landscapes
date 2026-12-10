@@ -19,10 +19,12 @@ FARSEER_GROUND_UNIT = 9
 WEATHER_TEXTURE_UNITS = dict(farseerGround=FARSEER_GROUND_UNIT, weatherGroups=10, weatherBounds=11)
 RAIN_FOLD_UNIT = 12
 LOCAL_PRECIPITATION_RADIUS = 104.
-RAIN_TUFT_FALL_SPEED = 16.
-RAIN_TUFT_EDDY_CYCLES = (48., 64.)
+RAIN_TUFT_FALL_SPEED = 32.
+RAIN_TUFT_EDDY_PERIODS = (19., 14.2)
 RAIN_TUFT_GAIN = 0.65
-RAIN_TUFT_BEND = (28., 24.)
+RAIN_TUFT_BEND = (42., 36.)
+RAIN_WEAVE_PERIODS = (40., 52.)
+RAIN_WEAVE_AMPLITUDE = 40.
 WEATHER_CLOCK_PERIOD = 4096.
 
 # Common camera-rain fixture for the three lighting paths. C# checks the producer, these GPU
@@ -424,11 +426,15 @@ class VolumeScene:
     def render(self, gl, program, *, camera=None, direction=1., pitch=0., roll=0., clock=0., wind=(0.12, 0.07),
                terrain=2200., water=6000., width=161, height=91, outputs=1, has_weather=True,
                trace_mode=0, half=None, reach=6000., ground=None, bounds=None,
-               player_offset=(0., 0.), tuft_gain=RAIN_TUFT_GAIN, tuft_bend=RAIN_TUFT_BEND, output_format=None):
+               player_offset=(0., 0.), tuft_gain=RAIN_TUFT_GAIN, tuft_bend=RAIN_TUFT_BEND,
+               weave_amp=RAIN_WEAVE_AMPLITUDE, weave_phases=None, output_format=None):
         camera = camera or self.camera
+        # Closed forms of the CPU accumulators for a fixed set of rates and a zero initial phase.
         rain_tuft = (clock * RAIN_TUFT_FALL_SPEED % 512.,
-                     *(clock * cycles / WEATHER_CLOCK_PERIOD % 1. for cycles in RAIN_TUFT_EDDY_CYCLES),
+                     *(clock / period % 1. for period in RAIN_TUFT_EDDY_PERIODS),
                      tuft_gain)
+        if weave_phases is None:
+            weave_phases = tuple(clock / period % 1. for period in RAIN_WEAVE_PERIODS)
         gl.fn('UseProgram', None, C.c_uint)(program)
         c, s = math.cos(pitch), math.sin(pitch)
         inverse_view = [direction, 0., 0., 0., 0., c, -direction * s, 0.,
@@ -452,6 +458,7 @@ class VolumeScene:
             'cloudOrigin': (self.cloud_origin[0] - camera[0], self.cloud_origin[1] - camera[2]),
             'rainTileBlocks': 50., 'cloudTileBlocks': 50., 'cloudLevel': 250.,
             'fallSeconds': clock % WEATHER_CLOCK_PERIOD, 'rainTuft': rain_tuft, 'rainTuftBend': tuft_bend,
+            'rainWeave': (*weave_phases, weave_amp, 0.),
             'windSlant': wind, 'rainTone': 0.35, 'precipitationDensity': 1.,
             'precipitationPlayerOffset': player_offset,
         }.items():
@@ -746,9 +753,10 @@ def ordered_oit_checks(gl, vertex, fragment, direct_fragment, resolve_vertex, re
     clouds_oit = gl.program(clouds_vertex, clouds_fragment.replace('#version 330 core', '#version 330 core\n#define USEOIT 1', 1))
     location = gl.fn('GetUniformLocation', C.c_int, C.c_uint, C.c_char_p)
     assert all(location(clouds_oit, name) == -1 for name in
-               (b'rainTable', b'farseerGround', b'rainFoldNoise', b'halfDepth', b'traceMode'))
+               (b'rainTable', b'farseerGround', b'rainFoldNoise', b'rainWeave', b'halfDepth', b'traceMode'))
     assert all(location(oit, name) == -1 for name in (b'halfNear', b'halfMiddle', b'halfFar', b'halfDepth'))
-    assert all(location(resolve_oit, name) == -1 for name in (b'rainTable', b'rainFoldNoise', b'cloudMap'))
+    assert all(location(resolve_oit, name) == -1 for name in (b'rainTable', b'rainFoldNoise', b'rainWeave', b'cloudMap'))
+    assert all(location(program, b'rainWeave') != -1 for program in (oit, direct_oit))
     dry_clouds = {(x, z): (0.8, 150., 277., colour)
                   for x in range(11, 18)
                   for z, colour in ((2, (0.91, 0.71, 0.46)), (3, (0.26, 0.51, 0.84)), (6, (0.50, 0.62, 0.81)))}
@@ -903,7 +911,8 @@ def ordered_oit_checks(gl, vertex, fragment, direct_fragment, resolve_vertex, re
         for suffix, gain, clock, storage, limit in (
                 ('', 0., 0., None, 1e-5), ('-tufts', RAIN_TUFT_GAIN, 1., 0x8814, 5e-5)):
             case = cj_name + suffix
-            settings = dict(cj_pose, tuft_gain=gain, clock=clock, output_format=storage)
+            settings = dict(cj_pose, tuft_gain=gain, clock=clock, output_format=storage,
+                            weave_amp=RAIN_WEAVE_AMPLITUDE if gain else 0.)
             cj_skip_full6 = cj_scene.render(gl, oit, outputs=6, **settings)[2]
             cj_dir_full6 = cj_scene.render(gl, direct_oit, outputs=6, **settings)[2]
             cj_dry_full6 = cj_scene.render(gl, direct_oit, outputs=6, has_weather=False, **settings)[2]
@@ -1934,13 +1943,13 @@ def rain_tuft_checks(gl, program):
     pose = dict(camera=(25, 125, 0), wind=(0., 0.), width=width, height=height)
 
     def render(clock, gain=RAIN_TUFT_GAIN, bend=RAIN_TUFT_BEND):
-        return scene.render(gl, program, clock=clock, tuft_gain=gain, tuft_bend=bend, **pose)[2]
+        return scene.render(gl, program, clock=clock, tuft_gain=gain, tuft_bend=bend, weave_amp=0., **pose)[2]
 
     baseline = render(0., 0.)
     assert baseline == render(1., 0.), 'gain-zero rain must be static'
     assert baseline == render(1., 0., (0., 0.)), 'bend must leave gain-zero rain unchanged'
     baseline_alpha = baseline[3::4]
-    first, later = render(0.), render(1.)
+    first, later = render(0.), render(0.5)
     assert first != render(0., bend=(0., RAIN_TUFT_BEND[1])), 'lateral bend must affect the tufts'
     assert first != render(0., bend=(RAIN_TUFT_BEND[0], 0.)), 'vertical bend must affect the tufts'
 
@@ -1980,7 +1989,6 @@ def rain_tuft_checks(gl, program):
     scene = VolumeScene(VolumeScene.band(18, 20, 0.75, VolumeScene.rain, 11, 18))
     baseline = render(0., 0.)
     baseline_alpha = baseline[3::4]
-    first, later = render(0.), render(1.)
 
     def channel_sums(frame):
         return tuple(sum(frame[channel::4]) for channel in range(4))
@@ -2016,26 +2024,82 @@ def rain_tuft_checks(gl, program):
     rgb_ratios = tuple(a / b for a, b in zip(weighted_rgb(mean_sums), weighted_rgb(base_sums)))
     assert max(abs(ratio - 1.) for ratio in (alpha_ratio, *rgb_ratios)) <= 0.03, (alpha_ratio, rgb_ratios)
 
-    assert first == render(WEATHER_CLOCK_PERIOD), 'clock wrap changed the frame'
+    return dict(tile_shifts_px=shifts, median_shift_px=median_shift, shift_iqr_px=shift_spread,
+                phases=phases, alpha_ratio=alpha_ratio,
+                alpha_weighted_rgb_ratios=rgb_ratios, min_rim_iou=worst_rim_iou)
 
-    def max_delta(a, b):
-        return max(abs(x - y) for x, y in zip(a, b))
 
-    wrap_delta = max_delta(first, render(WEATHER_CLOCK_PERIOD - 0.02))
-    ordinary_delta = max_delta(first, render(0.02))
-    assert wrap_delta <= 1.25 * ordinary_delta + 1e-5, ('clock wrap discontinuity', wrap_delta, ordinary_delta)
+def rain_weave_checks(gl, program):
+    # The front covers x = -250..300 and z = 700..1000, with 25-block linear filtering
+    # beyond each end. The rain base is flat so individual rays can isolate the two gates.
+    scene = VolumeScene(VolumeScene.band(16, 22, 0.75, VolumeScene.rain, 9, 20))
+    width, height = 201, 151
+    pose = dict(camera=(25, 180, 0), wind=(0., 0.), width=width, height=height)
+
+    def render(**settings):
+        return scene.render(gl, program, **pose, **settings)[2]
+
+    static = render(tuft_gain=0., weave_amp=0.)
+    assert static == render(clock=17., tuft_gain=0., weave_amp=0., weave_phases=(0.25, 0.75)), \
+        'zero gain and weave must restore static rain at any phase'
+    first = render(tuft_gain=0.)
+    later = render(clock=15., tuft_gain=0.)
+    interior, rim, underside = [], [], []
+    for y in range(height):
+        slope_y = 0.24 * (2. * (y + 0.5) / height - 1.)
+        for x in range(width):
+            index = (y * width + x) * 4
+            if static[index + 3] <= 0.:
+                continue
+            slope_x = 0.42 * (2. * (x + 0.5) / width - 1.)
+            delta = abs(first[index + 3] - later[index + 3])
+            if abs(slope_x) * 1025. < 240. and 75. < 180. + slope_y * 1025. < 180.:
+                interior.append(delta)
+            # Rays are already beyond 95% coverage at the first possible wet depth.
+            if abs(slope_x) * 675. > 252.5:
+                rim.append(index)
+            # These rays reach the front less than 24 blocks below cloud base.
+            if 180. + slope_y * 675. > 221.:
+                underside.append(index)
+
+    interior_motion = statistics.fmean(interior)
+    assert len(interior) > 1000 and interior_motion > 0.005, ('broad shafts did not visibly move', interior_motion)
+    for name, indices in [('outer rim', rim), ('cloud underside', underside)]:
+        assert len(indices) > 30, (name, 'fixture has too few visible pixels', len(indices))
+        assert all(first[i:i + 4] == later[i:i + 4] == static[i:i + 4] for i in indices), (name, 'weave changed pixels')
+
+    # Average across a deeper storm spanning several 512-block noise tiles. The shallower
+    # front above is for isolating the rim and base, where local density changes are visible.
+    class DeepFront(VolumeScene):
+        size = 64
+        origin = (-1550, -100)
+        cloud_origin = origin
+
+    deep_front = DeepFront(VolumeScene.band(16, 54, 0.35, VolumeScene.rain, 5, 58))
+
+    def appearance(frame):
+        r, g, b, a = (sum(frame[channel::4]) for channel in range(4))
+        return (a / (width * height), r / a, g / a, b / a)
+
+    reference = appearance(deep_front.render(gl, program, **pose, tuft_gain=0., weave_amp=0.)[2])
+    ratios = []
+    for clock in range(0, 64, 3):
+        frame = deep_front.render(gl, program, **pose, clock=clock)[2]
+        ratios.append(tuple(a / b for a, b in zip(appearance(frame), reference)))
+    ranges = tuple((min(values), max(values)) for values in zip(*ratios))
+    assert all(0.97 <= low <= high <= 1.03 for low, high in ranges), ('rain appearance across phases', ranges)
 
     shifted = VolumeScene(scene.weather)
     shifted.origin = (scene.origin[0] + 8192, scene.origin[1] - 8192)
     shifted.cloud_origin = (scene.cloud_origin[0] + 8192, scene.cloud_origin[1] - 8192)
     camera_x, camera_y, camera_z = pose['camera']
     shifted_pose = dict(pose, camera=(camera_x + 8192, camera_y, camera_z - 8192))
-    assert later == shifted.render(gl, program, clock=1., **shifted_pose)[2], 'coordinate wrap changed the frame'
+    assert render(clock=15.) == shifted.render(gl, program, clock=15., **shifted_pose)[2], \
+        'coordinate wrap changed rain with tufts and weave active'
 
-    return dict(tile_shifts_px=shifts, median_shift_px=median_shift, shift_iqr_px=shift_spread,
-                phases=phases, alpha_ratio=alpha_ratio,
-                alpha_weighted_rgb_ratios=rgb_ratios, min_rim_iou=worst_rim_iou,
-                exact_clock_wrap=True, wrap_delta=wrap_delta, ordinary_delta=ordinary_delta,
+    return dict(mean_interior_opacity_change=interior_motion, exact_static_parity=True,
+                exact_rim_pixels=len(rim), exact_underside_pixels=len(underside), phases=len(ratios),
+                opacity_ratio_range=ranges[0], alpha_weighted_rgb_ratio_ranges=ranges[1:],
                 exact_coordinate_wrap=True)
 
 
@@ -2146,6 +2210,7 @@ def volume_checks(gl, shaders, destination, game_assets, report_path):
         precipitation[name] = centre[0] / centre[3]
     assert precipitation['rain'] < precipitation['hail'] < precipitation['snow']
     report['rain_tufts'] = rain_tuft_checks(gl, program)
+    report['rain_weave'] = rain_weave_checks(gl, program)
 
     shifted = VolumeScene(heavy.weather)
     shifted.origin = (heavy.origin[0] + 8192, heavy.origin[1] - 8192)
