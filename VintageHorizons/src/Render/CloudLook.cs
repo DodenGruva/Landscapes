@@ -27,6 +27,9 @@ namespace VintageHorizons.Render;
 /// <param name="WetGround">How much rain darkens the distant ground under it, as wet ground, 0 off, 0-1 (dev.43).</param>
 /// <param name="SnowGround">How far falling snow lightens the ground under it toward snow white, 0 off, 0-1.</param>
 /// <param name="HailGround">How far falling hail lightens the ground under it toward a pale blue-white, 0 off, 0-1.</param>
+/// <param name="RainTuftGain">Strength of the falling rain detail, 0-1. Zero restores the dev.61 static look.</param>
+/// <param name="RainTuftFallSpeed">Fall speed of the rain tufts in whole blocks per second, 0-64.</param>
+/// <param name="RainTuftBend">Multiplier for the lateral and vertical bend of rain tufts, 0-2.</param>
 internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float RainTone, float RainDensity,
     float RainClouds, float TerrainShadows, float SmallShadows, float HazeStrength, float HazeDistanceKm,
     float StormCoverage, float StormThickness, float StormDarkening,
@@ -39,7 +42,9 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
     float BoltGlowArea = CloudLook.DefaultBoltGlowArea, bool Shadows = true,
     float ShadowContrast = CloudLook.DefaultShadowContrast,
     float LowSunShadows = CloudLook.DefaultLowSunShadows,
-    float SunDiscSoftnessDeg = CloudLook.DefaultSunDiscSoftnessDeg)
+    float SunDiscSoftnessDeg = CloudLook.DefaultSunDiscSoftnessDeg,
+    float RainTuftGain = CloudLook.DefaultRainTuftGain, float RainTuftFallSpeed = CloudLook.DefaultRainTuftFallSpeed,
+    float RainTuftBend = CloudLook.DefaultRainTuftBend)
 {
     /// <summary>
     /// The Shadows switch on General (0.5.3-dev.101, owner): off, terrain shadows are not drawn and no
@@ -72,6 +77,8 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
     /// <summary>Sun-disc softness for distant ridge shadows, in degrees (0 = point sun, max 3.5).</summary>
     internal const float DefaultSunDiscSoftnessDeg = HorizonSunDiscMath.DefaultSunDiscRadiusDeg;
 
+    internal const float DefaultRainTuftGain = 0.65f, DefaultRainTuftFallSpeed = 16f, DefaultRainTuftBend = 1f;
+
     /// <summary>Shadow depth 0.55 and rain tone 0.35 are the owner's own, set by hand against his reference screenshots (2026-11-17).</summary>
     internal static readonly CloudLook Default = new(0.55f, 0f, 0.35f, 1f, 1f, 0.6f, 1f, 0.6f, 3f, 1f, 1f, 1f);
 
@@ -86,7 +93,11 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
         Math.Clamp(ThunderVolume, 0f, 2f), Math.Clamp(SkyGlow, 0f, 3f), Math.Clamp(GroundGlowArea, 0.25f, 10f),
         Math.Clamp(BoltGlowArea, 0.25f, 10f), Shadows, Math.Clamp(ShadowContrast, 0f, 1f),
         float.IsFinite(LowSunShadows) ? Math.Clamp(LowSunShadows, 0f, 1f) : DefaultLowSunShadows,
-        HorizonSunDiscMath.NormalizeRadiusDeg(SunDiscSoftnessDeg));
+        HorizonSunDiscMath.NormalizeRadiusDeg(SunDiscSoftnessDeg),
+        float.IsFinite(RainTuftGain) ? Math.Clamp(RainTuftGain, 0f, 1f) : DefaultRainTuftGain,
+        // A whole-block speed makes the 4096-second clock wrap a whole number of 512-block texture periods.
+        float.IsFinite(RainTuftFallSpeed) ? MathF.Round(Math.Clamp(RainTuftFallSpeed, 0f, 64f)) : DefaultRainTuftFallSpeed,
+        float.IsFinite(RainTuftBend) ? Math.Clamp(RainTuftBend, 0f, 2f) : DefaultRainTuftBend);
 
     /// <summary>Developer > Clouds' dials (rain and storm clouds) back to their defaults; shadows, haze
     /// and lightning are left as they are.</summary>
@@ -94,6 +105,7 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
         this with
         {
             RainTone = Default.RainTone, RainDensity = Default.RainDensity, RainClouds = Default.RainClouds,
+            RainTuftGain = Default.RainTuftGain, RainTuftFallSpeed = Default.RainTuftFallSpeed, RainTuftBend = Default.RainTuftBend,
             StormCoverage = Default.StormCoverage, StormThickness = Default.StormThickness,
             StormDarkening = Default.StormDarkening
         };

@@ -4,7 +4,6 @@ using HarmonyLib;
 using OpenTK.Graphics.OpenGL4;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
-using Vintagestory.API.Config;
 using Vintagestory.API.MathTools;
 using Vintagestory.Client.NoObf;
 using VintageHorizons.Render;
@@ -15,6 +14,11 @@ public partial class LodTerrainRenderer
 {
     const int PrecipitationStartupErrorChecks = 240;
     const string OrderedWeatherHookId = FarClouds.HarmonyId + ".orderedweather";
+    const double OrderedWeatherClockPeriod = 4096.0;
+    internal const float RainSlantSmoothSeconds = 4.0f;
+    internal const double RainTuftEddyCycles1 = 48.0;
+    internal const double RainTuftEddyCycles2 = 64.0;
+    internal const float DefaultRainTuftLateralBend = 28.0f, DefaultRainTuftVerticalBend = 24.0f;
     static LodTerrainRenderer? orderedWeatherOwner;
     static Harmony? orderedWeatherHarmony;
     static MethodInfo? orderedWeatherTarget;
@@ -37,6 +41,9 @@ public partial class LodTerrainRenderer
     int verifiedWeatherFramebuffer;
     double orderedWeatherClock;
     long nextOrderedWindSample;
+    bool orderedWindInitialized;
+    (float X, float Z) orderedWindTarget;
+    readonly Vec3d orderedWindSamplePos = new();
     readonly Vec2f orderedWind = new();
     readonly Vec2f orderedNoise = new();
     readonly int[] orderedWeatherTextures = new int[9];
@@ -52,6 +59,9 @@ public partial class LodTerrainRenderer
     internal bool OrderedWeatherEnabled { get; set; } = true;
     internal float OrderedRainTone { get; set; } = CloudLook.Default.RainTone;
     internal float OrderedPrecipitationDensity { get; set; } = CloudLook.Default.RainDensity;
+    internal float OrderedRainTuftGain { get; set; } = CloudLook.Default.RainTuftGain;
+    internal float OrderedRainTuftFallSpeed { get; set; } = CloudLook.Default.RainTuftFallSpeed;
+    internal float OrderedRainTuftBend { get; set; } = CloudLook.Default.RainTuftBend;
 
     // Horizontal drift in blocks per vertical block of fall. Keeps a subtle ~8 deg base lean
     // in prevailing cloud-drift (+X) when calm so distant rain never looks ruler-vertical,
@@ -61,12 +71,39 @@ public partial class LodTerrainRenderer
         const double BaseSlant = 0.14;
         const double WindGain = 0.28;
         const double MaxSlant = 0.45;
+        const double CalmTransitionSpeed = 0.05;
         double speed = Math.Sqrt(windX * windX + windZ * windZ);
-        double dirX = speed > 1e-4 ? windX / speed : 1.0;
-        double dirZ = speed > 1e-4 ? windZ / speed : 0.0;
+        double dirX = speed > 0.0 ? windX / speed : 1.0;
+        double dirZ = speed > 0.0 ? windZ / speed : 0.0;
+        if (speed < CalmTransitionSpeed)
+        {
+            double t = speed / CalmTransitionSpeed;
+            double blend = t * t * (3.0 - 2.0 * t);
+            // Let opposing headings pass through vertical without snapping across the calm lean.
+            dirX = 1.0 + (dirX - 1.0) * blend;
+            dirZ *= blend;
+        }
         double magnitude = Math.Clamp(BaseSlant + speed * WindGain, BaseSlant, MaxSlant);
         return ((float)(dirX * magnitude), (float)(dirZ * magnitude));
     }
+
+    internal static (float X, float Z) StepRainSlant(float prevX, float prevZ, float targetX, float targetZ,
+        float dtSeconds, float tauSeconds = RainSlantSmoothSeconds)
+    {
+        double alpha = dtSeconds <= 0f ? 0.0 : 1.0 - Math.Exp(-(double)dtSeconds / tauSeconds);
+        return ((float)(prevX + (targetX - (double)prevX) * alpha),
+                (float)(prevZ + (targetZ - (double)prevZ) * alpha));
+    }
+
+    internal static (float FallOffset, float EddyPhase1, float EddyPhase2, float Gain) ComputeRainTuftParams(
+        double clockSeconds, float fallSpeed = CloudLook.DefaultRainTuftFallSpeed, float gain = CloudLook.DefaultRainTuftGain) => (
+            (float)((clockSeconds * fallSpeed) % 512.0),
+            (float)((clockSeconds * RainTuftEddyCycles1 / OrderedWeatherClockPeriod) % 1.0),
+            (float)((clockSeconds * RainTuftEddyCycles2 / OrderedWeatherClockPeriod) % 1.0),
+            Math.Max(0f, gain));
+
+    internal static (float Lateral, float Vertical) ComputeRainTuftBend(float bendScale) =>
+        (DefaultRainTuftLateralBend * bendScale, DefaultRainTuftVerticalBend * bendScale);
 
     internal static MethodInfo? ResolveOrderedWeatherTarget()
     {
@@ -229,20 +266,29 @@ public partial class LodTerrainRenderer
                 && current.HasPrecipitationWithin(camera.X, camera.Z, RainReachBlocks))
                 field = current;
 
-            if (!capi.IsGamePaused) orderedWeatherClock = (orderedWeatherClock + Math.Max(dt, 0f)) % 4096.0;
-            if (field != null && capi.ElapsedMilliseconds >= nextOrderedWindSample)
+            bool advanceWeather = !capi.IsGamePaused && dt > 0f;
+            if (advanceWeather)
+                orderedWeatherClock = (orderedWeatherClock + dt) % OrderedWeatherClockPeriod;
+
+            if (field == null) orderedWindInitialized = false;
+            else
             {
-                Vec3f skyWind = GlobalConstants.CurrentWindSpeedClient;
-                double windX = skyWind.X, windZ = skyWind.Z;
-                if (windX == 0.0 && windZ == 0.0)
+                long now = capi.ElapsedMilliseconds;
+                // A newly visible field needs a valid slant even on a paused frame.
+                if (!orderedWindInitialized || (advanceWeather && now >= nextOrderedWindSample))
                 {
-                    Vec3d localWind = capi.World.BlockAccessor.GetWindSpeedAt(
-                        new Vec3d(player.Pos.X, Math.Max(player.Pos.Y, frame.CloudLevel), player.Pos.Z));
-                    windX = localWind.X;
-                    windZ = localWind.Z;
+                    orderedWindSamplePos.Set(player.Pos.X, Math.Max(player.Pos.Y, frame.CloudLevel), player.Pos.Z);
+                    Vec3d skyWind = capi.World.BlockAccessor.GetWindSpeedAt(orderedWindSamplePos);
+                    orderedWindTarget = ComputeRainSlant(skyWind.X, skyWind.Z);
+                    nextOrderedWindSample = now + 250;
                 }
-                (orderedWind.X, orderedWind.Y) = ComputeRainSlant(windX, windZ);
-                nextOrderedWindSample = capi.ElapsedMilliseconds + 250;
+                if (!orderedWindInitialized)
+                {
+                    (orderedWind.X, orderedWind.Y) = orderedWindTarget;
+                    orderedWindInitialized = true;
+                }
+                else if (advanceWeather)
+                    (orderedWind.X, orderedWind.Y) = StepRainSlant(orderedWind.X, orderedWind.Y, orderedWindTarget.X, orderedWindTarget.Z, dt);
             }
             WeatherGroupSkipMode drawnMode = WeatherGroupSkip;
             bool skipGroups = ResolveWeatherGroupSkipping(drawnMode, field);
@@ -424,6 +470,11 @@ public partial class LodTerrainRenderer
                 shader.Uniform("rainOrigin", rainOriginXZ);
                 shader.Uniform("rainTileBlocks", (float)FarRainTable.TileBlocks);
                 shader.Uniform("fallSeconds", (float)orderedWeatherClock);
+                var (fallOffset, eddyPhase1, eddyPhase2, tuftGain) = ComputeRainTuftParams(
+                    orderedWeatherClock, OrderedRainTuftFallSpeed, OrderedRainTuftGain);
+                var (lateralBend, verticalBend) = ComputeRainTuftBend(OrderedRainTuftBend);
+                shader.Uniform("rainTuft", fallOffset, eddyPhase1, eddyPhase2, tuftGain);
+                shader.Uniform("rainTuftBend", lateralBend, verticalBend);
                 shader.Uniform("windSlant", orderedWind);
                 shader.Uniform("rainTone", OrderedRainTone);
                 shader.Uniform("precipitationDensity", OrderedPrecipitationDensity);

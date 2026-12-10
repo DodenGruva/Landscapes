@@ -1248,8 +1248,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     };
 
     /// <summary>
-    /// Developer > Haze, under the haze (dev.43): the ground under far weather. Here because the
-    /// Clouds page has no room left in the 640-unit window.
+    /// Developer > Haze, under the haze (dev.43): the ground under far weather.
     /// </summary>
     static readonly CloudDial[] GroundDials =
     {
@@ -1384,8 +1383,8 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
     }
 
     /// <summary>
-    /// Developer > Clouds' dials (owner, 2026-11-17: "any settings, put them on a dial"). Percent of
-    /// each number, so 100% is a density of 1. Shadow controls live on Developer > Shadows.
+    /// Developer > Clouds' rain dials. Percent dials show 100% for a multiplier of 1;
+    /// fall speed is shown in whole blocks per second.
     /// </summary>
     static readonly CloudDial[] CloudDials =
     {
@@ -1395,6 +1394,16 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
         new("rain-density", "Rain density",
             "Density of rain, snow and hail with the ordered volume enabled. (.dlclouds raindensity)",
             400, look => look.RainDensity, (look, v) => look with { RainDensity = v }),
+        new("rain-tufts", "Rain tufts",
+            "Strength of the moving detail in distant rain. 0% restores the static rain pattern. (.dlclouds tufts)",
+            100, look => look.RainTuftGain, (look, v) => look with { RainTuftGain = v }),
+        new("rain-tuft-speed", "Rain tuft fall",
+            "How fast the tufts fall, in whole blocks per second. (.dlclouds tuftspeed)",
+            6400, look => look.RainTuftFallSpeed, (look, v) => look with { RainTuftFallSpeed = v },
+            Label: value => $"{value / 100} b/s", Step: 100),
+        new("rain-tuft-bend", "Rain tuft bend",
+            "How far the tufts bend sideways and vertically as they fall. (.dlclouds tuftbend)",
+            200, look => look.RainTuftBend, (look, v) => look with { RainTuftBend = v }),
     };
 
     /// <summary>
@@ -1491,7 +1500,7 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             100, look => look.StormThickness, (look, v) => look with { StormThickness = v }),
     };
 
-    const double CloudDialRowHeight = 42;
+    internal const double CloudDialRowHeight = 42;
 
     /// <summary>
     /// Developer > Clouds: the cloud/weather switches in two columns and the cloud/rain dials under them.

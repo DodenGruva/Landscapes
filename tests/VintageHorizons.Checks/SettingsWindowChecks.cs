@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using VintageHorizons.Net;
 
 namespace VintageHorizons.Checks;
@@ -13,6 +14,7 @@ public static class SettingsWindowChecks
     {
         DeveloperIsOptIn(c);
         DeveloperGroupsCoverEveryDial(c);
+        RainTuftDials(c);
         FarseerRowOnGeneral(c);
         GenerateReadsAsAFlow(c);
         NoticePointsAtTheSettings(c);
@@ -80,6 +82,35 @@ public static class SettingsWindowChecks
         c.True(dialog.Contains("foreach (SilhouetteRow row in GroupRows(developerGroup == SeamFogGroup))\n                    pendingSilhouettes = row.Write(pendingSilhouettes, row.Read(defaults));",
                 StringComparison.Ordinal),
             "Defaults on Developer resets only the group on show");
+    }
+
+    static void RainTuftDials(Check c)
+    {
+        string dialog = Source("Gui", "VintageHorizonsConfigDialog.cs");
+        string clouds = Regex.Match(dialog, @"CloudDial\[\] CloudDials =\s*\{([\s\S]*?)\};").Groups[1].Value;
+        c.True(clouds.Contains("new(\"rain-tufts\", \"Rain tufts\",", StringComparison.Ordinal)
+            && clouds.Contains("100, look => look.RainTuftGain, (look, v) => look with { RainTuftGain = v }", StringComparison.Ordinal)
+            && clouds.Contains("new(\"rain-tuft-speed\", \"Rain tuft fall\",", StringComparison.Ordinal)
+            && Regex.IsMatch(clouds, "6400, look => look\\.RainTuftFallSpeed, \\(look, v\\) => look with \\{ RainTuftFallSpeed = v \\},\\s*"
+                + "Label: value => \\$\"\\{value / 100\\} b/s\", Step: 100")
+            && clouds.Contains("new(\"rain-tuft-bend\", \"Rain tuft bend\",", StringComparison.Ordinal)
+            && clouds.Contains("200, look => look.RainTuftBend, (look, v) => look with { RainTuftBend = v }", StringComparison.Ordinal),
+            "Developer > Clouds exposes tuft gain and bend as percentages, and fall speed in whole blocks/s");
+
+        string storms = Regex.Match(dialog, @"CloudDial\[\] StormCloudDials =\s*\{([\s\S]*?)\};").Groups[1].Value;
+        int rainRows = Regex.Matches(clouds, "new\\(\"").Count;
+        int stormRows = (Regex.Matches(storms, "new\\(\"").Count + 1) / 2;
+        c.True(rainRows >= 5 && stormRows >= 2
+            && VintageHorizonsConfigLayout.DialRowsY + 2 * VintageHorizonsConfigLayout.VisualRowHeight + 18
+                + (rainRows + stormRows - 1) * VintageHorizonsConfigDialog.CloudDialRowHeight + 34
+                <= VintageHorizonsConfigLayout.VersionY,
+            "the Rain and Storm dials fit above the version line in Developer > Clouds");
+
+        string mod = Source("VintageHorizonsModSystem.cs");
+        c.True(mod.Contains("\"tufts\" => look with { RainTuftGain = dial }", StringComparison.Ordinal)
+            && mod.Contains("\"tuftspeed\" => look with { RainTuftFallSpeed = dial }", StringComparison.Ordinal)
+            && mod.Contains("\"tuftbend\" => look with { RainTuftBend = dial }", StringComparison.Ordinal),
+            ".dlclouds sets the same three tuft values as Developer > Clouds");
     }
 
     static void FarseerRowOnGeneral(Check c)

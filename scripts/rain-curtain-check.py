@@ -11,6 +11,7 @@ import json
 import math
 from pathlib import Path
 import re
+import statistics
 import struct
 import zlib
 
@@ -18,6 +19,11 @@ FARSEER_GROUND_UNIT = 9
 WEATHER_TEXTURE_UNITS = dict(farseerGround=FARSEER_GROUND_UNIT, weatherGroups=10, weatherBounds=11)
 RAIN_FOLD_UNIT = 12
 LOCAL_PRECIPITATION_RADIUS = 104.
+RAIN_TUFT_FALL_SPEED = 16.
+RAIN_TUFT_EDDY_CYCLES = (48., 64.)
+RAIN_TUFT_GAIN = 0.65
+RAIN_TUFT_BEND = (28., 24.)
+WEATHER_CLOCK_PERIOD = 4096.
 
 # Common camera-rain fixture for the three lighting paths. C# checks the producer, these GPU
 # checks feed its expected uniform values into the real shader consumers.
@@ -282,7 +288,7 @@ class GL:
             ground_input(self, program, scene.camera, ground=ground)
         ])
 
-    def render_target(self, program, width, height, inputs, outputs=1, output_format=0x8814):
+    def render_target(self, program, width, height, inputs, outputs=1, output_format=None):
         textures = []
         last_unit = 0
         for index, (name, w, h, data, *storage) in enumerate(inputs):
@@ -301,10 +307,12 @@ class GL:
         for slot in range(outputs):
             # Engine OIT uses RGB8 binned revealage, R16F overall revealage and RGBA16F
             # accumulation layers. Re-uploading them after readback preserves that quantization.
-            if outputs == 6:
+            if output_format is not None:
+                storage = output_format
+            elif outputs == 6:
                 storage = (0x8051, 0x822D, 0x881A, 0x881A, 0x881A, 0x881A)[slot]
             else:
-                storage = (0x881A, 0x881A, 0x881A, 0x822E)[slot] if outputs == 4 else output_format
+                storage = (0x881A, 0x881A, 0x881A, 0x822E)[slot] if outputs == 4 else 0x8814
             target = self.texture(width, height, internal_format=storage)
             textures.append(target)
             self.fn('FramebufferTexture2D', None, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_int)(
@@ -416,8 +424,11 @@ class VolumeScene:
     def render(self, gl, program, *, camera=None, direction=1., pitch=0., roll=0., clock=0., wind=(0.12, 0.07),
                terrain=2200., water=6000., width=161, height=91, outputs=1, has_weather=True,
                trace_mode=0, half=None, reach=6000., ground=None, bounds=None,
-               player_offset=(0., 0.)):
+               player_offset=(0., 0.), tuft_gain=RAIN_TUFT_GAIN, tuft_bend=RAIN_TUFT_BEND, output_format=None):
         camera = camera or self.camera
+        rain_tuft = (clock * RAIN_TUFT_FALL_SPEED % 512.,
+                     *(clock * cycles / WEATHER_CLOCK_PERIOD % 1. for cycles in RAIN_TUFT_EDDY_CYCLES),
+                     tuft_gain)
         gl.fn('UseProgram', None, C.c_uint)(program)
         c, s = math.cos(pitch), math.sin(pitch)
         inverse_view = [direction, 0., 0., 0., 0., c, -direction * s, 0.,
@@ -440,7 +451,8 @@ class VolumeScene:
             'rainOrigin': (self.origin[0] - camera[0], self.origin[1] - camera[2]),
             'cloudOrigin': (self.cloud_origin[0] - camera[0], self.cloud_origin[1] - camera[2]),
             'rainTileBlocks': 50., 'cloudTileBlocks': 50., 'cloudLevel': 250.,
-            'fallSeconds': clock, 'windSlant': wind, 'rainTone': 0.35, 'precipitationDensity': 1.,
+            'fallSeconds': clock % WEATHER_CLOCK_PERIOD, 'rainTuft': rain_tuft, 'rainTuftBend': tuft_bend,
+            'windSlant': wind, 'rainTone': 0.35, 'precipitationDensity': 1.,
             'precipitationPlayerOffset': player_offset,
         }.items():
             gl.uniform(program, name, value)
@@ -492,8 +504,8 @@ class VolumeScene:
         if bounds is not None:
             inputs.extend(bounds)
         if trace_mode == 1:
-            return gl.render_target(program, half_width, half_height, inputs, 4)
-        return gl.render_target(program, width, height, inputs, outputs)
+            return gl.render_target(program, half_width, half_height, inputs, 4, output_format)
+        return gl.render_target(program, width, height, inputs, outputs, output_format)
 
     def render_bounds(self, gl, camera, clouds, weather, has_weather, wind=(0.12, 0.07)):
         program = gl.weather_bounds_program
@@ -886,25 +898,31 @@ def ordered_oit_checks(gl, vertex, fragment, direct_fragment, resolve_vertex, re
         g8_cmax = gdata[(8 * groups_w + 2) * 4 + 1]
         assert g8_w == 0.0 and g8_cmax <= g8_cmin, (cj_name, 'group 8 was not empty!', g8_w, g8_cmin, g8_cmax)
 
-        cj_skip_full6 = cj_scene.render(gl, oit, outputs=6, has_weather=True, **cj_pose)[2]
-        cj_dir_full6 = cj_scene.render(gl, direct_oit, outputs=6, has_weather=True, **cj_pose)[2]
-        cj_dry_full6 = cj_scene.render(gl, direct_oit, outputs=6, has_weather=False, **cj_pose)[2]
-        cj_full_delta = max(abs(a - b) for la, lb in zip(cj_skip_full6, cj_dir_full6) for a, b in zip(la, lb))
-        cj_rain_contrib = max(abs(a - b) for a, b in zip(cj_dir_full6[5][3::4], cj_dry_full6[5][3::4]))
-        assert cj_rain_contrib > 0.05, (cj_name, 'fixture had no far precipitation above cloud-only control', cj_rain_contrib)
-        assert cj_full_delta <= 1e-5, (cj_name, 'full-res grouped vs direct differed', cj_full_delta)
+        # Keep the original native-format baseline check. Compare the animated trace before
+        # output quantization, which can turn a few millionths of error into a half-float step.
+        for suffix, gain, clock, storage, limit in (
+                ('', 0., 0., None, 1e-5), ('-tufts', RAIN_TUFT_GAIN, 1., 0x8814, 5e-5)):
+            case = cj_name + suffix
+            settings = dict(cj_pose, tuft_gain=gain, clock=clock, output_format=storage)
+            cj_skip_full6 = cj_scene.render(gl, oit, outputs=6, **settings)[2]
+            cj_dir_full6 = cj_scene.render(gl, direct_oit, outputs=6, **settings)[2]
+            cj_dry_full6 = cj_scene.render(gl, direct_oit, outputs=6, has_weather=False, **settings)[2]
+            cj_full_delta = max(abs(a - b) for la, lb in zip(cj_skip_full6, cj_dir_full6) for a, b in zip(la, lb))
+            cj_rain_contrib = max(abs(a - b) for a, b in zip(cj_dir_full6[5][3::4], cj_dry_full6[5][3::4]))
+            assert cj_rain_contrib > 0.05, (case, 'fixture had no far precipitation above cloud-only control', cj_rain_contrib)
+            assert cj_full_delta <= limit, (case, 'full-res grouped vs direct differed', cj_full_delta)
 
-        cj_skip_low = cj_scene.render(gl, oit, trace_mode=1, has_weather=True, **cj_pose)[2]
-        cj_dir_low = cj_scene.render(gl, direct_oit, trace_mode=1, has_weather=True, **cj_pose)[2]
-        cj_half_delta = max(abs(a - b) for la, lb in zip(cj_skip_low, cj_dir_low) for a, b in zip(la, lb))
-        assert cj_half_delta <= 1e-5, (cj_name, 'half-res trace grouped vs direct differed', cj_half_delta)
+            cj_skip_low = cj_scene.render(gl, oit, trace_mode=1, **settings)[2]
+            cj_dir_low = cj_scene.render(gl, direct_oit, trace_mode=1, **settings)[2]
+            cj_half_delta = max(abs(a - b) for la, lb in zip(cj_skip_low, cj_dir_low) for a, b in zip(la, lb))
+            assert cj_half_delta <= limit, (case, 'half-res trace grouped vs direct differed', cj_half_delta)
 
-        cj_skip_res = cj_scene.render(gl, resolve_oit, outputs=6, trace_mode=2, half=cj_skip_low, has_weather=True, **cj_pose)[2]
-        cj_dir_res = cj_scene.render(gl, resolve_oit, outputs=6, trace_mode=2, half=cj_dir_low, has_weather=True, **cj_pose)[2]
-        cj_res_delta = max(abs(a - b) for la, lb in zip(cj_skip_res, cj_dir_res) for a, b in zip(la, lb))
-        assert cj_res_delta <= 1e-5, (cj_name, 'half-res resolve grouped vs direct differed', cj_res_delta)
-        jump_cases[cj_name] = dict(group8_wet=g8_w, rain_contrib=cj_rain_contrib, full_max_delta=cj_full_delta,
-                                   half_trace_max_delta=cj_half_delta, half_resolve_max_delta=cj_res_delta)
+            cj_skip_res = cj_scene.render(gl, resolve_oit, outputs=6, trace_mode=2, half=cj_skip_low, **settings)[2]
+            cj_dir_res = cj_scene.render(gl, resolve_oit, outputs=6, trace_mode=2, half=cj_dir_low, **settings)[2]
+            cj_res_delta = max(abs(a - b) for la, lb in zip(cj_skip_res, cj_dir_res) for a, b in zip(la, lb))
+            assert cj_res_delta <= limit, (case, 'half-res resolve grouped vs direct differed', cj_res_delta)
+            jump_cases[case] = dict(group8_wet=g8_w, rain_contrib=cj_rain_contrib, full_max_delta=cj_full_delta,
+                                    half_trace_max_delta=cj_half_delta, half_resolve_max_delta=cj_res_delta)
     results['cloud_walk_group_jump'] = jump_cases
 
     # Build checked shader variants from the SAME direct_fragment source:
@@ -1908,6 +1926,119 @@ void main()
     return report
 
 
+def rain_tuft_checks(gl, program):
+    # A shallow storm front keeps the pixel-to-block scale similar across the tracked tufts.
+    # Leave dry sky on both sides so the same frames also exercise the feathered rim.
+    scene = VolumeScene(VolumeScene.band(14, 15, 0.75, VolumeScene.rain, 11, 18))
+    width, height = 201, 181
+    pose = dict(camera=(25, 125, 0), wind=(0., 0.), width=width, height=height)
+
+    def render(clock, gain=RAIN_TUFT_GAIN, bend=RAIN_TUFT_BEND):
+        return scene.render(gl, program, clock=clock, tuft_gain=gain, tuft_bend=bend, **pose)[2]
+
+    baseline = render(0., 0.)
+    assert baseline == render(1., 0.), 'gain-zero rain must be static'
+    assert baseline == render(1., 0., (0., 0.)), 'bend must leave gain-zero rain unchanged'
+    baseline_alpha = baseline[3::4]
+    first, later = render(0.), render(1.)
+    assert first != render(0., bend=(0., RAIN_TUFT_BEND[1])), 'lateral bend must affect the tufts'
+    assert first != render(0., bend=(RAIN_TUFT_BEND[0], 0.)), 'vertical bend must affect the tufts'
+
+    def tuft_signal(frame):
+        # Divide out the static optical depth so correlation follows the animated density alone.
+        return [math.log1p(-actual) / math.log1p(-base) - 1. if base > 0. else 0.
+                for actual, base in zip(frame[3::4], baseline_alpha)]
+
+    before, after = tuft_signal(first), tuft_signal(later)
+    shifts = []
+    search = range(-13, 14)
+    for y0 in (height * 36 // 100, height * 46 // 100):
+        for x0 in range(width * 3 // 8, width * 5 // 8, 7):
+            pixels = [y * width + x for y in range(y0, y0 + 25) for x in range(x0, x0 + 7)]
+            pattern = [before[i] for i in pixels]
+            mean = statistics.fmean(pattern)
+            centered = [value - mean for value in pattern]
+
+            def correlation(shift):
+                candidate = [after[i + shift * width] for i in pixels]
+                mean_shifted = statistics.fmean(candidate)
+                variance = sum((value - mean_shifted) ** 2 for value in candidate)
+                return sum(a * (b - mean_shifted) for a, b in zip(centered, candidate)) / math.sqrt(variance)
+
+            min_alpha = min(baseline_alpha[i + shift * width] for shift in search for i in pixels)
+            assert min_alpha > 0.005, ('motion tile left the storm interior', x0, y0, min_alpha)
+            shifts.append(max(search, key=correlation))
+
+    # OpenGL readback starts at the bottom, so falling features move to lower row indices.
+    median_shift = statistics.median(shifts)
+    lower, _, upper = statistics.quantiles(shifts, method='inclusive')
+    shift_spread = upper - lower
+    assert median_shift < -1., ('rain did not fall', shifts)
+    assert shift_spread >= 2.5, ('rain moved in lockstep', shifts)
+
+    # A deeper front averages opacity over more of the noise field than the tracking slice.
+    scene = VolumeScene(VolumeScene.band(18, 20, 0.75, VolumeScene.rain, 11, 18))
+    baseline = render(0., 0.)
+    baseline_alpha = baseline[3::4]
+    first, later = render(0.), render(1.)
+
+    def channel_sums(frame):
+        return tuple(sum(frame[channel::4]) for channel in range(4))
+
+    def weighted_rgb(sums):
+        # Readback RGB is already premultiplied by alpha.
+        return tuple(value / sums[3] for value in sums[:3])
+
+    rim = []
+    for y in range(height * 3 // 10, height * 3 // 5):
+        row = baseline_alpha[y * width:(y + 1) * width]
+        peak = max(row)
+        rim.extend((y * width + x, 0.08 * peak) for x, a in enumerate(row) if a < 0.35 * peak)
+
+    phases = 24
+    measurements = []
+    worst_rim_iou = 1.
+    for phase in range(phases):
+        frame = render(64. * (phase + 0.5) / phases)
+        measurements.append(channel_sums(frame))
+        intersection = union = 0
+        for i, threshold in rim:
+            original = baseline_alpha[i] >= threshold
+            current = frame[i * 4 + 3] >= threshold
+            intersection += original and current
+            union += original or current
+        worst_rim_iou = min(worst_rim_iou, intersection / union)
+    assert worst_rim_iou >= 0.90, ('rain rim footprint drifted', worst_rim_iou)
+
+    base_sums = channel_sums(baseline)
+    mean_sums = tuple(statistics.fmean(values) for values in zip(*measurements))
+    alpha_ratio = mean_sums[3] / base_sums[3]
+    rgb_ratios = tuple(a / b for a, b in zip(weighted_rgb(mean_sums), weighted_rgb(base_sums)))
+    assert max(abs(ratio - 1.) for ratio in (alpha_ratio, *rgb_ratios)) <= 0.03, (alpha_ratio, rgb_ratios)
+
+    assert first == render(WEATHER_CLOCK_PERIOD), 'clock wrap changed the frame'
+
+    def max_delta(a, b):
+        return max(abs(x - y) for x, y in zip(a, b))
+
+    wrap_delta = max_delta(first, render(WEATHER_CLOCK_PERIOD - 0.02))
+    ordinary_delta = max_delta(first, render(0.02))
+    assert wrap_delta <= 1.25 * ordinary_delta + 1e-5, ('clock wrap discontinuity', wrap_delta, ordinary_delta)
+
+    shifted = VolumeScene(scene.weather)
+    shifted.origin = (scene.origin[0] + 8192, scene.origin[1] - 8192)
+    shifted.cloud_origin = (scene.cloud_origin[0] + 8192, scene.cloud_origin[1] - 8192)
+    camera_x, camera_y, camera_z = pose['camera']
+    shifted_pose = dict(pose, camera=(camera_x + 8192, camera_y, camera_z - 8192))
+    assert later == shifted.render(gl, program, clock=1., **shifted_pose)[2], 'coordinate wrap changed the frame'
+
+    return dict(tile_shifts_px=shifts, median_shift_px=median_shift, shift_iqr_px=shift_spread,
+                phases=phases, alpha_ratio=alpha_ratio,
+                alpha_weighted_rgb_ratios=rgb_ratios, min_rim_iou=worst_rim_iou,
+                exact_clock_wrap=True, wrap_delta=wrap_delta, ordinary_delta=ordinary_delta,
+                exact_coordinate_wrap=True)
+
+
 def volume_checks(gl, shaders, destination, game_assets, report_path):
     gl.weather_bounds_program = gl.program((shaders / 'lodweatherbounds.vsh').read_text(),
                                           (shaders / 'lodweatherbounds.fsh').read_text())
@@ -2009,14 +2140,12 @@ def volume_checks(gl, shaders, destination, game_assets, report_path):
         centre, a = run(name, scene, image=True)
         _, b = run(f'{name}-moving', scene, clock=0.23)
         motion = sum(abs(before - after) for before, after in zip(a[3::4], b[3::4])) / (len(a) // 4)
-        if name == 'rain':
-            assert motion == 0.0, (name, motion)
-        else:
-            assert motion > 0.0005, (name, motion)
+        assert motion > 0.0005, (name, motion)
         assert all((before == 0) == (after == 0) for before, after in zip(a[3::4], b[3::4])), name
         report[name]['mean_opacity_change'] = motion
         precipitation[name] = centre[0] / centre[3]
     assert precipitation['rain'] < precipitation['hail'] < precipitation['snow']
+    report['rain_tufts'] = rain_tuft_checks(gl, program)
 
     shifted = VolumeScene(heavy.weather)
     shifted.origin = (heavy.origin[0] + 8192, heavy.origin[1] - 8192)

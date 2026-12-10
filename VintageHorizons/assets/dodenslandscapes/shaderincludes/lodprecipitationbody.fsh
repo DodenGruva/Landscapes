@@ -92,6 +92,8 @@ uniform vec2 rainOrigin;
 uniform float rainTileBlocks;
 uniform float fallSeconds; // Wrapped at 4096 seconds.
 uniform vec2 windSlant; // Horizontal blocks per block of fall.
+uniform vec4 rainTuft; // Fall offset, two eddy phases, and density gain.
+uniform vec2 rainTuftBend; // Lateral and vertical bend, in blocks.
 uniform float rainTone;
 uniform float precipitationDensity;
 uniform int hasWeather;
@@ -308,7 +310,28 @@ void marchFallSpan(inout vec4 result, float from, float to, vec3 ray,
 
             if (typeW.x > 0.0)
             {
+                // Keep the static extinction calculation when the tuft dial is off.
                 float e = 0.0048 * mix(0.12, 1.0, n.g) * typeW.x;
+                if (rainTuft.w > 0.0)
+                {
+                    float tuftWeight = rainTuft.w * smoothstep(8.0, 28.0, below);
+                    if (tuftWeight > 0.0)
+                    {
+                        // The static noise seeds two slower downward eddies around the falling tufts.
+                        const float TwoPi = 6.2831853;
+                        float ex = sin(TwoPi * (slantedWorld.x * (1.0 / 512.0) + worldY * (1.0 / 256.0) + rainTuft.y) + n.r * TwoPi);
+                        float ez = sin(TwoPi * (slantedWorld.z * (1.0 / 512.0) + worldY * (1.0 / 256.0) + rainTuft.z) + n.a * TwoPi);
+                        float ev = 0.5 * (ex + ez);
+                        vec3 tuftWorld = vec3(
+                            slantedWorld.x + ex * rainTuftBend.x,
+                            worldY + rainTuft.x + ev * rainTuftBend.y,
+                            slantedWorld.z + ez * rainTuftBend.x);
+                        float fb = textureLod(rainFoldNoise,
+                            tuftWorld * vec3(1.0 / 2048.0, 1.0 / 512.0, 1.0 / 2048.0),
+                            max(0.0, lod - 2.0)).b;
+                        e *= 1.0 + tuftWeight * (2.0 * fb - 1.0);
+                    }
+                }
                 vec3 c = cachedLit * rainTone * mix(0.92, 1.08, n.b);
                 extinction += e;
                 colourSum += c * e;

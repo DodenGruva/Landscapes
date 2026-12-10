@@ -329,12 +329,15 @@ public class VintageHorizonsConfig
 
     /// <summary>
     /// The look of far cloud shadows and rain shafts (<see cref="Render.CloudLook"/>): Developer >
-    /// Clouds' dials and `.dlclouds shadowdepth|seamfade|raintone|raindensity|rainclouds`.
+    /// Clouds' dials and `.dlclouds raintone|raindensity|tufts|tuftspeed|tuftbend|rainclouds`.
     /// </summary>
     public float FarCloudsShadowDepth = Render.CloudLook.Default.ShadowDepth;
     public float FarCloudsShadowSeamFade = Render.CloudLook.Default.ShadowSeamFade;
     public float FarCloudsRainTone = Render.CloudLook.Default.RainTone;
     public float FarCloudsRainDensity = Render.CloudLook.Default.RainDensity;
+    public float FarCloudsRainTuftGain = Render.CloudLook.Default.RainTuftGain;
+    public float FarCloudsRainTuftFallSpeed = Render.CloudLook.Default.RainTuftFallSpeed;
+    public float FarCloudsRainTuftBend = Render.CloudLook.Default.RainTuftBend;
     public float FarCloudsRainClouds = Render.CloudLook.Default.RainClouds;
     public float FarCloudsStormCoverage = Render.CloudLook.Default.StormCoverage;
     public float FarCloudsStormThickness = Render.CloudLook.Default.StormThickness;
@@ -392,6 +395,54 @@ public class VintageHorizonsConfig
     /// (owner, 2026-11-03). A config from before this field reads 0.
     /// </summary>
     public int PresetPromptRound = 0;
+
+    internal CloudLook ToCloudLook() => new CloudLook(FarCloudsShadowDepth, FarCloudsShadowSeamFade,
+        FarCloudsRainTone, FarCloudsRainDensity, FarCloudsRainClouds, TerrainShadows,
+        SmallTerrainShadows, HazeStrength, HazeDistanceKm,
+        FarCloudsStormCoverage, FarCloudsStormThickness, FarCloudsStormDarkening,
+        WetGround, SnowGround, HailGround,
+        DistantLightning, LightningRate, LightningBrightness, LightningSize,
+        LightningBolts, LightningGroundGlow, ThunderVolume, LightningSkyGlow,
+        LightningGroundGlowArea, LightningBoltGlowArea, TerrainShadowsOn,
+        ShadowFaceContrast, LowSunShadows, SunDiscSoftnessDeg,
+        FarCloudsRainTuftGain, FarCloudsRainTuftFallSpeed, FarCloudsRainTuftBend).Normalize();
+
+    internal void ApplyCloudLook(CloudLook look)
+    {
+        look = look.Normalize();
+        FarCloudsShadowDepth = look.ShadowDepth;
+        FarCloudsShadowSeamFade = look.ShadowSeamFade;
+        FarCloudsRainTone = look.RainTone;
+        FarCloudsRainDensity = look.RainDensity;
+        FarCloudsRainTuftGain = look.RainTuftGain;
+        FarCloudsRainTuftFallSpeed = look.RainTuftFallSpeed;
+        FarCloudsRainTuftBend = look.RainTuftBend;
+        FarCloudsRainClouds = look.RainClouds;
+        FarCloudsStormCoverage = look.StormCoverage;
+        FarCloudsStormThickness = look.StormThickness;
+        FarCloudsStormDarkening = look.StormDarkening;
+        TerrainShadows = look.TerrainShadows;
+        TerrainShadowsOn = look.Shadows;
+        SmallTerrainShadows = look.SmallShadows;
+        ShadowFaceContrast = look.ShadowContrast;
+        LowSunShadows = look.LowSunShadows;
+        SunDiscSoftnessDeg = look.SunDiscSoftnessDeg;
+        HazeStrength = look.HazeStrength;
+        HazeDistanceKm = look.HazeDistanceKm;
+        WetGround = look.WetGround;
+        SnowGround = look.SnowGround;
+        HailGround = look.HailGround;
+        DistantLightning = look.Lightning;
+        LightningRate = look.LightningRate;
+        LightningBrightness = look.LightningBrightness;
+        LightningSize = look.LightningSize;
+        LightningBolts = look.LightningBolts;
+        LightningGroundGlow = look.GroundGlow;
+        ThunderVolume = look.ThunderVolume;
+        LightningSkyGlow = look.SkyGlow;
+        LightningGroundGlowArea = look.GroundGlowArea;
+        LightningBoltGlowArea = look.BoltGlowArea;
+    }
 }
 
 /// <summary>The normal 50 ms game-tick cadence, expressed over a pause-safe monotonic clock.</summary>
@@ -518,6 +569,7 @@ public partial class VintageHorizonsModSystem : ModSystem
     /// <summary>What `.dlclouds` reports: Far Clouds, its fill, far climate, rain and lightning.</summary>
     string CloudsStatus() => FarClouds.Describe(capi) + " " + FarClimateStatus()
         + " " + (renderer?.RainShaftsStatus ?? "rain shafts: no terrain renderer")
+        + "; " + RainTuftLookText(ConfiguredCloudLook())
         + "; " + (renderer?.WeatherGroundStatus() ?? "ground under weather: no terrain renderer")
         + "; " + (renderer?.LightningStatus ?? "distant lightning: no terrain renderer") + ".";
 
@@ -4771,15 +4823,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         SaveCloudLook(preset.ApplyTo(ConfiguredCloudLook()));
     }
 
-    CloudLook ConfiguredCloudLook() => new CloudLook(config.FarCloudsShadowDepth, config.FarCloudsShadowSeamFade,
-        config.FarCloudsRainTone, config.FarCloudsRainDensity, config.FarCloudsRainClouds, config.TerrainShadows,
-        config.SmallTerrainShadows, config.HazeStrength, config.HazeDistanceKm,
-        config.FarCloudsStormCoverage, config.FarCloudsStormThickness, config.FarCloudsStormDarkening,
-        config.WetGround, config.SnowGround, config.HailGround,
-        config.DistantLightning, config.LightningRate, config.LightningBrightness, config.LightningSize,
-        config.LightningBolts, config.LightningGroundGlow, config.ThunderVolume, config.LightningSkyGlow,
-        config.LightningGroundGlowArea, config.LightningBoltGlowArea, config.TerrainShadowsOn,
-        config.ShadowFaceContrast, config.LowSunShadows, config.SunDiscSoftnessDeg).Normalize();
+    CloudLook ConfiguredCloudLook() => config.ToCloudLook();
 
     /// <summary>Puts a cloud look in force at once, without saving it: the dials preview with this.</summary>
     void ApplyCloudLook(CloudLook look)
@@ -4791,6 +4835,9 @@ public partial class VintageHorizonsModSystem : ModSystem
         if (renderer == null) return;
         renderer.OrderedRainTone = look.RainTone;
         renderer.OrderedPrecipitationDensity = look.RainDensity;
+        renderer.OrderedRainTuftGain = look.RainTuftGain;
+        renderer.OrderedRainTuftFallSpeed = look.RainTuftFallSpeed;
+        renderer.OrderedRainTuftBend = look.RainTuftBend;
         renderer.TerrainShadowStrength = look.TerrainShadowsInForce;
         renderer.SmallShadowShare = look.SmallShadows;
         renderer.ShadowFaceContrast = look.ShadowContrast;
@@ -4807,37 +4854,8 @@ public partial class VintageHorizonsModSystem : ModSystem
     /// <summary>Applies a cloud look and saves it: the dials' Save and the `.dlclouds` numbers.</summary>
     void SaveCloudLook(CloudLook look)
     {
-        look = look.Normalize();
         ApplyCloudLook(look);
-        config.FarCloudsShadowDepth = look.ShadowDepth;
-        config.FarCloudsShadowSeamFade = look.ShadowSeamFade;
-        config.FarCloudsRainTone = look.RainTone;
-        config.FarCloudsRainDensity = look.RainDensity;
-        config.FarCloudsRainClouds = look.RainClouds;
-        config.FarCloudsStormCoverage = look.StormCoverage;
-        config.FarCloudsStormThickness = look.StormThickness;
-        config.FarCloudsStormDarkening = look.StormDarkening;
-        config.TerrainShadows = look.TerrainShadows;
-        config.TerrainShadowsOn = look.Shadows;
-        config.SmallTerrainShadows = look.SmallShadows;
-        config.ShadowFaceContrast = look.ShadowContrast;
-        config.LowSunShadows = look.LowSunShadows;
-        config.SunDiscSoftnessDeg = look.SunDiscSoftnessDeg;
-        config.HazeStrength = look.HazeStrength;
-        config.HazeDistanceKm = look.HazeDistanceKm;
-        config.WetGround = look.WetGround;
-        config.SnowGround = look.SnowGround;
-        config.HailGround = look.HailGround;
-        config.DistantLightning = look.Lightning;
-        config.LightningRate = look.LightningRate;
-        config.LightningBrightness = look.LightningBrightness;
-        config.LightningSize = look.LightningSize;
-        config.LightningBolts = look.LightningBolts;
-        config.LightningGroundGlow = look.GroundGlow;
-        config.ThunderVolume = look.ThunderVolume;
-        config.LightningSkyGlow = look.SkyGlow;
-        config.LightningGroundGlowArea = look.GroundGlowArea;
-        config.LightningBoltGlowArea = look.BoltGlowArea;
+        config.ApplyCloudLook(look);
         SaveConfig();
     }
 
@@ -4848,14 +4866,18 @@ public partial class VintageHorizonsModSystem : ModSystem
         look.ShadowContrast, look.LowSunShadows,
         look.SunDiscSoftnessDeg <= 0f ? "off" : look.SunDiscSoftnessDeg.ToString("0.0#", System.Globalization.CultureInfo.InvariantCulture) + "°");
 
+    static string RainTuftLookText(CloudLook look) => string.Format(System.Globalization.CultureInfo.InvariantCulture,
+        "rain tufts {0:0.00}, tuft fall {1:0} b/s, tuft bend {2:0.00}",
+        look.RainTuftGain, look.RainTuftFallSpeed, look.RainTuftBend);
+
     static string CloudLookText(CloudLook look) => string.Format(System.Globalization.CultureInfo.InvariantCulture,
-        "rain tone {0:0.00}, rain density {1:0.00}, "
+        "rain tone {0:0.00}, rain density {1:0.00}, {11}, "
             + "storm clouds {2:0.00}, coverage {3:0.00}, thickness {4:0.00}, darkening {5:0.00}, "
             + "haze {6:0.00} reaching two thirds at {7:0.0} km, "
             + "wet ground {8:0.00}, snow on ground {9:0.00}, hail on ground {10:0.00}",
         look.RainTone, look.RainDensity, look.RainClouds,
         look.StormCoverage, look.StormThickness, look.StormDarkening,
-        look.HazeStrength, look.HazeDistanceKm, look.WetGround, look.SnowGround, look.HailGround);
+        look.HazeStrength, look.HazeDistanceKm, look.WetGround, look.SnowGround, look.HailGround, RainTuftLookText(look));
 
     LodWorldGenPreferences ConfiguredWorldGenPreferences()
     {
@@ -5822,7 +5844,8 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + FarClouds.MinReachBlocks + "-" + FarClouds.MaxReachBlocks + ") | rain on|off | volume on|off | groupskip auto|on|off (session only) | columns on|off (session diagnostic) | climate on|off | fill on|local|off "
                 + "(where the game has no weather: on follows the land's climate, local copies yours) | here (the rain where "
                 + "you stand, the game's against the far weather's; logged). Saved. The look, also on Developer &gt; Clouds: "
-                + "raintone 0-1.5 | raindensity 0-4 | rainclouds 0-1 (storm cloud strength) "
+                + "raintone 0-1.5 | raindensity 0-4 | tufts 0-1 (0 restores static rain) "
+                + "| tuftspeed 0-64 (whole blocks/s) | tuftbend 0-2 (bend multiplier) | rainclouds 0-1 (storm cloud strength) "
                 + "| stormcoverage 0-1 | stormthickness 0-1 | stormdarkening 0-1 | haze 0-1 (distance haze at the horizon; 0 off) "
                 + "| hazedistance 0.5-16 (kilometres past vanilla to two thirds of it) | wetground 0-1 (rain darkens "
                 + "distant ground under it; 0 off) | snowground 0-1 (snow lightens it) | hailground 0-1 (hail lightens "
@@ -5842,7 +5865,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 if (value == "" || (!FarClouds.Installed && value != "climate" && value != "haze" && value != "hazedistance"))
                     return TextCommandResult.Success("[Landscapes] " + CloudsStatus());
 
-                if (value is "raintone" or "raindensity" or "rainclouds"
+                if (value is "raintone" or "raindensity" or "tufts" or "tuftspeed" or "tuftbend" or "rainclouds"
                     or "stormcoverage" or "stormthickness" or "stormdarkening"
                     or "haze" or "hazedistance" or "wetground" or "snowground" or "hailground")
                 {
@@ -5855,6 +5878,9 @@ public partial class VintageHorizonsModSystem : ModSystem
                     {
                         "raintone" => look with { RainTone = dial },
                         "raindensity" => look with { RainDensity = dial },
+                        "tufts" => look with { RainTuftGain = dial },
+                        "tuftspeed" => look with { RainTuftFallSpeed = dial },
+                        "tuftbend" => look with { RainTuftBend = dial },
                         "rainclouds" => look with { RainClouds = dial },
                         "stormcoverage" => look with { StormCoverage = dial },
                         "stormthickness" => look with { StormThickness = dial },
