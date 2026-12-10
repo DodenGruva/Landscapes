@@ -1495,9 +1495,9 @@ internal sealed class VintageHorizonsConfigDialog : GuiDialog
             + "Needs Far Clouds. (.dlclouds rainclouds)",
             100, look => look.RainClouds, (look, v) => look with { RainClouds = v }),
         new("storm-darkening", "Storm darkening",
-            "How much the storm dims its cloud. At 100%, full-strength precipitation can dim it by up to 18%. "
-            + "(.dlclouds stormdarkening)",
-            100, look => look.StormDarkening, (look, v) => look with { StormDarkening = v }),
+            "Dims clouds above precipitation. At 100%, full-strength rain and hail can reduce cloud brightness by up to 75%, "
+            + "and snow by up to 18%. (.dlclouds stormdarkening)",
+            125, look => look.StormDarkening, (look, v) => look with { StormDarkening = v }),
         new("storm-coverage", "Storm coverage",
             "How much the storm fills in thin or missing cloud cover. (.dlclouds stormcoverage)",
             100, look => look.StormCoverage, (look, v) => look with { StormCoverage = v }),

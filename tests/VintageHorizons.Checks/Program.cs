@@ -123,6 +123,19 @@ public static class Program
 
     public static int Main(string[] args)
     {
+        // The OpenGL harness compiles the source produced by the same rewrite as the runtime.
+        if (args is ["--cloudmap-patch", string input, string output])
+        {
+            if (!Render.CloudLightningShaderPatcher.TryPatch(File.ReadAllText(input), out string shader, out string reason)
+                || !shader.Contains("uniform int vhRainLiftReady;", StringComparison.Ordinal))
+            {
+                Console.Error.WriteLine(reason.Length == 0 ? "The cloud map rain-lift anchors are missing." : reason);
+                return 1;
+            }
+            File.WriteAllText(output, shader);
+            return 0;
+        }
+
         // Only a bare word filters; anything dash-prefixed is a host flag that leaked
         // through `dotnet run` rather than something a caller meant for us. Treating one
         // as a suite filter silently runs nothing and still exits zero, which is the

@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using HarmonyLib;
 using OpenTK.Graphics.OpenGL4;
+using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.Client.NoObf;
 
@@ -15,10 +16,8 @@ namespace VintageHorizons.Render;
 /// of flashes to that pass in memory when the game loads it: each tile near a flash brightens toward a
 /// cold white, so a storm cloud lights from inside wherever it is drawn, and the rain under it with it.
 ///
-/// <para>The same hooks as <see cref="VanillaShadowShaderPatcher"/>, with its own Harmony id: after the
-/// engine loads a program's source, after it compiles, and after it is put in use. If the anchors are
-/// missing nothing is changed; if the changed source fails to compile the game's own is restored and
-/// compiled untouched, and the clouds are exactly the game's.</para>
+/// The same pass can publish the ambient RGB removed by storm cloud darkening in the map's
+/// unused green channel. That lets falling precipitation keep the reference cloud lighting.
 /// </summary>
 internal sealed class CloudLightningShaderPatcher : IDisposable
 {
@@ -27,6 +26,11 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
 
     /// <summary>The last line of the game's colour work, after fog and point lights.</summary>
     internal const string LightAnchor = "colour.rgb += vec3(0.1, 0.5, 0.1) * nightVisionStrength;";
+    internal const string BrightnessAnchor = "float cloudBrightness    = data1.a;";
+    internal const string GreyscaleAnchor = "(0.1 + cloudBrightness * 0.7)";
+    internal const string PreFogAnchor = "colour.rgb *= max(1, 0.9 + skyGlow.a/10);";
+    internal const string TileGreenAnchor = "tile.g = 0.0;";
+    const string RainLiftUniform = "vhRainLiftReady";
 
     static readonly Regex MainAnchor = new(@"void\s+main\s*\(\s*\)\s*\{", RegexOptions.CultureInvariant);
 
@@ -34,18 +38,25 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
 
     readonly Harmony harmony = new(HarmonyId);
     readonly List<MethodBase> patchedMethods = new();
-    readonly ConditionalWeakTable<ShaderProgram, string[]> pendingOriginals = new();
+    sealed record PatchSources(string Original, string? LightningOnly, bool RainLift);
+    sealed record Locations(int ProgramId, int Count, int Flashes, int Colour, int RainLift);
+    readonly ConditionalWeakTable<ShaderProgram, PatchSources> pending = new();
     // Every compiled copy: a shader reload compiles the registered program and the game's new one.
-    readonly Dictionary<int, (int Count, int Flashes, int Colour)> programs = new();
+    readonly ConditionalWeakTable<ShaderProgram, Locations> programs = new();
     Func<int>? onUse;
     ILogger? logger;
     bool installed;
-    bool recovering;
+    bool rainLiftWarned;
     string? failure;
 
     internal bool Installed => installed;
-    internal bool Patched => programs.Count > 0;
+    internal bool Patched => programs.Any(entry => entry.Value.Count >= 0);
+    internal bool RainLiftPatched => programs.Any(entry => entry.Value.RainLift >= 0);
     internal string? Failure => failure;
+
+    internal static bool HasRainLift(IShaderProgram? program) =>
+        program is ShaderProgram shader && Volatile.Read(ref active) is { } self
+        && self.programs.TryGetValue(shader, out var at) && at.RainLift >= 0 && at.ProgramId == shader.ProgramId;
 
     /// <summary>The flashes for this frame: x, z relative to the player, radius, light; four floats each.</summary>
     internal readonly float[] Flashes = new float[StormLightning.MaxFlashes * 4];
@@ -103,58 +114,80 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
     static void AfterUse(ShaderProgramBase __instance)
     {
         CloudLightningShaderPatcher? self = Volatile.Read(ref active);
-        if (self != null && self.programs.Count > 0
-            && self.programs.TryGetValue(__instance.ProgramId, out var locations))
-            self.OnUse(locations);
+        if (self != null && __instance is ShaderProgram program
+            && self.programs.TryGetValue(program, out var locations) && locations.ProgramId == program.ProgramId)
+            self.OnUse(program, locations);
     }
 
     void OnLoad(ShaderProgram program)
     {
-        if (recovering || program?.FragmentShader == null || program.PassName != PassName) return;
+        if (program?.FragmentShader == null || program.PassName != PassName) return;
+        pending.Remove(program);
+        programs.Remove(program);
         string original = program.FragmentShader.Code;
-        if (!TryPatch(original, out string patched, out string reason))
+        if (!TryPatch(original, includeRainLift: true, out string patched, out string reason,
+                out string? lightning, out bool rainLift))
         {
             Fail("its source did not have the expected shape (" + reason + ")");
             return;
         }
-        pendingOriginals.Remove(program);
-        pendingOriginals.Add(program, [original]);
+        pending.Add(program, new(original, lightning, rainLift));
         program.FragmentShader.Code = patched;
     }
 
     void OnCompiled(ShaderProgram program, ref bool result)
     {
-        if (recovering || program == null || !pendingOriginals.TryGetValue(program, out string[]? original)) return;
-        pendingOriginals.Remove(program);
-        if (result && !program.LoadError && program.ProgramId > 0 && program.HasUniform("vhFlashCount"))
+        if (!pending.TryGetValue(program, out PatchSources? sources)) return;
+        pending.Remove(program);
+        if (result && Remember(program, sources.LightningOnly != null, sources.RainLift)) return;
+
+        if (sources.RainLift)
         {
-            int id = program.ProgramId;
-            programs[id] = (GL.GetUniformLocation(id, "vhFlashCount"), GL.GetUniformLocation(id, "vhFlashes"),
-                GL.GetUniformLocation(id, "vhFlashColour"));
-            failure = null;
-            return;
+            if (!rainLiftWarned)
+            {
+                rainLiftWarned = true;
+                logger?.Warning("[Landscapes] the rain lighting correction could not be compiled. "
+                    + "Storm clouds are using the original brightness curve.");
+            }
+            if (sources.LightningOnly is { } lightning
+                && Recompile(program, lightning) && Remember(program, lightning: true, rainLift: false))
+            {
+                result = true;
+                return;
+            }
         }
 
-        // Fail open: the game's own source, compiled untouched.
-        Fail("the changed cloud shader did not compile; the game's own was restored");
-        programs.Remove(program.ProgramId);
-        recovering = true;
-        try
-        {
-            program.LoadError = false;
-            program.FragmentShader.Code = original[0];
-            program.uniformLocations.Clear();
-            program.textureLocations.Clear();
-            result = program.Compile();
-        }
-        finally
-        {
-            recovering = false;
-        }
+        Fail("the changed cloud shader did not compile and the game's own was restored");
+        result = Recompile(program, sources.Original);
     }
 
-    void OnUse((int Count, int Flashes, int Colour) at)
+    bool Remember(ShaderProgram program, bool lightning, bool rainLift)
     {
+        int id = program.ProgramId;
+        if (program.LoadError || id <= 0) return false;
+        int count = lightning ? GL.GetUniformLocation(id, "vhFlashCount") : -1;
+        int ready = rainLift ? GL.GetUniformLocation(id, RainLiftUniform) : -1;
+        if ((lightning && count < 0) || (rainLift && ready < 0)) return false;
+
+        programs.Add(program, new(id, count,
+            lightning ? GL.GetUniformLocation(id, "vhFlashes") : -1,
+            lightning ? GL.GetUniformLocation(id, "vhFlashColour") : -1, ready));
+        failure = lightning ? null : "its source did not have the expected lightning anchors";
+        return true;
+    }
+
+    static bool Recompile(ShaderProgram program, string source)
+    {
+        program.LoadError = false;
+        program.FragmentShader.Code = source;
+        program.uniformLocations.Clear();
+        program.textureLocations.Clear();
+        return program.Compile();
+    }
+
+    void OnUse(ShaderProgram program, Locations at)
+    {
+        if (at.RainLift >= 0) GL.Uniform1(at.RainLift, RainClouds.RainLiftReady(program) ? 1 : 0);
         if (at.Count < 0) return;
         int count = 0;
         try
@@ -237,15 +270,48 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
 
     internal const string Application = "\n    if (vhFlashCount > 0) colour.rgb += vhFlashLight(tilePosition);";
 
-    /// <summary>
-    /// The game's cloud colour source with the flashes added: declarations before <c>main</c>, the
-    /// light after the last of the game's colour work. False, with why, when either anchor is missing
-    /// or the source is already changed.
-    /// </summary>
-    internal static bool TryPatch(string source, out string patched, out string reason)
+    internal const string RainLiftDeclarations = """
+        uniform int vhRainLiftReady;
+
+        float vhPackRainLift(vec3 rgb) {
+            float peak = max(rgb.r, max(rgb.g, rgb.b));
+            if (!(peak > 0.0)) return 0.0;
+            int exponent = int(clamp(ceil(log2(peak)), -32.0, 31.0));
+            float scale = exp2(float(exponent));
+            uvec3 mantissa = uvec3(roundEven(clamp(rgb / scale, 0.0, 1.0) * 255.0));
+            uint payload = mantissa.r | (mantissa.g << 8u) | (mantissa.b << 16u);
+            if (payload == 0u) return 0.0;
+            // The bias keeps the 30-bit payload in the finite, normal float range.
+            payload |= uint(exponent + 32) << 24u;
+            return uintBitsToFloat(payload + 0x00800000u);
+        }
+
+        """;
+
+    internal const string ReadVisibleBrightness = """
+
+            float vhDeltaB = vhRainLiftReady != 0 ? clamp(data2.g, 0.0, cloudBrightness) : 0.0;
+            float vhVisibleB = max(0.0, cloudBrightness - vhDeltaB);
+        """;
+    internal const string CapturePreFog = "\n    vec3 vhPreFog = colour.rgb;";
+    internal const string PackRainLift = """
+        vec3 vhDeltaRGB = vhDeltaB > 0.0
+                ? vhPreFog * (1.0 - fogAmountf) * (0.7 * vhDeltaB) / (0.1 + 0.7 * vhVisibleB)
+                : vec3(0.0);
+            tile.g = vhPackRainLift(vhDeltaRGB);
+        """;
+
+    internal static bool TryPatch(string source, out string patched, out string reason, bool includeRainLift = true) =>
+        TryPatch(source, includeRainLift, out patched, out reason, out _, out _);
+
+    static bool TryPatch(string source, bool includeRainLift, out string patched, out string reason,
+        out string? lightning, out bool rainLift)
     {
         patched = source;
-        if (source.Contains("vhFlashCount", StringComparison.Ordinal))
+        lightning = null;
+        rainLift = false;
+        if (source.Contains("vhFlashCount", StringComparison.Ordinal)
+            || source.Contains(RainLiftUniform, StringComparison.Ordinal))
         {
             reason = "already changed";
             return false;
@@ -257,18 +323,36 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
             return false;
         }
         int light = source.IndexOf(LightAnchor, main.Index, StringComparison.Ordinal);
-        if (light < 0)
+        if (light >= 0 && source.Contains("vec3 tilePosition", StringComparison.Ordinal))
         {
-            reason = "no night-vision line";
-            return false;
+            lightning = source.Insert(light + LightAnchor.Length, Application).Insert(main.Index, Declarations);
+            patched = lightning;
         }
-        if (!source.Contains("tilePosition", StringComparison.Ordinal))
+        if (includeRainLift && HasRainLiftAnchors(source, main.Index))
         {
-            reason = "no tilePosition";
-            return false;
+            int brightness = patched.IndexOf(BrightnessAnchor, main.Index, StringComparison.Ordinal);
+            int preFog = patched.IndexOf(PreFogAnchor, brightness, StringComparison.Ordinal);
+            patched = patched.Insert(preFog + PreFogAnchor.Length, CapturePreFog)
+                .Insert(brightness + BrightnessAnchor.Length, ReadVisibleBrightness)
+                .Replace(GreyscaleAnchor, "(0.1 + vhVisibleB * 0.7)", StringComparison.Ordinal)
+                .Replace(TileGreenAnchor, PackRainLift, StringComparison.Ordinal)
+                .Insert(main.Index, RainLiftDeclarations);
+            rainLift = true;
         }
-        patched = source.Insert(light + LightAnchor.Length, Application).Insert(main.Index, Declarations);
-        reason = "";
-        return true;
+        reason = rainLift || lightning != null ? "" : "the cloud lighting anchors are missing";
+        return rainLift || lightning != null;
+    }
+
+    static bool HasRainLiftAnchors(string source, int main)
+    {
+        const string input = "vec4 data2 = texelFetch(mapData2,";
+        int data2 = source.IndexOf(input, main, StringComparison.Ordinal);
+        int brightness = source.IndexOf(BrightnessAnchor, main, StringComparison.Ordinal);
+        int greyscale = source.IndexOf(GreyscaleAnchor, main, StringComparison.Ordinal);
+        int preFog = source.IndexOf(PreFogAnchor, main, StringComparison.Ordinal);
+        int fog = source.IndexOf("float fogAmountf =", main, StringComparison.Ordinal);
+        int output = source.IndexOf(TileGreenAnchor, main, StringComparison.Ordinal);
+        return data2 >= main && brightness > data2 && greyscale > brightness
+            && preFog > greyscale && fog > preFog && output > fog;
     }
 }

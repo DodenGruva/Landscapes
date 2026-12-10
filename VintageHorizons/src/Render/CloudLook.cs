@@ -23,7 +23,7 @@ namespace VintageHorizons.Render;
 /// kilometres at which it has reached about two thirds of its strength, 0.5-16.</param>
 /// <param name="StormCoverage">Strength of the opacity floor for clouds above precipitation, 0-1.</param>
 /// <param name="StormThickness">Strength of the thickness and shape response above precipitation, 0-1.</param>
-/// <param name="StormDarkening">Strength of the brightness reduction above precipitation, 0-1.</param>
+/// <param name="StormDarkening">Strength of the brightness reduction above precipitation, 0-1.25.</param>
 /// <param name="WetGround">How much rain darkens the distant ground under it, as wet ground, 0 off, 0-1 (dev.43).</param>
 /// <param name="SnowGround">How far falling snow lightens the ground under it toward snow white, 0 off, 0-1.</param>
 /// <param name="HailGround">How far falling hail lightens the ground under it toward a pale blue-white, 0 off, 0-1.</param>
@@ -80,8 +80,8 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
     /// <summary>Sun-disc softness for distant ridge shadows, in degrees (0 = point sun, max 3.5).</summary>
     internal const float DefaultSunDiscSoftnessDeg = HorizonSunDiscMath.DefaultSunDiscRadiusDeg;
 
-    internal const float DefaultRainTuftGain = 0.65f, DefaultRainTuftFallSpeed = 32f, DefaultRainTuftBend = 1.5f,
-        DefaultRainEddySpeed = 1f, DefaultRainShaftWeave = 1f;
+    internal const float DefaultRainTuftGain = 0.65f, DefaultRainTuftFallSpeed = 48f, DefaultRainTuftBend = 1.5f,
+        DefaultRainEddySpeed = 1f, DefaultRainShaftWeave = 0.5f;
 
     /// <summary>Shadow depth 0.55 and rain tone 0.35 are the owner's own, set by hand against his reference screenshots (2026-11-17).</summary>
     internal static readonly CloudLook Default = new(0.55f, 0f, 0.35f, 1f, 1f, 0.6f, 1f, 0.6f, 3f, 1f, 1f, 1f);
@@ -90,7 +90,8 @@ internal sealed record CloudLook(float ShadowDepth, float ShadowSeamFade, float 
         Math.Clamp(ShadowDepth, 0f, 1f), Math.Clamp(ShadowSeamFade, 0f, 1f), Math.Clamp(RainTone, 0f, 1.5f),
         Math.Clamp(RainDensity, 0f, 4f), Math.Clamp(RainClouds, 0f, 1f), Math.Clamp(TerrainShadows, 0f, 1f),
         Math.Clamp(SmallShadows, 0f, 1f), Math.Clamp(HazeStrength, 0f, 1f), Math.Clamp(HazeDistanceKm, 0.5f, 16f),
-        Math.Clamp(StormCoverage, 0f, 1f), Math.Clamp(StormThickness, 0f, 1f), Math.Clamp(StormDarkening, 0f, 1f),
+        Math.Clamp(StormCoverage, 0f, 1f), Math.Clamp(StormThickness, 0f, 1f),
+        float.IsNaN(StormDarkening) ? Default.StormDarkening : Math.Clamp(StormDarkening, 0f, 1.25f),
         Math.Clamp(WetGround, 0f, 1f), Math.Clamp(SnowGround, 0f, 1f), Math.Clamp(HailGround, 0f, 1f),
         Lightning, Math.Clamp(LightningRate, 0f, 4f), Math.Clamp(LightningBrightness, 0f, 3f),
         Math.Clamp(LightningSize, 0.25f, 3f), Math.Clamp(LightningBolts, 0f, 1f), Math.Clamp(GroundGlow, 0f, 6f),

@@ -5855,7 +5855,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "| tuftspeed 0-128 (whole blocks/s) | tuftbend 0-2 (bend multiplier) "
                 + "| eddies 0-3 (eddy speed multiplier) | shaftweave 0-2 (0 keeps broad shafts static) "
                 + "| rainclouds 0-1 (storm cloud strength) "
-                + "| stormcoverage 0-1 | stormthickness 0-1 | stormdarkening 0-1 | haze 0-1 (distance haze at the horizon; 0 off) "
+                + "| stormcoverage 0-1 | stormthickness 0-1 | stormdarkening 0-1.25 | haze 0-1 (distance haze at the horizon; 0 off) "
                 + "| hazedistance 0.5-16 (kilometres past vanilla to two thirds of it) | wetground 0-1 (rain darkens "
                 + "distant ground under it; 0 off) | snowground 0-1 (snow lightens it) | hailground 0-1 (hail lightens "
                 + "it, a little blue) | lightning on|off|test (flashes rolling through storm clouds; test lights one "

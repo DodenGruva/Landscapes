@@ -275,8 +275,13 @@ public static class FarRainChecks
 
     static void RainTuftParameters(Check c)
     {
-        c.Eq((1.0 / 19, 1.0 / 14.2, 1.0 / 40, 1.0 / 52),
-            LodTerrainRenderer.ComputeRainAnimationRates(32f, 1f), "default eddy and weave cycle rates");
+        CloudLook defaults = CloudLook.Default;
+        double speedScale = Math.Sqrt(1.5);
+        c.Eq((speedScale / 19, speedScale / 14.2, speedScale / 40, speedScale / 52),
+            LodTerrainRenderer.ComputeRainAnimationRates(defaults.RainTuftFallSpeed, defaults.RainEddySpeed),
+            "default eddy and weave cycle rates at 48 blocks/s");
+        c.Eq(20f, LodTerrainRenderer.ComputeRainWeaveAmplitude(defaults.RainShaftWeave),
+            "default 50% weave gives a 20-block amplitude");
         c.Eq((42f, 36f), LodTerrainRenderer.ComputeRainTuftBend(1.5f), "approved tuft bend at 150%");
         c.Eq((0f, 0f), LodTerrainRenderer.ComputeRainTuftBend(0f), "zero bend disables both axes");
         c.Eq((56f, 36.7f), LodTerrainRenderer.ComputeRainTuftBend(2f), "vertical bend saturates before folding");
@@ -285,7 +290,7 @@ public static class FarRainChecks
             LodTerrainRenderer.ComputeRainWeaveAmplitude(1f), LodTerrainRenderer.ComputeRainWeaveAmplitude(2f)),
             "weave amplitude is 40 blocks per unit of the dial");
 
-        foreach (float fall in new[] { 0f, 1f, 8f, 32f, 128f })
+        foreach (float fall in new[] { 0f, 1f, 8f, 32f, defaults.RainTuftFallSpeed, 128f })
         foreach (float eddy in new[] { 0f, 1f, 3f })
         foreach (float bend in new[] { 0f, 1.5f, 2f })
         {
@@ -333,14 +338,18 @@ public static class FarRainChecks
             (look.RainTuftGain, look.RainTuftFallSpeed, look.RainTuftBend, look.RainEddySpeed, look.RainShaftWeave);
 
         var defaults = Animation(CloudLook.Default);
-        c.Eq((0.65f, 32f, 1.5f, 1f, 1f), defaults, "default rain animation dials");
+        c.Eq((0.65f, 48f, 1.5f, 1f, 0.5f), defaults, "default rain animation dials");
         var legacy = Newtonsoft.Json.JsonConvert.DeserializeObject<VintageHorizonsConfig>("{\"FarCloudsRainTone\":0.5}")!;
         c.Eq(defaults, Animation(legacy.ToCloudLook()), "a saved config without animation dials uses the defaults");
         c.Eq(0.5f, legacy.ToCloudLook().RainTone, "the legacy config retains its saved rain tone");
         var dev62 = Newtonsoft.Json.JsonConvert.DeserializeObject<VintageHorizonsConfig>(
             "{\"FarCloudsRainTuftGain\":0.5,\"FarCloudsRainTuftFallSpeed\":64,\"FarCloudsRainTuftBend\":1.25}")!;
-        c.Eq((0.5f, 64f, 1.25f, 1f, 1f), Animation(dev62.ToCloudLook()),
+        c.Eq((0.5f, 64f, 1.25f, 1f, 0.5f), Animation(dev62.ToCloudLook()),
             "dev.62 retains its saved tuft dials and defaults the two new dials");
+        var dev63 = Newtonsoft.Json.JsonConvert.DeserializeObject<VintageHorizonsConfig>(
+            "{\"FarCloudsRainTuftFallSpeed\":32,\"FarCloudsRainShaftWeave\":1.0,\"FarCloudsStormDarkening\":1.0}")!.ToCloudLook();
+        c.Eq((32f, 1f, 1f), (dev63.RainTuftFallSpeed, dev63.RainShaftWeave, dev63.StormDarkening),
+            "saved dev.63 rain dials keep their explicit values");
 
         CloudLook lower = CloudLook.Default with
             { RainTuftGain = -1f, RainTuftFallSpeed = -2f, RainTuftBend = -3f, RainEddySpeed = -1f, RainShaftWeave = -1f };
@@ -359,7 +368,7 @@ public static class FarRainChecks
         CloudLook custom = legacy.ToCloudLook() with
         {
             RainTuftGain = 0f, RainTuftFallSpeed = 23.6f, RainTuftBend = 1.75f,
-            RainEddySpeed = 2.25f, RainShaftWeave = 1.25f, HazeStrength = 0.3f
+            RainEddySpeed = 2.25f, RainShaftWeave = 1.25f, StormDarkening = 1.25f, HazeStrength = 0.3f
         };
         CloudLook normalized = custom.Normalize();
         c.Eq((0f, 24f, 1.75f, 2.25f, 1.25f), Animation(normalized), "normalize rounds fall speed to whole blocks per second");
@@ -370,7 +379,7 @@ public static class FarRainChecks
         c.Eq(24f, legacy.FarCloudsRainTuftFallSpeed, "the rounded fall speed is stored in the config");
         string json = Newtonsoft.Json.JsonConvert.SerializeObject(legacy);
         var reloaded = Newtonsoft.Json.JsonConvert.DeserializeObject<VintageHorizonsConfig>(json)!;
-        c.Eq(normalized, reloaded.ToCloudLook(), "the saved CloudLook round-trips custom animation values");
+        c.Eq(normalized, reloaded.ToCloudLook(), "the saved CloudLook round-trips custom animation and storm darkening");
         legacy.ApplyCloudLook(custom with
             { RainTuftGain = 0f, RainTuftFallSpeed = 0f, RainTuftBend = 0f, RainEddySpeed = 0f, RainShaftWeave = 0f });
         json = Newtonsoft.Json.JsonConvert.SerializeObject(legacy);

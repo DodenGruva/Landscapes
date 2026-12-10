@@ -200,6 +200,15 @@ vec2 measureCloud(float from, float to, float rayY, float opacity, float base, f
 }
 
 #if VH_CLOUDS_ONLY == 0
+// The cloud map's unused green channel carries the ambient RGB removed from the visible cloud.
+vec3 unpackRainLift(float encoded)
+{
+    if (encoded == 0.0) return vec3(0.0);
+    uint payload = floatBitsToUint(encoded) - 0x00800000u;
+    vec3 mantissa = vec3(uvec3(payload, payload >> 8u, payload >> 16u) & 255u);
+    return mantissa * (exp2(float(payload >> 24u) - 32.0) / 255.0);
+}
+
 // Integrate falling precipitation across [from, to] on a deterministic quadratic distance lattice
 // T(k) = 10*k + 0.25*k^2 (10.25 m near -> ~50 m at 2.5 km, covering 5 km in 123 steps; the
 // 144-step cap covers >6.6 km including steep pitched rays). Shorter steps suppress concentric
@@ -258,8 +267,9 @@ void marchFallSpan(inout vec4 result, float from, float to, vec3 ray,
             if (any(notEqual(cloudCell, lastCloudCell)))
             {
                 lastCloudCell = cloudCell;
-                cachedBase = cloudLevel + texelFetch(cloudMap, cloudCell, 0).b * cloudTileBlocks;
-                vec3 litCloud = texelFetch(cloudColour, cloudCell, 0).rgb;
+                vec4 cloudCellData = texelFetch(cloudMap, cloudCell, 0);
+                cachedBase = cloudLevel + cloudCellData.b * cloudTileBlocks;
+                vec3 litCloud = texelFetch(cloudColour, cloudCell, 0).rgb + unpackRainLift(cloudCellData.g);
                 vec3 neutral = vec3(dot(litCloud, vec3(0.299, 0.587, 0.114)));
                 cachedLit = mix(litCloud, neutral, 0.55);
             }

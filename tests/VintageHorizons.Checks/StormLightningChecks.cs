@@ -665,11 +665,57 @@ public static class StormLightningChecks
         c.Eq(Count(patched, "("), Count(patched, ")"), "parentheses still balance");
         c.True(patched.Contains($"uniform vec4 vhFlashes[{StormLightning.MaxFlashes}];", StringComparison.Ordinal),
             "the array holds as many flashes as the renderer sends");
-        c.Eq(game, patched.Replace(CloudLightningShaderPatcher.Declarations, "")
+        c.True(CloudLightningShaderPatcher.TryPatch(game, out string lightning, out _, includeRainLift: false),
+            "the game source can also compile with just lightning");
+        c.Eq(game, lightning.Replace(CloudLightningShaderPatcher.Declarations, "")
                 .Replace(CloudLightningShaderPatcher.Application, ""),
-            "nothing of the game's own source changes but the two insertions");
-        c.False(CloudLightningShaderPatcher.TryPatch(game.Replace(CloudLightningShaderPatcher.LightAnchor, ""), out _, out _),
-            "a cloud shader without the anchor is left alone");
+            "the lightning-only rewrite consists of two insertions");
+        const string gate = "uniform int vhRainLiftReady;";
+        c.True(patched.All(ch => ch <= 127) && Count(patched, gate) == 1 && patched.IndexOf(gate, StringComparison.Ordinal) < main,
+            "the cloudmap rewrite is ASCII and declares the lift gate once, above main");
+        c.True(patched.Contains(CloudLightningShaderPatcher.BrightnessAnchor + CloudLightningShaderPatcher.ReadVisibleBrightness,
+                StringComparison.Ordinal) && patched.Contains("(0.1 + vhVisibleB * 0.7)", StringComparison.Ordinal),
+            "cloud colour uses visible brightness and reads the spare input channel after the readiness gate");
+        c.True(patched.Contains(CloudLightningShaderPatcher.PreFogAnchor + CloudLightningShaderPatcher.CapturePreFog,
+                StringComparison.Ordinal) && Count(patched, "tile.g = vhPackRainLift(vhDeltaRGB);") == 1,
+            "the map packs the pre-fog ambient delta exactly once");
+        string missingGreen = game.Replace(CloudLightningShaderPatcher.TileGreenAnchor, "tile.g = 0.;");
+        c.True(CloudLightningShaderPatcher.TryPatch(missingGreen, out string fallback, out _),
+            "a missing rain-lift anchor still allows lightning");
+        c.Eq(lightning.Replace(CloudLightningShaderPatcher.TileGreenAnchor, "tile.g = 0.;"), fallback,
+            "missing rain-lift anchors select the exact lightning-only fallback");
+        c.False(CloudLightningShaderPatcher.TryPatch(fallback, out string repeated, out _), "fallback rewriting is idempotent");
+        c.Eq(fallback, repeated, "an already rewritten fallback stays byte-for-byte unchanged");
+        string missingLightning = game.Replace(CloudLightningShaderPatcher.LightAnchor, "");
+        c.True(CloudLightningShaderPatcher.TryPatch(missingLightning, out string lift, out _)
+                && lift.Contains(gate, StringComparison.Ordinal) && !lift.Contains("vhFlashCount", StringComparison.Ordinal),
+            "rain lift can still operate if only the lightning anchor is unavailable");
+        c.False(CloudLightningShaderPatcher.TryPatch(missingLightning, out _, out _, includeRainLift: false),
+            "a missing lightning anchor leaves the lightning-only attempt unchanged");
+        PackRainLift(c);
+    }
+
+    static void PackRainLift(Check c)
+    {
+        // Check the shared exponent, reserved zero and float carrier across its range.
+        // The OpenGL harness checks the actual GLSL producer and consumer together.
+        foreach (int e in Enumerable.Range(-32, 64))
+        {
+            float scale = MathF.Pow(2, e);
+            uint r = 255, g = 137, b = 1;
+            uint payload = ((uint)(e + 32) << 24) | (b << 16) | (g << 8) | r;
+            float encoded = BitConverter.UInt32BitsToSingle(payload + 0x00800000);
+            c.True(float.IsNormal(encoded) && encoded > 0f, "pack carriers stay positive, finite and normal");
+            uint decoded = BitConverter.SingleToUInt32Bits(encoded) - 0x00800000;
+            c.Eq(e, (int)(decoded >> 24) - 32, "the shared exponent round-trips");
+            c.Eq((r, g, b), (decoded & 255, decoded >> 8 & 255, decoded >> 16 & 255), "all three mantissas round-trip");
+            float step = scale / 255f;
+            float input = 0.538f * scale;
+            c.Near(input, (decoded >> 8 & 255) * step, step / 2,
+                "a color channel round-trips within half a mantissa step");
+        }
+        c.True(BitConverter.UInt32BitsToSingle(0x00800001) > 0f && float.IsNormal(BitConverter.UInt32BitsToSingle(0x407fffff)),
+            "the full usable packed range is separate from exact zero");
     }
 
     static int Count(string s, string part)

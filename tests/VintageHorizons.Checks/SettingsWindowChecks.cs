@@ -115,6 +115,17 @@ public static class SettingsWindowChecks
             "the fall slider displays whole blocks/s and advances one block/s per step");
 
         string storms = Regex.Match(dialog, @"CloudDial\[\] StormCloudDials =\s*\{([\s\S]*?)\};").Groups[1].Value;
+        string darkening = Regex.Match(storms, @"new\(""storm-darkening"", ""Storm darkening"",([\s\S]*?)\}\),").Value;
+        c.True(darkening.Contains("125, look => look.StormDarkening, (look, v) => look with { StormDarkening = v }",
+                StringComparison.Ordinal)
+            && mod.Contains("\"stormdarkening\" => look with { StormDarkening = dial }", StringComparison.Ordinal)
+            && mod.Contains("| stormdarkening 0-1.25 |", StringComparison.Ordinal),
+            "the Storm darkening slider reaches 125% and chat help reports the same range");
+        string darkeningTip = string.Concat(Regex.Matches(darkening, "\"([^\"]*)\"").Skip(2).Select(match => match.Groups[1].Value));
+        c.Eq("Dims clouds above precipitation. At 100%, full-strength rain and hail can reduce cloud brightness by up to 75%, "
+            + "and snow by up to 18%. (.dlclouds stormdarkening)", darkeningTip,
+            "Storm darkening gives the correct rain, hail and snow brightness reductions");
+
         int rainRows = (entries.Length + 1) / 2;
         int stormRows = (Regex.Matches(storms, "new\\(\"").Count + 1) / 2;
         string layout = Regex.Match(dialog, @"void ComposeCloudSwitches\(GuiComposer composer\)([\s\S]*?)void ComposeCloudDial\(").Groups[1].Value;
