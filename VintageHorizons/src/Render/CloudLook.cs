@@ -21,9 +21,9 @@ namespace VintageHorizons.Render;
 /// 0 off, 0-1 (dev.20).</param>
 /// <param name="HazeDistanceKm">How quickly it builds: past the vanilla edge, the distance in
 /// kilometres at which it has reached about two thirds of its strength, 0.5-16.</param>
-/// <param name="StormCoverage">Strength of the opacity floor for clouds above precipitation, 0-1.</param>
+/// <param name="StormCoverage">Strength of the coverage lift for clouds above precipitation, 0-1.</param>
 /// <param name="StormThickness">Strength of the thickness and shape response above precipitation, 0-1.</param>
-/// <param name="StormDarkening">Strength of the brightness reduction above precipitation, 0-1.25.</param>
+/// <param name="StormDarkening">Strength of the darkening in storm cloud bases and cores, 0-1.25.</param>
 /// <param name="WetGround">How much rain darkens the distant ground under it, as wet ground, 0 off, 0-1 (dev.43).</param>
 /// <param name="SnowGround">How far falling snow lightens the ground under it toward snow white, 0 off, 0-1.</param>
 /// <param name="HailGround">How far falling hail lightens the ground under it toward a pale blue-white, 0 off, 0-1.</param>

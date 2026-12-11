@@ -23,6 +23,7 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
 {
     internal const string HarmonyId = "dodenslandscapes.cloudlightning";
     internal const string PassName = "cloudmap";
+    internal const string VolumetricPassName = "cloudvolumetric";
 
     /// <summary>The last line of the game's colour work, after fog and point lights.</summary>
     internal const string LightAnchor = "colour.rgb += vec3(0.1, 0.5, 0.1) * nightVisionStrength;";
@@ -31,6 +32,7 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
     internal const string PreFogAnchor = "colour.rgb *= max(1, 0.9 + skyGlow.a/10);";
     internal const string TileGreenAnchor = "tile.g = 0.0;";
     const string RainLiftUniform = "vhRainLiftReady";
+    const string RainLiftPublishedUniform = "vhRainLiftPublished";
 
     static readonly Regex MainAnchor = new(@"void\s+main\s*\(\s*\)\s*\{", RegexOptions.CultureInvariant);
 
@@ -38,8 +40,8 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
 
     readonly Harmony harmony = new(HarmonyId);
     readonly List<MethodBase> patchedMethods = new();
-    sealed record PatchSources(string Original, string? LightningOnly, bool RainLift);
-    sealed record Locations(int ProgramId, int Count, int Flashes, int Colour, int RainLift);
+    sealed record PatchSources(string Original, string Patched, string? LightningOnly, bool RainLift, bool TopLight = false);
+    sealed record Locations(int ProgramId, int Count, int Flashes, int Colour, int RainLift, int RainLiftPublished);
     readonly ConditionalWeakTable<ShaderProgram, PatchSources> pending = new();
     // Every compiled copy: a shader reload compiles the registered program and the game's new one.
     readonly ConditionalWeakTable<ShaderProgram, Locations> programs = new();
@@ -47,6 +49,7 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
     ILogger? logger;
     bool installed;
     bool rainLiftWarned;
+    bool topLightWarned;
     string? failure;
 
     internal bool Installed => installed;
@@ -121,25 +124,44 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
 
     void OnLoad(ShaderProgram program)
     {
-        if (program?.FragmentShader == null || program.PassName != PassName) return;
-        pending.Remove(program);
+        if (program?.FragmentShader == null || program.PassName is not (PassName or VolumetricPassName)) return;
         programs.Remove(program);
         string original = program.FragmentShader.Code;
+        if (pending.TryGetValue(program, out var previous) && original == previous.Patched) return;
+        pending.Remove(program);
+        if (program.PassName == VolumetricPassName)
+        {
+            if (TryPatchVolumetric(original, out string volume, out string volumeReason))
+            {
+                pending.Add(program, new(original, volume, null, false, TopLight: true));
+                program.FragmentShader.Code = volume;
+            }
+            else WarnTopLight(volumeReason);
+            return;
+        }
+
         if (!TryPatch(original, includeRainLift: true, out string patched, out string reason,
                 out string? lightning, out bool rainLift))
         {
             Fail("its source did not have the expected shape (" + reason + ")");
             return;
         }
-        pending.Add(program, new(original, lightning, rainLift));
+        pending.Add(program, new(original, patched, lightning, rainLift));
         program.FragmentShader.Code = patched;
     }
 
     void OnCompiled(ShaderProgram program, ref bool result)
     {
         if (!pending.TryGetValue(program, out PatchSources? sources)) return;
+        programs.Remove(program);
+        if (result && Remember(program, sources.LightningOnly != null, sources.RainLift, sources.TopLight)) return;
         pending.Remove(program);
-        if (result && Remember(program, sources.LightningOnly != null, sources.RainLift)) return;
+        if (sources.TopLight)
+        {
+            WarnTopLight("the changed shader could not be compiled");
+            result = Recompile(program, sources.Original);
+            return;
+        }
 
         if (sources.RainLift)
         {
@@ -152,6 +174,7 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
             if (sources.LightningOnly is { } lightning
                 && Recompile(program, lightning) && Remember(program, lightning: true, rainLift: false))
             {
+                pending.Add(program, sources with { Patched = lightning, RainLift = false });
                 result = true;
                 return;
             }
@@ -161,18 +184,19 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
         result = Recompile(program, sources.Original);
     }
 
-    bool Remember(ShaderProgram program, bool lightning, bool rainLift)
+    bool Remember(ShaderProgram program, bool lightning, bool rainLift, bool topLight = false)
     {
         int id = program.ProgramId;
         if (program.LoadError || id <= 0) return false;
         int count = lightning ? GL.GetUniformLocation(id, "vhFlashCount") : -1;
         int ready = rainLift ? GL.GetUniformLocation(id, RainLiftUniform) : -1;
-        if ((lightning && count < 0) || (rainLift && ready < 0)) return false;
+        int published = topLight ? GL.GetUniformLocation(id, RainLiftPublishedUniform) : -1;
+        if ((lightning && count < 0) || (rainLift && ready < 0) || (topLight && published < 0)) return false;
 
         programs.Add(program, new(id, count,
             lightning ? GL.GetUniformLocation(id, "vhFlashes") : -1,
-            lightning ? GL.GetUniformLocation(id, "vhFlashColour") : -1, ready));
-        failure = lightning ? null : "its source did not have the expected lightning anchors";
+            lightning ? GL.GetUniformLocation(id, "vhFlashColour") : -1, ready, published));
+        if (!topLight) failure = lightning ? null : "its source did not have the expected lightning anchors";
         return true;
     }
 
@@ -187,6 +211,8 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
 
     void OnUse(ShaderProgram program, Locations at)
     {
+        if (program.PassName == VolumetricPassName && at.RainLiftPublished >= 0)
+            GL.Uniform1(at.RainLiftPublished, RainClouds.RainLiftPublished() ? 1 : 0);
         if (at.RainLift >= 0) GL.Uniform1(at.RainLift, RainClouds.RainLiftReady(program) ? 1 : 0);
         if (at.Count < 0) return;
         int count = 0;
@@ -221,9 +247,18 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
         }
     }
 
+    void WarnTopLight(string reason)
+    {
+        if (topLightWarned) return;
+        topLightWarned = true;
+        try { logger?.Warning("[Landscapes] the vanilla cloud top lighting correction is off: {0}.", reason); }
+        catch { }
+    }
+
     public void Dispose()
     {
         Interlocked.CompareExchange(ref active, null, this);
+        pending.Clear();
         programs.Clear();
         if (!installed) return;
         try
@@ -246,6 +281,85 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
     }
 
     // ---- The pure rewrite, checked offline ----
+
+    internal const string VolumetricBlend = "k += (1.0 - k.a) * col * v;";
+    const string VolumetricPositive = "if(v > 0.0){";
+    const string VolumetricTraverse = "vec4 traverse(vec3 o, vec3 d, float far, float T)";
+    const string VolumetricCall = "traverse(origin, direction, far, plane.x / cloudTileSize)";
+
+    const string VolumetricDeclarations = """
+        uniform int vhRainLiftPublished;
+
+        vec3 unpackRainLift(float encoded) {
+            uint payload = floatBitsToUint(encoded) - 0x00800000u;
+            vec3 mantissa = vec3(uvec3(payload, payload >> 8u, payload >> 16u) & 255u);
+            return mantissa * (exp2(float(payload >> 24u) - 32.0) / 255.0);
+        }
+
+        float vhCloudOpticalMean(float tau) {
+            if (tau < 0.25) return 0.5 - tau / 12.0 + (tau * tau * tau) / 720.0;
+            float q = exp(-tau);
+            return 1.0 / tau - q / (1.0 - q);
+        }
+
+        """;
+
+    const string VolumetricTopLight = """
+
+                        if (vhRainLiftPublished != 0 && map.g > 0.0) {
+                            float slab = map.a - map.b;
+                            float height = max(slab * cloudTileSize, 1.0);
+                            float h;
+                            if (abs(d.y) < 1e-5) {
+                                h = clamp((o.y - map.b) / max(slab, 1e-4), 0.0, 1.0);
+                            } else {
+                                // Match volume()'s segment clipping and use its optical depth.
+                                float startY = o.y + d.y * t;
+                                vec2 bounds = (map.ba - startY) / d.y;
+                                float nearT = max(0.0, min(bounds.x, bounds.y));
+                                float farT = min(min(far, min(tmax.x, tmax.y)) - t, max(bounds.x, bounds.y));
+                                float tau = max(0.0, farT - nearT) * map.r;
+                                float shadeT = mix(nearT, farT, vhCloudOpticalMean(tau));
+                                h = clamp((startY + d.y * shadeT - map.b) * cloudTileSize / height, 0.0, 1.0);
+                            }
+                            float w = smoothstep(25.0, 300.0, height);
+                            float topLight = smoothstep(0.40 - 0.05 * w, 0.60 + 0.15 * w, h);
+                            col.rgb += topLight * unpackRainLift(map.g);
+                        }
+        """;
+
+    internal static bool TryPatchVolumetric(string source, out string patched, out string reason)
+    {
+        patched = source;
+        if (source.Contains(RainLiftPublishedUniform, StringComparison.Ordinal))
+        {
+            reason = "already changed";
+            return false;
+        }
+        int traverse = UniqueIndex(source, VolumetricTraverse);
+        int map = UniqueIndex(source, "vec4 map = texelFetch(cloudMap, p, 0);");
+        int positive = UniqueIndex(source, VolumetricPositive);
+        int blend = UniqueIndex(source, VolumetricBlend);
+        int call = UniqueIndex(source, VolumetricCall);
+        if (traverse < 0 || map <= traverse || positive <= map || blend <= positive || call <= blend
+            || source.AsSpan(positive + VolumetricPositive.Length, blend - positive - VolumetricPositive.Length).Trim().Length != 0)
+        {
+            reason = "the volumetric cloud anchors are missing or changed";
+            return false;
+        }
+        patched = source.Insert(call + VolumetricCall.Length - 1, ", cloudTileSize")
+            .Insert(positive + VolumetricPositive.Length, VolumetricTopLight)
+            .Insert(traverse + VolumetricTraverse.Length - 1, ", float cloudTileSize")
+            .Insert(traverse, VolumetricDeclarations);
+        reason = "";
+        return true;
+    }
+
+    static int UniqueIndex(string source, string anchor)
+    {
+        int first = source.IndexOf(anchor, StringComparison.Ordinal);
+        return first >= 0 && source.LastIndexOf(anchor, StringComparison.Ordinal) == first ? first : -1;
+    }
 
     internal static string Declarations =>
         "// Doden's Landscapes: distant lightning (dev.82). x, z relative to the player as tilePosition is,\n"

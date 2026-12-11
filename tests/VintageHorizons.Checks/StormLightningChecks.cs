@@ -1,5 +1,7 @@
 using Vintagestory.API.MathTools;
 using Vintagestory.GameContent;
+using Vintagestory.Client.NoObf;
+using HarmonyLib;
 using VintageHorizons.Render;
 
 namespace VintageHorizons.Checks;
@@ -692,7 +694,52 @@ public static class StormLightningChecks
             "rain lift can still operate if only the lightning anchor is unavailable");
         c.False(CloudLightningShaderPatcher.TryPatch(missingLightning, out _, out _, includeRainLift: false),
             "a missing lightning anchor leaves the lightning-only attempt unchanged");
+        VolumetricRewrite(c, Path.GetDirectoryName(path)!, game, patched);
         PackRainLift(c);
+    }
+
+    static void VolumetricRewrite(Check c, string shaderDirectory, string cloudmap, string patchedCloudmap)
+    {
+        string vanilla = File.ReadAllText(Path.Combine(shaderDirectory, "cloudvolumetric.fsh"));
+        c.True(CloudLightningShaderPatcher.TryPatchVolumetric(vanilla, out string patched, out string reason),
+            "the installed game's volumetric shader takes the top light correction " + reason);
+        const string gate = "vhRainLiftPublished != 0 && map.g > 0.0";
+        int apply = patched.IndexOf("col.rgb += topLight * unpackRainLift(map.g);", StringComparison.Ordinal);
+        int blend = patched.IndexOf(CloudLightningShaderPatcher.VolumetricBlend, StringComparison.Ordinal);
+        c.True(patched.All(ch => ch <= 127) && Count(patched, "uniform int vhRainLiftPublished;") == 1
+            && apply > patched.IndexOf(gate, StringComparison.Ordinal) && apply < blend,
+            "the published payload changes only RGB before the original blend");
+        c.True(patched.Contains("abs(d.y) < 1e-5", StringComparison.Ordinal)
+            && Count(patched, "OITreveal[i] *= 1.0 - col.a * v * b;") == 1,
+            "horizontal shade calculation is guarded and native revealage is preserved");
+        c.False(CloudLightningShaderPatcher.TryPatchVolumetric(patched, out string repeated, out _),
+            "a changed volumetric source is never patched twice");
+        c.Eq(patched, repeated, "a repeated rewrite leaves the patched source intact");
+
+        using var patcher = new CloudLightningShaderPatcher();
+        var onLoad = AccessTools.Method(patcher.GetType(), "OnLoad");
+        var map = new ShaderProgram { PassName = CloudLightningShaderPatcher.PassName, FragmentShader = new() };
+        var volume = new ShaderProgram { PassName = CloudLightningShaderPatcher.VolumetricPassName, FragmentShader = new() };
+        void Load(ShaderProgram program, string source)
+        {
+            program.FragmentShader.Code = source;
+            onLoad.Invoke(patcher, [program]);
+        }
+        string unknownVolume = vanilla.Replace(CloudLightningShaderPatcher.VolumetricBlend, "k += col * v;");
+        Load(volume, unknownVolume);
+        Load(map, cloudmap);
+        c.Eq(unknownVolume, volume.FragmentShader.Code, "a missing volume anchor leaves vanilla volume intact");
+        c.Eq(patchedCloudmap, map.FragmentShader.Code, "volume fallback preserves cloudmap lightning and rain lift");
+        string unknownMap = cloudmap.Replace(CloudLightningShaderPatcher.TileGreenAnchor, "tile.g = 0.;")
+            .Replace(CloudLightningShaderPatcher.LightAnchor, "");
+        Load(map, unknownMap);
+        Load(volume, vanilla);
+        c.Eq(unknownMap, map.FragmentShader.Code, "unsupported cloudmap stays on its own fallback");
+        c.Eq(patched, volume.FragmentShader.Code, "volume recompiles independently when its source recovers");
+        onLoad.Invoke(patcher, [volume]);
+        c.Eq(patched, volume.FragmentShader.Code, "reloading an already patched source leaves one volume correction");
+        Load(map, cloudmap);
+        c.Eq(patchedCloudmap, map.FragmentShader.Code, "a fresh cloudmap reload restores its own corrections");
     }
 
     static void PackRainLift(Check c)

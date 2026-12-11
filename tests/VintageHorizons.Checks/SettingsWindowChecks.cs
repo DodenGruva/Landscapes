@@ -122,7 +122,7 @@ public static class SettingsWindowChecks
             && mod.Contains("| stormdarkening 0-1.25 |", StringComparison.Ordinal),
             "the Storm darkening slider reaches 125% and chat help reports the same range");
         string darkeningTip = string.Concat(Regex.Matches(darkening, "\"([^\"]*)\"").Skip(2).Select(match => match.Groups[1].Value));
-        c.Eq("Dims clouds above precipitation. At 100%, full-strength rain and hail can reduce cloud brightness by up to 75%, "
+        c.Eq("Darkens storm cloud bases and cores. At 100%, full-strength rain and hail can dim them by up to 75%, "
             + "and snow by up to 18%. (.dlclouds stormdarkening)", darkeningTip,
             "Storm darkening gives the correct rain, hail and snow brightness reductions");
 

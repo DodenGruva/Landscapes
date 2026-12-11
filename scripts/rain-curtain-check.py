@@ -1,7 +1,7 @@
 """Render the rain shaders against synthetic weather, depth and cloud maps.
 
 Windows, Python standard library, and the game's Lib/glfw3.dll; no game process is started.
-The volume check uses the .NET checks project to run the production cloud-map patcher.
+The volume check uses the .NET checks project to run the production cloud shader patcher.
 Usage: python scripts/rain-curtain-check.py --game GAME --out notes/rain-curtain
 Use --volume to check the prototype cloud and precipitation compositor.
 """
@@ -48,12 +48,20 @@ def localized_rain_light(degrees):
     return fade, ambient, 1. - RAIN_AMBIENT / ambient
 
 
-def weather_fragment(shaders, name):
+def weather_fragment(shaders, name, body_override=None):
     def expand(source):
         return re.sub(r'^#include (\S+)$',
-                      lambda m: expand((shaders.parent / 'shaderincludes' / m[1]).read_text()),
+                      lambda m: expand(body_override if m[1] == 'lodprecipitationbody.fsh' and body_override is not None
+                                       else (shaders.parent / 'shaderincludes' / m[1]).read_text()),
                       source, flags=re.MULTILINE)
     return expand((shaders / name).read_text())
+
+
+def dev64_weather_body(shaders):
+    repo = Path(__file__).resolve().parents[1]
+    body = shaders.parent / 'shaderincludes/lodprecipitationbody.fsh'
+    return subprocess.check_output(['git', 'show', f'c1eb9d0:{body.relative_to(repo).as_posix()}'],
+                                   cwd=repo, encoding='ascii')
 
 
 def ground_input(gl, program, camera, reach=6000., ground=None):
@@ -2116,36 +2124,42 @@ def rain_weave_checks(gl, program):
                 exact_coordinate_wrap=True)
 
 
-def cloudmap_programs(gl, game_assets):
+def patch_cloud_shader(game_assets, name):
     repo = Path(__file__).resolve().parents[1]
     game_assets = game_assets.resolve()
     game = game_assets.parents[1]
-    source = game_assets / 'shaders/cloudmap.fsh'
+    source = game_assets / f'shaders/{name}.fsh'
     project = repo / 'tests/VintageHorizons.Checks/VintageHorizons.Checks.csproj'
-    with tempfile.TemporaryDirectory(prefix='vh-cloudmap-') as directory:
-        patched = Path(directory) / 'cloudmap.fsh'
+    with tempfile.TemporaryDirectory(prefix=f'vh-{name}-') as directory:
+        patched = Path(directory) / f'{name}.fsh'
         command = ['dotnet', 'run', '--project', str(project), '--configuration', 'Release',
-                   f'-p:VINTAGE_STORY={game}', '--', '--cloudmap-patch', str(source), str(patched)]
+                   f'-p:VINTAGE_STORY={game}', '--', f'--{name}-patch', str(source), str(patched)]
         result = subprocess.run(command, cwd=repo, capture_output=True, text=True)
         assert result.returncode == 0, result.stdout + result.stderr
-        patched_source = patched.read_text(encoding='ascii')
+        return source.read_text(encoding='ascii'), patched.read_text(encoding='ascii')
 
-    def expand(code):
+
+def game_cloud_fragment(game_assets, code, defines):
+    def expand(source):
         return re.sub(r'^#include[ \t]+(\S+)[ \t]*$',
                       lambda m: expand((game_assets / 'shaderincludes' / m[1]).read_text(encoding='ascii')),
-                      code, flags=re.MULTILINE)
+                      source, flags=re.MULTILINE)
+    first_line, body = expand(code).split('\n', 1)
+    return first_line + '\n' + defines + body
 
-    def fragment(code):
-        first_line, body = expand(code).split('\n', 1)
-        return first_line + '\n#define DYNLIGHTS 1\n#define SHADOWQUALITY 0\n' + body
 
+def game_cloud_vertex(game_assets, name):
     # Use the game's interpolation with the harness's vertex-ID full-screen triangle.
-    vertex = (game_assets / 'shaders/cloudmap.vsh').read_text(encoding='ascii')
+    vertex = (game_assets / f'shaders/{name}.vsh').read_text(encoding='ascii')
     vertex = vertex.replace('layout(location = 0) in vec2 p;', '')
-    vertex = re.sub(r'(void\s+main\s*\(\s*\)\s*\{)', r'\1'
-                    '\n    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2) * 2.0 - 1.0;', vertex)
-    return (gl.program(vertex, fragment(source.read_text(encoding='ascii'))),
-            gl.program(vertex, fragment(patched_source)))
+    return re.sub(r'(void\s+main\s*\(\s*\)\s*\{)', r'\1'
+                  '\n    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2) * 2.0 - 1.0;', vertex)
+
+
+def cloudmap_programs(gl, game_assets):
+    vertex = game_cloud_vertex(game_assets, 'cloudmap')
+    return tuple(gl.program(vertex, game_cloud_fragment(game_assets, source, '#define DYNLIGHTS 1\n#define SHADOWQUALITY 0\n'))
+                 for source in patch_cloud_shader(game_assets, 'cloudmap'))
 
 
 def rain_lift_states(scene):
@@ -2184,7 +2198,7 @@ def rain_lift_states(scene):
         yield label, cells, reference, visible
 
 
-def rain_lift_checks(gl, program, game_assets):
+def rain_lift_checks(gl, program, dev64, game_assets, ordered):
     stock, patched = cloudmap_programs(gl, game_assets)
     scene = VolumeScene()
     size = scene.size
@@ -2250,9 +2264,9 @@ def rain_lift_checks(gl, program, game_assets):
             worst = max(error, worst)
         return tolerance, worst
 
-    summary = {}
+    summary, ambient = {}, {}
     for name, light in fixtures.items():
-        ordered = flash if name == 'ordered-lightning' else None
+        ordered_flash = flash if name == 'ordered-lightning' else None
         fallback = name == 'fallback-lightning'
         rgb_error, tile_error, max_visible_drop, packing_tolerance = 0., 0., 0., 0.
         original_extinction = None
@@ -2264,8 +2278,10 @@ def rain_lift_checks(gl, program, game_assets):
             baseline = cloudmap(patched, light, reference, visible, ready=False, tile_lightning=fallback)
             shaded = cloudmap(patched, light, reference, visible, ready=True, tile_lightning=fallback)
             tolerance, error = check_packing(baseline, shaded)
-            rendered = scene.render(gl, program, cloud_maps=shaded, flash=ordered, **pose)[2]
-            expected = scene.render(gl, program, cloud_maps=baseline, flash=ordered, **pose)[2]
+            rendered = scene.render(gl, program, cloud_maps=shaded, flash=ordered_flash, **pose)[2]
+            legacy = scene.render(gl, dev64, cloud_maps=shaded, flash=ordered_flash, **pose)[2]
+            assert rendered == legacy, (name, label, 'dev.64 precipitation RGB or extinction changed')
+            expected = scene.render(gl, program, cloud_maps=baseline, flash=ordered_flash, **pose)[2]
             extinction = rendered[3::4]
             assert extinction == expected[3::4], (name, label, 'extinction')
             assert (max(extinction) > 0.) == bool(weather), (name, label, 'empty fixture')
@@ -2286,6 +2302,13 @@ def rain_lift_checks(gl, program, game_assets):
                 full_reference, full_drop = baseline, drop
             if label == 'max-settled':
                 assert baseline == full_reference, (name, 'the reference changed above 100%')
+                brightest_delta = max(range(0, len(shaded[1]), 4), key=lambda i: baseline[1][i] - shaded[1][i])
+                ambient[name] = shaded[0][brightest_delta + 1], shaded[1][brightest_delta:brightest_delta + 3]
+                for variant in ('direct', 'volume'):
+                    current, legacy = ordered[variant]
+                    output = scene.render(gl, current, cloud_maps=shaded, flash=ordered_flash, outputs=6, **pose)[2]
+                    reference_output = scene.render(gl, legacy, cloud_maps=shaded, flash=ordered_flash, outputs=6, **pose)[2]
+                    assert output == reference_output, (name, variant, 'dev.64 precipitation changed in OIT')
                 vanilla = cloudmap(stock, light, reference, visible, ready=False)
                 if fallback:
                     unlit = scene.render(gl, program, cloud_maps=vanilla, **pose)[2]
@@ -2295,7 +2318,7 @@ def rain_lift_checks(gl, program, game_assets):
                     vanilla_error = max(abs(a - b) for first, second in zip(baseline, vanilla)
                                         for a, b in zip(first, second))
                     assert vanilla_error < 2e-6, (name, 'unready patch differs from vanilla', vanilla_error)
-                    if ordered:
+                    if ordered_flash:
                         unlit = scene.render(gl, program, cloud_maps=baseline, **pose)[2]
                         assert max(a - b for a, b in zip(expected, unlit)) > 0.02, name
                 if name == 'day':
@@ -2308,10 +2331,178 @@ def rain_lift_checks(gl, program, game_assets):
             packing_tolerance = max(packing_tolerance, tolerance)
             max_visible_drop = max(max_visible_drop, drop)
         assert max_visible_drop > 0.03 or name == 'black-night', (name, max_visible_drop)
-        summary[name] = dict(states=compared, exact_extinction=True, max_precipitation_rgb_error=rgb_error,
+        summary[name] = dict(states=compared, exact_extinction=True, exact_dev64_precipitation=True,
+                             max_precipitation_rgb_error=rgb_error,
                              max_tile_rgb_error=tile_error, max_packing_tolerance=packing_tolerance,
                              max_visible_cloud_rgb_drop=max_visible_drop)
-    return summary
+    return summary, ambient
+
+
+def ordered_cloud_programs(gl, shaders, dev64_body):
+    ordered = {}
+    for variant in ('direct', 'volume', 'clouds'):
+        name = f'lodprecipitation{variant}'
+        vertex = (shaders / f'{name}.vsh').read_text()
+        ordered[variant] = tuple(gl.program(vertex, weather_fragment(shaders, f'{name}.fsh', body).replace(
+            '#version 330 core', '#version 330 core\n#define USEOIT 1', 1)) for body in (None, dev64_body))
+    return ordered
+
+
+def cloud_top_checks(gl, game_assets, ordered, ambient):
+    native_vertex = game_cloud_vertex(game_assets, 'cloudvolumetric')
+    native = []
+    full_native = []
+    for index, source in enumerate(patch_cloud_shader(game_assets, 'cloudvolumetric')):
+        fragment = game_cloud_fragment(game_assets, source, '#define USEOIT 1\n')
+        full_native.append(gl.program(native_vertex, fragment))
+        # Call the real traversal with exact rays, before the game's curvature and dither.
+        traverse = fragment.split('void main(){', 1)[0]
+        tile_size_arg = ', 50.0' if index == 1 else ''
+        native.append(gl.program(native_vertex, traverse + f"""
+uniform vec3 probeOrigin;
+uniform vec3 probeDirection;
+uniform float probeFar;
+void main() {{
+    OITreveal = vec4(1.0);
+    vec4 k = traverse(probeOrigin, probeDirection, probeFar, 0.0{tile_size_arg});
+    outReveal = vec4(1.0 - k.a);
+    outGlow = vec4(0.0, 0.0, 0.0, k.a);
+    OITaccumulation0 = k;
+    OITaccumulation1 = OITaccumulation2 = vec4(0.0);
+}}
+"""))
+
+    scene = VolumeScene()
+    size = scene.size
+    cell = (14, 3)
+    # Shared exponent -1, with three distinct channels.
+    word = (31 << 24) | (64 << 16) | (128 << 8) | 255
+    encoded = struct.unpack('<f', struct.pack('<I', word + 0x00800000))[0]
+    lift = (0.5, 64. / 255., 32. / 255.)
+    base_rgb = (0.125, 0.20, 0.28)
+
+    def maps(base, height, density, payload=encoded, rgb=base_rgb):
+        cloud_map = [0., 0., 0., 0.] * (size * size)
+        cloud_col = [0., 0., 0., 0.] * (size * size)
+        offset = 4 * (cell[1] * size + cell[0])
+        cloud_map[offset:offset + 4] = [density, payload, (base - 250.) / 50., (base + height - 250.) / 50.]
+        cloud_col[offset:offset + 4] = [*rgb, 1.]
+        return cloud_map, cloud_col
+
+    def ordered_render(shader, inputs, camera, pitch, **kwargs):
+        return scene.render(gl, shader, width=1, height=1, camera=camera, pitch=pitch, has_weather=False,
+                            cloud_maps=inputs, outputs=6, output_format=0x8814, **kwargs)[2]
+
+    def native_render(shader, inputs, camera, ray, ready, full=False):
+        gl.fn('UseProgram', None, C.c_uint)(shader)
+        uniforms = {}
+        textures = [('cloudMap', size, size, inputs[0]), ('cloudCol', size, size, inputs[1])]
+        if full:
+            # Centre pixel shoots straight up through the tile using the untouched native main.
+            uniforms.update(iMvpMatrix=[1., 0., 0., 0., 0., 0., 1., 0., 0., 800., 0., 0.,
+                                        0., camera[1] + 800., 0., 1.],
+                            cloudOffset=(scene.cloud_origin[0] + size * 25. - camera[0], 250.,
+                                         scene.cloud_origin[1] + size * 25. - camera[2]),
+                            cloudMapWidth=float(size))
+            gl.uniform(shader, 'FrameWidth', 1, integer=True)
+            textures.extend((name, 1, 1, [1., 0., 0., 1.]) for name in ('depthTex', 'liquidDepth'))
+        else:
+            uniforms.update(probeOrigin=((camera[0] - scene.cloud_origin[0]) / 50., (camera[1] - 250.) / 50.,
+                                         (camera[2] - scene.cloud_origin[1]) / 50.),
+                            probeDirection=ray, probeFar=18.)
+        for name, value in uniforms.items():
+            gl.uniform(shader, name, value)
+        gl.uniform(shader, 'vhRainLiftPublished', int(ready), integer=True)
+        return gl.render_target(shader, 1, 1, textures, outputs=6, output_format=0x8814)[2]
+
+    def smooth(low, high, x):
+        f = max(0., min(1., (x - low) / (high - low)))
+        return f * f * (3. - 2. * f)
+
+    def optical_mean(tau):
+        # expm1 provides an independent reference even for optically thin intersection segments.
+        return 1. / tau - 1. / math.expm1(tau)
+
+    def check(before, after, expected, label, rgb_lift=lift):
+        assert before[:3] == after[:3] and [p[3] for p in before[3:]] == [p[3] for p in after[3:]], label
+        alpha = after[2][3]
+        assert alpha > 0.01 and all(math.isfinite(v) for p in after for v in p), (label, after)
+        rgb = tuple(sum(p[ch] - q[ch] for p, q in zip(after[3:], before[3:])) / alpha for ch in range(3))
+        assert max(abs(v - expected * color) for v, color in zip(rgb, rgb_lift)) < 2e-5, (label, rgb, expected)
+        return rgb[0] / lift[0]
+
+    report = {}
+    base = 210.
+    for height, density in ((25., 1.6), (350., 1.2)):
+        top = base + height
+        weight = smooth(25., 300., height)
+        u = optical_mean(density * height / 50.)
+        inside = 0.85
+        thin_inside = 0.95
+        cases = [
+            ('below', base - 70., 71., math.pi / 2, u),
+            ('above', top + 70., 71., -math.pi / 2, 1. - u),
+            ('inside-down', base + inside * height, 71., -math.pi / 2,
+             inside * (1. - optical_mean(density * inside * height / 50.))),
+            ('inside-thin-up', base + thin_inside * height, 71., math.pi / 2,
+             thin_inside + (1. - thin_inside) * optical_mean(density * (1. - thin_inside) * height / 50.)),
+        ] + [(f'side-{h}', base + h * height, 20., 0., h) for h in (0.25, 0.5, 0.65, 0.8)]
+        for label, eye, z, pitch, h in cases:
+            camera = (25., eye, z)
+            ray = (0., math.sin(pitch), 0. if pitch else 1.)
+            expected = smooth(0.40 - 0.05 * weight, 0.60 + 0.15 * weight, h)
+            with_lift, zero = maps(base, height, density), maps(base, height, density, 0.)
+            entry = {}
+            for name, (shader, legacy) in ordered.items():
+                prior = ordered_render(legacy, with_lift, camera, pitch)
+                assert ordered_render(shader, zero, camera, pitch) == prior, (name, label, 'zero payload vs dev.64')
+                after = ordered_render(shader, with_lift, camera, pitch)
+                entry[name] = check(prior, after, expected, (name, height, label))
+            old = native_render(native[0], with_lift, camera, ray, False)
+            assert native_render(native[1], zero, camera, ray, True) == old, (label, 'native zero payload')
+            assert native_render(native[1], with_lift, camera, ray, False) == old, (label, 'native publication lost')
+            fresh = native_render(native[1], with_lift, camera, ray, True)
+            entry['native'] = check(old, fresh, expected, ('native', height, label))
+            report[f'{int(height)}-{label}'] = entry
+
+        # Actual native main with the gate disabled, then enabled again on the same fixture.
+        camera = (25., base - 70., 71.)
+        source = maps(base, height, density)
+        stock = native_render(full_native[0], source, camera, None, False, full=True)
+        patch_off = native_render(full_native[1], source, camera, None, False, full=True)
+        patch_on = native_render(full_native[1], source, camera, None, True, full=True)
+        assert stock == patch_off and patch_on[:3] == stock[:3] and stock[2][3] > 0.1
+        if height == 25.:
+            assert any(a[0] > b[0] for a, b in zip(patch_on[3:], stock[3:])), 'native full shader restored no light'
+
+    # Feed a real packed tile from the producing pass into each consumer under daylight,
+    # colored fog, night, and cloudmap lightning. Shade once at the fully lit side height.
+    camera = (25., 510., 20.)
+    report['producer_lighting'] = []
+    for name, (payload, rgb) in ambient.items():
+        word = struct.unpack('<I', struct.pack('<f', payload))[0] - 0x00800000
+        step = math.ldexp(1., (word >> 24) - 32) / 255. if payload else 0.
+        rgb_lift = tuple(((word >> shift) & 255) * step for shift in (0, 8, 16))
+        assert any(rgb_lift) == (name != 'black-night'), name
+        zero, source = maps(base, 350., 1.2, 0., rgb), maps(base, 350., 1.2, payload, rgb)
+        for variant, (shader, _) in ordered.items():
+            check(ordered_render(shader, zero, camera, 0.), ordered_render(shader, source, camera, 0.),
+                  1., (variant, name), rgb_lift)
+        ray = (0., 0., 1.)
+        check(native_render(native[1], zero, camera, ray, True), native_render(native[1], source, camera, ray, True),
+              1., ('native', name), rgb_lift)
+        report['producer_lighting'].append(name)
+
+    # Lightning is added to either height without changing the restoration or extinction.
+    for name, (shader, _) in ordered.items():
+        camera = (25., 510., 20.)
+        zero, source = maps(base, 350., 1.2, 0.), maps(base, 350., 1.2)
+        flash = (0., 50., 500., 1.)
+        plain = ordered_render(shader, zero, camera, 0.)
+        flashed = ordered_render(shader, zero, camera, 0., flash=flash)
+        assert any(a[0] > b[0] for a, b in zip(flashed[3:], plain[3:])), name
+        check(flashed, ordered_render(shader, source, camera, 0., flash=flash), 1., (name, 'lightning'))
+    return report
 
 
 def volume_checks(gl, shaders, destination, game_assets, report_path):
@@ -2320,8 +2511,12 @@ def volume_checks(gl, shaders, destination, game_assets, report_path):
     vertex = (shaders / 'lodprecipitationvolume.vsh').read_text()
     fragment = weather_fragment(shaders, 'lodprecipitationvolume.fsh')
     program = gl.program(vertex, fragment)
+    dev64_body = dev64_weather_body(shaders)
+    dev64 = gl.program(vertex, weather_fragment(shaders, 'lodprecipitationvolume.fsh', dev64_body))
+    ordered = ordered_cloud_programs(gl, shaders, dev64_body)
     report = {}
-    report['rain_lift'] = rain_lift_checks(gl, program, game_assets)
+    report['rain_lift'], ambient = rain_lift_checks(gl, program, dev64, game_assets, ordered)
+    report['cloud_tops'] = cloud_top_checks(gl, game_assets, ordered, ambient)
 
     def run(name, scene, image=False, **settings):
         width, height, data = scene.render(gl, program, **settings)

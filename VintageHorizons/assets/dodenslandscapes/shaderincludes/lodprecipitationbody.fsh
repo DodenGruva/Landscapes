@@ -192,14 +192,30 @@ void composite(inout vec4 result, vec3 colour, float opticalDepth, float distanc
 #endif
 }
 
-vec2 measureCloud(float from, float to, float rayY, float opacity, float base, float top)
+float cloudOpticalMean(float tau)
 {
-    if (opacity > 0.0 && clipAxis(rayY, base - cameraY, top - cameraY, from, to))
-        return vec2(opacity * (to - from) / cloudTileBlocks, (from + to) * 0.5);
-    return vec2(0.0);
+    if (tau < 0.25) return 0.5 - tau / 12.0 + (tau * tau * tau) / 720.0;
+    float q = exp(-tau);
+    return 1.0 / tau - q / (1.0 - q);
 }
 
-#if VH_CLOUDS_ONLY == 0
+vec3 measureCloud(float from, float to, float rayY, float opacity, float base, float top, bool shadeTop)
+{
+    if (opacity <= 0.0 || !clipAxis(rayY, base - cameraY, top - cameraY, from, to))
+        return vec3(0.0);
+    float tau = opacity * (to - from) / cloudTileBlocks;
+    float shadeT = shadeTop ? mix(from, to, cloudOpticalMean(tau)) : 0.0;
+    return vec3(tau, (from + to) * 0.5, shadeT);
+}
+
+float cloudTopLight(float rayY, float shadeT, float base, float top)
+{
+    float height = max(top - base, 1.0);
+    float h = clamp((rayY * shadeT - (base - cameraY)) / height, 0.0, 1.0);
+    float w = smoothstep(25.0, 300.0, height);
+    return smoothstep(0.40 - 0.05 * w, 0.60 + 0.15 * w, h);
+}
+
 // The cloud map's unused green channel carries the ambient RGB removed from the visible cloud.
 vec3 unpackRainLift(float encoded)
 {
@@ -209,6 +225,7 @@ vec3 unpackRainLift(float encoded)
     return mantissa * (exp2(float(payload >> 24u) - 32.0) / 255.0);
 }
 
+#if VH_CLOUDS_ONLY == 0
 // Integrate falling precipitation across [from, to] on a deterministic quadratic distance lattice
 // T(k) = 10*k + 0.25*k^2 (10.25 m near -> ~50 m at 2.5 km, covering 5 km in 123 steps; the
 // 144-step cap covers >6.6 km including steep pitched rays). Shorter steps suppress concentric
@@ -736,14 +753,19 @@ void traceVolume(vec4 viewEnd)
             vec4 cloud = texelFetch(cloudMap, clouds.cell, 0);
             float base = cloudLevel + cloud.b * cloudTileBlocks;
             float top = cloudLevel + cloud.a * cloudTileBlocks;
-            vec2 layer = measureCloud(from, end, ray.y, cloud.r, base, top);
+            vec3 layer = measureCloud(from, end, ray.y, cloud.r, base, top, cloud.g > 0.0);
             vec3 cloudFlash = vec3(0.0);
             if (vhFlashCount > 0 && layer.x > 0.0)
             {
                 cloudFlash = flashLight(ray * layer.y, base);
             }
 #if VH_CLOUDS_ONLY > 0
-            if (layer.x > 0.0) composite(outVolume, texelFetch(cloudColour, clouds.cell, 0).rgb + cloudFlash, layer.x, layer.y);
+            if (layer.x > 0.0)
+            {
+                vec3 topRestore = cloud.g > 0.0 ? cloudTopLight(ray.y, layer.z, base, top) * unpackRainLift(cloud.g) : vec3(0.0);
+                vec3 litCloud = texelFetch(cloudColour, clouds.cell, 0).rgb + topRestore + cloudFlash;
+                composite(outVolume, litCloud, layer.x, layer.y);
+            }
 #else
             float f0 = max(from, fallFrom), f1 = min(end, fallTo);
             bool cellFall = crossesFall && f1 > f0 && clipAxis(ray.y, -cameraY, base - cameraY, f0, f1);
@@ -766,7 +788,8 @@ void traceVolume(vec4 viewEnd)
                     pendingFrom = -1.0;
                     if (outVolume.a >= 0.995) break;
                 }
-                vec3 litCloud = texelFetch(cloudColour, clouds.cell, 0).rgb + cloudFlash;
+                vec3 topRestore = cloud.g > 0.0 ? cloudTopLight(ray.y, layer.z, base, top) * unpackRainLift(cloud.g) : vec3(0.0);
+                vec3 litCloud = texelFetch(cloudColour, clouds.cell, 0).rgb + topRestore + cloudFlash;
                 if (ray.y < 0.0) composite(outVolume, litCloud, layer.x, layer.y);
                 if (cellFall && outVolume.a < 0.965)
                     marchFallSpan(outVolume, f0, f1, ray, invRainSpan, cloudSize, ground, localInterval);

@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using FluffyClouds;
 using HarmonyLib;
 using Vintagestory.API.Client;
+using Vintagestory.Client.NoObf;
 using Vintagestory.GameContent;
 using VintageHorizons.Render;
 using CloudTile = FluffyClouds.CloudTile;
@@ -22,7 +23,7 @@ public static class RainCloudChecks
         Intensity(c);
         Projection(c);
         PublishedFieldPass(c);
-        Floors(c);
+        ShapeTargets(c);
         EasingIsTheGames(c);
         DualBrightness(c);
     }
@@ -43,6 +44,10 @@ public static class RainCloudChecks
         c.True(AccessTools.DeclaredMethod(map, "InitCloudTiles", [typeof(int)]) != null
                 && AccessTools.DeclaredMethod(map, "MoveCloudTilesOffThread", [typeof(int), typeof(int)]) != null,
             "the game still rebuilds and rolls its tile grid");
+        var stores = PatchProcessor.GetOriginalInstructions(AccessTools.DeclaredMethod(map, RainClouds.PassMethodName))
+            .Where(i => i.opcode == System.Reflection.Emit.OpCodes.Stfld).Select(i => i.operand).OfType<FieldInfo>().ToHashSet();
+        foreach (string target in new[] { "TargetThickness", "TargetCloudOpaquenes", "TargetBrightnes", "TargetThinCloudMode" })
+            c.True(stores.Contains(typeof(CloudTile).GetField(target)!), $"vanilla writes {target} in each cloud update");
         foreach (string name in new[] { "TargetThickness", "TargetCloudOpaquenes", "TargetBrightnes", "TargetThinCloudMode",
                      "SelfThickness", "CloudOpaqueness", "Brightness", "ThinCloudMode", "GridXOffset", "GridZOffset" })
             c.True(typeof(CloudTile).GetField(name, BindingFlags.Public | BindingFlags.Instance)?.FieldType == typeof(short),
@@ -57,7 +62,13 @@ public static class RainCloudChecks
         var moderate = RainClouds.ForAmount(0.3f, PrecipitationCode.Rain, look);
         var heavy = RainClouds.ForAmount(0.75f, PrecipitationCode.Rain, look);
         var full = RainClouds.ForAmount(1f, PrecipitationCode.Rain, look);
-        c.True(light.Coverage > 0.5f && light.Thickness > 0.2f, "light precipitation has a source cloud");
+        float cutoff = FarRainTable.DropletCutoff;
+        var near = RainClouds.ForAmount(cutoff + 0.00001f, PrecipitationCode.Rain, look);
+        var nearer = RainClouds.ForAmount(cutoff + 0.000005f, PrecipitationCode.Rain, look);
+        c.True(near.Coverage < 1e-6f && near.Thickness < 1e-6f && near.FlatteningReduction < 1e-6f
+            && near.ExtraDarkening < 1e-6f && nearer.Coverage < near.Coverage * 0.26f,
+            "shape and extra darkening gains start with zero slope at the cutoff");
+        c.Near(0.079, light.Coverage, 0.001, "drizzle adds a modest coverage lift");
         c.True(light.Coverage < moderate.Coverage && moderate.Coverage < heavy.Coverage && heavy.Coverage < full.Coverage,
             "cloud cover keeps increasing above the old 0.15 saturation");
         c.True(light.Thickness < moderate.Thickness && moderate.Thickness < heavy.Thickness && heavy.Thickness < full.Thickness,
@@ -65,36 +76,41 @@ public static class RainCloudChecks
         c.True(light.VisibleDarkening < moderate.VisibleDarkening && moderate.VisibleDarkening < heavy.VisibleDarkening
                 && heavy.VisibleDarkening < full.VisibleDarkening,
             "heavier precipitation can dim the cloud more");
-        c.Eq(0.75f, full.VisibleDarkening, "full rain dims the visible cloud by 75% at the default");
-        c.Eq(heavy with { Coverage = 0f }, RainClouds.ForAmount(0.75f, PrecipitationCode.Rain, look with { StormCoverage = 0 }),
+        c.Near(0.622, full.VisibleDarkening, 0.001, "full rain dims an average core by about 62%");
+        c.Eq(0.75f, RainClouds.ForAmount(1f, PrecipitationCode.Rain, look, 1f).VisibleDarkening,
+            "full rain can dim a peak core by 75% at the default");
+        c.Eq(heavy with { Coverage = 0f, CoverageFloor = 0f }, RainClouds.ForAmount(0.75f, PrecipitationCode.Rain, look with { StormCoverage = 0 }),
             "turning off extra coverage only affects coverage");
-        c.Eq(heavy with { Thickness = 0f, FlatteningReduction = 0f },
+        c.Eq(heavy with { Thickness = 0f, ThicknessFloor = 0f, FlatteningReduction = 0f },
             RainClouds.ForAmount(0.75f, PrecipitationCode.Rain, look with { StormThickness = 0 }),
             "turning off extra thickness only affects cloud shape");
-        c.Eq(heavy with { VisibleDarkening = 0f, RefDarkening = 0f },
+        c.Eq(heavy with { ExtraDarkening = 0f, RefDarkening = 0f },
             RainClouds.ForAmount(0.75f, PrecipitationCode.Rain, look with { StormDarkening = 0 }),
             "turning off darkening preserves the shape response");
         c.Eq(default(RainClouds.Response), RainClouds.ForAmount(1f, PrecipitationCode.Rain, look with { RainClouds = 0 }),
             "the master dial stops all enhancement");
 
         foreach (float master in new[] { 0f, 0.37f, 1f })
-        foreach (float dial in new[] { 0f, 0.3f, 1f, 1.25f })
+        foreach (float dial in Enumerable.Range(0, 126).Select(i => i / 100f))
+        foreach (float noise in new[] { 0f, 0.25f, 0.50f, 0.75f, 1f })
         foreach (float amount in new[] { 0.02001f, 0.05f, 0.3f, 0.75f, 1f })
         {
             float i = (amount - 0.02f) / 0.98f;
             float legacy = master * Math.Min(dial, 1f) * 0.18f * i;
             CloudLook settings = look with { RainClouds = master, StormDarkening = dial };
-            var rain = RainClouds.ForAmount(amount, PrecipitationCode.Rain, settings);
-            var hail = RainClouds.ForAmount(amount, PrecipitationCode.Hail, settings);
-            var snow = RainClouds.ForAmount(amount, PrecipitationCode.Snow, settings);
-            var unknown = RainClouds.ForAmount(amount, PrecipitationCode.Dry, settings);
-            c.Eq(legacy, rain.RefDarkening, "the reference reproduces dev.63 and caps the dial at 100%");
+            var rain = RainClouds.ForAmount(amount, PrecipitationCode.Rain, settings, noise);
+            var hail = RainClouds.ForAmount(amount, PrecipitationCode.Hail, settings, noise);
+            var snow = RainClouds.ForAmount(amount, PrecipitationCode.Snow, settings, noise);
+            var unknown = RainClouds.ForAmount(amount, PrecipitationCode.Dry, settings, noise);
+            c.Eq(legacy, rain.RefDarkening, "the reference reproduces dev.64 and caps the dial at 100%");
             c.Eq(rain, hail, "hail and rain use the same response");
             c.Eq(snow, unknown, "unknown types follow the linear curve");
             c.Eq(legacy, snow.RefDarkening, "the reference is independent of precipitation type");
-            c.Eq(master * dial * 0.75f * MathF.Pow(i, 0.72f), rain.VisibleDarkening, "rain follows the power curve");
-            c.Eq(master * dial * 0.18f * i, snow.VisibleDarkening, "snow scales linearly through 125%");
-            c.True(rain.VisibleDarkening >= legacy && snow.VisibleDarkening >= legacy, "the brightness delta stays nonnegative");
+            c.Near(master * dial * 0.18f * i, snow.VisibleDarkening, 1e-7, "snow scales linearly through 125%");
+            c.True(rain.VisibleDarkening >= legacy && snow.VisibleDarkening >= legacy && rain.VisibleDarkening <= 0.9375001f,
+                "the brightness delta stays nonnegative and within the dial's ceiling");
+            c.True(snow.Thickness <= rain.Thickness && snow.Coverage <= rain.Coverage
+                && snow.FlatteningReduction <= rain.FlatteningReduction, "snow keeps its softer shape");
         }
 
         var legacyConfig = System.Text.Json.JsonSerializer.Deserialize<VintageHorizonsConfig>("{}")!;
@@ -113,6 +129,26 @@ public static class RainCloudChecks
         c.Eq(-105.0, RainClouds.TileCentre(-2, -55, -1, 21, 50), "negative world and wind offsets preserve placement");
         c.Eq(RainClouds.TileCentre(10, 5, 0, 20, 50), RainClouds.TileCentre(11, 5, 0, 20, 50) - 50,
             "the same world tile is sampled after a grid recenter");
+
+        var map = (CloudRendererMap)RuntimeHelpers.GetUninitializedObject(typeof(CloudRendererMap));
+        map.CloudTileLength = 9;
+        map.Tiles = Enumerable.Range(0, 81).Select(i => new CloudTile
+            { GridXOffset = (short)(i / 9 - 4), GridZOffset = (short)(i % 9 - 4) }).ToArray();
+        AccessTools.Field(typeof(CloudRendererMap), "tempTiles").SetValue(map, new CloudTile[81]);
+        CloudTile parcel = map.Tiles[40];
+        double x = RainClouds.ParcelCentre(-440, 0, 11, 9, 50), z = RainClouds.ParcelCentre(320, 0, -20, 9, 50);
+        float n = RainClouds.ParcelNoise(x, z);
+        foreach (var (rollX, rollZ, centreX, centreZ) in new[] { (1, -1, 0, 0), (-2, 2, 0, 0), (1, -1, 2, -3) })
+        {
+            map.MoveCloudTilesOffThread(rollX - centreX, rollZ - centreZ);
+            double px = RainClouds.ParcelCentre(-440 + centreX, parcel.GridXOffset, 11 + rollX, 9, 50);
+            double pz = RainClouds.ParcelCentre(320 + centreZ, parcel.GridZOffset, -20 + rollZ, 9, 50);
+            c.Eq((x, z), (px, pz), "signed wind rolls and recentering preserve the engine parcel key");
+            c.Eq(n, RainClouds.ParcelNoise(px, pz), "shape noise rides the surviving parcel exactly");
+            map.MoveCloudTilesOffThread(-rollX + centreX, -rollZ + centreZ);
+        }
+        c.True(Enumerable.Range(-8, 17).Select(i => RainClouds.ParcelNoise(i * 50, z)).Distinct().Count() > 8,
+            "parcel noise varies across the storm");
     }
 
     static void PublishedFieldPass(Check c)
@@ -124,13 +160,15 @@ public static class RainCloudChecks
         map.committedState = new();
         AccessTools.Field(typeof(CloudRendererMap), "cloudStateLock").SetValue(map, new object());
         AccessTools.Field(typeof(CloudRendererMap), "windOffsetX").SetValue(map, 30d);
-        CloudTile[] tiles = [Tile(-1), Tile(0), Tile(1), Tile(2)];
+        CloudTile[] tiles = [Tile(-1), Tile(0), Tile(1), Tile(2), Tile(3)];
         var cells = new FarRainTable.Cell[16];
         cells[0] = new(0.05f, 0.55f, 110, default, default, EnumPrecipitationType.Rain, true);
         cells[1] = cells[0] with { Amount = 0.75f, Type = EnumPrecipitationType.Snow };
         cells[2] = cells[0] with { Amount = 0.45f, Type = EnumPrecipitationType.Hail };
         cells[3] = cells[0] with { Amount = 0.01f };
-        var snapshot = new FarRainTable.Result(new(4, 0, 0), 1, 0, 0, default, cells, new byte[32], 1, 3, 0);
+        byte[] texels = new byte[32];
+        for (int i = 0; i < cells.Length; i++) texels[2 * i + 1] = (byte)cells[i].VisualType;
+        var snapshot = new FarRainTable.Result(new(4, 0, 0), 1, 0, 0, default, cells, texels, 1, 3, 0);
         var table = new FarRainTable();
         AccessTools.Field(typeof(FarRainTable), "latest").SetValue(table, snapshot);
 
@@ -155,9 +193,12 @@ public static class RainCloudChecks
             RainClouds.AfterPass(tiles, 32, pass);
             c.True(tiles[0].TargetThickness > 1000 && tiles[0].SelfThickness == 1032,
                 "rendered wind placement selects the light rain cell and eases from the pre-pass value");
-            c.True(tiles[1].TargetThickness > tiles[2].TargetThickness && tiles[2].TargetThickness > tiles[0].TargetThickness,
-                "the same snapshot builds thicker clouds for stronger snow and hail cells");
-            c.Eq((short)1000, tiles[3].TargetThickness, "trace amounts leave the game's cloud alone");
+            c.True(tiles[1].TargetThickness > tiles[0].TargetThickness && tiles[2].TargetThickness > tiles[0].TargetThickness,
+                "the same snapshot builds thicker clouds for stronger precipitation");
+            c.True(tiles[3].TargetThickness > 1000 && tiles[3].TargetBrightnes == 10000,
+                "neighbouring hail feathers into a lip with the containing dry cell's reference brightness");
+            c.Eq((short)1000, tiles[4].TargetThickness, "a dry tile beyond the lip keeps its game's target");
+            c.True(RainClouds.Describe().Contains("enhanced on 4 tiles"), "diagnostics count the lip alongside wet tiles");
             foreach (int index in new[] { 0, 1, 2 })
             {
                 float i = (cells[index].Amount - 0.02f) / 0.98f;
@@ -172,13 +213,37 @@ public static class RainCloudChecks
 
             // Snap a second pass using the captured weather. The shared cells resolve both
             // amount and type, including the much stronger hail curve beside the snow.
-            foreach (CloudTile tile in tiles) tile.TargetBrightnes = 10000;
+            var targets = tiles.Select(t => (t.TargetThickness, t.TargetCloudOpaquenes, t.TargetBrightnes, t.TargetThinCloudMode)).ToArray();
+            foreach (CloudTile tile in tiles)
+            {
+                tile.TargetThickness = tile.TargetCloudOpaquenes = 1000;
+                tile.TargetBrightnes = 10000;
+                tile.TargetThinCloudMode = 0;
+            }
             var visible = new RainClouds.VisibleBrightnessGrid(new short[16]);
             RainClouds.AfterPass(tiles, 32767, pass!.Value with { Visible = visible });
+            c.True(targets.SequenceEqual(tiles.Select(t => (t.TargetThickness, t.TargetCloudOpaquenes, t.TargetBrightnes, t.TargetThinCloudMode))),
+                "fresh vanilla targets produce identical lifted targets across repeated passes");
             c.True(visible.Difference(tiles[2]) > visible.Difference(tiles[0]) && visible.Difference(tiles[0]) > 0,
                 "moderate hail and light rain darken differently from the same snapshot");
-            c.True(visible.Difference(tiles[1]) == 0 && visible.Difference(tiles[3]) == 0,
-                "snow at 100% and trace weather need no correction");
+            c.True(visible.Difference(tiles[3]) > 0 && visible.Difference(tiles[4]) == 0,
+                "extra darkening feathers into the lip and vanishes outside it");
+            c.True(RainClouds.TryStormResponse(snapshot, 150, 25, 0, 0, CloudLook.Default, out var lip),
+                "a dry containing cell at the boundary still sees the hail corner");
+            var hail = RainClouds.ForAmount(cells[2].Amount, PrecipitationCode.Hail, CloudLook.Default, RainClouds.ParcelNoise(0, 0));
+            c.Eq(0f, lip.RefDarkening, "the lip has the dry reference");
+            c.Near(hail.Thickness * 0.5, lip.Thickness, 1e-7, "the lip gets half the wet corner's thickness at the boundary");
+            c.Near(hail.ExtraDarkening * 0.5, lip.ExtraDarkening, 1e-7, "the lip gets half the wet corner's extra dimming");
+            c.True(RainClouds.TryStormResponse(snapshot, 150, 50, 0, 0, CloudLook.Default, out var quarter),
+                "a diagonal wet corner also reaches a dry tile");
+            c.Near(hail.Coverage * 0.25, quarter.Coverage, 1e-7, "both bilinear axes feather the corner");
+            c.True(RainClouds.TryStormResponse(snapshot, 0, 0, 0, 0, CloudLook.Default, out var drizzle),
+                "one drizzle corner reaches the outside of the weather grid");
+            var thinSky = new CloudTile();
+            RainClouds.ApplyTargets(thinSky, drizzle, new short[4], 32767);
+            c.True(RainClouds.Cover(thinSky.CloudOpaqueness, thinSky.SelfThickness) > 0.025f,
+                "a corner-on drizzle still has a wispy source above empty sky");
+            Publication(c, map);
         }
         finally
         {
@@ -257,8 +322,8 @@ public static class RainCloudChecks
 
         Step(1f, PrecipitationCode.Snow, 1.25f, 32767);
         c.True(buffer[5] > 0, "snow publishes a correction only above its legacy dial range after settling");
-        c.True(RainClouds.VisibleBrightnessGrid.ForBuffer(grid, buffer, rainLift: false, hasField: true) == null,
-            "losing the shader patch drops the visible track even on the same grid");
+        c.True(ReferenceEquals(grid, RainClouds.VisibleBrightnessGrid.ForBuffer(grid, buffer, rainLift: false, hasField: true)),
+            "a shader reload retains visible history when the buffer still matches");
         c.True(RainClouds.VisibleBrightnessGrid.ForBuffer(grid, new short[16], rainLift: true, hasField: false) == null,
             "a same-size rebuild invalidates history and waits for the next worker pass");
         var rebuilt = RainClouds.VisibleBrightnessGrid.ForBuffer(grid, new short[4], rainLift: true, hasField: true)!;
@@ -266,13 +331,95 @@ public static class RainCloudChecks
         c.True(!rebuilt.HasDifference && rebuilt.Buffer[1] == 0, "a rebuilt grid starts with no old tile history");
     }
 
-    static void Floors(Check c)
+    static void ShapeTargets(Check c)
     {
-        c.Eq((short)(RainClouds.ThicknessFloor * 32767f), RainClouds.Floor(100, RainClouds.ThicknessFloor),
-            "a thin tile is raised to the rain cloud's thickness");
-        c.Eq((short)32000, RainClouds.Floor(32000, RainClouds.ThicknessFloor), "a thicker one keeps its own");
+        foreach (float amount in new[] { 0.05f, 0.15f, 0.4f, 0.75f, 1f })
+        foreach (float noise in new[] { 0f, 0.5f, 1f })
+        {
+            var response = RainClouds.ForAmount(amount, PrecipitationCode.Rain, CloudLook.Default, noise);
+            var empty = new CloudTile();
+            RainClouds.ApplyTargets(empty, response, new short[4], 32767);
+            c.True(empty.TargetThickness >= 3276 && RainClouds.Cover(empty.CloudOpaqueness, empty.SelfThickness) > 0.10f,
+                "even low-noise drizzle builds a wispy source cloud over empty sky");
+
+            var valley = new CloudTile { TargetThickness = 15000, TargetCloudOpaquenes = 15000 };
+            var peak = new CloudTile { TargetThickness = 28000, TargetCloudOpaquenes = 28000 };
+            RainClouds.ApplyTargets(valley, response, new short[4], 32767);
+            RainClouds.ApplyTargets(peak, response, new short[4], 32767);
+            c.True(peak.TargetThickness > valley.TargetThickness && peak.TargetCloudOpaquenes > valley.TargetCloudOpaquenes,
+                "a proportional lift preserves vanilla peaks and valleys above the thin-sky floor");
+            c.Near(13000 * (1f - response.Coverage), peak.TargetCloudOpaquenes - valley.TargetCloudOpaquenes, 1.01,
+                "coverage shrinks the native difference in proportion to the remaining headroom");
+        }
         c.True(RainClouds.Cover(32767, 32767) == 1f && RainClouds.Cover(0, 32767) == 0f,
             "cover is cloudmap.fsh's opacity, solid at full opaqueness and empty at none");
+    }
+
+    static void Publication(Check c, CloudRendererMap map)
+    {
+        var mapType = typeof(CloudRendererMap);
+        var programField = AccessTools.Field(mapType, RainClouds.ProgramFieldName);
+        var bufferField = AccessTools.Field(mapType, RainClouds.LiftBufferName);
+        var producer = new ShaderProgram { PassName = CloudLightningShaderPatcher.PassName, ProgramId = 65 };
+        var consumer = new ShaderProgram { PassName = CloudLightningShaderPatcher.VolumetricPassName, ProgramId = 66 };
+        programField.SetValue(map, producer);
+        map.CloudTileLength = 1;
+        map.Tiles = [new CloudTile { TargetBrightnes = 10000, Brightness = 10000 }];
+        var buffer = new short[4];
+        bufferField.SetValue(map, buffer);
+        c.True(RainClouds.Describe().Contains("using reference brightness (cloud shader correction unavailable)"),
+            "diagnostics identify a missing shader correction");
+
+        // Supply the compile hook's recorded uniform locations without creating an OpenGL context.
+        using var patcher = new CloudLightningShaderPatcher();
+        var patcherType = patcher.GetType();
+        AccessTools.Field(patcherType, "active").SetValue(null, patcher);
+        object programs = AccessTools.Field(patcherType, "programs").GetValue(patcher)!;
+        Type locations = patcherType.GetNestedType("Locations", BindingFlags.NonPublic)!;
+        void MarkProducerCompiled() => programs.GetType().GetMethod("Add")!.Invoke(programs,
+            [producer, Activator.CreateInstance(locations, producer.ProgramId, 1, 2, 3, 4, -1)]);
+        MarkProducerCompiled();
+        c.True(RainClouds.Describe().Contains("rain lift waiting for upload") && !RainClouds.RainLiftPublished(),
+            "a compiled producer still waits for the first matching upload");
+
+        object weather = AccessTools.Field(typeof(RainClouds), "source").GetValue(null)!;
+        var historyField = AccessTools.Field(weather.GetType(), "Visible");
+        var history = new RainClouds.VisibleBrightnessGrid(buffer);
+        historyField.SetValue(weather, history);
+        void Upload()
+        {
+            object?[] write = [map, null];
+            AccessTools.Method(typeof(RainClouds), "BeforeWrite").Invoke(null, write);
+            AccessTools.Method(typeof(RainClouds), "AfterWrite").Invoke(null, [write[1]]);
+        }
+        var tile = map.Tiles[0];
+        history.Advance(tile, 5000, 10000, 32767);
+        Upload();
+        c.Eq((short)5000, buffer[1], "the upload writes the current brightness difference");
+        c.True(RainClouds.RainLiftReady(producer) && !RainClouds.RainLiftReady(consumer) && RainClouds.RainLiftPublished(),
+            "the fallback draw uses publication while readiness remains tied to the producer");
+        c.True(RainClouds.Describe().Contains("rain lift active"), "diagnostics report an active upload");
+
+        producer.ProgramId++;
+        c.False(RainClouds.RainLiftPublished(), "a shader reload invalidates the old compiled producer");
+        RainClouds.BeforePass(map, map.Tiles, out var reloading);
+        Upload();
+        c.True(ReferenceEquals(history, reloading?.Visible) && buffer[1] == 5000 && !RainClouds.RainLiftReady(producer),
+            "reload preserves the CPU history and suppresses writes and readiness");
+        programs.GetType().GetMethod("Remove", [typeof(ShaderProgram)])!.Invoke(programs, [producer]);
+        MarkProducerCompiled();
+        c.False(RainClouds.RainLiftPublished(), "a recovered shader waits for a fresh upload after shader loss");
+        Upload();
+        c.True(RainClouds.RainLiftPublished() && buffer[1] == 5000, "the recovered shader resumes the same history");
+
+        history.Advance(tile, tile.TargetBrightnes, tile.Brightness, 32767);
+        Upload();
+        c.True(buffer[1] == 0 && !history.HasDifference, "the wet-to-dry upload clears green once");
+        c.False(history.Fill(map.Tiles, 1), "subsequent dry frames skip filling the clean buffer");
+        Upload();
+        c.True(RainClouds.RainLiftPublished() && RainClouds.RainLiftReady(producer), "a skipped fill still publishes its buffer");
+        bufferField.SetValue(map, new short[4]);
+        c.False(RainClouds.RainLiftPublished(), "a different same-size source buffer invalidates publication");
     }
 
     static void EasingIsTheGames(Check c)

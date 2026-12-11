@@ -3,6 +3,7 @@ using FluffyClouds;
 using HarmonyLib;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
+using Vintagestory.API.MathTools;
 using CloudTile = FluffyClouds.CloudTile;
 
 namespace VintageHorizons.Render;
@@ -19,8 +20,6 @@ internal static class RainClouds
     internal const string LiftBufferName = "TextureDataBuffer2";
     internal const string ProgramFieldName = "prog";
 
-    internal const float ThicknessFloor = 0.85f;
-    internal const float OpaquenessFloor = 0.9f;
     internal const float ReferenceDarkening = 0.18f;
     internal const float RainDarkening = 0.75f;
 
@@ -38,6 +37,7 @@ internal static class RainClouds
     static WeatherSource? source;
     static volatile bool failed;
     static volatile bool liftFailed;
+    static string? liftFailure;
     static int failLogged;
     static volatile int lastRaised = -1;
     static volatile float playerCover;
@@ -52,7 +52,7 @@ internal static class RainClouds
     }
 
     internal readonly record struct Pass(FarRainTable.Result? Field, CloudLook Look,
-        double X, double Z, int Spacing, VisibleBrightnessGrid? Visible);
+        double X, double Z, double ParcelX, double ParcelZ, int Spacing, VisibleBrightnessGrid? Visible);
 
     internal static bool Installed => Volatile.Read(ref patched) != null;
     internal static bool WriteHookInstalled => Volatile.Read(ref writeHook) != null;
@@ -155,6 +155,7 @@ internal static class RainClouds
             Volatile.Write(ref patched, null);
             Volatile.Write(ref source, null);
             liftFailed = false;
+            liftFailure = null;
             NotAvailableReason = "Far Clouds is not installed";
             lastRaised = -1;
             playerCover = 0;
@@ -179,7 +180,7 @@ internal static class RainClouds
         VisibleBrightnessGrid? visible = GetVisibleGrid(__instance, weather, field != null);
         if (field == null)
         {
-            if (visible?.HasDifference == true) __state = new(null, settings, 0, 0, 0, visible);
+            if (visible?.HasDifference == true) __state = new(null, settings, 0, 0, 0, 0, 0, visible);
             return;
         }
 
@@ -198,6 +199,8 @@ internal static class RainClouds
             __state = new(field, settings,
                 TileCentre(next.CenterTilePos.X, windX, next.WindTileOffsetX - committed.WindTileOffsetX, width, spacing),
                 TileCentre(next.CenterTilePos.Z, windZ, next.WindTileOffsetZ - committed.WindTileOffsetZ, width, spacing),
+                ParcelCentre(next.CenterTilePos.X, 0, next.WindTileOffsetX, width, spacing),
+                ParcelCentre(next.CenterTilePos.Z, 0, next.WindTileOffsetZ, width, spacing),
                 spacing, visible);
 
             if (before?.Length != ___Tiles.Length * 4) before = new short[___Tiles.Length * 4];
@@ -231,13 +234,15 @@ internal static class RainClouds
                 {
                     short visibleTarget = t.TargetBrightnes;
                     short previousReference = t.Brightness;
+                    double dx = t.GridXOffset * (double)pass.Spacing;
+                    double dz = t.GridZOffset * (double)pass.Spacing;
                     if (pass.Field is { } field
-                        && field.TryAt(pass.X + t.GridXOffset * pass.Spacing, pass.Z + t.GridZOffset * pass.Spacing, out var cell, out _)
-                        && cell.Amount > FarRainTable.DropletCutoff)
+                        && TryStormResponse(field, pass.X + dx, pass.Z + dz, pass.ParcelX + dx, pass.ParcelZ + dz,
+                            pass.Look, out Response response))
                     {
                         var previous = before!.AsSpan(i * 4, 4);
                         previousReference = previous[2];
-                        visibleTarget = ApplyTargets(t, ForAmount(cell.Amount, cell.VisualType, pass.Look), previous, changeSpeed);
+                        visibleTarget = ApplyTargets(t, response, previous, changeSpeed);
                         raised++;
                     }
                     pass.Visible?.Advance(t, visibleTarget, previousReference, changeSpeed);
@@ -276,6 +281,7 @@ internal static class RainClouds
     internal sealed class VisibleBrightnessGrid(short[] buffer)
     {
         readonly Dictionary<CloudTile, short> visible = new(ReferenceEqualityComparer.Instance);
+        bool bufferClean;
         internal short[] Buffer { get; } = buffer;
         internal bool HasDifference => visible.Count > 0;
         internal short Difference(CloudTile tile) => visible.TryGetValue(tile, out short brightness)
@@ -285,9 +291,9 @@ internal static class RainClouds
         internal static VisibleBrightnessGrid? ForBuffer(VisibleBrightnessGrid? previous, short[]? buffer,
             bool rainLift, bool hasField)
         {
-            if (!rainLift || buffer == null) return null;
+            if (buffer == null) return null;
             if (previous != null && ReferenceEquals(previous.Buffer, buffer)) return previous;
-            return hasField ? new(buffer) : null;
+            return rainLift && hasField ? new(buffer) : null;
         }
 
         internal void Advance(CloudTile tile, short target, short previousReference, int speed)
@@ -303,31 +309,42 @@ internal static class RainClouds
             else visible.Remove(tile);
         }
 
-        internal void Fill(CloudTile[] tiles, int width)
+        internal bool Fill(CloudTile[] tiles, int width)
         {
+            bool hasDifference = HasDifference;
+            if (!hasDifference && bufferClean) return false;
             if (tiles.Length != width * width || Buffer.Length != tiles.Length * 4)
                 throw new InvalidOperationException("unexpected cloud upload buffer dimensions");
+            bufferClean = false;
+            if (!hasDifference)
+            {
+                for (int i = 1; i < Buffer.Length; i += 4) Buffer[i] = 0;
+                bufferClean = true;
+                return true;
+            }
             int half = width / 2;
             foreach (CloudTile tile in tiles)
             {
                 int texel = (tile.GridZOffset + half) * width + tile.GridXOffset + half;
                 Buffer[4 * texel + 1] = Difference(tile);
             }
+            return true;
         }
     }
 
-    static void BeforeWrite(CloudRendererMap __instance, out WeatherSource? __state)
+    static void BeforeWrite(CloudRendererMap __instance, out (WeatherSource Weather, short[] Buffer)? __state)
     {
         __state = null;
         WeatherSource? weather = Volatile.Read(ref source);
         if (weather == null || !ReferenceEquals(weather.Map, __instance)) return;
 
-        weather.UploadedBuffer = null;
-        if (failed || GetVisibleGrid(__instance, weather, hasField: false) is not { } visible) return;
+        Volatile.Write(ref weather.UploadedBuffer, null);
+        if (failed || liftFailed || !CloudLightningShaderPatcher.HasRainLift(programRef!(__instance))
+            || GetVisibleGrid(__instance, weather, hasField: false) is not { } visible) return;
         try
         {
             visible.Fill(__instance.Tiles, __instance.CloudTileLength);
-            __state = weather;
+            __state = (weather, visible.Buffer);
         }
         catch (Exception e)
         {
@@ -335,20 +352,29 @@ internal static class RainClouds
         }
     }
 
-    static void AfterWrite(WeatherSource? __state)
+    static void AfterWrite((WeatherSource Weather, short[] Buffer)? __state)
     {
-        if (__state != null) __state.UploadedBuffer = __state.Visible?.Buffer;
+        if (__state is { } written) Volatile.Write(ref written.Weather.UploadedBuffer, written.Buffer);
     }
 
-    internal static bool RainLiftReady(IShaderProgram program)
+    internal static bool RainLiftReady(IShaderProgram program) => RainLiftIsUploaded(program);
+
+    internal static bool RainLiftPublished() => RainLiftIsUploaded(null);
+
+    static bool RainLiftIsUploaded(IShaderProgram? consumer)
     {
         if (failed || liftFailed || !WriteHookInstalled) return false;
-        return Volatile.Read(ref source) is { Map: CloudRendererMap map, UploadedBuffer: { } uploaded }
-            && ReferenceEquals(program, programRef!(map)) && ReferenceEquals(uploaded, liftBufferRef!(map));
+        if (Volatile.Read(ref source) is not { Map: CloudRendererMap map } weather
+            || Volatile.Read(ref weather.UploadedBuffer) is not { } uploaded
+            || !ReferenceEquals(uploaded, liftBufferRef!(map))) return false;
+        IShaderProgram? producer = programRef!(map);
+        return (consumer == null || ReferenceEquals(consumer, producer))
+            && CloudLightningShaderPatcher.HasRainLift(producer);
     }
 
     static void DisableLift(Exception e)
     {
+        liftFailure = e.Message;
         liftFailed = true;
         try { logger?.Warning("[Landscapes] storm clouds are using the original brightness curve: {0}", e.Message); }
         catch { }
@@ -360,32 +386,135 @@ internal static class RainClouds
         FarCloudShadows.GridOrigin(centreTile, wind - windTilesOnCommit * (double)spacing, width, spacing)
         + (width / 2 + 0.5) * spacing;
 
-    internal readonly record struct Response(float Thickness, float Coverage,
-        float VisibleDarkening, float RefDarkening, float FlatteningReduction);
+    // Both engine versions move grid offsets by windRoll + oldCentre - newCentre.
+    // Subtracting the cumulative roll leaves the same key for a surviving parcel,
+    // including across negative rolls. Wrapped tiles represent new parcels.
+    internal static double ParcelCentre(int centreTile, int gridOffset, int windTiles, int width, int spacing) =>
+        ((double)centreTile + gridOffset - windTiles + (width % 2 == 0 ? 0.5 : 0.0)) * spacing;
 
-    internal static Response ForAmount(float amount, FarRainTable.PrecipitationCode type, CloudLook settings)
+    internal static float ParcelNoise(double x, double z)
     {
-        if (amount <= FarRainTable.DropletCutoff) return default;
-        float intensity = Math.Clamp((amount - FarRainTable.DropletCutoff) / (1f - FarRainTable.DropletCutoff), 0f, 1f);
-        float shape = MathF.Sqrt(intensity);
+        float n = 0.72f * ValueNoise(x / 400, z / 400, 17) + 0.28f * ValueNoise(x / 150, z / 150, 43);
+        return Cubic(Math.Clamp((n - 0.15f) / 0.70f, 0f, 1f));
+    }
+
+    static float ValueNoise(double x, double z, int salt)
+    {
+        int ix = (int)Math.Floor(x), iz = (int)Math.Floor(z);
+        float fx = Cubic((float)(x - ix)), fz = Cubic((float)(z - iz));
+        float Corner(int cx, int cz) => GameMath.MurmurHash3Mod(cx, salt, cz, 65536) / 65535f;
+        return Bilinear(Corner(ix, iz), Corner(ix + 1, iz), Corner(ix, iz + 1), Corner(ix + 1, iz + 1), fx, fz);
+    }
+
+    static float Cubic(float f) => f * f * (3f - 2f * f);
+    static float Mix(float a, float b, float f) => (1f - f) * a + f * b;
+    static float Bilinear(float a, float b, float c, float d, float x, float z) => Mix(Mix(a, b, x), Mix(c, d, x), z);
+
+    internal readonly record struct Response(float Thickness, float Coverage,
+        float ExtraDarkening, float RefDarkening, float FlatteningReduction, float CoverageFloor, float ThicknessFloor)
+    {
+        internal float VisibleDarkening => RefDarkening + ExtraDarkening;
+    }
+
+    static float Intensity(float amount) =>
+        Math.Clamp((amount - FarRainTable.DropletCutoff) / (1f - FarRainTable.DropletCutoff), 0f, 1f);
+
+    static float Reference(float intensity, CloudLook settings) =>
+        settings.RainClouds * Math.Min(settings.StormDarkening, 1f) * ReferenceDarkening * intensity;
+
+    internal static Response ForAmount(float amount, FarRainTable.PrecipitationCode type, CloudLook settings, float noise = 0.5f)
+    {
+        float x = Intensity(amount);
+        return AddDrizzleFloors(ShapeResponse(x, type, settings, noise) with { RefDarkening = Reference(x, settings) },
+            x, settings, noise);
+    }
+
+    static Response ShapeResponse(float x, FarRainTable.PrecipitationCode type, CloudLook settings, float noise)
+    {
+        if (x <= 0f) return default;
+        float r = 1.015f * x * x / (x + 0.015f);
+        float Curve(float p) => r / (p + (1f - p) * r);
+        bool rainOrHail = type is FarRainTable.PrecipitationCode.Rain or FarRainTable.PrecipitationCode.Hail;
+        float coverage = settings.RainClouds * settings.StormCoverage;
         float thickness = settings.RainClouds * settings.StormThickness;
         float strength = settings.RainClouds * settings.StormDarkening;
-        float dimming = type is FarRainTable.PrecipitationCode.Rain or FarRainTable.PrecipitationCode.Hail
-            ? strength * RainDarkening * MathF.Pow(intensity, 0.72f)
-            : strength * ReferenceDarkening * intensity;
+        float reference = Reference(1f, settings);
+        float extra = rainOrHail
+            ? (strength * RainDarkening - reference) * Curve(0.55f) * (0.55f + 0.45f * noise)
+            : (strength * ReferenceDarkening - reference) * x;
         return new(
-            thickness * (0.20f + (ThicknessFloor - 0.20f) * shape),
-            settings.RainClouds * settings.StormCoverage * (0.50f + (OpaquenessFloor - 0.50f) * shape),
-            Math.Clamp(dimming, 0f, 1f),
-            Math.Clamp(settings.RainClouds * Math.Min(settings.StormDarkening, 1f) * ReferenceDarkening * intensity, 0f, 1f),
-            thickness * (0.55f + 0.45f * shape));
+            0.95f * thickness * Curve(0.17f) * (0.60f + 0.40f * noise) * (rainOrHail ? 1f : 0.55f),
+            0.90f * coverage * Curve(0.18f) * (0.65f + 0.35f * noise) * (rainOrHail ? 1f : 0.72f),
+            Math.Max(0f, extra), 0f,
+            0.98f * thickness * Curve(0.34f) * (0.65f + 0.35f * noise) * (rainOrHail ? 1f : 0.55f),
+            0f, 0f);
+    }
+
+    static Response AddDrizzleFloors(Response response, float x, CloudLook settings, float noise) => response with
+    {
+        CoverageFloor = 0.35f * settings.RainClouds * settings.StormCoverage * (x / (x + 0.04f)) * (0.7f + 0.6f * noise),
+        ThicknessFloor = 0.10f * settings.RainClouds * settings.StormThickness * Math.Min(1f, x / 0.01f)
+    };
+
+    internal static bool TryStormResponse(FarRainTable.Result field, double x, double z, double parcelX, double parcelZ,
+        CloudLook settings, out Response response)
+    {
+        bool inside = field.TryAt(x, z, out var containing, out var centre);
+        // The four centres are at most one tile away on each axis. For a dry
+        // containing cell, any other corner's area reaches within 36 blocks.
+        const int lipReach = 36; // ceil(sqrt(2) * TileBlocks / 2)
+        if (containing.Amount <= FarRainTable.DropletCutoff && !field.HasPrecipitationWithin(x, z, lipReach))
+        {
+            response = default;
+            return false;
+        }
+
+        const int size = FarRainTable.TileBlocks;
+        double gx = x / size - 0.5, gz = z / size - 0.5;
+        double ix = Math.Floor(gx), iz = Math.Floor(gz);
+        int x0 = (int)ix * size + size / 2, z0 = (int)iz * size + size / 2;
+        float fx = Cubic((float)(gx - ix)), fz = Cubic((float)(gz - iz));
+        FarRainTable.Cell Corner(int cx, int cz, float wx, float wz)
+        {
+            if (wx <= 0f || wz <= 0f) return default;
+            if (inside && cx == centre.X && cz == centre.Z) return containing;
+            field.TryAt(cx, cz, out var cell, out _);
+            return cell;
+        }
+        var ca = Corner(x0, z0, 1f - fx, 1f - fz);
+        var cb = Corner(x0 + size, z0, fx, 1f - fz);
+        var cc = Corner(x0, z0 + size, 1f - fx, fz);
+        var cd = Corner(x0 + size, z0 + size, fx, fz);
+        float ia = Intensity(ca.Amount), ib = Intensity(cb.Amount), ic = Intensity(cc.Amount), id = Intensity(cd.Amount);
+        float drip = Bilinear(ia, ib, ic, id, fx, fz);
+        if (drip <= 0f)
+        {
+            response = default;
+            return false;
+        }
+        float noise = ParcelNoise(parcelX, parcelZ);
+        Response a = ShapeResponse(ia, ca.VisualType, settings, noise);
+        Response b = ShapeResponse(ib, cb.VisualType, settings, noise);
+        Response c = ShapeResponse(ic, cc.VisualType, settings, noise);
+        Response d = ShapeResponse(id, cd.VisualType, settings, noise);
+        // Apply the drizzle floor to the feathered amount so even a corner hit can seed thin sky.
+        response = AddDrizzleFloors(new(
+            Bilinear(a.Thickness, b.Thickness, c.Thickness, d.Thickness, fx, fz),
+            Bilinear(a.Coverage, b.Coverage, c.Coverage, d.Coverage, fx, fz),
+            Bilinear(a.ExtraDarkening, b.ExtraDarkening, c.ExtraDarkening, d.ExtraDarkening, fx, fz),
+            Reference(Intensity(containing.Amount), settings),
+            Bilinear(a.FlatteningReduction, b.FlatteningReduction, c.FlatteningReduction, d.FlatteningReduction, fx, fz),
+            0f, 0f), drip, settings, noise);
+        return response != default;
     }
 
     internal static short ApplyTargets(CloudTile tile, Response response, ReadOnlySpan<short> previous, int speed)
     {
         short visibleTarget = (short)(tile.TargetBrightnes * (1f - response.VisibleDarkening));
-        tile.TargetThickness = Floor(tile.TargetThickness, response.Thickness);
-        tile.TargetCloudOpaquenes = Floor(tile.TargetCloudOpaquenes, response.Coverage);
+        float thickness = Lift(tile.TargetThickness, response.Thickness);
+        float coverage = Lift(tile.TargetCloudOpaquenes, response.Coverage);
+        tile.TargetThickness = ToTarget(Math.Max(thickness, response.ThicknessFloor));
+        tile.TargetCloudOpaquenes = ToTarget(SmoothFloor(coverage, response.CoverageFloor));
         tile.TargetBrightnes = (short)(tile.TargetBrightnes * (1f - response.RefDarkening));
         tile.TargetThinCloudMode = (short)(tile.TargetThinCloudMode * (1f - response.FlatteningReduction));
         tile.SelfThickness = Ease(tile.TargetThickness, previous[0], speed);
@@ -395,9 +524,21 @@ internal static class RainClouds
         return visibleTarget;
     }
 
-    /// <summary>A 0-32767 target raised to at least a 0-1 floor.</summary>
-    internal static short Floor(short target, float floor) =>
-        (short)Math.Max(target, (int)Math.Clamp(floor * 32767f, 0f, 32767f));
+    static float Lift(short target, float gain)
+    {
+        float native = target / 32767f;
+        return native + (1f - native) * gain;
+    }
+
+    static short ToTarget(float value) => (short)(value * 32767f);
+
+    static float SmoothFloor(float value, float floor)
+    {
+        // Narrow the blend as the floor vanishes so the dry edge has no added coverage.
+        float k = Math.Min(0.05f, floor);
+        float gap = k - Math.Abs(value - floor);
+        return Math.Max(value, floor) + (gap > 0f ? 0.25f * gap * gap / k : 0f);
+    }
 
     /// <summary>The game's own easing (<c>LerpTileValue</c>): toward the target by at most the speed.</summary>
     internal static short Ease(int target, int current, int changeSpeed)
@@ -433,6 +574,17 @@ internal static class RainClouds
         if (failed) return "rain clouds stopped after an error this session (the client log says what)";
         if (!FarClouds.Enabled || Volatile.Read(ref look).RainClouds <= 0f) return "storm clouds off";
         int raised = lastRaised;
-        return raised < 0 ? "storm clouds waiting for the weather field" : $"storm clouds over {raised} precipitating tiles";
+        string clouds = raised < 0 ? "storm clouds waiting for the weather field" : $"storm clouds enhanced on {raised} tiles";
+        return $"{clouds}, {DescribeLift()}";
+    }
+
+    static string DescribeLift()
+    {
+        if (liftFailed) return $"using reference brightness ({liftFailure})";
+        if (!WriteHookInstalled) return "using reference brightness (upload hook unavailable)";
+        if (Volatile.Read(ref source)?.Map is not CloudRendererMap map) return "rain lift waiting for upload";
+        if (!CloudLightningShaderPatcher.HasRainLift(programRef!(map)))
+            return "using reference brightness (cloud shader correction unavailable)";
+        return RainLiftPublished() ? "rain lift active" : "rain lift waiting for upload";
     }
 }

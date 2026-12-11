@@ -124,10 +124,14 @@ public static class Program
     public static int Main(string[] args)
     {
         // The OpenGL harness compiles the source produced by the same rewrite as the runtime.
-        if (args is ["--cloudmap-patch", string input, string output])
+        if (args is ["--cloudmap-patch" or "--cloudvolumetric-patch", string input, string output])
         {
-            if (!Render.CloudLightningShaderPatcher.TryPatch(File.ReadAllText(input), out string shader, out string reason)
-                || !shader.Contains("uniform int vhRainLiftReady;", StringComparison.Ordinal))
+            string source = File.ReadAllText(input);
+            bool patched = args[0] == "--cloudvolumetric-patch"
+                ? Render.CloudLightningShaderPatcher.TryPatchVolumetric(source, out string shader, out string reason)
+                : Render.CloudLightningShaderPatcher.TryPatch(source, out shader, out reason)
+                    && shader.Contains("uniform int vhRainLiftReady;", StringComparison.Ordinal);
+            if (!patched)
             {
                 Console.Error.WriteLine(reason.Length == 0 ? "The cloud map rain-lift anchors are missing." : reason);
                 return 1;
