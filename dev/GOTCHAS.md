@@ -7969,4 +7969,24 @@ today in either direction (`day == held.Day` is the only skip).
 
 **Found:** 2026-12-11, Session 154 (owner playtest feedback + Sol/Opus design & review of `dev.65`; covered by `RainCloudChecks`, `StormLightningChecks`, and `scripts/rain-curtain-check.py --volume`).
 
+### G479 - Patched vanilla shaders evicted from `(PassName, Oit)` hooks collide `sampler2DArray` with `sampler2D` on unit 0 on NVIDIA
+
+**Symptom:** Starting in `0.5.4-dev.57`, NVIDIA drivers (RTX 3060 Ti, driver `621.01`) flood `GL_INVALID_OPERATION (State(s) are invalid: program texture usage)` on every frame (`11,901` lines in `client-main.log`), fail to draw the sun, and leave `InvalidOperation` queued for subsequent passes; AMD tolerates the same state silently.
+
+**Cause:** Vanilla and built-in game systems re-register shaders under the same pass names (`"standard"` three times, `"entityanimated"` twice for `Oit=false`, `"instanced"` twice on `Event_BlockTexturesLoaded`). `VanillaShadowShaderPatcher.activeByKey` is keyed by `(PassName, Oit)`, so later registrations evict earlier programs (notably `ShaderPrograms.Standard`, used by `SystemRenderSunMoon`) from the `Use()` hook. An evicted patched program never has its injected shadow samplers written, so all six remain at OpenGL's default unit `0`. Once `dev.57` changed `vhHorizonShadowMap` from `sampler2D` to `sampler2DArray`, drawing with `tex` (`sampler2D`) on unit `0` put two different sampler types on unit `0` simultaneously, which OpenGL forbids and NVIDIA enforces strictly at draw time.
+
+**Safer action:** Seed all injected shadow sampler uniforms to their dedicated non-zero units (`10..15`) immediately after every successful patched shader link (`SeedInjectedSamplerUnits` with raw GL `CurrentProgram` save/restore) before `activeByKey` replacement, log the seeded count and any replaced hooked ID in `client-debug.log`, always assign `vhNoiseLut3d` (`sampler3D`) to unit `28` even when the 3D texture is absent, and verify every patched variant plus an unseeded negative control in `scripts/vanilla-shadow-check.py` (`0.5.4-dev.66`, decision 161).
+
+**Found:** 2026-12-11, Session 155 (NVIDIA RTX 3060 Ti `client-main.log` + `ilspycmd` on VS `1.22.7` + Sol/Opus review; live-verified `0` `GL_INVALID_OPERATION` on RTX 3060 Ti across startup and `.reload shaders`).
+
+### G480 - Undrained foreign `GL.GetError()` flags latch passes off, while loose drain gates reintroduce G373 stalls
+
+**Symptom:** A single foreign `GL_INVALID_OPERATION` left queued by vanilla or another pass makes the first checked mod pass (`LodGpuOpenGlPackedDrawBackend`, `LodGpuOpenGlDrawBackend`, `DrawCloudShadowProjection`, etc.) fail its own `GL.GetError()` check and permanently shut off cached terrain, indirect water, or cloud shadow projection for the session. Conversely, draining internally inside draw backends swallows caller setup errors, draining unconditionally every frame reintroduces NVIDIA `glGetError()` pipeline sync stalls (G373), and gating `WillCheckErrors` with `builder.Boxes.Length > boxCapacity` on non-culled passes (`boxCapacity == 0`) or with upper-bound `waterMeshes.Count` keeps steady-state drains armed forever.
+
+**Cause:** OpenGL's error queue is context-global across all renderers, `LodGpuIndirectBuilder.Boxes` is populated even for non-culled passes (3D shadow map, water), and `waterMeshes.Count` includes culled sections never submitted to the GPU.
+
+**Safer action:** Keep draw backends free of internal drains; expose `IsWarmingUp` and `WillCheckErrors(builder, withCull, twoPass)` (passing `boxBytes = 0` when `!withCull && !twoPass`); drain via zero-alloc `LodGlErrorIsolation.DrainPending` strictly at outer pass entries before first GL setup and only when an error check is armed (warm-up at `RenderFrame` entry, buffer growth in `DrawIndirectOpaque` with exact cull flags, `HorizonShadowMapBuilds == 0`, `CloudShadowProjectionStartupErrorChecks` / resize); and pre-build exact indirect water commands via pure-CPU `PrepareWaterIndirectCommands` inside both water passes' outer `try/catch` failure handlers before calling `WillCheckErrors` (`0.5.4-dev.66`, decision 161).
+
+**Found:** 2026-12-11, Session 155 (NVIDIA `client-main.log` cascade + multi-round Sol/Opus code review; covered by `GpuRendererChecks` warmed-backend fixtures and `WaterDepthPassChecks` vanished-page fixture).
+
 

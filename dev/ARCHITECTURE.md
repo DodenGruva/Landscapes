@@ -1407,6 +1407,20 @@ live until the exact replacement persistence revision is acknowledged.
     patched vanilla `cloudvolumetric.fsh` (`RainLiftPublished()` gate + `abs(d.y) < 1e-5` guard) restore `deltaRGB` smoothly toward cloud
     tops using the optically-weighted mean depth `u` along each slab segment so undersides stay dark while upper sides and tops stay sunlit.
 
+161. **Link-time sampler unit seeding for patched vanilla shaders and gated pass-entry GL error isolation** (`0.5.4-dev.66`, [Session 155](sessions/SESSION_155.md)).
+    Every successfully linked patched vanilla shader in `VanillaShadowShaderPatcher.cs` immediately writes all six injected shadow sampler
+    uniforms to their dedicated non-zero units (`10..15`, including `sampler2DArray vhHorizonShadowMap`) via raw GL `CurrentProgram`
+    save/restore (`SeedInjectedSamplerUnits` / `ApplyInjectedSamplerUnits`), so programs whose `(PassName, Oit)` `Use()` hook is later
+    replaced by another registration under the same pass name (`standard`, `entityanimated`, `instanced`) never draw with mixed sampler
+    types on OpenGL default unit `0` (G479). `BindNoiseLut3d` likewise assigns `vhNoiseLut3d` (`sampler3D`) to unit `28` unconditionally.
+    To prevent a pre-existing foreign GL error from permanently latching off checked mod render passes without reintroducing steady-state
+    `glGetError()` pipeline syncs (G373), indirect backends do not drain internally; instead each outer pass (`RenderFrame` warm-up,
+    `DrawIndirectOpaque` growth, `DrawWaterDepthBefore`, `DrawWaterOit`, `RenderLodShadowMapPass`, `RenderHorizonShadowMapPass`,
+    `DrawCloudShadowProjection`) calls zero-alloc `LodGlErrorIsolation.DrainPending` strictly before its first GL setup and only when an
+    error check is actually armed (`IsWarmingUp`, `WillCheckErrors(builder, withCull, twoPass)` with `withCull: false` on non-culled passes,
+    first-build, or resize), with both water passes pre-building exact indirect commands via pure-CPU `PrepareWaterIndirectCommands` inside
+    their outer `try/catch` failure handlers before checking `WillCheckErrors` (G480).
+
 ## Concurrency invariants
 
 - No worker mutates `LodWorld` or a live section.
