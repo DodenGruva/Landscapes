@@ -1033,6 +1033,46 @@ public partial class VintageHorizonsModSystem : ModSystem
     /// </summary>
     void ShowLodModNotice()
     {
+        // OptiTime's shaders first, then the LOD-mod notice once it closes, so the two never stack.
+        if (OptiTimeShaderNotice.NeedsFix(capi.ModLoader.IsModEnabled, ReadOptiTimeShaders))
+        {
+            Mod.Logger.Warning("[Landscapes] OptiTime's shader optimizations are on; they break the "
+                + "handoff to vanilla terrain at the view-distance edge. Fix: " + OptiTimeShaderNotice.FixCommand
+                + " and restart.");
+            var optiTime = new OptiTimeShaderNotice(capi,
+                () =>
+                {
+                    Mod.Logger.Notification("[Landscapes] Running '{0}' from the login notice.",
+                        OptiTimeShaderNotice.FixCommand);
+                    capi.TriggerChatMessage(OptiTimeShaderNotice.FixCommand);
+                    capi.ShowChatMessage(OptiTimeShaderNotice.AfterFixText);
+                },
+                // After the notice has finished with the click that closed it.
+                () => capi.Event.EnqueueMainThreadTask(ShowLodModNoticeOnly,
+                    "dodenslandscapes-notice-after-optitime"));
+            if (optiTime.TryOpen()) return;
+            Mod.Logger.Warning("The login notice about OptiTime's shaders could not open.");
+        }
+        ShowLodModNoticeOnly();
+    }
+
+    /// <summary>OptiTime's own shader switch; null when its file is missing or unreadable.</summary>
+    bool? ReadOptiTimeShaders()
+    {
+        try
+        {
+            return capi.LoadModConfig<OptiTimeShaderSwitch>(OptiTimeShaderNotice.ConfigFile)?.ShaderOptimizations;
+        }
+        catch (Exception e)
+        {
+            Mod.Logger.Warning("Could not read '{0}' to tell whether OptiTime's shaders are on: {1}",
+                OptiTimeShaderNotice.ConfigFile, e.Message);
+            return null;
+        }
+    }
+
+    void ShowLodModNoticeOnly()
+    {
         if (otherLodMods.Length == 0 && config.HideLodModNotice) return;
         var notice = new LodModNotice(capi, otherLodMods, otherLodMods.Length == 0, () =>
         {

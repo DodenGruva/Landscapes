@@ -21,6 +21,24 @@ public static class DeferralChecks
         SwitchFileShapes(c);
         NoticeWording(c);
         NeverStepsAside(c);
+        OptiTimeShaders(c);
+    }
+
+    /// <summary>
+    /// OptiTime's shader option breaks the handoff to vanilla terrain (owner, 2026-12-12). The login
+    /// notice shows while OptiTime is on with its shaders on, or unreadable, and its button runs
+    /// OptiTime's own command.
+    /// </summary>
+    static void OptiTimeShaders(Check c)
+    {
+        c.True(new OptiTimeShaderSwitch().ShaderOptimizations, "OptiTime's shader switch defaults to on, as OptiTime's does");
+        c.True(OptiTimeShaderNotice.NeedsFix(Only("optitime"), () => true), "OptiTime with shaders on gets the notice");
+        c.True(OptiTimeShaderNotice.NeedsFix(Only("optitime"), () => null), "an unreadable OptiTime config counts as on");
+        c.False(OptiTimeShaderNotice.NeedsFix(Only("optitime"), () => false), "OptiTime with shaders off gets no notice");
+        c.False(OptiTimeShaderNotice.NeedsFix(None, () => true), "no OptiTime, no notice");
+        c.Eq(".optitime shaders off", OptiTimeShaderNotice.FixCommand, "the button runs OptiTime's own command");
+        c.Eq("OptiTime.json", OptiTimeShaderNotice.ConfigFile, "the switch is read from OptiTime's own config file");
+        c.True(OptiTimeShaderNotice.Text.Contains("restart"), "the notice says a restart is needed");
     }
 
     static void SwitchFileShapes(Check c)
