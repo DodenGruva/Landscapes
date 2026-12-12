@@ -312,6 +312,74 @@ public static partial class TerrainShadowChecks
         c.True(chunkOpaqueUnits.Values.Distinct().Count() == chunkOpaqueUnits.Count,
             "every engine and injected sampler on chunkopaque has a distinct texture unit");
 
+        // 0.5.4-dev.66: every patched vanilla target (including evicted same-name programs like
+        // standard, entityanimated and instanced) seeds all injected sampler units at link time,
+        // and every /*by location*/ sampler in the patcher must be covered by InjectedSamplerNames.
+        string patcherSrc = File.ReadAllText(Path.Combine(root, "src", "Render", "VanillaShadowShaderPatcher.cs"));
+        var hiddenMatches = System.Text.RegularExpressions.Regex.Matches(
+            patcherSrc, @"uniform\s+/\*by location\*/\s+\w+\s+(\w+)\s*;");
+        c.True(hiddenMatches.Count >= 1, "patcher declares at least one /*by location*/ sampler");
+        foreach (System.Text.RegularExpressions.Match m in hiddenMatches)
+        {
+            string hiddenName = m.Groups[1].Value;
+            c.True(VanillaShadowShaderPatcher.IsInjectedSampler(hiddenName),
+                $"/*by location*/ sampler '{hiddenName}' is covered by VanillaShadowShaderPatcher.InjectedSamplerNames");
+        }
+
+        foreach (var (pass, engineSamplers) in new (string Pass, string[] Samplers)[]
+        {
+            ("standard", ["tex", "tex2dOverlay", "shadowMapFar", "shadowMapNear", "liquidDepth"]),
+            ("entityanimated", ["entityTex", "shadowMapFar", "shadowMapNear", "liquidDepth"]),
+            ("instanced", ["tex", "shadowMapFar", "shadowMapNear"]),
+            ("chunktopsoil", ["terrainTex", "terrainTexLinear", "shadowMapFar", "shadowMapNear", "liquidDepth"]),
+            ("chunktransparent", ["terrainTex", "shadowMapFar", "shadowMapNear", "liquidDepth"]),
+            ("chunkliquid", ["terrainTex", "depthTex", "shadowMapFar", "shadowMapNear", "liquidDepth"]),
+        })
+        {
+            var table = new Dictionary<string, int>();
+            int idx = 0;
+            foreach (string s in engineSamplers) table[s] = idx++;
+            // Simulate engine scanner interleaving the 5 non-hidden injected samplers.
+            foreach (string inj in VanillaShadowShaderPatcher.InjectedSamplerNames)
+                if (inj != "vhHorizonShadowMap") table[inj] = idx++;
+            VanillaShadowShaderPatcher.AssignNonCollidingSamplerUnits(table);
+            for (int i = 0; i < engineSamplers.Length; i++)
+                c.Eq(i, table[engineSamplers[i]], $"{pass} keeps engine sampler '{engineSamplers[i]}' on unit {i}");
+
+            var written = new Dictionary<int, int>();
+            int fakeLoc = 100;
+            var locByName = VanillaShadowShaderPatcher.InjectedSamplerNames.ToDictionary(n => n, _ => fakeLoc++);
+            int count = VanillaShadowShaderPatcher.ApplyInjectedSamplerUnits(
+                table,
+                name => locByName[name],
+                (loc, unit) => written[loc] = unit);
+            c.Eq(VanillaShadowShaderPatcher.InjectedSamplerNames.Length, count,
+                $"{pass} seeds all {VanillaShadowShaderPatcher.InjectedSamplerNames.Length} injected samplers at link time");
+            foreach (string inj in VanillaShadowShaderPatcher.InjectedSamplerNames)
+                c.Eq(table[inj], written[locByName[inj]], $"{pass} writes unit {table[inj]} for {inj}");
+            c.Eq(table.Count, table.Values.Distinct().Count(), $"{pass} has zero sampler unit collisions");
+        }
+
+        // Inactive (-1) locations are skipped safely during link-time seeding.
+        var partialWritten = new List<(int Loc, int Unit)>();
+        int partialCount = VanillaShadowShaderPatcher.ApplyInjectedSamplerUnits(
+            chunkOpaqueUnits,
+            name => name == "vhHorizonShadowMap" ? 77 : -1,
+            (loc, unit) => partialWritten.Add((loc, unit)));
+        c.Eq(1, partialCount, "ApplyInjectedSamplerUnits skips -1 locations and still writes active hidden samplers");
+        c.Eq((77, chunkOpaqueUnits["vhHorizonShadowMap"]), partialWritten[0],
+            "ApplyInjectedSamplerUnits writes the exact reserved unit for vhHorizonShadowMap");
+
+        // BindNoiseLut3d must move sampler3D vhNoiseLut3d off unit 0 before early-returning on missing texture.
+        string rendererSrc = File.ReadAllText(Path.Combine(root, "src", "Render", "LodTerrainRenderer.cs"));
+        int lutStart = rendererSrc.IndexOf("void BindNoiseLut3d(", StringComparison.Ordinal);
+        int lutEnd = rendererSrc.IndexOf("void DisposeNoiseLut3d(", lutStart, StringComparison.Ordinal);
+        string lutMethod = rendererSrc[lutStart..lutEnd];
+        int assignAt = lutMethod.IndexOf("LodTerrainSamplerLayout.NoiseLut3d", StringComparison.Ordinal);
+        int retAt = lutMethod.IndexOf("if (noiseLut3dTexture == 0) return;", StringComparison.Ordinal);
+        c.True(assignAt > 0 && retAt > assignAt,
+            "BindNoiseLut3d assigns sampler3D vhNoiseLut3d to unit 28 before returning when the 3D texture is absent");
+
         Lod3dShadowMapSectionSelection(c);
     }
 

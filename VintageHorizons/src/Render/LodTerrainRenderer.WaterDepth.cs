@@ -26,6 +26,7 @@ public partial class LodTerrainRenderer
     bool waterDepthFailed;
     bool waterDepthIndirectShaderOk;
     bool waterDepthIndirectFailed;
+    bool waterDepthReportedPendingError;
     bool waterDepthTransientMissingThisFrame;
     bool waterDepthCompletedThisFrame;
     bool beforeStageRan;
@@ -972,182 +973,213 @@ public partial class LodTerrainRenderer
         WaterDepthSkipReason = "none";
 
         long started = Stopwatch.GetTimestamp();
-        var stateApi = waterDepthStateApi;
-        var state = LodGlStateGuard.Capture(stateApi,
-            LodGlStateMask.Framebuffers | LodGlStateMask.VertexArray | LodGlStateMask.Program
-            | LodGlStateMask.Texture2DUnit0);
-        var pipeline = LodHzbPipelineState.Capture(waterDepthViewport, waterDepthColorMask);
-        IShaderProgram? previous = prog;
-        bool previousBuilding = indirectPassActive;
-        int previousCulled = culledThisFrame;
-        int previousVerticalCulled = verticalCulledThisFrame;
-        GL.ActiveTexture((TextureUnit)((int)TextureUnit.Texture0 + LodTerrainSamplerLayout.VanillaWaterDepth));
-        int previousJunctionTexture = GL.GetInteger(GetPName.TextureBinding2D);
-        // Diagnostic readback stalls the GPU; keep capture frames out of timings.
-        bool timeDepth = waterCaptureDirectory == null;
-        if (timeDepth) gpuTelemetry.BeginWaterDepth();
         try
         {
-            GL.Disable(EnableCap.ScissorTest);
-            // Freeze vanilla's actual coverage before appending any cached geometry.
-            // On allocation/copy failure retain the established mask-only depth path.
-            bool junctionReady = false;
-            WaterJunctionStatus = !WaterJunctionDepth ? "off" : "snapshot unavailable";
-            LodHitchMarks.Scope snapshotPart = LodHitchMarks.EnterCapturePart(
-                HitchWaterDepthBetween, HitchWaterDepthSnapshot);
-            try
-            {
-                if (WaterJunctionDepth && !waterJunctionFailed)
-                {
-                    try
-                    {
-                        SnapshotWaterDepth(target, vanillaOnly: true);
-                        junctionReady = true;
-                        waterJunctionSnapshotReady = true;
-                        WaterJunctionStatus = "active";
-                    }
-                    catch (Exception e)
-                    {
-                        waterJunctionFailed = true;
-                        throw new InvalidOperationException(
-                            "required water junction-depth snapshot failed", e);
-                    }
-                }
-                else if (WaterDepthRepair && !waterRepairFailed
-                    && (waterRepairErrorChecksLeft > 0 || NeedsWaterRepairStorageCheck(target)))
-                {
-                    // When the pre-draw junction snapshot did not run, drain foreign incoming GL errors
-                    // at pass entry so the post-draw repair snapshot only sees errors from our own draw.
-                    DrainPendingGlErrors("before water-depth pass", ref waterRepairReportedPendingError);
-                }
-            }
-            finally { snapshotPart.Leave(); }
-
-            bool majority = WaterDepthMajority;
-            Vec2f texelScale;
-            if (majority) texelScale = BindFullWaterDepth(target);
-            else
-            {
-                waterDepthTexelScale.X = 1f;
-                waterDepthTexelScale.Y = 1f;
-                texelScale = waterDepthTexelScale;
-                GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer, target.FboId);
-                GL.Viewport(0, 0, target.Width, target.Height);
-            }
-            GL.Disable(EnableCap.Blend);
-            GL.Disable(EnableCap.CullFace);
-            GL.Disable(EnableCap.ScissorTest);
-            GL.Enable(EnableCap.DepthTest);
-            GL.DepthFunc(DepthFunction.Less);
-            GL.DepthMask(true);
-            GL.ColorMask(false, false, false, false);
-            // Never clear: the nearest of existing vanilla water and surviving cached
-            // water belongs in this separate image. Primary terrain depth is untouched.
-            prog = activeProg;
-            indirectPassActive = false;
             float approvedView = ApprovedViewDistance();
             double waveReachCutoff = ActiveWaterWaveReachCutoff(approvedView);
-            LodHitchMarks.Scope uniformsPart = LodHitchMarks.EnterCapturePart(
-                HitchWaterDepthBetween, HitchWaterDepthUniforms);
+            float cullSq = LodFarDistance.CullDistanceSquared(FarViewDistanceCap);
+            PreparedWaterIndirect? preparedIndirect = useIndirect
+                ? PrepareWaterDepthIndirectMeshes(cullSq, waveReachCutoff)
+                : null;
+            if (preparedIndirect is { Outcome: WaterIndirectSubmitOutcome.Failed } failedPrepared)
+                throw new InvalidOperationException(failedPrepared.FailureReason ?? "indirect water-depth draw failed");
+            if (useIndirect
+                && preparedIndirect is { Outcome: WaterIndirectSubmitOutcome.Submitted }
+                && waterIndirectDrawer!.WillCheckErrors(waterIndirectBuilder!, withCull: false, twoPass: false))
+                DrainPendingGlErrors("before water-depth pass", ref waterDepthReportedPendingError);
+            var stateApi = waterDepthStateApi;
+            var state = LodGlStateGuard.Capture(stateApi,
+                LodGlStateMask.Framebuffers | LodGlStateMask.VertexArray | LodGlStateMask.Program
+                | LodGlStateMask.Texture2DUnit0);
+            var pipeline = LodHzbPipelineState.Capture(waterDepthViewport, waterDepthColorMask);
+            IShaderProgram? previous = prog;
+            bool previousBuilding = indirectPassActive;
+            int previousCulled = culledThisFrame;
+            int previousVerticalCulled = verticalCulledThisFrame;
+            GL.ActiveTexture((TextureUnit)((int)TextureUnit.Texture0 + LodTerrainSamplerLayout.VanillaWaterDepth));
+            int previousJunctionTexture = GL.GetInteger(GetPName.TextureBinding2D);
+            // Diagnostic readback stalls the GPU; keep capture frames out of timings.
+            bool timeDepth = waterCaptureDirectory == null;
+            if (timeDepth) gpuTelemetry.BeginWaterDepth();
             try
             {
-                prog.Use();
-                bool leanUniforms = useIndirect
-                    ? waterDepthIndirectLeanUniformsOk
-                    : waterDepthLeanUniformsOk;
-                if (leanUniforms) ApplyWaterDepthUniforms(prog, approvedView);
-                else ApplyFrameUniforms(prog, approvedView);
-                prog.Uniform("maskDebug", 0);
-                prog.Uniform("waterJunctionDepth", 0);
-                prog.Uniform("vhWaterDepthTexelScale", texelScale);
-                if (junctionReady)
-                    prog.BindTexture2D("vanillaWaterDepth", waterVanillaDepthTexture,
-                        LodTerrainSamplerLayout.VanillaWaterDepth);
-            }
-            finally { uniformsPart.Leave(); }
-
-            float cullSq = LodFarDistance.CullDistanceSquared(FarViewDistanceCap);
-            bool transientMissing = false;
-            string? transientReason = null;
-            // A requested capture also records the old mask-only result in this exact
-            // frame. Ordinary frames need one mesh traversal. Depth-min composition
-            // makes the diagnostic traversal observational: it cannot change the result.
-            // Majority draws elsewhere and resolves afterwards, so there it would not be.
-            if (junctionReady && waterCaptureDirectory != null && !majority)
-            {
-                if (useIndirect)
+                GL.Disable(EnableCap.ScissorTest);
+                // Freeze vanilla's actual coverage before appending any cached geometry.
+                // On allocation/copy failure retain the established mask-only depth path.
+                bool junctionReady = false;
+                WaterJunctionStatus = !WaterJunctionDepth ? "off" : "snapshot unavailable";
+                LodHitchMarks.Scope snapshotPart = LodHitchMarks.EnterCapturePart(
+                    HitchWaterDepthBetween, HitchWaterDepthSnapshot);
+                try
                 {
-                    var captureOutcome = DrawWaterDepthIndirectMeshes(cullSq, waveReachCutoff, out string? reason);
-                    if (captureOutcome == WaterIndirectSubmitOutcome.TransientMissing)
+                    if (WaterJunctionDepth && !waterJunctionFailed)
                     {
-                        transientMissing = true;
-                        transientReason = reason;
+                        try
+                        {
+                            SnapshotWaterDepth(target, vanillaOnly: true);
+                            junctionReady = true;
+                            waterJunctionSnapshotReady = true;
+                            WaterJunctionStatus = "active";
+                        }
+                        catch (Exception e)
+                        {
+                            waterJunctionFailed = true;
+                            throw new InvalidOperationException(
+                                "required water junction-depth snapshot failed", e);
+                        }
                     }
-                    else if (captureOutcome == WaterIndirectSubmitOutcome.Failed)
+                    else if (WaterDepthRepair && !waterRepairFailed
+                        && (waterRepairErrorChecksLeft > 0 || NeedsWaterRepairStorageCheck(target)))
                     {
-                        throw new InvalidOperationException(reason ?? "indirect water-depth capture draw failed");
+                        // When the pre-draw junction snapshot did not run, drain foreign incoming GL errors
+                        // at pass entry so the post-draw repair snapshot only sees errors from our own draw.
+                        DrainPendingGlErrors("before water-depth pass", ref waterRepairReportedPendingError);
                     }
                 }
+                finally { snapshotPart.Leave(); }
+
+                bool majority = WaterDepthMajority;
+                Vec2f texelScale;
+                if (majority) texelScale = BindFullWaterDepth(target);
                 else
                 {
-                    DrawWaterDepthMeshes(cullSq, waveReachCutoff);
+                    waterDepthTexelScale.X = 1f;
+                    waterDepthTexelScale.Y = 1f;
+                    texelScale = waterDepthTexelScale;
+                    GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer, target.FboId);
+                    GL.Viewport(0, 0, target.Width, target.Height);
                 }
-                if (!transientMissing)
-                {
-                    CaptureWaterImage("02-mask-only-liquid-depth", EnumFrameBuffer.LiquidDepth, depth: true);
-                    WaterDepthDraws = 0;
-                }
-            }
-            if (!transientMissing)
-            {
-                prog.Uniform("waterJunctionDepth", junctionReady ? 1 : 0);
-                LodHitchMarks.Scope drawPart = LodHitchMarks.EnterCapturePart(
-                    HitchWaterDepthBetween, HitchWaterDepthDraw);
+                GL.Disable(EnableCap.Blend);
+                GL.Disable(EnableCap.CullFace);
+                GL.Disable(EnableCap.ScissorTest);
+                GL.Enable(EnableCap.DepthTest);
+                GL.DepthFunc(DepthFunction.Less);
+                GL.DepthMask(true);
+                GL.ColorMask(false, false, false, false);
+                // Never clear: the nearest of existing vanilla water and surviving cached
+                // water belongs in this separate image. Primary terrain depth is untouched.
+                prog = activeProg;
+                indirectPassActive = false;
+                LodHitchMarks.Scope uniformsPart = LodHitchMarks.EnterCapturePart(
+                    HitchWaterDepthBetween, HitchWaterDepthUniforms);
                 try
+                {
+                    prog.Use();
+                    bool leanUniforms = useIndirect
+                        ? waterDepthIndirectLeanUniformsOk
+                        : waterDepthLeanUniformsOk;
+                    if (leanUniforms) ApplyWaterDepthUniforms(prog, approvedView);
+                    else ApplyFrameUniforms(prog, approvedView);
+                    prog.Uniform("maskDebug", 0);
+                    prog.Uniform("waterJunctionDepth", 0);
+                    prog.Uniform("vhWaterDepthTexelScale", texelScale);
+                    if (junctionReady)
+                        prog.BindTexture2D("vanillaWaterDepth", waterVanillaDepthTexture,
+                            LodTerrainSamplerLayout.VanillaWaterDepth);
+                }
+                finally { uniformsPart.Leave(); }
+
+                bool transientMissing = false;
+                string? transientReason = null;
+                // A requested capture also records the old mask-only result in this exact
+                // frame. Ordinary frames need one mesh traversal. Depth-min composition
+                // makes the diagnostic traversal observational: it cannot change the result.
+                // Majority draws elsewhere and resolves afterwards, so there it would not be.
+                if (junctionReady && waterCaptureDirectory != null && !majority)
                 {
                     if (useIndirect)
                     {
-                        var outcome = DrawWaterDepthIndirectMeshes(cullSq, waveReachCutoff, out string? reason);
-                        if (outcome == WaterIndirectSubmitOutcome.TransientMissing)
+                        var captureOutcome = DrawWaterDepthIndirectMeshes(cullSq, waveReachCutoff, out string? reason, preparedIndirect);
+                        if (captureOutcome == WaterIndirectSubmitOutcome.TransientMissing)
                         {
                             transientMissing = true;
                             transientReason = reason;
                         }
-                        else if (outcome == WaterIndirectSubmitOutcome.Failed)
+                        else if (captureOutcome == WaterIndirectSubmitOutcome.Failed)
                         {
-                            throw new InvalidOperationException(reason ?? "indirect water-depth draw failed");
+                            throw new InvalidOperationException(reason ?? "indirect water-depth capture draw failed");
                         }
                     }
                     else
                     {
                         DrawWaterDepthMeshes(cullSq, waveReachCutoff);
                     }
+                    if (!transientMissing)
+                    {
+                        CaptureWaterImage("02-mask-only-liquid-depth", EnumFrameBuffer.LiquidDepth, depth: true);
+                        WaterDepthDraws = 0;
+                    }
                 }
-                finally { drawPart.Leave(); }
+                if (!transientMissing)
+                {
+                    prog.Uniform("waterJunctionDepth", junctionReady ? 1 : 0);
+                    LodHitchMarks.Scope drawPart = LodHitchMarks.EnterCapturePart(
+                        HitchWaterDepthBetween, HitchWaterDepthDraw);
+                    try
+                    {
+                        if (useIndirect)
+                        {
+                            var outcome = DrawWaterDepthIndirectMeshes(cullSq, waveReachCutoff, out string? reason, preparedIndirect);
+                            if (outcome == WaterIndirectSubmitOutcome.TransientMissing)
+                            {
+                                transientMissing = true;
+                                transientReason = reason;
+                            }
+                            else if (outcome == WaterIndirectSubmitOutcome.Failed)
+                            {
+                                throw new InvalidOperationException(reason ?? "indirect water-depth draw failed");
+                            }
+                        }
+                        else
+                        {
+                            DrawWaterDepthMeshes(cullSq, waveReachCutoff);
+                        }
+                    }
+                    finally { drawPart.Leave(); }
+                }
+                prog.Stop();
+                if (transientMissing)
+                {
+                    // Transient per-frame mirror gap (e.g., awaiting reclaim or backfill): fail visibly
+                    // for THIS frame without latching waterDepthIndirectFailed, and tell OIT to skip
+                    // this frame transiently too so neither stage latches a permanent session failure.
+                    waterDepthTransientMissingThisFrame = true;
+                    WaterDepthSkipReason = "indirect depth missing section";
+                    ReportRequiredWaterFailure(transientReason ?? "indirect water section unavailable");
+                    return;
+                }
+                LodHitchMarks.Scope postPart = LodHitchMarks.EnterCapturePart(
+                    HitchWaterDepthBetween, HitchWaterDepthPost);
+                try
+                {
+                    if (majority) ResolveWaterDepthMajority(target);
+                    CaptureWaterImage("02a-unrepaired-liquid-depth", EnumFrameBuffer.LiquidDepth, depth: true);
+                    RepairWaterDepth(target);
+                }
+                finally { postPart.Leave(); }
+                if (!RequiredWaterDepthPrerequisitesAvailable(out string completionFailure))
+                    throw new InvalidOperationException(completionFailure);
+                waterDepthCompletedThisFrame = true;
             }
-            prog.Stop();
-            if (transientMissing)
+            finally
             {
-                // Transient per-frame mirror gap (e.g., awaiting reclaim or backfill): fail visibly
-                // for THIS frame without latching waterDepthIndirectFailed, and tell OIT to skip
-                // this frame transiently too so neither stage latches a permanent session failure.
-                waterDepthTransientMissingThisFrame = true;
-                WaterDepthSkipReason = "indirect depth missing section";
-                ReportRequiredWaterFailure(transientReason ?? "indirect water section unavailable");
-                return;
+                if (timeDepth) gpuTelemetry.EndWaterDepth();
+                if (ShaderProgramBase.CurrentShaderProgram == activeProg) activeProg.Stop();
+                prog = previous;
+                indirectPassActive = previousBuilding;
+                culledThisFrame = previousCulled;
+                verticalCulledThisFrame = previousVerticalCulled;
+                GL.ActiveTexture((TextureUnit)((int)TextureUnit.Texture0 + LodTerrainSamplerLayout.VanillaWaterDepth));
+                GL.BindTexture(TextureTarget.Texture2D, previousJunctionTexture);
+                pipeline.Restore();
+                if (!LodGlStateGuard.TryRestore(stateApi, state, out string restoreFailure))
+                {
+                    if (useIndirect) waterDepthIndirectFailed = true;
+                    else waterDepthFailed = true;
+                    waterDepthCompletedThisFrame = false;
+                    ReportRequiredWaterFailure("water-depth state restore failed: " + restoreFailure);
+                }
             }
-            LodHitchMarks.Scope postPart = LodHitchMarks.EnterCapturePart(
-                HitchWaterDepthBetween, HitchWaterDepthPost);
-            try
-            {
-                if (majority) ResolveWaterDepthMajority(target);
-                CaptureWaterImage("02a-unrepaired-liquid-depth", EnumFrameBuffer.LiquidDepth, depth: true);
-                RepairWaterDepth(target);
-            }
-            finally { postPart.Leave(); }
-            if (!RequiredWaterDepthPrerequisitesAvailable(out string completionFailure))
-                throw new InvalidOperationException(completionFailure);
-            waterDepthCompletedThisFrame = true;
         }
         catch (Exception e)
         {
@@ -1158,22 +1190,6 @@ public partial class LodTerrainRenderer
         }
         finally
         {
-            if (timeDepth) gpuTelemetry.EndWaterDepth();
-            if (ShaderProgramBase.CurrentShaderProgram == activeProg) activeProg.Stop();
-            prog = previous;
-            indirectPassActive = previousBuilding;
-            culledThisFrame = previousCulled;
-            verticalCulledThisFrame = previousVerticalCulled;
-            GL.ActiveTexture((TextureUnit)((int)TextureUnit.Texture0 + LodTerrainSamplerLayout.VanillaWaterDepth));
-            GL.BindTexture(TextureTarget.Texture2D, previousJunctionTexture);
-            pipeline.Restore();
-            if (!LodGlStateGuard.TryRestore(stateApi, state, out string restoreFailure))
-            {
-                if (useIndirect) waterDepthIndirectFailed = true;
-                else waterDepthFailed = true;
-                waterDepthCompletedThisFrame = false;
-                ReportRequiredWaterFailure("water-depth state restore failed: " + restoreFailure);
-            }
             beforeStageTicks += Stopwatch.GetTimestamp() - started;
         }
     }
@@ -1216,14 +1232,19 @@ public partial class LodTerrainRenderer
         long Vertices,
         long Indices);
 
+    internal readonly record struct PreparedWaterIndirect(
+        WaterIndirectSubmitOutcome Outcome,
+        int Sections,
+        long Vertices,
+        long Indices,
+        string? FailureReason);
+
     /// <summary>
-    /// Shared CPU-ordered indirect submission routine used by both water depth and water OIT.
-    /// Preflights every visible section before encoding or drawing, calls <see cref="LodGpuIndirectBuilder.End(LodGpuArena, LodGpuArena)"/>
-    /// before checking <see cref="LodGpuIndirectBuilder.CommandCount"/>, distinguishes transient
-    /// mirror gaps from persistent drawer faults, and returns <see cref="WaterIndirectSubmitOutcome.Empty"/>
-    /// cleanly when no sections survive culling.
+    /// Pure-CPU first half of indirect water submission: filters visible water sections, populates
+    /// <paramref name="builder"/>, and finalizes exact command/record byte sizes before any GL state
+    /// changes so pass-entry error-drain gates can check exact upload sizes without over-estimating.
     /// </summary>
-    internal static WaterIndirectSubmitOutcome SubmitWaterIndirect<TProvider>(
+    internal static PreparedWaterIndirect PrepareWaterIndirectCommands<TProvider>(
         Span<WaterDrawEntry> entries,
         LodGpuGeometryMirror mirror,
         LodGpuIndirectBuilder builder,
@@ -1237,17 +1258,14 @@ public partial class LodTerrainRenderer
         bool needSurfaceDetails,
         ref int culledCount,
         ref int verticalCulledCount,
-        ref TProvider provider,
-        out WaterIndirectSubmitStats stats,
-        out string? failureReason)
+        ref TProvider provider)
         where TProvider : struct, ILodWaterEntryProvider
     {
-        stats = default;
-        failureReason = null;
         if (!drawer.Ready)
         {
-            failureReason = "indirect water drawer is unavailable: " + drawer.FailureReason;
-            return WaterIndirectSubmitOutcome.Failed;
+            return new PreparedWaterIndirect(
+                WaterIndirectSubmitOutcome.Failed, 0, 0, 0,
+                "indirect water drawer is unavailable: " + drawer.FailureReason);
         }
 
         builder.Begin();
@@ -1275,8 +1293,9 @@ public partial class LodTerrainRenderer
             if (!mirror.TryGet(entry.Key, out LodGpuGeometryMirror.MirroredSection section))
             {
                 builder.AddMissing();
-                failureReason = $"water section {entry.Key} is missing from the indirect water arena";
-                return WaterIndirectSubmitOutcome.TransientMissing;
+                return new PreparedWaterIndirect(
+                    WaterIndirectSubmitOutcome.TransientMissing, 0, 0, 0,
+                    $"water section {entry.Key} is missing from the indirect water arena");
             }
 
             var facts = new LodGpuSectionFacts(
@@ -1293,8 +1312,9 @@ public partial class LodTerrainRenderer
 
             if (!builder.Add(section, facts))
             {
-                failureReason = $"water section {entry.Key} was rejected by the indirect command builder";
-                return WaterIndirectSubmitOutcome.TransientMissing;
+                return new PreparedWaterIndirect(
+                    WaterIndirectSubmitOutcome.TransientMissing, 0, 0, 0,
+                    $"water section {entry.Key} was rejected by the indirect command builder");
             }
 
             added++;
@@ -1303,11 +1323,42 @@ public partial class LodTerrainRenderer
         }
 
         if (added == 0)
-            return WaterIndirectSubmitOutcome.Empty;
+            return new PreparedWaterIndirect(WaterIndirectSubmitOutcome.Empty, 0, 0, 0, null);
 
-        builder.End(mirror.VertexArena, mirror.IndexArena);
+        try
+        {
+            builder.End(mirror.VertexArena, mirror.IndexArena);
+        }
+        catch (Exception e)
+        {
+            return new PreparedWaterIndirect(
+                WaterIndirectSubmitOutcome.Failed, 0, 0, 0,
+                "indirect water command finalization failed: " + e.Message);
+        }
+
         if (builder.CommandCount == 0)
-            return WaterIndirectSubmitOutcome.Empty;
+            return new PreparedWaterIndirect(WaterIndirectSubmitOutcome.Empty, 0, 0, 0, null);
+
+        return new PreparedWaterIndirect(WaterIndirectSubmitOutcome.Submitted, added, vertices, indices, null);
+    }
+
+    internal static WaterIndirectSubmitOutcome SubmitPreparedWaterIndirect(
+        LodGpuIndirectBuilder builder,
+        LodGpuIndirectDrawer drawer,
+        in PreparedWaterIndirect prepared,
+        out WaterIndirectSubmitStats stats,
+        out string? failureReason)
+    {
+        stats = default;
+        failureReason = prepared.FailureReason;
+        if (prepared.Outcome != WaterIndirectSubmitOutcome.Submitted)
+            return prepared.Outcome;
+
+        if (!drawer.Ready)
+        {
+            failureReason = "indirect water drawer is unavailable: " + drawer.FailureReason;
+            return WaterIndirectSubmitOutcome.Failed;
+        }
 
         if (!drawer.Draw(builder))
         {
@@ -1317,22 +1368,65 @@ public partial class LodTerrainRenderer
         }
 
         stats = new WaterIndirectSubmitStats(
-            drawer.LastBatches, drawer.LastCommands, added, vertices, indices);
+            drawer.LastBatches, drawer.LastCommands, prepared.Sections, prepared.Vertices, prepared.Indices);
         return WaterIndirectSubmitOutcome.Submitted;
     }
 
-    WaterIndirectSubmitOutcome DrawWaterDepthIndirectMeshes(
-        float cullSq, double waveReachCutoff, out string? failureReason)
+    /// <summary>
+    /// Shared CPU-ordered indirect submission routine used by both water depth and water OIT.
+    /// Preflights every visible section before encoding or drawing, calls <see cref="LodGpuIndirectBuilder.End(LodGpuArena, LodGpuArena)"/>
+    /// before checking <see cref="LodGpuIndirectBuilder.CommandCount"/>, distinguishes transient
+    /// mirror gaps from persistent drawer faults, and returns <see cref="WaterIndirectSubmitOutcome.Empty"/>
+    /// cleanly when no sections survive culling.
+    /// </summary>
+    internal static WaterIndirectSubmitOutcome SubmitWaterIndirect<TProvider>(
+        Span<WaterDrawEntry> entries,
+        LodGpuGeometryMirror mirror,
+        LodGpuIndirectBuilder builder,
+        LodGpuIndirectDrawer drawer,
+        double camX,
+        double camY,
+        double camZ,
+        double worldHeightBlocks,
+        float cullDistSq,
+        double waveReachCutoff,
+        bool needSurfaceDetails,
+        ref int culledCount,
+        ref int verticalCulledCount,
+        ref TProvider provider,
+        out WaterIndirectSubmitStats stats,
+        out string? failureReason)
+        where TProvider : struct, ILodWaterEntryProvider
+    {
+        PreparedWaterIndirect prepared = PrepareWaterIndirectCommands(
+            entries,
+            mirror,
+            builder,
+            drawer,
+            camX, camY, camZ, worldHeightBlocks,
+            cullDistSq,
+            waveReachCutoff,
+            needSurfaceDetails,
+            ref culledCount,
+            ref verticalCulledCount,
+            ref provider);
+        return SubmitPreparedWaterIndirect(builder, drawer, prepared, out stats, out failureReason);
+    }
+
+    PreparedWaterIndirect PrepareWaterDepthIndirectMeshes(float cullSq, double waveReachCutoff)
     {
         if (waterMirror == null || waterIndirectBuilder == null || waterIndirectDrawer == null)
         {
-            failureReason = "indirect water arena/builder/drawer is unavailable";
-            return WaterIndirectSubmitOutcome.Failed;
+            return new PreparedWaterIndirect(
+                WaterIndirectSubmitOutcome.Failed, 0, 0, 0,
+                "indirect water arena/builder/drawer is unavailable");
         }
 
         Span<WaterDrawEntry> entries = EnsureWaterDrawEntries();
         var provider = new RendererWaterEntryProvider(this);
-        WaterIndirectSubmitOutcome outcome = SubmitWaterIndirect(
+        int depthCulled = 0;
+        int depthVerticalCulled = 0;
+        return PrepareWaterIndirectCommands(
             entries,
             waterMirror,
             waterIndirectBuilder,
@@ -1341,9 +1435,25 @@ public partial class LodTerrainRenderer
             cullSq,
             waveReachCutoff,
             needSurfaceDetails: !waterDepthIndirectLeanUniformsOk,
-            ref culledThisFrame,
-            ref verticalCulledThisFrame,
-            ref provider,
+            ref depthCulled,
+            ref depthVerticalCulled,
+            ref provider);
+    }
+
+    WaterIndirectSubmitOutcome DrawWaterDepthIndirectMeshes(
+        float cullSq, double waveReachCutoff, out string? failureReason, PreparedWaterIndirect? prepared = null)
+    {
+        if (waterMirror == null || waterIndirectBuilder == null || waterIndirectDrawer == null)
+        {
+            failureReason = "indirect water arena/builder/drawer is unavailable";
+            return WaterIndirectSubmitOutcome.Failed;
+        }
+
+        PreparedWaterIndirect ready = prepared ?? PrepareWaterDepthIndirectMeshes(cullSq, waveReachCutoff);
+        WaterIndirectSubmitOutcome outcome = SubmitPreparedWaterIndirect(
+            waterIndirectBuilder,
+            waterIndirectDrawer,
+            ready,
             out WaterIndirectSubmitStats stats,
             out failureReason);
 

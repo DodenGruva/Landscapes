@@ -592,6 +592,41 @@ public static class WaterDepthPassChecks
         c.True(drawer.Failed && !drawer.Ready && restoreFailReason != null,
             "EndDraw() restore failure permanently marks the drawer failed with diagnostic reason");
 
+        // 5b. Vanished arena page during builder.End() must never escape the water-depth/OIT
+        //     prebuild helper: PrepareWaterIndirectCommands catches the finalization throw and
+        //     returns Failed with the diagnostic cause, keeping the drawer and caller failure
+        //     handler intact.
+        {
+            var vanishedArenaBackend = new FakeWaterArenaBackend();
+            using var vanishedMirror = new LodGpuGeometryMirror(vanishedArenaBackend, 4L * 1024 * 1024);
+            var stVanished = vanishedMirror.StageExpanded(
+                new LodRenderResourceIdentity(1, k1, 9, 0, 9), xyz, rgba, idx, 4, 6);
+            vanishedMirror.CommitStaged(stVanished);
+            // Drop the vertex arena pages while the mirror table still holds k1 so builder.End()
+            // hits the vanished-page InvalidOperationException.
+            vanishedMirror.VertexArena.Dispose();
+
+            var vanishedCache = new LodTerrainRenderer.LodWaterDrawCache();
+            var vanishedProvider = new TestWaterEntryProvider(new HashSet<long> { k1 }) { OceanMapLoaded = true };
+            vanishedCache.EnsureEntries(new List<long> { k1 }, 1, 1, 1, ref vanishedProvider);
+            var vanishedDrawBackend = new FakeWaterDrawBackend();
+            using var vanishedDrawer = new LodGpuIndirectDrawer(vanishedDrawBackend, _ => { });
+            var vanishedBuilder = new LodGpuIndirectBuilder(packed: false, clustered: false, preserveOrder: true);
+
+            var preparedVanished = LodTerrainRenderer.PrepareWaterIndirectCommands(
+                vanishedCache.Entries, vanishedMirror, vanishedBuilder, vanishedDrawer,
+                camX: 0, camY: 70, camZ: 0, worldHeightBlocks: 256,
+                cullDistSq: 1024f * 1024f, waveReachCutoff: 512.0,
+                needSurfaceDetails: false, ref culled, ref vertCulled, ref vanishedProvider);
+            c.Eq(LodTerrainRenderer.WaterIndirectSubmitOutcome.Failed, preparedVanished.Outcome,
+                "vanished arena page during builder.End() returns Failed instead of throwing out of prebuild");
+            c.True(preparedVanished.FailureReason != null
+                    && preparedVanished.FailureReason.Contains("vanished", StringComparison.OrdinalIgnoreCase),
+                "vanished arena page failure preserves the builder.End() exception reason");
+            c.Eq(0, vanishedDrawBackend.BatchesIssued,
+                "vanished arena page failure issues zero GPU batches");
+        }
+
         // 6. Verify frame-level transient handoff wiring: depth sets waterDepthTransientMissingThisFrame
         //    on TransientMissing, OIT checks it before throwing on incomplete depth (avoiding latching
         //    waterOitIndirectFailed), and PrepareBeforeFrame resets it next frame so both stages recover.

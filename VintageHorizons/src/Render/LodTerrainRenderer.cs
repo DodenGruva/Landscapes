@@ -2089,23 +2089,19 @@ public partial class LodTerrainRenderer : IRenderer
         cachedHzbPrimaryRef = null;
     }
 
+    bool opaqueReportedPendingError;
+    bool opaquePendingErrorsDrainedThisFrame;
+
     /// <summary>
-    /// Clears any GL errors left queued by earlier passes before a re-armed startup check so
-    /// an expired countdown in one pass can never permanently latch another pass off.
+    /// Clears any GL errors left queued by earlier passes before a checked pass starts so
+    /// a foreign error can never permanently latch our pass off.
     /// </summary>
-    void DrainPendingGlErrors(string where, ref bool reported)
-    {
-        for (int i = 0; i < 8; i++)
-        {
-            ErrorCode pending = GL.GetError();
-            if (pending == ErrorCode.NoError) return;
-            if (reported) continue;
-            reported = true;
-            capi.Logger.Warning(
-                "[Landscapes] a GL error ({0}) was already pending {1}; cleared here rather than "
-                + "attributed to this pass.", pending, where);
-        }
-    }
+    void DrainPendingGlErrors(string where, ref bool reported) =>
+        LodGlErrorIsolation.DrainPending(
+            static () => (int)GL.GetError(),
+            ref reported,
+            message => capi.Logger.Warning("{0}", message),
+            where);
 
     /// <summary>
     /// Split cached opaque terrain at the measured 512-block boundary. The near bucket draws
@@ -7881,6 +7877,12 @@ public partial class LodTerrainRenderer : IRenderer
     void RenderFrame(float deltaTime, EnumRenderStage stage)
     {
         if (!preparedFrameReady || prog == null) return;
+        opaquePendingErrorsDrainedThisFrame = false;
+        if (indirectDrawingThisFrame && ActiveDrawer is { IsWarmingUp: true })
+        {
+            DrainPendingGlErrors("before cached opaque terrain pass", ref opaqueReportedPendingError);
+            opaquePendingErrorsDrainedThisFrame = true;
+        }
         var rapi = capi.Render;
         float viewDistance = ApprovedViewDistance();
         LodPhaseStart phaseStart;
@@ -9124,6 +9126,25 @@ public partial class LodTerrainRenderer : IRenderer
             return;
         }
 
+        // Drain foreign pending GL errors only when the indirect backend will actually check
+        // errors this frame (startup warm-up already drained at RenderFrame entry; steady frames
+        // only drain on actual buffer growth), keeping steady frames free of per-frame glGetError
+        // syncs (G373) while keeping pass setup errors unswallowed.
+        if (!opaquePendingErrorsDrainedThisFrame)
+        {
+            bool twoPassCullActive = twoPassThisFrame && prevHzbValid && depthPyramid is { Allocated: true };
+            bool nearCullActive = !twoPassThisFrame && GpuCullEnabled && DepthPyramidEnabled
+                && cullPass is { Available: true } && depthPyramid is { Allocated: true } && LastHzbBuild.Built;
+            bool farCullActive = GpuCullEnabled && DepthPyramidEnabled
+                && cullPass is { Available: true } && depthPyramid is { Allocated: true };
+            bool willCheck = activeDrawer.WillCheckErrors(
+                    nearBuilder, withCull: nearCullActive, twoPass: twoPassCullActive)
+                || (depthSplitThisFrame && ActiveFarBuilder != null
+                    && activeDrawer.WillCheckErrors(ActiveFarBuilder, withCull: farCullActive, twoPass: false));
+            if (willCheck)
+                DrainPendingGlErrors("before cached opaque terrain pass", ref opaqueReportedPendingError);
+        }
+
         if (twoPassThisFrame)
         {
             DrawTwoPassIndirectOpaque();
@@ -9347,8 +9368,9 @@ public partial class LodTerrainRenderer : IRenderer
         EnsureNoiseLut3d();
         bool active = NoiseLutEnabled && noiseLut3dTexture != 0;
         target.Uniform("vhNoiseLutEnabled", active ? 1 : 0);
-        if (noiseLut3dTexture == 0) return;
 
+        // Always move the active sampler3D off default unit 0, even if 3D texture creation failed,
+        // so it can never collide with a sampler2D/sampler2DShadow on unit 0.
         if (target is ShaderProgramBase native)
         {
             int programId = native.ProgramId;
@@ -9359,6 +9381,8 @@ public partial class LodTerrainRenderer : IRenderer
             }
             if (loc >= 0) GL.Uniform1(loc, LodTerrainSamplerLayout.NoiseLut3d);
         }
+        if (noiseLut3dTexture == 0) return;
+
         int prevActive = GL.GetInteger(GetPName.ActiveTexture);
         GL.ActiveTexture(TextureUnit.Texture0 + LodTerrainSamplerLayout.NoiseLut3d);
         GL.BindTexture(TextureTarget.Texture3D, noiseLut3dTexture);

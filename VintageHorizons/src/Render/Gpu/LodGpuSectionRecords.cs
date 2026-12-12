@@ -371,6 +371,7 @@ internal sealed class LodGpuIndirectBuilder
 
     public IReadOnlyList<LodGpuDrawBatch> Batches => batches;
     public int CommandCount { get; private set; }
+    public int MaxQuadsPerCommand { get; private set; }
     public int VisibleCommands { get; private set; }
     public int ZeroedCommands { get; private set; }
     public int CandidatesDropped { get; private set; }
@@ -423,6 +424,7 @@ internal sealed class LodGpuIndirectBuilder
         bucketOfGroup.Clear();
         batches.Clear();
         CommandCount = 0;
+        MaxQuadsPerCommand = 0;
         VisibleCommands = 0;
         ZeroedCommands = 0;
         CandidatesDropped = 0;
@@ -644,6 +646,8 @@ internal sealed class LodGpuIndirectBuilder
                     CommandCount * LodGpuIndirectCommand.StrideBytes);
                 if (Packed)
                 {
+                    if (entry.PackedQuadCount > MaxQuadsPerCommand)
+                        MaxQuadsPerCommand = entry.PackedQuadCount;
                     LodGpuPackedIndirectCommand.Encode(
                         command,
                         entry.PackedQuadCount,

@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
+using OpenTK.Graphics.OpenGL4;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.Client.NoObf;
@@ -76,7 +77,7 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
     /// <c>ShaderProgramChunkopaque.LiquidDepth2D</c> on unit 6, <c>Sky2D</c> on unit 5 and
     /// <c>Glow2D</c> on unit 4) never collide with or overwrite our injected shadow samplers.
     /// Places our injected samplers on dedicated high units starting at
-    /// <see cref="InjectedSamplerUnitBase"/> (10..14).
+    /// <see cref="InjectedSamplerUnitBase"/> (10..15).
     /// </summary>
     internal static void AssignNonCollidingSamplerUnits(Dictionary<string, int> textureLocations)
     {
@@ -95,6 +96,28 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         int nextUnit = Math.Max(InjectedSamplerUnitBase, engineSamplers.Count);
         for (int i = 0; i < InjectedSamplerNames.Length; i++)
             textureLocations[InjectedSamplerNames[i]] = nextUnit + i;
+    }
+
+    /// <summary>
+    /// Writes every injected sampler's dedicated unit (including hidden by-location samplers such
+    /// as <c>sampler2DArray vhHorizonShadowMap</c>) to the linked GL program. Pure helper so checks
+    /// can test unit seeding without an OpenGL context.
+    /// </summary>
+    internal static int ApplyInjectedSamplerUnits(
+        IReadOnlyDictionary<string, int> textureLocations,
+        System.Func<string, int> getLocation,
+        Action<int, int> setUniform)
+    {
+        int written = 0;
+        foreach (string name in InjectedSamplerNames)
+        {
+            if (!textureLocations.TryGetValue(name, out int unit)) continue;
+            int loc = getLocation(name);
+            if (loc < 0) continue;
+            setUniform(loc, unit);
+            written++;
+        }
+        return written;
     }
 
     internal static bool IsShadowTarget(string? passName) => passName switch
@@ -223,17 +246,33 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
 
         string passName = program.PassName ?? "unknown";
         var key = (passName, program.Oit);
-        if (activeByKey.TryGetValue(key, out int previousId))
-        {
-            activeProgramIds.Remove(previousId);
-            activeByKey.Remove(key);
-        }
         if (result && !program.LoadError && program.ProgramId > 0
             && program.HasUniform("vhVanillaShadowsOn"))
         {
             AssignNonCollidingSamplerUnits(program.textureLocations);
+            // Seed every patched link's injected sampler units immediately at link time so programs
+            // evicted from activeByKey (same-name mod shaders such as standard, entityanimated and
+            // instanced) never leave sampler2DArray/sampler2DShadow uniforms on unit 0 alongside
+            // engine sampler2D uniforms (0.5.4-dev.66).
+            int seeded = SeedInjectedSamplerUnits(program);
+            bool replaced = activeByKey.TryGetValue(key, out int previousId);
+            if (replaced)
+            {
+                activeProgramIds.Remove(previousId);
+                activeByKey.Remove(key);
+            }
             activeByKey[key] = program.ProgramId;
             activeProgramIds.Add(program.ProgramId);
+            try
+            {
+                logger?.Detail(
+                    "[Landscapes] vanilla shadow shader '{0}' (oit={1}, id={2}): seeded {3}/{4} injected sampler units{5}.",
+                    passName, program.Oit, program.ProgramId, seeded, InjectedSamplerNames.Length,
+                    replaced ? $"; replaced previous hooked id={previousId}" : "");
+            }
+            catch
+            {
+            }
             return;
         }
 
@@ -252,6 +291,39 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         finally
         {
             recovering = false;
+        }
+    }
+
+    int SeedInjectedSamplerUnits(ShaderProgram program)
+    {
+        int programId = program.ProgramId;
+        try
+        {
+            int prevProgram = GL.GetInteger(GetPName.CurrentProgram);
+            if (prevProgram != programId) GL.UseProgram(programId);
+            try
+            {
+                return ApplyInjectedSamplerUnits(
+                    program.textureLocations,
+                    name => GL.GetUniformLocation(programId, name),
+                    static (loc, unit) => GL.Uniform1(loc, unit));
+            }
+            finally
+            {
+                if (prevProgram != programId) GL.UseProgram(prevProgram);
+            }
+        }
+        catch (Exception e)
+        {
+            try
+            {
+                logger?.Warning("[Landscapes] could not seed injected sampler units on '{0}' (id={1}): {2}",
+                    program.PassName ?? "unknown", programId, e.Message);
+            }
+            catch
+            {
+            }
+            return 0;
         }
     }
 

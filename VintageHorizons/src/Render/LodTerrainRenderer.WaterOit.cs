@@ -163,7 +163,17 @@ public partial class LodTerrainRenderer
                 throw new InvalidOperationException("another shader is still active at water OIT");
             if (!GL.IsEnabled(EnableCap.Blend) || !GL.IsEnabled(EnableCap.DepthTest))
                 throw new InvalidOperationException("engine OIT blend/depth state unavailable");
-            if (waterOitErrorChecksLeft > 0)
+            float approvedView = ApprovedViewDistance();
+            double waveReachCutoff = ActiveWaterWaveReachCutoff(approvedView);
+            PreparedWaterIndirect? preparedIndirect = useIndirect
+                ? PrepareWaterOitIndirectMeshes(renderCullDistanceSquared, waveReachCutoff)
+                : null;
+            if (preparedIndirect is { Outcome: WaterIndirectSubmitOutcome.Failed } failedPrepared)
+                throw new InvalidOperationException(failedPrepared.FailureReason ?? "indirect water OIT draw failed");
+            bool waterIndirectChecking = useIndirect
+                && preparedIndirect is { Outcome: WaterIndirectSubmitOutcome.Submitted }
+                && waterIndirectDrawer!.WillCheckErrors(waterIndirectBuilder!, withCull: false, twoPass: false);
+            if (waterOitErrorChecksLeft > 0 || waterIndirectChecking)
                 DrainPendingGlErrors("before water OIT", ref waterOitReportedPendingError);
 
             CaptureWaterOitRevealage("05a-vanilla-oit-revealage", target);
@@ -210,8 +220,6 @@ public partial class LodTerrainRenderer
                 GL.DepthMask(false);
                 prog = activeProg;
                 indirectPassActive = false;
-                float approvedView = ApprovedViewDistance();
-                double waveReachCutoff = ActiveWaterWaveReachCutoff(approvedView);
                 LodHitchMarks.Scope uniformsPart = LodHitchMarks.EnterCapturePart(
                     HitchWaterOitBetween, HitchWaterOitUniforms);
                 try
@@ -255,7 +263,7 @@ public partial class LodTerrainRenderer
                 {
                     if (useIndirect)
                     {
-                        var outcome = DrawWaterOitIndirectMeshes(renderCullDistanceSquared, waveReachCutoff, out string? reason);
+                        var outcome = DrawWaterOitIndirectMeshes(renderCullDistanceSquared, waveReachCutoff, out string? reason, preparedIndirect);
                         if (outcome == WaterIndirectSubmitOutcome.TransientMissing)
                         {
                             transientMissing = true;
@@ -333,18 +341,18 @@ public partial class LodTerrainRenderer
         finally { beforeStageTicks += Stopwatch.GetTimestamp() - started; }
     }
 
-    WaterIndirectSubmitOutcome DrawWaterOitIndirectMeshes(
-        float cullSq, double waveReachCutoff, out string? failureReason)
+    PreparedWaterIndirect PrepareWaterOitIndirectMeshes(float cullSq, double waveReachCutoff)
     {
         if (waterMirror == null || waterIndirectBuilder == null || waterIndirectDrawer == null)
         {
-            failureReason = "indirect water arena/builder/drawer is unavailable";
-            return WaterIndirectSubmitOutcome.Failed;
+            return new PreparedWaterIndirect(
+                WaterIndirectSubmitOutcome.Failed, 0, 0, 0,
+                "indirect water arena/builder/drawer is unavailable");
         }
 
         Span<WaterDrawEntry> entries = EnsureWaterDrawEntries();
         var provider = new RendererWaterEntryProvider(this);
-        WaterIndirectSubmitOutcome outcome = SubmitWaterIndirect(
+        return PrepareWaterIndirectCommands(
             entries,
             waterMirror,
             waterIndirectBuilder,
@@ -355,7 +363,23 @@ public partial class LodTerrainRenderer
             needSurfaceDetails: true,
             ref culledThisFrame,
             ref verticalCulledThisFrame,
-            ref provider,
+            ref provider);
+    }
+
+    WaterIndirectSubmitOutcome DrawWaterOitIndirectMeshes(
+        float cullSq, double waveReachCutoff, out string? failureReason, PreparedWaterIndirect? prepared = null)
+    {
+        if (waterMirror == null || waterIndirectBuilder == null || waterIndirectDrawer == null)
+        {
+            failureReason = "indirect water arena/builder/drawer is unavailable";
+            return WaterIndirectSubmitOutcome.Failed;
+        }
+
+        PreparedWaterIndirect ready = prepared ?? PrepareWaterOitIndirectMeshes(cullSq, waveReachCutoff);
+        WaterIndirectSubmitOutcome outcome = SubmitPreparedWaterIndirect(
+            waterIndirectBuilder,
+            waterIndirectDrawer,
+            ready,
             out WaterIndirectSubmitStats stats,
             out failureReason);
 

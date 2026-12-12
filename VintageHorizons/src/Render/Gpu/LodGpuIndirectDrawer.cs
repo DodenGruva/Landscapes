@@ -38,6 +38,19 @@ internal interface ILodGpuDrawBackend : IDisposable
 
     /// <summary>Puts the captured state back. Runs even if a batch failed.</summary>
     bool EndDraw();
+
+    /// <summary>
+    /// True before the backend has completed its initial creation and startup warm-up error checks.
+    /// </summary>
+    bool IsWarmingUp => false;
+
+    /// <summary>
+    /// True when the next draw with the given upload sizes will issue a <c>GL.GetError()</c> check
+    /// (first-time setup, startup warm-up, or buffer growth). Callers use this at their outer pass
+    /// entry to drain foreign pending GL errors only when a check is armed, avoiding steady-state
+    /// per-frame <c>glGetError()</c> syncs (G373).
+    /// </summary>
+    bool WillCheckErrors(int commandBytes, int recordBytes, int boxBytes, int requiredQuads, bool twoPass) => false;
 }
 
 /// <summary>
@@ -169,6 +182,35 @@ internal sealed class LodGpuIndirectDrawer : IDisposable
     /// and some not at all.
     /// </summary>
     public bool Ready => !Failed;
+
+    /// <summary>
+    /// True while the drawer still has first-time setup or startup warm-up GL error checks armed.
+    /// </summary>
+    public bool IsWarmingUp => !Failed && (!created || backend.IsWarmingUp);
+
+    /// <summary>
+    /// True when submitting <paramref name="builder"/> will issue a backend <c>GL.GetError()</c>
+    /// check (first-time VAO/buffer setup, startup warm-up, or buffer growth). Pass
+    /// <paramref name="withCull"/> only when the caller will invoke GPU culling on this builder,
+    /// so non-culled passes (such as the 3D LOD shadow map or water) do not compare
+    /// <see cref="LodGpuIndirectBuilder.Boxes"/> against an unallocated box buffer.
+    /// </summary>
+    public bool WillCheckErrors(LodGpuIndirectBuilder builder, bool withCull = false, bool twoPass = false) =>
+        !Failed && builder.CommandCount > 0 && builder.Batches.Count > 0
+        && WillCheckErrors(
+            builder.Commands.Length,
+            builder.Records.Length,
+            withCull || twoPass ? builder.Boxes.Length : 0,
+            builder.MaxQuadsPerCommand,
+            twoPass);
+
+    /// <summary>
+    /// Upper-bound variant for passes whose command builder is populated after pass setup begins.
+    /// </summary>
+    public bool WillCheckErrors(
+        int commandBytes, int recordBytes, int boxBytes = 0, int requiredQuads = 0, bool twoPass = false) =>
+        !Failed && commandBytes > 0
+        && (!created || backend.WillCheckErrors(commandBytes, recordBytes, boxBytes, requiredQuads, twoPass));
 
     /// <summary>
     /// Phase 9 test hook. It takes the exact permanent-fallback route a backend refusal takes,

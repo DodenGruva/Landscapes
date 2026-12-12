@@ -42,6 +42,7 @@ internal sealed class LodGpuOpenGlDrawBackend : ILodGpuDrawBackend
     int commandCapacity;
     int recordCapacity;
     int boxCapacity;
+    int errorChecksRemaining = 8;
     LodGlStateSnapshot state;
     LodGlStateSnapshot cullState;
     bool inPass;
@@ -157,16 +158,21 @@ internal sealed class LodGpuOpenGlDrawBackend : ILodGpuDrawBackend
     {
         const BufferTarget target = BufferTarget.CopyWriteBuffer;
         GL.BindBuffer(target, buffer);
-        if (data.Length > capacity) capacity = Math.Max(data.Length, capacity * 2);
+        bool grew = data.Length > capacity;
+        if (grew) capacity = Math.Max(data.Length, capacity * 2);
         GL.BufferData(target, capacity, IntPtr.Zero, BufferUsageHint.StreamDraw);
         fixed (byte* source = data)
         {
             GL.BufferSubData(target, IntPtr.Zero, data.Length, (IntPtr)source);
         }
 
-        ErrorCode error = GL.GetError();
-        return error == ErrorCode.NoError
-            || Report($"uploading {data.Length} bytes of {what} raised {error}");
+        if (grew || errorChecksRemaining > 0)
+        {
+            ErrorCode error = GL.GetError();
+            if (error != ErrorCode.NoError)
+                return Report($"uploading {data.Length} bytes of {what} raised {error}");
+        }
+        return true;
     }
 
     public bool BeginCull(ReadOnlySpan<byte> boxes)
@@ -197,8 +203,12 @@ internal sealed class LodGpuOpenGlDrawBackend : ILodGpuDrawBackend
         GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer, CullBoxBinding, boxBuffer);
         GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer, CullCommandBinding, commandBuffer);
 
-        ErrorCode error = GL.GetError();
-        return error == ErrorCode.NoError || Report("binding the cull pass raised " + error);
+        if (errorChecksRemaining > 0)
+        {
+            ErrorCode error = GL.GetError();
+            if (error != ErrorCode.NoError) return Report("binding the cull pass raised " + error);
+        }
+        return true;
     }
 
     public bool EndCull()
@@ -212,8 +222,11 @@ internal sealed class LodGpuOpenGlDrawBackend : ILodGpuDrawBackend
         // and cost synchronisation nobody asked for.
         GL.MemoryBarrier(MemoryBarrierFlags.CommandBarrierBit);
 
-        ErrorCode error = GL.GetError();
-        if (error != ErrorCode.NoError) return Report("the cull barrier raised " + error);
+        if (errorChecksRemaining > 0)
+        {
+            ErrorCode error = GL.GetError();
+            if (error != ErrorCode.NoError) return Report("the cull barrier raised " + error);
+        }
 
         return Restore(cullState, "cull pass");
     }
@@ -233,10 +246,16 @@ internal sealed class LodGpuOpenGlDrawBackend : ILodGpuDrawBackend
                 LodGpuSectionRecord.StrideBytes);
             GL.BindBuffer(BufferTarget.DrawIndirectBuffer, commandBuffer);
 
-            ErrorCode error = GL.GetError();
-            if (error == ErrorCode.NoError) return true;
-            EndDraw();
-            return Report("binding the indirect pass raised " + error);
+            if (errorChecksRemaining > 0)
+            {
+                ErrorCode error = GL.GetError();
+                if (error != ErrorCode.NoError)
+                {
+                    EndDraw();
+                    return Report("binding the indirect pass raised " + error);
+                }
+            }
+            return true;
         }
         catch (Exception e)
         {
@@ -263,17 +282,31 @@ internal sealed class LodGpuOpenGlDrawBackend : ILodGpuDrawBackend
             commandCount,
             LodGpuIndirectCommand.StrideBytes);
 
-        ErrorCode error = GL.GetError();
-        return error == ErrorCode.NoError
-            || Report($"a multi-draw of {commandCount} commands raised {error}");
+        if (errorChecksRemaining > 0)
+        {
+            ErrorCode error = GL.GetError();
+            if (error != ErrorCode.NoError)
+                return Report($"a multi-draw of {commandCount} commands raised {error}");
+        }
+        return true;
     }
 
     public bool EndDraw()
     {
         if (!inPass) return true;
         inPass = false;
+        if (errorChecksRemaining > 0) errorChecksRemaining--;
         return Restore(state, "indirect pass");
     }
+
+    public bool IsWarmingUp => vertexArray == 0 || errorChecksRemaining > 0;
+
+    public bool WillCheckErrors(int commandBytes, int recordBytes, int boxBytes, int requiredQuads, bool twoPass) =>
+        vertexArray == 0
+        || errorChecksRemaining > 0
+        || commandBytes > commandCapacity
+        || recordBytes > recordCapacity
+        || boxBytes > boxCapacity;
 
     bool Restore(in LodGlStateSnapshot snapshot, string what)
     {
@@ -314,5 +347,6 @@ internal sealed class LodGpuOpenGlDrawBackend : ILodGpuDrawBackend
         commandCapacity = 0;
         recordCapacity = 0;
         boxCapacity = 0;
+        errorChecksRemaining = 8;
     }
 }

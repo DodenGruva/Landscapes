@@ -60,6 +60,142 @@ WATER_SPECULAR_EXPR = extract_cs_string("WaterSpecularExpr")
 GROUND_FLASH_LINE = extract_cs_string("GroundFlashLine")
 
 
+INJECTED_BASE_MATCH = re.search(r"internal const int InjectedSamplerUnitBase\s*=\s*(\d+);", patcher_cs)
+assert INJECTED_BASE_MATCH, "could not extract InjectedSamplerUnitBase from VanillaShadowShaderPatcher.cs"
+INJECTED_SAMPLER_UNIT_BASE = int(INJECTED_BASE_MATCH.group(1))
+INJECTED_NAMES_MATCH = re.search(r"InjectedSamplerNames\s*=\s*\[(.*?)\];", patcher_cs, re.S)
+assert INJECTED_NAMES_MATCH, "could not extract InjectedSamplerNames from VanillaShadowShaderPatcher.cs"
+INJECTED_SAMPLER_NAMES = re.findall(r'"([^"]+)"', INJECTED_NAMES_MATCH.group(1))
+assert len(INJECTED_SAMPLER_NAMES) >= 6, f"unexpected InjectedSamplerNames: {INJECTED_SAMPLER_NAMES}"
+
+# Every /*by location*/ sampler declared in FragmentHelpers must be listed in InjectedSamplerNames
+# so OnAfterCompile seeds its unit at link time even when the engine scanner does not collect it.
+HIDDEN_SAMPLERS = re.findall(r"uniform\s+/\*by location\*/\s+\w+\s+(\w+)\s*;", FRAG_HELPERS)
+assert HIDDEN_SAMPLERS, "expected at least one /*by location*/ sampler in FragmentHelpers"
+for hidden_name in HIDDEN_SAMPLERS:
+    assert hidden_name in INJECTED_SAMPLER_NAMES, (
+        f"hidden /*by location*/ sampler '{hidden_name}' missing from InjectedSamplerNames"
+    )
+
+
+SAMPLER_GL_TYPES = {
+    0x8B5E: "sampler2D",
+    0x8B5F: "sampler3D",
+    0x8B60: "samplerCube",
+    0x8B62: "sampler2DShadow",
+    0x8DC1: "sampler2DArray",
+    0x8DC4: "sampler2DArrayShadow",
+    0x8DCA: "isampler2D",
+    0x8DD2: "usampler2D",
+}
+
+# Engine sampler unit assignments as written by ShaderProgramBase.Use() and per-shader C# property setters
+# (from decompiled Vintage Story 1.22.7). Optional samplers like tex2dOverlay (when overlayOpacity == 0)
+# are deliberately omitted so they stay at GL default unit 0, matching real draw state.
+ENGINE_BIND_UNITS = {
+    "standard": {"tex": 0, "shadowMapFar": 2, "shadowMapNear": 3, "liquidDepth": 4},
+    "entityanimated": {"entityTex": 0, "shadowMapFar": 1, "shadowMapNear": 2, "liquidDepth": 3},
+    "instanced": {"tex": 0, "shadowMapFar": 1, "shadowMapNear": 2},
+    "chunkopaque": {
+        "terrainTex": 0, "terrainTexLinear": 1, "shadowMapFar": 2, "shadowMapNear": 3,
+        "glow": 4, "sky": 5, "liquidDepth": 6,
+    },
+    "chunktopsoil": {
+        "terrainTex": 0, "terrainTexLinear": 1, "shadowMapFar": 2, "shadowMapNear": 3, "liquidDepth": 4,
+    },
+    "chunktransparent": {"terrainTex": 0, "shadowMapFar": 1, "shadowMapNear": 2, "liquidDepth": 3},
+    "chunkliquid": {"terrainTex": 0, "depthTex": 1, "shadowMapFar": 2, "shadowMapNear": 3, "liquidDepth": 4},
+}
+
+
+def inspect_active_samplers(gl, program):
+    """Return list of (name, gl_type_enum, type_label, unit) for every active sampler uniform."""
+    u32, i32 = C.c_uint, C.c_int
+    get_program = gl.fn("GetProgramiv", None, u32, u32, C.POINTER(i32))
+    get_active = gl.fn(
+        "GetActiveUniform", None, u32, u32, i32,
+        C.POINTER(i32), C.POINTER(i32), C.POINTER(u32), C.c_char_p,
+    )
+    get_loc = gl.fn("GetUniformLocation", i32, u32, C.c_char_p)
+    get_uniform_iv = gl.fn("GetUniformiv", None, u32, i32, C.POINTER(i32))
+    count = i32()
+    get_program(program, 0x8B86, C.byref(count))  # GL_ACTIVE_UNIFORMS
+    samplers = []
+    buf = C.create_string_buffer(256)
+    length, size, utype = i32(), i32(), u32()
+    for idx in range(count.value):
+        get_active(program, idx, 256, C.byref(length), C.byref(size), C.byref(utype), buf)
+        t = utype.value
+        if t not in SAMPLER_GL_TYPES:
+            continue
+        name = buf.value.decode("ascii")
+        loc = get_loc(program, name.encode("ascii"))
+        if loc < 0:
+            continue
+        val = i32()
+        get_uniform_iv(program, loc, C.byref(val))
+        samplers.append((name, t, SAMPLER_GL_TYPES[t], val.value))
+    return samplers
+
+
+def find_sampler_type_collisions(samplers):
+    """Per OpenGL 4.3+ §7.10/§11.1.3.11: distinct GLSL sampler types may never share a texture unit."""
+    by_unit = {}
+    for name, gl_type, label, unit in samplers:
+        by_unit.setdefault(unit, []).append((name, gl_type, label))
+    collisions = {}
+    for unit, entries in by_unit.items():
+        if len({gl_type for _, gl_type, _ in entries}) > 1:
+            collisions[unit] = entries
+    return collisions
+
+
+def seed_injected_samplers(gl, program, engine_count):
+    """Mirror VanillaShadowShaderPatcher.OnAfterCompile link-time unit seeding."""
+    u32, i32 = C.c_uint, C.c_int
+    use_prog = gl.fn("UseProgram", None, u32)
+    get_loc = gl.fn("GetUniformLocation", i32, u32, C.c_char_p)
+    uniform1i = gl.fn("Uniform1i", None, i32, i32)
+    next_unit = max(INJECTED_SAMPLER_UNIT_BASE, engine_count)
+    use_prog(program)
+    for offset, name in enumerate(INJECTED_SAMPLER_NAMES):
+        loc = get_loc(program, name.encode("ascii"))
+        if loc >= 0:
+            uniform1i(loc, next_unit + offset)
+
+
+def apply_engine_binds(gl, program, pass_name, shadow_quality):
+    """Mirror ShaderProgramBase.Use() + draw-time BindTexture2D unit writes for an unhooked program."""
+    u32, i32 = C.c_uint, C.c_int
+    use_prog = gl.fn("UseProgram", None, u32)
+    get_loc = gl.fn("GetUniformLocation", i32, u32, C.c_char_p)
+    uniform1i = gl.fn("Uniform1i", None, i32, i32)
+    use_prog(program)
+    for name, unit in ENGINE_BIND_UNITS[pass_name].items():
+        if shadow_quality == 0 and name in ("shadowMapFar", "shadowMapNear"):
+            continue
+        if shadow_quality == 1 and name == "shadowMapNear":
+            continue
+        loc = get_loc(program, name.encode("ascii"))
+        if loc >= 0:
+            uniform1i(loc, unit)
+
+
+def check_program_validation_advisory(gl, program, label):
+    u32, i32 = C.c_uint, C.c_int
+    gl.fn("ValidateProgram", None, u32)(program)
+    ok = i32()
+    gl.fn("GetProgramiv", None, u32, u32, C.POINTER(i32))(program, 0x8B83, C.byref(ok))  # GL_VALIDATE_STATUS
+    if not ok.value:
+        log_len = i32()
+        gl.fn("GetProgramiv", None, u32, u32, C.POINTER(i32))(program, 0x8B84, C.byref(log_len))
+        buf = C.create_string_buffer(max(1, log_len.value))
+        if log_len.value > 0:
+            gl.fn("GetProgramInfoLog", None, u32, i32, C.POINTER(i32), C.c_char_p)(
+                program, log_len.value, None, buf)
+        print(f"  [advisory] glValidateProgram({label}) = 0: {buf.value.decode('utf-8', 'replace').strip()}")
+
+
 def patch_vertex(source):
     s = source.replace(VERTEX_COORDS_ANCHOR, VERTEX_DECLS + VERTEX_COORDS_ANCHOR + "\n\tvhWorldPos = worldPos.xyz;\n", 1)
     s = s.replace(
@@ -330,22 +466,88 @@ try:
         expand_includes((mod_shaders / "lodshadowmap.vsh").read_text(encoding="ascii"), mod_includes),
         (mod_shaders / "lodshadowmap.fsh").read_text(encoding="ascii"))
     check_lod_shadow_depth(gl, lod_depth_program)
+    # Real engine OIT modes (decompiled 1.22.7 ShaderRegistry / ShaderProgramBase: Oit defaults true;
+    # entityanimated registers both Oit=false and Oit=true; chunkopaque/chunktopsoil use Oit=false).
+    target_oits = {
+        "chunkopaque": (0,),
+        "chunktopsoil": (0,),
+        "chunktransparent": (1,),
+        "chunkliquid": (1,),
+        "entityanimated": (0, 1),
+        "instanced": (1,),
+        "standard": (1,),
+    }
     compiled = 0
+    sampler_checked = 0
+    self_check_proved = False
     for name in targets:
         raw_v = expand_includes((game_assets / "shaders" / f"{name}.vsh").read_text(encoding="utf-8"), includes)
         raw_f = expand_includes((game_assets / "shaders" / f"{name}.fsh").read_text(encoding="utf-8"), includes)
         pv = patch_vertex(raw_v)
         pf = patch_fragment(raw_f)
-        for sq in (2, 1, 0):
-            oit = 1 if name in ("chunktransparent", "chunkliquid") else 0
-            pref = engine_prefix(sq, use_ssbo=0, oit=oit)
-            gl.program(with_prefix(pv, pref), with_prefix(pf, pref))
-            compiled += 1
+        for oit in target_oits[name]:
+            for sq in (2, 1, 0):
+                pref = engine_prefix(sq, use_ssbo=0, oit=oit)
+                p_id = gl.program(with_prefix(pv, pref), with_prefix(pf, pref))
+                compiled += 1
+
+                # Self-proving negative control (dev.65 bug): without link-time seeding, evicted standard
+                # leaves sampler2DArray/sampler2DShadow on unit 0 alongside tex (sampler2D).
+                if name == "standard" and sq == 2 and oit == 1 and not self_check_proved:
+                    apply_engine_binds(gl, p_id, name, sq)
+                    unseeded_collisions = find_sampler_type_collisions(inspect_active_samplers(gl, p_id))
+                    assert 0 in unseeded_collisions, (
+                        f"negative control failed: expected unit-0 sampler type collision on unseeded standard, "
+                        f"got {unseeded_collisions}"
+                    )
+                    types_on_0 = {label for _, _, label in unseeded_collisions[0]}
+                    assert "sampler2D" in types_on_0 and "sampler2DArray" in types_on_0, (
+                        f"negative control expected sampler2D + sampler2DArray on unit 0, got {types_on_0}"
+                    )
+                    self_check_proved = True
+
+                # Seed injected sampler units at link time (Fix A), then simulate an unhooked engine Use()+draw
+                # (vhVanillaShadowsOn remains 0) and assert zero mixed GLSL sampler types on any unit.
+                seed_injected_samplers(gl, p_id, len(ENGINE_BIND_UNITS[name]))
+                apply_engine_binds(gl, p_id, name, sq)
+                samplers = inspect_active_samplers(gl, p_id)
+                collisions = find_sampler_type_collisions(samplers)
+                assert not collisions, (
+                    f"{name} (sq={sq}, oit={oit}) has mixed GLSL sampler types sharing a unit: {collisions}"
+                )
+                check_program_validation_advisory(gl, p_id, f"{name}[sq={sq},oit={oit}]")
+                sampler_checked += 1
+
+                # Simulate same-key second link (e.g. SurvivalCoreSystem / ModSystemFpHands evicting
+                # ShaderPrograms.Standard): first program keeps vhVanillaShadowsOn == 0 and stays clean.
+                if name == "standard" and sq == 2 and oit == 1:
+                    p_second = gl.program(with_prefix(pv, pref), with_prefix(pf, pref))
+                    seed_injected_samplers(gl, p_second, len(ENGINE_BIND_UNITS[name]))
+                    on_val = C.c_int(-1)
+                    on_loc = gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(
+                        p_id, b"vhVanillaShadowsOn")
+                    assert on_loc >= 0
+                    gl.fn("GetUniformiv", None, C.c_uint, C.c_int, C.POINTER(C.c_int))(
+                        p_id, on_loc, C.byref(on_val))
+                    assert on_val.value == 0, f"evicted standard vhVanillaShadowsOn should stay 0, got {on_val.value}"
+                    evicted_collisions = find_sampler_type_collisions(inspect_active_samplers(gl, p_id))
+                    assert not evicted_collisions, f"evicted standard collided after second link: {evicted_collisions}"
+
         if name == "chunkopaque":
             pref = engine_prefix(2, use_ssbo=1, oit=0)
-            gl.program(with_prefix(pv, pref, version="430 core"), with_prefix(pf, pref))
+            p_ssbo = gl.program(with_prefix(pv, pref, version="430 core"), with_prefix(pf, pref))
             compiled += 1
-    print(f"compiled and linked {compiled} patched vanilla world shader variants and the LOD depth pair on {game.name}")
+            seed_injected_samplers(gl, p_ssbo, len(ENGINE_BIND_UNITS[name]))
+            apply_engine_binds(gl, p_ssbo, name, 2)
+            ssbo_collisions = find_sampler_type_collisions(inspect_active_samplers(gl, p_ssbo))
+            assert not ssbo_collisions, f"chunkopaque[ssbo] sampler collision: {ssbo_collisions}"
+            sampler_checked += 1
+
+    assert self_check_proved, "unseeded standard negative control did not run"
+    print(
+        f"compiled and linked {compiled} patched vanilla world shader variants ({sampler_checked} sampler-unit "
+        f"checks passed, unseeded negative control proved) and the LOD depth pair on {game.name}"
+    )
 
     # 2. Functional pixel fixtures exercising vhApplyWorldShadows directly in OpenGL.
     harness_vert = """#version 330 core

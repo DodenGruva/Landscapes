@@ -41,6 +41,38 @@ internal static class LodGlErrorIsolation
         return false;
     }
 
+    /// <summary>
+    /// Zero-allocation fast-path drain for hot render boundaries: clears up to
+    /// <see cref="MaxPreexistingErrors"/> queued GL flags from earlier renderers and logs the
+    /// first occurrence once through <paramref name="warn"/> without tripping the caller's own
+    /// failure latch.
+    /// </summary>
+    internal static int DrainPending(
+        Func<int> readError,
+        ref bool reported,
+        Action<string> warn,
+        string where)
+    {
+        ArgumentNullException.ThrowIfNull(readError);
+        int first = readError();
+        if (first == 0) return 0;
+
+        int drained = 1;
+        for (int i = 1; i < MaxPreexistingErrors; i++)
+        {
+            if (readError() == 0) break;
+            drained++;
+        }
+
+        if (!reported)
+        {
+            reported = true;
+            string extra = drained > 1 ? $" (+{drained - 1} more)" : "";
+            warn($"[Landscapes] a GL error ({DescribeError(first)}{extra}) was already pending {where}; cleared here rather than attributed to this pass.");
+        }
+        return drained;
+    }
+
     static string Describe(IReadOnlyList<int> observed)
     {
         if (observed.Count == 0) return "";

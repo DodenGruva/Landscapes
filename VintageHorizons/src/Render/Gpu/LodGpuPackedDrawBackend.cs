@@ -347,6 +347,17 @@ internal sealed class LodGpuOpenGlPackedDrawBackend : ILodGpuTwoPassDrawBackend
         return Restore(state, "packed indirect pass");
     }
 
+    public bool IsWarmingUp => vertexArray == 0 || errorChecksRemaining > 0;
+
+    public bool WillCheckErrors(int commandBytes, int recordBytes, int boxBytes, int requiredQuads, bool twoPass) =>
+        vertexArray == 0
+        || errorChecksRemaining > 0
+        || requiredQuads > sharedIndexQuads
+        || commandBytes > commandCapacity
+        || recordBytes > recordCapacity
+        || boxBytes > boxCapacity
+        || (twoPass && commandBytes > pass2CommandCapacity);
+
     bool Restore(in LodGlStateSnapshot snapshot, string what)
     {
         if (LodGlStateGuard.TryRestore(stateApi, snapshot, out string failure)) return true;

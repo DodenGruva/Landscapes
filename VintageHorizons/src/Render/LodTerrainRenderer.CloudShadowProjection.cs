@@ -12,12 +12,14 @@ public partial class LodTerrainRenderer
     // water reads it immediately, opaque terrain reads it before the next publication.
     internal const double CloudShadowProjectionOrder = 0.35;
     const int CloudShadowProjectionPadding = 16;
+    const int CloudShadowProjectionStartupErrorChecks = 8;
     BeforeStageRenderer? cloudShadowProjectionRenderer;
     IShaderProgram? cloudShadowProjectionProgram;
     int cloudShadowProjectionFramebuffer, cloudShadowProjectionTexture, cloudShadowProjectionSize;
+    int cloudShadowProjectionErrorChecksLeft = CloudShadowProjectionStartupErrorChecks;
     long cloudShadowProjectionFrame = -2;
     int projectedCloudMap, projectedCloudWidth;
-    bool cloudShadowProjectionFailed, projectedCloudBounds;
+    bool cloudShadowProjectionFailed, projectedCloudBounds, cloudShadowProjectionReportedPendingError;
     bool cloudShadowReadsCurrentMap;
     float projectedCloudSlopeX, projectedCloudSlopeZ;
     float projectedCloudOriginX, projectedCloudOriginZ, projectedCloudLevel, projectedCloudTileSize;
@@ -49,6 +51,7 @@ public partial class LodTerrainRenderer
         (cloudShadowProjectionProgram as IDisposable)?.Dispose();
         cloudShadowProjectionProgram = NewTaaProgram("lodcloudshadowprojection");
         cloudShadowProjectionFailed = !cloudShadowProjectionProgram.Compile();
+        cloudShadowProjectionErrorChecksLeft = CloudShadowProjectionStartupErrorChecks;
         if (cloudShadowProjectionFailed)
             capi.Logger.Warning("[Landscapes] cloud shadow projection shader unavailable, using direct cloud shadows.");
     }
@@ -106,6 +109,10 @@ public partial class LodTerrainRenderer
 
     void DrawCloudShadowProjection(IShaderProgram shader, FarCloudShadows.Frame source, Vec3f sun, bool boundsReady)
     {
+        int size = (source.Width + CloudShadowProjectionPadding * 2) * 2;
+        bool checkErrors = cloudShadowProjectionErrorChecksLeft > 0 || size != cloudShadowProjectionSize;
+        if (checkErrors)
+            DrainPendingGlErrors("before cloud shadow projection", ref cloudShadowProjectionReportedPendingError);
         var saved = LodGlStateGuard.Capture(rainStateApi, LodGlStateMask.Program | LodGlStateMask.VertexArray
             | LodGlStateMask.Texture2DUnit0 | LodGlStateMask.Framebuffers);
         GL.ActiveTexture(TextureUnit.Texture1);
@@ -119,7 +126,6 @@ public partial class LodTerrainRenderer
         try
         {
             GL.ActiveTexture(TextureUnit.Texture0);
-            int size = (source.Width + CloudShadowProjectionPadding * 2) * 2;
             EnsureCloudShadowProjectionTarget(size);
             if (rainVao == 0) rainVao = GL.GenVertexArray();
             GL.BindVertexArray(rainVao);
@@ -136,8 +142,12 @@ public partial class LodTerrainRenderer
             shader.Uniform("projectionSun", sun);
             shader.Uniform("projectionSize", (float)size);
             GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
-            var error = GL.GetError();
-            if (error != ErrorCode.NoError) throw new InvalidOperationException(error.ToString());
+            if (checkErrors)
+            {
+                var error = GL.GetError();
+                if (error != ErrorCode.NoError) throw new InvalidOperationException(error.ToString());
+                if (cloudShadowProjectionErrorChecksLeft > 0) cloudShadowProjectionErrorChecksLeft--;
+            }
         }
         finally
         {
@@ -176,5 +186,6 @@ public partial class LodTerrainRenderer
         if (GL.CheckFramebufferStatus(FramebufferTarget.DrawFramebuffer) != FramebufferErrorCode.FramebufferComplete)
             throw new InvalidOperationException("projection framebuffer incomplete");
         cloudShadowProjectionSize = size;
+        cloudShadowProjectionErrorChecksLeft = CloudShadowProjectionStartupErrorChecks;
     }
 }

@@ -209,6 +209,281 @@ public static class GpuRendererChecks
             "the error baseline drain has a strict bound");
         c.True(failure.Contains("did not clear", StringComparison.Ordinal),
             "a saturated error state explains why validation was rejected");
+
+        // Hot-path DrainPending: 0 reads past NoError on clean frames, bounded drain + warn once on stale flags.
+        bool reported = false;
+        var warnings = new List<string>();
+        int cleanReads = 0;
+        c.Eq(0, LodGlErrorIsolation.DrainPending(() => { cleanReads++; return 0; }, ref reported, warnings.Add, "before test"),
+            "DrainPending returns 0 when no GL error is pending");
+        c.Eq(1, cleanReads, "clean DrainPending issues exactly one GL.GetError read");
+        c.False(reported, "clean DrainPending does not latch the warning flag");
+        c.Eq(0, warnings.Count, "clean DrainPending logs no warning");
+
+        var pending = new Queue<int>([0x0502, 0x0502, 0]);
+        c.Eq(2, LodGlErrorIsolation.DrainPending(pending.Dequeue, ref reported, warnings.Add, "before packed frame upload"),
+            "DrainPending consumes every queued pre-existing error flag");
+        c.True(reported && warnings.Count == 1
+                && warnings[0].Contains("InvalidOperation", StringComparison.Ordinal)
+                && warnings[0].Contains("(+1 more)", StringComparison.Ordinal)
+                && warnings[0].Contains("before packed frame upload", StringComparison.Ordinal),
+            "DrainPending logs the first error, extra count and pass boundary once");
+
+        var secondBatch = new Queue<int>([0x0501, 0]);
+        c.Eq(1, LodGlErrorIsolation.DrainPending(secondBatch.Dequeue, ref reported, warnings.Add, "before packed frame upload"),
+            "subsequent DrainPending calls still drain queued flags");
+        c.Eq(1, warnings.Count, "subsequent DrainPending calls suppress duplicate warnings");
+
+        int stuckReads = 0;
+        c.Eq(LodGlErrorIsolation.MaxPreexistingErrors,
+            LodGlErrorIsolation.DrainPending(() => { stuckReads++; return 0x0502; }, ref reported, warnings.Add, "before stuck"),
+            "DrainPending caps reads on a stuck GL error state");
+        c.Eq(LodGlErrorIsolation.MaxPreexistingErrors, stuckReads,
+            "DrainPending never loops past MaxPreexistingErrors");
+
+        // WillCheckErrors & IsWarmingUp gating: drawer reports true before Create / during warm-up /
+        // on buffer growth, false on steady-state frames and empty submissions, keeping steady frames
+        // free of glGetError syncs (G373).
+        {
+            const System.Reflection.BindingFlags Priv =
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+
+            var probeBackend = new ErrorCheckProbeBackend();
+            var probeDrawer = new LodGpuIndirectDrawer(probeBackend, _ => { });
+            c.True(probeDrawer.IsWarmingUp, "drawer reports warming up before Create()");
+            c.True(probeDrawer.WillCheckErrors(40, 64), "drawer arms error drain before Create()");
+            c.False(probeDrawer.WillCheckErrors(0, 0), "empty upload never arms error drain");
+
+            // Once created, drawer delegates directly to backend.IsWarmingUp / WillCheckErrors.
+            typeof(LodGpuIndirectDrawer).GetField("created", Priv)!.SetValue(probeDrawer, true);
+            probeBackend.WarmingUp = true;
+            c.True(probeDrawer.IsWarmingUp, "drawer forwards backend IsWarmingUp=true");
+            probeBackend.WarmingUp = false;
+            c.False(probeDrawer.IsWarmingUp, "drawer forwards backend IsWarmingUp=false after warm-up");
+            probeBackend.ChecksArmed = true;
+            c.True(probeDrawer.WillCheckErrors(40, 64), "drawer forwards backend checks-armed=true");
+            probeBackend.ChecksArmed = false;
+            c.False(probeDrawer.WillCheckErrors(40, 64), "drawer forwards backend checks-armed=false on steady frames");
+
+            // Warmed real packed backend + real populated packed builder (non-empty Boxes):
+            // 3D LOD shadow map calls WillCheckErrors(builder, withCull: false, twoPass: false)
+            // with boxCapacity == 0 and must return false once warmed and capacities fit.
+            var arenaBackend = new TransactionalFakeArenaBackend();
+            using var packedMirror = new LodGpuGeometryMirror(arenaBackend, 4L * 1024 * 1024);
+            long k1 = LodWorld.SectionKey(0, 0, 0);
+            var xyz = new float[4 * 4 * 3];
+            var rgba = new byte[4 * 4 * 4];
+            var idx = new int[4 * 6];
+            for (int i = 0; i < idx.Length; i++) idx[i] = i % 16;
+            var packedWords = new uint[LodPackedQuadFormat.WordsPerQuad * 4];
+            for (int q = 0; q < 4; q++)
+            {
+                LodPackedQuadFormat.Encode(
+                    packedWords.AsSpan(q * LodPackedQuadFormat.WordsPerQuad),
+                    LodPackedFace.Top, 0, 1, q, q, 0, 1, q, (byte)(q & 63));
+            }
+            var pub = new LodRenderPublication(
+                new LodRenderResourceIdentity(1, k1, k1, k1 * 2, 0),
+                null, null,
+                16, 24, 0, 0, 0,
+                new LodRenderGeometry(
+                    xyz, rgba, idx,
+                    packedWords, 4, packedWords,
+                    [new LodPackedCluster(0, 0, 4, 0, 0, 0, 4, 1, 4)]));
+            packedMirror.Mirror(pub);
+            packedMirror.TryGet(k1, out LodGpuGeometryMirror.MirroredSection packedSec);
+            var packedBuilder = new LodGpuIndirectBuilder(packed: true);
+            packedBuilder.Begin();
+            packedBuilder.Add(packedSec, new LodGpuSectionFacts(k1, 0, 0, 0, 64, 0, 0, 1, 0, 0, 0));
+            packedBuilder.End(packedMirror);
+            c.True(packedBuilder.CommandCount > 0 && packedBuilder.Boxes.Length > 0,
+                "populated packed builder produces non-empty commands and cull boxes");
+
+            var probePacked = new LodGpuOpenGlPackedDrawBackend(_ => { });
+            var packedDrawer = new LodGpuIndirectDrawer(probePacked, _ => { });
+            c.True(probePacked.IsWarmingUp, "uninitialized packed backend reports IsWarmingUp");
+            c.True(probePacked.WillCheckErrors(20, 64, 32, 4, twoPass: false),
+                "uninitialized packed backend reports checks armed");
+
+            // Simulate post-warm-up packed backend used by a non-culled pass (boxCapacity == 0).
+            typeof(LodGpuIndirectDrawer).GetField("created", Priv)!.SetValue(packedDrawer, true);
+            typeof(LodGpuOpenGlPackedDrawBackend).GetField("vertexArray", Priv)!.SetValue(probePacked, 1);
+            typeof(LodGpuOpenGlPackedDrawBackend).GetField("errorChecksRemaining", Priv)!.SetValue(probePacked, 0);
+            typeof(LodGpuOpenGlPackedDrawBackend).GetField("commandCapacity", Priv)!.SetValue(probePacked, packedBuilder.Commands.Length);
+            typeof(LodGpuOpenGlPackedDrawBackend).GetField("recordCapacity", Priv)!.SetValue(probePacked, packedBuilder.Records.Length);
+            typeof(LodGpuOpenGlPackedDrawBackend).GetField("sharedIndexQuads", Priv)!.SetValue(probePacked, packedBuilder.MaxQuadsPerCommand);
+            typeof(LodGpuOpenGlPackedDrawBackend).GetField("boxCapacity", Priv)!.SetValue(probePacked, 0);
+            typeof(LodGpuOpenGlPackedDrawBackend).GetField("pass2CommandCapacity", Priv)!.SetValue(probePacked, 0);
+
+            c.False(packedDrawer.IsWarmingUp, "warmed packed drawer reports IsWarmingUp=false");
+            c.False(packedDrawer.WillCheckErrors(packedBuilder, withCull: false, twoPass: false),
+                "warmed non-culled packed pass (e.g. 3D LOD shadow map) does not arm drain when boxCapacity==0");
+            c.True(packedDrawer.WillCheckErrors(packedBuilder, withCull: true, twoPass: false),
+                "culled packed pass arms drain when boxes exceed boxCapacity");
+            c.True(packedDrawer.WillCheckErrors(packedBuilder, withCull: false, twoPass: true),
+                "two-pass packed pass arms drain when pass2CommandCapacity/boxCapacity need growth");
+
+            // Once cull & pass2 capacities fit, all modes go quiet until an upload actually grows.
+            typeof(LodGpuOpenGlPackedDrawBackend).GetField("boxCapacity", Priv)!.SetValue(probePacked, packedBuilder.Boxes.Length);
+            typeof(LodGpuOpenGlPackedDrawBackend).GetField("pass2CommandCapacity", Priv)!.SetValue(probePacked, packedBuilder.Commands.Length);
+            c.False(packedDrawer.WillCheckErrors(packedBuilder, withCull: true, twoPass: false),
+                "warmed culled packed pass is silent when all capacities fit");
+            c.False(packedDrawer.WillCheckErrors(packedBuilder, withCull: false, twoPass: true),
+                "warmed two-pass packed pass is silent when all capacities fit");
+            c.True(probePacked.WillCheckErrors(packedBuilder.Commands.Length + 20, packedBuilder.Records.Length,
+                packedBuilder.Boxes.Length, packedBuilder.MaxQuadsPerCommand, twoPass: false),
+                "warmed packed backend arms drain when command buffer grows");
+            c.True(probePacked.WillCheckErrors(packedBuilder.Commands.Length, packedBuilder.Records.Length,
+                packedBuilder.Boxes.Length, packedBuilder.MaxQuadsPerCommand + 1, twoPass: false),
+                "warmed packed backend arms drain when shared index pattern grows");
+
+            // Warmed real expanded backend + real populated expanded builder (water pass):
+            // returns false once warmed and exact built commands/records fit, true on growth.
+            using var waterMirror = new LodGpuGeometryMirror(arenaBackend, 4L * 1024 * 1024);
+            waterMirror.Mirror(pub);
+            waterMirror.TryGet(k1, out LodGpuGeometryMirror.MirroredSection waterSec);
+            var waterBuilder = new LodGpuIndirectBuilder(packed: false, clustered: false, preserveOrder: true);
+            waterBuilder.Begin();
+            waterBuilder.Add(waterSec, new LodGpuSectionFacts(k1, 0, 0, 0, 64, 0, 0, 1, 0, 0, 0));
+            waterBuilder.End(waterMirror.VertexArena, waterMirror.IndexArena);
+            c.True(waterBuilder.CommandCount > 0 && waterBuilder.Boxes.Length > 0,
+                "populated expanded water builder produces non-empty commands and boxes");
+
+            var probeExpanded = new LodGpuOpenGlDrawBackend(_ => { });
+            var expandedDrawer = new LodGpuIndirectDrawer(probeExpanded, _ => { });
+            c.True(probeExpanded.IsWarmingUp, "uninitialized expanded backend reports IsWarmingUp");
+            c.True(probeExpanded.WillCheckErrors(20, 64, 32, 0, twoPass: false),
+                "uninitialized expanded backend reports checks armed");
+
+            typeof(LodGpuIndirectDrawer).GetField("created", Priv)!.SetValue(expandedDrawer, true);
+            typeof(LodGpuOpenGlDrawBackend).GetField("vertexArray", Priv)!.SetValue(probeExpanded, 1);
+            typeof(LodGpuOpenGlDrawBackend).GetField("errorChecksRemaining", Priv)!.SetValue(probeExpanded, 0);
+            typeof(LodGpuOpenGlDrawBackend).GetField("commandCapacity", Priv)!.SetValue(probeExpanded, waterBuilder.Commands.Length);
+            typeof(LodGpuOpenGlDrawBackend).GetField("recordCapacity", Priv)!.SetValue(probeExpanded, waterBuilder.Records.Length);
+            typeof(LodGpuOpenGlDrawBackend).GetField("boxCapacity", Priv)!.SetValue(probeExpanded, 0);
+
+            c.False(expandedDrawer.IsWarmingUp, "warmed expanded drawer reports IsWarmingUp=false");
+            c.False(expandedDrawer.WillCheckErrors(waterBuilder, withCull: false, twoPass: false),
+                "warmed non-culled water drawer is silent when exact built commands/records fit");
+            c.True(probeExpanded.WillCheckErrors(waterBuilder.Commands.Length + 20, waterBuilder.Records.Length, 0, 0, twoPass: false),
+                "warmed expanded backend arms drain when command buffer grows");
+            c.True(probeExpanded.WillCheckErrors(waterBuilder.Commands.Length, waterBuilder.Records.Length + 64, 0, 0, twoPass: false),
+                "warmed expanded backend arms drain when record buffer grows");
+        }
+
+        // Order-aware static wiring check: backends must not drain internally (which would swallow caller
+        // setup errors), while every outer pass drains strictly BEFORE its first GL setup and ONLY when
+        // gated on an upcoming error check (never unconditionally every frame, G373).
+        string renderDir = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render");
+        foreach (string backendFile in new[] { "LodGpuPackedDrawBackend.cs", "LodGpuDrawBackend.cs" })
+        {
+            string src = File.ReadAllText(Path.Combine(renderDir, "Gpu", backendFile));
+            c.False(src.Contains("DrainPending", StringComparison.Ordinal)
+                    || src.Contains("TryEstablishBaseline", StringComparison.Ordinal),
+                $"{backendFile} does not drain GL errors internally (caller owns pass-boundary isolation)");
+        }
+
+        static string SliceMethod(string src, string startMarker, string? endMarker)
+        {
+            int start = src.IndexOf(startMarker, StringComparison.Ordinal);
+            if (start < 0) return "";
+            if (endMarker == null) return src[start..];
+            int end = src.IndexOf(endMarker, start + startMarker.Length, StringComparison.Ordinal);
+            return end > start ? src[start..end] : "";
+        }
+
+        void AssertGatedPreSetupDrain(string methodBody, string gateToken, string drainToken, string firstSetupToken, string label)
+        {
+            int gate = methodBody.IndexOf(gateToken, StringComparison.Ordinal);
+            int drain = methodBody.IndexOf(drainToken, StringComparison.Ordinal);
+            int setup = methodBody.IndexOf(firstSetupToken, StringComparison.Ordinal);
+            c.True(gate >= 0 && drain > gate && setup > drain,
+                $"{label} gates its outer GL error drain ({gateToken}) strictly before setup ({firstSetupToken})");
+        }
+
+        string rendererSrc = File.ReadAllText(Path.Combine(renderDir, "LodTerrainRenderer.cs"));
+        AssertGatedPreSetupDrain(
+            SliceMethod(rendererSrc, "void RenderFrame(", "void UploadOwnTexture("),
+            "ActiveDrawer is { IsWarmingUp: true }",
+            "DrainPendingGlErrors(\"before cached opaque terrain pass\"",
+            "BeginTaaFrame();",
+            "RenderFrame warm-up");
+        AssertGatedPreSetupDrain(
+            SliceMethod(rendererSrc, "void DrawIndirectOpaque()", "void EnsureLinearSamplers()"),
+            "activeDrawer.WillCheckErrors(",
+            "DrainPendingGlErrors(\"before cached opaque terrain pass\"",
+            "DrawTwoPassIndirectOpaque();",
+            "DrawIndirectOpaque");
+
+        string waterDepthSrc = File.ReadAllText(Path.Combine(renderDir, "LodTerrainRenderer.WaterDepth.cs"));
+        string waterDepthBody = SliceMethod(waterDepthSrc, "void DrawWaterDepthBefore(", "void DrawWaterDepthMeshes(");
+        int depthTry = waterDepthBody.IndexOf("try\n        {", StringComparison.Ordinal);
+        if (depthTry < 0) depthTry = waterDepthBody.IndexOf("try\r\n        {", StringComparison.Ordinal);
+        int depthPrebuild = waterDepthBody.IndexOf("PrepareWaterDepthIndirectMeshes(", StringComparison.Ordinal);
+        int depthWillCheck = waterDepthBody.IndexOf("waterIndirectDrawer!.WillCheckErrors(waterIndirectBuilder!, withCull: false, twoPass: false)", StringComparison.Ordinal);
+        c.True(depthTry >= 0 && depthPrebuild > depthTry && depthWillCheck > depthPrebuild,
+            "DrawWaterDepthBefore prebuilds exact indirect water commands inside its outer try/catch before checking WillCheckErrors");
+        AssertGatedPreSetupDrain(
+            waterDepthBody,
+            "waterIndirectDrawer!.WillCheckErrors(waterIndirectBuilder!, withCull: false, twoPass: false)",
+            "DrainPendingGlErrors(\"before water-depth pass\"",
+            "LodGlStateGuard.Capture(",
+            "DrawWaterDepthBefore");
+
+        string waterOitSrc = File.ReadAllText(Path.Combine(renderDir, "LodTerrainRenderer.WaterOit.cs"));
+        string waterOitBody = SliceMethod(waterOitSrc, "void DrawWaterOit(", "PreparedWaterIndirect PrepareWaterOitIndirectMeshes(");
+        int oitTry = waterOitBody.IndexOf("try\n        {", StringComparison.Ordinal);
+        if (oitTry < 0) oitTry = waterOitBody.IndexOf("try\r\n        {", StringComparison.Ordinal);
+        int oitPrebuild = waterOitBody.IndexOf("PrepareWaterOitIndirectMeshes(", StringComparison.Ordinal);
+        int oitWillCheck = waterOitBody.IndexOf("waterIndirectDrawer!.WillCheckErrors(waterIndirectBuilder!, withCull: false, twoPass: false)", StringComparison.Ordinal);
+        c.True(oitTry >= 0 && oitPrebuild > oitTry && oitWillCheck > oitPrebuild,
+            "DrawWaterOit prebuilds exact indirect water commands inside its outer try/catch before checking WillCheckErrors");
+        AssertGatedPreSetupDrain(
+            waterOitBody,
+            "waterIndirectDrawer!.WillCheckErrors(waterIndirectBuilder!, withCull: false, twoPass: false)",
+            "DrainPendingGlErrors(\"before water OIT\"",
+            "CaptureWaterOitRevealage(",
+            "DrawWaterOit");
+
+        string lodShadowSrc = File.ReadAllText(Path.Combine(renderDir, "LodTerrainRenderer.LodShadowMap.cs"));
+        AssertGatedPreSetupDrain(
+            SliceMethod(lodShadowSrc, "void RenderLodShadowMapPass(", null),
+            "LodShadowMapBuilds == 0 || lodShadowDrawer!.WillCheckErrors(lodShadowBuilder!, withCull: false, twoPass: false)",
+            "DrainPendingGlErrors(\"before 3D LOD shadow map build\"",
+            "LodGlStateGuard.Capture(",
+            "RenderLodShadowMapPass");
+
+        string horizonSrc = File.ReadAllText(Path.Combine(renderDir, "LodTerrainRenderer.HorizonShadowMap.cs"));
+        AssertGatedPreSetupDrain(
+            SliceMethod(horizonSrc, "void RenderHorizonShadowMapPass(", "void EnsureHorizonShadowTarget("),
+            "if (HorizonShadowMapBuilds == 0)",
+            "DrainPendingGlErrors(\"before horizon mountain shadow map build\"",
+            "LodGlStateGuard.Capture(",
+            "RenderHorizonShadowMapPass");
+
+        string cloudProjSrc = File.ReadAllText(Path.Combine(renderDir, "LodTerrainRenderer.CloudShadowProjection.cs"));
+        AssertGatedPreSetupDrain(
+            SliceMethod(cloudProjSrc, "void DrawCloudShadowProjection(", "void EnsureCloudShadowProjectionTarget("),
+            "bool checkErrors = cloudShadowProjectionErrorChecksLeft > 0 || size != cloudShadowProjectionSize;",
+            "DrainPendingGlErrors(\"before cloud shadow projection\"",
+            "LodGlStateGuard.Capture(",
+            "DrawCloudShadowProjection");
+    }
+
+    sealed class ErrorCheckProbeBackend : ILodGpuDrawBackend
+    {
+        public bool WarmingUp;
+        public bool ChecksArmed;
+        public bool IsWarmingUp => WarmingUp;
+        public bool Create() => true;
+        public bool UploadFrame(ReadOnlySpan<byte> commands, ReadOnlySpan<byte> records) => true;
+        public bool BeginCull(ReadOnlySpan<byte> boxes) => true;
+        public bool EndCull() => true;
+        public bool BeginDraw() => true;
+        public bool DrawBatch(int vertexPage, int indexPage, int firstCommand, int commandCount) => true;
+        public bool EndDraw() => true;
+        public bool WillCheckErrors(int commandBytes, int recordBytes, int boxBytes, int requiredQuads, bool twoPass) => ChecksArmed;
+        public void Dispose() { }
     }
 
     static void BenchmarkWiring(Check c)

@@ -22,7 +22,7 @@ public partial class LodTerrainRenderer
     LodGpuIndirectBuilder? lodShadowBuilder;
     bool lodShadowBuilderClustered;
     bool lodShadowShaderOk, lodShadowFailed, lodShadowValid, lodShadowSectionsDirty;
-    bool lodShadowLowSunMode;
+    bool lodShadowLowSunMode, lodShadowReportedPendingError;
     Vec3d lodShadowCenter = new();
     readonly Vec3f lodShadowSun = new();
     readonly Vec3f lodShadowTempSun = new();
@@ -289,6 +289,11 @@ public partial class LodTerrainRenderer
     void RenderLodShadowMapPass(
         Vec3d snappedCenter, Vec3f sun, bool lowSunMode, long nowMs, int sectionsAdded, int partialFallbacks)
     {
+        // Drain pre-existing foreign GL errors at the outer pass entry only when this build or the
+        // nested packed drawer will actually check errors (build 0, warm-up, or buffer growth),
+        // keeping steady-state rebuilds free of glGetError syncs (G373).
+        if (LodShadowMapBuilds == 0 || lodShadowDrawer!.WillCheckErrors(lodShadowBuilder!, withCull: false, twoPass: false))
+            DrainPendingGlErrors("before 3D LOD shadow map build", ref lodShadowReportedPendingError);
         LodGlStateSnapshot state = LodGlStateGuard.Capture(rainStateApi,
             LodGlStateMask.Program | LodGlStateMask.Framebuffers
             | LodGlStateMask.Texture2DUnit0 | LodGlStateMask.VertexArray);

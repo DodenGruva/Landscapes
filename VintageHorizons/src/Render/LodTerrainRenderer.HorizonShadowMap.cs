@@ -31,7 +31,7 @@ public partial class LodTerrainRenderer
 
     IShaderProgram? horizonShadowProg;
     int horizonShadowFramebuffer, horizonShadowTexture, horizonShadowFallbackArray;
-    bool horizonShadowShaderOk, horizonShadowFailed, horizonShadowValid;
+    bool horizonShadowShaderOk, horizonShadowFailed, horizonShadowValid, horizonShadowReportedPendingError;
     Vector3 horizonShadowSun;
     readonly bool[] horizonColorMask1 = new bool[4];
     readonly ConditionalWeakTable<ShaderProgramBase, StrongBox<(int ProgramId, int Location)>> horizonArrayLocations = new();
@@ -264,6 +264,8 @@ public partial class LodTerrainRenderer
 
     void RenderHorizonShadowMapPass(Vector3 sun, long nowMs, bool lowSunBake, bool discMode)
     {
+        if (HorizonShadowMapBuilds == 0)
+            DrainPendingGlErrors("before horizon mountain shadow map build", ref horizonShadowReportedPendingError);
         LodGlStateSnapshot saved = LodGlStateGuard.Capture(rainStateApi,
             LodGlStateMask.Program | LodGlStateMask.VertexArray
             | LodGlStateMask.Texture2DUnit0 | LodGlStateMask.Framebuffers);
