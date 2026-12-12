@@ -7919,4 +7919,54 @@ today in either direction (`day == held.Day` is the only skip).
 
 **Found:** 2026-12-09, Session 153 (owner sunrise valley screenshots + VS 1.22.7 decompilation + Opus/Sol audit of `dev.60`; covered by `TerrainShadowChecks` and `scripts/vanilla-shadow-check.py`).
 
+### G474 - Camera-facing leaf diagonals and unlocked dirty/recenter rebuilds undulate low-sun 3D tree shadows
+
+**Symptom:** At low sun, a single tree's 3D LOD shadow pulses and shifts strength unevenly across its footprint as the camera turns/moves or as nearby dirty/recenter shadow rebuilds fire.
+
+**Cause:** Billboard/camera-aligned leaf diagonals rotate with the view vector during shadow-map rendering, and re-sampling the live sun vector on dirty-section or camera-recenter rebuilds shifts the baked projection before the sun-angle threshold is crossed.
+
+**Safer action:** Tag standing textured tree/bush leaf diagonals with bit 12 (`LodPackedQuadFormat`, `LodMesher`) and render them as camera-independent vertical depth quads in `lodshadowmap.vsh` (keeping twigs, markers, vines, and crossed plants excluded); lock the baked sun vector across dirty and recenter rebuilds in both `LodShadowMap` (`LodShadowMapMath.ChooseBuildSun`) and `HorizonShadowMap` (`HorizonSunDiscMath`), exposing `SunLocked` in `.dlshadows probe` (`0.5.4-dev.61`, decision 158).
+
+**Found:** 2026-12-09, Session 154 (owner Radeon ReLive replay + `dev.61` fix; covered by `PackedQuadChecks`, `PlantDetailChecks`, `TerrainShadowChecks`, and `scripts/vanilla-shadow-check.py`).
+
+### G475 - `GlobalConstants.CurrentWindSpeedClient.Z` carries a synthetic foliage wobble that swings distant rain curtains
+
+**Symptom:** An entire 5 km distant rain curtain swings smoothly back and forth left-to-right like one rigid pendulum sheet.
+
+**Cause:** Decompilation of Vintage Story `1.22.7` `VSEssentials.dll` (`WeatherSystemClient`) showed a synthetic 3-term sinusoid `(2*sin(t/8) + sin(t/2) + sin(0.5 + 2*t)) / 10 * windSpeedSmoothed.X` (periods ~50 s, 12.6 s, 3.1 s) injected into `GlobalConstants.CurrentWindSpeedClient.Z` for foliage and particle sway. Multiplying it by `(cloudLevel - worldY)` swung the whole distant rain curtain in lockstep.
+
+**Safer action:** Sample steady unsheltered sky wind via `capi.World.BlockAccessor.GetWindSpeedAt` (which calls `WeatherDataSlowAccess.GetWindSpeed` with zero synthetic wobble, using a cached `Vec3d` for zero allocation), smooth near-calm headings (`0..0.05`), and apply slant-space exponential smoothing (`StepRainSlant`, `tau = 4.0 s`, snapping on the first rain frame even when paused and freezing while paused) (`0.5.4-dev.62`, decision 159).
+
+**Found:** 2026-12-09, Session 154 (owner replay videos + `ilspycmd` on `VSEssentials.dll` + Sol/Opus review of `dev.62`; covered by `FarRainChecks`).
+
+### G476 - `rainFoldNoise` vertical mips blur tufts flat at 2–4 km, and uncoherent weave breaks the non-rising bound
+
+**Symptom:** Sampling `rainFoldNoise` (`128×32×128` over `512³` blocks) at unstretched mip `2–3.5` blurs vertical texels to `64–180 m`, erasing visible falling motion on distant rain sheets; separately, laterally weaving `n` without weaving `tuftWorld` lets static seeds slide under fixed eddies and can make rain appear to rise, while weaving above `below = 24 m` distorts `topFade`.
+
+**Cause:** Anisotropic vertical resolution in the 3D curtain volume at high mip levels, and mismatched warp coordinates between base curtain noise and falling tuft sampling.
+
+**Safer action:** Sample channel `B` (`32×4×32` lattice) stretched 4× horizontally (`1/2048` XZ, `1/512` Y) with `max(0.0, lod - 2.0)` to yield isotropic `16³ m` texels (`64×128 m` tufts) with exact mean density (`E[tuft] ≈ 1.0`), step phases with frame-by-frame accumulators (`StepRainAnimation`, zero live slider-drag jumps), enforce fold and non-rising vertical bend caps, and apply interior broad-shaft weave strictly for `wetCover > 0.95 && below > 24.0` through one shared woven coordinate `sw` passed to `n`, eddies, and `tuftWorld` while keeping `rainTable`, `cloudCell`, `handoff`, snow, and hail unwoven (`0.5.4-dev.62`–`dev.63`, decision 159).
+
+**Found:** 2026-12-09, Session 154 (Sol/Opus design & review of `dev.62`–`dev.63`; covered by `FarRainChecks` and `scripts/rain-curtain-check.py --volume`).
+
+### G477 - Darkening `CloudTile.TargetBrightnes` double-darkens rain, and live-dial compensation causes ~30 s easing spikes
+
+**Symptom:** Directly increasing `RainClouds` dimming on `CloudTile.TargetBrightnes` makes `TextureCol` (and therefore distant rain `cachedLit * rainTone`) ~2× darker (crushing heavy rain to black), while compensating in the precipitation shader from the live `StormDarkening` dial flashes rain ~3× too bright or too dark for up to ~30 s while the game eases `Brightness` at `32 / 32,767` per worker pass. Additionally, `RainClouds.RainLiftReady(program)` only matches the `cloudmap` program and silently returns `0` if called from `cloudvolumetric`, and skipping a clean dry `Fill` without publishing `UploadedBuffer` drops `vhRainLiftReady` to `0` for a frame.
+
+**Cause:** `cloudmap.fsh` multiplies brightness by `dayLight`, undulation, and sunset `skyGlow` before blending `rgbaFogIn` and adding lights/flashes; `UpdateCloudTilesOffThread` eases tile brightness slowly across worker passes; and `TextureDataBuffer2.g` / `TextureMap.g` (`RGBA16` / `RGBA32F`) are completely unused by both Vintage Story `1.22.0` and `1.22.7`.
+
+**Safer action:** Keep engine `CloudTile.Brightness` on the `18%` reference curve, ease visible brightness per `CloudTile` identity across wind rolls, write `B_ref - B_visible` into `TextureDataBuffer2.g` in a `WriteTexture` prefix (still publishing `UploadedBuffer` in `AfterWrite` when a known-clean dry buffer skips `Fill`, and preserving `weather.Visible` across transient shader reloads), darken `TextureCol` and pack exact removed pre-fog ambient `deltaRGB` into `tile.g` (`0x00800000`-biased finite normal float) inside an optional `cloudmap.fsh` patch, unpack `tile.g` in `lodprecipitationbody.fsh` before desaturation with zero extra precipitation uniforms/fetches, and gate `cloudvolumetric.fsh` on `RainClouds.RainLiftPublished()` (`0.5.4-dev.64`–`dev.65`, decision 160).
+
+**Found:** 2026-12-09 to 2026-12-11, Session 154 (Sol/Opus design & review + `ilspycmd` on `1.22.0`/`1.22.7` `CloudRendererMap`; covered by `RainCloudChecks`, `StormLightningChecks`, and `scripts/rain-curtain-check.py --volume`).
+
+### G478 - Flat `Math.Max` storm cloud floors and world-space noise flatten natural billows and darken sunlit cloud tops
+
+**Symptom:** Stamping high `Math.Max` floors (`0.50` coverage, `0.20` thickness, `0.55` flattening reduction) at `DropletCutoff` makes light drizzle look like a heavy storm slab and erases vanilla cloud peaks/valleys; world-anchored shape noise causes drifting clouds to pulse/breathe in place; and applying uniform column darkening to `TextureCol` darkens sunlit cloud tops along with undersides.
+
+**Cause:** `CloudTile` targets are rebuilt fresh every pass from vanilla noise, so a flat `Math.Max` floor overwrites organic lows, while `cloudmap.fsh` stores one flat color per column from `base` to `top`.
+
+**Safer action:** Use smooth zero-slope curves from `DropletCutoff`, proportional lift (`target + (1 - target) * gain`) plus a gentle thin-sky smooth drizzle floor (`smax`, preserving wispy source clouds over bare sky), bilinear 4-corner rim feathering (including dry lip tiles), and deterministic noise keyed to the cloud parcel (`centre + gridOffset - WindTileOffset`, matching vanilla's `brightnessRand` across signed wind rolls and recentering). Shade cloud columns vertically using `tile.g`'s packed `deltaRGB` at the optically-weighted mean depth `u = 1/tau - q/(1 - q)` (Taylor series `0.5 - tau/12 + tau^3/720` for `tau < 0.25`) so undersides stay dark while upper sides and tops recover sunlit light (`0.5.4-dev.65`, decision 160).
+
+**Found:** 2026-12-11, Session 154 (owner playtest feedback + Sol/Opus design & review of `dev.65`; covered by `RainCloudChecks`, `StormLightningChecks`, and `scripts/rain-curtain-check.py --volume`).
+
 

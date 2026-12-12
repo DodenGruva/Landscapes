@@ -1374,6 +1374,39 @@ live until the exact replacement persistence revision is acknowledged.
     (`-2.25°..+1.5°`, warming cloud projection at `-3°`) across C#, cached LOD, and seam fog, with `vhCloudWeatherLoss` capping
     cloud-covered rain pixels at their original rain darkness while sunlit dry valleys outside the storm remain bright and shadowed.
 
+158. **Standing canopy shadow casters and sun-locked shadow rebuilds** (`0.5.4-dev.61`, [Session 154](sessions/SESSION_154.md)).
+    To keep low-sun 3D LOD tree shadows steady as the camera moves or nearby sections dirty (G474), standing textured tree and bush
+    leaf diagonals are tagged with bit 12 in both flat and clustered packed streams (`LodPackedQuadFormat`, `LodMesher`) and rendered
+    as camera-independent vertical depth quads in `lodshadowmap.vsh` (twigs, markers, vines, and crossed plants stay excluded). Both
+    `LodShadowMap` (`LodShadowMapMath.ChooseBuildSun`) and `HorizonShadowMap` (`HorizonSunDiscMath`) keep their baked sun direction
+    locked across dirty-section and camera-recenter rebuilds until the sun-angle threshold triggers a genuine sun update, reported via
+    `SunLocked` in `.dlshadows probe`.
+
+159. **Steady sky-wind slant, isotropic falling rain tufts, phase-smooth eddies, and interior broad-shaft weaving** (`0.5.4-dev.62`–`dev.63`, [Session 154](sessions/SESSION_154.md)).
+    Distant rain slant samples unsheltered sky wind via `BlockAccessor.GetWindSpeedAt` (avoiding `CurrentWindSpeedClient.Z`'s synthetic
+    foliage wobble, G475) with smooth near-calm heading transitions (`0..0.05`) and slant-space exponential smoothing (`StepRainSlant`,
+    `tau = 4.0 s`, snapping on the initial rain frame and freezing while paused). `lodprecipitationbody.fsh` adds 1 extra
+    `textureLod(rainFoldNoise, ..., max(0.0, lod - 2.0)).b` fetch stretched 4× horizontally (`1/2048` XZ, `1/512` Y) for isotropic
+    `16³ m` (`64×128 m`) falling tufts with exact color and mean density, driven by frame-by-frame phase accumulators (`StepRainAnimation`,
+    zero live slider-drag jumps) with fold and non-rising bend caps, plus zero-extra-fetch pure-arithmetic lateral broad-shaft weaving
+    gated strictly inside deep storms (`wetCover > 0.95 && below > 24.0`) through one coherent woven coordinate `sw` (G476). All five
+    rain-animation controls live on the 2-column Developer > Clouds tab and `.dlclouds` (`Rain tufts` 65%, `Rain tuft fall` 48 b/s,
+    `Rain tuft bend` 150%, `Rain eddy speed` 100%, `Rain shaft weave` 50%).
+
+160. **Synchronized rain-cloud darkening (`TextureDataBuffer2.g` / `tile.g`), sunlit storm cloud tops, and organic rain-correlated storm clouds** (`0.5.4-dev.64`–`dev.65`, [Session 154](sessions/SESSION_154.md)).
+    `RainClouds` replaces abrupt onset floors and hard `Math.Max` slabs with smooth zero-slope curves from `DropletCutoff`, proportional
+    lift preserving vanilla cloud billows, a gentle thin-sky smooth drizzle floor (`smax`), bilinear 4-corner rim feathering (including
+    dry lip tiles), and deterministic 2D noise keyed to the cloud parcel (`centre + gridOffset - WindTileOffset`, invariant across wind
+    rolls and recentering, G478). Heavy rain and hail dim cloud bases by up to `75%` at `Storm darkening 100%` (`0..125%` dial range;
+    snow stays soft at `18%..22.5%`). Engine `CloudTile.Brightness` stays on the `18%` reference curve while visible brightness eases
+    separately per `CloudTile` identity; `WriteTexture` publishes `B_ref - B_visible` into unused `TextureDataBuffer2.g` (skipping known-clean
+    dry frames while keeping `UploadedBuffer` published and retaining history across transient shader reloads, G477). An optional
+    `cloudmap.fsh` patch darkens `TextureCol` for every cloud consumer and packs the exact removed pre-fog ambient `deltaRGB` into unused
+    `tile.g` (`0x00800000`-biased finite normal float). `lodprecipitationbody.fsh` unpacks `tile.g` with zero extra precipitation uniforms
+    or fetches to keep rain at its exact reference darkness, and both ordered weather (`VH_CLOUDS_ONLY` included) and an independently
+    patched vanilla `cloudvolumetric.fsh` (`RainLiftPublished()` gate + `abs(d.y) < 1e-5` guard) restore `deltaRGB` smoothly toward cloud
+    tops using the optically-weighted mean depth `u` along each slab segment so undersides stay dark while upper sides and tops stay sunlit.
+
 ## Concurrency invariants
 
 - No worker mutates `LodWorld` or a live section.
