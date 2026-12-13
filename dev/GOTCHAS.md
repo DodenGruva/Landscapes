@@ -7989,4 +7989,25 @@ today in either direction (`day == held.Day` is the only skip).
 
 **Found:** 2026-12-11, Session 155 (NVIDIA `client-main.log` cascade + multi-round Sol/Opus code review; covered by `GpuRendererChecks` warmed-backend fixtures and `WaterDepthPassChecks` vanished-page fixture).
 
+### G481 - Foreign GL errors, dirty pixel-store state, and `GL_CONTEXT_LOST` (`0x0507`) break upload, allocation, and fog paths outside main draw loops
+
+**Symptom:** Even after isolating main indirect draw passes (G480), foreign GL errors left queued by another mod or the engine can still fail GPU arena `CreatePage`/`Upload`/`TryRead`, depth pyramid storage growth, HZB classification, TAA resize/allocation, silhouette fog lazy VAO/draw, rain-fold noise / sampler creation, or `ClientPlatformWindows.UploadMesh()` (when `ClientSettings.GlErrorChecking` is enabled). Separately, a foreign non-zero `PIXEL_UNPACK_BUFFER` / `UNPACK_*` / `PACK_*` binding corrupts 2D/3D texture uploads or `SkyWitness` readback, an unbounded `while (GL.GetError() != NoError)` loop spins forever if the driver raises `GL_CONTEXT_LOST` (`0x0507`), and a `BeginCull`/`BeginDrawCore` failure without rollback leaves GL state dirty for the rest of the frame.
+
+**Cause:** OpenGL's error queue, pixel-store parameters, and bound buffer/sampler state are context-global; `GL_CONTEXT_LOST` (`0x0507`) persists on every subsequent `glGetError()` read until the context resets; and engine `UploadMesh()` calls throwing `CheckGlError()` whenever `ClientSettings.GlErrorChecking` is on.
+
+**Safer action:** Drain via bounded `LodGlErrorIsolation.DrainPending(..., out LodGlDrainStatus)` (breaking immediately on `0x0507`, never unbounded `while` loops) strictly before GL setup on every checked upload/allocation/compute/fog/readback site (gating `UploadMesh` drains on `ClientSettings.GlErrorChecking`, `UploadOwnTexture` on `SkyMaskVerify`, and HZB classification on `willWork`); wrap 2D/3D texture uploads with zero-alloc `LodGlPixelUnpackGuard` (including `UnpackSwapBytes`) and `SkyWitness` `GL.GetTexImage` with pack-state save/restore (`PixelPackBufferBinding`, `PackRowLength`, `PackSkipRows`, `PackSkipPixels`, `PackAlignment`); move `DrawSilhouetteFogVolume`'s post-draw `GL.GetError()` inside `finally` strictly after `LodGlStateGuard.TryRestore` and before `incoming.Use()`; restore GL state unconditionally via `AbortCull` / `finally` across cull and draw backends; and keep every executable `GL.GetError()` file pinned in `GpuRendererChecks`'s file-inventory guard (`0.5.4-dev.68`, decision 162).
+
+**Found:** 2026-12-12, Session 156 (post-`dev.66` full-codebase audit + decompiled `1.22.0`/`1.22.7` `UploadMesh()` + 3-round Sol/Opus review; covered by `GpuRendererChecks` and `SilhouetteChecks`).
+
+### G482 - Frame-level or Pass-1-predicted opaque cull drain gates stall steady frames when the depth pyramid fails
+
+**Symptom:** Gating opaque cull foreign-error drains at frame entry (`DrawIndirectOpaque` before building the actual cull request) or predicting Pass 2's single-pass check budget from Pass 1's request causes `DrainPending` (`glGetError()`) to fire on every frame (or every alternating frame) if the depth pyramid permanently or alternatingly fails to build, violating G373.
+
+**Cause:** When `BuildCullRequest` declines dispatch because the depth pyramid failed (or a bucket is empty), `LodGpuCullPass` never dispatches and never decrements its warm-up check counter (`singlePassErrorChecksRemaining` / `twoPassErrorChecksRemaining`) or allocates `boxCapacity`, leaving a coarse frame-level gate armed forever.
+
+**Safer action:** Keep independent `singlePassErrorChecksRemaining` and `twoPassErrorChecksRemaining` counters on `LodGpuCullPass`, expose `WillCheckErrors(bool twoPass, LodGpuCullBucket bucket)` (covering warm-up and overflow-safe diagnostic telemetry cadence), and evaluate pure per-submission `ShouldDrainOpaqueSubmission(...)` against the actual cull request in `DrawIndirectBucket` / `DrawTwoPassIndirectOpaque` (after lazy `TryCreate()`) and `ShouldDrainPass2Cull(...)` inside `DrawTwoPassIndirectOpaque`'s `buildPass2Cull` callback against the fresh post-rebuild `BuildCullRequest(SplitFar)` (`0.5.4-dev.68`, decision 162).
+
+**Found:** 2026-12-12, Session 156 (caught during Sol & Opus Round 1–2 code review of `dev.68`; pinned by `GpuRendererChecks` behavioural fixtures).
+
+
 

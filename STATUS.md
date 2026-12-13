@@ -3,17 +3,27 @@
 > Tier 2: current state and verification evidence. Historical measurements and development
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
-**Status date:** `2026-12-11`
-**Mod version:** `0.5.4-dev.66` ([Session 155](dev/sessions/SESSION_155.md), commit `39b7f6d`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, owner-verified live on NVIDIA RTX 3060 Ti (driver `621.01`, VS `1.22.7`, GL Debug Mode ON, including `.reload shaders`: *"It seemed to run fine. Everything looked good."*), not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
+**Status date:** `2026-12-12`
+**Mod version:** `0.5.4-dev.68` ([Session 156](dev/sessions/SESSION_156.md), commit `79282a1`; `dev.67` `d2dc9d2`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, unplayed, not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
-**Source files:** `210` C# files under `VintageHorizons/src`
+**Source files:** `212` C# files under `VintageHorizons/src`
 **Assist protocol:** `1` (feature bit 3 and append-only far-climate pair since `0.5.3-dev.6`; `AssistHello.MaxBlobFormat` field 7 since `0.5.4-dev.11`)
 **Blob format:** `5` (native `libzstd` SoA delta format since `0.5.4-dev.11`; backward-compatible format-4 reads and background v5->v4 transcoding for `0.5.3` assist clients)
 **Database schema:** `6` (column fingerprints carry their own rule version, now `2`)
 
 ## Current result
+
+**0.5.4-dev.67-dev.68 (`d2dc9d2`, `79282a1`, Session 156): OptiTime shader login notice and comprehensive OpenGL error isolation, pixel-store guards, and cull rollback.** `dev.68` was peer-designed and 3-round code-reviewed with ChatGPT Sol and Claude Opus (`[APPROVE]` from both). Verified on both `1.22.0` and `1.22.7` (`106,695` fast-check assertions, `0` failures, `0` Release warnings). Packaged (`dist/dodenslandscapes_0.5.4-dev.68.zip`, `98` entries, `0` `.pdb`s, `1,320,917` bytes, SHA-256 `1CB6B251B92117B3C9A9C929BB7EE85E732430D5344C88EF330F9C44A2BC833C`) and copy-installed in both local Mods profiles. Unplayed.
+
+- **OptiTime shader-option login notice (`dev.67`):** Added `OptiTimeShaderNotice` (shown before `LodModNotice` while OptiTime is enabled and `ModConfig/OptiTime.json` reports `ShaderOptimizations` on or unreadable) with a one-click button running `.optitime shaders off` and prompting a client restart, covered by `DeferralChecks`.
+- **Full GL error isolation & state guards (`dev.68`, decision 162, G481–G482):** Added `LodGlDrainStatus` (`Clean`, `Exhausted`, `ContextLost`) + immediate `0x0507` termination in `LodGlErrorIsolation.DrainPending` and `TryEstablishBaseline`; added zero-alloc `LodGlPixelUnpackGuard` (saving/clearing/restoring `PixelUnpackBufferBinding` and `UNPACK_*` including `UnpackSwapBytes`) around 2D/3D texture uploads (`EnsureNoiseLut3d`, `UploadRainFoldNoise`, `UploadSilhouetteFogBatch`, `UploadSeasonAtlas`) plus pack-state save/restore around `SkyWitness` readback; added pre-setup drains across GPU arena `CreatePage`/`Upload`/`TryRead`, depth pyramid storage growth (`NeedsStorageCheck`), `willWork`-gated HZB classification, TAA allocation/resize (`NeedsTaaResourceAllocation`), silhouette fog VAO/draw (post-draw `GL.GetError()` inside `finally` after `TryRestore` and before `incoming.Use()`), precipitation volume / rain-fold noise re-arming, sampler creation, and `ClientSettings.GlErrorChecking`-gated `UploadMesh` calls; split `LodGpuCullPass` single-pass/two-pass warm-up counters and moved opaque cull drains to pure per-submission `ShouldDrainOpaqueSubmission` + `ShouldDrainPass2Cull` (preserving G373 zero steady-state `glGetError()` syncs even on permanent/alternating pyramid failures); added `AbortCull` / `finally` GL-state restoration across cull and draw backends; and pinned the executable `GL.GetError()` file inventory in `GpuRendererChecks`.
+- **Open:** Owner playtest of `0.5.4-dev.68` (`.dlhitch` stationary + streaming, resize/cull spot-checks) and pre-`0.5.4` player-facing docs (`README.md`, log skim) before promoting to `0.5.4` ([TODO](dev/TODO.md), "What Session 156 left open").
+
+[Session 156](dev/sessions/SESSION_156.md) records `0.5.4-dev.67` and `0.5.4-dev.68`.
+
+## Previous checkpoints
 
 **0.5.4-dev.66 (`39b7f6d`, Session 155): fixed NVIDIA `GL_INVALID_OPERATION` sampler-unit crash and isolated pass-entry GL error checks.** Peer-designed and code-reviewed with ChatGPT Sol and Claude Opus (`[APPROVE]` from both). Verified on both `1.22.0` and `1.22.7` (`106,630` fast-check assertions, `0` failures, `0` Release warnings) and `scripts/vanilla-shadow-check.py` (all 25 patched vanilla shader variants + sampler-unit checks + unseeded negative control). Packaged (`dist/dodenslandscapes_0.5.4-dev.66.zip`, `98` entries, `0` `.pdb`s, `1,317,233` bytes, SHA-256 `37C4CE857B9C97AB3EC599A27144A311826753D58F185FB237FC6684B093C408`) and copy-installed in both local Mods profiles. Owner-verified live on NVIDIA RTX 3060 Ti (driver `621.01`, VS `1.22.7`, GL Debug Mode ON, 6-minute run including ~1,550 blocks of flight and `.reload shaders`; *"It seemed to run fine. Everything looked good."*).
 
@@ -23,8 +33,6 @@
 - **Open:** Optional cleanup of brief startup/reload NVIDIA `DebugSeverityMedium DebugTypeUndefinedBehavior` debug notices and deferred decision on object-keyed `Use()` hooks for evicted patched shaders ([TODO](dev/TODO.md), "What Session 155 left open").
 
 [Session 155](dev/sessions/SESSION_155.md) records `0.5.4-dev.66`.
-
-## Previous checkpoints
 
 **0.5.4-dev.61-dev.65 (`47cbb8b` to `9f9573a`, Session 154): steady low-sun 3D tree shadows, organic falling rain curtains, darkened rain/hail clouds without double-darkening rain, sunlit storm cloud tops, and organic rain-correlated storm clouds.** Peer-designed and reviewed with ChatGPT Sol and Claude Opus (`[APPROVE]` across all five builds). Verified on both `1.22.0` and `1.22.7` (`106,502` fast-check assertions, `0` failures, `0` Release warnings) and `scripts/rain-curtain-check.py --volume` (ordered direct, grouped, `VH_CLOUDS_ONLY`, and independently patched vanilla `cloudvolumetric.fsh`). Packaged (`dist/dodenslandscapes_0.5.4-dev.65.zip`, `98` entries, `0` `.pdb`s, `1,313,533` bytes, SHA-256 `EE6382748D0356411FA6D3F9448D7E5A1B845D6EAECE2068E9FD7E62C3B009D7`) and copy-installed in both local Mods profiles. Owner-played `dev.61`–`dev.65` on RX 9070 XT (`dev.65`: *"Looks good."*).
 

@@ -1420,6 +1420,21 @@ live until the exact replacement persistence revision is acknowledged.
     error check is actually armed (`IsWarmingUp`, `WillCheckErrors(builder, withCull, twoPass)` with `withCull: false` on non-culled passes,
     first-build, or resize), with both water passes pre-building exact indirect commands via pure-CPU `PrepareWaterIndirectCommands` inside
     their outer `try/catch` failure handlers before checking `WillCheckErrors` (G480).
+162. **Comprehensive GL error isolation, pixel-store guards, per-submission cull drain gating, and cull rollback** (`0.5.4-dev.68`, [Session 156](sessions/SESSION_156.md)).
+    `LodGlErrorIsolation.DrainPending` and `TryEstablishBaseline` return bounded `LodGlDrainStatus` (`Clean`, `Exhausted`, `ContextLost`)
+    and terminate immediately on `GL_CONTEXT_LOST` (`0x0507`) so no drain loop can spin indefinitely (G481). Zero-alloc
+    `LodGlPixelUnpackGuard` saves, clears, and restores `PixelUnpackBufferBinding` and `UNPACK_*` state (including `UnpackSwapBytes`)
+    around 2D/3D texture uploads (`EnsureNoiseLut3d`, `UploadRainFoldNoise`, `UploadSilhouetteFogBatch`, `UploadSeasonAtlas`), while
+    `LodTerrainRenderer.SkyWitness` guards `PixelPackBufferBinding` and `PACK_*` state around `GL.GetTexImage`. Pre-setup foreign-error
+    drains cover GPU arena `CreatePage`/`Upload`/`TryRead`, depth pyramid storage checks (`NeedsStorageCheck`), `willWork`-gated HZB
+    classification, TAA allocation/resize (`NeedsTaaResourceAllocation`), silhouette fog VAO/draw (with post-draw `GL.GetError()` inside
+    `finally` after `LodGlStateGuard.TryRestore` and before `incoming.Use()`), precipitation volume / rain-fold noise re-arming, sampler
+    creation, and `ClientSettings.GlErrorChecking`-gated engine `UploadMesh()` calls. `LodGpuCullPass` tracks independent single-pass and
+    two-pass warm-up counters and exposes `WillCheckErrors(bool twoPass, LodGpuCullBucket bucket)`; opaque submissions evaluate pure
+    `ShouldDrainOpaqueSubmission` against the actual cull request and `ShouldDrainPass2Cull` inside the post-rebuild Pass-2 callback so
+    permanent or alternating pyramid failures never stall steady frames (G373, G482). `LodGpuDrawBackend` and `LodGpuPackedDrawBackend`
+    restore GL state unconditionally on cull/draw failure via `AbortCull` / `finally`, and `GpuRendererChecks` pins the executable
+    `GL.GetError()` file inventory.
 
 ## Concurrency invariants
 
