@@ -3,8 +3,8 @@
 > Tier 2: current state and verification evidence. Historical measurements and development
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
-**Status date:** `2026-12-12`
-**Mod version:** `0.5.4-dev.68` ([Session 156](dev/sessions/SESSION_156.md), commit `79282a1`; `dev.67` `d2dc9d2`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles, unplayed, not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
+**Status date:** `2026-12-13`
+**Mod version:** `0.5.4-dev.70` ([Session 157](dev/sessions/SESSION_157.md), commit `f037803`; `dev.69` `7afcc7b`; builds on Session 156's `dev.67`-`dev.68`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles. The owner has seen the OptiTime notice on it ("Looks great"); no `.dlhitch` pair has been run on `dev.68`+. Not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
@@ -15,13 +15,25 @@
 
 ## Current result
 
+**0.5.4-dev.69-dev.70 (`7afcc7b`, `f037803`, Session 157): OptiTime notice button fits; Optimum client fork parked.**
+
+- **OptiTime notice button (`dev.69`, `dev.70`):**
+  - The "Turn off OptiTime shaders" label now uses `GuiStyle.SmallishFontSize`, on a button widened from 260 to 280.
+  - The owner saw it at login with OptiTime's shaders on: "Looks great".
+  - Clicking the button has not been reported yet.
+- **Optimum client fork (parked by the owner as a full workload):**
+  - OptiTime's zip and Optimum's own folder scan were ruled out as the cause of the handoff ring, which no longer reproduces (G483).
+  - On `dev.66`, a foreign startup GL error under Optimum switched off water, the readiness mask or indirect drawing. `dev.68`'s hardening has not been run there.
+  - Missing seam-band textures and letters in the cloud precipitation footprint are unexplained.
+  - The open items are in [TODO](dev/TODO.md), "What Session 157 left open".
+
 **0.5.4-dev.67-dev.68 (`d2dc9d2`, `79282a1`, Session 156): OptiTime shader login notice and comprehensive OpenGL error isolation, pixel-store guards, and cull rollback.** `dev.68` was peer-designed and 3-round code-reviewed with ChatGPT Sol and Claude Opus (`[APPROVE]` from both). Verified on both `1.22.0` and `1.22.7` (`106,695` fast-check assertions, `0` failures, `0` Release warnings). Packaged (`dist/dodenslandscapes_0.5.4-dev.68.zip`, `98` entries, `0` `.pdb`s, `1,320,917` bytes, SHA-256 `1CB6B251B92117B3C9A9C929BB7EE85E732430D5344C88EF330F9C44A2BC833C`) and copy-installed in both local Mods profiles. Unplayed.
 
 - **OptiTime shader-option login notice (`dev.67`):** Added `OptiTimeShaderNotice` (shown before `LodModNotice` while OptiTime is enabled and `ModConfig/OptiTime.json` reports `ShaderOptimizations` on or unreadable) with a one-click button running `.optitime shaders off` and prompting a client restart, covered by `DeferralChecks`.
 - **Full GL error isolation & state guards (`dev.68`, decision 162, G481–G482):** Added `LodGlDrainStatus` (`Clean`, `Exhausted`, `ContextLost`) + immediate `0x0507` termination in `LodGlErrorIsolation.DrainPending` and `TryEstablishBaseline`; added zero-alloc `LodGlPixelUnpackGuard` (saving/clearing/restoring `PixelUnpackBufferBinding` and `UNPACK_*` including `UnpackSwapBytes`) around 2D/3D texture uploads (`EnsureNoiseLut3d`, `UploadRainFoldNoise`, `UploadSilhouetteFogBatch`, `UploadSeasonAtlas`) plus pack-state save/restore around `SkyWitness` readback; added pre-setup drains across GPU arena `CreatePage`/`Upload`/`TryRead`, depth pyramid storage growth (`NeedsStorageCheck`), `willWork`-gated HZB classification, TAA allocation/resize (`NeedsTaaResourceAllocation`), silhouette fog VAO/draw (post-draw `GL.GetError()` inside `finally` after `TryRestore` and before `incoming.Use()`), precipitation volume / rain-fold noise re-arming, sampler creation, and `ClientSettings.GlErrorChecking`-gated `UploadMesh` calls; split `LodGpuCullPass` single-pass/two-pass warm-up counters and moved opaque cull drains to pure per-submission `ShouldDrainOpaqueSubmission` + `ShouldDrainPass2Cull` (preserving G373 zero steady-state `glGetError()` syncs even on permanent/alternating pyramid failures); added `AbortCull` / `finally` GL-state restoration across cull and draw backends; and pinned the executable `GL.GetError()` file inventory in `GpuRendererChecks`.
 - **Open:** Owner playtest of `0.5.4-dev.68` (`.dlhitch` stationary + streaming, resize/cull spot-checks) and pre-`0.5.4` player-facing docs (`README.md`, log skim) before promoting to `0.5.4` ([TODO](dev/TODO.md), "What Session 156 left open").
 
-[Session 156](dev/sessions/SESSION_156.md) records `0.5.4-dev.67` and `0.5.4-dev.68`.
+[Session 157](dev/sessions/SESSION_157.md) records `0.5.4-dev.69` and `0.5.4-dev.70`; [Session 156](dev/sessions/SESSION_156.md) records `0.5.4-dev.67` and `0.5.4-dev.68`.
 
 ## Previous checkpoints
 

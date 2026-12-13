@@ -8009,5 +8009,36 @@ today in either direction (`day == held.Day` is the only skip).
 
 **Found:** 2026-12-12, Session 156 (caught during Sol & Opus Round 1–2 code review of `dev.68`; pinned by `GpuRendererChecks` behavioural fixtures).
 
+### G483 - Under the Optimum client, a mod's zip in the Mods folder or a startup GL error can change the picture, and get the credit for it
 
+**Symptom:** A visual problem at the vanilla handoff (an empty ring) seemed to depend on whether OptiTime's zip was in the Mods folder, even though OptiTime was disabled in the game's mod list.
 
+**Cause:** Optimum's launcher scans the Mods folder files and ignores `disabledMods`. It turns features off for any mod whose zip is there (`%APPDATA%\VintagestoryData\.optimum\shader-compatibility.json`), and almost every feature it disables trips on any single mod whose DLL contains "harmony".
+
+Separately, a foreign startup GL error can switch off our readiness mask ("chunk readiness mask disabled; the measured handoff radius remains") or a required pass for the whole session. That changes what is drawn at the handoff.
+
+In the run that seemed to prove the zip mattered, the mask had been switched off. Paired runs with the mask working showed no ring with or without the zip.
+
+**Safer action:** Before crediting a mod for a visual change:
+- read `disabledMods` in `clientsettings.json`;
+- read Optimum's `shader-compatibility.json`;
+- check the client log for "readiness mask disabled" and "REQUIRED ... FAILED".
+
+Then compare paired launches that differ only in that one mod, with GL debug off.
+
+**Found:** 2026-12-12, Session 157 (runs A and B on `dev.66`).
+
+### G484 - A version bump in a checkout shared with another AI session can reuse a built version
+
+**Symptom:** `scripts/package.sh` overwrote `dist/dodenslandscapes_0.5.4-dev.68.zip` with different source.
+
+**Cause:** Another session had already built and committed `dev.68`. The `sed` bump from `dev.67` matched nothing and failed silently, so the package step reused the existing version.
+
+**Safer action:**
+- Read `git log -1` and the version in `modinfo.json` before bumping.
+- Confirm the bump changed both `modinfo.json` and the project file.
+- Never overwrite an existing `dist` zip.
+
+Installs stay copy-only (`cp -n`), which kept the owner's installed `dev.68` intact; the `dist` copy was restored byte for byte from it.
+
+**Found:** 2026-12-13, Session 157.

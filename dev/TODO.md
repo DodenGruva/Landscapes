@@ -4,6 +4,8 @@
 
 ## Start here
 
+Read [Session 157](sessions/SESSION_157.md) for **0.5.4-dev.69-dev.70** (`7afcc7b`, `f037803`; fast checks `106,695` assertions, `0` failures on `1.22.0` and `1.22.7`; copy-installed in both local Mods profiles; notice display owner-seen, "Looks great"; not pushed): resizes the OptiTime notice's fix-button label to fit, and records the parked Optimum client fork investigation (G483-G484). Open items under **"What Session 157 left open"** below.
+
 Read [Session 156](sessions/SESSION_156.md) for **0.5.4-dev.67-dev.68** (`d2dc9d2`, `79282a1`; fast checks `106,695` assertions, `0` failures, `0` Release warnings on `1.22.0` and `1.22.7`; copy-installed in both local Mods profiles; unplayed, not pushed): adds a login notice (`OptiTimeShaderNotice`, `dev.67`) when OptiTime's `ShaderOptimizations` is enabled with a one-click `.optitime shaders off` button, and closes every remaining foreign OpenGL error, `GL_CONTEXT_LOST` (`0x0507`), pixel-store state leak (`LodGlPixelUnpackGuard`, `SkyWitness` pack guard), and cull/draw GL-state rollback hole across GPU arenas, compute culling (per-submission `ShouldDrainOpaqueSubmission` + `ShouldDrainPass2Cull`), depth pyramid, HZB classifier, TAA resize, silhouette fog, precipitation volume / rain-fold noise, samplers, and `ClientSettings.GlErrorChecking`-gated `UploadMesh` calls without reintroducing steady-state `glGetError()` stalls (decision 162, G481–G482; unanimous `[APPROVE]` from Sol and Opus across 3 review rounds). Open items under **"What Session 156 left open"** below.
 
 Read [Session 155](sessions/SESSION_155.md) for **0.5.4-dev.66** (`39b7f6d`; fast checks `106,630` assertions, `0` failures on `1.22.0` and `1.22.7`, `scripts/vanilla-shadow-check.py` passing all 25 patched vanilla shader variants + unseeded negative control; copy-installed in both local Mods profiles; owner-verified on NVIDIA RTX 3060 Ti driver `621.01`, VS `1.22.7`, GL Debug Mode ON, including `.reload shaders`: `0` `GL_INVALID_OPERATION` down from `11,901`, `0` errors/fallbacks, **115–134 FPS** at 8,192-block reach, *"It seemed to run fine. Everything looked good."*, not pushed): fixes the NVIDIA `GL_INVALID_OPERATION (program texture usage)` crash introduced in `dev.57` via link-time sampler unit seeding (`10..15`) for every patched vanilla shader and unconditional unit-28 assignment for `vhNoiseLut3d`, plus gated outer-pass GL error isolation (`LodGlErrorIsolation.DrainPending`, `IsWarmingUp`, `WillCheckErrors(..., withCull, twoPass)`, pure-CPU water command pre-building inside outer `try/catch` handlers; zero steady-state `glGetError()` syncs; decision 161, G479–G480). Open items under **"What Session 155 left open"** below.
@@ -128,6 +130,15 @@ login, and made Generate's Settings button unpause the game; it carries Session 
 fast tier passes (27,056 assertions at 0.5.2-dev.52). Session 118 built the ModDB page (private tooling in `notes/moddb/`, G297). The stutter while exploring
 is solved for him by the all-cores garbage collector, an opt-in switch on General (0.4.134, settled
 decision 54), and the game's chunk thread rests when it has nothing to do (0.4.132, settled decision 53).
+
+### What Session 157 left open (`0.5.4-dev.70`)
+
+- **OptiTime notice button not yet clicked in play:** confirm that **Turn off OptiTime shaders** runs `.optitime shaders off`, OptiTime confirms it, and the notice stays away after a client restart.
+- **Optimum client fork compatibility (parked by the owner, 2026-12-12; reopen only on his go-ahead):** the private brief beside the repo (`..\optimum-ring-brief.md`) holds the evidence and sources. In priority order:
+  1. A foreign startup GL InvalidOperation switched off required paths for the session on `dev.66` (water, the readiness mask, indirect drawing). Retest on `dev.68` or later under Optimum with GL debug off.
+  2. Missing seam-band textures.
+  3. The cut-off cloud precipitation footprint and the letters inside it. The suspected cause, unproven, is a wrong texture read, possibly from GL state left by Optimum's Skia GPU GUI backend.
+  4. The empty handoff ring, which no longer reproduces (G483).
 
 ### What Session 156 left open (`0.5.4-dev.68`)
 
