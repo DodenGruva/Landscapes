@@ -131,6 +131,29 @@ fast tier passes (27,056 assertions at 0.5.2-dev.52). Session 118 built the ModD
 is solved for him by the all-cores garbage collector, an opt-in switch on General (0.4.134, settled
 decision 54), and the game's chunk thread rests when it has nothing to do (0.4.132, settled decision 53).
 
+### Next development cycle: CPU cost that occlusion does not reach (NVIDIA cave captures, 2026-12-13)
+
+Two RTX 3060 Ti frame captures in `TEST Logs/` from a cave: `frames-20261213-204402-3580270Z.json` facing a
+wall (166 FPS, 6.02 ms) and `frames-20261213-204421-0229871Z.json` looking straight up (259 FPS, 3.86 ms).
+The owner's call: the existing culling works, so press on; optimise this in the next cycle.
+
+- **Culling works as on AMD.** Behind the wall the two-pass HZB leaves `vh:opaque pass1 color` 0.122 ms and
+  `pass2 color` 0.026 ms on the GPU; Farseer's GPU span is 0.024 ms. Looking up, the frustum removes our CPU walk.
+- **What is left is CPU cost that only frustum culling reduces.** Facing a wall the whole horizon is still in the
+  frustum. Wall minus up: 2.17 ms of CPU in all, about 1.8 ms of it ours (our phases 3.45 vs 1.62 ms):
+  `vh:lod farseer` +0.50 (one `RenderMesh` and six uniform sets per tile, `DrawSilhouettes` in
+  `LodTerrainRenderer.Silhouette.cs`), `vh:lod opaque:collect` +0.29, `vh:prepare:walk` +0.24,
+  `vh:lod opaque:pass1` +0.16, `vh:lod opaque:pass2` +0.10, `vh:lod opaque:encode` +0.07, water `other` phases +0.22.
+- **Candidates:** batch Farseer tiles (per-tile values in a buffer, one multi-draw) so the cost is cut in every view;
+  skip or coarsen Farseer and the far walk when the previous frame's depth pyramid shows the horizon hidden, without a
+  synchronous read-back (settled decision 81, G341-G342: no read-back in default play).
+- **Unproven reading:** the `vh:prepare` GPU span is 1.93 ms facing the wall (p50 1.59, p90 3.54) and 0.26 looking up,
+  while its CPU parts total about 0.68 ms and AMD captures show it near 0. It is probably GPU idle time inside the
+  span (the capture notes say spans can contain submission gaps), not real work; GPU work outside it matches the
+  looking-up capture. Confirm before acting on it.
+- **No matched AMD capture exists.** A wall capture at the same cave spot on the 9070 XT would separate the
+  machine's CPU speed from our cost.
+
 ### What Session 157 left open (`0.5.4-dev.70`)
 
 - **OptiTime notice button not yet clicked in play:** confirm that **Turn off OptiTime shaders** runs `.optitime shaders off`, OptiTime confirms it, and the notice stays away after a client restart.
