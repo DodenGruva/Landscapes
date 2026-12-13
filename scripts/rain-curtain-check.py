@@ -2168,24 +2168,29 @@ def rain_lift_states(scene):
     weather = band(5, 8, 0.05, rain) | band(8, 11, 1., rain) | band(12, 15, 0.86, rain)
     weather |= band(16, 19, 0.75, hail) | band(20, 23, 0.95, snow)
     moved = {(x + 1, z + 1): cell for (x, z), cell in weather.items()} | band(8, 11, 0.65, snow)
+    # Vanilla rainOverlayPattern darkens both raining tiles and pre-rain rain-cloud fronts (~0.55).
+    overlay_cells = set(weather) | set(band(2, 5, 0., 0))
+    moved_overlay = set(moved) | set(band(2, 5, 0., 0))
     size = scene.size
-    vanilla = [29800 + (17 * x + 23 * z) % 2800 for z in range(size) for x in range(size)]
-    reference, visible = vanilla[:], vanilla[:]
-    for label, dial, ticks, cells in (
-        ('off', 0., 1, weather),
-        ('one-tick-up', 1., 1, weather),
-        ('easing-up', 1., 120, weather),
-        ('half-settled', 0.5, 1024, weather),
-        ('full-settled', 1., 1024, weather),
-        ('one-tick-above-cap', 1.25, 1, weather),
-        ('max-settled', 1.25, 1024, weather),
-        ('moving-mixed-front', 1.25, 20, moved),
-        ('easing-down', 0., 150, moved),
-        ('dry-easing', 0., 25, {}),
-        ('dry-recovered', 0., 1024, {}),
+    sunlit = [29800 + (17 * x + 23 * z) % 2800 for z in range(size) for x in range(size)]
+    reference, visible = sunlit[:], sunlit[:]
+    for label, dial, ticks, cells, overlay in (
+        ('off', 0., 1024, weather, overlay_cells),
+        ('one-tick-up', 1., 1, weather, overlay_cells),
+        ('easing-up', 1., 120, weather, overlay_cells),
+        ('half-settled', 0.5, 1024, weather, overlay_cells),
+        ('full-settled', 1., 1024, weather, overlay_cells),
+        ('one-tick-above-cap', 1.25, 1, weather, overlay_cells),
+        ('max-settled', 1.25, 1024, weather, overlay_cells),
+        ('moving-mixed-front', 1.25, 20, moved, moved_overlay),
+        ('easing-down', 0., 150, moved, moved_overlay),
+        ('dry-easing', 0., 25, {}, set()),
+        ('dry-recovered', 0., 1024, {}, set()),
     ):
-        for i, brightness in enumerate(vanilla):
-            amount, kind = cells.get((i % size, i // size), (0., 0))
+        for i, top_brightness in enumerate(sunlit):
+            coord = (i % size, i // size)
+            brightness = int(top_brightness * 0.55) if coord in overlay else top_brightness
+            amount, kind = cells.get(coord, (0., 0))
             intensity = min(1., max(0., (amount - 0.02) / 0.98))
             ref_darkening = min(1., dial) * 0.18 * intensity
             visible_darkening = dial * (0.75 * intensity ** 0.72 if kind in (rain, hail) else 0.18 * intensity)
@@ -2194,8 +2199,8 @@ def rain_lift_states(scene):
             visible_target = int(brightness * (1. - visible_darkening))
             reference[i] += max(-limit, min(limit, ref_target - reference[i]))
             visible[i] += max(-limit, min(limit, visible_target - visible[i]))
-        assert all(a >= b for a, b in zip(reference, visible)), label
-        yield label, cells, reference, visible
+        assert all(top >= a >= b for top, a, b in zip(sunlit, reference, visible)), label
+        yield label, cells, sunlit, reference, visible
 
 
 def rain_lift_checks(gl, program, dev64, game_assets, ordered):
@@ -2217,7 +2222,7 @@ def rain_lift_checks(gl, program, dev64, game_assets, ordered):
         'ordered-lightning': (0.35, (0.6, 0.3, 0.1, 0.7), (0.1, 0.23, 0.32, 1.), 0.22, None),
     }
 
-    def cloudmap(shader, light, reference, visible, *, ready, tile_lightning=False):
+    def cloudmap(shader, light, reference, visible, sunlit=None, *, ready, tile_lightning=False):
         daylight, glow, fog, fog_min, point_light = light
         gl.fn('UseProgram', None, C.c_uint)(shader)
         for name, value in {
@@ -2233,55 +2238,69 @@ def rain_lift_checks(gl, program, dev64, game_assets, ordered):
         gl.uniform(shader, 'pointLightQuantity', int(point_light is not None), integer=True)
         gl.uniform(shader, 'vhRainLiftReady', int(ready), integer=True)
         gl.uniform(shader, 'vhFlashCount', int(tile_lightning), integer=True)
+        top_values = sunlit if sunlit is not None else reference
         data1 = [component for b in reference for component in (0, 23000, 28000, b)]
-        data2 = [component for a, b in zip(reference, visible) for component in (0, a - b, 0, 0)]
+        data2 = [component for a, b, top in zip(reference, visible, top_values)
+                 for component in (0, a - b, max(0, top - a), 0)]
         return gl.render_target(shader, size, size, [
             ('mapData1', size, size, data1, None, 0x805B, 0x1402),
             ('mapData2', size, size, data2, None, 0x805B, 0x1402),
             ('glow', 1, 1, glow),
         ], outputs=2)[2]
 
-    def check_packing(baseline, shaded):
-        ref_cells, ref_rgb = baseline
+    def check_packing(sunlit_baseline, ref_baseline, shaded):
+        _, top_rgb = sunlit_baseline
+        ref_cells, ref_rgb = ref_baseline
         cells, rgb = shaded
-        tolerance, worst = 0., 0.
+        top_tolerance, top_worst, rain_tolerance, rain_worst = 0., 0., 0., 0.
         for i in range(0, len(cells), 4):
             assert (cells[i], cells[i + 2], cells[i + 3]) == (ref_cells[i], ref_cells[i + 2], ref_cells[i + 3])
             packed = cells[i + 1]
-            expected = tuple(a - b for a, b in zip(ref_rgb[i:i + 3], rgb[i:i + 3]))
+            expected_top = tuple(a - b for a, b in zip(top_rgb[i:i + 3], rgb[i:i + 3]))
+            expected_rain = tuple(a - b for a, b in zip(ref_rgb[i:i + 3], rgb[i:i + 3]))
             if packed == 0.:
-                assert max(map(abs, expected)) < 2e-6, expected
+                assert max(map(abs, expected_top)) < 2e-6 and max(map(abs, expected_rain)) < 2e-6, (
+                    expected_top, expected_rain)
                 continue
             bits = struct.unpack('<I', struct.pack('<f', packed))[0]
             assert 0x00800000 <= bits < 0x7f800000, bits
             word = bits - 0x00800000
-            assert 0 < word < (1 << 30) and word & 0x00ffffff, word
-            step = math.ldexp(1., (word >> 24) - 32) / 255.
-            decoded = tuple(((word >> shift) & 255) * step for shift in (0, 8, 16))
-            error = max(abs(a - b) for a, b in zip(decoded, expected))
-            assert error <= step * 0.5 + 2e-6, (expected, decoded, step)
-            tolerance = max(tolerance, step * 0.5)
-            worst = max(error, worst)
-        return tolerance, worst
+            assert 0 < word < 0x7e000000 and (word & 0x001fffff), word
+            step = math.ldexp(1., ((word >> 21) & 15) - 12) / 127.
+            decoded_top = tuple(((word >> shift) & 127) * step for shift in (0, 7, 14))
+            rain_frac = (word >> 25) / 62.
+            decoded_rain = tuple(value * rain_frac for value in decoded_top)
+            err_top = max(abs(a - b) for a, b in zip(decoded_top, expected_top))
+            assert err_top <= step * 0.5 + 1e-5, (expected_top, decoded_top, step)
+            rain_bound = step * 0.5 + max(expected_top) / 124. + 1e-5
+            err_rain = max(abs(a - b) for a, b in zip(decoded_rain, expected_rain))
+            assert err_rain <= rain_bound, (expected_rain, decoded_rain, rain_bound)
+            top_tolerance = max(top_tolerance, step * 0.5)
+            top_worst = max(top_worst, err_top)
+            rain_tolerance = max(rain_tolerance, rain_bound)
+            rain_worst = max(rain_worst, err_rain)
+        return top_tolerance, top_worst, rain_tolerance, rain_worst
 
     summary, ambient = {}, {}
     for name, light in fixtures.items():
         ordered_flash = flash if name == 'ordered-lightning' else None
         fallback = name == 'fallback-lightning'
-        rgb_error, tile_error, max_visible_drop, packing_tolerance = 0., 0., 0., 0.
+        rgb_error, tile_error, rain_tile_error, max_visible_drop = 0., 0., 0., 0.
+        packing_tolerance, rain_packing_tolerance = 0., 0.
         original_extinction = None
         full_reference = None
         full_drop = 0.
         compared = 0
-        for label, weather, reference, visible in rain_lift_states(scene):
+        for label, weather, sunlit, reference, visible in rain_lift_states(scene):
             scene.weather = weather
-            baseline = cloudmap(patched, light, reference, visible, ready=False, tile_lightning=fallback)
-            shaded = cloudmap(patched, light, reference, visible, ready=True, tile_lightning=fallback)
-            tolerance, error = check_packing(baseline, shaded)
+            sunlit_baseline = cloudmap(patched, light, sunlit, sunlit, sunlit, ready=False, tile_lightning=fallback)
+            baseline = cloudmap(patched, light, reference, visible, sunlit, ready=False, tile_lightning=fallback)
+            shaded = cloudmap(patched, light, reference, visible, sunlit, ready=True, tile_lightning=fallback)
+            top_tol, top_err, rain_tol, rain_err = check_packing(sunlit_baseline, baseline, shaded)
             rendered = scene.render(gl, program, cloud_maps=shaded, flash=ordered_flash, **pose)[2]
-            legacy = scene.render(gl, dev64, cloud_maps=shaded, flash=ordered_flash, **pose)[2]
-            assert rendered == legacy, (name, label, 'dev.64 precipitation RGB or extinction changed')
             expected = scene.render(gl, program, cloud_maps=baseline, flash=ordered_flash, **pose)[2]
+            legacy_expected = scene.render(gl, dev64, cloud_maps=baseline, flash=ordered_flash, **pose)[2]
+            assert expected == legacy_expected, (name, label, 'reference precipitation differs from dev.64')
             extinction = rendered[3::4]
             assert extinction == expected[3::4], (name, label, 'extinction')
             assert (max(extinction) > 0.) == bool(weather), (name, label, 'empty fixture')
@@ -2290,9 +2309,12 @@ def rain_lift_checks(gl, program, dev64, game_assets, ordered):
             if compared < 7:
                 assert extinction == original_extinction, (name, label, 'dial changed extinction')
             error_rgb = max(abs(a - b) for a, b in zip(rendered, expected))
-            assert error_rgb <= tolerance + 4e-6, (name, label, 'precipitation RGB', error_rgb, tolerance)
-            if name == 'black-night' or label in ('off', 'dry-recovered'):
+            assert error_rgb <= rain_tol + 4e-6, (name, label, 'precipitation RGB', error_rgb, rain_tol)
+            if name == 'black-night' or label == 'dry-recovered':
                 assert not any(shaded[0][1::4]) and rendered == expected, (name, label, 'nonzero lift')
+            if label == 'off' and name != 'black-night':
+                # Vanilla rain-overlay tiles carry top lift with zero rain fraction, leaving rain exact.
+                assert any(shaded[0][1::4]) and rendered == expected, (name, label, 'off-dial top lift or rain drift')
             if name == 'black-night':
                 assert all(value == 0. for i, value in enumerate(rendered) if i % 4 != 3), label
             drop = max(a - b for a, b in zip(baseline[1], shaded[1]))
@@ -2302,14 +2324,27 @@ def rain_lift_checks(gl, program, dev64, game_assets, ordered):
                 full_reference, full_drop = baseline, drop
             if label == 'max-settled':
                 assert baseline == full_reference, (name, 'the reference changed above 100%')
-                brightest_delta = max(range(0, len(shaded[1]), 4), key=lambda i: baseline[1][i] - shaded[1][i])
-                ambient[name] = shaded[0][brightest_delta + 1], shaded[1][brightest_delta:brightest_delta + 3]
+                brightest_delta = max(range(0, len(shaded[1]), 4), key=lambda i: sunlit_baseline[1][i] - shaded[1][i])
+                overlay_idx = 4 * (3 * size + 14)
+                ambient[name] = (
+                    shaded[0][brightest_delta + 1],
+                    shaded[1][brightest_delta:brightest_delta + 3],
+                    sunlit_baseline[1][brightest_delta:brightest_delta + 3],
+                    shaded[0][overlay_idx + 1],
+                    shaded[1][overlay_idx:overlay_idx + 3],
+                    sunlit_baseline[1][overlay_idx:overlay_idx + 3],
+                )
                 for variant in ('direct', 'volume'):
                     current, legacy = ordered[variant]
                     output = scene.render(gl, current, cloud_maps=shaded, flash=ordered_flash, outputs=6, **pose)[2]
-                    reference_output = scene.render(gl, legacy, cloud_maps=shaded, flash=ordered_flash, outputs=6, **pose)[2]
-                    assert output == reference_output, (name, variant, 'dev.64 precipitation changed in OIT')
-                vanilla = cloudmap(stock, light, reference, visible, ready=False)
+                    ref_output = scene.render(gl, current, cloud_maps=baseline, flash=ordered_flash, outputs=6, **pose)[2]
+                    legacy_output = scene.render(gl, legacy, cloud_maps=baseline, flash=ordered_flash, outputs=6, **pose)[2]
+                    assert ref_output == legacy_output, (name, variant, 'reference OIT differs from dev.64')
+                    assert output[:3] == ref_output[:3] and [p[3] for p in output[3:]] == [p[3] for p in ref_output[3:]], (
+                        name, variant, 'OIT alpha or revealage changed')
+                    oit_rgb_err = max(abs(a - b) for p, q in zip(output[3:], ref_output[3:]) for a, b in zip(p[:3], q[:3]))
+                    assert oit_rgb_err <= rain_tol + 4e-6, (name, variant, 'OIT precipitation RGB', oit_rgb_err, rain_tol)
+                vanilla = cloudmap(stock, light, reference, visible, sunlit, ready=False)
                 if fallback:
                     unlit = scene.render(gl, program, cloud_maps=vanilla, **pose)[2]
                     assert max(a - b for a, b in zip(expected, unlit)) > 0.02, name
@@ -2327,13 +2362,17 @@ def rain_lift_checks(gl, program, dev64, game_assets, ordered):
                     assert max(b - a for a, b in zip(uncorrected, expected)) > 0.02, 'missing RGB lift went undetected'
             compared += 1
             rgb_error = max(rgb_error, error_rgb)
-            tile_error = max(tile_error, error)
-            packing_tolerance = max(packing_tolerance, tolerance)
+            tile_error = max(tile_error, top_err)
+            rain_tile_error = max(rain_tile_error, rain_err)
+            packing_tolerance = max(packing_tolerance, top_tol)
+            rain_packing_tolerance = max(rain_packing_tolerance, rain_tol)
             max_visible_drop = max(max_visible_drop, drop)
         assert max_visible_drop > 0.03 or name == 'black-night', (name, max_visible_drop)
-        summary[name] = dict(states=compared, exact_extinction=True, exact_dev64_precipitation=True,
+        summary[name] = dict(states=compared, exact_extinction=True, exact_dev64_reference=True,
                              max_precipitation_rgb_error=rgb_error,
-                             max_tile_rgb_error=tile_error, max_packing_tolerance=packing_tolerance,
+                             max_tile_top_rgb_error=tile_error, max_tile_rain_rgb_error=rain_tile_error,
+                             max_top_packing_tolerance=packing_tolerance,
+                             max_rain_packing_tolerance=rain_packing_tolerance,
                              max_visible_cloud_rgb_drop=max_visible_drop)
     return summary, ambient
 
@@ -2375,10 +2414,10 @@ void main() {{
     scene = VolumeScene()
     size = scene.size
     cell = (14, 3)
-    # Shared exponent -1, with three distinct channels.
-    word = (31 << 24) | (64 << 16) | (128 << 8) | 255
+    # Shared exponent -1, three distinct 7-bit channels, and a nonzero rain fraction.
+    word = (23 << 25) | (11 << 21) | (32 << 14) | (64 << 7) | 127
     encoded = struct.unpack('<f', struct.pack('<I', word + 0x00800000))[0]
-    lift = (0.5, 64. / 255., 32. / 255.)
+    lift = (0.5, 32. / 127., 16. / 127.)
     base_rgb = (0.125, 0.20, 0.28)
 
     def maps(base, height, density, payload=encoded, rgb=base_rgb):
@@ -2475,22 +2514,31 @@ void main() {{
         if height == 25.:
             assert any(a[0] > b[0] for a, b in zip(patch_on[3:], stock[3:])), 'native full shader restored no light'
 
-    # Feed a real packed tile from the producing pass into each consumer under daylight,
-    # colored fog, night, and cloudmap lightning. Shade once at the fully lit side height.
+    # Feed real packed storm and non-raining rain-overlay tiles from the producing pass into each
+    # consumer under daylight, colored fog, night, and cloudmap lightning. At the sunlit top, both
+    # must reach the undarkened sunlit cloud RGB within packing tolerance.
     camera = (25., 510., 20.)
     report['producer_lighting'] = []
-    for name, (payload, rgb) in ambient.items():
-        word = struct.unpack('<I', struct.pack('<f', payload))[0] - 0x00800000
-        step = math.ldexp(1., (word >> 24) - 32) / 255. if payload else 0.
-        rgb_lift = tuple(((word >> shift) & 255) * step for shift in (0, 8, 16))
-        assert any(rgb_lift) == (name != 'black-night'), name
-        zero, source = maps(base, 350., 1.2, 0., rgb), maps(base, 350., 1.2, payload, rgb)
-        for variant, (shader, _) in ordered.items():
-            check(ordered_render(shader, zero, camera, 0.), ordered_render(shader, source, camera, 0.),
-                  1., (variant, name), rgb_lift)
-        ray = (0., 0., 1.)
-        check(native_render(native[1], zero, camera, ray, True), native_render(native[1], source, camera, ray, True),
-              1., ('native', name), rgb_lift)
+    for name, (payload, rgb, sunlit_rgb, overlay_payload, overlay_rgb, overlay_sunlit) in ambient.items():
+        for kind, packed_val, base_val, expected_sunlit in (
+            ('storm', payload, rgb, sunlit_rgb),
+            ('overlay', overlay_payload, overlay_rgb, overlay_sunlit),
+        ):
+            word = struct.unpack('<I', struct.pack('<f', packed_val))[0] - 0x00800000 if packed_val else 0
+            step = math.ldexp(1., ((word >> 21) & 15) - 12) / 127. if packed_val else 0.
+            rgb_lift = tuple(((word >> shift) & 127) * step for shift in (0, 7, 14))
+            assert any(rgb_lift) == (name != 'black-night'), (name, kind)
+            if kind == 'overlay':
+                assert (word >> 25) == 0, (name, 'non-raining overlay tile must carry zero rain fraction')
+            assert max(abs((b + l) - s) for b, l, s in zip(base_val, rgb_lift, expected_sunlit)) <= step * 0.5 + 2e-5, (
+                name, kind, base_val, rgb_lift, expected_sunlit)
+            zero, source = maps(base, 350., 1.2, 0., base_val), maps(base, 350., 1.2, packed_val, base_val)
+            for variant, (shader, _) in ordered.items():
+                check(ordered_render(shader, zero, camera, 0.), ordered_render(shader, source, camera, 0.),
+                      1., (variant, name, kind), rgb_lift)
+            ray = (0., 0., 1.)
+            check(native_render(native[1], zero, camera, ray, True), native_render(native[1], source, camera, ray, True),
+                  1., ('native', name, kind), rgb_lift)
         report['producer_lighting'].append(name)
 
     # Lightning is added to either height without changing the restoration or extinction.

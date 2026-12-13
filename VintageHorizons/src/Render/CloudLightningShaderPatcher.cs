@@ -290,10 +290,12 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
     const string VolumetricDeclarations = """
         uniform int vhRainLiftPublished;
 
-        vec3 unpackRainLift(float encoded) {
+        vec4 vhUnpackRainLift(float encoded) {
             uint payload = floatBitsToUint(encoded) - 0x00800000u;
-            vec3 mantissa = vec3(uvec3(payload, payload >> 8u, payload >> 16u) & 255u);
-            return mantissa * (exp2(float(payload >> 24u) - 32.0) / 255.0);
+            vec3 mantissa = vec3(uvec3(payload, payload >> 7u, payload >> 14u) & 127u);
+            float scale = exp2(float((payload >> 21u) & 15u) - 12.0) / 127.0;
+            float rainFrac = float(payload >> 25u) * (1.0 / 62.0);
+            return vec4(mantissa * scale, rainFrac);
         }
 
         float vhCloudOpticalMean(float tau) {
@@ -324,7 +326,7 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
                             }
                             float w = smoothstep(25.0, 300.0, height);
                             float topLight = smoothstep(0.40 - 0.05 * w, 0.60 + 0.15 * w, h);
-                            col.rgb += topLight * unpackRainLift(map.g);
+                            col.rgb += topLight * vhUnpackRainLift(map.g).rgb;
                         }
         """;
 
@@ -387,16 +389,17 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
     internal const string RainLiftDeclarations = """
         uniform int vhRainLiftReady;
 
-        float vhPackRainLift(vec3 rgb) {
+        float vhPackRainLift(vec3 rgb, float rainFrac) {
             float peak = max(rgb.r, max(rgb.g, rgb.b));
             if (!(peak > 0.0)) return 0.0;
-            int exponent = int(clamp(ceil(log2(peak)), -32.0, 31.0));
+            int exponent = int(clamp(ceil(log2(peak)), -12.0, 3.0));
             float scale = exp2(float(exponent));
-            uvec3 mantissa = uvec3(roundEven(clamp(rgb / scale, 0.0, 1.0) * 255.0));
-            uint payload = mantissa.r | (mantissa.g << 8u) | (mantissa.b << 16u);
-            if (payload == 0u) return 0.0;
-            // The bias keeps the 30-bit payload in the finite, normal float range.
-            payload |= uint(exponent + 32) << 24u;
+            uvec3 mantissa = uvec3(roundEven(clamp(rgb / scale, 0.0, 1.0) * 127.0));
+            uint rgbBits = mantissa.r | (mantissa.g << 7u) | (mantissa.b << 14u);
+            if (rgbBits == 0u) return 0.0;
+            uint rainBits = uint(roundEven(clamp(rainFrac, 0.0, 1.0) * 62.0));
+            uint payload = rgbBits | (uint(exponent + 12) << 21u) | (rainBits << 25u);
+            // The bias keeps the payload in the finite, normal, positive float range.
             return uintBitsToFloat(payload + 0x00800000u);
         }
 
@@ -405,14 +408,17 @@ internal sealed class CloudLightningShaderPatcher : IDisposable
     internal const string ReadVisibleBrightness = """
 
             float vhDeltaB = vhRainLiftReady != 0 ? clamp(data2.g, 0.0, cloudBrightness) : 0.0;
+            float vhTopExtraB = vhRainLiftReady != 0 ? clamp(data2.b, 0.0, 1.0 - cloudBrightness) : 0.0;
             float vhVisibleB = max(0.0, cloudBrightness - vhDeltaB);
+            float vhTopDeltaB = vhDeltaB + vhTopExtraB;
         """;
     internal const string CapturePreFog = "\n    vec3 vhPreFog = colour.rgb;";
     internal const string PackRainLift = """
-        vec3 vhDeltaRGB = vhDeltaB > 0.0
-                ? vhPreFog * (1.0 - fogAmountf) * (0.7 * vhDeltaB) / (0.1 + 0.7 * vhVisibleB)
+        vec3 vhDeltaRGB = vhTopDeltaB > 0.0
+                ? vhPreFog * (1.0 - fogAmountf) * (0.7 * vhTopDeltaB) / (0.1 + 0.7 * vhVisibleB)
                 : vec3(0.0);
-            tile.g = vhPackRainLift(vhDeltaRGB);
+            float vhRainFrac = vhTopDeltaB > 0.0 ? clamp(vhDeltaB / vhTopDeltaB, 0.0, 1.0) : 0.0;
+            tile.g = vhPackRainLift(vhDeltaRGB, vhRainFrac);
         """;
 
     internal static bool TryPatch(string source, out string patched, out string reason, bool includeRainLift = true) =>

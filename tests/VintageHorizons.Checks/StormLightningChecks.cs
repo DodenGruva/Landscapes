@@ -679,8 +679,8 @@ public static class StormLightningChecks
                 StringComparison.Ordinal) && patched.Contains("(0.1 + vhVisibleB * 0.7)", StringComparison.Ordinal),
             "cloud colour uses visible brightness and reads the spare input channel after the readiness gate");
         c.True(patched.Contains(CloudLightningShaderPatcher.PreFogAnchor + CloudLightningShaderPatcher.CapturePreFog,
-                StringComparison.Ordinal) && Count(patched, "tile.g = vhPackRainLift(vhDeltaRGB);") == 1,
-            "the map packs the pre-fog ambient delta exactly once");
+                StringComparison.Ordinal) && Count(patched, "tile.g = vhPackRainLift(vhDeltaRGB, vhRainFrac);") == 1,
+            "the map packs the pre-fog ambient delta and rain fraction exactly once");
         string missingGreen = game.Replace(CloudLightningShaderPatcher.TileGreenAnchor, "tile.g = 0.;");
         c.True(CloudLightningShaderPatcher.TryPatch(missingGreen, out string fallback, out _),
             "a missing rain-lift anchor still allows lightning");
@@ -704,7 +704,7 @@ public static class StormLightningChecks
         c.True(CloudLightningShaderPatcher.TryPatchVolumetric(vanilla, out string patched, out string reason),
             "the installed game's volumetric shader takes the top light correction " + reason);
         const string gate = "vhRainLiftPublished != 0 && map.g > 0.0";
-        int apply = patched.IndexOf("col.rgb += topLight * unpackRainLift(map.g);", StringComparison.Ordinal);
+        int apply = patched.IndexOf("col.rgb += topLight * vhUnpackRainLift(map.g).rgb;", StringComparison.Ordinal);
         int blend = patched.IndexOf(CloudLightningShaderPatcher.VolumetricBlend, StringComparison.Ordinal);
         c.True(patched.All(ch => ch <= 127) && Count(patched, "uniform int vhRainLiftPublished;") == 1
             && apply > patched.IndexOf(gate, StringComparison.Ordinal) && apply < blend,
@@ -744,25 +744,28 @@ public static class StormLightningChecks
 
     static void PackRainLift(Check c)
     {
-        // Check the shared exponent, reserved zero and float carrier across its range.
+        // Check the shared exponent, rain fraction, reserved zero and float carrier across its range.
         // The OpenGL harness checks the actual GLSL producer and consumer together.
-        foreach (int e in Enumerable.Range(-32, 64))
+        foreach (int e in Enumerable.Range(-12, 16))
+        foreach (uint rainBits in new uint[] { 0, 1, 23, 31, 61, 62 })
         {
             float scale = MathF.Pow(2, e);
-            uint r = 255, g = 137, b = 1;
-            uint payload = ((uint)(e + 32) << 24) | (b << 16) | (g << 8) | r;
+            uint r = 127, g = 69, b = 1;
+            uint payload = (rainBits << 25) | ((uint)(e + 12) << 21) | (b << 14) | (g << 7) | r;
             float encoded = BitConverter.UInt32BitsToSingle(payload + 0x00800000);
             c.True(float.IsNormal(encoded) && encoded > 0f, "pack carriers stay positive, finite and normal");
             uint decoded = BitConverter.SingleToUInt32Bits(encoded) - 0x00800000;
-            c.Eq(e, (int)(decoded >> 24) - 32, "the shared exponent round-trips");
-            c.Eq((r, g, b), (decoded & 255, decoded >> 8 & 255, decoded >> 16 & 255), "all three mantissas round-trip");
-            float step = scale / 255f;
-            float input = 0.538f * scale;
-            c.Near(input, (decoded >> 8 & 255) * step, step / 2,
+            c.Eq(e, (int)((decoded >> 21) & 15u) - 12, "the shared exponent round-trips");
+            c.Eq(rainBits, decoded >> 25, "the rain-lift fraction round-trips");
+            c.Eq((r, g, b), (decoded & 127u, (decoded >> 7) & 127u, (decoded >> 14) & 127u), "all three mantissas round-trip");
+            float step = scale / 127f;
+            float input = 0.543f * scale;
+            c.Near(input, ((decoded >> 7) & 127u) * step, step / 2,
                 "a color channel round-trips within half a mantissa step");
         }
-        c.True(BitConverter.UInt32BitsToSingle(0x00800001) > 0f && float.IsNormal(BitConverter.UInt32BitsToSingle(0x407fffff)),
-            "the full usable packed range is separate from exact zero");
+        uint maxPayload = (62u << 25) | (15u << 21) | (127u << 14) | (127u << 7) | 127u;
+        c.True(BitConverter.UInt32BitsToSingle(0x00800001) > 0f && float.IsNormal(BitConverter.UInt32BitsToSingle(maxPayload + 0x00800000)),
+            "the full usable packed range is separate from exact zero and strictly below Inf/NaN");
     }
 
     static int Count(string s, string part)

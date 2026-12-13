@@ -216,13 +216,16 @@ float cloudTopLight(float rayY, float shadeT, float base, float top)
     return smoothstep(0.40 - 0.05 * w, 0.60 + 0.15 * w, h);
 }
 
-// The cloud map's unused green channel carries the ambient RGB removed from the visible cloud.
-vec3 unpackRainLift(float encoded)
+// The cloud map's unused green channel carries the ambient RGB removed below the sunlit cloud top
+// (rgb) and the fraction of it needed to restore falling precipitation to the reference brightness (a).
+vec4 unpackRainLift(float encoded)
 {
-    if (encoded == 0.0) return vec3(0.0);
+    if (encoded == 0.0) return vec4(0.0);
     uint payload = floatBitsToUint(encoded) - 0x00800000u;
-    vec3 mantissa = vec3(uvec3(payload, payload >> 8u, payload >> 16u) & 255u);
-    return mantissa * (exp2(float(payload >> 24u) - 32.0) / 255.0);
+    vec3 mantissa = vec3(uvec3(payload, payload >> 7u, payload >> 14u) & 127u);
+    float scale = exp2(float((payload >> 21u) & 15u) - 12.0) / 127.0;
+    float rainFrac = float(payload >> 25u) * (1.0 / 62.0);
+    return vec4(mantissa * scale, rainFrac);
 }
 
 #if VH_CLOUDS_ONLY == 0
@@ -286,7 +289,8 @@ void marchFallSpan(inout vec4 result, float from, float to, vec3 ray,
                 lastCloudCell = cloudCell;
                 vec4 cloudCellData = texelFetch(cloudMap, cloudCell, 0);
                 cachedBase = cloudLevel + cloudCellData.b * cloudTileBlocks;
-                vec3 litCloud = texelFetch(cloudColour, cloudCell, 0).rgb + unpackRainLift(cloudCellData.g);
+                vec4 lift = unpackRainLift(cloudCellData.g);
+                vec3 litCloud = texelFetch(cloudColour, cloudCell, 0).rgb + lift.rgb * lift.a;
                 vec3 neutral = vec3(dot(litCloud, vec3(0.299, 0.587, 0.114)));
                 cachedLit = mix(litCloud, neutral, 0.55);
             }
@@ -762,7 +766,7 @@ void traceVolume(vec4 viewEnd)
 #if VH_CLOUDS_ONLY > 0
             if (layer.x > 0.0)
             {
-                vec3 topRestore = cloud.g > 0.0 ? cloudTopLight(ray.y, layer.z, base, top) * unpackRainLift(cloud.g) : vec3(0.0);
+                vec3 topRestore = cloud.g > 0.0 ? cloudTopLight(ray.y, layer.z, base, top) * unpackRainLift(cloud.g).rgb : vec3(0.0);
                 vec3 litCloud = texelFetch(cloudColour, clouds.cell, 0).rgb + topRestore + cloudFlash;
                 composite(outVolume, litCloud, layer.x, layer.y);
             }
@@ -788,7 +792,7 @@ void traceVolume(vec4 viewEnd)
                     pendingFrom = -1.0;
                     if (outVolume.a >= 0.995) break;
                 }
-                vec3 topRestore = cloud.g > 0.0 ? cloudTopLight(ray.y, layer.z, base, top) * unpackRainLift(cloud.g) : vec3(0.0);
+                vec3 topRestore = cloud.g > 0.0 ? cloudTopLight(ray.y, layer.z, base, top) * unpackRainLift(cloud.g).rgb : vec3(0.0);
                 vec3 litCloud = texelFetch(cloudColour, clouds.cell, 0).rgb + topRestore + cloudFlash;
                 if (ray.y < 0.0) composite(outVolume, litCloud, layer.x, layer.y);
                 if (cellFall && outVolume.a < 0.965)

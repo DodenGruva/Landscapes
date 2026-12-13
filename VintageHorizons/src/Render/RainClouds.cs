@@ -52,7 +52,9 @@ internal static class RainClouds
     }
 
     internal readonly record struct Pass(FarRainTable.Result? Field, CloudLook Look,
-        double X, double Z, double ParcelX, double ParcelZ, int Spacing, VisibleBrightnessGrid? Visible);
+        double X, double Z, double ParcelX, double ParcelZ, int Spacing,
+        int CenterX, int CenterZ, int WindTileX, int WindTileZ,
+        bool SunlitTops, VisibleBrightnessGrid? Visible);
 
     internal static bool Installed => Volatile.Read(ref patched) != null;
     internal static bool WriteHookInstalled => Volatile.Read(ref writeHook) != null;
@@ -176,11 +178,19 @@ internal static class RainClouds
         if (failed || ___Tiles == null || weather == null || !ReferenceEquals(weather.Map, __instance))
             return;
 
-        FarRainTable.Result? field = FarClouds.Enabled && settings.RainClouds > 0f ? weather.Table.Latest : null;
-        VisibleBrightnessGrid? visible = GetVisibleGrid(__instance, weather, field != null);
+        bool sunlitTops = FarClouds.Enabled;
+        FarRainTable.Result? field = sunlitTops && settings.RainClouds > 0f ? weather.Table.Latest : null;
+        VisibleBrightnessGrid? visible = GetVisibleGrid(__instance, weather, sunlitTops);
         if (field == null)
         {
-            if (visible?.HasDifference == true) __state = new(null, settings, 0, 0, 0, 0, 0, visible);
+            if (visible != null && (sunlitTops || visible.HasDifference))
+            {
+                var next = __instance.offThreadState;
+                __state = new(null, settings, 0, 0, 0, 0, 0,
+                    next?.CenterTilePos.X ?? 0, next?.CenterTilePos.Z ?? 0,
+                    next?.WindTileOffsetX ?? 0, next?.WindTileOffsetZ ?? 0,
+                    sunlitTops, visible);
+            }
             return;
         }
 
@@ -201,7 +211,9 @@ internal static class RainClouds
                 TileCentre(next.CenterTilePos.Z, windZ, next.WindTileOffsetZ - committed.WindTileOffsetZ, width, spacing),
                 ParcelCentre(next.CenterTilePos.X, 0, next.WindTileOffsetX, width, spacing),
                 ParcelCentre(next.CenterTilePos.Z, 0, next.WindTileOffsetZ, width, spacing),
-                spacing, visible);
+                spacing, next.CenterTilePos.X, next.CenterTilePos.Z,
+                next.WindTileOffsetX, next.WindTileOffsetZ,
+                sunlitTops, visible);
 
             if (before?.Length != ___Tiles.Length * 4) before = new short[___Tiles.Length * 4];
             for (int i = 0; i < ___Tiles.Length; i++)
@@ -245,7 +257,10 @@ internal static class RainClouds
                         visibleTarget = ApplyTargets(t, response, previous, changeSpeed);
                         raised++;
                     }
-                    pass.Visible?.Advance(t, visibleTarget, previousReference, changeSpeed);
+                    short sunlitTarget = pass.SunlitTops
+                        ? SunlitBrightness(t, pass.CenterX, pass.CenterZ, pass.WindTileX, pass.WindTileZ)
+                        : (short)0;
+                    pass.Visible?.Advance(t, visibleTarget, previousReference, changeSpeed, sunlitTarget);
                 }
                 // The shadow handoff reads the actual tile, even with storm enhancement disabled.
                 if (t.GridXOffset != 0 || t.GridZOffset != 0) continue;
@@ -275,17 +290,30 @@ internal static class RainClouds
         }
     }
 
+    /// <summary>The parcel's undarkened sunlit cloud brightness, matching CloudRendererMap's per-parcel variation.</summary>
+    internal static short SunlitBrightness(CloudTile tile, int centerX, int centerZ, int windTileX, int windTileZ)
+    {
+        if (tile.brightnessRand == null) return 0;
+        tile.brightnessRand.InitPositionSeed(centerX + tile.GridXOffset - windTileX, centerZ + tile.GridZOffset - windTileZ);
+        double val = 0.85f + tile.brightnessRand.NextFloat() * 0.15f;
+        return (short)(Math.Clamp(val, 0.0, 1.0) * 32767.0);
+    }
+
     // Wind rolls swap the two tile arrays but keep the objects and the input texture buffer.
     // A rebuild replaces the buffer and tiles. The engine commits on the main thread while
     // the worker waits on newStateRready, so the two passes share this grid without a lock.
     internal sealed class VisibleBrightnessGrid(short[] buffer)
     {
-        readonly Dictionary<CloudTile, short> visible = new(ReferenceEqualityComparer.Instance);
+        readonly record struct Entry(short Visible, short Top);
+        readonly Dictionary<CloudTile, Entry> entries = new(ReferenceEqualityComparer.Instance);
         bool bufferClean;
         internal short[] Buffer { get; } = buffer;
-        internal bool HasDifference => visible.Count > 0;
-        internal short Difference(CloudTile tile) => visible.TryGetValue(tile, out short brightness)
-            ? (short)Math.Max(0, tile.Brightness - brightness)
+        internal bool HasDifference => entries.Count > 0;
+        internal short Difference(CloudTile tile) => entries.TryGetValue(tile, out Entry entry) && entry.Visible >= 0
+            ? (short)Math.Max(0, tile.Brightness - entry.Visible)
+            : (short)0;
+        internal short TopExtra(CloudTile tile) => entries.TryGetValue(tile, out Entry entry) && entry.Top >= 0
+            ? (short)Math.Max(0, entry.Top - tile.Brightness)
             : (short)0;
 
         internal static VisibleBrightnessGrid? ForBuffer(VisibleBrightnessGrid? previous, short[]? buffer,
@@ -296,17 +324,24 @@ internal static class RainClouds
             return rainLift && hasField ? new(buffer) : null;
         }
 
-        internal void Advance(CloudTile tile, short target, short previousReference, int speed)
+        internal void Advance(CloudTile tile, short target, short previousReference, int speed, short sunlitTarget = 0)
         {
-            if (!visible.TryGetValue(tile, out short previous))
+            bool tracked = entries.TryGetValue(tile, out Entry existing);
+            short visible = -1;
+            if (tracked && existing.Visible >= 0)
             {
-                if (target >= tile.TargetBrightnes) return;
-                previous = previousReference;
+                short eased = Ease(target, existing.Visible, speed);
+                if (eased < tile.Brightness) visible = eased;
+            }
+            else if (target < tile.TargetBrightnes)
+            {
+                short eased = Ease(target, previousReference, speed);
+                if (eased < tile.Brightness) visible = eased;
             }
 
-            short brightness = Ease(target, previous, speed);
-            if (brightness < tile.Brightness) visible[tile] = brightness;
-            else visible.Remove(tile);
+            short top = sunlitTarget > tile.Brightness ? sunlitTarget : (short)-1;
+            if (visible >= 0 || top >= 0) entries[tile] = new(visible, top);
+            else entries.Remove(tile);
         }
 
         internal bool Fill(CloudTile[] tiles, int width)
@@ -318,7 +353,11 @@ internal static class RainClouds
             bufferClean = false;
             if (!hasDifference)
             {
-                for (int i = 1; i < Buffer.Length; i += 4) Buffer[i] = 0;
+                for (int i = 0; i < Buffer.Length; i += 4)
+                {
+                    Buffer[i + 1] = 0;
+                    Buffer[i + 2] = 0;
+                }
                 bufferClean = true;
                 return true;
             }
@@ -326,7 +365,16 @@ internal static class RainClouds
             foreach (CloudTile tile in tiles)
             {
                 int texel = (tile.GridZOffset + half) * width + tile.GridXOffset + half;
-                Buffer[4 * texel + 1] = Difference(tile);
+                if (entries.TryGetValue(tile, out Entry entry))
+                {
+                    Buffer[4 * texel + 1] = entry.Visible >= 0 ? (short)Math.Max(0, tile.Brightness - entry.Visible) : (short)0;
+                    Buffer[4 * texel + 2] = entry.Top >= 0 ? (short)Math.Max(0, entry.Top - tile.Brightness) : (short)0;
+                }
+                else
+                {
+                    Buffer[4 * texel + 1] = 0;
+                    Buffer[4 * texel + 2] = 0;
+                }
             }
             return true;
         }

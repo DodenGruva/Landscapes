@@ -52,6 +52,8 @@ public static class RainCloudChecks
                      "SelfThickness", "CloudOpaqueness", "Brightness", "ThinCloudMode", "GridXOffset", "GridZOffset" })
             c.True(typeof(CloudTile).GetField(name, BindingFlags.Public | BindingFlags.Instance)?.FieldType == typeof(short),
                 $"CloudTile.{name} is still a short");
+        c.True(typeof(CloudTile).GetField("brightnessRand", BindingFlags.Public | BindingFlags.Instance)?.FieldType == typeof(Vintagestory.API.MathTools.LCGRandom),
+            "CloudTile.brightnessRand is still a public LCGRandom");
     }
 
     static void Intensity(Check c)
@@ -296,8 +298,9 @@ public static class RainCloudChecks
         short difference = (short)(rain.Brightness - rainTarget);
         c.Eq(difference, buffer[9], "the upload indexes G by the engine's Z-major texture order");
         c.Eq((short)0, buffer[5], "the dry tile's corresponding channel is clear even in a reused buffer");
-        c.True(buffer.Where((_, index) => index % 4 != 1).All(value => value == 77),
-            "only the unused green channel is written");
+        c.Eq((short)0, buffer[10], "without sunlit headroom above the reference, blue stays zero");
+        c.True(buffer.Where((_, index) => index % 4 is not (1 or 2)).All(value => value == 77),
+            "only the unused green and blue channels are written");
 
         map.MoveCloudTilesOffThread(1, 1);
         grid.Fill(map.Tiles, map.CloudTileLength);
@@ -328,7 +331,54 @@ public static class RainCloudChecks
             "a same-size rebuild invalidates history and waits for the next worker pass");
         var rebuilt = RainClouds.VisibleBrightnessGrid.ForBuffer(grid, new short[4], rainLift: true, hasField: true)!;
         rebuilt.Fill([new CloudTile { Brightness = rain.Brightness }], 1);
-        c.True(!rebuilt.HasDifference && rebuilt.Buffer[1] == 0, "a rebuilt grid starts with no old tile history");
+        c.True(!rebuilt.HasDifference && rebuilt.Buffer[1] == 0 && rebuilt.Buffer[2] == 0, "a rebuilt grid starts with no old tile history");
+
+        // Sunlit top headroom works for vanilla rain-overlay/overcast clouds even without rain,
+        // and stacks cleanly with storm base darkening while following tile identity through wind rolls.
+        var topBuffer = new short[16];
+        var topGrid = new RainClouds.VisibleBrightnessGrid(topBuffer);
+        var rand = new Vintagestory.API.MathTools.LCGRandom(12345);
+        var overlayTile = new CloudTile { GridXOffset = -1, GridZOffset = 0, brightnessRand = new Vintagestory.API.MathTools.LCGRandom(12345) };
+        var stormTile = new CloudTile { GridXOffset = 0, GridZOffset = -1, brightnessRand = new Vintagestory.API.MathTools.LCGRandom(12345) };
+        var sunlitDry = new CloudTile { GridXOffset = -1, GridZOffset = -1, brightnessRand = new Vintagestory.API.MathTools.LCGRandom(12345) };
+        var filler = new CloudTile { GridXOffset = 0, GridZOffset = 0, brightnessRand = new Vintagestory.API.MathTools.LCGRandom(12345) };
+        CloudTile[] topTiles = [sunlitDry, overlayTile, stormTile, filler];
+        short sunlitOverlay = RainClouds.SunlitBrightness(overlayTile, 10, -4, 3, 2);
+        rand.InitPositionSeed(10 + overlayTile.GridXOffset - 3, -4 + overlayTile.GridZOffset - 2);
+        c.Eq((short)(Math.Clamp((double)(0.85f + rand.NextFloat() * 0.15f), 0.0, 1.0) * 32767.0), sunlitOverlay,
+            "SunlitBrightness matches vanilla's exact per-parcel random brightness factor");
+        short sunlitDryTarget = RainClouds.SunlitBrightness(sunlitDry, 10, -4, 3, 2);
+        short sunlitStorm = RainClouds.SunlitBrightness(stormTile, 10, -4, 3, 2);
+        short sunlitFiller = RainClouds.SunlitBrightness(filler, 10, -4, 3, 2);
+        sunlitDry.TargetBrightnes = sunlitDry.Brightness = sunlitDryTarget;
+        filler.TargetBrightnes = filler.Brightness = sunlitFiller;
+        overlayTile.TargetBrightnes = overlayTile.Brightness = (short)(sunlitOverlay * 0.55f);
+        stormTile.TargetBrightnes = stormTile.Brightness = (short)(sunlitStorm * 0.55f * 0.82f);
+        short stormVisibleTarget = (short)(sunlitStorm * 0.55f * 0.25f);
+        topGrid.Advance(sunlitDry, sunlitDry.TargetBrightnes, sunlitDry.Brightness, 32767, sunlitDryTarget);
+        topGrid.Advance(filler, filler.TargetBrightnes, filler.Brightness, 32767, sunlitFiller);
+        topGrid.Advance(overlayTile, overlayTile.TargetBrightnes, overlayTile.Brightness, 32767, sunlitOverlay);
+        topGrid.Advance(stormTile, stormVisibleTarget, stormTile.Brightness, 32767, sunlitStorm);
+        c.True(topGrid.Difference(sunlitDry) == 0 && topGrid.TopExtra(sunlitDry) == 0,
+            "an undarkened dry cloud publishes zero rain delta and zero top extra");
+        c.True(topGrid.Difference(overlayTile) == 0 && topGrid.TopExtra(overlayTile) == (short)(sunlitOverlay - overlayTile.Brightness),
+            "a non-raining rain-overlay cloud publishes zero rain lift and full sunlit top headroom");
+        c.True(topGrid.Difference(stormTile) == (short)(stormTile.Brightness - stormVisibleTarget)
+            && topGrid.TopExtra(stormTile) == (short)(sunlitStorm - stormTile.Brightness),
+            "a storm cloud publishes both rain-base delta and sunlit-top headroom separately");
+        topGrid.Fill(topTiles, 2);
+        c.Eq((short)0, topBuffer[9], "overlay tile green channel stays zero");
+        c.Eq((short)(sunlitOverlay - overlayTile.Brightness), topBuffer[10], "overlay tile blue channel carries full sunlit top lift");
+        c.Eq((short)(stormTile.Brightness - stormVisibleTarget), topBuffer[5], "storm tile green channel carries rain-base delta");
+        c.Eq((short)(sunlitStorm - stormTile.Brightness), topBuffer[6], "storm tile blue channel carries reference-to-sunlit headroom");
+        // Recovering both darkened tiles to sunlit brightness clears both channels.
+        overlayTile.TargetBrightnes = overlayTile.Brightness = sunlitOverlay;
+        stormTile.TargetBrightnes = stormTile.Brightness = sunlitStorm;
+        topGrid.Advance(overlayTile, sunlitOverlay, overlayTile.Brightness, 32767, sunlitOverlay);
+        topGrid.Advance(stormTile, sunlitStorm, stormTile.Brightness, 32767, sunlitStorm);
+        topGrid.Fill(topTiles, 2);
+        c.True(!topGrid.HasDifference && topBuffer[5] == 0 && topBuffer[6] == 0 && topBuffer[9] == 0 && topBuffer[10] == 0,
+            "recovering to sunlit brightness retires tracking and clears both green and blue");
     }
 
     static void ShapeTargets(Check c)
