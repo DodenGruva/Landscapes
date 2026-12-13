@@ -1,5 +1,16 @@
 namespace VintageHorizons;
 
+/// <summary>Outcome of draining pre-existing OpenGL error flags before a checked operation.</summary>
+internal enum LodGlDrainStatus
+{
+    /// <summary><c>GL_NO_ERROR</c> was observed within the drain cap; attribution is clean.</summary>
+    Clean,
+    /// <summary>Every read up to the cap returned a non-zero error without observing <c>GL_CONTEXT_LOST</c>.</summary>
+    Exhausted,
+    /// <summary><c>GL_CONTEXT_LOST</c> (0x0507) was observed.</summary>
+    ContextLost,
+}
+
 /// <summary>
 /// Establishes an empty OpenGL error baseline before a self-contained diagnostic operation.
 /// OpenGL error flags belong to the current context, so an error left by an earlier caller
@@ -9,6 +20,7 @@ namespace VintageHorizons;
 internal static class LodGlErrorIsolation
 {
     internal const int MaxPreexistingErrors = 16;
+    internal const int ContextLostError = 0x0507;
 
     internal static bool TryEstablishBaseline(
         Func<int> readError,
@@ -29,6 +41,12 @@ internal static class LodGlErrorIsolation
             }
 
             observed.Add(error);
+            if (error == ContextLostError)
+            {
+                advisory = Describe(observed);
+                failure = "OpenGL context was lost (ContextLost)";
+                return false;
+            }
             if (i < MaxPreexistingErrors) continue;
 
             advisory = Describe(observed);
@@ -51,24 +69,67 @@ internal static class LodGlErrorIsolation
         Func<int> readError,
         ref bool reported,
         Action<string> warn,
-        string where)
+        string where) =>
+        DrainPending(readError, ref reported, warn, where, out _);
+
+    /// <summary>
+    /// Zero-allocation fast-path drain that also reports whether a clean <c>GL_NO_ERROR</c>
+    /// baseline was reached, the drain cap was exhausted, or <c>GL_CONTEXT_LOST</c> was observed.
+    /// </summary>
+    internal static int DrainPending(
+        Func<int> readError,
+        ref bool reported,
+        Action<string> warn,
+        string where,
+        out LodGlDrainStatus status)
     {
         ArgumentNullException.ThrowIfNull(readError);
         int first = readError();
-        if (first == 0) return 0;
+        if (first == 0)
+        {
+            status = LodGlDrainStatus.Clean;
+            return 0;
+        }
 
         int drained = 1;
-        for (int i = 1; i < MaxPreexistingErrors; i++)
+        bool sawContextLost = first == ContextLostError;
+        bool sawNoError = false;
+        if (!sawContextLost)
         {
-            if (readError() == 0) break;
-            drained++;
+            for (int i = 1; i <= MaxPreexistingErrors; i++)
+            {
+                int next = readError();
+                if (next == 0)
+                {
+                    sawNoError = true;
+                    break;
+                }
+                drained++;
+                if (next == ContextLostError)
+                {
+                    sawContextLost = true;
+                    break;
+                }
+            }
         }
+
+        status = sawContextLost
+            ? LodGlDrainStatus.ContextLost
+            : sawNoError
+                ? LodGlDrainStatus.Clean
+                : LodGlDrainStatus.Exhausted;
 
         if (!reported)
         {
             reported = true;
             string extra = drained > 1 ? $" (+{drained - 1} more)" : "";
-            warn($"[Landscapes] a GL error ({DescribeError(first)}{extra}) was already pending {where}; cleared here rather than attributed to this pass.");
+            string suffix = status switch
+            {
+                LodGlDrainStatus.ContextLost => "; OpenGL context was lost.",
+                LodGlDrainStatus.Exhausted => $"; error queue did not clear after {drained} reads.",
+                _ => "; cleared here rather than attributed to this pass.",
+            };
+            warn($"[Landscapes] a GL error ({DescribeError(first)}{extra}) was already pending {where}{suffix}");
         }
         return drained;
     }
@@ -87,6 +148,7 @@ internal static class LodGlErrorIsolation
         0x0502 => "InvalidOperation",
         0x0505 => "OutOfMemory",
         0x0506 => "InvalidFramebufferOperation",
+        0x0507 => "ContextLost",
         _ => $"0x{error:X}",
     };
 }

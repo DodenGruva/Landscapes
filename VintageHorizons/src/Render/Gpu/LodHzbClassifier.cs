@@ -662,6 +662,7 @@ void main()
 
     readonly ILodGlStateApi stateApi = new LodOpenGlStateApi();
     readonly Action<string> warn;
+    bool pendingErrorReported;
 
     int program;
     int boxBuffer;
@@ -829,6 +830,16 @@ void main()
         if (program == 0 || hzbTexture == 0) return;
         if (viewProjection == null || viewProjection.Length < 16) return;
         if (levels <= 0 || screenWidth <= 0 || screenHeight <= 0) return;
+
+        bool willWork = pendingRead
+            || (framesSinceDispatch >= FramesBetweenDispatches && boxes.Count > 0);
+        if (!willWork) return;
+
+        LodGlErrorIsolation.DrainPending(
+            static () => (int)GL.GetError(),
+            ref pendingErrorReported,
+            warn,
+            "before HZB diagnostic classification");
 
         LodGlStateSnapshot state = default;
         bool stateCaptured = false;

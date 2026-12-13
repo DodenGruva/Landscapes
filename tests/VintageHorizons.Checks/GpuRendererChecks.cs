@@ -235,11 +235,102 @@ public static class GpuRendererChecks
         c.Eq(1, warnings.Count, "subsequent DrainPending calls suppress duplicate warnings");
 
         int stuckReads = 0;
-        c.Eq(LodGlErrorIsolation.MaxPreexistingErrors,
-            LodGlErrorIsolation.DrainPending(() => { stuckReads++; return 0x0502; }, ref reported, warnings.Add, "before stuck"),
+        c.Eq(LodGlErrorIsolation.MaxPreexistingErrors + 1,
+            LodGlErrorIsolation.DrainPending(() => { stuckReads++; return 0x0502; }, ref reported, warnings.Add, "before stuck", out LodGlDrainStatus stuckStatus),
             "DrainPending caps reads on a stuck GL error state");
-        c.Eq(LodGlErrorIsolation.MaxPreexistingErrors, stuckReads,
-            "DrainPending never loops past MaxPreexistingErrors");
+        c.Eq(LodGlErrorIsolation.MaxPreexistingErrors + 1, stuckReads,
+            "DrainPending never loops past MaxPreexistingErrors + 1");
+        c.Eq(LodGlDrainStatus.Exhausted, stuckStatus,
+            "DrainPending reports Exhausted when the cap runs out without observing GL_NO_ERROR");
+
+        // Exact cap (16 errors followed by GL_NO_ERROR on the 17th read) establishes a clean baseline.
+        {
+            var exactCap = new Queue<int>(Enumerable.Repeat(0x0502, LodGlErrorIsolation.MaxPreexistingErrors).Append(0));
+            bool exactReported = false;
+            var exactWarnings = new List<string>();
+            int drained = LodGlErrorIsolation.DrainPending(
+                exactCap.Dequeue, ref exactReported, exactWarnings.Add, "before exact-cap", out LodGlDrainStatus exactStatus);
+            c.Eq(LodGlErrorIsolation.MaxPreexistingErrors, drained,
+                "DrainPending clears MaxPreexistingErrors queued flags when GL_NO_ERROR follows");
+            c.Eq(LodGlDrainStatus.Clean, exactStatus,
+                "DrainPending reports Clean when GL_NO_ERROR is observed at the cap boundary");
+        }
+
+        // GL_CONTEXT_LOST (0x0507) aborts immediately on both DrainPending and TryEstablishBaseline.
+        {
+            int lostReads = 0;
+            bool lostReported = false;
+            var lostWarnings = new List<string>();
+            int drained = LodGlErrorIsolation.DrainPending(
+                () => { lostReads++; return LodGlErrorIsolation.ContextLostError; },
+                ref lostReported, lostWarnings.Add, "before lost-context", out LodGlDrainStatus lostStatus);
+            c.Eq(1, lostReads, "DrainPending stops immediately on first GL_CONTEXT_LOST read");
+            c.Eq(1, drained, "DrainPending reports 1 drained flag on immediate GL_CONTEXT_LOST");
+            c.Eq(LodGlDrainStatus.ContextLost, lostStatus, "DrainPending reports ContextLost on 0x0507");
+            c.True(lostWarnings.Count == 1 && lostWarnings[0].Contains("ContextLost", StringComparison.Ordinal),
+                "DrainPending names ContextLost in its one-shot warning");
+
+            var midLost = new Queue<int>([0x0502, LodGlErrorIsolation.ContextLostError, 0x0502]);
+            int midDrained = LodGlErrorIsolation.DrainPending(
+                midLost.Dequeue, ref lostReported, lostWarnings.Add, "before mid-lost", out LodGlDrainStatus midStatus);
+            c.Eq(2, midDrained, "DrainPending stops as soon as GL_CONTEXT_LOST appears mid-queue");
+            c.Eq(LodGlDrainStatus.ContextLost, midStatus, "DrainPending reports ContextLost when seen mid-queue");
+
+            int baselineLostReads = 0;
+            bool baseOk = LodGlErrorIsolation.TryEstablishBaseline(
+                () => { baselineLostReads++; return LodGlErrorIsolation.ContextLostError; },
+                out string lostAdvisory, out string lostFailure);
+            c.False(baseOk, "TryEstablishBaseline fails immediately on GL_CONTEXT_LOST");
+            c.Eq(1, baselineLostReads, "TryEstablishBaseline stops after 1 read on GL_CONTEXT_LOST");
+            c.True(lostFailure.Contains("ContextLost", StringComparison.Ordinal)
+                    && lostAdvisory.Contains("ContextLost", StringComparison.Ordinal),
+                "TryEstablishBaseline reports ContextLost in both advisory and failure");
+        }
+
+        // LodGpuCullPass.WillCheckErrors: independent single-pass vs two-pass warm-up budgets and
+        // diagnostic telemetry due prediction (including int.MaxValue reset without overflow).
+        {
+            const System.Reflection.BindingFlags Priv =
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            using var cull = new LodGpuCullPass(_ => { });
+            c.False(cull.WillCheckErrors(twoPass: false, LodGpuCullBucket.General),
+                "uncreated cull pass does not arm error checks");
+            c.False(cull.WillCheckErrors(twoPass: true, LodGpuCullBucket.SplitNear),
+                "uncreated two-pass cull does not arm error checks");
+
+            typeof(LodGpuCullPass).GetField("program", Priv)!.SetValue(cull, 1);
+            typeof(LodGpuCullPass).GetField("twoPassProgram", Priv)!.SetValue(cull, 2);
+            c.True(cull.WillCheckErrors(twoPass: false, LodGpuCullBucket.General),
+                "fresh single-pass cull pass arms checks during its 4-dispatch warm-up");
+            c.True(cull.WillCheckErrors(twoPass: true, LodGpuCullBucket.SplitNear),
+                "fresh two-pass cull pass arms checks during its independent 4-dispatch warm-up");
+
+            // Exhausting single-pass warm-up leaves two-pass warm-up armed, and vice versa.
+            typeof(LodGpuCullPass).GetField("singlePassErrorChecksRemaining", Priv)!.SetValue(cull, 0);
+            c.False(cull.WillCheckErrors(twoPass: false, LodGpuCullBucket.General),
+                "warmed single-pass cull pass is silent on steady frames when CountersWanted is off");
+            c.True(cull.WillCheckErrors(twoPass: true, LodGpuCullBucket.SplitNear),
+                "two-pass cull warm-up stays armed even after single-pass warm-up completes");
+
+            typeof(LodGpuCullPass).GetField("twoPassErrorChecksRemaining", Priv)!.SetValue(cull, 0);
+            c.False(cull.WillCheckErrors(twoPass: true, LodGpuCullBucket.SplitNear),
+                "warmed two-pass cull pass is silent on steady frames when CountersWanted is off");
+
+            // Telemetry due check handles initial int.MaxValue without overflow and respects the 30-frame cadence.
+            cull.CountersWanted = true;
+            c.True(cull.WillCheckErrors(twoPass: false, LodGpuCullBucket.General),
+                "cull pass arms drain when diagnostic CountersWanted is enabled and first sample is due (int.MaxValue)");
+            int[] framesSince = (int[])typeof(LodGpuCullPass).GetField("framesSinceTelemetry", Priv)!.GetValue(cull)!;
+            framesSince[(int)LodGpuCullBucket.General] = 0;
+            c.False(cull.WillCheckErrors(twoPass: false, LodGpuCullBucket.General),
+                "cull pass stays silent between diagnostic telemetry samples");
+            framesSince[(int)LodGpuCullBucket.General] = 28;
+            c.False(cull.WillCheckErrors(twoPass: false, LodGpuCullBucket.General),
+                "cull pass stays silent at frame 28 of 30-frame telemetry interval");
+            framesSince[(int)LodGpuCullBucket.General] = 29;
+            c.True(cull.WillCheckErrors(twoPass: false, LodGpuCullBucket.General),
+                "cull pass arms drain on frame 29 (next increment hits 30-frame telemetry interval)");
+        }
 
         // WillCheckErrors & IsWarmingUp gating: drawer reports true before Create / during warm-up /
         // on buffer growth, false on steady-state frames and empty submissions, keeping steady frames
@@ -337,6 +428,71 @@ public static class GpuRendererChecks
                 packedBuilder.Boxes.Length, packedBuilder.MaxQuadsPerCommand + 1, twoPass: false),
                 "warmed packed backend arms drain when shared index pattern grows");
 
+            // Per-submission opaque drain predicate (ShouldDrainOpaqueSubmission):
+            // 1. Ineligible cull (e.g. depth pyramid failed / Allocated==false / Built==false) with
+            //    available fresh cull pass + warmed drawer must NOT drain on steady frames (G373).
+            using var subCull = new LodGpuCullPass(_ => { });
+            typeof(LodGpuCullPass).GetField("program", Priv)!.SetValue(subCull, 1);
+            typeof(LodGpuCullPass).GetField("twoPassProgram", Priv)!.SetValue(subCull, 2);
+            typeof(LodGpuOpenGlPackedDrawBackend).GetField("boxCapacity", Priv)!.SetValue(probePacked, 0);
+            typeof(LodGpuOpenGlPackedDrawBackend).GetField("pass2CommandCapacity", Priv)!.SetValue(probePacked, 0);
+
+            c.False(LodTerrainRenderer.ShouldDrainOpaqueSubmission(
+                    alreadyDrainedThisFrame: false, packedBuilder, packedDrawer, subCull,
+                    cullWanted: false, twoPass: false, LodGpuCullBucket.General),
+                "ineligible cull (failed/unbuilt depth pyramid) never arms steady-state drain even with fresh cullPass and boxCapacity==0");
+            c.False(LodTerrainRenderer.ShouldDrainOpaqueSubmission(
+                    alreadyDrainedThisFrame: false, packedBuilder, packedDrawer, subCull,
+                    cullWanted: false, twoPass: true, LodGpuCullBucket.SplitNear),
+                "ineligible two-pass cull (no prevHzbValid) never arms steady-state drain");
+
+            // 2. Empty builder never arms drain even when cull is eligible and fresh.
+            var emptyBuilder = new LodGpuIndirectBuilder(packed: true);
+            c.False(LodTerrainRenderer.ShouldDrainOpaqueSubmission(
+                    alreadyDrainedThisFrame: false, emptyBuilder, packedDrawer, subCull,
+                    cullWanted: true, twoPass: false, LodGpuCullBucket.General),
+                "empty command bucket never arms drain even when cull pass is fresh");
+
+            // 3. Late cull enable or mid-frame pyramid refresh making split-far eligible arms drain
+            //    when not yet drained this frame, and stays suppressed once already drained.
+            c.True(LodTerrainRenderer.ShouldDrainOpaqueSubmission(
+                    alreadyDrainedThisFrame: false, packedBuilder, packedDrawer, subCull,
+                    cullWanted: true, twoPass: false, LodGpuCullBucket.SplitFar),
+                "eligible cull after mid-frame pyramid refresh or late enable arms drain before submission");
+            c.False(LodTerrainRenderer.ShouldDrainOpaqueSubmission(
+                    alreadyDrainedThisFrame: true, packedBuilder, packedDrawer, subCull,
+                    cullWanted: true, twoPass: false, LodGpuCullBucket.SplitFar),
+                "submission skips redundant drain once the frame already drained");
+
+            // 4. Two-pass Pass 1 and Pass 2 have separate exact-request gates: once Pass 1 and
+            //    the drawer are warmed, Pass 2's single-pass warm-up never arms the Pass-1 drain
+            //    (avoiding recurring drains when midpoint pyramid builds alternate pass/fail);
+            //    instead ShouldDrainPass2Cull arms strictly when Pass 2's fresh request is Wanted.
+            typeof(LodGpuOpenGlPackedDrawBackend).GetField("boxCapacity", Priv)!.SetValue(probePacked, packedBuilder.Boxes.Length);
+            typeof(LodGpuOpenGlPackedDrawBackend).GetField("pass2CommandCapacity", Priv)!.SetValue(probePacked, packedBuilder.Commands.Length);
+            typeof(LodGpuCullPass).GetField("twoPassErrorChecksRemaining", Priv)!.SetValue(subCull, 0);
+            c.False(LodTerrainRenderer.ShouldDrainOpaqueSubmission(
+                    alreadyDrainedThisFrame: false, packedBuilder, packedDrawer, subCull,
+                    cullWanted: true, twoPass: true, LodGpuCullBucket.SplitNear),
+                "warmed Pass-1 two-pass submission does not pre-drain for Pass 2 before the midpoint pyramid rebuild");
+            c.False(LodTerrainRenderer.ShouldDrainPass2Cull(packedBuilder, subCull, pass2CullWanted: false),
+                "Pass-2 gate stays silent when midpoint pyramid build failed (alternating pass/fail does not drain)");
+            c.True(LodTerrainRenderer.ShouldDrainPass2Cull(packedBuilder, subCull, pass2CullWanted: true),
+                "Pass-2 gate arms drain once the rebuilt pyramid makes Pass 2 eligible while its warm-up is active");
+            c.False(LodTerrainRenderer.ShouldDrainPass2Cull(emptyBuilder, subCull, pass2CullWanted: true),
+                "Pass-2 gate stays silent on an empty command bucket");
+            typeof(LodGpuCullPass).GetField("singlePassErrorChecksRemaining", Priv)!.SetValue(subCull, 0);
+            c.False(LodTerrainRenderer.ShouldDrainPass2Cull(packedBuilder, subCull, pass2CullWanted: true),
+                "warmed Pass-2 gate is silent on steady frames (zero glGetError syncs)");
+            c.False(LodTerrainRenderer.ShouldDrainOpaqueSubmission(
+                    alreadyDrainedThisFrame: false, packedBuilder, packedDrawer, subCull,
+                    cullWanted: true, twoPass: true, LodGpuCullBucket.SplitNear),
+                "warmed two-pass submission with fitting capacities is silent (zero glGetError syncs)");
+            c.False(LodTerrainRenderer.ShouldDrainOpaqueSubmission(
+                    alreadyDrainedThisFrame: false, packedBuilder, packedDrawer, subCull,
+                    cullWanted: true, twoPass: false, LodGpuCullBucket.General),
+                "warmed single-pass submission with fitting capacities is silent (zero glGetError syncs)");
+
             // Warmed real expanded backend + real populated expanded builder (water pass):
             // returns false once warmed and exact built commands/records fit, true on growth.
             using var waterMirror = new LodGpuGeometryMirror(arenaBackend, 4L * 1024 * 1024);
@@ -409,11 +565,17 @@ public static class GpuRendererChecks
             "BeginTaaFrame();",
             "RenderFrame warm-up");
         AssertGatedPreSetupDrain(
-            SliceMethod(rendererSrc, "void DrawIndirectOpaque()", "void EnsureLinearSamplers()"),
-            "activeDrawer.WillCheckErrors(",
+            SliceMethod(rendererSrc, "void DrawTwoPassIndirectOpaque()", "void DrawSplitIndirectOpaque()"),
+            "ShouldDrainOpaqueSubmission(",
             "DrainPendingGlErrors(\"before cached opaque terrain pass\"",
-            "DrawTwoPassIndirectOpaque();",
-            "DrawIndirectOpaque");
+            "drawer.DrawTwoPass(",
+            "DrawTwoPassIndirectOpaque");
+        AssertGatedPreSetupDrain(
+            SliceMethod(rendererSrc, "void DrawIndirectBucket(", "LodGpuCullRequest BuildCullRequest("),
+            "ShouldDrainOpaqueSubmission(",
+            "DrainPendingGlErrors(\"before cached opaque terrain pass\"",
+            "drawer.DrawCustom(",
+            "DrawIndirectBucket");
 
         string waterDepthSrc = File.ReadAllText(Path.Combine(renderDir, "LodTerrainRenderer.WaterDepth.cs"));
         string waterDepthBody = SliceMethod(waterDepthSrc, "void DrawWaterDepthBefore(", "void DrawWaterDepthMeshes(");
@@ -468,6 +630,201 @@ public static class GpuRendererChecks
             "DrainPendingGlErrors(\"before cloud shadow projection\"",
             "LodGlStateGuard.Capture(",
             "DrawCloudShadowProjection");
+
+        // Post-dev.66 regression wiring checks: arena, cull lazy-create/cleanup, TAA, HZB pyramid,
+        // seam fog check placement, weather rain-fold noise, linear samplers, 3D noise LUT, UploadMesh,
+        // HZB classifier, sky verify, and exhaustive executable GL.GetError() site inventory.
+        string arenaSrc = File.ReadAllText(Path.Combine(renderDir, "Gpu", "LodGpuArenaBackend.cs"));
+        AssertGatedPreSetupDrain(
+            SliceMethod(arenaSrc, "public int CreatePage(", "public unsafe bool Upload("),
+            "if (bytes <= 0 || bytes > int.MaxValue) return 0;",
+            "DrainPendingErrors(\"before GPU arena page allocation\");",
+            "WithCopyWriteBinding(",
+            "LodGpuOpenGlArenaBackend.CreatePage");
+        AssertGatedPreSetupDrain(
+            SliceMethod(arenaSrc, "public unsafe bool Upload(", "public unsafe bool TryRead("),
+            "if (page == 0 || data.Length == 0 || offset < 0) return false;",
+            "DrainPendingErrors(\"before GPU arena upload\");",
+            "WithCopyWriteBinding(",
+            "LodGpuOpenGlArenaBackend.Upload");
+        AssertGatedPreSetupDrain(
+            SliceMethod(arenaSrc, "public unsafe bool TryRead(", "public void DeletePage("),
+            "if (page == 0 || destination.Length == 0 || offset < 0) return false;",
+            "DrainPendingErrors(\"before GPU arena verification readback\");",
+            "WithCopyWriteBinding(",
+            "LodGpuOpenGlArenaBackend.TryRead");
+
+        string twoPassBody = SliceMethod(rendererSrc, "void DrawTwoPassIndirectOpaque()", "void DrawSplitIndirectOpaque()");
+        int twoPassTryCreateAt = twoPassBody.IndexOf("cullPass.TryCreate()", StringComparison.Ordinal);
+        int twoPassBuildAt = twoPassBody.IndexOf("BuildTwoPassCullRequest()", StringComparison.Ordinal);
+        int twoPassGateAt = twoPassBody.IndexOf("ShouldDrainOpaqueSubmission(", StringComparison.Ordinal);
+        int twoPassDrawAt = twoPassBody.IndexOf("drawer.DrawTwoPass(", StringComparison.Ordinal);
+        int pass2GateAt = twoPassBody.IndexOf("ShouldDrainPass2Cull(", StringComparison.Ordinal);
+        int pass2DrainAt = twoPassBody.IndexOf("DrainPendingGlErrors(\"before two-pass HZB rescue cull\"", StringComparison.Ordinal);
+        c.True(twoPassTryCreateAt > 0 && twoPassBuildAt > twoPassTryCreateAt
+                && twoPassGateAt > twoPassBuildAt && twoPassDrawAt > twoPassGateAt
+                && pass2GateAt > twoPassDrawAt && pass2DrainAt > pass2GateAt,
+            "DrawTwoPassIndirectOpaque gates Pass 1 before DrawTwoPass and gates Pass 2 inside buildPass2Cull after the midpoint rebuild");
+
+        string bucketBody = SliceMethod(rendererSrc, "void DrawIndirectBucket(", "LodGpuCullRequest BuildCullRequest(");
+        int bucketBuildAt = bucketBody.IndexOf("BuildCullRequest(cullBucket)", StringComparison.Ordinal);
+        int bucketGateAt = bucketBody.IndexOf("ShouldDrainOpaqueSubmission(", StringComparison.Ordinal);
+        int bucketDrawAt = bucketBody.IndexOf("drawer.DrawCustom(", StringComparison.Ordinal);
+        c.True(bucketBuildAt > 0 && bucketGateAt > bucketBuildAt && bucketDrawAt > bucketGateAt,
+            "DrawIndirectBucket builds the actual cull request (resolving TryCreate + pyramid eligibility) and gates draining before DrawCustom");
+
+        string skySrc = File.ReadAllText(Path.Combine(renderDir, "LodTerrainRenderer.SkyWitness.cs"));
+        string skyVerifyBody = SliceMethod(skySrc, "void VerifySkyMaskUpload(", null);
+        c.True(skyVerifyBody.Contains("PackSkipRows", StringComparison.Ordinal)
+                && skyVerifyBody.Contains("PackSkipPixels", StringComparison.Ordinal)
+                && skyVerifyBody.Contains("readbackError = GL.GetError();", StringComparison.Ordinal),
+            "VerifySkyMaskUpload guards PackSkipRows/PackSkipPixels in finally and reports readback errors separately");
+
+        string renderFrameBody = SliceMethod(rendererSrc, "void RenderFrame(", "void UploadOwnTexture(");
+        int prewarmSamplersAt = renderFrameBody.IndexOf("EnsureLinearSamplers();", StringComparison.Ordinal);
+        int prewarmLutAt = renderFrameBody.IndexOf("EnsureNoiseLut3d();", StringComparison.Ordinal);
+        int prewarmClimateAt = renderFrameBody.IndexOf("UploadClimateTables();", StringComparison.Ordinal);
+        int warmDrainAt = renderFrameBody.IndexOf("DrainPendingGlErrors(\"before cached opaque terrain pass\"", StringComparison.Ordinal);
+        c.True(prewarmSamplersAt > 0 && prewarmLutAt > 0 && prewarmClimateAt > 0
+                && warmDrainAt > prewarmSamplersAt && warmDrainAt > prewarmLutAt && warmDrainAt > prewarmClimateAt,
+            "RenderFrame pre-warms one-shot samplers, 3D noise LUT, and climate tables ahead of the opaque pass");
+
+        string linearSamplersBody = SliceMethod(rendererSrc, "void EnsureLinearSamplers()", "static void DrainGlErrorsBounded()");
+        int linearDrainAt = linearSamplersBody.IndexOf("DrainPendingGlErrors(\"before linear sampler setup\"", StringComparison.Ordinal);
+        int linearGenAt = linearSamplersBody.IndexOf("GL.GenSampler()", StringComparison.Ordinal);
+        c.True(linearDrainAt > 0 && linearGenAt > linearDrainAt,
+            "EnsureLinearSamplers drains pending GL errors before creating sampler objects");
+
+        string noiseLutBody = SliceMethod(rendererSrc, "void EnsureNoiseLut3d()", "void BindNoiseLut3d(");
+        c.False(noiseLutBody.Contains("while (GL.GetError()", StringComparison.Ordinal),
+            "EnsureNoiseLut3d never uses an unbounded while(GL.GetError()) drain loop");
+        c.True(noiseLutBody.Contains("DrainPendingGlErrors(\"before 3D noise LUT creation\"", StringComparison.Ordinal)
+                && noiseLutBody.Contains("LodGlPixelUnpackGuard.CaptureAndReset(alignment: 1, include3D: true)", StringComparison.Ordinal)
+                && noiseLutBody.Contains("unpackGuard.Restore();", StringComparison.Ordinal),
+            "EnsureNoiseLut3d uses bounded error draining and 3D pixel-unpack state protection");
+
+        string waterUploadBody = SliceMethod(rendererSrc, "MeshRef Upload(", "float ApprovedViewDistance()");
+        AssertGatedPreSetupDrain(
+            waterUploadBody,
+            "if (ClientSettings.GlErrorChecking)",
+            "DrainPendingGlErrors(\"before engine water mesh upload\"",
+            "capi.Render.UploadMesh(mesh)",
+            "LodTerrainRenderer.Upload (water)");
+
+        string silhouetteSrc = File.ReadAllText(Path.Combine(renderDir, "LodTerrainRenderer.Silhouette.cs"));
+        AssertGatedPreSetupDrain(
+            SliceMethod(silhouetteSrc, "void UploadSilhouetteMeshes(", "static ulong SilhouetteFogHeightHash("),
+            "ClientSettings.GlErrorChecking",
+            "DrainPendingGlErrors(\"before engine silhouette mesh upload\"",
+            "UploadSilhouetteMesh(",
+            "UploadSilhouetteMeshes");
+
+        string taaSrc = File.ReadAllText(Path.Combine(renderDir, "LodTerrainRenderer.Taa.cs"));
+        AssertGatedPreSetupDrain(
+            SliceMethod(taaSrc, "void BeginTaaFrame()", "void ResolveTaa()"),
+            "bool needsAlloc = NeedsTaaResourceAllocation(primary);",
+            "DrainPendingGlErrors(\"before the anti-aliasing depth snapshot\"",
+            "EnsureTaaResources(primary);",
+            "BeginTaaFrame");
+
+        string pyramidSrc = File.ReadAllText(Path.Combine(renderDir, "Gpu", "LodGpuDepthPyramid.cs"));
+        AssertGatedPreSetupDrain(
+            SliceMethod(pyramidSrc, "public LodHzbBuildResult Build(", "bool NeedsStorageCheck("),
+            "bool needsStorage = NeedsStorageCheck(depth, frameWidth, frameHeight);",
+            "LodGlErrorIsolation.DrainPending(",
+            "TryEnsureStorage(",
+            "LodGpuDepthPyramid.Build");
+
+        string fogSrc = File.ReadAllText(Path.Combine(renderDir, "LodTerrainRenderer.SilhouetteFog.cs"));
+        string fogDrawBody = SliceMethod(fogSrc, "void DrawSilhouetteFogVolume(", "void StopSilhouetteFog(");
+        int fogDrainAt = fogDrawBody.IndexOf("DrainPendingGlErrors(", StringComparison.Ordinal);
+        int fogVaoAt = fogDrawBody.IndexOf("GL.GenVertexArray()", StringComparison.Ordinal);
+        int fogRestoreAt = fogDrawBody.IndexOf("LodGlStateGuard.TryRestore(silhouetteFogStateApi, state", StringComparison.Ordinal);
+        int fogCheckAt = fogDrawBody.IndexOf("ErrorCode error = GL.GetError();", StringComparison.Ordinal);
+        int fogIncomingUseAt = fogDrawBody.IndexOf("incoming.Use();", StringComparison.Ordinal);
+        c.True(fogDrainAt > 0 && fogVaoAt > fogDrainAt,
+            "DrawSilhouetteFogVolume establishes its error baseline before lazy VAO allocation");
+        c.True(fogRestoreAt > 0 && fogCheckAt > fogRestoreAt && fogIncomingUseAt > fogCheckAt,
+            "DrawSilhouetteFogVolume checks GL.GetError() after raw GL restore and strictly before incoming.Use()");
+
+        string precipSrc = File.ReadAllText(Path.Combine(renderDir, "LodTerrainRenderer.PrecipitationVolume.cs"));
+        string precipDrawBody = SliceMethod(precipSrc, "if (weatherGroupsSize != boundsGroups", "UploadRainTable(field)");
+        c.True(precipDrawBody.Contains("rainFoldNoiseTexture == 0", StringComparison.Ordinal)
+                && precipDrawBody.Contains("DrainPendingGlErrors(\"before ordered weather pass\"", StringComparison.Ordinal),
+            "PrecipitationVolume arms its outer error drain when rainFoldNoiseTexture needs creation");
+
+        string rainFoldSrc = File.ReadAllText(Path.Combine(renderDir, "LodTerrainRenderer.RainFoldNoise.cs"));
+        string rainFoldBody = SliceMethod(rainFoldSrc, "static int UploadRainFoldNoise()", "static float RainCurtainLatticeHash(");
+        c.True(rainFoldBody.Contains("LodGlPixelUnpackGuard.CaptureAndReset(alignment: 4, include3D: true)", StringComparison.Ordinal)
+                && rainFoldBody.Contains("unpackGuard.Restore();", StringComparison.Ordinal),
+            "UploadRainFoldNoise guards 3D pixel-unpack state");
+
+        string classifierSrc = File.ReadAllText(Path.Combine(renderDir, "Gpu", "LodHzbClassifier.cs"));
+        AssertGatedPreSetupDrain(
+            SliceMethod(classifierSrc, "public void Classify(", "void ReadPending()"),
+            "if (!willWork) return;",
+            "LodGlErrorIsolation.DrainPending(",
+            "LodGlStateGuard.Capture(",
+            "LodHzbClassifier.Classify");
+
+        string packedSrc = File.ReadAllText(Path.Combine(renderDir, "Gpu", "LodGpuPackedDrawBackend.cs"));
+        string expandedSrc = File.ReadAllText(Path.Combine(renderDir, "Gpu", "LodGpuDrawBackend.cs"));
+        c.True(packedSrc.Contains("AbortCull(\"packed cull pass\")", StringComparison.Ordinal)
+                && packedSrc.Contains("AbortCull(\"two-pass cull pass\")", StringComparison.Ordinal)
+                && packedSrc.Contains("AbortCull(\"pass-2 cull pass\")", StringComparison.Ordinal)
+                && packedSrc.Contains("if (!Restore(cullState, \"packed cull pass\"))", StringComparison.Ordinal)
+                && packedSrc.Contains("if (!Restore(cullState, \"two-pass cull pass\"))", StringComparison.Ordinal)
+                && expandedSrc.Contains("AbortCull(\"cull pass\")", StringComparison.Ordinal)
+                && expandedSrc.Contains("if (!Restore(cullState, \"cull pass\"))", StringComparison.Ordinal),
+            "Both indirect draw backends unconditionally clear inCull and restore SSBO state on BeginCull/EndCull errors");
+
+        // Executable GL.GetError() site inventory: every file under VintageHorizons/src/ containing
+        // an executable GL.GetError() call must be explicitly listed here so new checked GL sites
+        // cannot be added without reviewing their error-isolation boundary.
+        string srcRoot = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src");
+        var expectedGlErrorFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Render/Gpu/LodGpuArenaBackend.cs",
+            "Render/Gpu/LodGpuCullPass.cs",
+            "Render/Gpu/LodGpuDepthCopyProbe.cs",
+            "Render/Gpu/LodGpuDepthPyramid.cs",
+            "Render/Gpu/LodGpuDrawBackend.cs",
+            "Render/Gpu/LodGpuPackedDrawBackend.cs",
+            "Render/Gpu/LodGpuRuntimeProbe.cs",
+            "Render/Gpu/LodHzbClassifier.cs",
+            "Render/LodTerrainRenderer.CloudShadowProjection.cs",
+            "Render/LodTerrainRenderer.HorizonShadowMap.cs",
+            "Render/LodTerrainRenderer.LodShadowMap.cs",
+            "Render/LodTerrainRenderer.PrecipitationVolume.cs",
+            "Render/LodTerrainRenderer.RainFoldNoise.cs",
+            "Render/LodTerrainRenderer.RainShafts.cs",
+            "Render/LodTerrainRenderer.SilhouetteFog.cs",
+            "Render/LodTerrainRenderer.SkyWitness.cs",
+            "Render/LodTerrainRenderer.Taa.cs",
+            "Render/LodTerrainRenderer.WaterDepth.cs",
+            "Render/LodTerrainRenderer.WaterOit.cs",
+            "Render/LodTerrainRenderer.WaterRepair.cs",
+            "Render/LodTerrainRenderer.cs",
+        };
+        var actualGlErrorFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string path in Directory.EnumerateFiles(srcRoot, "*.cs", SearchOption.AllDirectories))
+        {
+            string rel = Path.GetRelativePath(srcRoot, path).Replace('\\', '/');
+            foreach (string rawLine in File.ReadLines(path))
+            {
+                int commentAt = rawLine.IndexOf("//", StringComparison.Ordinal);
+                string code = commentAt >= 0 ? rawLine[..commentAt] : rawLine;
+                if (code.Contains("GL.GetError()", StringComparison.Ordinal))
+                {
+                    actualGlErrorFiles.Add(rel);
+                    break;
+                }
+            }
+        }
+        var unexpectedFiles = actualGlErrorFiles.Except(expectedGlErrorFiles).OrderBy(x => x).ToList();
+        c.Eq(0, unexpectedFiles.Count,
+            "every source file with executable GL.GetError() is explicitly classified for error isolation"
+            + (unexpectedFiles.Count > 0 ? " (unclassified: " + string.Join(", ", unexpectedFiles) + ")" : ""));
     }
 
     sealed class ErrorCheckProbeBackend : ILodGpuDrawBackend

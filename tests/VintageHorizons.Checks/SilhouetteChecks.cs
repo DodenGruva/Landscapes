@@ -3405,14 +3405,22 @@ public static class SilhouetteChecks
         int batchStart = fog.IndexOf("void UploadSilhouetteFogBatch(", StringComparison.Ordinal);
         int batchEnd = batchStart < 0 ? -1 : fog.IndexOf("void RollbackSilhouetteFogTexture(", batchStart, StringComparison.Ordinal);
         string batchBody = batchStart >= 0 && batchEnd > batchStart ? fog[batchStart..batchEnd] : "";
+        string unpackGuardSrc = Source("src", "Render", "Gpu", "LodGlPixelUnpackGuard.cs");
         c.True(batchBody.Contains("TryEstablishBaseline", StringComparison.Ordinal)
-                && batchBody.Contains("PixelUnpackBufferBinding", StringComparison.Ordinal)
-                && batchBody.Contains("UnpackRowLength", StringComparison.Ordinal)
-                && batchBody.Contains("UnpackAlignment", StringComparison.Ordinal)
+                && batchBody.Contains("LodGlPixelUnpackGuard.CaptureAndReset(alignment: 4, include3D: true)", StringComparison.Ordinal)
+                && batchBody.Contains("unpackGuard.Restore();", StringComparison.Ordinal)
                 && batchBody.Contains("GL.GetError()", StringComparison.Ordinal)
                 && batchBody.Contains("RollbackSilhouetteFogTexture(next, nextReused);", StringComparison.Ordinal)
-                && batchBody.Contains("RollbackSilhouetteFogTexture(nextResidual, residualReused);", StringComparison.Ordinal),
-            "UploadSilhouetteFogBatch guards pixel-unpack state, runs one isolated batch GL.GetError(), and rolls back on failure");
+                && batchBody.Contains("RollbackSilhouetteFogTexture(nextResidual, residualReused);", StringComparison.Ordinal)
+                && unpackGuardSrc.Contains("PixelUnpackBufferBinding", StringComparison.Ordinal)
+                && unpackGuardSrc.Contains("UnpackRowLength", StringComparison.Ordinal)
+                && unpackGuardSrc.Contains("UnpackSkipPixels", StringComparison.Ordinal)
+                && unpackGuardSrc.Contains("UnpackSkipRows", StringComparison.Ordinal)
+                && unpackGuardSrc.Contains("UnpackImageHeight", StringComparison.Ordinal)
+                && unpackGuardSrc.Contains("UnpackSkipImages", StringComparison.Ordinal)
+                && unpackGuardSrc.Contains("UnpackAlignment", StringComparison.Ordinal)
+                && unpackGuardSrc.Contains("UnpackSwapBytes", StringComparison.Ordinal),
+            "UploadSilhouetteFogBatch guards 2D/3D pixel-unpack state, runs one isolated batch GL.GetError(), and rolls back on failure");
 
         c.True(fog.Contains("frameCounter == silhouetteFogLastPublishFrame", StringComparison.Ordinal)
                 && fog.Contains("silhouetteFogLastPublishFrame = frameCounter;", StringComparison.Ordinal),

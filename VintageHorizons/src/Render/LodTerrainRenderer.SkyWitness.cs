@@ -700,17 +700,39 @@ public partial class LodTerrainRenderer
             if (skyVerifyTexels.Length != expected.Length) skyVerifyTexels = new int[expected.Length];
             int packBuffer = GL.GetInteger(GetPName.PixelPackBufferBinding);
             int packRowLength = GL.GetInteger(GetPName.PackRowLength);
+            int packSkipRows = GL.GetInteger(GetPName.PackSkipRows);
+            int packSkipPixels = GL.GetInteger(GetPName.PackSkipPixels);
             int packAlignment = GL.GetInteger(GetPName.PackAlignment);
-            GL.BindBuffer(BufferTarget.PixelPackBuffer, 0);
-            GL.PixelStore(PixelStoreParameter.PackRowLength, 0);
-            GL.PixelStore(PixelStoreParameter.PackAlignment, 4);
-            GL.ActiveTexture(TextureUnit.Texture0 + unit);
-            GL.BindTexture(TextureTarget.Texture2D, texture.TextureId);
-            GL.GetTexImage(TextureTarget.Texture2D, 0, PixelFormat.Bgra, PixelType.UnsignedByte,
-                skyVerifyTexels);
-            GL.PixelStore(PixelStoreParameter.PackAlignment, packAlignment);
-            GL.PixelStore(PixelStoreParameter.PackRowLength, packRowLength);
-            GL.BindBuffer(BufferTarget.PixelPackBuffer, packBuffer);
+            ErrorCode readbackError;
+            try
+            {
+                GL.BindBuffer(BufferTarget.PixelPackBuffer, 0);
+                GL.PixelStore(PixelStoreParameter.PackRowLength, 0);
+                GL.PixelStore(PixelStoreParameter.PackSkipRows, 0);
+                GL.PixelStore(PixelStoreParameter.PackSkipPixels, 0);
+                GL.PixelStore(PixelStoreParameter.PackAlignment, 4);
+                GL.ActiveTexture(TextureUnit.Texture0 + unit);
+                GL.BindTexture(TextureTarget.Texture2D, texture.TextureId);
+                GL.GetTexImage(TextureTarget.Texture2D, 0, PixelFormat.Bgra, PixelType.UnsignedByte,
+                    skyVerifyTexels);
+                readbackError = GL.GetError();
+            }
+            finally
+            {
+                GL.PixelStore(PixelStoreParameter.PackAlignment, packAlignment);
+                GL.PixelStore(PixelStoreParameter.PackSkipPixels, packSkipPixels);
+                GL.PixelStore(PixelStoreParameter.PackSkipRows, packSkipRows);
+                GL.PixelStore(PixelStoreParameter.PackRowLength, packRowLength);
+                GL.BindBuffer(BufferTarget.PixelPackBuffer, packBuffer);
+            }
+            if (readbackError != ErrorCode.NoError)
+            {
+                skyVerifyErrors++;
+                if (TakeSkyLine(now))
+                    capi.Logger.Warning(
+                        "[Landscapes] sky verify: mask readback at frame {0} raised GL error {1}",
+                        frameCounter, readbackError);
+            }
             skyVerifyUploads++;
 
             int differing = 0;

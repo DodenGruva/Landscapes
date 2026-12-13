@@ -460,7 +460,8 @@ public partial class LodTerrainRenderer
             bool halfAllocDue = field != null && (halfWeatherFramebuffer == 0
                 || halfWeatherWidth != (primary.Width + 1) / 2
                 || halfWeatherHeight != (primary.Height + 1) / 2);
-            if (weatherGroupsSize != boundsGroups || halfAllocDue)
+            if (weatherGroupsSize != boundsGroups || halfAllocDue
+                || (field != null && rainFoldNoiseTexture == 0))
                 precipitationErrorChecksLeft = PrecipitationStartupErrorChecks;
             if (precipitationErrorChecksLeft > 0)
                 DrainPendingGlErrors("before ordered weather pass", ref precipitationReportedPendingError);

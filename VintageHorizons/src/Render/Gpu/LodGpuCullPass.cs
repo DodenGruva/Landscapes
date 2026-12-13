@@ -66,7 +66,8 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
     readonly ILodGlStateApi stateApi = new LodOpenGlStateApi();
     int program;
     int twoPassProgram;
-    int errorChecksRemaining = 4;
+    int singlePassErrorChecksRemaining = 4;
+    int twoPassErrorChecksRemaining = 4;
 
     // Resolved once at link time rather than per dispatch. Ten glGetUniformLocation calls
     // three times a frame is not a measured cost, but the lookup is a driver-side string
@@ -114,6 +115,23 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
 
     public bool Available => program != 0 && !disabled;
     public bool TwoPassAvailable => twoPassProgram != 0 && !disabled;
+
+    /// <summary>
+    /// True when the next dispatch for the requested program and bucket will issue a
+    /// <c>GL.GetError()</c> check (either during that program's 4-dispatch warm-up or when a
+    /// diagnostic live-telemetry sample is due). Callers use this at their outer pass boundary
+    /// to drain foreign pending GL errors without steady-state <c>glGetError()</c> syncs.
+    /// </summary>
+    public bool WillCheckErrors(bool twoPass, LodGpuCullBucket bucket)
+    {
+        if (twoPass ? !TwoPassAvailable : !Available) return false;
+        if ((twoPass ? twoPassErrorChecksRemaining : singlePassErrorChecksRemaining) > 0)
+            return true;
+        if (!CountersWanted || telemetryDisabled) return false;
+        int bucketIndex = (int)bucket;
+        return (uint)bucketIndex < (uint)framesSinceTelemetry.Length
+            && framesSinceTelemetry[bucketIndex] >= FramesBetweenTelemetrySamples - 1;
+    }
 
     public string LastFailure { get; private set; } = "";
 
@@ -296,9 +314,9 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
                 }
             }
 
-            if (errorChecksRemaining > 0)
+            if (singlePassErrorChecksRemaining > 0)
             {
-                errorChecksRemaining--;
+                singlePassErrorChecksRemaining--;
                 ErrorCode error = GL.GetError();
                 if (error != ErrorCode.NoError) return Disable("culling raised " + error);
             }
@@ -385,9 +403,9 @@ internal sealed class LodGpuCullPass : ILodGpuCullDispatch, IDisposable
                 }
             }
 
-            if (errorChecksRemaining > 0)
+            if (twoPassErrorChecksRemaining > 0)
             {
-                errorChecksRemaining--;
+                twoPassErrorChecksRemaining--;
                 ErrorCode error = GL.GetError();
                 if (error != ErrorCode.NoError)
                 {

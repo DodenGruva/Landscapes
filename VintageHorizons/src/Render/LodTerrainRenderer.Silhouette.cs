@@ -1,5 +1,6 @@
 using Vintagestory.API.Client;
 using Vintagestory.API.MathTools;
+using Vintagestory.Client.NoObf;
 using VintageHorizons.Silhouette;
 
 namespace VintageHorizons;
@@ -498,6 +499,7 @@ public partial class LodTerrainRenderer
     {
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
         long bytes = 0;
+        bool drainedEngineUpload = false;
         for (int n = 0; n < SilhouetteUploadsPerFrame
              && silhouettes.TryTakeFinished(out LodSilhouetteClient.MeshResult result); n++)
         {
@@ -506,6 +508,12 @@ public partial class LodTerrainRenderer
                 if (silhouetteMeshes.Remove(result.Key, out SilhouetteGpuMesh? removed))
                     removed.Dispose();
                 continue;
+            }
+
+            if (!drainedEngineUpload && ClientSettings.GlErrorChecking)
+            {
+                DrainPendingGlErrors("before engine silhouette mesh upload", ref engineUploadReportedPendingError);
+                drainedEngineUpload = true;
             }
 
             silhouetteMeshes.TryGetValue(result.Key, out SilhouetteGpuMesh? old);

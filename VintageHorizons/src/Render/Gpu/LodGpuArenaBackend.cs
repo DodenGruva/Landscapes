@@ -19,6 +19,7 @@ internal sealed class LodGpuOpenGlArenaBackend : ILodGpuArenaBackend
     readonly ILodGlStateApi stateApi;
     readonly Action<string> warn;
     bool reported;
+    bool pendingErrorReported;
 
     public int PageAllocationFailures { get; private set; }
     public int TransferFailures { get; private set; }
@@ -33,6 +34,8 @@ internal sealed class LodGpuOpenGlArenaBackend : ILodGpuArenaBackend
     public int CreatePage(LodGpuArenaKind kind, long bytes)
     {
         if (bytes <= 0 || bytes > int.MaxValue) return 0;
+
+        DrainPendingErrors("before GPU arena page allocation");
 
         int handle = 0;
         bool created = WithCopyWriteBinding(() =>
@@ -58,6 +61,8 @@ internal sealed class LodGpuOpenGlArenaBackend : ILodGpuArenaBackend
     {
         if (page == 0 || data.Length == 0 || offset < 0) return false;
 
+        DrainPendingErrors("before GPU arena upload");
+
         bool uploaded;
         fixed (byte* source = data)
         {
@@ -81,6 +86,8 @@ internal sealed class LodGpuOpenGlArenaBackend : ILodGpuArenaBackend
     public unsafe bool TryRead(LodGpuArenaKind kind, int page, long offset, Span<byte> destination)
     {
         if (page == 0 || destination.Length == 0 || offset < 0) return false;
+
+        DrainPendingErrors("before GPU arena verification readback");
 
         bool read;
         fixed (byte* target = destination)
@@ -171,6 +178,13 @@ internal sealed class LodGpuOpenGlArenaBackend : ILodGpuArenaBackend
         }
         return result;
     }
+
+    void DrainPendingErrors(string where) =>
+        LodGlErrorIsolation.DrainPending(
+            static () => (int)GL.GetError(),
+            ref pendingErrorReported,
+            warn,
+            where);
 
     /// <summary>
     /// One warning per session. A driver that refuses one page usually refuses many, and

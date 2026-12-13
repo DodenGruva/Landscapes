@@ -936,20 +936,10 @@ public partial class LodTerrainRenderer
 
         LodGlStateSnapshot state = LodGlStateGuard.Capture(
             silhouetteFogStateApi, LodGlStateMask.Texture2DUnit0);
-        int prevUnpackBuffer = GL.GetInteger(GetPName.PixelUnpackBufferBinding);
-        int prevUnpackRowLength = GL.GetInteger(GetPName.UnpackRowLength);
-        int prevUnpackSkipPixels = GL.GetInteger(GetPName.UnpackSkipPixels);
-        int prevUnpackSkipRows = GL.GetInteger(GetPName.UnpackSkipRows);
-        int prevUnpackAlignment = GL.GetInteger(GetPName.UnpackAlignment);
+        LodGlPixelUnpackGuard unpackGuard = LodGlPixelUnpackGuard.CaptureAndReset(alignment: 4, include3D: true);
         Exception? failure = null;
         try
         {
-            if (prevUnpackBuffer != 0) GL.BindBuffer(BufferTarget.PixelUnpackBuffer, 0);
-            if (prevUnpackRowLength != 0) GL.PixelStore(PixelStoreParameter.UnpackRowLength, 0);
-            if (prevUnpackSkipPixels != 0) GL.PixelStore(PixelStoreParameter.UnpackSkipPixels, 0);
-            if (prevUnpackSkipRows != 0) GL.PixelStore(PixelStoreParameter.UnpackSkipRows, 0);
-            if (prevUnpackAlignment != 4) GL.PixelStore(PixelStoreParameter.UnpackAlignment, 4);
-
             GL.ActiveTexture(TextureUnit.Texture0);
             next = UploadSilhouetteFogTextureSlot(
                 arrays.HalfTexels, arrays.Width, arrays.Height, usePool, out nextReused);
@@ -971,11 +961,7 @@ public partial class LodTerrainRenderer
         }
         finally
         {
-            if (prevUnpackAlignment != 4) GL.PixelStore(PixelStoreParameter.UnpackAlignment, prevUnpackAlignment);
-            if (prevUnpackSkipRows != 0) GL.PixelStore(PixelStoreParameter.UnpackSkipRows, prevUnpackSkipRows);
-            if (prevUnpackSkipPixels != 0) GL.PixelStore(PixelStoreParameter.UnpackSkipPixels, prevUnpackSkipPixels);
-            if (prevUnpackRowLength != 0) GL.PixelStore(PixelStoreParameter.UnpackRowLength, prevUnpackRowLength);
-            if (prevUnpackBuffer != 0) GL.BindBuffer(BufferTarget.PixelUnpackBuffer, prevUnpackBuffer);
+            unpackGuard.Restore();
             if (!LodGlStateGuard.TryRestore(
                     silhouetteFogStateApi, state, out string restoreFailure))
                 failure ??= new InvalidOperationException(
@@ -1190,6 +1176,27 @@ public partial class LodTerrainRenderer
         if (Mat4f.Invert(silhouetteFogInvProjection, projection) == null
             || Mat4f.Invert(silhouetteFogInvView, view) == null)
             return;
+
+        bool checkErrors = silhouetteFogErrorChecksLeft > 0;
+        if (checkErrors)
+        {
+            DrainPendingGlErrors(
+                "before volumetric seam fog",
+                ref silhouetteFogReportedPendingError,
+                out LodGlDrainStatus drainStatus);
+            if (drainStatus == LodGlDrainStatus.ContextLost)
+            {
+                StopSilhouetteFog("OpenGL context was lost before volumetric seam fog");
+                return;
+            }
+            if (drainStatus == LodGlDrainStatus.Exhausted)
+            {
+                // Foreign error queue did not clear within the cap: keep drawing seam fog without
+                // attributing an un-baselined error to this pass or spending its check budget.
+                checkErrors = false;
+            }
+        }
+
         if (silhouetteFogVao == 0) silhouetteFogVao = GL.GenVertexArray();
 
         float residualElapsed = SilhouetteFogResidualElapsed(Stopwatch.GetTimestamp());
@@ -1197,22 +1204,6 @@ public partial class LodTerrainRenderer
         if (silhouetteFogResidualTexture != 0 && residualElapsed >= silhouetteFogResidualMaxWeight)
             DisposeSilhouetteFogResidual(allowPool: SilhouetteFogUseTexturePool);
         bool residualActive = silhouetteFogResidualTexture != 0;
-
-        bool checkErrors = silhouetteFogErrorChecksLeft > 0;
-        string advisory = "";
-        if (checkErrors && !LodGlErrorIsolation.TryEstablishBaseline(
-                () => (int)GL.GetError(), out advisory, out string baselineFailure))
-        {
-            StopSilhouetteFog(baselineFailure);
-            return;
-        }
-        if (checkErrors && advisory.Length > 0 && !silhouetteFogReportedPendingError)
-        {
-            silhouetteFogReportedPendingError = true;
-            capi.Logger.Warning(
-                "[Landscapes] {0} before volumetric seam fog; those errors came from an "
-                + "earlier renderer.", advisory);
-        }
 
         LodGlStateSnapshot state = LodGlStateGuard.Capture(silhouetteFogStateApi,
             LodGlStateMask.Program | LodGlStateMask.Framebuffers
@@ -1584,20 +1575,21 @@ public partial class LodTerrainRenderer
             if (!LodGlStateGuard.TryRestore(silhouetteFogStateApi, state, out string restoreFailure))
                 failure ??= new InvalidOperationException(
                     "state restore after volumetric seam fog failed: " + restoreFailure);
+            // Validate all of our own fog + raw GL restore calls strictly before invoking incoming.Use(),
+            // so a foreign Harmony postfix on the restored shader cannot be attributed to seam fog.
+            if (checkErrors)
+            {
+                silhouetteFogErrorChecksLeft--;
+                ErrorCode error = GL.GetError();
+                if (error != ErrorCode.NoError)
+                    failure ??= new InvalidOperationException(
+                        "volumetric seam fog raised OpenGL " + error);
+            }
             if (incoming != null && ShaderProgramBase.CurrentShaderProgram != incoming)
             {
                 incoming.Use();
                 if (ReferenceEquals(incoming, prog)) RebindOwnSamplers(prog!);
             }
-        }
-
-        if (checkErrors)
-        {
-            silhouetteFogErrorChecksLeft--;
-            ErrorCode error = GL.GetError();
-            if (error != ErrorCode.NoError)
-                failure ??= new InvalidOperationException(
-                    "volumetric seam fog raised OpenGL " + error);
         }
 
         if (failure == null) return;

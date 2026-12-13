@@ -2091,6 +2091,10 @@ public partial class LodTerrainRenderer : IRenderer
 
     bool opaqueReportedPendingError;
     bool opaquePendingErrorsDrainedThisFrame;
+    bool linearSamplerReportedPendingError;
+    bool noiseLutReportedPendingError;
+    bool engineUploadReportedPendingError;
+    bool skyMaskVerifyReportedPendingError;
 
     /// <summary>
     /// Clears any GL errors left queued by earlier passes before a checked pass starts so
@@ -2102,6 +2106,14 @@ public partial class LodTerrainRenderer : IRenderer
             ref reported,
             message => capi.Logger.Warning("{0}", message),
             where);
+
+    void DrainPendingGlErrors(string where, ref bool reported, out LodGlDrainStatus status) =>
+        LodGlErrorIsolation.DrainPending(
+            static () => (int)GL.GetError(),
+            ref reported,
+            message => capi.Logger.Warning("{0}", message),
+            where,
+            out status);
 
     /// <summary>
     /// Split cached opaque terrain at the measured 512-block boundary. The near bucket draws
@@ -4746,6 +4758,8 @@ public partial class LodTerrainRenderer : IRenderer
         LodPhaseStart phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
         try
         {
+            if (ClientSettings.GlErrorChecking)
+                DrainPendingGlErrors("before engine water mesh upload", ref engineUploadReportedPendingError);
             return capi.Render.UploadMesh(mesh);
         }
         finally
@@ -5896,6 +5910,8 @@ public partial class LodTerrainRenderer : IRenderer
             // on the creation branch only, and texelFetch ignores filtering regardless.
             LoadedTexture texture = readinessMaskTexture
                 ?? new LoadedTexture(capi, 0, readinessMask.Width, readinessMask.Height);
+            if (SkyMaskVerify)
+                DrainPendingGlErrors("before readiness mask upload", ref skyMaskVerifyReportedPendingError);
             UploadOwnTexture(readinessMask.Texels, ReadinessMaskUnit, ref texture);
             if (texture.TextureId <= 0)
                 throw new InvalidOperationException("Readiness mask texture was not created.");
@@ -7877,6 +7893,12 @@ public partial class LodTerrainRenderer : IRenderer
     void RenderFrame(float deltaTime, EnumRenderStage stage)
     {
         if (!preparedFrameReady || prog == null) return;
+        // Pre-warm one-shot GL resources and pending climate/season tables before any checked pass
+        // runs so their own error drains never run mid-pass after a depth prepass or uniform setup.
+        if (indirectDrawingThisFrame && ActiveNearBuilder is { Packed: true })
+            EnsureLinearSamplers();
+        EnsureNoiseLut3d();
+        UploadClimateTables();
         opaquePendingErrorsDrainedThisFrame = false;
         if (indirectDrawingThisFrame && ActiveDrawer is { IsWarmingUp: true })
         {
@@ -9126,25 +9148,6 @@ public partial class LodTerrainRenderer : IRenderer
             return;
         }
 
-        // Drain foreign pending GL errors only when the indirect backend will actually check
-        // errors this frame (startup warm-up already drained at RenderFrame entry; steady frames
-        // only drain on actual buffer growth), keeping steady frames free of per-frame glGetError
-        // syncs (G373) while keeping pass setup errors unswallowed.
-        if (!opaquePendingErrorsDrainedThisFrame)
-        {
-            bool twoPassCullActive = twoPassThisFrame && prevHzbValid && depthPyramid is { Allocated: true };
-            bool nearCullActive = !twoPassThisFrame && GpuCullEnabled && DepthPyramidEnabled
-                && cullPass is { Available: true } && depthPyramid is { Allocated: true } && LastHzbBuild.Built;
-            bool farCullActive = GpuCullEnabled && DepthPyramidEnabled
-                && cullPass is { Available: true } && depthPyramid is { Allocated: true };
-            bool willCheck = activeDrawer.WillCheckErrors(
-                    nearBuilder, withCull: nearCullActive, twoPass: twoPassCullActive)
-                || (depthSplitThisFrame && ActiveFarBuilder != null
-                    && activeDrawer.WillCheckErrors(ActiveFarBuilder, withCull: farCullActive, twoPass: false));
-            if (willCheck)
-                DrainPendingGlErrors("before cached opaque terrain pass", ref opaqueReportedPendingError);
-        }
-
         if (twoPassThisFrame)
         {
             DrawTwoPassIndirectOpaque();
@@ -9163,12 +9166,54 @@ public partial class LodTerrainRenderer : IRenderer
         LastIndirectLeftovers = indirectLeftovers.Count;
     }
 
+    /// <summary>
+    /// Pure per-submission drain predicate for indirect opaque draws: drains foreign pending GL
+    /// errors only when this submission has drawable commands, has not already drained earlier in
+    /// the frame, and either the drawer or the actually eligible cull request will run a
+    /// <c>GL.GetError()</c> check. Empty or cull-ineligible submissions (such as a failed depth
+    /// pyramid) never arm steady-state <c>glGetError()</c> syncs (G373).
+    /// </summary>
+    internal static bool ShouldDrainOpaqueSubmission(
+        bool alreadyDrainedThisFrame,
+        LodGpuIndirectBuilder builder,
+        LodGpuIndirectDrawer drawer,
+        LodGpuCullPass? cullPass,
+        bool cullWanted,
+        bool twoPass,
+        LodGpuCullBucket bucket)
+    {
+        if (alreadyDrainedThisFrame) return false;
+        if (builder.CommandCount == 0 || builder.Batches.Count == 0) return false;
+
+        bool willCull = cullWanted && builder.Boxes.Length > 0;
+        bool cullWillCheck = willCull && cullPass != null
+            && cullPass.WillCheckErrors(twoPass: twoPass, bucket);
+        return cullWillCheck
+            || drawer.WillCheckErrors(builder, withCull: !twoPass && willCull, twoPass: twoPass && willCull);
+    }
+
+    /// <summary>
+    /// Pure per-pass drain predicate for temporal two-pass HZB rescue culling (Pass 2), evaluated
+    /// after the midpoint pyramid rebuild against the actual Pass-2 <see cref="LodGpuCullRequest"/>.
+    /// </summary>
+    internal static bool ShouldDrainPass2Cull(
+        LodGpuIndirectBuilder builder,
+        LodGpuCullPass? cullPass,
+        bool pass2CullWanted) =>
+        pass2CullWanted
+        && builder.CommandCount > 0
+        && builder.Batches.Count > 0
+        && builder.Boxes.Length > 0
+        && cullPass != null
+        && cullPass.WillCheckErrors(twoPass: false, LodGpuCullBucket.SplitFar);
+
     void EnsureLinearSamplers()
     {
         if (linearSamplersAttempted) return;
         linearSamplersAttempted = true;
         try
         {
+            DrainPendingGlErrors("before linear sampler setup", ref linearSamplerReportedPendingError);
             int clamp = GL.GenSampler();
             int repeat = GL.GenSampler();
             int seasonMip = GL.GenSampler();
@@ -9233,9 +9278,12 @@ public partial class LodTerrainRenderer : IRenderer
     {
         uploadedMax = 0;
         int texId = 0;
+        int prevActive = GL.GetInteger(GetPName.ActiveTexture);
+        GL.ActiveTexture(TextureUnit.Texture0 + SeasonColumnUnit);
+        int prevBinding = GL.GetInteger(GetPName.TextureBinding2D);
+        LodGlPixelUnpackGuard unpackGuard = LodGlPixelUnpackGuard.CaptureAndReset(alignment: 4, include3D: false);
         try
         {
-            GL.ActiveTexture(TextureUnit.Texture0 + SeasonColumnUnit);
             DrainGlErrorsBounded();
             texId = GL.GenTexture();
             if (texId == 0) return null;
@@ -9277,6 +9325,12 @@ public partial class LodTerrainRenderer : IRenderer
                 catch { }
             }
             return null;
+        }
+        finally
+        {
+            unpackGuard.Restore();
+            GL.BindTexture(TextureTarget.Texture2D, prevBinding);
+            GL.ActiveTexture((TextureUnit)prevActive);
         }
     }
 
@@ -9323,15 +9377,14 @@ public partial class LodTerrainRenderer : IRenderer
         int prevActive = GL.GetInteger(GetPName.ActiveTexture);
         GL.ActiveTexture(TextureUnit.Texture0);
         int prevBinding = GL.GetInteger(GetPName.TextureBinding3D);
-        int prevAlign = GL.GetInteger(GetPName.UnpackAlignment);
+        LodGlPixelUnpackGuard unpackGuard = LodGlPixelUnpackGuard.CaptureAndReset(alignment: 1, include3D: true);
         int tex = 0;
         try
         {
-            while (GL.GetError() != ErrorCode.NoError) { }
+            DrainPendingGlErrors("before 3D noise LUT creation", ref noiseLutReportedPendingError);
             tex = GL.GenTexture();
             if (tex == 0) return;
             GL.BindTexture(TextureTarget.Texture3D, tex);
-            GL.PixelStore(PixelStoreParameter.UnpackAlignment, 1);
             GL.TexParameter(TextureTarget.Texture3D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.Repeat);
             GL.TexParameter(TextureTarget.Texture3D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.Repeat);
             GL.TexParameter(TextureTarget.Texture3D, TextureParameterName.TextureWrapR, (int)TextureWrapMode.Repeat);
@@ -9357,7 +9410,7 @@ public partial class LodTerrainRenderer : IRenderer
         }
         finally
         {
-            GL.PixelStore(PixelStoreParameter.UnpackAlignment, prevAlign);
+            unpackGuard.Restore();
             GL.BindTexture(TextureTarget.Texture3D, prevBinding);
             GL.ActiveTexture((TextureUnit)prevActive);
         }
@@ -9939,7 +9992,16 @@ public partial class LodTerrainRenderer : IRenderer
         bool drew = false;
         try
         {
+            if (GpuCullEnabled && DepthPyramidEnabled && cullPass != null && !cullPass.Available)
+                cullPass.TryCreate();
             LodGpuTwoPassCullRequest pass1Cull = BuildTwoPassCullRequest();
+            if (ShouldDrainOpaqueSubmission(
+                    opaquePendingErrorsDrainedThisFrame, builder, drawer, cullPass,
+                    cullWanted: pass1Cull.Wanted, twoPass: true, LodGpuCullBucket.SplitNear))
+            {
+                DrainPendingGlErrors("before cached opaque terrain pass", ref opaqueReportedPendingError);
+                opaquePendingErrorsDrainedThisFrame = true;
+            }
             drew = drawer.DrawTwoPass(
                 builder,
                 pass1Cull,
@@ -9967,7 +10029,13 @@ public partial class LodTerrainRenderer : IRenderer
                     }
                     finally { span.End(); }
                 },
-                buildPass2Cull: () => BuildCullRequest(LodGpuCullBucket.SplitFar),
+                buildPass2Cull: () =>
+                {
+                    LodGpuCullRequest pass2Cull = BuildCullRequest(LodGpuCullBucket.SplitFar);
+                    if (ShouldDrainPass2Cull(builder, cullPass, pass2Cull.Wanted))
+                        DrainPendingGlErrors("before two-pass HZB rescue cull", ref opaqueReportedPendingError);
+                    return pass2Cull;
+                },
                 drawPass2: () => IssuePackedPrepassAndColor(
                     drawer, builder, drawProgram, viewDistance,
                     useDepthPrepass: false,
@@ -10225,9 +10293,17 @@ public partial class LodTerrainRenderer : IRenderer
                 : cullBucket == LodGpuCullBucket.SplitNear
                     ? "vh:opaque near color solid"
                     : "vh:opaque color solid";
+            LodGpuCullRequest cullRequest = BuildCullRequest(cullBucket);
+            if (ShouldDrainOpaqueSubmission(
+                    opaquePendingErrorsDrainedThisFrame, builder, drawer, cullPass,
+                    cullWanted: cullRequest.Wanted, twoPass: false, cullBucket))
+            {
+                DrainPendingGlErrors("before cached opaque terrain pass", ref opaqueReportedPendingError);
+                opaquePendingErrorsDrainedThisFrame = true;
+            }
             drew = drawer.DrawCustom(
                 builder,
-                BuildCullRequest(cullBucket),
+                cullRequest,
                 () => IssuePackedPrepassAndColor(
                     drawer, builder, drawProgram, viewDistance,
                     useDepthPrepass,

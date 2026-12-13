@@ -41,6 +41,7 @@ public partial class LodTerrainRenderer
         int texture = GL.GenTexture();
         if (texture == 0) throw new InvalidOperationException("could not create the rain curtain noise texture");
         const TextureTarget target = TextureTarget.Texture3D;
+        LodGlPixelUnpackGuard unpackGuard = LodGlPixelUnpackGuard.CaptureAndReset(alignment: 4, include3D: true);
         try
         {
             GL.BindTexture(target, texture);
@@ -49,7 +50,6 @@ public partial class LodTerrainRenderer
             GL.TexParameter(target, TextureParameterName.TextureWrapS, (int)TextureWrapMode.Repeat);
             GL.TexParameter(target, TextureParameterName.TextureWrapT, (int)TextureWrapMode.Repeat);
             GL.TexParameter(target, TextureParameterName.TextureWrapR, (int)TextureWrapMode.Repeat);
-            GL.PixelStore(PixelStoreParameter.UnpackAlignment, 4);
             GL.TexImage3D(target, 0, PixelInternalFormat.Rgba8, RainCurtainWidth, RainCurtainHeight, RainCurtainDepth,
                 0, PixelFormat.Rgba, PixelType.UnsignedByte, MakeRainCurtainNoise());
             GL.GenerateMipmap(GenerateMipmapTarget.Texture3D);
@@ -62,6 +62,10 @@ public partial class LodTerrainRenderer
         {
             GL.DeleteTexture(texture);
             throw;
+        }
+        finally
+        {
+            unpackGuard.Restore();
         }
     }
 

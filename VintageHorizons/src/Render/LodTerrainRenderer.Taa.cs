@@ -359,12 +359,15 @@ public partial class LodTerrainRenderer
             return;
         }
 
+        bool needsAlloc = NeedsTaaResourceAllocation(primary);
+        if (taaErrorChecksLeft > 0 || needsAlloc)
+            DrainPendingGlErrors("before the anti-aliasing depth snapshot", ref taaReportedPendingError);
+
         LodGlStateSnapshot state = LodGlStateGuard.Capture(taaStateApi,
             LodGlStateMask.Framebuffers | LodGlStateMask.Texture2DUnit0);
         bool scissor = GL.IsEnabled(EnableCap.ScissorTest);
         try
         {
-            DrainPendingTaaErrors("before the anti-aliasing depth snapshot");
             EnsureTaaResources(primary);
 
             // A blit honours the scissor test and nothing else in the fragment pipeline.
@@ -618,6 +621,11 @@ public partial class LodTerrainRenderer
         taaLastResetReason = reason;
     }
 
+    bool NeedsTaaResourceAllocation(FrameBufferRef primary) =>
+        taaVao == 0 || taaBeforeDepthTexture == 0
+        || taaWidth != primary.Width || taaHeight != primary.Height
+        || taaSourceDepthTexture != primary.DepthTextureId;
+
     void EnsureTaaResources(FrameBufferRef primary)
     {
         if (taaVao == 0) taaVao = GL.GenVertexArray();
@@ -745,16 +753,7 @@ public partial class LodTerrainRenderer
     void DrainPendingTaaErrors(string where)
     {
         if (taaErrorChecksLeft <= 0) return;
-        for (int i = 0; i < 8; i++)
-        {
-            ErrorCode pending = GL.GetError();
-            if (pending == ErrorCode.NoError) return;
-            if (taaReportedPendingError) continue;
-            taaReportedPendingError = true;
-            capi.Logger.Warning(
-                "[Landscapes] a GL error ({0}) was already pending {1}. It is not from "
-                + "anti-aliasing; it is logged here because reading it cleared it.", pending, where);
-        }
+        DrainPendingGlErrors(where, ref taaReportedPendingError);
     }
 
     void ThrowOnTaaError(string what)

@@ -200,15 +200,34 @@ internal sealed class LodGpuOpenGlDrawBackend : ILodGpuDrawBackend
         cullState = LodGlStateGuard.Capture(stateApi, LodGlStateMask.ShaderStorageBuffer);
         inCull = true;
 
-        GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer, CullBoxBinding, boxBuffer);
-        GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer, CullCommandBinding, commandBuffer);
-
-        if (errorChecksRemaining > 0)
+        try
         {
-            ErrorCode error = GL.GetError();
-            if (error != ErrorCode.NoError) return Report("binding the cull pass raised " + error);
+            GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer, CullBoxBinding, boxBuffer);
+            GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer, CullCommandBinding, commandBuffer);
+
+            if (errorChecksRemaining > 0)
+            {
+                ErrorCode error = GL.GetError();
+                if (error != ErrorCode.NoError)
+                {
+                    AbortCull("cull pass");
+                    return Report("binding the cull pass raised " + error);
+                }
+            }
+            return true;
         }
-        return true;
+        catch (Exception e)
+        {
+            AbortCull("cull pass");
+            return Report("binding the cull pass raised " + e.Message);
+        }
+    }
+
+    void AbortCull(string what)
+    {
+        if (!inCull) return;
+        inCull = false;
+        Restore(cullState, what);
     }
 
     public bool EndCull()
@@ -220,15 +239,25 @@ internal sealed class LodGpuOpenGlDrawBackend : ILodGpuDrawBackend
         // the buffer, and the next reader is the driver fetching indirect draw parameters
         // out of it. Adding the other bits would hide a mistake about which hazard this is,
         // and cost synchronisation nobody asked for.
-        GL.MemoryBarrier(MemoryBarrierFlags.CommandBarrierBit);
-
-        if (errorChecksRemaining > 0)
+        bool ok = true;
+        try
         {
-            ErrorCode error = GL.GetError();
-            if (error != ErrorCode.NoError) return Report("the cull barrier raised " + error);
+            GL.MemoryBarrier(MemoryBarrierFlags.CommandBarrierBit);
+
+            if (errorChecksRemaining > 0)
+            {
+                ErrorCode error = GL.GetError();
+                if (error != ErrorCode.NoError)
+                    ok = Report("the cull barrier raised " + error);
+            }
+        }
+        finally
+        {
+            if (!Restore(cullState, "cull pass"))
+                ok = false;
         }
 
-        return Restore(cullState, "cull pass");
+        return ok;
     }
 
     public bool BeginDraw()

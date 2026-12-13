@@ -208,18 +208,14 @@ internal sealed class LodGpuDepthPyramid : IDisposable
 
         try
         {
-            if (checkErrors)
+            bool needsStorage = NeedsStorageCheck(depth, frameWidth, frameHeight);
+            if (checkErrors || needsStorage)
             {
-                for (int i = 0; i < 8; i++)
-                {
-                    ErrorCode existing = GL.GetError();
-                    if (existing == ErrorCode.NoError) break;
-                    if (reportedPendingError) continue;
-                    reportedPendingError = true;
-                    capi.Logger.Warning(
-                        "[Landscapes] a GL error ({0}) was already pending before depth pyramid build; "
-                        + "cleared here rather than attributed to the pyramid.", existing);
-                }
+                LodGlErrorIsolation.DrainPending(
+                    static () => (int)GL.GetError(),
+                    ref reportedPendingError,
+                    message => capi.Logger.Warning("{0}", message),
+                    "before depth pyramid build");
             }
 
             state = LodGlStateGuard.Capture(
@@ -271,6 +267,12 @@ internal sealed class LodGpuDepthPyramid : IDisposable
         }
     }
 
+    bool NeedsStorageCheck(LodGpuDepthFacts depth, int frameWidth, int frameHeight) =>
+        texture == 0 || width != frameWidth || height != frameHeight
+        || validatedSourceAttachment != depth.AttachmentName
+        || validatedSourceWidth < frameWidth
+        || validatedSourceHeight < frameHeight;
+
     /// <summary>
     /// Allocates, or reallocates after a resize or a format change. The texture matches the
     /// source depth format exactly, because the copy is a framebuffer blit and a blit will
@@ -280,10 +282,7 @@ internal sealed class LodGpuDepthPyramid : IDisposable
     {
         failure = "";
 
-        if (texture != 0 && width == frameWidth && height == frameHeight
-            && validatedSourceAttachment == depth.AttachmentName
-            && validatedSourceWidth >= frameWidth
-            && validatedSourceHeight >= frameHeight)
+        if (!NeedsStorageCheck(depth, frameWidth, frameHeight))
         {
             return true;
         }
