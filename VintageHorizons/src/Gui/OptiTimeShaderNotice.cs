@@ -75,11 +75,11 @@ internal sealed class OptiTimeShaderNotice : GuiDialog
             .AddDialogTitleBar(Title, () => TryClose())
             .BeginChildElements()
             .AddStaticText(Text, CairoFont.WhiteSmallText(), text)
-            // A step down from the default button size so the long label sits inside the button
-            // with room to spare (owner, 2026-12-13).
+            // Two steps down from the default button size, on a slightly wider button, so the long
+            // label sits inside it with room to spare (owner, 2026-12-13: one step was not enough).
             .AddButton("Turn off OptiTime shaders", OnFix,
-                ElementBounds.Fixed(Margin, buttonY, 260, 34),
-                CairoFont.ButtonText().WithFontSize((float)GuiStyle.SubNormalFontSize),
+                ElementBounds.Fixed(Margin, buttonY, 280, 34),
+                CairoFont.ButtonText().WithFontSize((float)GuiStyle.SmallishFontSize),
                 EnumButtonStyle.Normal, "fix")
             .AddButton("Not now", () => TryClose(),
                 ElementBounds.Fixed(Width - Margin - 140, buttonY, 140, 34), EnumButtonStyle.Normal, "later")
