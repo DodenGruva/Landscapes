@@ -433,6 +433,7 @@ public class SectionSnapshot
 public class CaptureJob
 {
     public long Epoch;
+    public long CaptureSequence;
     public int Cx, Cz;
     public bool SnowStateObserved;
     /// <summary>The in-game day the chunks were read, for an observed capture (LodSeenDays); NaN otherwise.</summary>
@@ -474,6 +475,7 @@ public class CaptureJob
 public class CaptureResult
 {
     public long Epoch;
+    public long CaptureSequence;
     public long SectionKey;
     public int Cx, Cz;
     public bool SnowStateObserved;
@@ -1291,6 +1293,7 @@ public class LodWorker : IDisposable
         return new CaptureResult
         {
             Epoch = job.Epoch,
+            CaptureSequence = job.CaptureSequence,
             SectionKey = LodWorld.SectionKey(0, sectionX, sectionZ),
             Cx = job.Cx,
             Cz = job.Cz,

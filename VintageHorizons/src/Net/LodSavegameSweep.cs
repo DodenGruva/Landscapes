@@ -122,18 +122,96 @@ public class LodSavegameSweep
     readonly LodImportTally importTally = new();
     readonly LodRateMeter importRate = new();
 
+    /// <summary>
+    /// Imports that finished, counted once each: a durable capture of a column that was pending
+    /// (or, with no store to ask, a load submitted). This is what the pace is measured over.
+    /// </summary>
+    long importCompleted;
+
+    /// <summary>
+    /// True when a submitted load can be followed to a durable row. Without it (no store, or no
+    /// fingerprint hooks) the sweep cannot learn a column completed, so a load counts as done
+    /// when it is submitted; otherwise progress would never finish.
+    /// </summary>
+    bool TracksCompletion => columnDurable != null && rememberFingerprint != null;
+
     /// <summary>True while the load pass is importing: after its first order, until it finishes.</summary>
     public bool ImportActive => !Probing && !AwaitingSavegameIndex && !Done && !verifying
         && importTally.Started > 0;
 
     /// <summary>True once the load pass has finished, for the last status a player is sent.</summary>
-    public bool ImportFinished => Done || verifying;
+    public bool ImportFinished => (Done || verifying) && ImportIncomplete == 0;
+
+    /// <summary>
+    /// Submitted imports abandoned because their captures never became durable (drain timeout).
+    /// They stay unclaimed, so the next session retries them. Non-zero means the import did not
+    /// finish cleanly, and no player is told it did.
+    /// </summary>
+    public int ImportIncomplete { get; private set; }
+
+    /// <summary>True unless the drain gave up on captures that never became durable.</summary>
+    public bool ImportCompletedCleanly => ImportIncomplete == 0;
+
+    /// <summary>
+    /// How long the load pass waits, once its order is exhausted, for captures still outstanding
+    /// to become durable while nothing completes and the capture queue is empty.
+    /// </summary>
+    internal const long DrainStallTimeoutMs = 60_000;
+
+    internal enum EnumDrain { Waiting, Drained, TimedOut }
+
+    /// <summary>
+    /// Where the end-of-order drain stands. Drained when nothing is outstanding, or when
+    /// completion cannot be followed at all; timed out when captures are outstanding, none has
+    /// completed for <see cref="DrainStallTimeoutMs"/> and no capture is queued that could still
+    /// produce one; otherwise still waiting.
+    /// </summary>
+    internal static EnumDrain EvaluateDrain(bool tracksCompletion, int pending, int captureBacklog,
+        long nowMs, long lastProgressMs)
+    {
+        if (!tracksCompletion || pending <= 0) return EnumDrain.Drained;
+        return captureBacklog <= 0 && nowMs - lastProgressMs >= DrainStallTimeoutMs
+            ? EnumDrain.TimedOut
+            : EnumDrain.Waiting;
+    }
+
+    /// <summary>
+    /// Whether the tick listener may end now: the startup sweep is done, neither background arm
+    /// needs it, and nothing is still being captured or waiting to be claimed.
+    /// </summary>
+    internal static bool ShouldStopNow(bool done, bool automaticSnowRefresh, int auditPerSecond,
+        bool usedSavegameIndex, int pendingCaptures, int settlingClaims) =>
+        done && pendingCaptures == 0 && settlingClaims == 0
+        && ShouldStopAfterStartup(automaticSnowRefresh, auditPerSecond, usedSavegameIndex);
+
+    /// <summary>The classification running off-thread, and what it was started for.</summary>
+    Task<(LodSweepPlan Plan, long Ms)>? planning;
+    int planningColumns;
+
+    /// <summary>Every real column's snow registration, spread over ticks after the plan lands.</summary>
+    List<long>? snowPending;
+    int snowPendingCursor;
+
+    long drainProgressMs = -1;
+    int drainLastPending;
 
     /// <summary>Columns still to import across the whole world.</summary>
     public int ImportPending => importTally.Pending;
 
-    /// <summary>Measured import pace in columns per second, or 0 before one is measured.</summary>
+    /// <summary>
+    /// Measured import pace in completed columns per second, or 0 before one is measured or
+    /// while nothing is completing.
+    /// </summary>
     public double ImportColumnsPerSecond => importRate.PerSecond;
+
+    /// <summary>Imports that completed (reached the durable row) since the load pass began.</summary>
+    public long ImportCompleted => importCompleted;
+
+    /// <summary>One pending import is done. Counts it only if it was still pending.</summary>
+    void NoteImportCompleted(long key)
+    {
+        if (importTally.Remove(key)) importCompleted++;
+    }
 
     /// <summary>Columns still to import by distance from a block position, in status bands.</summary>
     public int[] ImportHistogram(double x, double z) => importTally.Histogram(x, z);
@@ -279,6 +357,9 @@ public class LodSavegameSweep
     /// <summary>True while a column still has a capture queued, so nothing may be claimed for it.</summary>
     readonly System.Func<int, int, bool>? columnQueued;
 
+    /// <summary>Monotonic capture-schedule sequence on the pipeline, to reject pre-submission captures.</summary>
+    readonly Func<long>? captureSequence;
+
     /// <summary>
     /// Columns whose capture is durable but whose claim is waiting for the world to save.
     ///
@@ -294,7 +375,7 @@ public class LodSavegameSweep
     /// from a fresh read of the file. Each entry keeps the index-time fingerprint as the
     /// fallback for a session that ends before the next save.
     /// </summary>
-    readonly Dictionary<long, ulong> settling = new();
+    readonly Dictionary<long, ulong?> settling = new();
 
     /// <summary>Settling columns the read path is currently re-reading.</summary>
     readonly HashSet<long> rereading = new();
@@ -342,9 +423,11 @@ public class LodSavegameSweep
         System.Func<int, int, bool>? columnDurable = null,
         Action<int, int, ulong>? rememberFingerprint = null,
         Action<int, int>? forgetFingerprint = null, int auditPerSecond = 0,
-        System.Func<int, int, bool>? columnQueued = null)
+        System.Func<int, int, bool>? columnQueued = null,
+        Func<long>? captureSequence = null)
     {
         this.columnQueued = columnQueued;
+        this.captureSequence = captureSequence;
         this.forgetFingerprint = forgetFingerprint;
         this.auditPerSecond = Math.Max(0, auditPerSecond);
         this.sapi = sapi;
@@ -379,6 +462,10 @@ public class LodSavegameSweep
 
         if (savegameIndex.TryTake(out LodSavegameIndexResult? indexed) && indexed != null)
         {
+            // Columns the game loaded while the file was being read (ObserveLoadedColumn) are
+            // already in `exists` and are newer than the read: merge them in rather than
+            // replacing the map and losing them.
+            LodSweepPlan.MergeObserved(indexed.Exists, exists);
             exists = indexed.Exists;
             ledger.SetSavegame(indexed.Fingerprints);
             AwaitingSavegameIndex = false;
@@ -442,18 +529,124 @@ public class LodSavegameSweep
     {
         long[] keys = exists.KeysSnapshot();
 
-        // Counted before the sorting thread takes the array. Two dictionary lookups a column, once:
-        // a few milliseconds even for a world of a few hundred thousand columns.
+        // Every column is classified once, by the same rule the load pass applies at dispatch,
+        // but off the server thread: a long-played world holds tens of thousands of columns and
+        // each needs up to 81 lookups. Only the two ledger lookups per column happen here; the
+        // snapshot array is read-only for both this task and the sorting thread. The load pass
+        // does not start until the plan lands (StepPlanning). Only real work is counted for the
+        // import status: frontier columns the pass will refuse, and columns the cache already
+        // holds, are not. A frontier column that gains its last neighbour later is counted by the
+        // load pass when it dispatches it.
+        var already = new bool[keys.Length];
+        for (int i = 0; i < keys.Length; i++) already[i] = ledger.AlreadyCaptured(keys[i]);
         importTally.Clear();
-        foreach (long key in keys)
+        snowPending = null;
+        snowPendingCursor = 0;
+        planningColumns = keys.Length;
+        planning = Task.Run(() =>
         {
-            if (!ledger.AlreadyCaptured(key)) importTally.Add(key);
-        }
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            var local = new LodColumnMap();
+            foreach (long key in keys) local.Add(LodColumnMap.KeyCx(key), LodColumnMap.KeyCz(key));
+            LodSweepPlan plan = LodSweepPlan.Classify(keys, local, already);
+            return (plan, (long)System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+        });
         importRate.Clear();
+        importCompleted = 0;
 
         loadOrder.Begin(keys, LoadTargets());
         nextResortCheckMs = sapi.World.ElapsedMilliseconds + ResortCheckMs;
     }
+
+    /// <summary>
+    /// Takes the finished classification on the server thread. False while it is still running,
+    /// which holds the load pass back; a failed one is replaced by an empty plan, so the load
+    /// pass still runs and counts each column as it dispatches it.
+    /// </summary>
+    bool StepPlanning()
+    {
+        if (planning == null) return true;
+        if (!planning.IsCompleted) return false;
+
+        LodSweepPlan plan;
+        long ms = 0;
+        if (planning.IsCompletedSuccessfully)
+        {
+            (plan, ms) = planning.Result;
+        }
+        else
+        {
+            plan = new LodSweepPlan();
+            logger.Warning("Savegame sweep: classifying the explored columns failed ({0}); the "
+                + "import is counted as columns are loaded instead.",
+                planning.Exception?.GetBaseException().Message ?? "unknown");
+        }
+        planning = null;
+
+        foreach (long key in plan.LoadKeys) importTally.Add(key);
+        // Registered across the next ticks under the tick budget, not in one go: the load pass
+        // registers again at each visit, which is a no-op, so nothing waits on this.
+        snowPending = plan.ExistingKeys;
+        snowPendingCursor = 0;
+        logger.Detail(
+            "Savegame sweep plan: {0} real columns of {1}; {2} to import, {3} on the frontier, "
+            + "{4} already captured; classified off-thread in {5} ms.",
+            plan.ExistingKeys.Count, planningColumns, plan.LoadKeys.Count, plan.FrontierKeys.Count,
+            plan.AlreadyCapturedCount, ms);
+        return true;
+    }
+
+    /// <summary>Registers the plan's snow candidates a slice per tick.</summary>
+    void StepSnowRegistration()
+    {
+        if (snowPending == null) return;
+
+        var budget = new LodWorkBudget(TickWorkBudgetMs);
+        int n = 0;
+        while (snowPendingCursor < snowPending.Count)
+        {
+            long key = snowPending[snowPendingCursor++];
+            snowRefresh.Add(LodColumnMap.KeyCx(key), LodColumnMap.KeyCz(key), chunksPerRegion);
+            if ((++n & 63) == 0 && budget.Expired) break;
+        }
+        if (snowPendingCursor >= snowPending.Count) snowPending = null;
+    }
+
+    /// <summary>
+    /// After the load order is exhausted: waits for captures still outstanding to become durable,
+    /// so the sweep neither claims, finishes nor stops with work in flight. True once it may go
+    /// on to verification. A stall - nothing completing, nothing queued - gives up with a
+    /// warning: those columns stay unclaimed for the next session and the import is reported
+    /// as incomplete, never as finished.
+    /// </summary>
+    bool StepDrain(long now)
+    {
+        int pending = ledger.Pending;
+        if (drainProgressMs < 0 || pending < drainLastPending) drainProgressMs = now;
+        drainLastPending = pending;
+
+        switch (EvaluateDrain(TracksCompletion, pending, captureBacklog(), now, drainProgressMs))
+        {
+            case EnumDrain.Waiting:
+                return false;
+            case EnumDrain.TimedOut:
+                ImportIncomplete = ledger.AbandonAwaiting();
+                logger.Warning(
+                    "Savegame sweep: {0} imported columns never reached the cache within {1} "
+                    + "seconds, so the import is reported as incomplete and those columns will be "
+                    + "tried again next session.", ImportIncomplete, DrainStallTimeoutMs / 1000);
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    /// <summary>
+    /// A fresh capture of this column was applied at <paramref name="sequence"/>. Lets a
+    /// submitted recapture be satisfied only by a capture scheduled after submission.
+    /// </summary>
+    public void ObserveCaptured(int cx, int cz, long sequence = long.MaxValue) =>
+        ledger.MarkCaptured(LodColumnMap.Key(cx, cz), sequence);
 
     /// <summary>
     /// The background audit: re-read a rotating slice of the world from the savegame and
@@ -557,15 +750,16 @@ public class LodSavegameSweep
             // the one thing the sweep promises never to do.
             if (exists.Classify(cx, cz) != EnumColumnAction.Load) continue;
 
-            // Not QueueColumn: that serves a column the world already holds loaded, and an
-            // audited column is almost never near a player. The engine has to be asked for
-            // it exactly as the load pass asks, and the ordinary load hook then captures it.
+            // LoadChunkColumnPriority with OnLoaded invokes immediately when the column is already
+            // fully loaded and waits for vertical terrain chunks when it is metadata-only or cold.
+            // Record submission + current capture sequence first so an older in-flight capture
+            // cannot satisfy this request.
             ledger.UpdateSavegame(audited.Key, audited.Fingerprint);
             ledger.Forget(audited.Key);
             forgetFingerprint?.Invoke(cx, cz);
-            sapi.WorldManager.LoadChunkColumnPriority(cx, cz);
+            ledger.Submitted(audited.Key, captureSequence?.Invoke() ?? 0);
+            RequestSweepColumn(cx, cz);
             LodHitchActivity.CountAuditRecapture();
-            ledger.Submitted(audited.Key);
             AuditMismatches++;
         }
         auditScratch.Clear();
@@ -587,13 +781,21 @@ public class LodSavegameSweep
         const int MaxCommitsPerTick = 32;
         bool canRefresh = savegameIndex != null && UsedSavegameIndex && savegameIndex.CanReread;
 
-        ledger.TakeDurable(
+        ledger.TakeDurableEntries(
             key => columnDurable(LodColumnMap.KeyCx(key), LodColumnMap.KeyCz(key)),
             MaxCommitsPerTick,
             (key, print) =>
             {
+                // The import is finished when its capture is durable, not when the load was
+                // submitted. A recapture the audit asked for was never pending, so it is not
+                // counted here.
+                NoteImportCompleted(key);
+
+                // A column with no index-time fingerprint (the column was not in the startup
+                // read) can only be claimed from a fresh read after a save; with no read
+                // path it is simply examined again next start.
                 if (canRefresh) settling[key] = print;
-                else Claim(key, print, refreshed: false);
+                else if (print is ulong held) Claim(key, held, refreshed: false);
             });
     }
 
@@ -655,7 +857,7 @@ public class LodSavegameSweep
         if (now < claimRefreshDueMs) return;
 
         rereadScratch.Clear();
-        foreach ((long key, ulong _) in settling)
+        foreach ((long key, ulong? _) in settling)
         {
             if (rereadScratch.Count >= MaxClaimRereadsPerPass) break;
             rereadScratch.Add(key);
@@ -695,12 +897,15 @@ public class LodSavegameSweep
     void FlushSettling()
     {
         if (settling.Count == 0) return;
-        foreach ((long key, ulong print) in settling)
+        foreach ((long key, ulong? print) in settling)
         {
+            // No index-time fingerprint means there is nothing true to record: a made-up hash
+            // would claim a file state this cache never saw. The column is examined next start.
+            if (print is not ulong held) continue;
             int cx = LodColumnMap.KeyCx(key);
             int cz = LodColumnMap.KeyCz(key);
             if (columnDurable?.Invoke(cx, cz) != true) continue;
-            Claim(key, print, refreshed: false);
+            Claim(key, held, refreshed: false);
         }
         settling.Clear();
         rereading.Clear();
@@ -751,16 +956,30 @@ public class LodSavegameSweep
             serverThreadNamed = true;
             LodAllocationSampler.RegisterCurrentThread("server main thread");
         }
-        if (!active || verifying) return;
+        if (!active) return;
         long now = sapi.World.ElapsedMilliseconds;
-        ObservePlayerTerrainActivity(now);
-        ObserveOtherGenerationQueue();
+
+        // These three drain work already in flight, so they run in every phase - absence
+        // verification included. Returning before them while `verifying` left claim re-read
+        // answers uncollected and durable captures unclaimed for as long as the verifier took.
         CollectReadPathResults();
         CommitDurableFingerprints();
         StepClaimRefresh(now);
+        if (verifying) return;
+
+        ObservePlayerTerrainActivity(now);
+        ObserveOtherGenerationQueue();
+        StepSnowRegistration();
         LodPhaseStart phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
         if (Done)
         {
+            // Not from Finish: stopping drops the listener the captures and claims still need.
+            if (ShouldStopNow(Done, AutomaticSnowRefresh, auditPerSecond, UsedSavegameIndex,
+                    ledger.Pending, settling.Count))
+            {
+                Stop();
+                return;
+            }
             StepSnowSignals();
             StepRefresh();
             StepAudit(now);
@@ -778,7 +997,7 @@ public class LodSavegameSweep
         }
         else
         {
-            StepLoad(now);
+            if (StepPlanning()) StepLoad(now);
             LoadIssueCost.Add(phaseStart);
         }
     }
@@ -904,6 +1123,9 @@ public class LodSavegameSweep
 
         var tickBudget = new LodWorkBudget(TickWorkBudgetMs);
         int loaded = 0;
+        // Frontier and absent columns were never counted, and a column captured since the plan
+        // was made no longer needs importing: either way the visit uncounts them (a no-op for
+        // a key that was never pending). A load stays counted until its capture is durable.
         // The rate allowance bounds loads, not decisions. Deciding that a column needs
         // nothing costs a dictionary lookup, and gating that behind the load rate would
         // leave a world where nothing changed still crawling through its order one
@@ -923,7 +1145,11 @@ public class LodSavegameSweep
                 break;
             }
             loadOrder.Advance();
-            if (action != EnumSweepColumnAction.AlreadyCaptured) importTally.Remove(key);
+
+            // A frontier column whose last missing neighbour arrived after the plan was made is a
+            // load now and was never counted: Add is idempotent, so a planned one is unaffected.
+            if (action == EnumSweepColumnAction.Load) importTally.Add(key);
+            else importTally.Remove(key);
 
             // One registration for every outcome that owns real terrain, driven by the rule
             // rather than repeated down each branch. A branch that forgot it would silently
@@ -956,15 +1182,22 @@ public class LodSavegameSweep
 
             // Not KeepLoaded: each column needs to pass through capture once, not stay
             // resident. A world worth sweeping is far more terrain than fits in memory.
+            // ChunkLoadOptions.OnLoaded invokes immediately when already fully loaded and waits
+            // for all vertical chunks when metadata-only or cold, so every submission gets a fresh
+            // capture without racing GetMapChunk.
             issuedSweepLoad = true;
-            sapi.WorldManager.LoadChunkColumnPriority(cx, cz);
+            if (rememberFingerprint != null) ledger.Submitted(key, captureSequence?.Invoke() ?? 0);
+            RequestSweepColumn(cx, cz);
             LodHitchActivity.CountSweepLoad();
-            if (rememberFingerprint != null) ledger.Submitted(key);
             Loaded++;
             loaded++;
+
+            // Counted when the capture is durable (CommitDurableFingerprints). With nothing to
+            // follow it to, the submitted load is the only completion there will be.
+            if (!TracksCompletion) NoteImportCompleted(key);
         }
         loadAllowance.Spend(loaded);
-        importRate.Note(now, Loaded);
+        importRate.Note(now, importCompleted);
         // Only a held tick draws on the floor. Leaving it untouched otherwise keeps its own
         // credit capped at one tick's share, so resuming after a long hold cannot burst.
         if (playerHeld)
@@ -981,7 +1214,8 @@ public class LodSavegameSweep
                 reported, Loaded, SkippedEdge);
         }
 
-        if (!loadOrder.Finished) return;
+        if (!loadOrder.Finished || snowPending != null) return;
+        if (!StepDrain(now)) return;
 
         // The promise gets measured before it gets announced: re-probe a sample of the
         // positions that did not exist, and report the result on the finish line. The sample
@@ -1038,8 +1272,19 @@ public class LodSavegameSweep
                     + $"regional campaigns at up to {refreshPerSecond}/s."
                 : "Automatic snow refresh is disabled.");
 
-        if (!AutomaticSnowRefresh) Stop();
+        // The listener is not stopped here. Stopping ends it, and with it the audit, the claim
+        // refresh and the capture tracking: Step stops it once ShouldStopAfterStartup(
+        // AutomaticSnowRefresh, auditPerSecond, UsedSavegameIndex) holds and nothing is pending.
     }
+
+    /// <summary>
+    /// Whether the sweep's tick listener ends once the startup sweep is finished: only when
+    /// neither background arm has anything left to do. Snow refresh runs on that listener, and so
+    /// does the audit, which exists only when the savegame was read directly.
+    /// </summary>
+    internal static bool ShouldStopAfterStartup(
+        bool automaticSnowRefresh, int auditPerSecond, bool usedSavegameIndex) =>
+        !automaticSnowRefresh && !(auditPerSecond > 0 && usedSavegameIndex);
 
     /// <summary>
     /// The engine's public count contains both loads and generation requests. It is therefore
@@ -1388,6 +1633,12 @@ public class LodSavegameSweep
         if (active) queueColumn(cx, cz);
     }
 
+    void RequestSweepColumn(int cx, int cz) =>
+        sapi.WorldManager.LoadChunkColumnPriority(cx, cz, new ChunkLoadOptions
+        {
+            OnLoaded = () => { if (active) queueColumn(cx, cz); },
+        });
+
     static int FloorDiv(int value, int divisor)
     {
         int quotient = value / divisor;
@@ -1438,6 +1689,8 @@ public class LodSavegameSweep
             : $"savegame sweep complete ({Loaded} columns loaded, {SkippedUnchanged} already captured, {SkippedEdge} skipped on the frontier); {AuditStatus}; {ClaimStatus}"
         : verifying
             ? $"savegame sweep verifying: re-probing {Loaded} loads' surroundings"
+        : planning != null
+            ? $"sweeping savegame: classifying {planningColumns} explored columns"
         : Probing
             ? probeCentreChosen
                 ? $"sweeping savegame: examined {probeIndex}/{ProbeTotal} around {probeCentreName}, {exists.Count} hold terrain"
@@ -1536,6 +1789,89 @@ internal static class LodSweepDecision
 }
 
 /// <summary>
+/// One classification of every column the savegame holds, made before the load pass starts.
+///
+/// It is the initial estimate's single source of truth and applies the same rule the load pass
+/// applies again at dispatch (<see cref="LodSweepDecision"/>), so the two cannot disagree about
+/// what counts as work. Only <see cref="LoadKeys"/> is import work; the other lists exist so the
+/// things that are not work are not lost: frontier columns feed the absence check, and every real
+/// column - matches and edges included - stays a snow-maintenance candidate. Game-free.
+/// </summary>
+internal sealed class LodSweepPlan
+{
+    /// <summary>Complete neighbourhood and not already captured: the work. In input order.</summary>
+    public List<long> LoadKeys { get; } = new();
+
+    /// <summary>Held columns with a missing neighbour; the sweep will refuse to load these.</summary>
+    public List<long> FrontierKeys { get; } = new();
+
+    /// <summary>Every column the savegame holds, whatever happens to it.</summary>
+    public List<long> ExistingKeys { get; } = new();
+
+    /// <summary>Columns skipped because the cache already proved it holds this content.</summary>
+    public int AlreadyCapturedCount { get; private set; }
+
+    /// <summary>
+    /// Classifies each key once. A key the map does not hold is ignored: it is not in the
+    /// savegame, so it is neither work nor something to maintain.
+    /// </summary>
+    public static LodSweepPlan Classify(IReadOnlyList<long> keys, LodColumnMap exists,
+        LodCaptureLedger ledger) =>
+        Classify(keys, exists, i => ledger.AlreadyCaptured(keys[i]));
+
+    /// <summary>
+    /// As above, over a captured-flag array taken beside <paramref name="keys"/> (same index),
+    /// so a background thread can classify without touching the owner thread's ledger.
+    /// </summary>
+    public static LodSweepPlan Classify(IReadOnlyList<long> keys, LodColumnMap exists,
+        bool[] alreadyCaptured) => Classify(keys, exists, i => alreadyCaptured[i]);
+
+    static LodSweepPlan Classify(IReadOnlyList<long> keys, LodColumnMap exists,
+        System.Func<int, bool> alreadyCaptured)
+    {
+        var plan = new LodSweepPlan();
+        for (int i = 0; i < keys.Count; i++)
+        {
+            long key = keys[i];
+            int cx = LodColumnMap.KeyCx(key), cz = LodColumnMap.KeyCz(key);
+            if (!exists.Contains(cx, cz)) continue;
+
+            // Asked first: a column the cache already holds needs no neighbourhood test, which
+            // is 81 lookups, and it can never be work either way. Its frontier status is not
+            // recorded here; the load pass classifies again at its visit.
+            if (alreadyCaptured(i))
+            {
+                plan.ExistingKeys.Add(key);
+                plan.AlreadyCapturedCount++;
+                continue;
+            }
+
+            EnumSweepColumnAction action = LodSweepDecision.Decide(exists.Classify(cx, cz), false);
+            plan.ExistingKeys.Add(key);
+            if (action == EnumSweepColumnAction.Load) plan.LoadKeys.Add(key);
+            else plan.FrontierKeys.Add(key);
+        }
+        return plan;
+    }
+
+    /// <summary>
+    /// Adds every column in <paramref name="observed"/> - columns the game loaded while the
+    /// savegame was still being indexed - to <paramref name="indexed"/>, which the index read
+    /// before they existed. Returns how many were new to it. The read is a snapshot; replacing
+    /// the observed map with it would forget terrain the world has since produced.
+    /// </summary>
+    public static int MergeObserved(LodColumnMap indexed, LodColumnMap observed)
+    {
+        int added = 0;
+        foreach (long key in observed.KeysSnapshot())
+        {
+            if (indexed.Add(LodColumnMap.KeyCx(key), LodColumnMap.KeyCz(key))) added++;
+        }
+        return added;
+    }
+}
+
+/// <summary>
 /// Decides which columns the sweep may skip, and when a submitted column has earned its
 /// fingerprint. Deliberately free of game types so the rule is testable without a game
 /// process, for the same reason <see cref="LodColumnMap"/> is: both of its mistakes are
@@ -1549,8 +1885,14 @@ internal static class LodSweepDecision
 internal sealed class LodCaptureLedger
 {
     readonly Dictionary<long, ulong> captured;
-    readonly Dictionary<long, ulong> awaiting = new();
+    // The savegame fingerprint read at index time, or null for a column that had none (it was
+    // not in the startup read, or the read path never ran). Null is "unknown", never zero.
+    // Captured is false from submission until a fresh capture of that column has been applied
+    // (MarkCaptured): a durable row seen before then is the previous capture, not this one.
+    readonly Dictionary<long, AwaitedColumn> awaiting = new();
     readonly List<long> scratch = new();
+
+    readonly record struct AwaitedColumn(ulong? Print, bool Captured, long SubmittedAfterSequence);
     Dictionary<long, ulong> savegame = new();
 
     public LodCaptureLedger(Dictionary<long, ulong>? captured = null) =>
@@ -1587,13 +1929,41 @@ internal sealed class LodCaptureLedger
         && held == current;
 
     /// <summary>
-    /// Remember that a column was submitted for capture at its current savegame content.
-    /// Does nothing when the savegame content is unknown, so a column read through the old
-    /// probe path is never fingerprinted from thin air.
+    /// Remember that a column was submitted for capture, at its savegame content when that is
+    /// known. A column with no index-time fingerprint is tracked all the same - so its
+    /// durability is seen and it can settle through a post-save re-read - but it carries no hash,
+    /// and is never fingerprinted from thin air: nothing is claimed from it unless a fresh read
+    /// supplies one.
     /// </summary>
-    public void Submitted(long key)
+    public void Submitted(long key, long afterSequence = 0) =>
+        awaiting[key] = new AwaitedColumn(
+            savegame.TryGetValue(key, out ulong print) ? print : null, false, afterSequence);
+
+    /// <summary>
+    /// A fresh capture of this column has been applied by the pipeline at
+    /// <paramref name="sequence"/>. Only a capture scheduled strictly after the submission
+    /// (<c>sequence &gt; SubmittedAfterSequence</c>) may satisfy it: an older in-flight capture
+    /// landing after submission must never credit a stale row. A key that was not submitted is
+    /// ignored.
+    /// </summary>
+    public void MarkCaptured(long key, long sequence = long.MaxValue)
     {
-        if (savegame.TryGetValue(key, out ulong print)) awaiting[key] = print;
+        if (awaiting.TryGetValue(key, out AwaitedColumn held) && !held.Captured
+            && sequence > held.SubmittedAfterSequence)
+        {
+            awaiting[key] = held with { Captured = true };
+        }
+    }
+
+    /// <summary>
+    /// Gives up on every submission still waiting, leaving each unclaimed and so retried by the
+    /// next session. Returns how many were dropped.
+    /// </summary>
+    public int AbandonAwaiting()
+    {
+        int dropped = awaiting.Count;
+        awaiting.Clear();
+        return dropped;
     }
 
     /// <summary>
@@ -1636,20 +2006,32 @@ internal sealed class LodCaptureLedger
     /// the one read at index time, or a fresher one read after the world saved - and calls
     /// <see cref="Claim"/> when it has it.
     /// </summary>
-    public int TakeDurable(System.Func<long, bool> durable, int max, Action<long, ulong> take)
+    public int TakeDurable(System.Func<long, bool> durable, int max, Action<long, ulong> take) =>
+        TakeDurableEntries(durable, max, (key, print) =>
+        {
+            // A column without an index-time fingerprint has nothing for this form to claim.
+            if (print is ulong held) take(key, held);
+        });
+
+    /// <summary>
+    /// As <see cref="TakeDurable"/>, but hands over every durable column, with a null
+    /// fingerprint for one that was submitted without an index-time reading. Returns how many
+    /// columns left the waiting set.
+    /// </summary>
+    public int TakeDurableEntries(System.Func<long, bool> durable, int max, Action<long, ulong?> take)
     {
         if (awaiting.Count == 0) return 0;
 
         scratch.Clear();
-        foreach ((long key, ulong _) in awaiting)
+        foreach ((long key, AwaitedColumn column) in awaiting)
         {
             if (scratch.Count >= max) break;
-            if (durable(key)) scratch.Add(key);
+            if (column.Captured && durable(key)) scratch.Add(key);
         }
 
         foreach (long key in scratch)
         {
-            ulong print = awaiting[key];
+            ulong? print = awaiting[key].Print;
             awaiting.Remove(key);
             take(key, print);
         }

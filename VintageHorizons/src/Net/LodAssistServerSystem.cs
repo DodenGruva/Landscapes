@@ -616,6 +616,15 @@ public class LodAssistServerSystem : ModSystem
             return;
         }
 
+        // A sweep that gave up on captures never reached the cache is not "finished": players are
+        // not told the land is imported. Reporting simply stops, and a client drops a status that
+        // has gone stale.
+        if (sweep.ImportIncomplete > 0 && !sweep.ImportActive)
+        {
+            importStatusPlayers.Clear();
+            return;
+        }
+
         bool finished = sweep.ImportFinished;
         if (!finished && !sweep.ImportActive) return;
 

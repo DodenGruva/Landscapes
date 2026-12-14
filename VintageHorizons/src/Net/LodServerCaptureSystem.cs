@@ -289,7 +289,8 @@ public class LodServerCaptureSystem : ModSystem
                 (cx, cz, print) => pipeline?.RememberColumnFingerprint(cx, cz, print),
                 (cx, cz) => pipeline?.ForgetColumnFingerprint(cx, cz),
                 Config.AuditEnabled ? Config.AuditColumnsPerSecond : 0,
-                (cx, cz) => pipeline?.IsColumnQueued(cx, cz) == true)
+                (cx, cz) => pipeline?.IsColumnQueued(cx, cz) == true,
+                () => pipeline?.CurrentCaptureSequence ?? 0)
             {
                 TrackPhaseAllocations = allocationTelemetryEnabled,
             };
@@ -345,6 +346,7 @@ public class LodServerCaptureSystem : ModSystem
         pipeline.TrackPhaseAllocations = allocationTelemetryEnabled;
         pipeline.SectionPersisted = key => worldGen?.ObservePersisted(key);
         pipeline.ColumnCaptured = (cx, cz) => worldGen?.ObserveCaptured(cx, cz);
+        pipeline.ColumnCapturedSequence = (cx, cz, sequence) => sweep?.ObserveCaptured(cx, cz, sequence);
         pipeline.SnowStateCaptured = (cx, cz, observed, covered) =>
             sweep?.ObserveSnowState(cx, cz, observed, covered);
         // Previewed columns' heights feed horizon silhouettes. Attached only while the server

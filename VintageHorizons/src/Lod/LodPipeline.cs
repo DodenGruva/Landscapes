@@ -240,6 +240,10 @@ public class LodPipeline
 
     readonly LodColumnQueue columnQueue = new();
     readonly BlockPos paletteSamplePos = new(0, 0, 0);
+    long captureScheduleSequence;
+
+    /// <summary>Monotonic sequence of the last capture job scheduled on this pipeline.</summary>
+    public long CurrentCaptureSequence => captureScheduleSequence;
 
     /// <summary>
     /// False until the store exists. Nothing may touch sections before then: applying a
@@ -1076,6 +1080,7 @@ public class LodPipeline
             Worker.EnqueueCapture(new CaptureJob
             {
                 Epoch = worldEpoch,
+                CaptureSequence = ++captureScheduleSequence,
                 Cx = cx,
                 Cz = cz,
                 // Loaded client/server chunks contain the actual snow layers and
@@ -1421,6 +1426,7 @@ public class LodPipeline
         // result, including an idempotent one: unchanged content is still a completed
         // capture obligation and its force-loaded lease must be released.
         ColumnCaptured?.Invoke(result.Cx, result.Cz);
+        ColumnCapturedSequence?.Invoke(result.Cx, result.Cz, result.CaptureSequence);
 
         // ReplaceColumns copied every column it kept, and each result is applied exactly once
         // (the deferral queue removes what it applies), so the batch goes back to the pool.
@@ -1586,6 +1592,9 @@ public class LodPipeline
 
     /// <summary>Owning-thread notification that a queued column capture was applied.</summary>
     public Action<int, int>? ColumnCaptured;
+
+    /// <summary>Owning-thread notification with the job's schedule sequence, so callers can reject pre-submission captures.</summary>
+    public Action<int, int, long>? ColumnCapturedSequence;
 
     /// <summary>
     /// Owning-thread summary of an authoritative loaded-column snow observation. Used by

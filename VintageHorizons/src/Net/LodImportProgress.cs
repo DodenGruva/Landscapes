@@ -6,10 +6,15 @@ namespace VintageHorizons.Net;
 /// is bothered about land outside their own Cache distance).
 ///
 /// Counted in cells of 16 by 16 chunk columns, 512 blocks a side. A column is counted when the
-/// load pass starts, unless the cache already proved it holds that column, and uncounted when the
-/// pass reaches it. Frontier columns are counted until then too, so the figure runs a few percent
-/// high - it is an "about", and says so wherever it is shown. Game-free so it can be checked
-/// without a game process; owned by the server thread.
+/// load pass starts and only if it is real work: a column the cache already proved it holds, and
+/// a frontier column the sweep will refuse to load, are never counted. It is uncounted when its
+/// capture completes, not when the load is merely submitted.
+///
+/// Each key has one state and one removal. The set of counted keys is what makes that true: a
+/// second <see cref="Add"/> of a counted key does nothing, and <see cref="Remove"/> debits a cell
+/// only for a key that was really counted, so a retry, a re-sort or a movement hold that reaches
+/// the same column twice can never take a different column's place in the same 512-block cell.
+/// Game-free so it can be checked without a game process; owned by the server thread.
 /// </summary>
 internal sealed class LodImportTally
 {
@@ -17,6 +22,7 @@ internal sealed class LodImportTally
     public const int CellColumns = 16;
 
     readonly Dictionary<long, int> cells = new();
+    readonly HashSet<long> counted = new();
 
     /// <summary>Columns still to import, across the whole world.</summary>
     public int Pending { get; private set; }
@@ -27,26 +33,41 @@ internal sealed class LodImportTally
     public void Clear()
     {
         cells.Clear();
+        counted.Clear();
         Pending = 0;
         Started = 0;
     }
 
-    public void Add(long columnKey)
+    /// <summary>True while the key is counted as pending.</summary>
+    public bool IsPending(long columnKey) => counted.Contains(columnKey);
+
+    /// <summary>Counts a column as pending. Returns false, changing nothing, if it already was.</summary>
+    public bool Add(long columnKey)
     {
+        if (!counted.Add(columnKey)) return false;
         long cell = CellOf(columnKey);
         cells[cell] = cells.TryGetValue(cell, out int n) ? n + 1 : 1;
         Pending++;
         Started++;
+        return true;
     }
 
-    /// <summary>The pass reached this column. Ignores a column that was never counted.</summary>
-    public void Remove(long columnKey)
+    /// <summary>
+    /// Stops counting this exact column. Returns false, changing nothing, when it was never
+    /// counted or was already removed - which is what keeps another column in the same cell from
+    /// being debited for it.
+    /// </summary>
+    public bool Remove(long columnKey)
     {
+        if (!counted.Remove(columnKey)) return false;
         long cell = CellOf(columnKey);
-        if (!cells.TryGetValue(cell, out int n)) return;
-        if (n <= 1) cells.Remove(cell);
-        else cells[cell] = n - 1;
+        if (cells.TryGetValue(cell, out int n))
+        {
+            if (n <= 1) cells.Remove(cell);
+            else cells[cell] = n - 1;
+        }
         Pending--;
+        return true;
     }
 
     /// <summary>
@@ -95,10 +116,14 @@ public static class LodImportStatusBands
 }
 
 /// <summary>
-/// The sweep's recent import pace, in columns loaded per second, over the last two minutes. The
+/// The sweep's recent import pace, in columns imported per second, over the last two minutes. The
+/// running total it is fed is completed imports - captures that reached the durable row - not
+/// loads submitted, so a backed-up capture queue lowers the pace instead of flattering it. The
 /// pace is set by how fast this machine captures terrain and by whether players are moving
 /// (the sweep slows to a floor while they are), neither of which is known in advance, so the
-/// estimate is measured rather than predicted. Game-free; owned by the server thread.
+/// estimate is measured rather than predicted. It reads 0 until the window spans 30 seconds and
+/// whenever nothing completed across it; clients then assume a pace. Game-free; owned by the
+/// server thread.
 /// </summary>
 internal sealed class LodRateMeter
 {

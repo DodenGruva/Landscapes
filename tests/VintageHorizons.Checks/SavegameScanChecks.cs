@@ -28,12 +28,72 @@ public static class SavegameScanChecks
             FingerprintCoversTheLandscapeOnly(c, Path.Combine(dir, "landscape.vcdbs"));
             FingerprintWatchesFruitTreeFoliage(c, Path.Combine(dir, "fruit.vcdbs"));
             ClaimRereadsPassAFullAuditBacklog(c, Path.Combine(dir, "claims.vcdbs"));
+            StartupPlanFromTheFile(c, Path.Combine(dir, "plan.vcdbs"));
         }
         finally
         {
             SqliteConnection.ClearAllPools();
             try { Directory.Delete(dir, true); } catch { /* a temp directory */ }
         }
+    }
+
+    /// <summary>
+    /// The startup plan built from a real file: existence is read from positions alone, the
+    /// unfingerprinted columns are still planned, and a column the game loaded while the index
+    /// was being read survives the merge.
+    /// </summary>
+    static void StartupPlanFromTheFile(Check c, string path)
+    {
+        // A 9 x 9 block of explored columns around (104, 204), plus a lone column far away.
+        // Only the middle column and one other have vertical rows (fingerprints).
+        var maps = new List<long>();
+        for (int x = 100; x <= 108; x++)
+        for (int z = 200; z <= 208; z++)
+            maps.Add(Index(x, 0, z));
+        maps.Add(Index(900, 0, 900));
+        CreateWorld(path, new[]
+        {
+            (Index(104, 0, 204), (byte)1), (Index(104, 1, 204), (byte)2),
+            (Index(103, 0, 204), (byte)3), (Index(103, 1, 204), (byte)4),
+        }, maps.ToArray());
+
+        // The map blobs are not read to learn that a column exists: a blob nothing could decode
+        // must not hide it.
+        Write(path, "UPDATE mapchunk SET data = x'DEADBEEF' WHERE position = $p;", Index(104, 0, 204));
+
+        var logger = new CaptureLogger();
+        using var reader = new LodSavegameReader(logger, path);
+        c.True(reader.Open(), "the plan fixture opens");
+        var scan = new LodSavegameScan(reader);
+        var exists = new LodColumnMap();
+        c.True(scan.ReadExistence(exists), "existence reads from positions");
+        c.Eq(82, exists.Count, "every explored column exists, whatever its map blob holds");
+
+        var raw = new Dictionary<long, LodColumnFingerprint>();
+        c.True(scan.ReadFingerprints(raw), "fingerprints read");
+        var prints = new Dictionary<long, ulong>();
+        foreach ((long key, LodColumnFingerprint print) in raw) prints[key] = LodSavegameScan.Seal(print);
+        c.Eq(2, prints.Count, "only two columns have a fingerprint");
+
+        // Loaded by the game while the index ran: newer than the read, not in it.
+        var observed = new LodColumnMap();
+        observed.Add(500, 500);
+        c.Eq(1, LodSweepPlan.MergeObserved(exists, observed), "the observed column is merged");
+        c.Eq(83, exists.Count, "and nothing indexed is lost");
+
+        long centre = LodColumnMap.Key(104, 204);
+        var ledger = new LodCaptureLedger();
+        ledger.SetSavegame(prints);
+        LodSweepPlan plan = LodSweepPlan.Classify(exists.KeysSnapshot(), exists, ledger);
+        c.Eq(1, plan.LoadKeys.Count, "only the column with a complete neighbourhood is work");
+        c.Eq(centre, plan.LoadKeys[0], "and it is the centre of the explored block");
+        c.Eq(82, plan.FrontierKeys.Count, "everything else real is frontier");
+        c.Eq(83, plan.ExistingKeys.Count, "the lone and observed columns stay candidates for snow");
+
+        // The same column is also work when it has no fingerprint at all, which is the state
+        // of every unclaimed column in a cold cache.
+        var cold = LodSweepPlan.Classify(exists.KeysSnapshot(), exists, new LodCaptureLedger());
+        c.Eq(1, cold.LoadKeys.Count, "a column without an index-time fingerprint is still planned");
     }
 
     static void DecodesPositions(Check c)
