@@ -8042,3 +8042,13 @@ Then compare paired launches that differ only in that one mod, with GL debug off
 Installs stay copy-only (`cp -n`), which kept the owner's installed `dev.68` intact; the `dist` copy was restored byte for byte from it.
 
 **Found:** 2026-12-13, Session 157.
+
+### G485 - Restoring only mod extra darkening leaves cloud tops 45-55% grey under vanilla rain-overlay and reference dimming
+
+**Symptom:** Even with `dev.65`'s optical-mean vertical cloud-top lighting active, tall rain-front and storm cloud plateaus viewed from above still have dark grey tops (`RGB ~136-158`) beside bright white dry clouds (`RGB ~208-218`), and the tallest interior plateau reads darker than its own lower outer edges.
+
+**Cause:** Vanilla `WeatherDataReaderBase.pgetBlendedCloudBrightness` lerps `CloudTile.TargetBrightnes` toward `rainOverlayPattern`'s `0.55` across every tile with `lerpRainCloudOverlay > 0` — including non-raining fronts where `0 < rainCloudness <= 0.5` — and `overcast`/`cumulonimbusr` patterns dim `10-19%` top-to-bottom. On raining tiles, `RainClouds.ReferenceDarkening` dims `TargetBrightnes` another `18%`. Because `dev.65`'s `tile.g` only carried `B_ref - B_visible`, `topLight = 1.0` restored cloud tops only to `B_ref` (`45-55%` darkened) and did nothing on non-raining rain-overlay clouds; meanwhile, raising `tile.g` directly to sunlit brightness without separating the rain share would double-brighten falling rain.
+
+**Safer action:** Compute each tile's undarkened parcel brightness (`RainClouds.SunlitBrightness` via `CloudTile.brightnessRand`) while Far Clouds is enabled — even when no precipitation field is active — and write `B_top - B_ref` into unused `TextureDataBuffer2.b` alongside `B_ref - B_visible` in `.g`. In `cloudmap.fsh`, compute the full sunlit-top RGB lift (`vhDeltaB + vhTopExtraB`) and pack it (`7+7+7` mantissas + `4`-bit shared exponent `-12..+3`) together with the `6`-bit reference-rain fraction `vhRainFrac = vhDeltaB / vhTopDeltaB` (`0..62`) into `tile.g` (`[0x00800001u, 0x7E7FFFFFu]`). Apply full `lift.rgb` at cloud tops in `lodprecipitationbody.fsh` and patched `cloudvolumetric.fsh` (`vhUnpackRainLift`), and `lift.rgb * lift.a` to falling precipitation so rain, snow, and hail stay at exact reference brightness (`0.5.4-dev.71`).
+
+**Found:** 2026-12-13, Session 157 (owner above-cloud screenshot `2026-12-13_16-08-38` + `WeatherDataReaderBase` / `weather.json` inspection; covered by `RainCloudChecks`, `StormLightningChecks`, and `scripts/rain-curtain-check.py --volume` on `1.22.0` and `1.22.7`).

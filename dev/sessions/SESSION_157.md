@@ -1,8 +1,8 @@
-# Session 157 — OptiTime notice button label; Optimum client investigation parked
+# Session 157 — OptiTime notice button label; Optimum client investigation parked; full sunlit cloud tops
 
 **Date:** `2026-12-11` to `2026-12-13`
-**Branch/commit:** `main` / `f037803` (`0.5.4-dev.70`; also records `0.5.4-dev.69` `7afcc7b`, not pushed)
-**Mod version:** `0.5.4-dev.70`
+**Branch/commit:** `main` / `816d8d0` (`0.5.4-dev.71`; also records `0.5.4-dev.70` `f037803` and `0.5.4-dev.69` `7afcc7b`, not pushed)
+**Mod version:** `0.5.4-dev.71`
 **Assist protocol / blob / schema:** `1 / 5 / 6` (unchanged; no saved-setting changes)
 
 > Session records are Tier 3 history. Write narrative as needed, but preserve the four required tail sections so future harvesting remains mechanical.
@@ -49,13 +49,24 @@ The owner judged Optimum compatibility "a full work load" and parked it. The ful
 
 Fast checks: `106,695` assertions, `0` failures on `1.22.0` and `1.22.7`, for both `dev.69` and `dev.70`.
 
+### 3. Full sunlit cloud tops across rain-overlay and storm clouds (`dev.71`)
+
+- In the owner's above-cloud screenshot (`2026-12-13_16-08-38`), towering rain-front and storm cloud plateaus still had dark grey tops (`RGB ~136-158`) beside bright white dry clouds (`RGB ~208-218`), and the tallest interior plateau was darker than its own lower outer edges.
+- **Root cause (G485):** `dev.65`'s vertical top-lighting only restored `RainClouds`'s extra darkening back to `CloudTile.Brightness`. Beneath that, vanilla's `rainOverlayPattern` (`WeatherDataReaderBase.pgetBlendedCloudBrightness`, `weather.json`) already darkens every tile with `lerpRainCloudOverlay > 0` by up to `45%` (`0.55`) top-to-bottom even before precipitation starts (`0 < rainCloudness <= 0.5`), vanilla `overcast`/`cumulonimbusr` patterns dim `10-19%`, and `RainClouds.ReferenceDarkening` dimmed raining tiles another `18%`, leaving cloud tops `45-55%` darker than sunlit clouds even at `topLight = 1.0`.
+- **Fix (`dev.71`, `816d8d0`):**
+  - `RainClouds.SunlitBrightness` reproduces vanilla's exact per-parcel undarkened sunlit brightness (`0.85..1.0` from `CloudTile.brightnessRand`) on every tile while Far Clouds is enabled — even when no precipitation field is active — and `VisibleBrightnessGrid` writes `B_top - B_ref` into unused `TextureDataBuffer2.b` alongside `B_ref - B_vis` in `.g`.
+  - `CloudLightningShaderPatcher` computes full sunlit-top `vhDeltaRGB` in `cloudmap.fsh` and packs both it (`7+7+7` mantissas + `4`-bit shared exponent `-12..+3`) and `vhRainFrac = vhDeltaB / vhTopDeltaB` (`6`-bit `0..62`) into `tile.g` (`[0x00800001u, 0x7E7FFFFFu]`, exact `0.0` for undarkened dry tiles and black night).
+  - `lodprecipitationbody.fsh` restores full `lift.rgb` at sunlit cloud tops and `lift.rgb * lift.a` for falling precipitation (keeping rain, snow, and hail at their exact approved reference darkness with zero extra uniforms or fetches); patched vanilla `cloudvolumetric.fsh` restores `topLight * vhUnpackRainLift(map.g).rgb` (also renaming the injected helper from `unpackRainLift` to `vhUnpackRainLift`).
+- **Verification:** `106,930` fast-check assertions (`0` failures, `0` Release warnings) and `scripts/rain-curtain-check.py --volume` passed on both `1.22.0` and `1.22.7` (day max precipitation RGB error `0.0011`, sunset `0.00033`, black night `0.0`, exact extinction and `dev.64` reference parity, full sunlit-top recovery on both storm and non-raining rain-overlay clouds across direct, grouped, clouds-only, and patched vanilla paths). Owner-verified in game: *"Much better."*
+
 ---
 
 ## Delivered
 
 - `0.5.4-dev.69` (`7afcc7b`): smaller label on the OptiTime notice's fix button. Built, checked on both games and copy-installed in both local Mods profiles.
 - `0.5.4-dev.70` (`f037803`): a smaller label again and a wider fix button. Built, checked on both games, copy-installed in both profiles, and owner-seen.
-- Documentation: this session record and the Optimum compatibility item in `dev/TODO.md`.
+- `0.5.4-dev.71` (`816d8d0`): full undarkened sunlit cloud tops across storm, rain-overlay, and overcast clouds while preserving dark undersides and exact reference precipitation brightness. Built, checked (`106,930` assertions + OpenGL `--volume` on `1.22.0` and `1.22.7`), copy-installed in both profiles, and owner-verified (*"Much better."*).
+- Documentation: this session record, G485, and the Optimum compatibility and NVIDIA cave capture items in `dev/TODO.md`.
 
 ## Decisions
 
@@ -74,6 +85,10 @@ Fast checks: `106,695` assertions, `0` failures on `1.22.0` and `1.22.7`, for bo
   - Trigger: bumping the version while another AI session works in the same checkout.
   - Failure: `dev.68` had already been built and committed by another session. A `sed` bump found nothing to replace, and `package.sh` overwrote `dist/dodenslandscapes_0.5.4-dev.68.zip` with different source. The installed copies were untouched (copy-only), and the `dist` zip was restored byte for byte from them.
   - Safer action: read `git log -1` and the current version in `modinfo.json` before bumping, and check that the bump changed both files.
+- **Restoring only mod extra darkening leaves cloud tops 45-55% grey** (G485).
+  - Trigger: viewing tall storm or rain-front clouds from above after `dev.65`.
+  - Failure: `tile.g` only carried `B_ref - B_visible`, so even at `topLight = 1.0` vanilla's `rainOverlayPattern` (`0.55` across `lerpRainCloudOverlay > 0`, including non-raining fronts) and `RainClouds.ReferenceDarkening` (`18%`) stayed baked into cloud tops.
+  - Safer action: publish `B_top - B_ref` in `TextureDataBuffer2.b` alongside `B_ref - B_visible` in `.g`, pack both the full sunlit-top RGB lift and the precipitation reference fraction (`rainFrac`) into `tile.g`, and apply full lift to cloud tops and `lift.rgb * rainFrac` to falling precipitation.
 
 ## Flagged and unverified
 

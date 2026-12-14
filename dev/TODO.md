@@ -154,7 +154,7 @@ The owner's call: the existing culling works, so press on; optimise this in the 
 - **No matched AMD capture exists.** A wall capture at the same cave spot on the 9070 XT would separate the
   machine's CPU speed from our cost.
 
-### What Session 157 left open (`0.5.4-dev.70`)
+### What Session 157 left open (`0.5.4-dev.71`)
 
 - **OptiTime notice button not yet clicked in play:** confirm that **Turn off OptiTime shaders** runs `.optitime shaders off`, OptiTime confirms it, and the notice stays away after a client restart.
 - **Optimum client fork compatibility (parked by the owner, 2026-12-12; reopen only on his go-ahead):** the private brief beside the repo (`..\optimum-ring-brief.md`) holds the evidence and sources. In priority order:
@@ -181,7 +181,7 @@ The owner's call: the existing culling works, so press on; optimise this in the 
 - **Cross-GPU verification (`dev.66` confirmed clean run on NVIDIA RTX 3060 Ti):** Baseline stability, shadows, indirect water, and shader reload verified clean on RTX 3060 Ti (`dev.66`); only targeted storm/sunrise visual spot-checks (rain tufts + weave, darkened rain clouds, sunlit storm tops) remain if desired during normal NVIDIA play.
 - **Optional telemetry & low-priority polish (only if noticed in play):**
   - Paired `.dlframe 10 gpu` on `dev.65` (clear sky vs dense storm) to confirm the 4-corner bilinear lookups in `RainClouds` and optical-mean cloud top shading add negligible CPU/GPU cost.
-  - Non-blocking Opus P3 notes from `dev.65` review: optional `RainClouds` inner-edge `0.18 * x` base-step smoothing (`max(refContaining, bilinear(ref) + bilinear(extra))`), `MathF.Round` in `ToTarget`, `Describe()` status line for the optional `cloudvolumetric.fsh` patch, and renaming injected `unpackRainLift` to `vhUnpackRainLift`.
+  - Non-blocking Opus P3 notes from `dev.65` review: optional `RainClouds` inner-edge `0.18 * x` base-step smoothing (`max(refContaining, bilinear(ref) + bilinear(extra))`), `MathF.Round` in `ToTarget`, and `Describe()` status line for the optional `cloudvolumetric.fsh` patch (`vhUnpackRainLift` rename done in `dev.71`).
   - Non-blocking Opus P2/P3 notes from `dev.63` review: if any inner storm-edge twinkle or `24–48` block cloud-base kink appears with `Rain shaft weave`, widen the interior distance ramp or `smoothstep(24.0, 96.0, below)`.
 
 ### What Session 153 left open (`0.5.4-dev.60`)
