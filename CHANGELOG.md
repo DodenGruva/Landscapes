@@ -8,6 +8,12 @@ first.
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-13
+
+**Faster CPU and lower VRAM, Zstandard cache format 5, sunrise/sunset shadows, organic falling rain and sunlit storm clouds, seasonal snow and vanilla-matched frost/grass seams, distant fruit trees in every state, glacier/lake ice and slab fidelity, and NVIDIA/GL hardening.** 0.5.4 is the owner-played `0.5.4-dev.71` (`816d8d0`) renumbered, played on AMD (RX 9070 XT) and NVIDIA (RTX 3060 Ti); only the two version stamps differ. Fast checks pass with 0 failures on game 1.22.0 and 1.22.7 (`106,930` assertions). The development entries below record the detail of each step.
+
+**Game versions.** Declares Vintage Story 1.22.0, compiled against 1.22.7, briefly tested on 1.22.0, and intended for 1.22.5 and later.
+
 - **Lower VRAM, faster loading, and smoother flight (`0.5.4-dev.1`–`dev.18`):** Retired duplicate GPU geometry copies when `ClusteredPacked` is active (~6.8× less geometry VRAM per mesh), pooled cluster staging buffers, removed steady-frame GL readbacks, unlocked SQLite during section decompression, added incremental readiness-mask resync, 1-frame shadow-map stagger, bucketed seam-fog texture reuse, and a flat `byte[]` seam mask, and fixed vertical-face Z-fighting on vanilla range entry.
 - **Native Zstandard section cache (blob format 5, `0.5.4-dev.11`):** Switched newly written cache sections to a self-contained SoA delta format compressed with Vintage Story's bundled `libzstd` (~45.5% smaller blobs, ~5.9× faster encode, ~4.7× faster decode) while keeping existing format-4 caches readable without a wipe and automatically transcoding v5 -> v4 on the server assist thread for `0.5.3` clients.
 - **Fixed chat redraw freeze from `.dlset` (`0.5.4-dev.8`):** Escaped raw angle brackets in chat replies, help text, and VTML tooltips and shortened bare `.dlset` output to one chat line (full table in `client-main.log`).

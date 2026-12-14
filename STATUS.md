@@ -4,7 +4,7 @@
 > narrative live in the sessions; durable design lives in `dev/ARCHITECTURE.md`.
 
 **Status date:** `2026-12-13`
-**Mod version:** `0.5.4-dev.71` ([Session 157](dev/sessions/SESSION_157.md), commit `816d8d0`; `dev.70` `f037803`, `dev.69` `7afcc7b`; builds on Session 156's `dev.67`-`dev.68`), local development checkpoint built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles. The owner verified the OptiTime notice display on `dev.70` ("Looks great") and full sunlit cloud tops on `dev.71` ("Much better."); no `.dlhitch` pair has been run on `dev.68`+. Not pushed. Last public release: `0.5.3` (tag `v0.5.3`, [Session 143](dev/sessions/SESSION_143.md)).
+**Mod version:** `0.5.4` (promoted from owner-played `0.5.4-dev.71` `816d8d0` with only the two version stamps changed, [Session 157](dev/sessions/SESSION_157.md), tag `v0.5.4`), built and verified on `1.22.0` and `1.22.7`, copy-installed in both local Mods profiles. Last public release: `0.5.4` (tag `v0.5.4`, [Session 157](dev/sessions/SESSION_157.md)).
 **Last accepted baseline:** `0.4.64` at commit `dd0394c`, accepted by the owner on 2026-09-12
 **Active branch:** `main`. For earlier development checkpoints, see the [session index](dev/sessions/INDEX.md).
 **Target:** intended for Vintage Story 1.22.5+; declares 1.22.0, where it was briefly tested; compiled on 1.22.7; .NET 10
@@ -15,7 +15,7 @@
 
 ## Current result
 
-**0.5.4-dev.69-dev.71 (`7afcc7b`, `f037803`, `816d8d0`, Session 157): OptiTime notice button fits, Optimum client fork parked, and full sunlit cloud tops.** Packaged `dist/dodenslandscapes_0.5.4-dev.71.zip` (`98` entries, `0` `.pdb`s, `1,322,517` bytes, SHA-256 `36542AB6F72B04C7C6CE75E9D15337F0B4D7C38AFA8041D695B3AFBB632630D5`), verified on `1.22.0` and `1.22.7` (`106,930` fast-check assertions, `0` failures, `0` Release warnings, and OpenGL `scripts/rain-curtain-check.py --volume`), and copy-installed in both local Mods profiles.
+**0.5.4 (promoted from `0.5.4-dev.71` `816d8d0`, tag `v0.5.4`, Session 157): OptiTime notice button fits, Optimum client fork parked, and full sunlit cloud tops.** Only the two version strings differ from the owner-played `0.5.4-dev.71`. Packaged `dist/dodenslandscapes_0.5.4.zip` (`98` entries, `0` `.pdb`s, `LICENSE`/`NOTICE`/`THIRD-PARTY-NOTICES` present, `1,322,485` bytes, SHA-256 `E4A50B3DBE57F41B7885CFD773C0E703CA13F377CBF379A3E8AC1754CEB6B079`), verified on `1.22.0` and `1.22.7` (`106,930` fast-check assertions, `0` failures, `0` Release warnings, and OpenGL `scripts/rain-curtain-check.py --volume`), and copy-installed in both local Mods profiles (matching SHA-256 across all three copies).
 
 - **Full sunlit cloud tops (`dev.71`, G485):**
   - Fixed dark grey cloud tops seen from above on storm and non-raining rain-overlay clouds (`dev.65` only undid `RainClouds` extra darkening, leaving vanilla's `0.55` `rainOverlayPattern` and `18%` `ReferenceDarkening` baked into cloud tops).
@@ -37,7 +37,7 @@
 - **Full GL error isolation & state guards (`dev.68`, decision 162, G481–G482):** Added `LodGlDrainStatus` (`Clean`, `Exhausted`, `ContextLost`) + immediate `0x0507` termination in `LodGlErrorIsolation.DrainPending` and `TryEstablishBaseline`; added zero-alloc `LodGlPixelUnpackGuard` (saving/clearing/restoring `PixelUnpackBufferBinding` and `UNPACK_*` including `UnpackSwapBytes`) around 2D/3D texture uploads (`EnsureNoiseLut3d`, `UploadRainFoldNoise`, `UploadSilhouetteFogBatch`, `UploadSeasonAtlas`) plus pack-state save/restore around `SkyWitness` readback; added pre-setup drains across GPU arena `CreatePage`/`Upload`/`TryRead`, depth pyramid storage growth (`NeedsStorageCheck`), `willWork`-gated HZB classification, TAA allocation/resize (`NeedsTaaResourceAllocation`), silhouette fog VAO/draw (post-draw `GL.GetError()` inside `finally` after `TryRestore` and before `incoming.Use()`), precipitation volume / rain-fold noise re-arming, sampler creation, and `ClientSettings.GlErrorChecking`-gated `UploadMesh` calls; split `LodGpuCullPass` single-pass/two-pass warm-up counters and moved opaque cull drains to pure per-submission `ShouldDrainOpaqueSubmission` + `ShouldDrainPass2Cull` (preserving G373 zero steady-state `glGetError()` syncs even on permanent/alternating pyramid failures); added `AbortCull` / `finally` GL-state restoration across cull and draw backends; and pinned the executable `GL.GetError()` file inventory in `GpuRendererChecks`.
 - **Open:** Owner playtest of `0.5.4-dev.68` (`.dlhitch` stationary + streaming, resize/cull spot-checks) and pre-`0.5.4` player-facing docs (`README.md`, log skim) before promoting to `0.5.4` ([TODO](dev/TODO.md), "What Session 156 left open").
 
-[Session 157](dev/sessions/SESSION_157.md) records `0.5.4-dev.69` through `0.5.4-dev.71`; [Session 156](dev/sessions/SESSION_156.md) records `0.5.4-dev.67` and `0.5.4-dev.68`.
+[Session 157](dev/sessions/SESSION_157.md) records `0.5.4-dev.69` through `0.5.4-dev.71` and release `0.5.4`; [Session 156](dev/sessions/SESSION_156.md) records `0.5.4-dev.67` and `0.5.4-dev.68`.
 
 ## Previous checkpoints
 

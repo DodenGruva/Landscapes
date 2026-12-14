@@ -1,8 +1,8 @@
-# Session 157 — OptiTime notice button label; Optimum client investigation parked; full sunlit cloud tops
+# Session 157 — OptiTime notice button label; Optimum client investigation parked; full sunlit cloud tops; release 0.5.4
 
 **Date:** `2026-12-11` to `2026-12-13`
-**Branch/commit:** `main` / `816d8d0` (`0.5.4-dev.71`; also records `0.5.4-dev.70` `f037803` and `0.5.4-dev.69` `7afcc7b`, not pushed)
-**Mod version:** `0.5.4-dev.71`
+**Branch/commit:** `main` / tag `v0.5.4` (promoted from `0.5.4-dev.71` `816d8d0`; also records `0.5.4-dev.70` `f037803` and `0.5.4-dev.69` `7afcc7b`)
+**Mod version:** `0.5.4`
 **Assist protocol / blob / schema:** `1 / 5 / 6` (unchanged; no saved-setting changes)
 
 > Session records are Tier 3 history. Write narrative as needed, but preserve the four required tail sections so future harvesting remains mechanical.
@@ -66,7 +66,8 @@ Fast checks: `106,695` assertions, `0` failures on `1.22.0` and `1.22.7`, for bo
 - `0.5.4-dev.69` (`7afcc7b`): smaller label on the OptiTime notice's fix button. Built, checked on both games and copy-installed in both local Mods profiles.
 - `0.5.4-dev.70` (`f037803`): a smaller label again and a wider fix button. Built, checked on both games, copy-installed in both profiles, and owner-seen.
 - `0.5.4-dev.71` (`816d8d0`): full undarkened sunlit cloud tops across storm, rain-overlay, and overcast clouds while preserving dark undersides and exact reference precipitation brightness. Built, checked (`106,930` assertions + OpenGL `--volume` on `1.22.0` and `1.22.7`), copy-installed in both profiles, and owner-verified (*"Much better."*).
-- Documentation: this session record, G485, and the Optimum compatibility and NVIDIA cave capture items in `dev/TODO.md`.
+- **`0.5.4` (tag `v0.5.4`):** owner-approved promotion of `0.5.4-dev.71` (`816d8d0`) with only the two version strings changed. Re-verified on `1.22.0` and `1.22.7` (`106,930` assertions, `0` failures, `0` Release warnings), packaged (`dist/dodenslandscapes_0.5.4.zip`, `98` entries, `1,322,485` bytes, SHA-256 `E4A50B3DBE57F41B7885CFD773C0E703CA13F377CBF379A3E8AC1754CEB6B079`), and copy-installed in both local Mods profiles.
+- Documentation: finalized `CHANGELOG.md` `[0.5.4]`, updated `STATUS.md`, `dev/sessions/INDEX.md`, G485, and this session record.
 
 ## Decisions
 
