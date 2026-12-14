@@ -241,9 +241,13 @@ public sealed class LodSavegameColumnDecoder
     /// Decodes <paramref name="rows"/>. <paramref name="column"/> is set only for
     /// <see cref="EnumColumnDecodeOutcome.Ok"/>; <paramref name="reason"/> names anything else.
     /// </summary>
-    public EnumColumnDecodeOutcome Decode(LodSavegameColumnRows rows, out LodDecodedColumn? column, out string reason)
+    public EnumColumnDecodeOutcome Decode(LodSavegameColumnRows rows, out LodDecodedColumn? column, out string reason) =>
+        Decode(rows, out column, out reason, out _);
+
+    internal EnumColumnDecodeOutcome Decode(LodSavegameColumnRows rows, out LodDecodedColumn? column,
+        out string reason, out bool unfinishedPass)
     {
-        EnumColumnDecodeOutcome outcome = DecodeCore(rows, out column, out reason);
+        EnumColumnDecodeOutcome outcome = DecodeCore(rows, out column, out reason, out unfinishedPass);
         switch (outcome)
         {
             case EnumColumnDecodeOutcome.Ok: ColumnsDecoded++; break;
@@ -255,9 +259,11 @@ public sealed class LodSavegameColumnDecoder
         return outcome;
     }
 
-    EnumColumnDecodeOutcome DecodeCore(LodSavegameColumnRows rows, out LodDecodedColumn? column, out string reason)
+    EnumColumnDecodeOutcome DecodeCore(LodSavegameColumnRows rows, out LodDecodedColumn? column,
+        out string reason, out bool unfinishedPass)
     {
         column = null;
+        unfinishedPass = false;
         int chunksY = context.ChunksY;
         if (rows.ChunksY != chunksY || rows.Chunks.Length != chunksY)
         {
@@ -287,6 +293,7 @@ public sealed class LodSavegameColumnDecoder
         if (map != EnumColumnDecodeOutcome.Ok) return map;
         if (pass != (int)EnumWorldGenPass.Done)
         {
+            unfinishedPass = true;
             reason = $"the column stopped at generation pass {pass}, not {(int)EnumWorldGenPass.Done}";
             return EnumColumnDecodeOutcome.FallbackRequired;
         }

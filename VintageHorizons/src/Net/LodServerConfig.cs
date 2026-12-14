@@ -100,6 +100,22 @@ public class LodServerConfig
     /// <summary>Overrides <see cref="DirectSavegameImport"/> for one process: off, shadow or enabled.</summary>
     public const string DirectImportVariable = "VINTAGEHORIZONS_DIRECT_IMPORT";
 
+    /// <summary>Allow the read-only importer to examine saved columns outside the engine-load neighbourhood.</summary>
+    public bool DirectImportFrontier = false;
+
+    public const string DirectImportFrontierVariable = "VINTAGEHORIZONS_DIRECT_IMPORT_FRONTIER";
+
+    public bool DirectImportFrontierEnabled => SweepEnabled && DirectImportMode != EnumDirectImportMode.Off
+        && EffectiveDirectImportFrontier;
+
+    bool EffectiveDirectImportFrontier => Environment.GetEnvironmentVariable(DirectImportFrontierVariable)
+        ?.Trim().ToLowerInvariant() switch
+        {
+            "1" or "true" or "on" => true,
+            "0" or "false" or "off" => false,
+            _ => DirectImportFrontier,
+        };
+
     /// <summary>
     /// Columns per second the direct import may admit. It loads nothing through the engine, so
     /// the engine and player gates do not hold it; memory, dirty sections and the storage queue
@@ -377,6 +393,8 @@ public class LodServerConfig
         + $"{MaxSectionsPerSecondPerPlayer}/s per player, {MaxSectionsPerSecondTotal}/s total, "
         + $"sweep {(SweepEnabled ? "all explored land" : "off")}, "
         + $"direct import {(SweepEnabled ? DirectImportMode.ToString().ToLowerInvariant() : "off")}, "
+        + (SweepEnabled && DirectImportMode != EnumDirectImportMode.Off
+            ? $"frontier recovery {(DirectImportFrontierEnabled ? "on" : "off")}, " : "")
         + $"refresh {(RefreshEnabled ? RefreshColumnsPerSecond + "/s" : "off")}, "
         + $"audit {(AuditEnabled ? AuditColumnsPerSecond + "/s" : "off")}, "
         + $"generate {(GenerateEnabled ? "on request up to " + GenerateMaxRadiusChunks + " chunks" : "off")}, "

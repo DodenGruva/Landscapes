@@ -16,9 +16,61 @@ public static class ConfigChecks
         Defaults(c);
         Clamps(c);
         Description(c);
+        DirectImportFrontier(c);
         ClientGpuDefaults(c);
         ClientLoadingDefaults(c);
         TypedNumbersReadOnAnyPc(c);
+    }
+
+    static void DirectImportFrontier(Check c)
+    {
+        const string mode = LodServerConfig.DirectImportVariable;
+        const string frontier = LodServerConfig.DirectImportFrontierVariable;
+        string? oldMode = Environment.GetEnvironmentVariable(mode);
+        string? oldFrontier = Environment.GetEnvironmentVariable(frontier);
+        try
+        {
+            Environment.SetEnvironmentVariable(mode, null);
+            Environment.SetEnvironmentVariable(frontier, null);
+            var config = new LodServerConfig { DirectSavegameImport = "enabled" };
+            c.False(config.DirectImportFrontier, "frontier recovery defaults off in the file");
+            c.False(config.DirectImportFrontierEnabled, "enabling direct import alone leaves frontier recovery off");
+            c.True(config.Describe().Contains("frontier recovery off", StringComparison.Ordinal), "status shows recovery off");
+            foreach (string value in new[] { "1", " TrUe ", "ON" })
+            {
+                Environment.SetEnvironmentVariable(frontier, value);
+                c.True(config.DirectImportFrontierEnabled, $"frontier override accepts {value}");
+            }
+            c.True(config.Describe().Contains("frontier recovery on", StringComparison.Ordinal), "status shows the effective override");
+            config.DirectImportFrontier = true;
+            foreach (string value in new[] { "0", "FaLsE", " OFF " })
+            {
+                Environment.SetEnvironmentVariable(frontier, value);
+                c.False(config.DirectImportFrontierEnabled, $"frontier override accepts {value}");
+            }
+            c.True(config.Describe().Contains("frontier recovery off", StringComparison.Ordinal), "status shows the disabling override");
+            foreach (string value in new[] { "", "unknown" })
+            {
+                Environment.SetEnvironmentVariable(frontier, value);
+                config.DirectImportFrontier = true;
+                c.True(config.DirectImportFrontierEnabled, "empty or unknown override keeps an enabled config");
+                config.DirectImportFrontier = false;
+                c.False(config.DirectImportFrontierEnabled, "empty or unknown override keeps a disabled config");
+            }
+            Environment.SetEnvironmentVariable(frontier, "on");
+            Environment.SetEnvironmentVariable(mode, "off");
+            c.False(config.DirectImportFrontierEnabled, "frontier recovery requires an active direct-import mode");
+            c.False(config.Describe().Contains("frontier recovery", StringComparison.Ordinal), "inactive direct import omits frontier status");
+            Environment.SetEnvironmentVariable(mode, "shadow");
+            c.True(config.DirectImportFrontierEnabled, "shadow can measure frontier recovery");
+            config.SweepSavegame = false;
+            c.False(config.DirectImportFrontierEnabled, "the override still requires the savegame sweep");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(frontier, oldFrontier);
+            Environment.SetEnvironmentVariable(mode, oldMode);
+        }
     }
 
     static void Defaults(Check c)

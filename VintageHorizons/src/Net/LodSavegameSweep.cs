@@ -180,8 +180,8 @@ public class LodSavegameSweep
     /// needs it, and nothing is still being captured or waiting to be claimed.
     /// </summary>
     internal static bool ShouldStopNow(bool done, bool automaticSnowRefresh, int auditPerSecond,
-        bool usedSavegameIndex, int pendingCaptures, int settlingClaims) =>
-        done && pendingCaptures == 0 && settlingClaims == 0
+        bool usedSavegameIndex, int pendingCaptures, int settlingClaims, int pendingFrontierAudits = 0) =>
+        done && pendingCaptures == 0 && settlingClaims == 0 && pendingFrontierAudits == 0
         && ShouldStopAfterStartup(automaticSnowRefresh, auditPerSecond, usedSavegameIndex);
 
     /// <summary>The classification running off-thread, and what it was started for.</summary>
@@ -428,12 +428,30 @@ public class LodSavegameSweep
     /// <summary>Fallback columns held at once; the import admits nothing more past it.</summary>
     internal const int MaxFallbackQueue = 256;
 
+    // A mismatch drops its stale claim immediately. At capacity, leave the excess unclaimed
+    // for live capture or the next startup sweep rather than growing the queue.
+    internal const int MaxAuditFrontierQueue = 64;
+    internal const int MaxAuditFrontierRetries = 3;
+    internal const long AuditFrontierRetryDelayMs = 30_000;
+    readonly Queue<long> auditFrontierQueue = new();
+    readonly Dictionary<long, (int Attempts, long NotBeforeMs)> auditFrontierRetries = new();
+    readonly List<long> auditFrontierRetryScratch = new();
+
     /// <summary>Columns admitted to the direct import, and how each one ended.</summary>
     public long DirectAdmitted { get; private set; }
     public long DirectCommitted { get; private set; }
     public long DirectFallbackLoads { get; private set; }
     public long DirectDeferred { get; private set; }
     public long DirectFailed { get; private set; }
+
+    public long FrontierAdmitted => DirectImport?.FrontierAdmitted ?? 0;
+    public long FrontierCommitted => DirectImport?.FrontierCommitted ?? 0;
+    public long FrontierShadowed => DirectImport?.FrontierShadowed ?? 0;
+    public long FrontierUnfinishedPass => DirectImport?.FrontierUnfinishedPass ?? 0;
+    public long FrontierDeferred => DirectImport?.FrontierDeferred ?? 0;
+
+    int frontierPool;
+    long frontierStartupCommitted;
 
     /// <summary>
     /// Optional live revision of a column (<see cref="LodLiveColumnOwnership"/>). When set, a
@@ -567,9 +585,8 @@ public class LodSavegameSweep
         // each needs up to 81 lookups. Only the two ledger lookups per column happen here; the
         // snapshot array is read-only for both this task and the sorting thread. The load pass
         // does not start until the plan lands (StepPlanning). Only real work is counted for the
-        // import status: frontier columns the pass will refuse, and columns the cache already
-        // holds, are not. A frontier column that gains its last neighbour later is counted by the
-        // load pass when it dispatches it.
+        // import status: unchanged columns are excluded, and frontier columns count only when
+        // read-only recovery can publish them. The load pass adjusts the tally at dispatch.
         var already = new bool[keys.Length];
         for (int i = 0; i < keys.Length; i++) already[i] = ledger.AlreadyCaptured(keys[i]);
         importTally.Clear();
@@ -617,6 +634,8 @@ public class LodSavegameSweep
         planning = null;
 
         foreach (long key in plan.LoadKeys) importTally.Add(key);
+        if (DirectImport is { Accepting: true, AllowFrontier: true, Mode: EnumDirectImportMode.Enabled })
+            foreach (long key in plan.FrontierKeys) importTally.Add(key);
         // Registered across the next ticks under the tick budget, not in one go: the load pass
         // registers again at each visit, which is a no-op, so nothing waits on this.
         snowPending = plan.ExistingKeys;
@@ -624,7 +643,7 @@ public class LodSavegameSweep
         logger.Detail(
             "Savegame sweep plan: {0} real columns of {1}; {2} to import, {3} on the frontier, "
             + "{4} already captured; classified off-thread in {5} ms.",
-            plan.ExistingKeys.Count, planningColumns, plan.LoadKeys.Count, plan.FrontierKeys.Count,
+            plan.ExistingKeys.Count, planningColumns, importTally.Pending, plan.FrontierKeys.Count,
             plan.AlreadyCapturedCount, ms);
         return true;
     }
@@ -675,6 +694,27 @@ public class LodSavegameSweep
         return loaded;
     }
 
+    /// <summary>
+    /// Drains any post-startup fallback recaptures (e.g. an audited frontier column whose
+    /// neighbourhood completed before an unsupported private read) under the same load gates.
+    /// </summary>
+    void StepPostStartupFallback(long now)
+    {
+        if (fallbackQueue.Count == 0) return;
+        int rate = auditPerSecond > 0 ? auditPerSecond : perSecond;
+        int allowance = LoadsAllowed(
+            loadAllowance.Available(now, rate),
+            captureBacklog(), sapi.WorldManager.CurrentGeneratingChunkCount);
+        bool playerHeld = playerTerrainActivity.MustYield(now);
+        if (playerHeld)
+            allowance = Math.Min(allowance, floorAllowance.Available(now, FloorPerSecond(rate)));
+        if (allowance <= 0) return;
+
+        int loaded = StepFallback(allowance, new LodWorkBudget(TickWorkBudgetMs));
+        loadAllowance.Spend(loaded);
+        if (playerHeld) floorAllowance.Spend(loaded);
+    }
+
     /// <summary>Accounts for every column the direct import has finished with since the last tick.</summary>
     void DrainDirectOutcomes()
     {
@@ -687,23 +727,45 @@ public class LodSavegameSweep
                     // Durable with its row, in one transaction: the claim is already on disk, so
                     // only the ledger learns it here (never rememberFingerprint, which would write
                     // it a second time).
+                    auditFrontierRetries.Remove(outcome.Key);
                     ledger.Claim(outcome.Key, outcome.Fingerprint);
                     FingerprintsRecorded++;
                     DirectCommitted++;
+                    if (outcome.IsFrontier && !Done) frontierStartupCommitted++;
                     NoteImportCompleted(outcome.Key);
                     break;
                 case EnumDirectImportOutcome.Fallback:
+                    if (outcome.IsFrontier) goto case EnumDirectImportOutcome.Deferred;
                     if (fallbackQueued.Add(outcome.Key)) fallbackQueue.Enqueue(outcome.Key);
                     break;
                 case EnumDirectImportOutcome.Failed:
-                    importTally.Remove(outcome.Key);
+                    bool wasPending = importTally.Remove(outcome.Key);
                     DirectFailed++;
-                    ImportIncomplete++;
+                    // Post-startup audit recapture failures were never part of the startup tally
+                    // and must not flip startup ImportFinished back to false.
+                    if (!Done || wasPending) ImportIncomplete++;
+                    else ScheduleAuditFrontierRetry(outcome);
                     break;
                 case EnumDirectImportOutcome.Deferred:
                     // Unclaimed and left for the next sweep or audit; no longer this import's work.
                     importTally.Remove(outcome.Key);
                     DirectDeferred++;
+                    // If a post-startup frontier recapture deferred after its missing neighbours
+                    // arrived, it is now safely interior and the engine loader can finish it.
+                    if (Done && outcome.IsFrontier && !ledger.AlreadyCaptured(outcome.Key))
+                    {
+                        EnumColumnAction current = exists.Classify(
+                            LodColumnMap.KeyCx(outcome.Key), LodColumnMap.KeyCz(outcome.Key));
+                        if (current == EnumColumnAction.Load)
+                        {
+                            auditFrontierRetries.Remove(outcome.Key);
+                            if (fallbackQueued.Add(outcome.Key)) fallbackQueue.Enqueue(outcome.Key);
+                        }
+                        else
+                        {
+                            ScheduleAuditFrontierRetry(outcome);
+                        }
+                    }
                     break;
             }
         }
@@ -786,8 +848,7 @@ public class LodSavegameSweep
     /// would ever notice. This is what notices.
     ///
     /// It yields to exactly the same gates as the load pass, because its recaptures are the
-    /// same priority loads. It never generates: a mismatch outside the complete-neighbourhood
-    /// rule is left alone, like any frontier column.
+    /// same priority loads for the interior. Frontier mismatches can only use the private importer.
     /// </summary>
     void StepAudit(long now)
     {
@@ -871,11 +932,42 @@ public class LodSavegameSweep
 
             int cx = LodColumnMap.KeyCx(audited.Key);
             int cz = LodColumnMap.KeyCz(audited.Key);
+            EnumColumnAction action = exists.Classify(cx, cz);
 
-            // The safety rule is not negotiable for an audit either. A column whose
-            // neighbourhood is incomplete would make the engine generate terrain, which is
-            // the one thing the sweep promises never to do.
-            if (exists.Classify(cx, cz) != EnumColumnAction.Load) continue;
+            // Frontier recapture may only use the read-only path. The engine still needs the
+            // complete neighbourhood for every audit load.
+            if (action == EnumColumnAction.SkipFrontier
+                && DirectImport is { Accepting: true, AllowFrontier: true, Mode: EnumDirectImportMode.Enabled } direct)
+            {
+                EnumDirectAdmit admit = direct.Check(cx, cz);
+                // When the bounded audit queue is already full, leave overflow mismatches in the
+                // ledger so the next audit rotation discovers and retries them once pressure clears.
+                if (admit == EnumDirectAdmit.Full
+                    && auditFrontierQueue.Count + auditFrontierRetries.Count >= MaxAuditFrontierQueue
+                    && !auditFrontierQueue.Contains(audited.Key))
+                {
+                    continue;
+                }
+
+                ledger.UpdateSavegame(audited.Key, audited.Fingerprint);
+                ledger.Forget(audited.Key);
+                forgetFingerprint?.Invoke(cx, cz);
+                AuditMismatches++;
+
+                switch (admit)
+                {
+                    case EnumDirectAdmit.Admit:
+                        direct.Admit(cx, cz, audited.Fingerprint, isFrontier: true);
+                        DirectAdmitted++;
+                        break;
+                    case EnumDirectAdmit.Full:
+                        if (!auditFrontierQueue.Contains(audited.Key))
+                            auditFrontierQueue.Enqueue(audited.Key);
+                        break;
+                }
+                continue;
+            }
+            if (action != EnumColumnAction.Load) continue;
 
             // LoadChunkColumnPriority with OnLoaded invokes immediately when the column is already
             // fully loaded and waits for vertical terrain chunks when it is metadata-only or cold.
@@ -890,6 +982,84 @@ public class LodSavegameSweep
             AuditMismatches++;
         }
         auditScratch.Clear();
+    }
+
+    void ScheduleAuditFrontierRetry(LodDirectImportOutcome outcome)
+    {
+        if (!Done || !outcome.IsFrontier || !outcome.Retryable
+            || DirectImport is not { Accepting: true, AllowFrontier: true, Mode: EnumDirectImportMode.Enabled }
+            || ledger.AlreadyCaptured(outcome.Key))
+        {
+            auditFrontierRetries.Remove(outcome.Key);
+            return;
+        }
+
+        int prior = auditFrontierRetries.TryGetValue(outcome.Key, out var state) ? state.Attempts : 0;
+        if (prior >= MaxAuditFrontierRetries)
+        {
+            auditFrontierRetries.Remove(outcome.Key);
+            return;
+        }
+        if (prior == 0 && auditFrontierQueue.Count + auditFrontierRetries.Count >= MaxAuditFrontierQueue)
+        {
+            auditFrontierRetries.Remove(outcome.Key);
+            return;
+        }
+
+        long dueMs = sapi.World.ElapsedMilliseconds + AuditFrontierRetryDelayMs;
+        auditFrontierRetries[outcome.Key] = (prior + 1, dueMs);
+    }
+
+    void StepAuditFrontierQueue()
+    {
+        if (auditFrontierQueue.Count == 0 && auditFrontierRetries.Count == 0) return;
+        if (DirectImport is not { Accepting: true, AllowFrontier: true, Mode: EnumDirectImportMode.Enabled } direct)
+        {
+            auditFrontierQueue.Clear();
+            auditFrontierRetries.Clear();
+            return;
+        }
+
+        if (auditFrontierRetries.Count > 0)
+        {
+            long now = sapi.World.ElapsedMilliseconds;
+            auditFrontierRetryScratch.Clear();
+            foreach ((long key, (int Attempts, long NotBeforeMs) state) in auditFrontierRetries)
+            {
+                if (now >= state.NotBeforeMs) auditFrontierRetryScratch.Add(key);
+            }
+            foreach (long key in auditFrontierRetryScratch)
+            {
+                if (ledger.AlreadyCaptured(key))
+                {
+                    auditFrontierRetries.Remove(key);
+                    continue;
+                }
+                if (auditFrontierQueue.Contains(key)) continue;
+                if (auditFrontierQueue.Count >= MaxAuditFrontierQueue) break;
+                auditFrontierQueue.Enqueue(key);
+            }
+        }
+
+        var budget = new LodWorkBudget(TickWorkBudgetMs);
+        while (!budget.Expired && auditFrontierQueue.TryPeek(out long key))
+        {
+            int cx = LodColumnMap.KeyCx(key), cz = LodColumnMap.KeyCz(key);
+            EnumDirectAdmit admit = direct.Check(cx, cz);
+            if (admit == EnumDirectAdmit.Full) break;
+            auditFrontierQueue.Dequeue();
+            if (admit != EnumDirectAdmit.Admit || ledger.AlreadyCaptured(key))
+            {
+                auditFrontierRetries.Remove(key);
+                continue;
+            }
+            // Keep the attempt count until the column commits or exhausts retries, but push
+            // NotBeforeMs to MaxValue while in flight so it isn't re-enqueued mid-read.
+            if (auditFrontierRetries.TryGetValue(key, out var retryState))
+                auditFrontierRetries[key] = (retryState.Attempts, long.MaxValue);
+            direct.Admit(cx, cz, ledger.SavegamePrint(key), isFrontier: true);
+            DirectAdmitted++;
+        }
     }
 
     /// <summary>
@@ -1070,8 +1240,7 @@ public class LodSavegameSweep
         logger.Notification(
             "Sweeping the savegame for terrain that already exists: every explored column, "
             + "nearest a player first, or nearest spawn while nobody is online. Nothing is "
-            + "generated: columns on the edge of explored terrain are skipped, because loading "
-            + "those would make the engine generate their missing neighbours. Set SweepSavegame "
+            + "generated: engine loads require a complete 9×9 neighbourhood. Set SweepSavegame "
             + "to false to disable. Progress every 10%. Afterward, {0}.",
             AutomaticSnowRefresh
                 ? $"snow changes will start finite regional refreshes at up to {refreshPerSecond}/s"
@@ -1094,6 +1263,7 @@ public class LodSavegameSweep
         if (!active) return;
         long now = sapi.World.ElapsedMilliseconds;
 
+        StepAuditFrontierQueue();
         // These three drain work already in flight, so they run in every phase - absence
         // verification included. Returning before them while `verifying` left claim re-read
         // answers uncollected and durable captures unclaimed for as long as the verifier took.
@@ -1113,11 +1283,13 @@ public class LodSavegameSweep
         {
             // Not from Finish: stopping drops the listener the captures and claims still need.
             if (ShouldStopNow(Done, AutomaticSnowRefresh, auditPerSecond, UsedSavegameIndex,
-                    ledger.Pending + (DirectImport?.Outstanding ?? 0), settling.Count))
+                    ledger.Pending + fallbackQueue.Count + (DirectImport?.Outstanding ?? 0),
+                    settling.Count, auditFrontierQueue.Count + auditFrontierRetries.Count))
             {
                 Stop();
                 return;
             }
+            StepPostStartupFallback(now);
             StepSnowSignals();
             StepRefresh();
             StepAudit(now);
@@ -1261,9 +1433,8 @@ public class LodSavegameSweep
 
         var tickBudget = new LodWorkBudget(TickWorkBudgetMs);
         int loaded = StepFallback(allowance, tickBudget);
-        // Frontier and absent columns were never counted, and a column captured since the plan
-        // was made no longer needs importing: either way the visit uncounts them (a no-op for
-        // a key that was never pending). A load stays counted until its capture is durable.
+        // The visit removes skips from the tally. Engine loads and publishing imports stay
+        // counted until they are durable or end without a claim.
         // The rate allowance bounds loads, not decisions. Deciding that a column needs
         // nothing costs a dictionary lookup, and gating that behind the load rate would
         // leave a world where nothing changed still crawling through its order one
@@ -1272,16 +1443,18 @@ public class LodSavegameSweep
         {
             int cx = LodColumnMap.KeyCx(key);
             int cz = LodColumnMap.KeyCz(key);
-            EnumSweepColumnAction action = LodSweepDecision.Decide(
-                exists.Classify(cx, cz), ledger.AlreadyCaptured(key));
+            bool alreadyCaptured = ledger.AlreadyCaptured(key);
+            EnumSweepColumnAction action = LodSweepDecision.Decide(exists.Classify(cx, cz), alreadyCaptured);
+            bool frontier = action == EnumSweepColumnAction.Frontier;
+            bool recoverFrontier = frontier && DirectImport is { AllowFrontier: true, Accepting: true };
 
-            // A column the direct import can take costs no engine load and no rate allowance of
-            // the engine path. One the live game owns goes the engine way, which serves it; with
-            // no room in the import, the order waits here rather than loading it the slow way.
+            // A direct admission costs no engine load allowance. A live interior column can
+            // still use the loader; a live frontier column is skipped. Full holds the order.
             EnumDirectAdmit admit = EnumDirectAdmit.Off;
-            if (action == EnumSweepColumnAction.Load && DirectImport is { Accepting: true } direct)
+            if ((action == EnumSweepColumnAction.Load || (recoverFrontier && !alreadyCaptured))
+                && DirectImport is { Accepting: true } direct)
             {
-                admit = fallbackQueue.Count >= MaxFallbackQueue
+                admit = !frontier && fallbackQueue.Count >= MaxFallbackQueue
                     ? EnumDirectAdmit.Full
                     : direct.Check(cx, cz);
                 if (admit == EnumDirectAdmit.Full) break;
@@ -1297,10 +1470,10 @@ public class LodSavegameSweep
             }
             loadOrder.Advance();
 
-            // A frontier column whose last missing neighbour arrived after the plan was made is a
-            // load now and was never counted: Add is idempotent, so a planned one is unaffected.
+            // Reconcile the estimate with the current neighbourhood and the chosen path.
+            // Add is idempotent for columns already counted by the plan.
             if (action == EnumSweepColumnAction.Load) importTally.Add(key);
-            else importTally.Remove(key);
+            else if (!frontier) importTally.Remove(key);
 
             // One registration for every outcome that owns real terrain, driven by the rule
             // rather than repeated down each branch. A branch that forgot it would silently
@@ -1315,10 +1488,23 @@ public class LodSavegameSweep
             // On the frontier of explored terrain. A load here would generate whatever is
             // missing beside it - the one thing this must not do. Ordinary exploration may
             // fill that neighbourhood later, and its load event then captures it.
-            if (action == EnumSweepColumnAction.Frontier)
+            if (frontier)
             {
-                SkippedEdge++;
                 frontierSeen.Add(key);
+                if (!alreadyCaptured) frontierPool++;
+                if (admit == EnumDirectAdmit.Admit)
+                {
+                    if (DirectImport!.Mode == EnumDirectImportMode.Enabled) importTally.Add(key);
+                    else importTally.Remove(key);
+                    DirectImport.Admit(cx, cz, ledger.SavegamePrint(key), isFrontier: true);
+                    DirectAdmitted++;
+                }
+                else
+                {
+                    importTally.Remove(key);
+                    if (recoverFrontier && alreadyCaptured) SkippedUnchanged++;
+                    else SkippedEdge++;
+                }
                 continue;
             }
 
@@ -1430,6 +1616,8 @@ public class LodSavegameSweep
                     + $"in {snowRefresh.RegionCount} map regions; weather changes create finite "
                     + $"regional campaigns at up to {refreshPerSecond}/s."
                 : "Automatic snow refresh is disabled.");
+        if (DirectImport is { AllowFrontier: true } direct)
+            logger.Detail("Savegame sweep frontier recovery: {0}; {1}", FrontierRecoveryStatus, direct.Status);
 
         // The listener is not stopped here. Stopping ends it, and with it the audit, the claim
         // refresh and the capture tracking: Step stops it once ShouldStopAfterStartup(
@@ -1814,6 +2002,8 @@ public class LodSavegameSweep
         // dropping a whole save interval's worth of proven captures on the floor.
         FlushSettling();
         DirectImport?.Stop();
+        auditFrontierQueue.Clear();
+        auditFrontierRetries.Clear();
 
         active = false;
         if (!listenerRegistered) return;
@@ -1833,7 +2023,7 @@ public class LodSavegameSweep
     /// an arm with no voice cannot be checked. The caller prints the status when this moves.
     /// </summary>
     public long BackgroundWorkSignature => AuditsRequested + AuditMismatches + AuditPasses
-        + Refreshed + SnowProbes + snowRefresh.Campaigns + snowRefresh.Pending;
+        + Refreshed + SnowProbes + snowRefresh.Campaigns + snowRefresh.Pending + FrontierCommitted + FrontierDeferred;
 
     /// <summary>One line for /dlserver; null when no sweep was configured.</summary>
     public string Status => AwaitingSavegameIndex
@@ -1848,7 +2038,7 @@ public class LodSavegameSweep
                 + AuditStatus + "; " + ClaimStatus + DirectStatus
             : $"savegame sweep complete ({Loaded} columns loaded, {SkippedUnchanged} already captured, {SkippedEdge} skipped on the frontier); {AuditStatus}; {ClaimStatus}{DirectStatus}"
         : verifying
-            ? $"savegame sweep verifying: re-probing {Loaded} loads' surroundings"
+            ? $"savegame sweep verifying: re-probing {Loaded} loads' surroundings" + DirectStatus
         : planning != null
             ? $"sweeping savegame: classifying {planningColumns} explored columns"
         : Probing
@@ -1868,7 +2058,11 @@ public class LodSavegameSweep
         ? ""
         : $"; {DirectImport.Status}; sweep saw {DirectAdmitted} admitted, {DirectCommitted} committed, "
             + $"{DirectFallbackLoads} loaded by the game instead, {DirectDeferred} deferred, {DirectFailed} failed, "
-            + $"{fallbackQueue.Count} waiting for the game's loader";
+            + $"{fallbackQueue.Count} waiting for the game's loader"
+            + (DirectImport.AllowFrontier ? $"; {FrontierRecoveryStatus}" : "");
+
+    string FrontierRecoveryStatus => $"startup frontier {frontierStartupCommitted}/{frontierPool} committed, "
+        + $"{auditFrontierQueue.Count} audit recaptures queued";
 
     /// <summary>One clause for the status line; says plainly when the audit is off.</summary>
     string AuditStatus => auditPerSecond <= 0

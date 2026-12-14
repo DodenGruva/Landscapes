@@ -361,16 +361,18 @@ public class LodServerCaptureSystem : ModSystem
                 (cx, cz) => sapi.WorldManager.GetMapChunk(cx, cz) != null,
                 (cx, cz) => worldGen is { Done: false } job && job.HoldsLease(cx, cz));
             var import = new LodDirectImport(mode, host, worker, pipeline.LiveOwnership, Mod.Logger, chunksY,
-                Config.DirectImportColumnsPerSecond, Config.ServerResidentSectionMiB * 1024L * 1024);
+                Config.DirectImportColumnsPerSecond, Config.ServerResidentSectionMiB * 1024L * 1024,
+                allowFrontier: Config.DirectImportFrontierEnabled);
             pipeline.AfterCaptureApply = import.ApplyReady;
             pipeline.DirectClaimsCommitted = import.OnClaimsCommitted;
             pipeline.DirectClaimInvalidated = import.OnClaimInvalidated;
             Mod.Logger.Notification("[Landscapes] Direct savegame import: {0}. Dormant columns with a "
                 + "complete neighbourhood are read from the savegame on a private worker{1}; the live "
-                + "game keeps every column it touches.", mode.ToString().ToLowerInvariant(),
+                + "game keeps every column it touches.{2}", mode.ToString().ToLowerInvariant(),
                 mode == EnumDirectImportMode.Shadow
                     ? ", measured and discarded, and still loaded through the game"
-                    : " and claimed in the same transaction as their cached row");
+                    : " and claimed in the same transaction as their cached row",
+                import.AllowFrontier ? " Frontier recovery is on for finished columns via read-only import." : "");
             return import;
         }
         catch (Exception e)

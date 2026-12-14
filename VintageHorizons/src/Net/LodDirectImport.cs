@@ -35,7 +35,8 @@ internal enum EnumDirectAdmit
     Admit,
 }
 
-internal readonly record struct LodDirectImportOutcome(long Key, EnumDirectImportOutcome Outcome, ulong Fingerprint = 0);
+internal readonly record struct LodDirectImportOutcome(long Key, EnumDirectImportOutcome Outcome,
+    ulong Fingerprint = 0, bool IsFrontier = false, bool Retryable = false);
 
 /// <summary>
 /// What the direct import needs from the pipeline and the engine, on the owning thread. An
@@ -188,8 +189,9 @@ internal sealed class LodDirectImport : IDisposable
     bool earlyFlushRequested;
 
     public EnumDirectImportMode Mode { get; }
+    public bool AllowFrontier { get; }
 
-    /// <summary>The reader went away for the session; everything left goes to the engine.</summary>
+    /// <summary>The reader went away for the session.</summary>
     public bool Disabled { get; private set; }
     public bool Stopped { get; private set; }
 
@@ -199,13 +201,15 @@ internal sealed class LodDirectImport : IDisposable
     // Counters for the status line and the harness.
     public long Admitted, Dispatched, Published, Committed, Fallbacks, Shadowed, Vetoed, Deferred,
         Failed, Missing, Corrupt, TransientRetries, LiveAtAdmission, GroupsPublished, StoredBytes;
+    public long FrontierAdmitted, FrontierCommitted, FrontierShadowed, FrontierUnfinishedPass, FrontierDeferred;
     public double ReadMs, DecodeMs, CaptureMs;
 
     public LodDirectImport(EnumDirectImportMode mode, ILodDirectImportHost host, LodDirectImportWorker worker,
         LodLiveColumnOwnership ownership, ILogger logger, int chunksY, int perSecond, long residentBudgetBytes,
-        Func<long>? clock = null)
+        Func<long>? clock = null, bool allowFrontier = false)
     {
         Mode = mode;
+        AllowFrontier = allowFrontier;
         this.host = host;
         this.worker = worker;
         this.ownership = ownership;
@@ -257,17 +261,19 @@ internal sealed class LodDirectImport : IDisposable
         || host.IsColumnQueued(cx, cz) || host.IsClaimedByWorldGen(cx, cz);
 
     /// <summary>Admit a column <see cref="Check"/> accepted. <paramref name="expected"/> is the index-time fingerprint, if any.</summary>
-    public void Admit(int cx, int cz, ulong? expected)
+    public void Admit(int cx, int cz, ulong? expected, bool isFrontier = false)
     {
+        if (isFrontier && (!AllowFrontier || !Accepting)) return;
         long key = LodColumnMap.Key(cx, cz);
         if (entries.ContainsKey(key)) return;
         var ticket = new LodDirectImportTicket(host.WorldEpoch, ++nextAttempt, cx, cz,
-            LodWorldGenSections.KeyForChunk(cx, cz), expected);
+            LodWorldGenSections.KeyForChunk(cx, cz), expected, IsFrontier: isFrontier);
         entries[key] = new Entry { Ticket = ticket, State = EnumState.Waiting };
         AddWaiting(key, ticket.SectionKey);
         // Check found credit; a caller that admits without asking spends none it does not have.
         if (allowance.Available(clock(), perSecond) > 0) allowance.Spend(1);
         Admitted++;
+        if (isFrontier) FrontierAdmitted++;
     }
 
     void AddWaiting(long key, long sectionKey)
@@ -283,18 +289,27 @@ internal sealed class LodDirectImport : IDisposable
     /// <summary>The next end the sweep must account for.</summary>
     public bool TryTakeOutcome(out LodDirectImportOutcome outcome) => outcomes.TryDequeue(out outcome);
 
-    void End(long key, EnumDirectImportOutcome outcome, ulong fingerprint = 0)
+    void End(long key, EnumDirectImportOutcome outcome, ulong fingerprint = 0, bool retryable = false)
     {
         if (!entries.Remove(key, out Entry? entry)) return;
         entry.Result?.Discard();
         entry.Result = null;
-        outcomes.Enqueue(new LodDirectImportOutcome(key, outcome, fingerprint));
+        bool frontier = entry.Ticket.IsFrontier;
+        // No direct-import exit may send a frontier ticket to the game's loader.
+        if (frontier && outcome == EnumDirectImportOutcome.Fallback) outcome = EnumDirectImportOutcome.Deferred;
+        outcomes.Enqueue(new LodDirectImportOutcome(key, outcome, fingerprint, frontier, retryable));
         switch (outcome)
         {
-            case EnumDirectImportOutcome.Committed: Committed++; break;
+            case EnumDirectImportOutcome.Committed:
+                Committed++;
+                if (frontier) FrontierCommitted++;
+                break;
             case EnumDirectImportOutcome.Fallback: Fallbacks++; break;
             case EnumDirectImportOutcome.Failed: Failed++; break;
-            default: Deferred++; break;
+            default:
+                Deferred++;
+                if (frontier) FrontierDeferred++;
+                break;
         }
     }
 
@@ -356,6 +371,11 @@ internal sealed class LodDirectImport : IDisposable
                     break;
                 case EnumDirectImportRead.Shadowed:
                     Shadowed++;
+                    if (entry.Ticket.IsFrontier) FrontierShadowed++;
+                    End(key, EnumDirectImportOutcome.Fallback);
+                    break;
+                case EnumDirectImportRead.UnfinishedPass:
+                    if (entry.Ticket.IsFrontier) FrontierUnfinishedPass++;
                     End(key, EnumDirectImportOutcome.Fallback);
                     break;
                 case EnumDirectImportRead.Fallback:
@@ -372,13 +392,13 @@ internal sealed class LodDirectImport : IDisposable
                     Corrupt++;
                     if (entry.Attempts < MaxCorruptAttempts) Retry(key, entry, nowMs + 1_000L * entry.Attempts);
                     else End(key, Mode == EnumDirectImportMode.Shadow
-                        ? EnumDirectImportOutcome.Fallback : EnumDirectImportOutcome.Failed);
+                        ? EnumDirectImportOutcome.Fallback : EnumDirectImportOutcome.Failed, retryable: true);
                     break;
                 case EnumDirectImportRead.Transient:
                     TransientRetries++;
                     if (entry.Attempts < MaxTransientAttempts)
                         Retry(key, entry, nowMs + LodSavegameImportReader.RetryDelayMilliseconds(entry.Attempts + 3));
-                    else End(key, EnumDirectImportOutcome.Fallback);
+                    else End(key, EnumDirectImportOutcome.Fallback, retryable: true);
                     break;
                 case EnumDirectImportRead.Vetoed:
                     Vetoed++;
@@ -619,7 +639,9 @@ internal sealed class LodDirectImport : IDisposable
     bool StillPublishable(Entry entry)
     {
         LodDirectImportTicket ticket = entry.Ticket;
-        return ticket.WorldEpoch == host.WorldEpoch
+        return Mode == EnumDirectImportMode.Enabled
+            && entry.Result is { PassFinished: true }
+            && ticket.WorldEpoch == host.WorldEpoch
             && ownership.StillDormant(ticket.WorldEpoch, ticket.Cx, ticket.Cz, ticket.LiveRevision)
             && !host.IsColumnResident(ticket.Cx, ticket.Cz)
             && !host.IsColumnQueued(ticket.Cx, ticket.Cz)
@@ -682,15 +704,16 @@ internal sealed class LodDirectImport : IDisposable
     }
 
     /// <summary>
-    /// The reader is off for the session. Stop admitting; everything not yet read goes to the
-    /// engine's loader. Results already captured still publish: they were read before the failure.
+    /// The reader is off for the session. Defer waiting frontier columns and route waiting
+    /// interior columns to the engine. Results already captured may still publish.
     /// </summary>
     void Disable(string reason)
     {
         if (Disabled) return;
         Disabled = true;
         logger.Notification("[Landscapes] Direct savegame import off for this session ({0}); "
-            + "the remaining columns are loaded by the game as before.", reason.Length > 0 ? reason : "the reader stopped");
+            + "the game handles remaining loads with a complete neighbourhood.",
+            reason.Length > 0 ? reason : "the reader stopped");
         scratch.Clear();
         foreach ((long key, Entry entry) in entries)
         {
@@ -709,7 +732,13 @@ internal sealed class LodDirectImport : IDisposable
     public int Abandon()
     {
         int dropped = entries.Count;
-        foreach (Entry entry in entries.Values) entry.Result?.Discard();
+        int frontierDropped = 0;
+        foreach (Entry entry in entries.Values)
+        {
+            if (entry.Ticket.IsFrontier) frontierDropped++;
+            entry.Result?.Discard();
+            entry.Result = null;
+        }
         entries.Clear();
         waitingGroups.Clear();
         waitingByGroup.Clear();
@@ -719,6 +748,7 @@ internal sealed class LodDirectImport : IDisposable
         readyBytes = 0;
         inFlight = 0;
         Deferred += dropped;
+        FrontierDeferred += frontierDropped;
         return dropped;
     }
 
@@ -769,6 +799,10 @@ internal sealed class LodDirectImport : IDisposable
             line.Append(string.Format(System.Globalization.CultureInfo.InvariantCulture,
                 "{0:0.00}/{1:0.00}/{2:0.00} ms read/decode/capture per column, {3:0.0} MiB read",
                 ReadMs / columns, DecodeMs / columns, CaptureMs / columns, StoredBytes / (1024.0 * 1024.0)));
+            if (AllowFrontier)
+                line.Append("; frontier ").Append(FrontierAdmitted).Append(" admitted, ")
+                    .Append(FrontierCommitted).Append(" committed, ").Append(FrontierShadowed).Append(" shadowed, ")
+                    .Append(FrontierUnfinishedPass).Append(" unfinished pass, ").Append(FrontierDeferred).Append(" deferred");
             return line.ToString();
         }
     }

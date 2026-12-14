@@ -493,6 +493,8 @@ public static class AllowanceChecks
             "an awaited capture keeps the listener alive even with snow refresh and audit off");
         c.False(LodSavegameSweep.ShouldStopNow(true, false, 0, true, 0, 2),
             "so does a settling claim");
+        c.False(LodSavegameSweep.ShouldStopNow(true, false, 0, true, 0, 0, pendingFrontierAudits: 1),
+            "so does a frontier audit recapture waiting for direct-import credit");
         c.False(LodSavegameSweep.ShouldStopNow(false, false, 0, true, 0, 0),
             "and the load pass not being done");
         c.False(LodSavegameSweep.ShouldStopNow(true, true, 0, true, 0, 0),

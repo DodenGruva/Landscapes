@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Reflection;
 using Microsoft.Data.Sqlite;
 using Vintagestory.API.Common;
+using Vintagestory.API.Common.Entities;
 using Vintagestory.API.Server;
 using VintageHorizons.Net;
 
@@ -42,6 +43,12 @@ public static class DirectImportChecks
             ClientConvergence(c);
             SweepAccounting(c);
             EndToEndRestart(c, Path.Combine(dir, "e2e"));
+            FrontierRecovery(c, Path.Combine(dir, "frontier"));
+            FrontierWorkerSafety(c, Path.Combine(dir, "frontier-safety"));
+            FrontierFailureOutcomes(c);
+            FrontierAuditRecapture(c, Path.Combine(dir, "frontier-audit"));
+            FrontierAuditQueueBounds(c);
+            FrontierPoolMeasurement(c, Path.Combine(dir, "frontier-pool"));
             PartialCaptureFallsBack(c, Path.Combine(dir, "partial"));
             ScratchCacheIsolation(c, Path.Combine(dir, "scratch"));
             InterruptReadTransactions(c, Path.Combine(dir, "interrupt"));
@@ -1128,6 +1135,554 @@ public static class DirectImportChecks
         c.Eq(0, Session.Claims(Path.Combine(dir, "shadow")).Count, "shadow: and no claim is written");
     }
 
+    static void FrontierRecovery(Check c, string dir)
+    {
+        Directory.CreateDirectory(dir);
+        string save = Path.Combine(dir, "world.vcdbs");
+        var world = FlatWorld();
+        var square = Rectangle(9, 9).ToArray();
+        var columns = square.Concat(new[] { (40, 0), (80, 0), (120, 0) }).ToArray();
+        SavegameDecoderChecks.WriteWorld(save, world, columns, journal: "DELETE");
+        using (var conn = SavegameDecoderChecks.OpenWritable(save))
+        {
+            WriteColumn(conn, FlatWorld(pass: EnumWorldGenPass.Vegetation), 80, 0);
+            SavegameDecoderChecks.Execute(conn, $"DELETE FROM chunk WHERE position = {LodSavegameScan.Index(120, 1, 0)};");
+        }
+
+        long interior = LodColumnMap.Key(4, 4), finished = LodColumnMap.Key(40, 0);
+        long unfinished = LodColumnMap.Key(80, 0), missing = LodColumnMap.Key(120, 0);
+        var rim = square.Select(p => LodColumnMap.Key(p.Cx, p.Cz)).Where(k => k != interior).ToHashSet();
+        Dictionary<long, ulong> prints = SavegamePrints(save);
+        Dictionary<long, ulong> RimClaims() => rim.ToDictionary(k => k, k => prints[k]);
+
+        using (var off = new FrontierSweepFixture(Path.Combine(dir, "off"), save, world.ChunksY, columns,
+            allowFrontier: false, captured: RimClaims()))
+        {
+            off.RunUntil(c, () => off.Sweep.Done, "frontier off: startup finishes");
+            c.True(off.Reads.SequenceEqual(new[] { interior }), "frontier off: the one interior column still imports");
+            c.Eq(0L, off.Sweep.FrontierAdmitted, "frontier off: zero frontier admissions");
+            c.Eq(0L, off.Sweep.FrontierCommitted, "frontier off: zero frontier commits");
+            c.Eq(83, off.Sweep.SkippedEdge, "frontier off: the old frontier skip wins over existing claims");
+            c.Eq(0, off.EngineLoads.Count, "frontier off: no frontier load requests reach the engine");
+        }
+
+        string cache = Path.Combine(dir, "on");
+        using (var on = new FrontierSweepFixture(cache, save, world.ChunksY, columns, captured: RimClaims()))
+        {
+            on.RunUntil(c, () => on.Sweep.ImportPending > 0, "frontier on: the startup tally is ready");
+            c.Eq(4, on.Sweep.ImportPending, "frontier on: the plan counts one interior and three unclaimed frontier columns");
+            on.RunUntil(c, () => on.Sweep.Done, "frontier on: import and absence verification finish");
+            c.True(on.Reads.ToHashSet().SetEquals(new[] { interior, finished, unfinished, missing }) && on.Reads.Count == 4,
+                "frontier on: the worker reads each unclaimed existing column once");
+            c.Eq(3L, on.Sweep.FrontierAdmitted, "frontier on: all three unclaimed frontier columns admitted");
+            c.Eq(1L, on.Sweep.FrontierCommitted, "frontier on: only the finished frontier column commits");
+            c.Eq(1L, on.Sweep.FrontierUnfinishedPass, "frontier on: exactly one skips for an unfinished pass");
+            c.Eq(1L, on.Session.Import.Missing, "frontier on: exactly one lacks a vertical row");
+            c.Eq(2L, on.Sweep.FrontierDeferred, "frontier on: unfinished and missing both defer");
+            c.Eq(0, on.Sweep.ImportPending, "frontier on: deferrals leave the ETA and drain");
+            c.Eq(0, on.Sweep.ImportIncomplete, "frontier on: expected skips do not mark the sweep incomplete");
+            c.Eq(80, on.Sweep.SkippedUnchanged, "frontier on: claimed rim skips without private reads");
+            c.Eq(columns.Length, on.Sweep.RefreshCandidates, "frontier on: every real column stays a snow candidate");
+            NoFrontierFallback(c, on.Sweep, on.EngineLoads, "frontier on");
+
+            var seen = SweepField<List<long>>(on.Sweep, "frontierSeen");
+            c.True(seen.ToHashSet().SetEquals(rim.Concat(new[] { finished, unfinished, missing })),
+                "frontier on: admitted, deferred and already captured frontier keys feed the absence verifier");
+            c.True(on.AbsenceProbes.Any(k => Math.Abs(LodColumnMap.KeyCx(k) - 40) <= 4),
+                "frontier on: the verifier actually probes absent neighbours beside the imported column");
+            c.True(on.AbsenceProbes.Count > 0 && on.Log.Contains($"Verified {on.AbsenceProbes.Count}/{on.AbsenceProbes.Count}"),
+                "frontier on: every sampled absent neighbour remained absent");
+        }
+
+        Dictionary<long, ulong> committed = Session.Claims(cache);
+        c.True(committed.Count == 2 && committed.GetValueOrDefault(finished) == prints[finished]
+            && committed.GetValueOrDefault(interior) == prints[interior], "frontier on: only captured terrain carries durable Rule 2 claims");
+        using (var store = new LodStore(new CaptureLogger(), versionSections: true))
+        {
+            store.Open(Path.Combine(cache, "ModData/test/direct-import-check-server.db"));
+            c.Eq(41, TopAt(store.LoadSection(0, 20, 0, TestApi.World()), 0, 0),
+                "frontier on: reopening also finds the captured terrain row");
+        }
+
+        using (var warm = new FrontierSweepFixture(cache, save, world.ChunksY, columns,
+            captured: RimClaims().Concat(committed).ToDictionary(kv => kv.Key, kv => kv.Value)))
+        {
+            warm.RunUntil(c, () => warm.Sweep.Done, "frontier warm: startup finishes");
+            c.Eq(82, warm.Sweep.SkippedUnchanged, "frontier warm: the newly claimed frontier and interior also skip");
+            c.True(warm.Reads.Count == 2 && warm.Reads.ToHashSet().SetEquals(new[] { unfinished, missing }),
+                "frontier warm: neither committed column is privately re-read");
+            c.Eq(0L, warm.Sweep.FrontierCommitted, "frontier warm: no unchanged terrain is republished");
+            NoFrontierFallback(c, warm.Sweep, warm.EngineLoads, "frontier warm");
+        }
+
+        string shadowCache = Path.Combine(dir, "shadow");
+        var shadowClaims = RimClaims();
+        shadowClaims.Add(interior, prints[interior]);
+        using (var shadow = new FrontierSweepFixture(shadowCache, save, world.ChunksY, columns,
+            mode: EnumDirectImportMode.Shadow, captured: shadowClaims))
+        {
+            shadow.RunUntil(c, () => shadow.Sweep.FrontierAdmitted > 0, "frontier shadow: the sweep starts measuring");
+            c.Eq(0, shadow.Sweep.ImportPending, "frontier shadow: in-flight measurements are excluded from the ETA");
+            shadow.RunUntil(c, () => shadow.Sweep.Done, "frontier shadow: measurements drain");
+            c.Eq(1L, shadow.Sweep.FrontierShadowed, "frontier shadow: the finished read is measured");
+            c.Eq(1L, shadow.Sweep.FrontierUnfinishedPass, "frontier shadow: the unfinished pass is measured separately");
+            c.Eq(3L, shadow.Sweep.FrontierDeferred, "frontier shadow: every measured frontier column ends deferred");
+            c.Eq(0, shadow.Session.Pipeline.World.Sections.Count, "frontier shadow: the cache is untouched");
+            NoFrontierFallback(c, shadow.Sweep, shadow.EngineLoads, "frontier shadow");
+        }
+        c.Eq(0, Session.Claims(shadowCache).Count, "frontier shadow: no claims reached disk");
+    }
+
+    static void FrontierWorkerSafety(Check c, string dir)
+    {
+        Directory.CreateDirectory(dir);
+        string save = Path.Combine(dir, "world.vcdbs");
+        var world = FlatWorld();
+        (int Cx, int Cz)[] columns = { (10, 0), (20, 0), (30, 0), (40, 0), (50, 0) };
+        SavegameDecoderChecks.WriteWorld(save, world, columns, journal: "DELETE");
+        const int rowCap = 16 * 1024;
+        using (var conn = SavegameDecoderChecks.OpenWritable(save))
+        {
+            SavegameDecoderChecks.Insert(conn, "chunk", LodSavegameScan.Index(40, 1, 0), new byte[rowCap + 1]);
+            world.Rain = (x, z) => (x & 31) == 31 && (z & 31) == 31 ? 0 : 40;
+            WriteColumn(conn, world, 50, 0);
+        }
+        using var run = new FrontierSweepFixture(Path.Combine(dir, "cache"), save, world.ChunksY, columns,
+            maxChunkRowBytes: rowCap);
+        var ownership = run.Session.Pipeline.LiveOwnership;
+        ownership.Touch(10, 0);
+        run.BeforeRead = ticket => run.Session.Worker.Reader.InsideTransactionForTest = ticket.Cx == 20
+            ? () => ownership.Touch(20, 0) : null;
+        run.Session.Import.BeforeFinalPublishForChecks = key =>
+        {
+            if (key == LodWorldGenSections.KeyForChunk(30, 0)) ownership.Touch(30, 0);
+        };
+        run.RunUntil(c, () => run.Sweep.Done, "frontier safety: every live or unsuitable column terminates");
+        c.False(run.Reads.Contains(LodColumnMap.Key(10, 0)), "frontier safety: a column already live at admission is skipped");
+        c.Eq(1, run.Sweep.SkippedEdge, "frontier safety: a live admission refusal counts as an edge skip");
+        c.Eq(2L, run.Session.Import.Vetoed, "frontier safety: the read-time and locked apply-time touches both veto");
+        c.Eq(1L, run.Session.Worker.Reader.OversizedColumns, "frontier safety: the real reader rejects the oversized row");
+        c.Eq(2L, run.Session.Worker.Decoder.ColumnsDecoded, "frontier safety: the last case decodes but cannot capture full coverage");
+        c.Eq(4L, run.Sweep.FrontierDeferred, "frontier safety: the four tickets defer cleanly");
+        c.Eq(0L, run.Session.Import.Published, "frontier safety: no unsuitable terrain reaches the cache");
+        c.Eq(0, run.Sweep.ImportPending, "frontier safety: the live skips and deferrals leave the tally");
+        NoFrontierFallback(c, run.Sweep, run.EngineLoads, "frontier safety");
+
+        using var disabled = new FrontierSweepFixture(Path.Combine(dir, "disabled"), save, world.ChunksY, columns,
+            directRate: 1);
+        disabled.Session.Worker.Reader.OpenProbeForTest = () => throw new InvalidOperationException("reader unavailable in fixture");
+        disabled.RunUntil(c, () => disabled.Sweep.ImportPending > 0, "reader disable: the original frontier estimate is ready");
+        c.Eq(5, disabled.Sweep.ImportPending, "reader disable: the plan counts the entire unclaimed frontier");
+        disabled.RunUntil(c, () => disabled.Sweep.Done, "reader disable: startup drains after the reader fails");
+        c.True(disabled.Session.Import.Disabled && disabled.Sweep.FrontierAdmitted == 1 && disabled.Sweep.FrontierDeferred == 1,
+            "reader disable: only the first frontier ticket reaches the unavailable reader");
+        c.Eq(4, disabled.Sweep.SkippedEdge, "reader disable: the remaining frontier columns are skipped");
+        c.Eq(0, disabled.Sweep.ImportPending, "reader disable: skipped frontier keys leave the ETA and drain");
+        NoFrontierFallback(c, disabled.Sweep, disabled.EngineLoads, "reader disable");
+    }
+
+    static void FrontierFailureOutcomes(Check c)
+    {
+        using (var off = new Rig())
+        {
+            off.Import.Admit(10, 10, null, isFrontier: true);
+            c.Eq(0, off.Import.Outstanding, "frontier disabled: the coordinator refuses even an explicit frontier ticket");
+        }
+
+        foreach (EnumDirectImportMode mode in new[] { EnumDirectImportMode.Enabled, EnumDirectImportMode.Shadow })
+        {
+            using var rig = new Rig(mode, allowFrontier: true);
+            var kinds = new[] { EnumDirectImportRead.UnfinishedPass, EnumDirectImportRead.Fallback,
+                EnumDirectImportRead.Missing, EnumDirectImportRead.Transient, EnumDirectImportRead.Corrupt,
+                EnumDirectImportRead.Vetoed, EnumDirectImportRead.Stopped };
+            for (int i = 0; i < kinds.Length; i++) rig.Import.Admit(i, 0, null, isFrontier: true);
+            rig.Import.Admit(30, 0, null, isFrontier: true);
+            rig.Ownership.Touch(30, 0);
+
+            for (int attempt = 0; attempt < 8 && rig.Import.Outstanding > 0; attempt++)
+            {
+                rig.Now += 5_000;
+                rig.Import.Tick();
+                foreach (LodDirectImportTicket ticket in rig.TakeTickets()) rig.Complete(ticket, kinds[ticket.Cx]);
+                rig.Import.Tick();
+            }
+            var outcomes = rig.Outcomes();
+            c.Eq(kinds.Length + 1, outcomes.Count, $"{mode}: every frontier ticket ends, including live before dispatch");
+            c.True(outcomes.All(o => o.IsFrontier && o.Outcome ==
+                (mode == EnumDirectImportMode.Enabled && o.Key == LodColumnMap.Key(4, 0)
+                    ? EnumDirectImportOutcome.Failed : EnumDirectImportOutcome.Deferred)),
+                $"{mode}: all read exits and retry exhaustion stay off the engine path");
+            c.Eq((long)LodDirectImport.MaxTransientAttempts, rig.Import.TransientRetries, $"{mode}: all transient retries were exercised");
+            c.Eq((long)LodDirectImport.MaxCorruptAttempts, rig.Import.Corrupt, $"{mode}: all corrupt retries were exercised");
+            c.Eq(1L, rig.Import.FrontierUnfinishedPass, $"{mode}: the unfinished-pass reason is counted separately from other exits");
+        }
+
+        using (var live = new Rig(allowFrontier: true))
+        {
+            live.Import.Admit(10, 0, null, isFrontier: true);
+            live.Import.Tick();
+            live.Complete(live.TakeTickets().Single(), EnumDirectImportRead.Transient);
+            live.Import.Tick();
+            live.Ownership.Touch(10, 0);
+            live.Now += 5_000;
+            live.Import.Tick();
+            c.Eq(0, live.TakeTickets().Count, "frontier retry: live ownership stops redispatch");
+            c.Eq(EnumDirectImportOutcome.Deferred, live.Outcomes().Single().Outcome, "frontier retry: the live retry never falls back");
+
+            live.Import.Admit(20, 0, null, isFrontier: true);
+            live.Import.Admit(22, 0, null, isFrontier: true);
+            live.Import.Tick();
+            List<LodDirectImportTicket> tickets = live.TakeTickets();
+            var noPass = live.Complete(tickets.Single(t => t.Cx == 20), passFinished: false)!;
+            var badApply = live.Complete(tickets.Single(t => t.Cx == 22))!;
+            badApply.SectionKey = LodWorldGenSections.KeyForChunk(0, 0);
+            live.Import.Tick();
+            live.Import.ApplyReady();
+            var ends = live.Outcomes().ToDictionary(o => o.Key, o => o.Outcome);
+            c.Eq(EnumDirectImportOutcome.Deferred, ends[LodColumnMap.Key(20, 0)], "frontier apply: Ok without pass proof is deferred");
+            c.Eq(EnumDirectImportOutcome.Failed, ends[LodColumnMap.Key(22, 0)], "frontier apply: an exception fails without fallback");
+            c.Eq(0, noPass.RunsByColumn.Length + badApply.RunsByColumn.Length, "frontier apply: both captures are returned");
+            c.Eq(0, live.Pipeline.StagedClaimCount, "frontier apply: neither exit stages a claim");
+            long deferredBefore = live.Import.Deferred, frontierDeferredBefore = live.Import.FrontierDeferred;
+            live.Import.Admit(24, 0, null, isFrontier: true);
+            c.Eq(1, live.Import.Abandon(), "frontier drain timeout: the remaining ticket is abandoned");
+            c.Eq(0, live.Import.Outstanding, "frontier drain timeout: abandoned entries leave the coordinator");
+            c.Eq(deferredBefore + 1, live.Import.Deferred, "frontier drain timeout: deferred counter accounts for the abandonment");
+            c.Eq(frontierDeferredBefore + 1, live.Import.FrontierDeferred, "frontier drain timeout: frontier deferred counter accounts for it");
+            c.Eq(0, live.Outcomes().Count, "frontier drain timeout: abandon does not enqueue synthetic post-timeout outcomes");
+        }
+
+        using var gone = new Rig(allowFrontier: true);
+        gone.Import.Admit(10, 0, null, isFrontier: true);
+        gone.Import.Tick();
+        var unavailable = gone.TakeTickets().Single();
+        gone.Import.Admit(20, 0, null);
+        gone.Import.Admit(30, 0, null, isFrontier: true);
+        gone.Complete(unavailable, EnumDirectImportRead.Unavailable);
+        gone.Import.Tick();
+        c.True(gone.Import.Disabled && !gone.Import.Accepting, "reader unavailable: the coordinator stops taking columns");
+        var returned = gone.Outcomes().ToDictionary(o => o.Key, o => o.Outcome);
+        c.Eq(EnumDirectImportOutcome.Fallback, returned[LodColumnMap.Key(20, 0)], "reader unavailable: waiting interior falls back");
+        c.Eq(EnumDirectImportOutcome.Deferred, returned[LodColumnMap.Key(10, 0)], "reader unavailable: in-flight frontier defers");
+        c.Eq(EnumDirectImportOutcome.Deferred, returned[LodColumnMap.Key(30, 0)], "reader unavailable: waiting frontier defers");
+        c.Eq(1L, gone.Import.Fallbacks, "reader unavailable: only the interior reports fallback");
+    }
+
+    static void FrontierAuditRecapture(Check c, string dir)
+    {
+        Directory.CreateDirectory(dir);
+        string save = Path.Combine(dir, "world.vcdbs"), cache = Path.Combine(dir, "cache");
+        var world = FlatWorld();
+        (int Cx, int Cz)[] columns = { (10, 10) };
+        long key = LodColumnMap.Key(10, 10), section = LodWorldGenSections.KeyForChunk(10, 10);
+        SavegameDecoderChecks.WriteWorld(save, world, columns, journal: "DELETE");
+        ulong first = SavegamePrints(save)[key];
+        using var run = new FrontierSweepFixture(cache, save, world.ChunksY, columns, auditRate: 20, directRate: 1);
+        run.RunUntil(c, () => run.Sweep.Done, "frontier audit: the original capture commits");
+        c.Eq(first, run.Session.Pipeline.LoadColumnFingerprints().GetValueOrDefault(key),
+            "frontier audit: starts with a real durable claim");
+        var savedClaims = new System.Collections.Concurrent.ConcurrentQueue<ulong>();
+        run.Session.Pipeline.StorageThread!.BeforeSaveBatchForChecks = batch =>
+        {
+            foreach (LodSaveSnapshot snapshot in batch.Where(s => s.Key == section && s.ColumnClaims != null))
+            foreach (LodColumnClaim claim in snapshot.ColumnClaims!)
+                savedClaims.Enqueue(claim.Fingerprint);
+        };
+
+        run.AdvanceDirectClock = false;
+        run.DirectNow += 1_000;
+        for (int edit = 1; edit <= 2; edit++)
+        {
+            int top = 40 + edit * 3;
+            using (var conn = SavegameDecoderChecks.OpenWritable(save)) WriteColumn(conn, FlatWorld(top), 10, 10);
+            ulong expected = SavegamePrints(save)[key];
+            c.True(expected != first, "frontier audit: the on-disk terrain change alters Rule 2");
+            run.RunUntil(c, () => run.Sweep.AuditMismatches == edit, "frontier audit: the real background scan detects the edit");
+            var ledger = SweepField<LodCaptureLedger>(run.Sweep, "ledger");
+            c.Eq((ulong?)expected, ledger.SavegamePrint(key), "frontier audit: the index records the updated fingerprint");
+            c.False(ledger.CapturedKeys().Contains(key), "frontier audit: the stale claim is gone before recapture");
+            c.Eq(edit, run.Forgotten.Count, "frontier audit: one forget callback for each mismatch");
+            var queue = SweepField<Queue<long>>(run.Sweep, "auditFrontierQueue");
+            if (edit == 1)
+            {
+                c.Eq(0, queue.Count, "frontier audit: credit available, so admission is immediate");
+                c.Eq(2L, run.Sweep.FrontierAdmitted, "frontier audit: the first recapture is already admitted");
+            }
+            else
+            {
+                c.True(queue.SequenceEqual(new[] { key }), "frontier audit: Full queues the second mismatch exactly once");
+                c.Eq(2L, run.Sweep.FrontierAdmitted, "frontier audit: a queued recapture spends no credit early");
+                run.RunUntil(c, () => run.Session.Pipeline.StorageBacklog == 0, "frontier audit: the forget write drains");
+                c.False(run.Session.Pipeline.LoadColumnFingerprints().ContainsKey(key),
+                    "frontier audit: the old claim is removed from disk while queued");
+                c.Eq(44, TopAt(run.Session.Pipeline.World.Sections.GetValueOrDefault(section), 0, 0),
+                    "frontier audit: the cache still has the previous terrain before new credit");
+                run.DirectNow += 1_000;
+            }
+
+            run.RunUntil(c, () => run.Sweep.FrontierCommitted == edit + 1, "frontier audit: the replacement claim commits with the row");
+            c.Eq(0, queue.Count, "frontier audit: the deferred admission queue drains");
+            c.Eq((long)edit + 1, run.Sweep.FrontierAdmitted, "frontier audit: exactly one direct ticket per edit");
+            c.Eq(expected, run.Session.Pipeline.LoadColumnFingerprints().GetValueOrDefault(key),
+                "frontier audit: the durable claim matches the new disk bytes");
+            c.True(savedClaims.Contains(expected), "frontier audit: the new fingerprint is written with the section snapshot");
+            c.Eq(top + 1, TopAt(run.Session.Pipeline.World.Sections.GetValueOrDefault(section), 0, 0),
+                "frontier audit: the cached row now holds the replacement terrain");
+        }
+        c.True(run.Sweep.Status.Contains("startup frontier 1/1 committed", StringComparison.Ordinal),
+            "frontier audit: recaptures do not inflate the startup recovery share");
+        NoFrontierFallback(c, run.Sweep, run.EngineLoads, "frontier audit");
+    }
+
+    static void FrontierAuditQueueBounds(Check c)
+    {
+        const int cap = LodSavegameSweep.MaxAuditFrontierQueue;
+        var columns = Enumerable.Range(1, cap + 2).Select(i => LodColumnMap.Key(i * 10, 0)).ToArray();
+        var forgotten = new List<long>();
+        var loadedAfterStartup = new List<long>();
+        long sweepNow = 10_000;
+        var server = TestApi.CreateServer((method, args) =>
+        {
+            if (method.Name == "get_ElapsedMilliseconds") return sweepNow;
+            if (method.Name == "LoadChunkColumnPriority")
+                loadedAfterStartup.Add(LodColumnMap.Key((int)args[0]!, (int)args[1]!));
+            return null;
+        });
+        var sweep = new LodSavegameSweep(server, new CaptureLogger(), 16, 0, null,
+            (_, _) => { }, () => 0, capturedFingerprints: columns.ToDictionary(k => k, _ => 1UL),
+            forgetFingerprint: (cx, cz) => forgotten.Add(LodColumnMap.Key(cx, cz)));
+        var exists = SweepField<LodColumnMap>(sweep, "exists");
+        var ledger = SweepField<LodCaptureLedger>(sweep, "ledger");
+        var scratch = SweepField<List<LodAuditedColumn>>(sweep, "auditScratch");
+        var queue = SweepField<Queue<long>>(sweep, "auditFrontierQueue");
+        foreach (long key in columns) exists.Add(LodColumnMap.KeyCx(key), 0);
+
+        using (var off = new Rig())
+        using (var shadow = new Rig(EnumDirectImportMode.Shadow, allowFrontier: true))
+        {
+            foreach (var direct in new[] { off.Import, shadow.Import })
+            {
+                sweep.DirectImport = direct;
+                scratch.Add(new LodAuditedColumn(columns[0], 2, 2));
+                SweepCall(sweep, "ApplyAuditResults");
+            }
+            c.Eq(0L, sweep.AuditMismatches, "frontier audit: disabled recovery and shadow mode leave frontier claims alone");
+            c.Eq(0, forgotten.Count, "frontier audit: neither mode requests a stale claim removal");
+        }
+
+        using var rig = new Rig(allowFrontier: true);
+        sweep.DirectImport = rig.Import;
+        rig.Ownership.Touch(LodColumnMap.KeyCx(columns[^1]), 0);
+        scratch.Add(new LodAuditedColumn(columns[^1], 2, 2));
+        SweepCall(sweep, "ApplyAuditResults");
+        c.True(forgotten.SequenceEqual(new[] { columns[^1] }) && queue.Count == 0 && rig.Import.Outstanding == 0,
+            "frontier audit: a mismatch that is already live is forgotten and left to live capture");
+        rig.Host.Dirty = LodDirectImportBudget.MaxDirtySections;
+        foreach (long key in columns.Prepend(columns[0])) scratch.Add(new LodAuditedColumn(key, 2, 2));
+        SweepCall(sweep, "ApplyAuditResults");
+        c.True(queue.SequenceEqual(columns.Take(cap)), "frontier audit: Full keeps a bounded, deduplicated FIFO");
+        c.Eq(cap + 1, forgotten.Count, "frontier audit: queued and live mismatches forget their stale claims");
+        long overflowKey = columns[cap];
+        c.True(ledger.CapturedKeys().Contains(overflowKey),
+            "frontier audit: overflow mismatch stays discoverable in the audit rotation");
+        rig.Ownership.Touch(LodColumnMap.KeyCx(columns[0]), 0);
+        SweepCall(sweep, "StepAuditFrontierQueue");
+        c.Eq(cap - 1, queue.Count, "frontier audit: a queued column that went live is dropped even under backpressure");
+
+        // Release pressure, drain queued items, then verify the overflow column is rediscovered
+        // on the next audit pass and recaptured.
+        rig.Host.Dirty = 0;
+        queue.Clear();
+        rig.Now += 1_000;
+        scratch.Add(new LodAuditedColumn(overflowKey, 2, 2));
+        SweepCall(sweep, "ApplyAuditResults");
+        c.False(ledger.CapturedKeys().Contains(overflowKey),
+            "frontier audit: once pressure clears, the next audit pass forgets the overflow claim");
+        c.Eq(1, rig.Import.Outstanding, "frontier audit: and admits the overflow column for recapture");
+        rig.Import.Tick();
+        rig.Complete(rig.TakeTickets().Single());
+        rig.Import.Tick();
+        rig.Import.ApplyReady();
+        rig.Import.OnClaimsCommitted(rig.Pipeline.ClaimsForSnapshot(LodWorldGenSections.KeyForChunk(
+            LodColumnMap.KeyCx(overflowKey), LodColumnMap.KeyCz(overflowKey)))!);
+        SweepCall(sweep, "DrainDirectOutcomes");
+        c.True(ledger.CapturedKeys().Contains(overflowKey),
+            "frontier audit: the overflow column commits its replacement claim");
+        NoFrontierFallback(c, sweep, loadedAfterStartup, "frontier audit queue");
+
+        // Completing a queued frontier column's 9x9 neighbourhood after startup keeps it read-only
+        // first, and if the read-only path hits an unsupported read, drains it via post-startup fallback.
+        typeof(LodSavegameSweep).GetProperty("Done")!.SetValue(sweep, true);
+        long completedKey = columns[1];
+        int ccx = LodColumnMap.KeyCx(completedKey), ccz = LodColumnMap.KeyCz(completedKey);
+        queue.Enqueue(completedKey);
+        for (int dz = -LodColumnMap.SafeNeighbourhood; dz <= LodColumnMap.SafeNeighbourhood; dz++)
+        for (int dx = -LodColumnMap.SafeNeighbourhood; dx <= LodColumnMap.SafeNeighbourhood; dx++)
+            exists.Add(ccx + dx, ccz + dz);
+        rig.Now += 1_000;
+        SweepCall(sweep, "StepAuditFrontierQueue");
+        rig.Import.Tick();
+        LodDirectImportTicket completedTicket = rig.TakeTickets().Single();
+        c.True(completedTicket.IsFrontier, "frontier audit: queued recapture stays read-only on first attempt");
+        rig.Complete(completedTicket, EnumDirectImportRead.Fallback);
+        rig.Import.Tick();
+        SweepCall(sweep, "DrainDirectOutcomes");
+        typeof(LodSavegameSweep).GetMethod("StepPostStartupFallback", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(sweep, new object[] { 1_000L });
+        c.True(loadedAfterStartup.SequenceEqual(new[] { completedKey }),
+            "frontier audit: an unsupported read on a now-interior column drains through safe post-startup fallback");
+        c.Eq(0, SweepField<Queue<long>>(sweep, "fallbackQueue").Count,
+            "frontier audit: post-startup fallback queue drains cleanly");
+
+        // Post-startup audit failure (exhausted corrupt read) counts in DirectFailed without
+        // undoing startup ImportFinished.
+        long failedKey = columns[2];
+        int fcx = LodColumnMap.KeyCx(failedKey), fcz = LodColumnMap.KeyCz(failedKey);
+        c.True(sweep.ImportFinished && sweep.ImportIncomplete == 0,
+            "frontier audit: startup finished cleanly before post-startup failure test");
+        rig.Import.Admit(fcx, fcz, 2UL, isFrontier: true);
+        for (int i = 0; i < LodDirectImport.MaxCorruptAttempts; i++)
+        {
+            rig.Now += 5_000;
+            rig.Import.Tick();
+            rig.Complete(rig.TakeTickets().Single(), EnumDirectImportRead.Corrupt);
+            rig.Import.Tick();
+        }
+        SweepCall(sweep, "DrainDirectOutcomes");
+        c.Eq(1L, sweep.DirectFailed, "frontier audit: post-startup corrupt exhaustion increments DirectFailed");
+        c.Eq(0, sweep.ImportIncomplete, "frontier audit: post-startup failure does not increment startup ImportIncomplete");
+        c.True(sweep.ImportFinished, "frontier audit: ImportFinished stays true after a post-startup audit failure");
+
+        // A post-startup frontier recapture that exhausts transient read retries while still
+        // frontier schedules a delayed retry and commits once the fault clears, with zero engine loads.
+        long retryKey = columns[3];
+        int rcx = LodColumnMap.KeyCx(retryKey), rcz = LodColumnMap.KeyCz(retryKey);
+        int loadsBeforeRetry = loadedAfterStartup.Count;
+        rig.Import.Admit(rcx, rcz, 2UL, isFrontier: true);
+        for (int i = 0; i < LodDirectImport.MaxTransientAttempts; i++)
+        {
+            rig.Now += 5_000;
+            rig.Import.Tick();
+            rig.Complete(rig.TakeTickets().Single(), EnumDirectImportRead.Transient);
+            rig.Import.Tick();
+        }
+        SweepCall(sweep, "DrainDirectOutcomes");
+        c.False(ledger.CapturedKeys().Contains(retryKey),
+            "frontier audit: transient exhaustion leaves the frontier column unclaimed while waiting to retry");
+        sweepNow += LodSavegameSweep.AuditFrontierRetryDelayMs;
+        rig.Now += 5_000;
+        SweepCall(sweep, "StepAuditFrontierQueue");
+        rig.Import.Tick();
+        List<LodDirectImportTicket> retryTickets = rig.TakeTickets();
+        LodDirectImportTicket retryTicket = retryTickets.Single(t => t.Cx == rcx && t.Cz == rcz);
+        c.True(retryTicket.IsFrontier, "frontier audit: delayed retry stays read-only on the frontier");
+        rig.Complete(retryTicket);
+        foreach (LodDirectImportTicket other in retryTickets.Where(t => t != retryTicket))
+            rig.Complete(other, EnumDirectImportRead.UnfinishedPass);
+        rig.Import.Tick();
+        rig.Import.ApplyReady();
+        rig.Import.OnClaimsCommitted(rig.Pipeline.ClaimsForSnapshot(LodWorldGenSections.KeyForChunk(rcx, rcz))!);
+        SweepCall(sweep, "DrainDirectOutcomes");
+        c.True(ledger.CapturedKeys().Contains(retryKey),
+            "frontier audit: once the transient fault clears, the delayed retry commits its replacement claim");
+        c.Eq(loadsBeforeRetry, loadedAfterStartup.Count,
+            "frontier audit: the delayed frontier retry uses zero engine loads");
+
+        rig.Import.Admit(1, 1, null, isFrontier: true);
+        rig.Import.Tick();
+        rig.Complete(rig.TakeTickets().Single(), EnumDirectImportRead.Unavailable);
+        rig.Import.Tick();
+        SweepCall(sweep, "StepAuditFrontierQueue");
+        SweepCall(sweep, "DrainDirectOutcomes");
+        c.Eq(0, queue.Count, "frontier audit: disabling the reader empties its audit queue");
+        c.Eq(loadsBeforeRetry, loadedAfterStartup.Count,
+            "frontier audit: disabling the reader triggers no frontier engine loads");
+    }
+
+    static void FrontierPoolMeasurement(Check c, string dir)
+    {
+        Directory.CreateDirectory(dir);
+        string save = Path.Combine(dir, "world.vcdbs"), cache = Path.Combine(dir, "cache");
+        // A warm four-column rim gives the 4 x 29 interior its real 9x9 neighbourhoods.
+        // The 150 unclaimed candidates consist of that interior and 34 isolated frontier columns.
+        var square = Rectangle(12, 37).ToArray();
+        var frontier = Enumerable.Range(0, 34).Select(i => (Cx: 50 + i * 10, Cz: 0)).ToArray();
+        var columns = square.Concat(frontier).ToArray();
+        var world = FlatWorld();
+        using (var conn = SavegameDecoderChecks.OpenWritable(save))
+        {
+            SavegameDecoderChecks.CreateSchema(conn);
+            SavegameDecoderChecks.Execute(conn, "BEGIN;");
+            var done = SavegameDecoderChecks.BuildColumn(world, 0, 0);
+            var early = SavegameDecoderChecks.BuildColumn(FlatWorld(pass: EnumWorldGenPass.Vegetation), 0, 0);
+            foreach ((int cx, int cz) in square.Concat(frontier.Take(21))) WriteRows(conn, cx, cz, done);
+            foreach ((int cx, int cz) in frontier.Skip(21)) WriteRows(conn, cx, cz, early);
+            SavegameDecoderChecks.Execute(conn, "COMMIT;");
+        }
+        Dictionary<long, ulong> prints = SavegamePrints(save);
+        var captured = square.Where(p => p.Cx < 4 || p.Cx >= 8 || p.Cz < 4 || p.Cz >= 33)
+            .Select(p => LodColumnMap.Key(p.Cx, p.Cz)).ToDictionary(k => k, k => prints[k]);
+        using var run = new FrontierSweepFixture(cache, save, world.ChunksY, columns, captured: captured);
+        run.RunUntil(c, () => run.Sweep.ImportPending > 0, "Dec 9 fixture: initial estimate ready");
+        c.Eq(150, run.Sweep.ImportPending, "Dec 9 fixture: 116 interior plus 34 frontier candidates");
+        c.True(run.Sweep.DirectAdmitted < 150, "Dec 9 fixture: Full holds the remaining candidates for the next tick");
+        run.RunUntil(c, () => run.Sweep.Done, "Dec 9 fixture: the sweep drains");
+        c.Eq(116L, run.Sweep.DirectCommitted - run.Sweep.FrontierCommitted, "Dec 9 fixture: 116 interior commits");
+        c.Eq(34L, run.Sweep.FrontierAdmitted, "Dec 9 fixture: all 34 frontier candidates are examined");
+        c.Eq(21L, run.Sweep.FrontierCommitted, "Dec 9 fixture: 21 finished frontier commits");
+        c.Eq(13L, run.Sweep.FrontierUnfinishedPass, "Dec 9 fixture: 13 unfinished passes");
+        c.Eq(13L, run.Sweep.FrontierDeferred, "Dec 9 fixture: those 13 stay unclaimed");
+        c.True(run.Sweep.Status.Contains("startup frontier 21/34 committed", StringComparison.Ordinal)
+            && run.Log.Contains("startup frontier 21/34 committed"), "Dec 9 fixture: status and finish log report the exact share");
+        NoFrontierFallback(c, run.Sweep, run.EngineLoads, "Dec 9 fixture");
+    }
+
+    static SavegameDecoderChecks.FixtureWorld FlatWorld(int height = 40, EnumWorldGenPass pass = EnumWorldGenPass.Done) => new()
+    {
+        ChunksY = 2,
+        Solid = (_, y, _) => y <= height ? Rock : 0,
+        Fluid = (_, _, _) => 0,
+        Light = (_, _, _) => 0,
+        Rain = (_, _) => height,
+        Pass = pass,
+    };
+
+    static IEnumerable<(int Cx, int Cz)> Rectangle(int width, int depth) =>
+        from z in Enumerable.Range(0, depth) from x in Enumerable.Range(0, width) select (x, z);
+
+    static void WriteColumn(SqliteConnection conn, SavegameDecoderChecks.FixtureWorld world, int cx, int cz) =>
+        WriteRows(conn, cx, cz, SavegameDecoderChecks.BuildColumn(world, cx, cz));
+
+    static void WriteRows(SqliteConnection conn, int cx, int cz, (byte[] Map, byte[][] Rows) column)
+    {
+        SavegameDecoderChecks.Insert(conn, "mapchunk", LodSavegameScan.Index(cx, 0, cz), column.Map);
+        for (int y = 0; y < column.Rows.Length; y++)
+            SavegameDecoderChecks.Insert(conn, "chunk", LodSavegameScan.Index(cx, y, cz), column.Rows[y]);
+    }
+
+    static Dictionary<long, ulong> SavegamePrints(string save)
+    {
+        using var reader = new LodSavegameReader(new CaptureLogger(), save);
+        var prints = new Dictionary<long, LodColumnFingerprint>();
+        if (!reader.Open() || !new LodSavegameScan(reader).ReadFingerprints(prints))
+            throw new InvalidOperationException("could not read the fixture's fingerprints");
+        return prints.ToDictionary(p => p.Key, p => LodSavegameScan.Seal(p.Value));
+    }
+
+    static T SweepField<T>(LodSavegameSweep sweep, string name) =>
+        (T)typeof(LodSavegameSweep).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(sweep)!;
+
+    static void SweepCall(LodSavegameSweep sweep, string name) =>
+        typeof(LodSavegameSweep).GetMethod(name, BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(sweep, null);
+
+    static void NoFrontierFallback(Check c, LodSavegameSweep sweep, IReadOnlyCollection<long> loads, string label)
+    {
+        c.Eq(0L, sweep.DirectImport!.Fallbacks, label + ": no fallback outcomes");
+        c.Eq(0, SweepField<Queue<long>>(sweep, "fallbackQueue").Count, label + ": nothing reaches the fallback queue");
+        c.Eq(0, sweep.Loaded, label + ": zero sweep loads");
+        c.Eq(0, loads.Count, label + ": zero requests to the engine loader, including audit");
+    }
+
     static void ShutdownWhileBusy(Check c, string dir)
     {
         Directory.CreateDirectory(dir);
@@ -1326,13 +1881,14 @@ public static class DirectImportChecks
         public readonly LodDirectImport Import;
         public long Now = 100_000;
 
-        public Rig(EnumDirectImportMode mode = EnumDirectImportMode.Enabled)
+        public Rig(EnumDirectImportMode mode = EnumDirectImportMode.Enabled, bool allowFrontier = false)
         {
             Ownership.Reset(1);
             Host = new FakeHost(Pipeline);
             var reader = new LodSavegameImportReader(new CaptureLogger(), Path.Combine(Path.GetTempPath(), "no-such-world.vcdbs"));
             Worker = new LodDirectImportWorker(reader, Tables(8), Ownership, mode == EnumDirectImportMode.Shadow, startThread: false);
-            Import = new LodDirectImport(mode, Host, Worker, Ownership, new CaptureLogger(), 8, 256, 128L << 20, () => Now);
+            Import = new LodDirectImport(mode, Host, Worker, Ownership, new CaptureLogger(), 8, 256, 128L << 20,
+                () => Now, allowFrontier);
         }
 
         public List<LodDirectImportTicket> TakeTickets()
@@ -1343,7 +1899,8 @@ public static class DirectImportChecks
         }
 
         /// <summary>Answer a ticket as the worker would; returns the capture for an Ok answer.</summary>
-        public CaptureResult? Complete(LodDirectImportTicket ticket, EnumDirectImportRead kind = EnumDirectImportRead.Ok)
+        public CaptureResult? Complete(LodDirectImportTicket ticket, EnumDirectImportRead kind = EnumDirectImportRead.Ok,
+            bool passFinished = true)
         {
             var result = new LodDirectImportResult { Ticket = ticket, Kind = kind, ReadMs = 1 };
             if (kind == EnumDirectImportRead.Ok)
@@ -1351,6 +1908,7 @@ public static class DirectImportChecks
                 result.Capture = Capture(ticket.Cx, ticket.Cz, Rock, 64, EnumCaptureSource.DirectSavegameImport);
                 result.Fingerprint = Fingerprint(ticket.Cx, ticket.Cz);
                 result.FingerprintValid = true;
+                result.PassFinished = passFinished;
             }
             Worker.PublishForChecks(result);
             return result.Capture;
@@ -1421,7 +1979,8 @@ public static class DirectImportChecks
 
         public static Session Open(string cacheDir, string save, int chunksY,
             EnumDirectImportMode mode = EnumDirectImportMode.Enabled, int busyTimeoutSeconds = 2,
-            int maxChunkRowBytes = LodSavegameImportReader.DefaultMaxChunkRowBytes)
+            int maxChunkRowBytes = LodSavegameImportReader.DefaultMaxChunkRowBytes,
+            bool allowFrontier = false, Func<long>? clock = null, bool startThread = true, int perSecond = 256)
         {
             Directory.CreateDirectory(cacheDir);
             LodPipeline pipeline = OpenPipeline(TestApi.Create(cacheDir));
@@ -1430,9 +1989,10 @@ public static class DirectImportChecks
                 MaxChunkRowBytes = maxChunkRowBytes,
             };
             var worker = new LodDirectImportWorker(reader, Tables(chunksY), pipeline.LiveOwnership,
-                mode == EnumDirectImportMode.Shadow);
+                mode == EnumDirectImportMode.Shadow, startThread);
             var host = new LodPipelineDirectImportHost(pipeline, (_, _) => false, (_, _) => false);
-            var import = new LodDirectImport(mode, host, worker, pipeline.LiveOwnership, new CaptureLogger(), chunksY, 256, 128L << 20);
+            var import = new LodDirectImport(mode, host, worker, pipeline.LiveOwnership, new CaptureLogger(), chunksY,
+                perSecond, 128L << 20, clock, allowFrontier);
             var session = new Session { Pipeline = pipeline, Import = import, Worker = worker, CacheDir = cacheDir };
             pipeline.AfterCaptureApply = import.ApplyReady;
             pipeline.DirectClaimsCommitted = claims => { session.Committed.AddRange(claims); import.OnClaimsCommitted(claims); };
@@ -1469,6 +2029,90 @@ public static class DirectImportChecks
             using var store = new LodStore(new CaptureLogger(), versionSections: true);
             store.Open(path);
             return store.LoadColumnFingerprints();
+        }
+    }
+
+    /// <summary>Runs the real sweep listener, index, decoder and storage without an engine process.</summary>
+    sealed class FrontierSweepFixture : IDisposable
+    {
+        public readonly CaptureLogger Log = new();
+        public readonly List<long> EngineLoads = new(), AbsenceProbes = new(), Reads = new(), Forgotten = new();
+        public readonly LodSavegameIndex Index;
+        public readonly LodSavegameSweep Sweep;
+        public readonly Session Session;
+        public long Now = 100_000, DirectNow = 100_000;
+        public bool AdvanceDirectClock = true;
+        public Action<LodDirectImportTicket>? BeforeRead;
+        public Action<float>? SweepTick;
+
+        public FrontierSweepFixture(string cache, string save, int chunksY, IEnumerable<(int Cx, int Cz)> columns,
+            bool allowFrontier = true, EnumDirectImportMode mode = EnumDirectImportMode.Enabled,
+            Dictionary<long, ulong>? captured = null, int auditRate = 0, int directRate = 256,
+            int maxChunkRowBytes = LodSavegameImportReader.DefaultMaxChunkRowBytes)
+        {
+            Session = Session.Open(cache, save, chunksY, mode, maxChunkRowBytes: maxChunkRowBytes,
+                allowFrontier: allowFrontier, clock: () => DirectNow, startThread: false, perSecond: directRate);
+            Index = new LodSavegameIndex(Log, save);
+            Index.SetWorldHeight(chunksY);
+            var present = columns.Select(p => LodColumnMap.Key(p.Cx, p.Cz)).ToHashSet();
+            ICoreServerAPI api = TestApi.CreateServer((method, args) =>
+            {
+                switch (method.Name)
+                {
+                    case "get_ElapsedMilliseconds": return Now;
+                    case "get_AllOnlinePlayers": return Array.Empty<IPlayer>();
+                    case "get_DefaultSpawnPosition": return new EntityPos();
+                    case "RegisterGameTickListener": SweepTick = (Action<float>)args[0]!; return 1L;
+                    case "UnregisterGameTickListener": SweepTick = null; break;
+                    case "EnqueueMainThreadTask": ((Action)args[0]!)(); break;
+                    case "LoadChunkColumnPriority": EngineLoads.Add(LodColumnMap.Key((int)args[0]!, (int)args[1]!)); break;
+                    case "TestMapChunkExists":
+                        long key = LodColumnMap.Key((int)args[0]!, (int)args[1]!);
+                        AbsenceProbes.Add(key);
+                        ((Action<bool>)args[2]!)(present.Contains(key));
+                        break;
+                }
+                return null;
+            });
+            Sweep = new LodSavegameSweep(api, Log, 256, 0, null, (_, _) => { }, () => 0, Index,
+                captured ?? Session.Pipeline.LoadColumnFingerprints(), (_, _) => false,
+                Session.Pipeline.RememberColumnFingerprint, (cx, cz) =>
+                {
+                    Forgotten.Add(LodColumnMap.Key(cx, cz));
+                    Session.Pipeline.ForgetColumnFingerprint(cx, cz);
+                }, auditPerSecond: auditRate)
+            { DirectImport = Session.Import };
+            Sweep.Start();
+        }
+
+        public void RunUntil(Check c, Func<bool> done, string what)
+        {
+            var timeout = Stopwatch.StartNew();
+            while (!done() && timeout.ElapsedMilliseconds < 15_000)
+            {
+                Now += 50;
+                if (AdvanceDirectClock) DirectNow += 50;
+                Session.Import.Tick();
+                while (Session.Worker.TryTakeTicketForChecks(out LodDirectImportTicket ticket))
+                {
+                    Reads.Add(LodColumnMap.Key(ticket.Cx, ticket.Cz));
+                    BeforeRead?.Invoke(ticket);
+                    Session.Worker.PublishForChecks(Session.Worker.Process(ticket));
+                }
+                if (Session.Pipeline.StagedClaimCount > 0) Session.Pipeline.RequestPersistenceCheckpoint();
+                Session.Pipeline.Tick();
+                Session.Pipeline.StorageThread?.CommitPendingSaves();
+                SweepTick?.Invoke(0.05f);
+                Thread.Sleep(2);
+            }
+            c.True(done(), what + " | " + Sweep.Status);
+        }
+
+        public void Dispose()
+        {
+            Sweep.Stop();
+            Index.Dispose();
+            Session.Close();
         }
     }
 
@@ -1578,6 +2222,7 @@ public static class DirectImportChecks
     public class TestApi : DispatchProxy
     {
         string? dataRoot;
+        System.Func<MethodInfo, object?[], object?>? intercept;
         static readonly List<Block> Registry = MakeRegistry();
 
         static List<Block> MakeRegistry()
@@ -1590,22 +2235,26 @@ public static class DirectImportChecks
 
         public static ICoreAPI Create(string? dataRoot) => (ICoreAPI)Make(typeof(ICoreAPI), dataRoot);
 
-        public static ICoreServerAPI CreateServer() => (ICoreServerAPI)Make(typeof(ICoreServerAPI), null);
+        public static ICoreServerAPI CreateServer(System.Func<MethodInfo, object?[], object?>? intercept = null) =>
+            (ICoreServerAPI)Make(typeof(ICoreServerAPI), null, intercept);
 
         public static IWorldAccessor World() => (IWorldAccessor)Make(typeof(IWorldAccessor), null);
 
-        static object Make(Type type, string? dataRoot)
+        static object Make(Type type, string? dataRoot, System.Func<MethodInfo, object?[], object?>? intercept = null)
         {
             MethodInfo create = typeof(DispatchProxy).GetMethods()
                 .First(m => m.Name == nameof(DispatchProxy.Create) && m.IsGenericMethodDefinition)
                 .MakeGenericMethod(type, typeof(TestApi));
             object proxy = create.Invoke(null, null)!;
             ((TestApi)proxy).dataRoot = dataRoot;
+            ((TestApi)proxy).intercept = intercept;
             return proxy;
         }
 
         protected override object? Invoke(MethodInfo? method, object?[]? args)
         {
+            if (method != null && intercept?.Invoke(method, args ?? Array.Empty<object?>()) is { } value)
+                return value;
             Type? result = method?.ReturnType;
             switch (method?.Name)
             {
@@ -1622,7 +2271,7 @@ public static class DirectImportChecks
                 case "get_Side": return EnumAppSide.Server;
             }
             if (result == null || result == typeof(void)) return null;
-            if (result.IsInterface) return Make(result, dataRoot);
+            if (result.IsInterface) return Make(result, dataRoot, intercept);
             return result.IsValueType ? Activator.CreateInstance(result) : null;
         }
     }

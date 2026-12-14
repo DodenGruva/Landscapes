@@ -19,7 +19,7 @@ internal sealed record LodDirectImportCaptureTables(
 /// </summary>
 internal sealed record LodDirectImportTicket(
     long WorldEpoch, long AttemptId, int Cx, int Cz, long SectionKey,
-    ulong? ExpectedFingerprint, long LiveRevision = 0);
+    ulong? ExpectedFingerprint, long LiveRevision = 0, bool IsFrontier = false);
 
 /// <summary>What the worker made of one ticket.</summary>
 internal enum EnumDirectImportRead
@@ -30,8 +30,11 @@ internal enum EnumDirectImportRead
     /// <summary>Read, decoded and captured for measurement only (shadow mode); the capture is already discarded.</summary>
     Shadowed,
 
-    /// <summary>Needs the game's own loader: oversized, an earlier pass, an unsupported format, or nothing to capture.</summary>
+    /// <summary>Cannot be captured privately: oversized, unsupported, or incomplete coverage.</summary>
     Fallback,
+
+    /// <summary>The map chunk reports an unfinished generation pass.</summary>
+    UnfinishedPass,
 
     /// <summary>The map chunk or a chunk row is absent. Defer; never fill the gap.</summary>
     Missing,
@@ -42,7 +45,7 @@ internal enum EnumDirectImportRead
     /// <summary>The game held the file through every retry. Requeue; the reader stays on.</summary>
     Transient,
 
-    /// <summary>The reader is off for the session: everything left goes to the game's loader.</summary>
+    /// <summary>The reader is off for the session.</summary>
     Unavailable,
 
     /// <summary>The live game touched the column, or the world changed, while it was being read.</summary>
@@ -64,6 +67,7 @@ internal sealed class LodDirectImportResult
     /// <summary>The sealed Rule 2 fingerprint of the rows actually read, when they had one.</summary>
     public ulong Fingerprint;
     public bool FingerprintValid;
+    public bool PassFinished;
     public long StoredBytes;
     public double ReadMs, DecodeMs, CaptureMs;
     public string Reason = "";
@@ -255,13 +259,14 @@ internal sealed class LodDirectImportWorker : IDisposable
             }
 
             started = Stopwatch.GetTimestamp();
-            EnumColumnDecodeOutcome decoded = decoder.Decode(rows, out LodDecodedColumn? column, out string reason);
+            EnumColumnDecodeOutcome decoded = decoder.Decode(rows, out LodDecodedColumn? column,
+                out string reason, out bool unfinishedPass);
             result.DecodeMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             result.Reason = reason;
             switch (decoded)
             {
                 case EnumColumnDecodeOutcome.FallbackRequired:
-                    result.Kind = EnumDirectImportRead.Fallback;
+                    result.Kind = unfinishedPass ? EnumDirectImportRead.UnfinishedPass : EnumDirectImportRead.Fallback;
                     return result;
                 case EnumColumnDecodeOutcome.Missing:
                     result.Kind = EnumDirectImportRead.Missing;
@@ -270,6 +275,8 @@ internal sealed class LodDirectImportWorker : IDisposable
                     result.Kind = EnumDirectImportRead.Corrupt;
                     return result;
             }
+            // A successful decode proved Done on the same map chunk as the captured rows.
+            result.PassFinished = decoded == EnumColumnDecodeOutcome.Ok;
 
             started = Stopwatch.GetTimestamp();
             CaptureResult? capture = LodWorker.Capture(Job(ticket, column!));
