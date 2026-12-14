@@ -48,6 +48,7 @@ public static class DirectImportChecks
             FrontierFailureOutcomes(c);
             FrontierAuditRecapture(c, Path.Combine(dir, "frontier-audit"));
             FrontierAuditQueueBounds(c);
+            LiveColumnDoesNotHeadOfLineBlockDirectImport(c);
             FrontierPoolMeasurement(c, Path.Combine(dir, "frontier-pool"));
             PartialCaptureFallsBack(c, Path.Combine(dir, "partial"));
             ScratchCacheIsolation(c, Path.Combine(dir, "scratch"));
@@ -137,7 +138,9 @@ public static class DirectImportChecks
             "budget: resident bytes eviction cannot reach hold admission");
         c.False(LodDirectImportBudget.AdmissionAllowed(0, 0, 0, 128 << 20, LodDirectImportBudget.MaxDirtySections, 0, budget),
             "budget: a backed-up dirty set holds admission");
-        c.False(LodDirectImportBudget.AdmissionAllowed(0, 0, 0, 128 << 20, 0, LodPipeline.MaxStorageBacklog / 2, budget),
+        c.True(LodDirectImportBudget.AdmissionAllowed(0, 0, 0, 128 << 20, 0, LodPipeline.MaxStorageBacklog - 1, budget),
+            "budget: a normal checkpoint below MaxStorageBacklog still admits");
+        c.False(LodDirectImportBudget.AdmissionAllowed(0, 0, 0, 128 << 20, 0, LodPipeline.MaxStorageBacklog, budget),
             "budget: a backed-up storage queue holds admission");
     }
 
@@ -1597,6 +1600,64 @@ public static class DirectImportChecks
         c.Eq(0, queue.Count, "frontier audit: disabling the reader empties its audit queue");
         c.Eq(loadsBeforeRetry, loadedAfterStartup.Count,
             "frontier audit: disabling the reader triggers no frontier engine loads");
+    }
+
+    static void LiveColumnDoesNotHeadOfLineBlockDirectImport(Check c)
+    {
+        var loaded = new List<long>();
+        long sweepNow = 10_000;
+        int generatingChunks = LodSavegameSweep.YieldGeneratingChunks;
+        var server = TestApi.CreateServer((method, args) =>
+        {
+            if (method.Name == "get_ElapsedMilliseconds") return sweepNow;
+            if (method.Name == "get_CurrentGeneratingChunkCount") return generatingChunks;
+            if (method.Name == "get_AllOnlinePlayers") return Array.Empty<IPlayer>();
+            if (method.Name == "get_DefaultSpawnPosition") return new EntityPos(0, 0, 0);
+            if (method.Name == "LoadChunkColumnPriority")
+                loaded.Add(LodColumnMap.Key((int)args[0]!, (int)args[1]!));
+            return null;
+        });
+
+        var sweep = new LodSavegameSweep(server, new CaptureLogger(), 16, 0, null,
+            (_, _) => { }, () => 0);
+        var exists = SweepField<LodColumnMap>(sweep, "exists");
+        // Build a 13x9 block of columns so (0,0) and (2,0) both have a full 9x9 interior neighbourhood.
+        for (int dz = -LodColumnMap.SafeNeighbourhood; dz <= LodColumnMap.SafeNeighbourhood; dz++)
+        for (int dx = -LodColumnMap.SafeNeighbourhood; dx <= LodColumnMap.SafeNeighbourhood + 2; dx++)
+            exists.Add(dx, dz);
+
+        long liveKey = LodColumnMap.Key(0, 0);
+        long dormantKey = LodColumnMap.Key(2, 0);
+        var loadOrder = SweepField<LodSweepOrder>(sweep, "loadOrder");
+        loadOrder.Begin(new[] { liveKey, dormantKey }, new[] { (0, 0) });
+        for (int wait = 0; wait < 200 && !loadOrder.TryPeek(out _); wait++)
+        {
+            loadOrder.Collect();
+            Thread.Sleep(5);
+        }
+
+        using var rig = new Rig();
+        rig.Ownership.Touch(0, 0);
+        sweep.DirectImport = rig.Import;
+
+        // While engine terrain demand holds load allowance at 0, the live column at the head of
+        // loadOrder must park on fallbackQueue rather than stalling dormant columns behind it.
+        var stepLoad = typeof(LodSavegameSweep).GetMethod("StepLoad",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        stepLoad.Invoke(sweep, new object[] { sweepNow });
+
+        var fallbackQueue = SweepField<Queue<long>>(sweep, "fallbackQueue");
+        c.Eq(1, fallbackQueue.Count, "live head-of-line: live column parked in fallbackQueue under zero engine allowance");
+        c.Eq(liveKey, fallbackQueue.Peek(), "live head-of-line: parked key is the live interior column");
+        c.Eq(1L, sweep.DirectAdmitted, "live head-of-line: dormant column behind it still admitted to direct import");
+        c.Eq(0, loaded.Count, "live head-of-line: zero engine loads while engine terrain demand is active");
+
+        // Once engine demand clears, StepFallback drains the parked live column through the loader.
+        generatingChunks = 0;
+        sweepNow += 1_000;
+        stepLoad.Invoke(sweep, new object[] { sweepNow });
+        c.Eq(0, fallbackQueue.Count, "live head-of-line: parked live column drains once engine demand clears");
+        c.True(loaded.SequenceEqual(new[] { liveKey }), "live head-of-line: engine loader receives the parked live column");
     }
 
     static void FrontierPoolMeasurement(Check c, string dir)

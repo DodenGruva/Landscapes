@@ -425,8 +425,13 @@ public class LodSavegameSweep
     readonly Queue<long> fallbackQueue = new();
     readonly HashSet<long> fallbackQueued = new();
 
-    /// <summary>Fallback columns held at once; the import admits nothing more past it.</summary>
-    internal const int MaxFallbackQueue = 256;
+    /// <summary>
+    /// Fallback columns held at once; the import admits nothing more past it. Each entry is
+    /// only an 8-byte key (zero chunk memory), so a generous ceiling lets worlds with an
+    /// unfinished-pass or rain-zero fallback tail finish fast direct imports instead of
+    /// throttling down to the engine-load drain rate.
+    /// </summary>
+    internal const int MaxFallbackQueue = 8_192;
 
     // A mismatch drops its stale claim immediately. At capacity, leave the excess unclaimed
     // for live capture or the next startup sweep rather than growing the queue.
@@ -1463,6 +1468,18 @@ public class LodSavegameSweep
             if (LodSweepDecision.CostsAllowance(action) && admit != EnumDirectAdmit.Admit
                 && loaded >= allowance)
             {
+                // When direct import is active and refused this column only because the live
+                // game owns it, park it in fallbackQueue (paced by engine allowance) rather than
+                // head-of-line blocking every dormant column behind it in loadOrder.
+                if (admit == EnumDirectAdmit.Live && fallbackQueue.Count < MaxFallbackQueue)
+                {
+                    loadOrder.Advance();
+                    importTally.Add(key);
+                    if (LodSweepDecision.RegistersSnowCandidate(action))
+                        snowRefresh.Add(cx, cz, chunksPerRegion);
+                    if (fallbackQueued.Add(key)) fallbackQueue.Enqueue(key);
+                    continue;
+                }
                 // This column needs a real load and the rate has none left. Leave it unvisited
                 // so the next tick starts here, and stop: everything after it is further from
                 // the players and can wait its turn.

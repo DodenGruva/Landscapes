@@ -109,7 +109,7 @@ internal static class LodDirectImportBudget
         directBytes + pendingSaveBytes <= budgetBytes
         && residentBytes <= residentBudgetBytes * 2
         && dirtySections < MaxDirtySections
-        && storageBacklog < LodPipeline.MaxStorageBacklog / 2;
+        && storageBacklog < LodPipeline.MaxStorageBacklog;
 }
 
 /// <summary>
