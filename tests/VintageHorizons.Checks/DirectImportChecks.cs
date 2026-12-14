@@ -77,7 +77,7 @@ public static class DirectImportChecks
         config.DirectSavegameImport = "nonsense";
         config.Sanitize();
         c.Eq("off", config.DirectSavegameImport, "switch: a bad value sanitises to off");
-        c.Eq("off", new LodServerConfig().DirectSavegameImport, "switch: off by default");
+        c.Eq("enabled", new LodServerConfig().DirectSavegameImport, "switch: enabled by default");
 
         string? before = Environment.GetEnvironmentVariable(LodServerConfig.DirectImportVariable);
         try

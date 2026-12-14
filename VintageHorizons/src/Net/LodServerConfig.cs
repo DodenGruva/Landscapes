@@ -95,7 +95,7 @@ public class LodServerConfig
     /// publishes the private captures. Only ever acts while <see cref="SweepSavegame"/> is on.
     /// The <see cref="DirectImportVariable"/> environment variable overrides it for paired trials.
     /// </summary>
-    public string DirectSavegameImport = "off";
+    public string DirectSavegameImport = "enabled";
 
     /// <summary>Overrides <see cref="DirectSavegameImport"/> for one process: off, shadow or enabled.</summary>
     public const string DirectImportVariable = "VINTAGEHORIZONS_DIRECT_IMPORT";
