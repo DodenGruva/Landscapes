@@ -59,6 +59,7 @@ public static class Program
         ("fixture", "savegame read path", SavegameReaderChecks.Run),
         ("fixture", "savegame change detection", SavegameScanChecks.Run),
         ("fixture", "savegame import decoder", SavegameDecoderChecks.Run),
+        ("fixture", "direct savegame import", DirectImportChecks.Run),
         ("pure", "vanilla horizon effects", HorizonEffectsChecks.Run),
         ("pure", "GPU renderer policy", GpuRendererChecks.Run),
         ("pure", "GPU regional arenas", GpuArenaChecks.Run),

@@ -190,7 +190,7 @@ public class LodAssistServerSystem : ModSystem
         LodServerCaptureSystem? capture = sapi.ModLoader.GetModSystem<LodServerCaptureSystem>();
         LodServerConfig config = capture?.Config ?? new LodServerConfig();
         bool capturing = capture?.Capturing == true;
-        bool serving = capturing && config.EnableServing;
+        bool serving = capturing && config.EnableServing && capture?.IsScratchCache == false;
         long[] keys = serving ? capture!.SnapshotKeys() : Array.Empty<long>();
 
         // Versions only when this cache carries them and the client keeps a record of them; every
@@ -404,7 +404,7 @@ public class LodAssistServerSystem : ModSystem
         if (ledger.GreetedCount == 0) return;
 
         LodServerCaptureSystem? capture = sapi.ModLoader.GetModSystem<LodServerCaptureSystem>();
-        if (capture?.Capturing != true || capture.Config.EnableServing != true) return;
+        if (capture?.Capturing != true || capture.IsScratchCache || capture.Config.EnableServing != true) return;
 
         long[] delta = ledger.Delta(capture.SnapshotKeys());
         if (delta.Length == 0) return;
@@ -983,9 +983,9 @@ public class LodAssistServerSystem : ModSystem
         // the 200-section progress line itself reproduced multi-millisecond serve tails.
     }
 
-    LodAssistBlobReader? EnsureBlobReader(LodServerCaptureSystem? capture)
+    internal LodAssistBlobReader? EnsureBlobReader(LodServerCaptureSystem? capture)
     {
-        string? path = capture?.CachePath;
+        string? path = capture?.IsScratchCache == false ? capture.CachePath : null;
         if (string.IsNullOrEmpty(path))
         {
             if (blobReader != null) ForgetSpans();

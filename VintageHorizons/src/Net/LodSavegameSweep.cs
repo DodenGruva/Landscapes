@@ -149,7 +149,7 @@ public class LodSavegameSweep
     /// </summary>
     public int ImportIncomplete { get; private set; }
 
-    /// <summary>True unless the drain gave up on captures that never became durable.</summary>
+    /// <summary>True if no direct import failed and no pending capture was abandoned during drain.</summary>
     public bool ImportCompletedCleanly => ImportIncomplete == 0;
 
     /// <summary>
@@ -410,6 +410,39 @@ public class LodSavegameSweep
     int lostClaimRereadBatches;
     bool claimRefreshUnavailable;
 
+    /// <summary>
+    /// The direct savegame import (plan phase 3), when the server runs one: dormant columns are
+    /// read straight out of the savegame instead of loaded through the engine. Null keeps the
+    /// engine-loading sweep exactly as it was.
+    /// </summary>
+    internal LodDirectImport? DirectImport { get; set; }
+
+    /// <summary>
+    /// Columns the direct import handed back for the game's own loader: oversized, an earlier
+    /// generation pass, unsupported data, shadow mode, a busy file, or a reader that went away.
+    /// They load under every gate an ordinary sweep load obeys, before the order moves on.
+    /// </summary>
+    readonly Queue<long> fallbackQueue = new();
+    readonly HashSet<long> fallbackQueued = new();
+
+    /// <summary>Fallback columns held at once; the import admits nothing more past it.</summary>
+    internal const int MaxFallbackQueue = 256;
+
+    /// <summary>Columns admitted to the direct import, and how each one ended.</summary>
+    public long DirectAdmitted { get; private set; }
+    public long DirectCommitted { get; private set; }
+    public long DirectFallbackLoads { get; private set; }
+    public long DirectDeferred { get; private set; }
+    public long DirectFailed { get; private set; }
+
+    /// <summary>
+    /// Optional live revision of a column (<see cref="LodLiveColumnOwnership"/>). When set, a
+    /// settling claim is recorded only if the column was not touched live again after its capture
+    /// became durable; otherwise the next start examines it, the safe direction.
+    /// </summary>
+    internal System.Func<int, int, long>? LiveRevision { get; set; }
+    readonly Dictionary<long, long> settlingRevision = new();
+
     /// <summary>Claims taken from a fresh read after a world save, rather than at index time.</summary>
     public long ClaimsRefreshedAfterSave { get; private set; }
 
@@ -613,6 +646,90 @@ public class LodSavegameSweep
     }
 
     /// <summary>
+    /// Loads the columns the direct import handed back, before the order moves on, under exactly
+    /// the gates an ordinary sweep load obeys: the rate allowance already held back by engine,
+    /// capture and player pressure, and the complete-neighbourhood rule, proved again here.
+    /// Returns the loads issued.
+    /// </summary>
+    int StepFallback(int allowance, LodWorkBudget tickBudget)
+    {
+        int loaded = 0;
+        while (loaded < allowance && !tickBudget.Expired && fallbackQueue.TryDequeue(out long key))
+        {
+            fallbackQueued.Remove(key);
+            int cx = LodColumnMap.KeyCx(key), cz = LodColumnMap.KeyCz(key);
+            if (exists.Classify(cx, cz) != EnumColumnAction.Load || ledger.AlreadyCaptured(key))
+            {
+                importTally.Remove(key);
+                continue;
+            }
+            issuedSweepLoad = true;
+            if (rememberFingerprint != null) ledger.Submitted(key, captureSequence?.Invoke() ?? 0);
+            RequestSweepColumn(cx, cz);
+            LodHitchActivity.CountSweepLoad();
+            Loaded++;
+            loaded++;
+            DirectFallbackLoads++;
+            if (!TracksCompletion) NoteImportCompleted(key);
+        }
+        return loaded;
+    }
+
+    /// <summary>Accounts for every column the direct import has finished with since the last tick.</summary>
+    void DrainDirectOutcomes()
+    {
+        if (DirectImport == null) return;
+        while (DirectImport.TryTakeOutcome(out LodDirectImportOutcome outcome))
+        {
+            switch (outcome.Outcome)
+            {
+                case EnumDirectImportOutcome.Committed:
+                    // Durable with its row, in one transaction: the claim is already on disk, so
+                    // only the ledger learns it here (never rememberFingerprint, which would write
+                    // it a second time).
+                    ledger.Claim(outcome.Key, outcome.Fingerprint);
+                    FingerprintsRecorded++;
+                    DirectCommitted++;
+                    NoteImportCompleted(outcome.Key);
+                    break;
+                case EnumDirectImportOutcome.Fallback:
+                    if (fallbackQueued.Add(outcome.Key)) fallbackQueue.Enqueue(outcome.Key);
+                    break;
+                case EnumDirectImportOutcome.Failed:
+                    importTally.Remove(outcome.Key);
+                    DirectFailed++;
+                    ImportIncomplete++;
+                    break;
+                case EnumDirectImportOutcome.Deferred:
+                    // Unclaimed and left for the next sweep or audit; no longer this import's work.
+                    importTally.Remove(outcome.Key);
+                    DirectDeferred++;
+                    break;
+            }
+        }
+        importRate.Note(sapi.World.ElapsedMilliseconds, importCompleted);
+    }
+
+    /// <summary>
+    /// Whether a level-0 section still holds a column this sweep is following: a load waiting to
+    /// become durable, a claim settling, or a direct import. The server keeps such a section in
+    /// RAM, because durability is read from the resident copy.
+    /// </summary>
+    internal bool HoldsSection(long sectionKey)
+    {
+        if (LodWorld.KeyLevel(sectionKey) != 0) return false;
+        if (DirectImport?.HoldsSection(sectionKey) == true) return true;
+        int sx = LodWorld.KeySx(sectionKey), sz = LodWorld.KeySz(sectionKey);
+        for (int dz = 0; dz < 2; dz++)
+        for (int dx = 0; dx < 2; dx++)
+        {
+            long key = LodColumnMap.Key(sx * 2 + dx, sz * 2 + dz);
+            if (ledger.IsAwaiting(key) || settling.ContainsKey(key)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
     /// After the load order is exhausted: waits for captures still outstanding to become durable,
     /// so the sweep neither claims, finishes nor stops with work in flight. True once it may go
     /// on to verification. A stall - nothing completing, nothing queued - gives up with a
@@ -621,20 +738,30 @@ public class LodSavegameSweep
     /// </summary>
     bool StepDrain(long now)
     {
-        int pending = ledger.Pending;
+        // Both paths drain here: engine loads waiting to become durable, columns waiting for the
+        // engine's loader, and direct imports queued, being read, ready, or waiting for the
+        // checkpoint that commits their claims - which is asked for while any are waiting.
+        int direct = DirectImport?.Outstanding ?? 0;
+        int pending = ledger.Pending + fallbackQueue.Count + direct;
         if (drainProgressMs < 0 || pending < drainLastPending) drainProgressMs = now;
         drainLastPending = pending;
+        if (direct > 0) DirectImport!.NoteDraining();
 
-        switch (EvaluateDrain(TracksCompletion, pending, captureBacklog(), now, drainProgressMs))
+        int backlog = captureBacklog() + fallbackQueue.Count + (DirectImport?.ActiveWork ?? 0);
+        switch (EvaluateDrain(TracksCompletion, pending, backlog, now, drainProgressMs))
         {
             case EnumDrain.Waiting:
                 return false;
             case EnumDrain.TimedOut:
-                ImportIncomplete = ledger.AbandonAwaiting();
+                int abandoned = ledger.AbandonAwaiting() + fallbackQueue.Count
+                    + (DirectImport?.Abandon() ?? 0);
+                ImportIncomplete += abandoned;
+                fallbackQueue.Clear();
+                fallbackQueued.Clear();
                 logger.Warning(
                     "Savegame sweep: {0} imported columns never reached the cache within {1} "
                     + "seconds, so the import is reported as incomplete and those columns will be "
-                    + "tried again next session.", ImportIncomplete, DrainStallTimeoutMs / 1000);
+                    + "tried again next session.", abandoned, DrainStallTimeoutMs / 1000);
                 return true;
             default:
                 return true;
@@ -796,6 +923,9 @@ public class LodSavegameSweep
                 // path it is simply examined again next start.
                 if (canRefresh) settling[key] = print;
                 else if (print is ulong held) Claim(key, held, refreshed: false);
+                // Its live revision now, so the claim is refused if the live game touches it again.
+                if (canRefresh && LiveRevision != null)
+                    settlingRevision[key] = LiveRevision(LodColumnMap.KeyCx(key), LodColumnMap.KeyCz(key));
             });
     }
 
@@ -878,10 +1008,14 @@ public class LodSavegameSweep
     void RefreshSettlingClaim(LodAuditedColumn audited)
     {
         if (!settling.Remove(audited.Key)) return;
+        settlingRevision.Remove(audited.Key, out long revisionAtCapture);
 
         int cx = LodColumnMap.KeyCx(audited.Key);
         int cz = LodColumnMap.KeyCz(audited.Key);
         if (columnDurable?.Invoke(cx, cz) != true || columnQueued?.Invoke(cx, cz) == true) return;
+        // Touched live again since the capture became durable: the cache may no longer hold what
+        // the file now says. Left unclaimed, the next start examines it.
+        if (LiveRevision != null && LiveRevision(cx, cz) != revisionAtCapture) return;
 
         Claim(audited.Key, audited.Fingerprint, refreshed: true);
     }
@@ -908,6 +1042,7 @@ public class LodSavegameSweep
             Claim(key, held, refreshed: false);
         }
         settling.Clear();
+        settlingRevision.Clear();
         rereading.Clear();
     }
 
@@ -965,6 +1100,9 @@ public class LodSavegameSweep
         CollectReadPathResults();
         CommitDurableFingerprints();
         StepClaimRefresh(now);
+        // Direct-import ends too: committed claims, deferrals and fallbacks keep arriving during
+        // verification, and a claim confirmed then must still be counted.
+        DrainDirectOutcomes();
         if (verifying) return;
 
         ObservePlayerTerrainActivity(now);
@@ -975,7 +1113,7 @@ public class LodSavegameSweep
         {
             // Not from Finish: stopping drops the listener the captures and claims still need.
             if (ShouldStopNow(Done, AutomaticSnowRefresh, auditPerSecond, UsedSavegameIndex,
-                    ledger.Pending, settling.Count))
+                    ledger.Pending + (DirectImport?.Outstanding ?? 0), settling.Count))
             {
                 Stop();
                 return;
@@ -1122,7 +1260,7 @@ public class LodSavegameSweep
         }
 
         var tickBudget = new LodWorkBudget(TickWorkBudgetMs);
-        int loaded = 0;
+        int loaded = StepFallback(allowance, tickBudget);
         // Frontier and absent columns were never counted, and a column captured since the plan
         // was made no longer needs importing: either way the visit uncounts them (a no-op for
         // a key that was never pending). A load stays counted until its capture is durable.
@@ -1137,7 +1275,20 @@ public class LodSavegameSweep
             EnumSweepColumnAction action = LodSweepDecision.Decide(
                 exists.Classify(cx, cz), ledger.AlreadyCaptured(key));
 
-            if (LodSweepDecision.CostsAllowance(action) && loaded >= allowance)
+            // A column the direct import can take costs no engine load and no rate allowance of
+            // the engine path. One the live game owns goes the engine way, which serves it; with
+            // no room in the import, the order waits here rather than loading it the slow way.
+            EnumDirectAdmit admit = EnumDirectAdmit.Off;
+            if (action == EnumSweepColumnAction.Load && DirectImport is { Accepting: true } direct)
+            {
+                admit = fallbackQueue.Count >= MaxFallbackQueue
+                    ? EnumDirectAdmit.Full
+                    : direct.Check(cx, cz);
+                if (admit == EnumDirectAdmit.Full) break;
+            }
+
+            if (LodSweepDecision.CostsAllowance(action) && admit != EnumDirectAdmit.Admit
+                && loaded >= allowance)
             {
                 // This column needs a real load and the rate has none left. Leave it unvisited
                 // so the next tick starts here, and stop: everything after it is further from
@@ -1177,6 +1328,14 @@ public class LodSavegameSweep
             if (action == EnumSweepColumnAction.AlreadyCaptured)
             {
                 SkippedUnchanged++;
+                continue;
+            }
+
+            if (admit == EnumDirectAdmit.Admit)
+            {
+                // Read privately; nothing is loaded. Counted until its claim commits with its row.
+                DirectImport!.Admit(cx, cz, ledger.SavegamePrint(key));
+                DirectAdmitted++;
                 continue;
             }
 
@@ -1654,6 +1813,7 @@ public class LodSavegameSweep
         // fingerprint is what happened before claims were settled at all, and it beats
         // dropping a whole save interval's worth of proven captures on the floor.
         FlushSettling();
+        DirectImport?.Stop();
 
         active = false;
         if (!listenerRegistered) return;
@@ -1685,8 +1845,8 @@ public class LodSavegameSweep
                 + $"snow refresh {Refreshed} recaptures, {snowRefresh.Pending} pending from "
                 + $"{snowRefresh.Campaigns} regional campaigns, {SnowProbes} dormant-region "
                 + $"probes over {snowRefresh.Count} candidates at {refreshPerSecond}/s; "
-                + AuditStatus + "; " + ClaimStatus
-            : $"savegame sweep complete ({Loaded} columns loaded, {SkippedUnchanged} already captured, {SkippedEdge} skipped on the frontier); {AuditStatus}; {ClaimStatus}"
+                + AuditStatus + "; " + ClaimStatus + DirectStatus
+            : $"savegame sweep complete ({Loaded} columns loaded, {SkippedUnchanged} already captured, {SkippedEdge} skipped on the frontier); {AuditStatus}; {ClaimStatus}{DirectStatus}"
         : verifying
             ? $"savegame sweep verifying: re-probing {Loaded} loads' surroundings"
         : planning != null
@@ -1701,7 +1861,14 @@ public class LodSavegameSweep
                 + $"held {PlayerActivityYieldTicks} ticks for player movement "
                 + $"({PlayerHoldFloorLoads} columns still loaded at the "
                 + $"{FloorPerSecond(perSecond)}/s floor) and "
-                + $"{EnginePressureYieldTicks} for engine terrain demand; {ClaimStatus}";
+                + $"{EnginePressureYieldTicks} for engine terrain demand; {ClaimStatus}{DirectStatus}";
+
+    /// <summary>One clause for the direct import, empty when it is off.</summary>
+    string DirectStatus => DirectImport == null
+        ? ""
+        : $"; {DirectImport.Status}; sweep saw {DirectAdmitted} admitted, {DirectCommitted} committed, "
+            + $"{DirectFallbackLoads} loaded by the game instead, {DirectDeferred} deferred, {DirectFailed} failed, "
+            + $"{fallbackQueue.Count} waiting for the game's loader";
 
     /// <summary>One clause for the status line; says plainly when the audit is off.</summary>
     string AuditStatus => auditPerSecond <= 0
@@ -1903,6 +2070,12 @@ internal sealed class LodCaptureLedger
 
     /// <summary>Columns submitted for capture that have not yet proved durable.</summary>
     public int Pending => awaiting.Count;
+
+    /// <summary>Whether this column was submitted for capture and is not yet durable.</summary>
+    public bool IsAwaiting(long key) => awaiting.ContainsKey(key);
+
+    /// <summary>The savegame fingerprint the index read for this column, or null when unknown.</summary>
+    public ulong? SavegamePrint(long key) => savegame.TryGetValue(key, out ulong print) ? print : null;
 
     /// <summary>How many columns the savegame holds that this cache has already captured.</summary>
     public int AlreadyCapturedCount
@@ -2190,35 +2363,34 @@ internal sealed class LodSweepOrder
 
     /// <summary>
     /// What is left of <paramref name="from"/> after <paramref name="start"/>, without the
-    /// already-visited columns, nearest a target first. Distance is to the nearest target, so
-    /// with several players online each is served from their own surroundings outwards.
+    /// already-visited columns, with every section's columns adjacent. Each section's closest
+    /// remaining column to any target sets its priority.
     /// </summary>
     internal static long[] SortRemaining(long[] from, int start, HashSet<long>? alreadyVisited,
         (int Cx, int Cz)[] targets)
     {
-        var keys = new List<long>(Math.Max(0, from.Length - start));
+        var remaining = new List<(long Section, long Column)>(Math.Max(0, from.Length - start));
+        var sectionDistances = new Dictionary<long, long>();
         for (int i = start; i < from.Length; i++)
         {
-            if (alreadyVisited == null || !alreadyVisited.Contains(from[i])) keys.Add(from[i]);
-        }
-
-        long[] sorted = keys.ToArray();
-        if (targets.Length == 0) return sorted;
-
-        var distance = new long[sorted.Length];
-        for (int i = 0; i < sorted.Length; i++)
-        {
-            long cx = LodColumnMap.KeyCx(sorted[i]), cz = LodColumnMap.KeyCz(sorted[i]);
-            long nearest = long.MaxValue;
+            long column = from[i];
+            if (alreadyVisited?.Contains(column) == true) continue;
+            int cx = LodColumnMap.KeyCx(column), cz = LodColumnMap.KeyCz(column);
+            long section = LodWorldGenSections.KeyForChunk(cx, cz);
+            remaining.Add((section, column));
+            long nearest = sectionDistances.GetValueOrDefault(section, long.MaxValue);
             foreach ((int tx, int tz) in targets)
             {
-                long dx = cx - tx, dz = cz - tz;
+                long dx = (long)cx - tx, dz = (long)cz - tz;
                 nearest = Math.Min(nearest, dx * dx + dz * dz);
             }
-            distance[i] = nearest;
+            sectionDistances[section] = nearest;
         }
-        Array.Sort(distance, sorted);
-        return sorted;
+        return remaining.OrderBy(entry => sectionDistances[entry.Section])
+            .ThenBy(entry => entry.Section)
+            .ThenBy(entry => entry.Column)
+            .Select(entry => entry.Column)
+            .ToArray();
     }
 }
 

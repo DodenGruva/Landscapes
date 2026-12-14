@@ -498,7 +498,7 @@ public class CaptureResult
     public double ObservedDay = double.NaN;
     public int JumpGeneration;
     public bool AllowFreshSnow = true;
-    public required ulong[]?[] RunsByColumn; // GridSize² entries, only this chunk column's 16×16 filled
+    public required ulong[]?[] RunsByColumn; // GridSize² entries, only this chunk's quadrant filled
     public long EstimatedBytes;
     public long ReadyAtMilliseconds;
 
@@ -1112,12 +1112,8 @@ public class LodWorker : IDisposable
         const int step = LodSection.ColumnStepBlocks;
         const int colsPerChunk = ChunkSize / step;
 
-        int baseX = job.Cx * ChunkSize;
-        int baseZ = job.Cz * ChunkSize;
-        int sectionX = baseX / LodSection.SectionBlocks;
-        int sectionZ = baseZ / LodSection.SectionBlocks;
-        int colOffsetX = (baseX % LodSection.SectionBlocks) / step;
-        int colOffsetZ = (baseZ % LodSection.SectionBlocks) / step;
+        int colOffsetX = Net.LodWorldGenSections.ChunkColumnOffset(job.Cx);
+        int colOffsetZ = Net.LodWorldGenSections.ChunkColumnOffset(job.Cz);
 
         // Rented (0.4.131): the owning thread hands it back once the capture is applied.
         ulong[]?[] batch = LodMeshArrays.RentColumnBatch();
@@ -1316,7 +1312,7 @@ public class LodWorker : IDisposable
         {
             Epoch = job.Epoch,
             CaptureSequence = job.CaptureSequence,
-            SectionKey = LodWorld.SectionKey(0, sectionX, sectionZ),
+            SectionKey = Net.LodWorldGenSections.KeyForChunk(job.Cx, job.Cz),
             Cx = job.Cx,
             Cz = job.Cz,
             SnowStateObserved = job.SnowStateObserved,

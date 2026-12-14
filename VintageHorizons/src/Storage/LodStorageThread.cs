@@ -10,8 +10,13 @@ public readonly record struct LodLoadResult(
     long Key, LodSection? Section, long EstimatedBytes, long ReadyAtMilliseconds);
 
 /// <summary>An exact background-save acknowledgement awaiting owning-thread publication.</summary>
+/// <param name="Claims">
+/// The direct-import claims the snapshot carried (<see cref="LodSaveSnapshot.ColumnClaims"/>);
+/// durable exactly when <paramref name="Succeeded"/>, because they share the row's transaction.
+/// </param>
 public readonly record struct LodSaveCompletion(
-    long Key, long Revision, bool Succeeded, string? Error);
+    long Key, long Revision, bool Succeeded, string? Error, LodColumnClaim[]? Claims = null,
+    LodColumnClaim[]? ClaimDeletions = null);
 
 /// <summary>Which bounded producer submitted a foreign blob for structural decode.</summary>
 public enum LodForeignSource
@@ -260,6 +265,41 @@ public class LodStorageThread : IDisposable
     {
         get { lock (saveGate) return pendingSaves.Count; }
     }
+
+    // Claim rows written outside a section snapshot, strictly in order (LodColumnClaimWrite).
+    readonly ConcurrentQueue<LodColumnClaimWrite> claimWrites = new();
+    readonly ConcurrentQueue<LodClaimWriteCompletion> claimCompletions = new();
+
+    /// <summary>Queue claim rows to record or drop; confirmed ones are acknowledged once durable.</summary>
+    public void EnqueueClaimWrite(LodColumnClaimWrite write)
+    {
+        claimWrites.Enqueue(write);
+        signal.Set();
+    }
+
+    public bool TryTakeClaimCompletion(out LodClaimWriteCompletion completion) =>
+        claimCompletions.TryDequeue(out completion);
+
+    public int PendingClaimWrites => claimWrites.Count;
+
+    void WriteClaims()
+    {
+        var batch = new List<LodColumnClaimWrite>();
+        while (claimWrites.TryDequeue(out LodColumnClaimWrite? write)) batch.Add(write);
+        if (batch.Count == 0) return;
+        bool succeeded = store.SaveColumnClaims(batch);
+        foreach (LodColumnClaimWrite write in batch)
+        {
+            if (write.Confirm) claimCompletions.Enqueue(new LodClaimWriteCompletion(write.Claims, succeeded));
+        }
+    }
+
+    /// <summary>
+    /// Frozen snapshot bytes queued or being written. A replaced pending snapshot gives its bytes
+    /// back, so this is what the queue actually holds; the server's import backpressure reads it.
+    /// </summary>
+    public long PendingSaveSnapshotBytes => Math.Max(0, Interlocked.Read(ref pendingSnapshotBytes));
+    long pendingSnapshotBytes;
     public int SaveErrors;
     public string? FirstSaveError;
     public long SectionsWritten;
@@ -308,13 +348,18 @@ public class LodStorageThread : IDisposable
             long key = snapshot.Key;
             if (pendingSaves.TryGetValue(key, out LodSaveSnapshot? pending))
             {
-                if (snapshot.Revision > pending.Revision) pendingSaves[key] = snapshot;
+                if (snapshot.Revision > pending.Revision)
+                {
+                    pendingSaves[key] = snapshot;
+                    Interlocked.Add(ref pendingSnapshotBytes, snapshot.EstimatedBytes - pending.EstimatedBytes);
+                }
             }
             else
             {
                 pendingSaves[key] = snapshot;
                 saveOrder.Enqueue(key);
                 Interlocked.Increment(ref saveOutstanding);
+                Interlocked.Add(ref pendingSnapshotBytes, snapshot.EstimatedBytes);
             }
         }
         if (autoCommitSaves) signal.Set();
@@ -390,6 +435,12 @@ public class LodStorageThread : IDisposable
                 WriteAssistSync();
             }
 
+            if (!claimWrites.IsEmpty)
+            {
+                didWork = true;
+                WriteClaims();
+            }
+
             if (ShouldCommit() && TryTakePendingSaveBatch(out List<LodSaveSnapshot> batch))
             {
                 didWork = true;
@@ -409,6 +460,7 @@ public class LodStorageThread : IDisposable
         WriteSeenDays();
         WriteSiblingMerges();
         if (TryTakePendingSaveBatch(out List<LodSaveSnapshot> finalBatch)) WriteBatch(finalBatch);
+        WriteClaims();
         // After the final section batch: a settle is only ever queued once its section is
         // durable, and a span write depends on nothing here.
         WriteAssistSync();
@@ -534,10 +586,14 @@ public class LodStorageThread : IDisposable
         finally
         {
             saveCompletions.Enqueue(new LodSaveCompletion(
-                snap.Key, snap.Revision, succeeded, error));
+                snap.Key, snap.Revision, succeeded, error, snap.ColumnClaims, snap.ColumnClaimDeletions));
             Interlocked.Decrement(ref saveOutstanding);
+            Interlocked.Add(ref pendingSnapshotBytes, -snap.EstimatedBytes);
         }
     }
+
+    /// <summary>Checks only: runs after the writer takes ownership of a frozen batch.</summary>
+    internal Action<IReadOnlyList<LodSaveSnapshot>>? BeforeSaveBatchForChecks;
 
     void WriteBatch(List<LodSaveSnapshot> batch)
     {
@@ -552,6 +608,7 @@ public class LodStorageThread : IDisposable
         string? batchError = null;
         try
         {
+            BeforeSaveBatchForChecks?.Invoke(batch);
             rowErrors = store.SaveBatch(batch);
             batchCommitted = true;
 
@@ -582,7 +639,9 @@ public class LodStorageThread : IDisposable
                 bool itemSucceeded = batchCommitted && rowErrors != null && rowErrors[i] == null;
                 string? itemError = itemSucceeded ? null : (batchError ?? rowErrors?[i] ?? "save failed");
                 saveCompletions.Enqueue(new LodSaveCompletion(
-                    batch[i].Key, batch[i].Revision, itemSucceeded, itemError));
+                    batch[i].Key, batch[i].Revision, itemSucceeded, itemError,
+                    batch[i].ColumnClaims, batch[i].ColumnClaimDeletions));
+                Interlocked.Add(ref pendingSnapshotBytes, -batch[i].EstimatedBytes);
             }
             Interlocked.Add(ref saveOutstanding, -batch.Count);
         }

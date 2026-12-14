@@ -744,6 +744,7 @@ public class LodStore : SQLiteDBConnection
                 return errors;
             }
             using SqliteTransaction transaction = sqliteConn.BeginTransaction();
+            SqliteCommand? deleteClaims = null;
             upsertCmd.Transaction = transaction;
             if (sectionVersionCmd != null) sectionVersionCmd.Transaction = transaction;
             try
@@ -757,6 +758,15 @@ public class LodStore : SQLiteDBConnection
                     LodSaveSnapshot snapshot = snapshots[i];
                     ExecuteUpsert(snapshot.Level, snapshot.SX, snapshot.SZ, blobs[i],
                         snapshot.ApplyToParent, version);
+                    // A direct import's claims ride the row they describe: both commit here, or
+                    // neither does (plan phase 3). A skipped or failed row never reaches this.
+                    if (snapshot.Level == 0)
+                    {
+                        if (snapshot.ColumnClaimDeletions is { Length: > 0 } deletions)
+                            DeleteClaims(deleteClaims ??= ClaimDeleteCommand(transaction), deletions);
+                        if (snapshot.ColumnClaims is { Length: > 0 } claims)
+                            UpsertClaims(transaction, claims);
+                    }
                 }
                 if (versionSections) RecordSectionVersion(version);
                 transaction.Commit();
@@ -764,12 +774,87 @@ public class LodStore : SQLiteDBConnection
             }
             finally
             {
+                deleteClaims?.Dispose();
                 upsertCmd.Transaction = null;
                 if (sectionVersionCmd != null) sectionVersionCmd.Transaction = null;
             }
         }
 
         return errors;
+    }
+
+    SqliteCommand ClaimDeleteCommand(SqliteTransaction transaction)
+    {
+        var cmd = sqliteConn.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = "DELETE FROM ColumnFingerprint WHERE CX=@cx AND CZ=@cz";
+        cmd.Parameters.Add("@cx", SqliteType.Integer);
+        cmd.Parameters.Add("@cz", SqliteType.Integer);
+        return cmd;
+    }
+
+    static void DeleteClaims(SqliteCommand cmd, IReadOnlyList<LodColumnClaim> claims)
+    {
+        SqliteParameter cx = cmd.Parameters["@cx"];
+        SqliteParameter cz = cmd.Parameters["@cz"];
+        foreach (LodColumnClaim claim in claims)
+        {
+            cx.Value = claim.Cx;
+            cz.Value = claim.Cz;
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    /// <summary>Claim rows inside an open transaction. Transaction lock held by the caller.</summary>
+    void UpsertClaims(SqliteTransaction transaction, IReadOnlyList<LodColumnClaim> claims)
+    {
+        using var cmd = sqliteConn.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = "INSERT OR REPLACE INTO ColumnFingerprint (CX, CZ, Fingerprint, Rows, ModifiedMs) "
+            + "VALUES (@cx, @cz, @fp, 0, @ms)";
+        SqliteParameter cx = cmd.Parameters.Add("@cx", SqliteType.Integer);
+        SqliteParameter cz = cmd.Parameters.Add("@cz", SqliteType.Integer);
+        SqliteParameter fp = cmd.Parameters.Add("@fp", SqliteType.Integer);
+        cmd.Parameters.AddWithValue("@ms", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        foreach (LodColumnClaim claim in claims)
+        {
+            cx.Value = claim.Cx;
+            cz.Value = claim.Cz;
+            fp.Value = unchecked((long)claim.Fingerprint);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    /// <summary>
+    /// Claim rows recorded or dropped outside a section snapshot, in order and in one
+    /// transaction, on the storage thread: the sweep's settled claims and invalidations for
+    /// which no newer row is pending. False when nothing committed.
+    /// </summary>
+    public bool SaveColumnClaims(IReadOnlyList<LodColumnClaimWrite> writes)
+    {
+        if (writes.Count == 0) return true;
+        try
+        {
+            lock (transactionLock)
+            {
+                if (closed || sqliteConn == null || sqliteConn.State != System.Data.ConnectionState.Open)
+                    return false;
+                using SqliteTransaction transaction = sqliteConn.BeginTransaction();
+                using SqliteCommand forget = ClaimDeleteCommand(transaction);
+                foreach (LodColumnClaimWrite write in writes)
+                {
+                    if (write.Forget) DeleteClaims(forget, write.Claims);
+                    else UpsertClaims(transaction, write.Claims);
+                }
+                transaction.Commit();
+                return true;
+            }
+        }
+        catch (Exception e)
+        {
+            logger?.Warning("[Landscapes] could not store {0} column claim changes: {1}", writes.Count, e.Message);
+            return false;
+        }
     }
 
     void ExecuteUpsert(int level, int sx, int sz, byte[] data, bool applyToParent, long version)
@@ -1016,6 +1101,21 @@ public class LodStore : SQLiteDBConnection
                 mergeCmd.Parameters.AddWithValue("@sx", sx);
                 mergeCmd.Parameters.AddWithValue("@sz", sz);
                 mergeCmd.ExecuteNonQuery();
+
+                // So do the claims of its four chunk columns: a claim says this cache holds the
+                // column, and an unreadable row deleted here no longer holds it (plan phase 3).
+                if (level == 0)
+                {
+                    using var claimCmd = sqliteConn.CreateCommand();
+                    claimCmd.Transaction = transaction;
+                    claimCmd.CommandText = "DELETE FROM ColumnFingerprint WHERE CX BETWEEN @x0 AND @x1"
+                        + " AND CZ BETWEEN @z0 AND @z1";
+                    claimCmd.Parameters.AddWithValue("@x0", sx * 2);
+                    claimCmd.Parameters.AddWithValue("@x1", sx * 2 + 1);
+                    claimCmd.Parameters.AddWithValue("@z0", sz * 2);
+                    claimCmd.Parameters.AddWithValue("@z1", sz * 2 + 1);
+                    claimCmd.ExecuteNonQuery();
+                }
             }
             else
             {

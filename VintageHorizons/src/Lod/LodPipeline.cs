@@ -324,7 +324,7 @@ public class LodPipeline
 
     /// <summary>Owning-thread pipeline phases since the last telemetry report.</summary>
     public LodPhaseCost LoadInstallCost, ForeignInstallCost, CaptureScheduleCost, CaptureApplyCost,
-        MipApplyCost, MipScheduleCost, SaveSnapshotCost;
+        MipApplyCost, MipScheduleCost, SaveSnapshotCost, DirectImportApplyCost;
     public bool TrackPhaseAllocations { get; set; }
 
     /// <summary>Completed background-load publications since the last telemetry reset.</summary>
@@ -458,6 +458,7 @@ public class LodPipeline
         MipApplyCost.Reset();
         MipScheduleCost.Reset();
         SaveSnapshotCost.Reset();
+        DirectImportApplyCost.Reset();
         LoadInstallItems = 0;
         LoadInstallBytes = 0;
         ForeignInstallItems = 0;
@@ -469,8 +470,22 @@ public class LodPipeline
     /// <summary>Note a chunk column as needing (re)capture. Safe from any thread.</summary>
     public void QueueColumn(int cx, int cz) => QueueColumn(cx, cz, urgent: false);
 
-    public void QueueColumn(int cx, int cz, bool urgent) =>
+    public void QueueColumn(int cx, int cz, bool urgent)
+    {
+        // A live capture request is a live touch: no savegame import may publish this column
+        // after it (plan phase 3). Before the queue add, so no capture can run untouched.
+        if (TrackLiveOwnership) LiveOwnership.Touch(cx, cz);
         columnQueue.Add(((long)cz << 32) | (uint)cx, urgent);
+    }
+
+    /// <summary>
+    /// Columns the live game has touched this session (plan phase 3). Reset with the world epoch.
+    /// Only maintained with <see cref="TrackLiveOwnership"/>, which the server half sets.
+    /// </summary>
+    public LodLiveColumnOwnership LiveOwnership { get; } = new();
+
+    /// <summary>Record live touches in <see cref="LiveOwnership"/>; the server's direct import needs them.</summary>
+    public bool TrackLiveOwnership { get; set; }
 
     bool TryTakeColumn(out long key) => columnQueue.TryTake(out key);
 
@@ -513,15 +528,27 @@ public class LodPipeline
     /// Record that this column's savegame content is captured. Callers must already have
     /// proved durability with <see cref="IsAuthoritativeChunkDurable"/>; this only writes.
     /// </summary>
-    public void RememberColumnFingerprint(int cx, int cz, ulong fingerprint) =>
-        store?.SaveColumnFingerprint(cx, cz, fingerprint, 0);
+    public void RememberColumnFingerprint(int cx, int cz, ulong fingerprint)
+    {
+        // On the storage thread when there is one: a synchronous write here waited on the
+        // store's transaction lock on the server tick, behind whatever checkpoint was committing.
+        if (storageThread != null)
+            storageThread.EnqueueClaimWrite(new LodColumnClaimWrite(
+                new[] { new LodColumnClaim(cx, cz, fingerprint) }, Forget: false, Confirm: false));
+        else store?.SaveColumnFingerprint(cx, cz, fingerprint, 0);
+    }
 
     /// <summary>
     /// Drop a column's claim, so nothing skips it until it has been captured again. Used
     /// when the background audit finds the savegame no longer matches what was recorded.
     /// </summary>
-    public void ForgetColumnFingerprint(int cx, int cz) =>
-        store?.ForgetColumnFingerprint(cx, cz);
+    public void ForgetColumnFingerprint(int cx, int cz)
+    {
+        if (storageThread != null)
+            storageThread.EnqueueClaimWrite(new LodColumnClaimWrite(
+                new[] { new LodColumnClaim(cx, cz, 0) }, Forget: true, Confirm: false));
+        else store?.ForgetColumnFingerprint(cx, cz);
+    }
 
     /// <summary>
     /// Capture a chunk column the caller already holds, rather than one the world can
@@ -598,6 +625,8 @@ public class LodPipeline
     public void Open(string subdir, string suffix = "")
     {
         worldEpoch++;
+        LiveOwnership.Reset(worldEpoch);
+        ClearStagedClaims();
         textureSlotBackfill.Cancel();
         string worldKey = api.World.SavegameIdentifier;
         if (string.IsNullOrEmpty(worldKey)) worldKey = "seed-" + api.World.Seed;
@@ -800,6 +829,7 @@ public class LodPipeline
     {
         if (!Active) return;
 
+        InvalidateLiveOwnedClaims();
         ApplySaveCompletions();
         DrainMergeRecords();
 
@@ -821,6 +851,16 @@ public class LodPipeline
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
         ApplyCaptureResults();
         CaptureApplyCost.Add(phaseStart);
+
+        // Live results first, always: a savegame import publishes only after them (plan phase 3).
+        if (AfterCaptureApply != null)
+        {
+            phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
+            AfterCaptureApply();
+            DirectImportApplyCost.Add(phaseStart);
+        }
+        InvalidateLiveOwnedClaims();
+        QueueClaimDeletionsForCleanSections();
 
         if (TextureSlotsEnabled && !textureSlotBackfill.Complete)
         {
@@ -1116,6 +1156,22 @@ public class LodPipeline
         }
     }
 
+    /// <summary>
+    /// What a savegame import's capture job and decoder need from this world, built here on the
+    /// owning thread so the import reads exactly the tables and chisel rules live capture does.
+    /// The rule delegates are the ones <see cref="CaptureColumn"/> already calls from any thread.
+    /// </summary>
+    internal LodDirectImportCaptureTables DirectImportTables(int chunksY,
+        IReadOnlyDictionary<string, LodCaptureEntityKind> entityClasses) => new(
+        Reeds, SubmergedSlabs, WetVariants,
+        new LodSavegameDecodeContext
+        {
+            ChunksY = chunksY,
+            EntityClasses = entityClasses,
+            IsChisel = IsChiselBlock,
+            StandsInForChisel = StandsInForChisel,
+        });
+
     // This pipeline's own, for its own world: handed to the jobs that read wet slabs (LodWetSlab).
     IReadOnlyDictionary<string, int>? wetLiquids;
     IReadOnlyDictionary<string, int> WetLiquids => wetLiquids ??= LodWetSlab.LiquidIds(WetVariants);
@@ -1270,17 +1326,45 @@ public class LodPipeline
     /// <summary>Block id to palette id for the capture being applied; owning thread only.</summary>
     readonly Dictionary<int, int> capturePaletteIds = new();
 
-    void ApplyOneCaptureResult(CaptureResult result)
+    /// <summary>What remapping a capture's columns learned about snow, for the one change report.</summary>
+    struct CaptureSnowTally
     {
-        LodSection section = World.GetOrCreateSection(result.SectionKey);
+        public bool StateChanged;
+        public bool AppearanceChanged;
+        public int ObservedColumns;
+        public int CoveredColumns;
+    }
 
+    /// <summary>
+    /// Which captures write saved state beyond their runs (plan phase 3). A live capture of loaded
+    /// chunks writes block light and its observed snow; a savegame import writes the light and snow
+    /// it was saved with; a generated peek writes runs only, because it has neither. Keyed to the
+    /// source, not to <see cref="CaptureResult.SnowStateObserved"/>, which only a live sighting sets.
+    /// </summary>
+    internal static bool WritesSavedState(CaptureResult result) => result.Source switch
+    {
+        EnumCaptureSource.Live => result.SnowStateObserved,
+        EnumCaptureSource.DirectSavegameImport => true,
+        _ => false,
+    };
+
+    /// <summary>
+    /// Whether a capture is a sighting: loaded chunks read right now. Only a sighting may advance
+    /// live clocks - the sweep's snow observation, seen days (LodSeenDays) - or complete a live
+    /// obligation such as a world-generation lease.
+    /// </summary>
+    internal static bool IsSighting(CaptureResult result) =>
+        result.Source == EnumCaptureSource.Live && result.SnowStateObserved;
+
+    /// <summary>
+    /// Raw block ids to this section's palette ids, column by column, writing the kept runs back
+    /// into <paramref name="batch"/> and, when <paramref name="writesSnow"/>, each column's snow.
+    /// </summary>
+    void RemapCaptureColumns(LodSection section, CaptureResult result, ulong[]?[] batch,
+        bool writesSnow, ref CaptureSnowTally snow)
+    {
         Dictionary<int, int> pidByBlockId = capturePaletteIds;
         pidByBlockId.Clear();
-        ulong[]?[] batch = result.RunsByColumn;
-        bool snowStateChanged = false;
-        bool snowAppearanceChanged = false;
-        int snowObservedColumns = 0;
-        int snowCoveredColumns = 0;
 
         for (int col = 0; col < batch.Length; col++)
         {
@@ -1299,7 +1383,8 @@ public class LodPipeline
                 int pid;
                 if (variant != null)
                 {
-                    // Few and far between, so the palette's own search answers these.
+                    // Few and far between, so the palette's own search answers these. Only a live
+                    // sighting sets SnowStateObserved: a peek and a savegame import never do.
                     pid = RegisterVariantEntry(section, result.SectionKey, blockId, variant, col, runs[i]);
                     if (result.SnowStateObserved) observedLooks.Add((blockId, variant));
                 }
@@ -1353,25 +1438,35 @@ public class LodPipeline
 
             // An authoritative recapture upgrades generated/legacy data and can clear
             // snow that melted. A later generated peek can never erase that stronger
-            // provenance or its paired coverage answer.
-            if (result.SnowStateObserved)
+            // provenance or its paired coverage answer. A savegame import's snow is as saved.
+            if (writesSnow)
             {
-                snowObservedColumns++;
-                if (snowCovered) snowCoveredColumns++;
+                snow.ObservedColumns++;
+                if (snowCovered) snow.CoveredColumns++;
                 bool wasEffectivelyCovered = section.IsSnowStateObserved(col)
                     && section.IsSnowCovered(col);
                 bool coveredChanged = section.SetSnowCovered(col, snowCovered);
                 bool observedChanged = section.SetSnowStateObserved(col, observed: true);
-                snowStateChanged |= coveredChanged || observedChanged;
+                snow.StateChanged |= coveredChanged || observedChanged;
                 bool isEffectivelyCovered = section.IsSnowStateObserved(col)
                     && section.IsSnowCovered(col);
                 // Packed top caps encode per-face ObservedCapBit (bit 14), so upgrading an
                 // unobserved bare column to observed bare also changes the packed mesh words.
-                snowAppearanceChanged |= wasEffectivelyCovered != isEffectivelyCovered || observedChanged;
+                snow.AppearanceChanged |= wasEffectivelyCovered != isEffectivelyCovered || observedChanged;
             }
 
             if (kept != runs.Length) batch[col] = runs[..kept];
         }
+    }
+
+    void ApplyOneCaptureResult(CaptureResult result)
+    {
+        LodSection section = World.GetOrCreateSection(result.SectionKey);
+        ulong[]?[] batch = result.RunsByColumn;
+        bool writesSavedState = WritesSavedState(result);
+        bool sighting = IsSighting(result);
+        var snow = new CaptureSnowTally();
+        RemapCaptureColumns(section, result, batch, writesSavedState, ref snow);
 
         ColumnsCaptured++;
         ChiselStandIns += result.ChiselStandIns;
@@ -1388,33 +1483,33 @@ public class LodPipeline
         // The columns this capture read, taken before ReplaceColumns empties the slot of every
         // column it finds unchanged: a column read again exactly as cached was still seen. Read
         // after it, a tree already cached was never seen at all (owner's report, 2026-12-05).
-        if (result.SnowStateObserved && CaptureObserved != null)
+        if (sighting && CaptureObserved != null)
             for (int col = 0; col < observedColumns.Length; col++) observedColumns[col] = batch[col] != null;
-        bool lightChanged = result.SnowStateObserved && section.SetLight(batch, result.BlockLight);
+        bool lightChanged = writesSavedState && section.SetLight(batch, result.BlockLight);
         int touchedEdges = section.ReplaceColumns(batch, out bool contentChanged);
         contentChanged |= lightChanged;
         if (contentChanged)
         {
             World.MarkChanged(result.SectionKey, touchedEdges);
-            if (snowStateChanged) World.NoteSnowStateObservationChanged();
+            if (snow.StateChanged) World.NoteSnowStateObservationChanged();
 
             // A capture forced into a key only a source offered leaves a partial copy in front
             // of the source's complete one; this asks for the source's other columns.
             Remote.NoteLocalContent(result.SectionKey);
         }
-        else if (snowStateChanged)
+        else if (snow.StateChanged)
         {
             // Both effective coverage changes and unobserved-to-observed upgrades flip bits baked
             // into packed top caps (band 3 / ObservedCapBit), so rebuild only this section's mesh;
             // snow adds no geometry and neighbours are unaffected.
             World.MarkSnowStateObservationChanged(
-                result.SectionKey, snowAppearanceChanged);
+                result.SectionKey, snow.AppearanceChanged);
         }
 
-        if (result.SnowStateObserved)
+        if (sighting)
         {
             SnowStateCaptured?.Invoke(result.Cx, result.Cz,
-                snowObservedColumns, snowCoveredColumns);
+                snow.ObservedColumns, snow.CoveredColumns);
             LastObservedJumpGeneration = result.JumpGeneration;
             LastObservedAllowFreshSnow = result.AllowFreshSnow;
             try { CaptureObserved?.Invoke(result.SectionKey, result.Cx, result.Cz, result.ObservedDay, observedLooks, observedColumns); }
@@ -1422,17 +1517,298 @@ public class LodPipeline
         }
         observedLooks.Clear();
 
-        // Owning-thread completion for jobs that keep real engine columns resident
-        // until capture has actually consumed them. This is intentionally after every
-        // result, including an idempotent one: unchanged content is still a completed
-        // capture obligation and its force-loaded lease must be released.
-        ColumnCaptured?.Invoke(result.Cx, result.Cz);
-        ColumnCapturedSequence?.Invoke(result.Cx, result.Cz, result.CaptureSequence);
+        if (result.Source == EnumCaptureSource.Live)
+        {
+            // The live capture is newer than anything a savegame import read: a claim the import
+            // staged for this column no longer describes what the cache holds (plan phase 3).
+            InvalidateStagedClaim(result.Cx, result.Cz);
+
+            // Owning-thread completion for jobs that keep real engine columns resident
+            // until capture has actually consumed them. This is intentionally after every
+            // result, including an idempotent one: unchanged content is still a completed
+            // capture obligation and its force-loaded lease must be released. A peek or an
+            // import loaded nothing, so neither completes one.
+            ColumnCaptured?.Invoke(result.Cx, result.Cz);
+            ColumnCapturedSequence?.Invoke(result.Cx, result.Cz, result.CaptureSequence);
+        }
 
         // ReplaceColumns copied every column it kept, and each result is applied exactly once
         // (the deferral queue removes what it applies), so the batch goes back to the pool.
         LodMeshArrays.ReturnColumnBatch(batch);
         result.RunsByColumn = Array.Empty<ulong[]?>();
+    }
+
+    // ---- Direct savegame import: batched level-0 publication and atomic claims ----
+
+    /// <summary>
+    /// Direct-import claims waiting for their level-0 row to commit, by section key. Every
+    /// snapshot of the key carries all of them (<see cref="LodSaveSnapshot.ColumnClaims"/>) until
+    /// a successful save acknowledges them, so a coalesced write can never drop one.
+    /// </summary>
+    readonly Dictionary<long, List<LodColumnClaim>> stagedClaims = new();
+    readonly Dictionary<long, HashSet<LodColumnClaim>> pendingClaimDeletions = new();
+    readonly HashSet<long> queuedClaimDeletions = new();
+
+    /// <summary>Claims staged and not yet durable.</summary>
+    public int StagedClaimCount { get; private set; }
+
+    void ClearStagedClaims()
+    {
+        stagedClaims.Clear();
+        pendingClaimDeletions.Clear();
+        queuedClaimDeletions.Clear();
+        StagedClaimCount = 0;
+    }
+
+    /// <summary>Whether a level-0 section still has claims waiting for its row to commit.</summary>
+    public bool HasStagedClaims(long key) => stagedClaims.ContainsKey(key);
+
+    /// <summary>
+    /// Owning-thread notification that direct-import claims are durable, together with the row
+    /// they describe. Never raised for a claim the live game invalidated first.
+    /// </summary>
+    public Action<IReadOnlyList<LodColumnClaim>>? DirectClaimsCommitted;
+
+    /// <summary>A staged claim was dropped because the live game touched its column first.</summary>
+    public Action<int, int>? DirectClaimInvalidated;
+
+    /// <summary>Called after live capture results are applied each tick; the direct import publishes here.</summary>
+    public Action? AfterCaptureApply;
+
+    public long DirectColumnsApplied { get; private set; }
+    public long DirectGroupsApplied { get; private set; }
+    public long DirectClaimsConfirmed { get; private set; }
+    public long DirectClaimsInvalidated { get; private set; }
+
+    /// <summary>Live capture results still waiting to be applied; the direct import yields to them.</summary>
+    public int LiveCaptureResultsWaiting => Worker.PendingCaptureResults;
+
+    /// <summary>Estimated bytes of every resident section.</summary>
+    public long ResidentSectionBytes => World.ResidentSectionBytes;
+
+    /// <summary>Frozen snapshot bytes queued or being written on the storage thread.</summary>
+    public long PendingSaveSnapshotBytes => storageThread?.PendingSaveSnapshotBytes ?? 0;
+
+    /// <summary>
+    /// Publish up to four savegame-import captures of one level-0 section in one pass: one
+    /// palette remap per capture, one <see cref="LodSection.SetLight"/>, one
+    /// <see cref="LodSection.ReplaceColumns"/>, one change report and one claim staging, instead
+    /// of four full-array rebuilds, four rows and four mip obligations (plan phase 3).
+    ///
+    /// The caller has already proved, on this thread and just now, that the section is resident
+    /// (or has nothing to load) and that every result's column is still dormant. Each result's
+    /// pooled batch is returned here, exactly once. Returns whether the section changed.
+    /// </summary>
+    internal bool ApplyDirectImportGroup(long sectionKey, IReadOnlyList<CaptureResult> results,
+        IReadOnlyList<LodColumnClaim> claims)
+    {
+        ulong[]?[]? combined = null;
+        ushort[]? light = null;
+        var snow = new CaptureSnowTally();
+        bool mayHaveMutated = false;
+        try
+        {
+            LodSection section = World.GetOrCreateSection(sectionKey);
+            combined = LodMeshArrays.RentColumnBatch();
+            foreach (CaptureResult result in results)
+            {
+                if (result.SectionKey != sectionKey)
+                    throw new ArgumentException("a grouped import result belongs to another section", nameof(results));
+                // Never a sighting, whatever a caller set: a saved column's snow and light are
+                // written below, its looks and clocks are not.
+                result.SnowStateObserved = false;
+                ulong[]?[] batch = result.RunsByColumn;
+                mayHaveMutated = true;
+                RemapCaptureColumns(section, result, batch, writesSnow: true, ref snow);
+                for (int col = 0; col < LodSection.GridSize * LodSection.GridSize && col < batch.Length; col++)
+                {
+                    if (batch[col] is not { } runs) continue;
+                    combined[col] = runs;
+                    if (result.BlockLight is { } saved && saved[col] != 0)
+                        (light ??= new ushort[LodSection.GridSize * LodSection.GridSize])[col] = saved[col];
+                }
+                ColumnsCaptured++;
+                ChiselStandIns += result.ChiselStandIns;
+                ChiselsWithoutMaterial += result.ChiselsWithoutMaterial;
+            }
+            mayHaveMutated = true;
+            bool lightChanged = section.SetLight(combined, light);
+            int edges = section.ReplaceColumns(combined, out bool contentChanged);
+            contentChanged |= lightChanged;
+            if (contentChanged)
+            {
+                World.MarkChanged(sectionKey, edges);
+                if (snow.StateChanged) World.NoteSnowStateObservationChanged();
+                Remote.NoteLocalContent(sectionKey);
+            }
+            else if (snow.StateChanged)
+            {
+                World.MarkSnowStateObservationChanged(sectionKey, snow.AppearanceChanged);
+            }
+
+            DirectColumnsApplied += results.Count;
+            DirectGroupsApplied++;
+            bool changed = contentChanged || snow.StateChanged;
+            StageClaims(sectionKey, claims, changed);
+            return changed;
+        }
+        catch
+        {
+            if (mayHaveMutated) World.MarkSaveDirty(sectionKey);
+            throw;
+        }
+        finally
+        {
+            observedLooks.Clear();
+            foreach (CaptureResult result in results)
+            {
+                if (result.RunsByColumn.Length == 0) continue;
+                LodMeshArrays.ReturnColumnBatch(result.RunsByColumn);
+                result.RunsByColumn = Array.Empty<ulong[]?>();
+            }
+            if (combined != null) LodMeshArrays.ReturnColumnBatch(combined);
+        }
+    }
+
+    /// <summary>
+    /// Hold claims for the section's next committed row. An unchanged section gets a new
+    /// persistence revision too, so every direct claim rides a row transaction.
+    /// </summary>
+    void StageClaims(long key, IReadOnlyList<LodColumnClaim> claims, bool changed)
+    {
+        if (claims.Count == 0) return;
+        if (!stagedClaims.TryGetValue(key, out List<LodColumnClaim>? list))
+            stagedClaims[key] = list = new List<LodColumnClaim>(4);
+        foreach (LodColumnClaim claim in claims)
+        {
+            StagedClaimCount -= list.RemoveAll(c => c.Cx == claim.Cx && c.Cz == claim.Cz);
+            list.Add(claim);
+            StagedClaimCount++;
+        }
+        if (!changed) World.MarkSaveDirty(key);
+    }
+
+    /// <summary>
+    /// Drop a staged claim for a live column. A frozen snapshot can still write the claim.
+    /// Carry its deletion on the next dirty row, or issue an ordered forget after that save.
+    /// </summary>
+    internal bool InvalidateStagedClaim(int cx, int cz)
+    {
+        long key = LodWorldGenSections.KeyForChunk(cx, cz);
+        if (!stagedClaims.TryGetValue(key, out List<LodColumnClaim>? list)) return false;
+        int removed = list.RemoveAll(c => c.Cx == cx && c.Cz == cz);
+        if (list.Count == 0) stagedClaims.Remove(key);
+        if (removed == 0) return false;
+        StagedClaimCount -= removed;
+        if (storageThread != null)
+        {
+            if (!pendingClaimDeletions.TryGetValue(key, out HashSet<LodColumnClaim>? deletions))
+                pendingClaimDeletions[key] = deletions = new();
+            deletions.Add(new LodColumnClaim(cx, cz, 0));
+            if (World.SaveDirty.Contains(key)) RequestPersistenceCheckpoint();
+        }
+        DirectClaimsInvalidated += removed;
+        DirectClaimInvalidated?.Invoke(cx, cz);
+        return true;
+    }
+
+    /// <summary>Drop every staged claim of <paramref name="key"/> (or of all keys) whose column is live-owned now.</summary>
+    void InvalidateLiveOwnedClaims(long? key = null)
+    {
+        if (!TrackLiveOwnership || stagedClaims.Count == 0) return;
+        List<(int, int)>? dropped = null;
+        foreach ((long sectionKey, List<LodColumnClaim> list) in stagedClaims)
+        {
+            if (key != null && sectionKey != key.Value) continue;
+            foreach (LodColumnClaim claim in list)
+            {
+                if (LiveOwnership.IsLiveOwned(claim.Cx, claim.Cz)) (dropped ??= new()).Add((claim.Cx, claim.Cz));
+            }
+        }
+        if (dropped == null) return;
+        foreach ((int cx, int cz) in dropped) InvalidateStagedClaim(cx, cz);
+    }
+
+    /// <summary>The claims a snapshot of this key must carry, after dropping live-owned ones.</summary>
+    internal LodColumnClaim[]? ClaimsForSnapshot(long key)
+    {
+        if (LodWorld.KeyLevel(key) != 0 || !stagedClaims.ContainsKey(key)) return null;
+        InvalidateLiveOwnedClaims(key);
+        return stagedClaims.TryGetValue(key, out List<LodColumnClaim>? list) && list.Count > 0
+            ? list.ToArray()
+            : null;
+    }
+
+    /// <summary>Claims are durable: hand the ones still staged to the import, and stop staging them.</summary>
+    void ConfirmClaims(LodColumnClaim[] claims)
+    {
+        List<LodColumnClaim>? confirmed = null;
+        foreach (LodColumnClaim claim in claims)
+        {
+            if (TrackLiveOwnership && LiveOwnership.IsLiveOwned(claim.Cx, claim.Cz))
+            {
+                InvalidateStagedClaim(claim.Cx, claim.Cz);
+                continue;
+            }
+            long key = claim.SectionKey;
+            if (!stagedClaims.TryGetValue(key, out List<LodColumnClaim>? list) || !list.Remove(claim)) continue;
+            StagedClaimCount--;
+            if (list.Count == 0) stagedClaims.Remove(key);
+            (confirmed ??= new List<LodColumnClaim>()).Add(claim);
+        }
+        if (confirmed == null) return;
+        DirectClaimsConfirmed += confirmed.Count;
+        DirectClaimsCommitted?.Invoke(confirmed);
+    }
+
+    void AttachClaimChanges(LodSaveSnapshot snapshot)
+    {
+        long key = snapshot.Key;
+        snapshot.ColumnClaims = ClaimsForSnapshot(key);
+        if (!queuedClaimDeletions.Contains(key) && pendingClaimDeletions.TryGetValue(key, out var deletions))
+            snapshot.ColumnClaimDeletions = deletions.ToArray();
+    }
+
+    void QueueClaimDeletionsForCleanSections()
+    {
+        if (storageThread == null) return;
+        foreach ((long key, HashSet<LodColumnClaim> deletions) in pendingClaimDeletions)
+        {
+            // The storage thread can prefer claim-only work over saves. Wait until the older
+            // row has acknowledged before using that queue, and let newer dirty rows delete
+            // the claim in their own transaction.
+            if (World.QueuedSaveRevision(key) != 0 || World.SaveDirty.Contains(key)
+                || !queuedClaimDeletions.Add(key)) continue;
+            storageThread.EnqueueClaimWrite(new LodColumnClaimWrite(deletions.ToArray(), Forget: true, Confirm: true));
+        }
+    }
+
+    void CompleteClaimDeletions(long key, LodColumnClaim[] deletions)
+    {
+        if (!pendingClaimDeletions.TryGetValue(key, out var pending)) return;
+        pending.ExceptWith(deletions);
+        if (pending.Count == 0) pendingClaimDeletions.Remove(key);
+    }
+
+    /// <summary>
+    /// Drop clean resident sections over the server's byte budget (<see cref="LodWorld.EvictCleanSectionsToBudget"/>).
+    /// A section is kept while it is not yet durable on disk, holds staged claims, has a capture
+    /// waiting for it, or <paramref name="alsoKeep"/> says a caller still needs it.
+    /// </summary>
+    public int EvictCleanToBudget(long maxResidentBytes, int maxChecks, System.Func<long, bool>? alsoKeep = null)
+    {
+        if (World.ResidentSectionBytes <= maxResidentBytes || World.LoadFromStore == null) return 0;
+        HashSet<long>? deferredKeys = null;
+        if (deferredCaptures.Count > 0)
+        {
+            deferredKeys = new HashSet<long>();
+            foreach (CaptureResult deferred in deferredCaptures) deferredKeys.Add(deferred.SectionKey);
+        }
+        return World.EvictCleanSectionsToBudget(maxResidentBytes, maxChecks, key =>
+            Remote.IsHeldLocally(key)
+            && !stagedClaims.ContainsKey(key)
+            && deferredKeys?.Contains(key) != true
+            && alsoKeep?.Invoke(key) != true);
     }
 
     /// <summary>
@@ -1550,6 +1926,14 @@ public class LodPipeline
     {
         if (storageThread == null) return;
 
+        while (storageThread.TryTakeClaimCompletion(out LodClaimWriteCompletion claimWrite))
+        {
+            // Only ordered forgets request acknowledgements. Failed deletions stay pending.
+            long key = claimWrite.Claims[0].SectionKey;
+            queuedClaimDeletions.Remove(key);
+            if (claimWrite.Succeeded) CompleteClaimDeletions(key, claimWrite.Claims);
+        }
+
         while (storageThread.TryTakeSaveCompletion(out LodSaveCompletion completion))
         {
             bool newestBecameDurable = World.CompleteSave(
@@ -1557,6 +1941,12 @@ public class LodPipeline
 
             if (completion.Succeeded)
             {
+                if (completion.ClaimDeletions is { } deletions)
+                    CompleteClaimDeletions(completion.Key, deletions);
+                if (completion.Claims is { } claims) ConfirmClaims(claims);
+                if (World.SaveDirty.Contains(completion.Key) && pendingClaimDeletions.ContainsKey(completion.Key))
+                    RequestPersistenceCheckpoint();
+
                 // A durable row is now a valid local fallback even when a still-newer
                 // revision remains dirty.
                 Remote.MarkPersisted(completion.Key, completion.Revision);
@@ -1616,12 +2006,14 @@ public class LodPipeline
                 && retry.Revision == revision && Environment.TickCount64 < retry.NotBeforeMs)
                 continue;
             if (!World.Sections.TryGetValue(key, out LodSection? section)) continue;
+            if (World.QueuedSaveRevision(key) != 0) continue;
             if (!World.TryQueueSave(key, out revision)) continue;
 
             // Freeze on this thread (the section keeps mutating), compress and
             // write on the storage thread.
             var snap = LodSaveSnapshot.Of(LodWorld.KeyLevel(key), LodWorld.KeySx(key), LodWorld.KeySz(key),
                 revision, section, api.World, World.MipDirty.Contains(key));
+            AttachClaimChanges(snap);
             if (!storageThread.Enqueue(snap))
             {
                 World.CancelQueuedSave(key, revision);
@@ -1691,6 +2083,7 @@ public class LodPipeline
             var snapshot = LodSaveSnapshot.Of(
                 LodWorld.KeyLevel(key), LodWorld.KeySx(key), LodWorld.KeySz(key),
                 revision, section, api.World, World.MipDirty.Contains(key));
+            AttachClaimChanges(snapshot);
             if (!storageThread.Enqueue(snapshot))
             {
                 World.CancelQueuedSave(key, revision);
@@ -1755,9 +2148,12 @@ public class LodPipeline
 
         while (clock.ElapsedMilliseconds < timeoutMs)
         {
+            InvalidateLiveOwnedClaims();
             ApplySaveCompletions();
+            QueueClaimDeletionsForCleanSections();
             SaveSomeDirtySections(int.MaxValue);
-            if (World.SaveDirty.Count == 0 && storageThread.Backlog == 0) return true;
+            if (World.SaveDirty.Count == 0 && storageThread.Backlog == 0 && pendingClaimDeletions.Count == 0)
+                return true;
 
             int remaining = timeoutMs - (int)clock.ElapsedMilliseconds;
             if (remaining <= 0) break;
@@ -1766,7 +2162,7 @@ public class LodPipeline
         }
 
         ApplySaveCompletions();
-        return World.SaveDirty.Count == 0 && storageThread.Backlog == 0;
+        return World.SaveDirty.Count == 0 && storageThread.Backlog == 0 && pendingClaimDeletions.Count == 0;
     }
 
     string DescribeUnresolvedSaves() => string.Join(", ", World.SaveDirty
@@ -1797,9 +2193,10 @@ public class LodPipeline
                 DrainMergeRecords();
                 storageThread.Dispose();
                 ApplySaveCompletions();
-                if (World.SaveDirty.Count > 0 || storageThread.Backlog > 0)
-                    logger.Warning("Storage shutdown left unresolved saves: {0}; writer backlog: {1}",
-                        DescribeUnresolvedSaves(), storageThread.Backlog);
+                if (World.SaveDirty.Count > 0 || storageThread.Backlog > 0 || pendingClaimDeletions.Count > 0)
+                    logger.Warning("Storage shutdown left unresolved saves: {0}; writer backlog: {1}; "
+                        + "sections with pending claim deletions: {2}",
+                        DescribeUnresolvedSaves(), storageThread.Backlog, pendingClaimDeletions.Count);
                 storageThread = null;
             }
             store.Close();
@@ -1821,7 +2218,17 @@ public class LodPipeline
         Worker.ClearMeshWork();
         Worker.ClearMipWork();
         textureSlotBackfill.Cancel();
+        // A result waiting for a reload holds a pooled batch; give it back before forgetting it.
+        foreach (CaptureResult deferred in deferredCaptures)
+        {
+            if (deferred.RunsByColumn.Length == 0) continue;
+            LodMeshArrays.ReturnColumnBatch(deferred.RunsByColumn);
+            deferred.RunsByColumn = Array.Empty<ulong[]?>();
+        }
         deferredCaptures.Clear();
+        // After the final flush, which still needed to know which staged claims had gone live.
+        ClearStagedClaims();
+        LiveOwnership.Reset(worldEpoch);
         World.Clear();
         CachedSectionsLoaded = 0;
         ColumnsCaptured = 0;

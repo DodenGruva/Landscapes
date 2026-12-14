@@ -115,12 +115,53 @@ public sealed class LodSavegameImportReader : IDisposable
     readonly byte[][] watched;
     readonly int busyTimeoutSeconds;
 
-    SqliteConnection? connection;
+    // Volatile: Interrupt reads them from another thread, without the lock a running read holds.
+    volatile SqliteConnection? connection;
+    volatile SqliteCommand? activeCommand;
+    volatile bool stopping;
 
     public EnumSavegameReadState State { get; private set; } = EnumSavegameReadState.Closed;
     public string DisabledReason { get; private set; } = "";
     public string JournalMode { get; private set; } = "";
-    public bool Available => State == EnumSavegameReadState.Ready;
+    public bool Available => State == EnumSavegameReadState.Ready && !stopping;
+
+    /// <summary>True once <see cref="Interrupt"/> has been called: no further read starts.</summary>
+    public bool Stopping => stopping;
+
+    /// <summary>
+    /// Stop reading, promptly, from any thread (plan phase 3 shutdown). No new read starts; a
+    /// running statement is interrupted (<c>sqlite3_interrupt</c>), and a statement waiting out
+    /// the game's lock gives up at its next retry instead of after
+    /// <see cref="DefaultBusyTimeoutSeconds"/>: Microsoft.Data.Sqlite re-reads the command timeout
+    /// between its 150 ms busy retries, and a negative one has always expired. Never takes the
+    /// reader's lock, so it cannot wait behind the read it is stopping. The reader stays closed
+    /// to new work; <see cref="Dispose"/> still releases the connection.
+    /// </summary>
+    public void Interrupt()
+    {
+        stopping = true;
+        if (activeCommand is { } running)
+        {
+            try { running.CommandTimeout = -1; } catch { /* the command already finished */ }
+        }
+        if (connection is { } live)
+        {
+            try
+            {
+                // A SafeHandle: a connection closed meanwhile throws here rather than reaching
+                // freed native memory.
+                if (live.Handle is { IsInvalid: false, IsClosed: false } handle)
+                    SQLitePCL.raw.sqlite3_interrupt(handle);
+            }
+            catch { /* closed or closing: nothing left to interrupt */ }
+        }
+    }
+
+    /// <summary>Thrown between statements once <see cref="Interrupt"/> has been called.</summary>
+    void ThrowIfStopping()
+    {
+        if (stopping) throw new OperationCanceledException("the savegame import reader is stopping");
+    }
 
     public int MaxChunkRowBytes { get; init; } = DefaultMaxChunkRowBytes;
     public int MaxMapChunkRowBytes { get; init; } = DefaultMaxMapChunkRowBytes;
@@ -129,8 +170,10 @@ public sealed class LodSavegameImportReader : IDisposable
     /// <summary>Counters for status lines and the harness.</summary>
     public long ColumnsRead, TransientFailures, MissingColumns, OversizedColumns, StoredBytesRead;
 
-    /// <summary>Runs inside the read transaction, between the size and the data statements. Checks only.</summary>
+    /// <summary>Runs after the first SELECT inside the transaction. Checks only.</summary>
     internal Action? InsideTransactionForTest;
+    /// <summary>Runs once a cold-open probe is tracked and is about to execute. Checks only.</summary>
+    internal Action? OpenProbeForTest;
 
     /// <param name="fingerprintBlockEntityClasses">
     /// The block-entity class codes the Rule 2 fingerprint keeps
@@ -155,6 +198,7 @@ public sealed class LodSavegameImportReader : IDisposable
     {
         lock (gate)
         {
+            if (stopping) return false;
             if (State != EnumSavegameReadState.Closed) return Available;
             try
             {
@@ -172,21 +216,22 @@ public sealed class LodSavegameImportReader : IDisposable
                 };
                 var opened = new SqliteConnection(builder.ConnectionString);
                 opened.DefaultTimeout = busyTimeoutSeconds;
-                opened.Open();
                 connection = opened;
+                opened.Open();
 
                 // Detected, never set: assigning a journal mode would change the player's world.
-                JournalMode = LodSavegameReader.ReadJournalMode(opened);
-                if (!LodSavegameReader.SchemaLooksRight(opened, out string missing))
+                JournalMode = LodSavegameReader.ReadJournalMode(opened, TrackOpenProbe);
+                if (!LodSavegameReader.SchemaLooksRight(opened, out string missing, TrackOpenProbe))
                 {
                     Disable($"the savegame's {missing}; the import will not guess at an unexpected schema");
                     return false;
                 }
 
+                ThrowIfStopping();
                 State = EnumSavegameReadState.Ready;
                 return true;
             }
-            catch (SqliteException e) when (IsTransient(e))
+            catch (Exception e) when (stopping || e is SqliteException sqlite && IsTransient(sqlite))
             {
                 // The game was mid-save while we looked at the schema. Not a failure: leave
                 // the reader closed so the next Open tries again.
@@ -198,6 +243,10 @@ public sealed class LodSavegameImportReader : IDisposable
             {
                 Disable($"opening it failed: {e.Message}");
                 return false;
+            }
+            finally
+            {
+                activeCommand = null;
             }
         }
     }
@@ -230,11 +279,12 @@ public sealed class LodSavegameImportReader : IDisposable
         EnumImportReadOutcome outcome = EnumImportReadOutcome.Transient;
         for (int attempt = 0; attempt < MaxTransientAttempts; attempt++)
         {
-            if (shouldStop?.Invoke() == true) return outcome;
+            if (stopping || shouldStop?.Invoke() == true) return EnumImportReadOutcome.Unavailable;
             outcome = ReadColumn(cx, cz, chunksY, out rows);
             if (outcome != EnumImportReadOutcome.Transient) return outcome;
             if (attempt + 1 < MaxTransientAttempts)
             {
+                if (stopping || shouldStop?.Invoke() == true) return EnumImportReadOutcome.Unavailable;
                 int delay = RetryDelayMilliseconds(attempt);
                 if (sleep != null) sleep(delay);
                 else Thread.Sleep(delay);
@@ -292,6 +342,12 @@ public sealed class LodSavegameImportReader : IDisposable
                 StoredBytesRead += result.StoredBytes;
                 return outcome;
             }
+            catch (Exception) when (stopping)
+            {
+                // Interrupted on purpose: the reader is stopping, not broken. Nothing is
+                // disabled or logged, and the column stays unread and unclaimed.
+                return EnumImportReadOutcome.Unavailable;
+            }
             catch (SqliteException e) when (IsTransient(e))
             {
                 TransientFailures++;
@@ -304,11 +360,19 @@ public sealed class LodSavegameImportReader : IDisposable
             }
             finally
             {
+                activeCommand = null;
                 // Never leave the read lock held: whatever went wrong, the game must be able
                 // to save the moment this returns.
                 if (open && connection is { } still)
                 {
-                    try { Execute(still, "ROLLBACK;"); } catch { /* the connection is gone or never began */ }
+                    try { ExecuteRollback(still); }
+                    catch
+                    {
+                        // If SQLite cannot roll back, closing the connection releases the lock.
+                        try { still.Dispose(); } catch { /* already closing */ }
+                        connection = null;
+                        State = EnumSavegameReadState.Closed;
+                    }
                 }
             }
         }
@@ -330,6 +394,7 @@ public sealed class LodSavegameImportReader : IDisposable
         {
             size.CommandText = "SELECT position, typeof(data), length(data) FROM mapchunk WHERE position = $p;";
             size.CommandTimeout = busyTimeoutSeconds;
+            Track(size);
             size.Parameters.AddWithValue("$p", mapPosition);
             using SqliteDataReader reader = size.ExecuteReader();
             if (reader.Read() && reader.GetInt64(0) == mapPosition)
@@ -338,6 +403,8 @@ public sealed class LodSavegameImportReader : IDisposable
                 mapLength = reader.IsDBNull(2) ? -1 : reader.GetInt64(2);
             }
         }
+
+        InsideTransactionForTest?.Invoke();
 
         var lengths = new long[chunksY];
         var kinds = new string?[chunksY];
@@ -348,6 +415,7 @@ public sealed class LodSavegameImportReader : IDisposable
             size.CommandText = "SELECT position, typeof(data), length(data) FROM chunk WHERE position IN ("
                 + inList + ") ORDER BY position;";
             size.CommandTimeout = busyTimeoutSeconds;
+            Track(size);
             AddPositions(size, cx, cz, chunksY);
             using SqliteDataReader reader = size.ExecuteReader();
             while (reader.Read())
@@ -359,7 +427,6 @@ public sealed class LodSavegameImportReader : IDisposable
             }
         }
 
-        InsideTransactionForTest?.Invoke();
 
         bool oversized = mapLength > MaxMapChunkRowBytes;
         long totalBytes = mapIsBlob && mapLength > 0 ? mapLength : 0;
@@ -383,6 +450,7 @@ public sealed class LodSavegameImportReader : IDisposable
             using var data = live.CreateCommand();
             data.CommandText = "SELECT data FROM mapchunk WHERE position = $p;";
             data.CommandTimeout = busyTimeoutSeconds;
+            Track(data);
             data.Parameters.AddWithValue("$p", mapPosition);
             using SqliteDataReader reader = data.ExecuteReader();
             if (reader.Read() && !reader.IsDBNull(0))
@@ -399,6 +467,7 @@ public sealed class LodSavegameImportReader : IDisposable
         {
             data.CommandText = "SELECT position, data FROM chunk WHERE position IN (" + inList + ") ORDER BY position;";
             data.CommandTimeout = busyTimeoutSeconds;
+            Track(data);
             AddPositions(data, cx, cz, chunksY);
             using SqliteDataReader reader = data.ExecuteReader();
             while (reader.Read())
@@ -492,7 +561,33 @@ public sealed class LodSavegameImportReader : IDisposable
         using var command = live.CreateCommand();
         command.CommandText = sql;
         command.CommandTimeout = busyTimeoutSeconds;
+        Track(command);
         command.ExecuteNonQuery();
+    }
+
+    static void ExecuteRollback(SqliteConnection live)
+    {
+        using var command = live.CreateCommand();
+        command.CommandText = "ROLLBACK;";
+        command.CommandTimeout = 1;
+        command.ExecuteNonQuery();
+    }
+
+    void TrackOpenProbe(SqliteCommand command)
+    {
+        Track(command);
+        OpenProbeForTest?.Invoke();
+    }
+
+    /// <summary>Make <paramref name="command"/> the one <see cref="Interrupt"/> cuts short.</summary>
+    void Track(SqliteCommand command)
+    {
+        activeCommand = command;
+        if (stopping)
+        {
+            command.CommandTimeout = -1;
+            ThrowIfStopping();
+        }
     }
 
     void Disable(string reason)
@@ -513,6 +608,9 @@ public sealed class LodSavegameImportReader : IDisposable
 
     public void Dispose()
     {
+        // First, without the lock: a read in progress is cut short, so taking the lock below
+        // waits at most one busy retry rather than the whole busy timeout.
+        Interrupt();
         lock (gate)
         {
             try { connection?.Dispose(); } catch { /* shutting down anyway */ }

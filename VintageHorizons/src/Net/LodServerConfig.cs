@@ -1,5 +1,18 @@
 namespace VintageHorizons.Net;
 
+/// <summary>How the savegame sweep reads finished columns (<see cref="LodServerConfig.DirectSavegameImport"/>).</summary>
+public enum EnumDirectImportMode
+{
+    /// <summary>Every column is loaded through the engine, as before phase 3.</summary>
+    Off,
+
+    /// <summary>Read and captured privately for measurement only; the engine still loads each column.</summary>
+    Shadow,
+
+    /// <summary>Private captures are published and claimed in the level-0 save transaction.</summary>
+    Enabled,
+}
+
 /// <summary>
 /// Admin knobs for the server side, in <c>ModConfig/dodenslandscapes-server.json</c>
 /// (DESIGN.md §10.6). Written out on first run so the options are discoverable without
@@ -73,6 +86,48 @@ public class LodServerConfig
     /// nothing on a server that is otherwise idle at startup.
     /// </summary>
     public int SweepColumnsPerSecond = 16;
+
+    /// <summary>
+    /// Development switch for reading finished columns straight out of the savegame instead of
+    /// asking the engine to load them (plan phase 3). <c>off</c> keeps the engine-loading sweep
+    /// exactly as it was; <c>shadow</c> reads, decodes and captures privately for measurement,
+    /// throws the result away and still loads each column through the engine; <c>enabled</c>
+    /// publishes the private captures. Only ever acts while <see cref="SweepSavegame"/> is on.
+    /// The <see cref="DirectImportVariable"/> environment variable overrides it for paired trials.
+    /// </summary>
+    public string DirectSavegameImport = "off";
+
+    /// <summary>Overrides <see cref="DirectSavegameImport"/> for one process: off, shadow or enabled.</summary>
+    public const string DirectImportVariable = "VINTAGEHORIZONS_DIRECT_IMPORT";
+
+    /// <summary>
+    /// Columns per second the direct import may admit. It loads nothing through the engine, so
+    /// the engine and player gates do not hold it; memory, dirty sections and the storage queue
+    /// do (<see cref="LodDirectImportBudget"/>).
+    /// </summary>
+    public int DirectImportColumnsPerSecond = 32;
+
+    /// <summary>
+    /// Clean, durable sections the server keeps in RAM before evicting the oldest, in MiB. A
+    /// server never draws, so a clean section is only a disk read away; without a bound a
+    /// whole-world import would keep every section it ever touched resident.
+    /// </summary>
+    public int ServerResidentSectionMiB = 128;
+
+    /// <summary>The direct import mode in force: the environment override when set, else the file's.</summary>
+    public EnumDirectImportMode DirectImportMode =>
+        ParseDirectImportMode(Environment.GetEnvironmentVariable(DirectImportVariable) is { Length: > 0 } env
+            ? env
+            : DirectSavegameImport);
+
+    /// <summary>Case-insensitive; anything unrecognised is off, the safe direction.</summary>
+    public static EnumDirectImportMode ParseDirectImportMode(string? text) =>
+        text?.Trim().ToLowerInvariant() switch
+        {
+            "shadow" => EnumDirectImportMode.Shadow,
+            "enabled" or "on" => EnumDirectImportMode.Enabled,
+            _ => EnumDirectImportMode.Off,
+        };
 
     /// <summary>
     /// Existing generated columns recaptured per second while a finite regional snow-change
@@ -260,6 +315,9 @@ public class LodServerConfig
         if (SweepRadiusChunks is <= 0) SweepSavegame = false;
         SweepRadiusChunks = null;
         SweepColumnsPerSecond = Math.Clamp(SweepColumnsPerSecond, 1, 64);
+        DirectSavegameImport = ParseDirectImportMode(DirectSavegameImport).ToString().ToLowerInvariant();
+        DirectImportColumnsPerSecond = Math.Clamp(DirectImportColumnsPerSecond, 1, 256);
+        ServerResidentSectionMiB = Math.Clamp(ServerResidentSectionMiB, 16, 4096);
         // Snow campaigns get a lower ceiling than the finite startup pass. Sixteen is the
         // already-tested startup cadence; the ordinary background default remains one.
         RefreshColumnsPerSecond = Math.Clamp(RefreshColumnsPerSecond, 0, 16);
@@ -318,6 +376,7 @@ public class LodServerConfig
         + $"radius {(ServeRadiusBlocks > 0 ? ServeRadiusBlocks + " blocks" : "unlimited")}, "
         + $"{MaxSectionsPerSecondPerPlayer}/s per player, {MaxSectionsPerSecondTotal}/s total, "
         + $"sweep {(SweepEnabled ? "all explored land" : "off")}, "
+        + $"direct import {(SweepEnabled ? DirectImportMode.ToString().ToLowerInvariant() : "off")}, "
         + $"refresh {(RefreshEnabled ? RefreshColumnsPerSecond + "/s" : "off")}, "
         + $"audit {(AuditEnabled ? AuditColumnsPerSecond + "/s" : "off")}, "
         + $"generate {(GenerateEnabled ? "on request up to " + GenerateMaxRadiusChunks + " chunks" : "off")}, "

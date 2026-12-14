@@ -195,6 +195,31 @@ public class LodWorld
     public int EvictedSectionsTotal { get; private set; }
 
     /// <summary>
+    /// Estimated bytes of every resident section (<see cref="LodSection.EstimatedContentBytes"/>),
+    /// kept incrementally: a section's size is taken again when it arrives and whenever its
+    /// content is reported changed, and given back when it leaves. The server bounds its RAM by
+    /// this (<see cref="EvictCleanSectionsToBudget"/>).
+    /// </summary>
+    public long ResidentSectionBytes { get; private set; }
+    readonly Dictionary<long, long> residentBytes = new();
+
+    /// <summary>Clean sections the budgeted eviction has dropped since the world opened.</summary>
+    public long BudgetEvictions { get; private set; }
+
+    void MeasureResident(long key)
+    {
+        if (!Sections.TryGetValue(key, out LodSection? section)) return;
+        long bytes = section.EstimatedContentBytes;
+        ResidentSectionBytes += bytes - residentBytes.GetValueOrDefault(key);
+        residentBytes[key] = bytes;
+    }
+
+    void ForgetResident(long key)
+    {
+        if (residentBytes.Remove(key, out long bytes)) ResidentSectionBytes -= bytes;
+    }
+
+    /// <summary>
     /// How many times a real content change was reported, against how many section meshes
     /// that made stale. The amplification between them was inferred from a stationary run
     /// (about 145 change events against 5,057 mesh replacements) and never counted, so it
@@ -519,12 +544,62 @@ public class LodWorld
             LastSweepCold++;
             Sections.Remove(key);
             residentEvictionQueued.Remove(key);
+            ForgetResident(key);
             EvictedSectionsTotal++;
         }
     }
 
+    /// <summary>
+    /// The server's bound on RAM: while resident sections exceed <paramref name="maxResidentBytes"/>,
+    /// drop clean ones in the order they became resident (import order, for an import), examining
+    /// at most <paramref name="maxChecksPerTick"/>. Their keys stay in <see cref="HasDataSet"/> and
+    /// <see cref="AvailableDataSet"/>, so a later capture or propagation reloads them from disk.
+    ///
+    /// Never drops what would lose or stall work: an unsaved or unpropagated section, one a mip job
+    /// or result is pinned to, a pinned fill target, a top-level section, or anything
+    /// <paramref name="canEvict"/> refuses - the server's caller refuses sections that are not yet
+    /// durable on disk and sections an import, a claim or a deferred capture still needs.
+    /// </summary>
+    /// <returns>Sections evicted.</returns>
+    public int EvictCleanSectionsToBudget(long maxResidentBytes, int maxChecksPerTick,
+        Func<long, bool>? canEvict = null)
+    {
+        if (ResidentSectionBytes <= maxResidentBytes || maxChecksPerTick <= 0) return 0;
+        if (residentEvictionOrder.Count == 0 && Sections.Count > 0)
+            foreach (long key in Sections.Keys) TrackResident(key);
+
+        int evicted = 0;
+        int available = residentEvictionOrder.Count;
+        for (int n = 0; n < maxChecksPerTick && n < available && ResidentSectionBytes > maxResidentBytes; n++)
+        {
+            long key = residentEvictionOrder.Dequeue();
+            if (!Sections.ContainsKey(key))
+            {
+                residentEvictionQueued.Remove(key);
+                continue;
+            }
+            if (KeyLevel(key) >= MaxLevel || SaveDirty.Contains(key) || MipDirty.Contains(key)
+                || mipInFlight.ContainsKey(key) || mipParentPins.ContainsKey(key)
+                || EvictionPins.Contains(key) || QueuedSaveRevision(key) != 0
+                || canEvict?.Invoke(key) == false)
+            {
+                residentEvictionOrder.Enqueue(key);
+                continue;
+            }
+
+            Sections.Remove(key);
+            residentEvictionQueued.Remove(key);
+            ForgetResident(key);
+            EvictedSectionsTotal++;
+            BudgetEvictions++;
+            evicted++;
+        }
+        return evicted;
+    }
+
     void TrackResident(long key)
     {
+        MeasureResident(key);
         if (!residentEvictionQueued.Add(key)) return;
         residentEvictionOrder.Enqueue(key);
     }
@@ -616,6 +691,7 @@ public class LodWorld
     public void MarkChanged(long key, int touchedEdges = LodSection.EdgeAll)
     {
         MarkChangedCalls++;
+        MeasureResident(key);
         contentRevisions[key] = ContentRevision(key) + 1;
         RenderDirty.Add(key);
         MarkChangedRenderDirtied++;
@@ -647,6 +723,7 @@ public class LodWorld
     /// </summary>
     public void MarkSnowStateObservationChanged(long key, bool appearanceChanged = true)
     {
+        MeasureResident(key);
         if (KeyLevel(key) == 0) NoteSnowStateObservationChanged();
         contentRevisions[key] = ContentRevision(key) + 1;
         if (appearanceChanged) RenderDirty.Add(key);
@@ -851,6 +928,9 @@ public class LodWorld
     public void Clear()
     {
         Sections.Clear();
+        residentBytes.Clear();
+        ResidentSectionBytes = 0;
+        BudgetEvictions = 0;
         residentEvictionOrder.Clear();
         residentEvictionQueued.Clear();
         RenderDirty.Clear();

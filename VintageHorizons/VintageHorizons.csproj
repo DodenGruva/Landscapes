@@ -61,6 +61,11 @@
       <HintPath>$(GamePath)/Lib/Microsoft.Data.Sqlite.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <!-- sqlite3_interrupt, for stopping the savegame import reader promptly; the game ships it. -->
+    <Reference Include="SQLitePCLRaw.core">
+      <HintPath>$(GamePath)/Lib/SQLitePCLRaw.core.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="protobuf-net">
       <HintPath>$(GamePath)/Lib/protobuf-net.dll</HintPath>
       <Private>false</Private>

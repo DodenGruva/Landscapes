@@ -29,6 +29,7 @@ public class LodServerCaptureSystem : ModSystem
     LodPlayerPregen? pregen;
     LodSavegameSweep? sweep;
     LodSavegameIndex? savegameIndex;
+    LodDirectImport? directImport;
     LodPlayerPregen? generate;
     LodPlayerPregen? refresh;
     LodWorldGenJob? worldGen;
@@ -293,7 +294,13 @@ public class LodServerCaptureSystem : ModSystem
                 () => pipeline?.CurrentCaptureSequence ?? 0)
             {
                 TrackPhaseAllocations = allocationTelemetryEnabled,
+                // Only beside the direct import: with it off, the engine-loading sweep stays the
+                // unchanged control it is compared against.
+                LiveRevision = Config.DirectImportMode == EnumDirectImportMode.Off
+                    ? null
+                    : (cx, cz) => pipeline?.LiveOwnership.LiveRevision(cx, cz) ?? 0,
             };
+            sweep.DirectImport = directImport = CreateDirectImport(savegamePath);
             sweep.Start();
         }
 
@@ -325,6 +332,131 @@ public class LodServerCaptureSystem : ModSystem
             }
         }
     }
+
+    /// <summary>
+    /// The direct savegame import (plan phase 3), or null when <see cref="LodServerConfig.DirectImportMode"/>
+    /// is off, the savegame cannot be named or the cache does not persist - each of which leaves
+    /// the engine-loading sweep exactly as it was.
+    /// </summary>
+    LodDirectImport? CreateDirectImport(string savegamePath)
+    {
+        EnumDirectImportMode mode = Config.DirectImportMode;
+        if (mode == EnumDirectImportMode.Off || pipeline == null) return null;
+        if (string.IsNullOrEmpty(savegamePath) || !pipeline.Persisting)
+        {
+            Mod.Logger.Notification("[Landscapes] Direct savegame import ({0}) not started: {1}. The "
+                + "sweep loads every column through the game.", mode.ToString().ToLowerInvariant(),
+                string.IsNullOrEmpty(savegamePath) ? "the savegame file could not be named" : "the cache is not persistent");
+            return null;
+        }
+
+        try
+        {
+            int chunksY = sapi.WorldManager.MapSizeY / GlobalConstants.ChunkSize;
+            LodDirectImportCaptureTables tables = pipeline.DirectImportTables(chunksY, CaptureEntityKinds());
+            var reader = new LodSavegameImportReader(Mod.Logger, savegamePath, CaptureBlockEntityClasses());
+            var worker = new LodDirectImportWorker(reader, tables, pipeline.LiveOwnership,
+                shadow: mode == EnumDirectImportMode.Shadow);
+            var host = new LodPipelineDirectImportHost(pipeline,
+                (cx, cz) => sapi.WorldManager.GetMapChunk(cx, cz) != null,
+                (cx, cz) => worldGen is { Done: false } job && job.HoldsLease(cx, cz));
+            var import = new LodDirectImport(mode, host, worker, pipeline.LiveOwnership, Mod.Logger, chunksY,
+                Config.DirectImportColumnsPerSecond, Config.ServerResidentSectionMiB * 1024L * 1024);
+            pipeline.AfterCaptureApply = import.ApplyReady;
+            pipeline.DirectClaimsCommitted = import.OnClaimsCommitted;
+            pipeline.DirectClaimInvalidated = import.OnClaimInvalidated;
+            Mod.Logger.Notification("[Landscapes] Direct savegame import: {0}. Dormant columns with a "
+                + "complete neighbourhood are read from the savegame on a private worker{1}; the live "
+                + "game keeps every column it touches.", mode.ToString().ToLowerInvariant(),
+                mode == EnumDirectImportMode.Shadow
+                    ? ", measured and discarded, and still loaded through the game"
+                    : " and claimed in the same transaction as their cached row");
+            return import;
+        }
+        catch (Exception e)
+        {
+            Mod.Logger.Warning("[Landscapes] Direct savegame import could not start ({0}); the sweep "
+                + "loads every column through the game.", e.Message);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The block-entity classes a direct import's decoder reads, by kind, from the game's own
+    /// registry (<see cref="LodSavegameScan.CaptureKindOf"/>): chisels and both fruit tree parts,
+    /// branches included, which the fingerprint's set deliberately omits.
+    /// </summary>
+    Dictionary<string, LodCaptureEntityKind> CaptureEntityKinds()
+    {
+        var kinds = new Dictionary<string, LodCaptureEntityKind>(StringComparer.Ordinal);
+        foreach (Block block in sapi.World.Blocks)
+        {
+            string? code = block?.EntityClass;
+            if (string.IsNullOrEmpty(code) || kinds.ContainsKey(code)) continue;
+            Type? type = sapi.ClassRegistry.GetBlockEntity(code);
+            if (type == null) continue;
+            LodCaptureEntityKind kind = LodSavegameScan.CaptureKindOf(type);
+            if (kind != LodCaptureEntityKind.None) kinds[code] = kind;
+        }
+        return kinds;
+    }
+
+    /// <summary>
+    /// Marks every column the engine already holds as live before anything is indexed or imported,
+    /// so nothing resident at startup can be published from the savegame (plan phase 3).
+    /// </summary>
+    void SeedLiveOwnership(LodPipeline opened)
+    {
+        int seeded = 0;
+        try
+        {
+            foreach (long index in sapi.WorldManager.AllLoadedMapchunks.Keys.ToArray())
+            {
+                Vec2i pos = sapi.WorldManager.MapChunkPosFromChunkIndex2D(index);
+                opened.LiveOwnership.Touch(pos.X, pos.Y);
+                seeded++;
+            }
+        }
+        catch (Exception e)
+        {
+            Mod.Logger.Warning("[Landscapes] Could not list the loaded columns ({0}); they become live "
+                + "as soon as the game reports them.", e.Message);
+        }
+        if (seeded > 0) Mod.Logger.Detail("[Landscapes] {0} columns already loaded are live-owned.", seeded);
+    }
+
+    internal const string CacheSubdir = "ModData/dodenslandscapes";
+    internal const string ScratchCacheSubdir = "ModData/dodenslandscapes/scratch";
+
+    /// <summary>
+    /// The server cache's file suffix. <c>VINTAGEHORIZONS_SERVER_CACHE_SUFFIX</c> points a
+    /// development trial at a scratch cache; anything else stays "-server".
+    /// </summary>
+    internal static string ServerCacheSuffix(string? overrideSuffix)
+    {
+        if (string.IsNullOrWhiteSpace(overrideSuffix)) return "-server";
+        string cleaned = System.Text.RegularExpressions.Regex.Replace(overrideSuffix.Trim(), "[^A-Za-z0-9_-]", "_");
+        string suffix = cleaned.StartsWith('-') ? cleaned : "-" + cleaned;
+        // On a case-insensitive filesystem, a case-only override would open the real cache.
+        return suffix != "-server" && suffix.Equals("-server", StringComparison.OrdinalIgnoreCase)
+            ? "-scratch" + suffix
+            : suffix;
+    }
+
+    /// <summary>
+    /// Where the server cache opens: the production directory for the default "-server" cache,
+    /// or an isolated scratch subdirectory for any non-default override so a trial can never
+    /// collide with the real server cache or the production silhouette store.
+    /// </summary>
+    internal static (string Subdir, string Suffix, bool IsScratch) ServerCacheLocation(string? overrideSuffix)
+    {
+        string suffix = ServerCacheSuffix(overrideSuffix);
+        return suffix == "-server"
+            ? (CacheSubdir, "-server", false)
+            : (ScratchCacheSubdir, suffix, true);
+    }
+
+    public bool IsScratchCache { get; private set; }
 
     /// <summary>
     /// Open the cache and start ticking the pipeline. Idempotent; main thread only.
@@ -359,7 +491,16 @@ public class LodServerCaptureSystem : ModSystem
         // Every row this cache writes carries a version, so a client can be told exactly what
         // changed since it last caught up (terrain-change plan Phase B).
         pipeline.VersionSections = true;
-        pipeline.Open("ModData/dodenslandscapes", "-server");
+        // The server tracks which columns the live game touched, for the direct import's veto.
+        pipeline.TrackLiveOwnership = true;
+        (string cacheSubdir, string suffix, bool isScratch) = ServerCacheLocation(
+            Environment.GetEnvironmentVariable("VINTAGEHORIZONS_SERVER_CACHE_SUFFIX"));
+        IsScratchCache = isScratch;
+        if (IsScratchCache)
+            Mod.Logger.Notification("[Landscapes] Using scratch cache {0}/*{1}.db for this session. Network terrain serving is paused.",
+                cacheSubdir, suffix);
+        pipeline.Open(cacheSubdir, suffix);
+        SeedLiveOwnership(pipeline);
         nextActiveWorkStatusLogMs = Environment.TickCount64 + ActiveWorkStatusLogIntervalMs;
 
         tickListenerId = sapi.Event.RegisterGameTickListener(
@@ -1210,6 +1351,9 @@ public class LodServerCaptureSystem : ModSystem
 
     void OnChunkColumnLoaded(Vec2i chunkCoord, IWorldChunk[] chunks)
     {
+        // Live from here on, whatever happens next; QueueColumn below touches it too, but the
+        // load itself is what makes the savegame's copy unreliable (plan phase 3).
+        if (pipeline?.TrackLiveOwnership == true) pipeline.LiveOwnership.Touch(chunkCoord.X, chunkCoord.Y);
         sweep?.ObserveLoadedColumn(chunkCoord.X, chunkCoord.Y);
         worldGen?.ObserveLoaded(chunkCoord.X, chunkCoord.Y);
         pipeline?.QueueColumn(chunkCoord.X, chunkCoord.Y); // Vec2i.Y is the Z chunk coord
@@ -1418,7 +1562,14 @@ public class LodServerCaptureSystem : ModSystem
         lastPipelineTickMs = now;
 
         LodPhaseStart phaseStart = LodPhaseCost.Start(allocationTelemetryEnabled);
+        // Before the pipeline ticks, so results the import collects publish in the same tick,
+        // after the live ones (LodPipeline.AfterCaptureApply).
+        directImport?.Tick();
         pipeline!.Tick();
+        // A server draws nothing, so a clean, durable section is only a disk read away: keep RAM
+        // bounded rather than holding every section an import or a long session ever touched.
+        pipeline.EvictCleanToBudget(Config.ServerResidentSectionMiB * 1024L * 1024, 64,
+            key => sweep?.HoldsSection(key) == true || worldGen?.HoldsSection(key) == true);
         pipelineTickCost.Add(phaseStart);
 
         worldGen?.Tick(now < overloadedUntilMs);
@@ -1649,6 +1800,16 @@ public class LodServerCaptureSystem : ModSystem
         generate?.Cancel();
         refresh?.Cancel();
         sweep?.Stop();
+        // Interrupts its reader and joins its worker before the pipeline closes; published
+        // columns' rows and claims are flushed by Close below, nothing unpublished survives.
+        directImport?.Dispose();
+        directImport = null;
+        if (pipeline != null)
+        {
+            pipeline.AfterCaptureApply = null;
+            pipeline.DirectClaimsCommitted = null;
+            pipeline.DirectClaimInvalidated = null;
+        }
         savegameIndex?.Dispose();
         savegameIndex = null;
         worldGen?.Shutdown();

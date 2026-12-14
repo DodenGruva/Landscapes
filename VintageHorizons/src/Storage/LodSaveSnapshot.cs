@@ -44,6 +44,23 @@ public sealed class LodSaveSnapshot
     /// <summary>The section's light, shared: <see cref="LodSection.BlockLight"/> is never edited.</summary>
     public ushort[]? BlockLight;
 
+    /// <summary>
+    /// Direct-import claims for this level-0 row, written in the same transaction as the row and
+    /// only when the row commits (plan phase 3). Null on every other snapshot. Each snapshot of a
+    /// key carries every claim still uncommitted for it, so a newer snapshot replacing a pending
+    /// one in the storage queue cannot drop an earlier quadrant's claim.
+    /// </summary>
+    public LodColumnClaim[]? ColumnClaims;
+
+    /// <summary>Live-invalidated claims to remove in the same transaction as this level-0 row.</summary>
+    public LodColumnClaim[]? ColumnClaimDeletions;
+
+    /// <summary>Bytes this frozen copy holds, for the server's memory backpressure.</summary>
+    public long EstimatedBytes =>
+        Runs.LongLength * sizeof(ulong) + ColumnStart.LongLength * sizeof(int) + Captured.LongLength
+        + (SnowStateObservedBits.LongLength + SnowCoveredBits.LongLength) * sizeof(ulong)
+        + PaletteCodes.LongLength * 32 + PaletteColors.LongLength * sizeof(int) + PaletteFlags.LongLength;
+
     public static LodSaveSnapshot Of(int level, int sx, int sz, long revision,
         LodSection section, IWorldAccessor world, bool applyToParent)
     {

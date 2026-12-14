@@ -21,8 +21,10 @@ public static class LodWorldGenSections
     public const int ChunkBlocks = 32;
     public const int ChunksPerLevelZeroSection = LodSection.SectionBlocks / ChunkBlocks;
 
-    public static long KeyForChunk(int cx, int cz) => LodWorld.SectionKey(0,
-        cx / ChunksPerLevelZeroSection, cz / ChunksPerLevelZeroSection);
+    public static long KeyForChunk(int cx, int cz) => LodWorld.SectionKey(0, cx >> 1, cz >> 1);
+
+    internal static int ChunkColumnOffset(int chunk) =>
+        (chunk & 1) * (LodSection.GridSize / ChunksPerLevelZeroSection);
 
     public static bool ContainsChunk(long levelZeroKey, int cx, int cz) =>
         LodWorld.KeyLevel(levelZeroKey) == 0 && KeyForChunk(cx, cz) == levelZeroKey;
@@ -31,8 +33,8 @@ public static class LodWorldGenSections
     public static bool HasAuthoritativeColumns(LodSection section, int cx, int cz)
     {
         int chunkColumns = LodSection.GridSize / ChunksPerLevelZeroSection;
-        int startX = cx % ChunksPerLevelZeroSection * chunkColumns;
-        int startZ = cz % ChunksPerLevelZeroSection * chunkColumns;
+        int startX = ChunkColumnOffset(cx);
+        int startZ = ChunkColumnOffset(cz);
         for (int z = startZ; z < startZ + chunkColumns; z++)
         {
             for (int x = startX; x < startX + chunkColumns; x++)

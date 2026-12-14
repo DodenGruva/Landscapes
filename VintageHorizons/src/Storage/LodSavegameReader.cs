@@ -332,12 +332,13 @@ public sealed class LodSavegameReader : IDisposable
         }
     }
 
-    internal static string ReadJournalMode(SqliteConnection open)
+    internal static string ReadJournalMode(SqliteConnection open, Action<SqliteCommand>? trackCommand = null)
     {
         // With no value this is a query, not an assignment. Assigning one would change the
         // player's world permanently, which this must never do.
         using var command = open.CreateCommand();
         command.CommandText = "PRAGMA journal_mode;";
+        trackCommand?.Invoke(command);
         object? mode = command.ExecuteScalar();
         return mode?.ToString()?.ToLowerInvariant() ?? "";
     }
@@ -347,11 +348,12 @@ public sealed class LodSavegameReader : IDisposable
     /// A game update that reshapes the savegame must turn this feature off rather than let
     /// it interpret unfamiliar rows as terrain answers.
     /// </summary>
-    internal static bool SchemaLooksRight(SqliteConnection open, out string missing)
+    internal static bool SchemaLooksRight(SqliteConnection open, out string missing,
+        Action<SqliteCommand>? trackCommand = null)
     {
         foreach (string table in new[] { ChunkTable, MapChunkTable })
         {
-            if (!TableHasPositionAndData(open, table))
+            if (!TableHasPositionAndData(open, table, trackCommand))
             {
                 missing = $"{table} table is missing or is not keyed by (position, data)";
                 return false;
@@ -361,7 +363,7 @@ public sealed class LodSavegameReader : IDisposable
         return true;
     }
 
-    static bool TableHasPositionAndData(SqliteConnection open, string table)
+    static bool TableHasPositionAndData(SqliteConnection open, string table, Action<SqliteCommand>? trackCommand)
     {
         bool position = false, data = false;
         using var command = open.CreateCommand();
@@ -369,6 +371,7 @@ public sealed class LodSavegameReader : IDisposable
         // being pasted into the statement.
         command.CommandText = "SELECT name FROM pragma_table_info($table);";
         command.Parameters.AddWithValue("$table", table);
+        trackCommand?.Invoke(command);
         using SqliteDataReader reader = command.ExecuteReader();
         while (reader.Read())
         {

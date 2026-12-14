@@ -397,6 +397,9 @@ internal sealed class LodWorldGenJob
     {
         try
         {
+            // A submission is a live touch: no savegame import may publish this column from here
+            // on, whatever the engine does with it (plan phase 3).
+            if (pipeline.TrackLiveOwnership) pipeline.LiveOwnership.Touch(cx, cz);
             sapi.WorldManager.LoadChunkColumn(cx, cz, keepLoaded: true);
 
             // LoadChunkColumn is a no-op for a fully resident column and then emits no
@@ -429,6 +432,18 @@ internal sealed class LodWorldGenJob
             if (sapi.WorldManager.GetChunk(cx, cy, cz) == null) return false;
         }
         return true;
+    }
+
+    /// <summary>Whether this job holds a lease on the column.</summary>
+    public bool HoldsLease(int cx, int cz) => leases.TryGet(cx, cz, out _);
+
+    /// <summary>Whether this job holds a lease on any chunk column of a level-0 section.</summary>
+    public bool HoldsSection(long sectionKey)
+    {
+        if (LodWorld.KeyLevel(sectionKey) != 0 || leases.Count == 0) return false;
+        int sx = LodWorld.KeySx(sectionKey), sz = LodWorld.KeySz(sectionKey);
+        return HoldsLease(sx * 2, sz * 2) || HoldsLease(sx * 2 + 1, sz * 2)
+            || HoldsLease(sx * 2, sz * 2 + 1) || HoldsLease(sx * 2 + 1, sz * 2 + 1);
     }
 
     /// <summary>Called by the engine only once this job's requested column is complete.</summary>
