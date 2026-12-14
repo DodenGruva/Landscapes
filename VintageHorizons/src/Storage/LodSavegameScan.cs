@@ -88,13 +88,20 @@ public sealed class LodSavegameScan
         IReadOnlyCollection<string>? captureBlockEntityClasses = null)
     {
         this.reader = reader;
-        captureBlockEntities = captureBlockEntityClasses == null
+        captureBlockEntities = EncodeWatchedClasses(captureBlockEntityClasses);
+    }
+
+    /// <summary>
+    /// The watched block-entity class codes as UTF-8, the form <see cref="HashRowBytes"/> compares
+    /// stored names against. Null or empty means "keep every block entity".
+    /// </summary>
+    internal static byte[][] EncodeWatchedClasses(IReadOnlyCollection<string>? classes) =>
+        classes == null
             ? Array.Empty<byte[]>()
-            : captureBlockEntityClasses
+            : classes
                 .Where(name => !string.IsNullOrEmpty(name))
                 .Select(System.Text.Encoding.UTF8.GetBytes)
                 .ToArray();
-    }
 
     /// <summary>
     /// Whether the fingerprint watches a block-entity class: one whose stored contents the
@@ -112,6 +119,30 @@ public sealed class LodSavegameScan
     public static bool FingerprintWatches(Type type) =>
         typeof(Vintagestory.GameContent.BlockEntityMicroBlock).IsAssignableFrom(type)
         || typeof(Vintagestory.GameContent.BlockEntityFruitTreeFoliage).IsAssignableFrom(type);
+
+    /// <summary>
+    /// What a direct savegame import must read out of a stored block entity of this class: the
+    /// same three kinds the live capture copies (<see cref="LodChiselStandIn.Collect"/>,
+    /// <see cref="LodFruitTrees.Collect"/>), subclasses included.
+    ///
+    /// Deliberately not <see cref="FingerprintWatches"/>: the fingerprint leaves fruit tree
+    /// branches out so a trunk's growth timers never cost a reload, but the import has to draw
+    /// those trunks and branches, so it reads them. Keeping the two separate leaves the Rule 2
+    /// fingerprint exactly as it was.
+    /// </summary>
+    public static LodCaptureEntityKind CaptureKindOf(Type type)
+    {
+        if (typeof(Vintagestory.GameContent.BlockEntityMicroBlock).IsAssignableFrom(type))
+            return LodCaptureEntityKind.Chisel;
+        if (typeof(Vintagestory.GameContent.BlockEntityFruitTreeFoliage).IsAssignableFrom(type))
+            return LodCaptureEntityKind.FruitFoliage;
+        if (typeof(Vintagestory.GameContent.BlockEntityFruitTreeBranch).IsAssignableFrom(type))
+            return LodCaptureEntityKind.FruitBranch;
+        return LodCaptureEntityKind.None;
+    }
+
+    /// <summary>Whether a direct import reads this block-entity class (<see cref="CaptureKindOf"/>).</summary>
+    public static bool CaptureWatches(Type type) => CaptureKindOf(type) != LodCaptureEntityKind.None;
 
     static bool[] BuildDroppedFields(params int[] numbers)
     {
@@ -161,10 +192,9 @@ public sealed class LodSavegameScan
             long position = row.GetInt64(0);
             if (PositionDimension(position) != 0) return;
 
-            ulong rowHash = HashRow(row);
             // Mixing y in makes the per-column combination order-independent while still
             // distinguishing a column that gained or lost a layer at a particular height.
-            rowHash = Mix(rowHash ^ Mix((ulong)PositionY(position) + 0x9E3779B97F4A7C15UL));
+            ulong rowHash = MixRowIntoColumn(position, HashRow(row));
 
             long key = LodColumnMap.Key(PositionX(position), PositionZ(position));
             if (into.TryGetValue(key, out LodColumnFingerprint existing))
@@ -213,9 +243,7 @@ public sealed class LodSavegameScan
             {
                 long position = row.GetInt64(0);
                 if (PositionDimension(position) != 0) return;
-                ulong rowHash = HashRow(row);
-                rowHash = Mix(rowHash ^ Mix((ulong)PositionY(position) + 0x9E3779B97F4A7C15UL));
-                accumulated ^= rowHash;
+                accumulated ^= MixRowIntoColumn(position, HashRow(row));
                 rows++;
             },
             parameters: parameters);
@@ -248,18 +276,45 @@ public sealed class LodSavegameScan
     /// </summary>
     ulong HashRow(SqliteDataReader row)
     {
-        if (row.IsDBNull(1)) return Mix(0xC2B2AE3D27D4EB4FUL);
+        if (row.IsDBNull(1)) return NullRowHash;
 
         int length = ReadBlob(row);
-        ReadOnlySpan<byte> blob = blobBuffer.AsSpan(0, length);
+        return HashRowBytes(blobBuffer.AsSpan(0, length), captureBlockEntities);
+    }
 
+    /// <summary>What a stored row whose data is SQL NULL hashes to.</summary>
+    internal static ulong NullRowHash => Mix(0xC2B2AE3D27D4EB4FUL);
+
+    /// <summary>
+    /// One stored chunk row's landscape hash, from bytes already in hand. The same function the
+    /// whole-table and per-column fingerprints use, so a reader that has the row's bytes for
+    /// another reason (the direct import) arrives at the identical value without asking the
+    /// savegame twice.
+    /// </summary>
+    internal static ulong HashRowBytes(ReadOnlySpan<byte> blob, byte[][] watched)
+    {
         var hash = new LodBlobHash();
-        if (TryHashLandscape(blob, ref hash)) return hash.Value;
+        if (TryHashLandscape(blob, ref hash, watched)) return hash.Value;
 
         var whole = new LodBlobHash();
         whole.Add(blob);
         return whole.Value;
     }
+
+    /// <summary>
+    /// A row's hash as it joins its column: mixed with its own y, so the column's XOR is
+    /// order-independent while still telling which layer changed.
+    /// </summary>
+    internal static ulong MixRowIntoColumn(long position, ulong rowHash) =>
+        Mix(rowHash ^ Mix((ulong)PositionY(position) + 0x9E3779B97F4A7C15UL));
+
+    /// <summary>
+    /// The column contribution of one stored row: <see cref="HashRowBytes"/> (or the NULL hash)
+    /// mixed with its y. XOR every contribution and count the rows to get the column's
+    /// <see cref="LodColumnFingerprint"/>, exactly as <see cref="FingerprintColumn"/> does.
+    /// </summary>
+    internal static ulong RowContribution(long position, ReadOnlySpan<byte> blob, bool isNull, byte[][] watched) =>
+        MixRowIntoColumn(position, isNull ? NullRowHash : HashRowBytes(blob, watched));
 
     /// <summary>Reads the whole blob into the reusable buffer and returns its length.</summary>
     int ReadBlob(SqliteDataReader row)
@@ -280,7 +335,7 @@ public sealed class LodSavegameScan
     /// false the moment the bytes stop making sense, leaving the caller to hash them whole;
     /// a partially fed hash is discarded rather than trusted.
     /// </summary>
-    bool TryHashLandscape(ReadOnlySpan<byte> blob, ref LodBlobHash hash)
+    static bool TryHashLandscape(ReadOnlySpan<byte> blob, ref LodBlobHash hash, byte[][] watched)
     {
         int offset = 0;
         while (offset < blob.Length)
@@ -323,7 +378,7 @@ public sealed class LodSavegameScan
             if (number < MaxKnownField && DroppedFields[number]) continue;
 
             if (number == BlockEntitiesField && wire == 2
-                && !CaptureReads(blob.Slice(payloadStart, payloadLength)))
+                && !CaptureReads(blob.Slice(payloadStart, payloadLength), watched))
             {
                 continue;
             }
@@ -341,13 +396,13 @@ public sealed class LodSavegameScan
     /// attributes. Only the name is read here. An entry whose name cannot be read is kept,
     /// because the alternative is dropping something the capture may depend on.
     /// </summary>
-    bool CaptureReads(ReadOnlySpan<byte> entry)
+    static bool CaptureReads(ReadOnlySpan<byte> entry, byte[][] watched)
     {
-        if (captureBlockEntities.Length == 0) return true;
+        if (watched.Length == 0) return true;
         if (!TryReadSevenBitLength(entry, out int nameStart, out int nameLength)) return true;
 
         ReadOnlySpan<byte> name = entry.Slice(nameStart, nameLength);
-        foreach (byte[] candidate in captureBlockEntities)
+        foreach (byte[] candidate in watched)
         {
             if (name.SequenceEqual(candidate)) return true;
         }
@@ -355,7 +410,7 @@ public sealed class LodSavegameScan
     }
 
     /// <summary>The length prefix .NET's BinaryWriter puts in front of a string.</summary>
-    static bool TryReadSevenBitLength(ReadOnlySpan<byte> entry, out int start, out int length)
+    internal static bool TryReadSevenBitLength(ReadOnlySpan<byte> entry, out int start, out int length)
     {
         start = 0;
         length = 0;
@@ -376,7 +431,7 @@ public sealed class LodSavegameScan
         return false;
     }
 
-    static bool TryReadVarint(ReadOnlySpan<byte> blob, ref int offset, out ulong value)
+    internal static bool TryReadVarint(ReadOnlySpan<byte> blob, ref int offset, out ulong value)
     {
         value = 0;
         int shift = 0;

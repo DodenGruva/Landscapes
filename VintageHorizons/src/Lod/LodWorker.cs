@@ -445,6 +445,16 @@ public class CaptureJob
     public required ushort[] RainMap;      // copied on the main thread
 
     /// <summary>
+    /// Where the blocks come from. <see cref="EnumCaptureSource.Live"/> reads <see cref="Chunks"/>;
+    /// <see cref="EnumCaptureSource.DirectSavegameImport"/> reads <see cref="Decoded"/> instead, and
+    /// reads its saved block light whatever <see cref="SnowStateObserved"/> says.
+    /// </summary>
+    public EnumCaptureSource Source = EnumCaptureSource.Live;
+
+    /// <summary>The privately decoded column a <see cref="EnumCaptureSource.DirectSavegameImport"/> job reads.</summary>
+    public LodDecodedColumn? Decoded;
+
+    /// <summary>
     /// What the column's chiselled blocks are made of, copied where the job was created
     /// (LodChiselStandIn.Collect); null when it has none. The worker records each one as its
     /// most visible material instead of as the chisel.
@@ -479,6 +489,12 @@ public class CaptureResult
     public long SectionKey;
     public int Cx, Cz;
     public bool SnowStateObserved;
+
+    /// <summary>
+    /// The job's <see cref="CaptureJob.Source"/>, carried to apply: a savegame import's snow and
+    /// light are as saved, not a sighting (phase 3 keys live-only clocks to it).
+    /// </summary>
+    public EnumCaptureSource Source = EnumCaptureSource.Live;
     public double ObservedDay = double.NaN;
     public int JumpGeneration;
     public bool AllowFreshSnow = true;
@@ -501,8 +517,8 @@ public class CaptureResult
 
     /// <summary>
     /// What block light reaches each column's top (<see cref="LodBlockLight"/>), by section column,
-    /// or null with none. Read only with <see cref="SnowStateObserved"/>: a generated peek has no
-    /// lighting yet, and must not read as every lamp having gone out.
+    /// or null with none. Read only with <see cref="SnowStateObserved"/> or from a savegame import:
+    /// a generated peek has no lighting yet, and must not read as every lamp having gone out.
     /// </summary>
     public ushort[]? BlockLight;
 
@@ -1072,8 +1088,26 @@ public class LodWorker : IDisposable
 
     // ---- Capture: chunk column → RLE columns with raw block ids ----
 
-    /// <summary>Internal so the fast checks can drive it over proxy chunks; nothing else calls it.</summary>
+    /// <summary>
+    /// Internal so the fast checks can drive it over proxy chunks; nothing else calls it.
+    /// A live or peek job walks its engine chunks; a savegame import walks its privately decoded
+    /// column. Both go through the one walk below, so they cannot drift apart.
+    /// </summary>
     internal static CaptureResult? Capture(CaptureJob job)
+    {
+        if (job.Source == EnumCaptureSource.DirectSavegameImport)
+        {
+            return job.Decoded is { } decoded ? CaptureCore(job, new DecodedColumnSource(decoded)) : null;
+        }
+        return CaptureCore(job, new LiveChunkColumnSource(job.Chunks, job.RainMap));
+    }
+
+    /// <summary>
+    /// The vertical walk, generic over where blocks are read from. <typeparamref name="TSource"/>
+    /// is always a struct, so each source gets its own compiled walk with the reads inlined.
+    /// </summary>
+    static CaptureResult? CaptureCore<TSource>(CaptureJob job, TSource source)
+        where TSource : struct, IColumnBlockSource
     {
         const int step = LodSection.ColumnStepBlocks;
         const int colsPerChunk = ChunkSize / step;
@@ -1103,7 +1137,10 @@ public class LodWorker : IDisposable
 
         // Rain map values can sit at/above map height on freshly streamed columns
         // (uninitialized sentinel) - clamp so the y walk stays inside the chunk stack.
-        int maxY = job.Chunks.Length * ChunkSize - 1;
+        int maxY = source.MaxY;
+
+        // A generated peek has no lighting; a live sighting and a saved column do.
+        bool readLight = job.SnowStateObserved || job.Source == EnumCaptureSource.DirectSavegameImport;
 
         for (int cz = 0; cz < colsPerChunk; cz++)
         {
@@ -1111,14 +1148,12 @@ public class LodWorker : IDisposable
             {
                 int lx = cx * step;
                 int lz = cz * step;
-                int startY = Math.Min(job.RainMap[lz * ChunkSize + lx], maxY);
+                int startY = Math.Min(source.RainHeight(lx, lz), maxY);
                 if (startY <= 0) continue;
 
                 // The rain map ends under a reed; the reed is one block taller than the ground.
-                if (startY < maxY && job.Chunks[(startY + 1) / ChunkSize] is { Disposed: false } above
-                    && IsReed(job, above.UnpackAndReadBlock(
-                        (((startY + 1) % ChunkSize) * ChunkSize + lz) * ChunkSize + lx,
-                        BlockLayersAccess.Solid)))
+                if (startY < maxY && source.TryReadSolid(lx, startY + 1, lz, out int above)
+                    && IsReed(job, above))
                 {
                     startY++;
                 }
@@ -1127,10 +1162,8 @@ public class LodWorker : IDisposable
 
                 // The cell above the top block is the one its top face is lit from.
                 int lightY = Math.Min(startY + 1, maxY);
-                if (job.SnowStateObserved && job.Chunks[lightY / ChunkSize] is { Disposed: false } lit)
+                if (readLight && source.TryReadLight(lx, lightY, lz, out ushort word, out int saturation))
                 {
-                    ushort word = lit.Unpack_AndReadLight(
-                        ((lightY % ChunkSize) * ChunkSize + lz) * ChunkSize + lx, out int saturation);
                     ushort light = LodBlockLight.FromChunkLight(word, saturation);
                     if (light != 0)
                         (blockLight ??= new ushort[LodSection.GridSize * LodSection.GridSize])[col] = light;
@@ -1148,16 +1181,11 @@ public class LodWorker : IDisposable
 
                 for (int y = startY; y >= 1; y--)
                 {
-                    IWorldChunk? chunk = job.Chunks[y / ChunkSize];
-                    if (chunk == null || chunk.Disposed)
+                    if (!source.TryReadFluidOrSolid(lx, y, lz, out int blockId))
                     {
                         complete = false;
                         break;
                     }
-
-                    int blockId = chunk.UnpackAndReadBlock(
-                        ((y % ChunkSize) * ChunkSize + lz) * ChunkSize + lx,
-                        BlockLayersAccess.FluidOrSolid);
 
                     // A reed in water shares its cell with the water, and that read answers the
                     // water. A run holds one block per cell, so the reed goes in the air above
@@ -1165,9 +1193,8 @@ public class LodWorker : IDisposable
                     // Asked only where a run changes, so a deep sea costs one extra read.
                     if (job.Reeds != null && blockId != currentBlock && currentBlock == 0)
                     {
-                        int solid = chunk.UnpackAndReadBlock(
-                            ((y % ChunkSize) * ChunkSize + lz) * ChunkSize + lx,
-                            BlockLayersAccess.Solid);
+                        // The chunk just read: a disposed one answers 0, as the game's read does.
+                        source.TryReadSolid(lx, y, lz, out int solid);
                         if (solid != blockId && IsReed(job, solid))
                         {
                             AddRun(runs, solid, y + 2, y + 1, col, 0, null,
@@ -1188,9 +1215,7 @@ public class LodWorker : IDisposable
                         && job.SubmergedSlabs is { } surfaceTable
                         && blockId < wetVariants.Length && wetVariants[blockId] is { } wet)
                     {
-                        int solid = chunk.UnpackAndReadBlock(
-                            ((y % ChunkSize) * ChunkSize + lz) * ChunkSize + lx,
-                            BlockLayersAccess.Solid);
+                        source.TryReadSolid(lx, y, lz, out int solid);
                         if (Has(surfaceTable, solid, LodBlockPolicy.SubmergedHalfBit))
                         {
                             blockId = solid;
@@ -1237,19 +1262,16 @@ public class LodWorker : IDisposable
                             || (runs.Count > 0 && LodSection.RunYBottom(runs[^1]) == runTop
                                 && (Has(submerged, LodSection.RunPaletteId(runs[^1]), LodBlockPolicy.LiquidBit)
                                     || IsWetRun(runVariants, col, runs[^1]))))
-                        && job.Chunks[(y + 1) / ChunkSize] is { Disposed: false } floorChunk)
+                        && source.TryReadSolid(lx, y + 1, lz, out int floorSolid))
                     {
-                        int solid = floorChunk.UnpackAndReadBlock(
-                            (((y + 1) % ChunkSize) * ChunkSize + lz) * ChunkSize + lx,
-                            BlockLayersAccess.Solid);
-                        if (Has(submerged, solid, LodBlockPolicy.SubmergedHalfBit))
+                        if (Has(submerged, floorSolid, LodBlockPolicy.SubmergedHalfBit))
                         {
                             if (runTop > y + 2)
                             {
                                 AddRun(runs, currentBlock, runTop, y + 2, col, currentChisel, currentVariant,
                                     ref standInOriginals, ref runVariants);
                             }
-                            currentBlock = solid;
+                            currentBlock = floorSolid;
                             currentChisel = 0;
                             currentVariant = null;
                             runTop = y + 2;
@@ -1298,6 +1320,7 @@ public class LodWorker : IDisposable
             Cx = job.Cx,
             Cz = job.Cz,
             SnowStateObserved = job.SnowStateObserved,
+            Source = job.Source,
             ObservedDay = job.ObservedDay,
             JumpGeneration = job.JumpGeneration,
             AllowFreshSnow = job.AllowFreshSnow,

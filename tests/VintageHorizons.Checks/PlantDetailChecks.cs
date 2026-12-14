@@ -894,8 +894,9 @@ public static class PlantDetailChecks
 
         string trees = Source("Lod", "LodFruitTrees.cs");
         c.True(trees.Contains("entity is not BlockEntityFruitTreePart part", StringComparison.Ordinal)
-                && trees.Contains("WoodVariantOf(part.TreeType, part.FoliageState, WoodAxisOf(part.PartType, part.GrowthDir))",
-                    StringComparison.Ordinal),
+                && trees.Contains("PartVariantOf(foliage, part.TreeType, part.FoliageState, part.PartType, part.GrowthDir)",
+                    StringComparison.Ordinal)
+                && trees.Contains("WoodVariantOf(treeType, state, WoodAxisOf(partType, growthDir))", StringComparison.Ordinal),
             "capture records a species on the wood as well as the leaves, and the axis the game draws it along");
     }
 

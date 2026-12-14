@@ -552,6 +552,7 @@ public class LodPipeline
             // This overload is used by transient worldgen peeks. It has generated
             // terrain, not the savegame's current snow accumulation.
             SnowStateObserved = false,
+            Source = EnumCaptureSource.TransientPeek,
             Chunks = refs,
             RainMap = (ushort[])rainMap.Clone(),
             Chisels = CollectChisels(refs, cx, cz),

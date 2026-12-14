@@ -175,20 +175,32 @@ public static class LodFruitTrees
     /// <summary>The variant string for one fruit tree block entity, or null if not a fruit tree part.</summary>
     public static string? VariantOf(BlockEntity? entity)
     {
-        if (entity is not BlockEntityFruitTreePart part || string.IsNullOrEmpty(part.TreeType))
-            return null;
-        if (part is BlockEntityFruitTreeFoliage)
+        if (entity is not BlockEntityFruitTreePart part) return null;
+        bool foliage = part is BlockEntityFruitTreeFoliage;
+        if (!foliage && part is not BlockEntityFruitTreeBranch) return null;
+        return PartVariantOf(foliage, part.TreeType, part.FoliageState, part.PartType, part.GrowthDir);
+    }
+
+    /// <summary>
+    /// <see cref="VariantOf(BlockEntity)"/> from a part's stored fields rather than a live entity:
+    /// the direct savegame import reads the same four fields out of the saved attributes
+    /// (LodSavegameColumnDecoder), and the two must never disagree. <paramref name="foliage"/> is a
+    /// crown (<c>BlockEntityFruitTreeFoliage</c>); otherwise a trunk or branch.
+    /// </summary>
+    public static string? PartVariantOf(bool foliage, string? treeType, EnumFoliageState state,
+        EnumTreePartType partType, BlockFacing? growthDir)
+    {
+        if (string.IsNullOrEmpty(treeType)) return null;
+        if (foliage)
         {
             // A dead crown's twigs name no species, so no season leafs them out again.
-            return part.FoliageState == EnumFoliageState.Dead
-                ? LodFruitTwigs.VariantOf(part.GrowthDir)
-                : ShowsNoCrown(part.FoliageState)
-                    ? LodFruitTwigs.VariantOf(part.GrowthDir, part.TreeType)
-                    : VariantOf(part.TreeType, part.FoliageState);
+            return state == EnumFoliageState.Dead
+                ? LodFruitTwigs.VariantOf(growthDir)
+                : ShowsNoCrown(state)
+                    ? LodFruitTwigs.VariantOf(growthDir, treeType)
+                    : VariantOf(treeType, state);
         }
-        if (part is BlockEntityFruitTreeBranch)
-            return WoodVariantOf(part.TreeType, part.FoliageState, WoodAxisOf(part.PartType, part.GrowthDir));
-        return null;
+        return WoodVariantOf(treeType, state, WoodAxisOf(partType, growthDir));
     }
 
     public static Dictionary<int, (int BlockId, string? Variant)>? Collect(

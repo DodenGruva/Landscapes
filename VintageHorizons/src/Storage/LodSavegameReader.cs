@@ -283,10 +283,16 @@ public sealed class LodSavegameReader : IDisposable
 
     /// <summary>
     /// Runs one query, handing each row to <paramref name="row"/> on this caller's thread.
-    /// The query holds the read lock until it ends, pauses included, so this is for short,
-    /// bounded reads such as one column's rows; a whole table goes through
-    /// <see cref="ReadTable"/>. Returns false if the reader is unavailable or the read failed;
-    /// a failure disables the reader.
+    /// The query holds the read lock until it ends, so this is for short, bounded reads such
+    /// as one column's rows; a whole table goes through <see cref="ReadTable"/>, which closes
+    /// its query between batches. Returns false if the reader is unavailable or the read
+    /// failed; a failure disables the reader.
+    ///
+    /// It never pauses inside the query (G286). It used to sleep between batches of rows
+    /// without closing the statement, which handed the file back to nobody: SQLite keeps the
+    /// read lock for as long as a statement is open, sleeps included, so under a rollback
+    /// journal or none the game's save simply waited longer. A read too long to finish in one
+    /// go must be split into separate queries, as <see cref="ReadTable"/> does.
     ///
     /// The caller supplies <paramref name="shouldStop"/> so a world shutting down does not
     /// have to wait for a long read to finish.
@@ -311,17 +317,10 @@ public sealed class LodSavegameReader : IDisposable
                 }
 
                 using SqliteDataReader reader = command.ExecuteReader();
-                var budget = new LodWorkBudget(BatchMilliseconds);
                 while (reader.Read())
                 {
                     if (shouldStop?.Invoke() == true) return false;
                     row(reader);
-
-                    if (!budget.Expired) continue;
-                    // Hand the file back before taking another batch. Thread.Sleep rather than
-                    // a spin: the point is to be absent, not to be ready.
-                    Thread.Sleep(YieldMilliseconds);
-                    budget = new LodWorkBudget(BatchMilliseconds);
                 }
                 return true;
             }
@@ -333,7 +332,7 @@ public sealed class LodSavegameReader : IDisposable
         }
     }
 
-    static string ReadJournalMode(SqliteConnection open)
+    internal static string ReadJournalMode(SqliteConnection open)
     {
         // With no value this is a query, not an assignment. Assigning one would change the
         // player's world permanently, which this must never do.
@@ -348,7 +347,7 @@ public sealed class LodSavegameReader : IDisposable
     /// A game update that reshapes the savegame must turn this feature off rather than let
     /// it interpret unfamiliar rows as terrain answers.
     /// </summary>
-    static bool SchemaLooksRight(SqliteConnection open, out string missing)
+    internal static bool SchemaLooksRight(SqliteConnection open, out string missing)
     {
         foreach (string table in new[] { ChunkTable, MapChunkTable })
         {
