@@ -7992,9 +7992,14 @@ public partial class LodTerrainRenderer : IRenderer
 
         camPos = capi.World.Player.Entity.CameraPos;
         long loadingNow = Environment.TickCount64;
-        // Join coverage must not freeze on a pre-playerdata (0,0) placeholder: only note frames
-        // and freeze the footprint once the server has delivered the real player position.
-        bool playerReady = capi.PlayerReadyFired && capi.World.Player?.Entity is { EntityId: > 0 };
+        // Join coverage must not freeze on a pre-playerdata or unsynced Frame-1 (0,0,0)
+        // CameraPos placeholder: require player-ready, a live entity id, and a synced camera.
+        EntityPlayer? playerEntity = capi.World.Player?.Entity;
+        bool playerReady = capi.PlayerReadyFired
+            && playerEntity is { EntityId: > 0 }
+            && LodLoadingTelemetry.IsUsableCamera(
+                camPos.X, camPos.Y, camPos.Z,
+                playerEntity.Pos.X, playerEntity.Pos.Y, playerEntity.Pos.Z);
         if (playerReady) LoadingTelemetry.NoteFrame(loadingNow, capi.IsGamePaused);
         // Once a frame, before any cached terrain draws: where the game's last cloud map lies.
         cloudShadow = Render.FarCloudShadows.Read(capi, camPos);

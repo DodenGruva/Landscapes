@@ -101,6 +101,31 @@ public static class LoadingTelemetryChecks
         origin.Begin(5000);
         c.True(origin.NeedsFreeze && origin.FirstCameraMs == -1 && origin.FrozenAnyCells == 0,
             "rejoin Begin resets frozen state and clocks cleanly");
+
+        // Camera readiness rejects Frame-1 unsynced (0,0,0) placeholder when Entity.Pos is non-zero,
+        // rejects non-finite coordinates, and accepts both genuine origin spawns and synced positions.
+        c.False(LodLoadingTelemetry.IsUsableCamera(0, 0, 0, 512682, 115, 513139),
+            "unsynced Frame-1 (0,0,0) CameraPos is rejected when Entity.Pos is non-zero");
+        c.False(LodLoadingTelemetry.IsUsableCamera(0, 0, 0, 10, 110, 10),
+            "unsynced (0,0,0) CameraPos is rejected even when Entity.Pos is within 64 blocks of origin");
+        c.True(LodLoadingTelemetry.IsUsableCamera(0, 0, 0, 0, 0, 0),
+            "genuine spawn at (0,0,0) is accepted when both CameraPos and Entity.Pos are zero");
+        c.True(LodLoadingTelemetry.IsUsableCamera(512682, 115, 513139, 512682, 115, 513139),
+            "synced non-zero CameraPos is accepted");
+        c.False(LodLoadingTelemetry.IsUsableCamera(double.NaN, 115, 513139, 512682, 115, 513139),
+            "NaN CameraPos is rejected");
+        c.False(LodLoadingTelemetry.IsUsableCamera(512682, 115, double.PositiveInfinity, 512682, 115, 513139),
+            "infinite CameraPos is rejected");
+        c.False(LodLoadingTelemetry.IsUsableCamera(512682, 115, 513139, double.NegativeInfinity, 115, 513139),
+            "non-finite Entity.Pos is rejected");
+
+        // Paused join records camera on paused frame and control when unpaused.
+        var pausedJoin = Started(1000);
+        pausedJoin.NoteFrame(1200, paused: true);
+        c.Eq(200L, pausedJoin.FirstCameraMs, "paused join records camera time immediately");
+        c.Eq(-1L, pausedJoin.FirstControllableMs, "but waits for unpause to record control time");
+        pausedJoin.NoteFrame(1700, paused: false);
+        c.Eq(700L, pausedJoin.FirstControllableMs, "unpausing records control time");
     }
 
     static void ClocksAndSettling(Check c)
@@ -297,8 +322,9 @@ public static class LoadingTelemetryChecks
         int autoIdx = renderer.IndexOf("UpdateAutoThresholds();", StringComparison.Ordinal);
         int freezeIdx = renderer.IndexOf("if (playerReady && LoadingTelemetry.NeedsFreeze) FreezeLoadingFootprint(loadingNow);", StringComparison.Ordinal);
         c.True(renderer.Contains("capi.PlayerReadyFired", StringComparison.Ordinal)
+            && renderer.Contains("LodLoadingTelemetry.IsUsableCamera(", StringComparison.Ordinal)
             && autoIdx >= 0 && freezeIdx > autoIdx,
-            "FreezeLoadingFootprint waits for PlayerReadyFired and runs after UpdateAutoThresholds");
+            "FreezeLoadingFootprint waits for PlayerReadyFired + synced CameraPos and runs after UpdateAutoThresholds");
         c.True(renderer.Contains("readiness.ActiveWidth", StringComparison.Ordinal)
             && renderer.Contains("readiness.ActiveDepth", StringComparison.Ordinal)
             && !renderer.Contains("minZ + readinessMask.Height", StringComparison.Ordinal),
@@ -318,8 +344,9 @@ public static class LoadingTelemetryChecks
         Sample(t, 2000, true, (L0, true, false));
         c.True(t.Finished && !t.Settled, "a join that never settles stops at its window");
         c.True(t.TryTakeReport(out string timedOut) && timedOut.Contains("timed out", StringComparison.Ordinal)
-            && timedOut.Contains("not settled", StringComparison.Ordinal),
-            "the timeout report says it did not settle");
+            && timedOut.Contains("not settled", StringComparison.Ordinal)
+            && timedOut.Contains($"at ({CameraX:0},{CameraZ:0}):", StringComparison.Ordinal),
+            "the timeout report includes the frozen world coordinates and says it did not settle");
         c.False(t.ShouldSample(10_000), "nothing samples after the window");
 
         var left = Started();

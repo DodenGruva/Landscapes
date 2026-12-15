@@ -71,6 +71,9 @@ public static class LoadingDifferentialChecks
         BorderMismatchDetected(c);
         MeshMismatchDetected(c);
         CorpusParityAndDigests(c);
+        RawDaylightParityAndEdgeCases(c);
+        SlopedThroughWindowRays(c);
+        ZeroHeightSlabSideBounds(c);
         TallToShortWorkspaceReuse(c);
         MeshFieldDigestVerification(c);
     }
@@ -1093,5 +1096,338 @@ public static class LoadingDifferentialChecks
         var job = Fixtures.Job(s, key: LodWorld.SectionKey(0, 1, 1), neighbors: SolidEightNeighbors(topY));
         job.CaveCullReach = LodCaveCull.DefaultReach;
         return job;
+    }
+
+    /// <summary>
+    /// Verifies exact raw-byte 3x3xH cell equality between the bulk-sky daylight path and the
+    /// original wall+top seeding path across every corpus case, plus explicit edge cases:
+    /// 63/64/65 solid-bitset boundaries, exterior-wall subterranean caves, taller-neighbour
+    /// overhangs, coarse step > 1, reach <= step, sight-off after a dirty sight-on workspace,
+    /// and zero-height / inverted first runs falling back safely.
+    /// </summary>
+    static void RawDaylightParityAndEdgeCases(Check c)
+    {
+        static void AssertRawDaylightParity(Check c, string label, SectionSnapshot self,
+            SectionSnapshot?[] neighbors, int level, int reach, bool sight)
+        {
+            byte[] fast;
+            byte[] legacy;
+            CaveOutcome fastOut;
+            CaveOutcome legacyOut;
+            try
+            {
+                LodCaveCull.ForceLegacyDaylightForChecks = false;
+                LodCaveCull.Prepared pFast = LodCaveCull.Prepare(self, neighbors, level, reach, sight, borrowRebuild: false);
+                fast = pFast.CellsSpan.ToArray();
+                fastOut = CaptureCaveOutcome(self, neighbors, level, reach, sight, borrowRebuild: false);
+
+                LodCaveCull.ForceLegacyDaylightForChecks = true;
+                LodCaveCull.Prepared pLegacy = LodCaveCull.Prepare(self, neighbors, level, reach, sight, borrowRebuild: false);
+                legacy = pLegacy.CellsSpan.ToArray();
+                legacyOut = CaptureCaveOutcome(self, neighbors, level, reach, sight, borrowRebuild: false);
+            }
+            finally
+            {
+                LodCaveCull.ForceLegacyDaylightForChecks = false;
+            }
+
+            c.True(fast.AsSpan().SequenceEqual(legacy),
+                $"{label}: raw 3x3xH cave cells match legacy daylight byte-for-byte");
+            c.True(CompareCaveOutcomes(legacyOut, fastOut, out string? diff),
+                $"{label}: rebuilt runs and border fill mask match legacy ({diff ?? "ok"})");
+        }
+
+        // 1. Every deterministic corpus case (L0, L1, L2, sight on/off, missing diagonals, 4-neighbor)
+        foreach (CorpusCase item in BuildCorpus())
+        {
+            MeshJob job = item.BuildJob();
+            AssertRawDaylightParity(c, item.Name, job.Self, job.Neighbors, item.Level, item.Reach, item.SurfaceSight);
+        }
+
+        // 2. Dirty-workspace sight-off immediately after a tall sight-on run (must not read stale SurfaceTop)
+        MeshJob tallSight = BuildTallJob(210);
+        _ = LodCaveCull.Prepare(tallSight.Self, tallSight.Neighbors, 0, LodCaveCull.DefaultReach,
+            preserveSurfaceSight: true, borrowRebuild: true);
+        MeshJob shortNoSight = BuildShortJob(70);
+        AssertRawDaylightParity(c, "DirtyWorkspace_SightOff", shortNoSight.Self, shortNoSight.Neighbors,
+            0, LodCaveCull.DefaultReach, sight: false);
+
+        // 3. Solid-bitset boundaries (0..64, 63..65, 64..128, 0..130, empty column) + exterior wall cave + overhang
+        LodSection boundary = MakeSolidSection(130);
+        const int rock = 0;
+        // Single-word aligned [0, 64), cross-word [63, 65), second-word [64, 128), empty column, exterior-wall cave
+        boundary.SetColumn(LodSection.ColumnIndex(0, 0), new[] { LodSection.PackRun(rock, 64, 0) });
+        boundary.SetColumn(LodSection.ColumnIndex(1, 0), new[] { LodSection.PackRun(rock, 65, 63) });
+        boundary.SetColumn(LodSection.ColumnIndex(2, 0), new[] { LodSection.PackRun(rock, 128, 64) });
+        boundary.SetColumn(LodSection.ColumnIndex(3, 0), Array.Empty<ulong>());
+        boundary.SetColumn(LodSection.ColumnIndex(4, 0), new[]
+        {
+            LodSection.PackRun(rock, 130, 80),
+            LodSection.PackRun(rock, 20, 0),
+        });
+        // Subterranean cavity on west neighbor's outer wall (wx == 0) + overhang cliff step
+        LodSection westNb = MakeSolidSection(130);
+        for (int z = 8; z < 24; z++)
+        {
+            westNb.SetColumn(LodSection.ColumnIndex(0, z), new[]
+            {
+                LodSection.PackRun(rock, 130, 70),
+                LodSection.PackRun(rock, 30, 0),
+            });
+            westNb.SetColumn(LodSection.ColumnIndex(1, z), new[]
+            {
+                LodSection.PackRun(rock, 130, 70),
+                LodSection.PackRun(rock, 30, 0),
+            });
+            westNb.SetColumn(LodSection.ColumnIndex(63, z), new[] { LodSection.PackRun(rock, 40, 0) });
+        }
+        SectionSnapshot?[] boundaryNb = SolidEightNeighbors(130);
+        boundaryNb[0] = Fixtures.Snap(westNb);
+        AssertRawDaylightParity(c, "BitsetBoundariesAndWallCave", Fixtures.Snap(boundary), boundaryNb,
+            0, LodCaveCull.DefaultReach, sight: true);
+        // Coarse level with reach <= step clamped by MinimumColumnReach*step and small explicit reach
+        AssertRawDaylightParity(c, "CoarseStepL6Reach1", Fixtures.Snap(boundary), boundaryNb,
+            6, reach: 1, sight: true);
+
+        // 4. Zero-height first run and out-of-order runs must not throw or overwrite solid; fallback matches legacy
+        LodSection malformed = MakeSolidSection(80);
+        malformed.SetColumn(LodSection.ColumnIndex(10, 10), new[]
+        {
+            LodSection.PackRun(rock, 75, 75), // zero-height first run above actual solid
+            LodSection.PackRun(rock, 50, 0),
+        });
+        malformed.SetColumn(LodSection.ColumnIndex(12, 10), new[]
+        {
+            LodSection.PackRun(rock, 30, 0),
+            LodSection.PackRun(rock, 70, 50), // out-of-order higher run after lower run
+        });
+        AssertRawDaylightParity(c, "MalformedRunsFallback", Fixtures.Snap(malformed), SolidEightNeighbors(80),
+            0, LodCaveCull.DefaultReach, sight: true);
+    }
+
+    /// <summary>
+    /// Verifies through-window rays for dy = -1, 0, +1 across 64-bit word boundaries (63/64),
+    /// for count > worldHeight (sloped rays impossible, horizontal tunnel kept), count == worldHeight
+    /// (single sloped candidate), and count < worldHeight (multi-word sloped rays + outside-target blocker).
+    /// </summary>
+    static void SlopedThroughWindowRays(Check c)
+    {
+        const int rock = 0;
+
+        // Case A: count = 192 > worldHeight = 98 -> horizontal through-tunnel at y=63..65 survives,
+        // while an outside-target blocker at wx=10 blocks an otherwise identical tunnel.
+        LodSection MakeHorizontalTunnel(int topY, bool blockWestMargin)
+        {
+            LodSection s = MakeSolidSection(topY);
+            for (int x = 0; x < Grid; x++)
+            {
+                if (blockWestMargin && x == 10) continue;
+                s.SetColumn(LodSection.ColumnIndex(x, 20), new[]
+                {
+                    LodSection.PackRun(rock, topY, 66),
+                    LodSection.PackRun(rock, 62, 0),
+                });
+            }
+            return s;
+        }
+
+        SectionSnapshot tunnelCenter = Fixtures.Snap(MakeHorizontalTunnel(96, blockWestMargin: false));
+        SectionSnapshot tunnelOpenNb = Fixtures.Snap(MakeHorizontalTunnel(96, blockWestMargin: false));
+        SectionSnapshot tunnelBlockedNb = Fixtures.Snap(MakeHorizontalTunnel(96, blockWestMargin: true));
+        SectionSnapshot?[] openNb = SolidEightNeighbors(96);
+        openNb[0] = tunnelOpenNb;
+        openNb[1] = tunnelOpenNb;
+        LodCaveCull.Prepared openPrep = LodCaveCull.Prepare(tunnelCenter, openNb, 0, LodCaveCull.DefaultReach,
+            preserveSurfaceSight: true, borrowRebuild: false);
+        c.False(openPrep.Fills(32, 20, 63), "horizontal through-tunnel at y=63 survives when count > worldHeight");
+        c.False(openPrep.Fills(32, 20, 64), "horizontal through-tunnel at y=64 (word boundary) survives");
+
+        SectionSnapshot?[] blockedNb = SolidEightNeighbors(96);
+        blockedNb[0] = tunnelBlockedNb;
+        blockedNb[1] = tunnelOpenNb;
+        LodCaveCull.Prepared blockedPrep = LodCaveCull.Prepare(tunnelCenter, blockedNb, 0, LodCaveCull.DefaultReach,
+            preserveSurfaceSight: true, borrowRebuild: false);
+        c.True(blockedPrep.Fills(32, 20, 63), "outside-target blocker in west margin plugs horizontal through-tunnel");
+
+        // Case B: worldHeight = 266 > span = 192 -> maxStart = 74, exercising BOTH 64-height
+        // groups (group 0: baseY=0, group 1: baseY=64) for rising (dy=+1) and falling (dy=-1)
+        // straight tunnels that stay strictly below tallTop so sky sweeps cannot reach them.
+        const int tallTop = 264; // worldHeight = 266, maxStart = 74
+        LodSection BuildSlopedSection(int xOffset, bool blockAtWx5)
+        {
+            LodSection s = MakeSolidSection(tallTop);
+            for (int x = 0; x < Grid; x++)
+            {
+                int wx = xOffset + x;
+                if (blockAtWx5 && wx == 5) continue;
+                // Group 0 rising tunnel along z=20: y(wx) = 2 + wx (lowest height 2)
+                int yRise0 = 2 + wx;
+                s.SetColumn(LodSection.ColumnIndex(x, 20), new[]
+                {
+                    LodSection.PackRun(rock, tallTop, yRise0 + 1),
+                    LodSection.PackRun(rock, yRise0, 0),
+                });
+                // Group 1 rising tunnel along z=28: y(wx) = 65 + wx (lowest height 65 >= 64, max 256 < 264)
+                int yRise1 = 65 + wx;
+                s.SetColumn(LodSection.ColumnIndex(x, 28), new[]
+                {
+                    LodSection.PackRun(rock, tallTop, yRise1 + 1),
+                    LodSection.PackRun(rock, yRise1, 0),
+                });
+                // Group 0 falling tunnel along z=40: y(wx) = 254 - wx (lowest height 63)
+                int yFall0 = 254 - wx;
+                s.SetColumn(LodSection.ColumnIndex(x, 40), new[]
+                {
+                    LodSection.PackRun(rock, tallTop, yFall0 + 1),
+                    LodSection.PackRun(rock, yFall0, 0),
+                });
+                // Group 1 falling tunnel along z=48: y(wx) = 256 - wx (lowest height 65 >= 64, max 256 < 264)
+                int yFall1 = 256 - wx;
+                s.SetColumn(LodSection.ColumnIndex(x, 48), new[]
+                {
+                    LodSection.PackRun(rock, tallTop, yFall1 + 1),
+                    LodSection.PackRun(rock, yFall1, 0),
+                });
+            }
+            return s;
+        }
+
+        SectionSnapshot?[] slopedNb = SolidEightNeighbors(tallTop);
+        slopedNb[0] = Fixtures.Snap(BuildSlopedSection(0, blockAtWx5: false));
+        SectionSnapshot slopedCenter = Fixtures.Snap(BuildSlopedSection(Grid, blockAtWx5: false));
+        slopedNb[1] = Fixtures.Snap(BuildSlopedSection(Grid * 2, blockAtWx5: false));
+        LodCaveCull.Prepared slopedPrep = LodCaveCull.Prepare(slopedCenter, slopedNb, 0, LodCaveCull.DefaultReach,
+            preserveSurfaceSight: true, borrowRebuild: false);
+        c.False(slopedPrep.Fills(0, 20, 2 + Grid), "group-0 rising through-window ray survives across 64-bit word boundary");
+        c.False(slopedPrep.Fills(32, 20, 2 + Grid + 32), "group-0 rising through-window ray reaches center of section");
+        c.False(slopedPrep.Fills(32, 28, 65 + Grid + 32), "group-1 (baseY>=64) rising through-window ray reaches center of section");
+        c.False(slopedPrep.Fills(32, 40, 254 - (Grid + 32)), "group-0 falling through-window ray reaches center of section");
+        c.False(slopedPrep.Fills(32, 48, 256 - (Grid + 32)), "group-1 (baseY>=64) falling through-window ray reaches center of section");
+
+        // Blocking wx=5 (outside target) must plug ALL FOUR sloped rays in the center section!
+        SectionSnapshot?[] slopedBlockedNb = SolidEightNeighbors(tallTop);
+        slopedBlockedNb[0] = Fixtures.Snap(BuildSlopedSection(0, blockAtWx5: true));
+        slopedBlockedNb[1] = slopedNb[1];
+        LodCaveCull.Prepared slopedBlocked = LodCaveCull.Prepare(slopedCenter, slopedBlockedNb, 0, LodCaveCull.DefaultReach,
+            preserveSurfaceSight: true, borrowRebuild: false);
+        c.True(slopedBlocked.Fills(32, 20, 2 + Grid + 32), "outside-target blocker plugs group-0 rising ray");
+        c.True(slopedBlocked.Fills(32, 28, 65 + Grid + 32), "outside-target blocker plugs group-1 rising ray");
+        c.True(slopedBlocked.Fills(32, 40, 254 - (Grid + 32)), "outside-target blocker plugs group-0 falling ray");
+        c.True(slopedBlocked.Fills(32, 48, 256 - (Grid + 32)), "outside-target blocker plugs group-1 falling ray");
+
+        // Case C: exact boundary count == worldHeight (worldHeight = 192, topY = 190 -> maxStart = 0, groupLen = 1)
+        const int exactTop = 190; // worldHeight = 192 == span
+        LodSection BuildExactSlope(int xOffset)
+        {
+            LodSection s = MakeSolidSection(exactTop);
+            for (int x = 0; x < Grid; x++)
+            {
+                int wx = xOffset + x;
+                int y = wx; // y(0)=0 .. y(191)=191 (highest 2 cells are sky above exactTop=190)
+                if (y < exactTop)
+                {
+                    s.SetColumn(LodSection.ColumnIndex(x, 30), y > 0
+                        ? new[] { LodSection.PackRun(rock, exactTop, y + 1), LodSection.PackRun(rock, y, 0) }
+                        : new[] { LodSection.PackRun(rock, exactTop, 1) });
+                }
+            }
+            return s;
+        }
+        SectionSnapshot?[] exactNb = SolidEightNeighbors(exactTop);
+        exactNb[0] = Fixtures.Snap(BuildExactSlope(0));
+        exactNb[1] = Fixtures.Snap(BuildExactSlope(Grid * 2));
+        LodCaveCull.Prepared exactPrep = LodCaveCull.Prepare(Fixtures.Snap(BuildExactSlope(Grid)), exactNb,
+            0, LodCaveCull.DefaultReach, preserveSurfaceSight: true, borrowRebuild: false);
+        c.False(exactPrep.Fills(32, 30, Grid + 32), "count == worldHeight preserves the single valid sloped ray");
+        // Verify raw daylight/sight parity against the legacy daylight path at the exact count == worldHeight boundary.
+        byte[] exactFast = exactPrep.CellsSpan.ToArray();
+        byte[] exactLegacy;
+        try
+        {
+            LodCaveCull.ForceLegacyDaylightForChecks = true;
+            exactLegacy = LodCaveCull.Prepare(Fixtures.Snap(BuildExactSlope(Grid)), exactNb,
+                0, LodCaveCull.DefaultReach, preserveSurfaceSight: true, borrowRebuild: false).CellsSpan.ToArray();
+        }
+        finally
+        {
+            LodCaveCull.ForceLegacyDaylightForChecks = false;
+        }
+        c.True(exactFast.AsSpan().SequenceEqual(exactLegacy),
+            "count == worldHeight matches legacy daylight raw bytes exactly");
+    }
+
+    /// <summary>
+    /// Verifies CollectSide's conservative bounds on two adversarial run layouts:
+    ///  1. A zero-height slab right at cur above an overlapping solid run [10, 16) leaves only
+    ///     the uncovered upper wall [16, 20) exposed at x=11 (not the covered [10, 16) lower half).
+    ///  2. An out-of-order thin run below yBottom followed by a solid cover [10, 20) still
+    ///     skips the thin run and hides the shared wall at x=11 completely.
+    /// </summary>
+    static void ZeroHeightSlabSideBounds(Check c)
+    {
+        static List<(float MinY, float MaxY)> WallQuadsOnPlaneX(MeshResult mesh, float planeX)
+        {
+            var spans = new List<(float, float)>();
+            for (int t = 0; t + 5 < mesh.IndexCount; t += 6)
+            {
+                int i0 = mesh.Indices[t], i1 = mesh.Indices[t + 1], i2 = mesh.Indices[t + 2], i3 = mesh.Indices[t + 4];
+                if (i3 >= mesh.VertexCount) continue;
+                // Collect unique vertices of the two triangles forming one quad
+                float minX = float.PositiveInfinity, maxX = float.NegativeInfinity;
+                float minY = float.PositiveInfinity, maxY = float.NegativeInfinity;
+                for (int k = 0; k < 6; k++)
+                {
+                    int v = mesh.Indices[t + k];
+                    float x = mesh.Xyz[v * 3];
+                    float y = mesh.Xyz[v * 3 + 1];
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                }
+                if (MathF.Abs(minX - planeX) < 0.01f && MathF.Abs(maxX - planeX) < 0.01f && maxY > minY + 0.01f)
+                    spans.Add((minY, maxY));
+            }
+            return spans;
+        }
+
+        // Case 1: Zero-height slab at cur (20) above solid [10, 16) on east neighbor (x=11).
+        var s = new LodSection();
+        int stone = s.FindOrAddPaletteEntry(blockId: 1, color: 0x00808080, flags: 0);
+        int slab = s.FindOrAddPaletteEntry(blockId: 2, color: 0x00909090, flags: LodPaletteEntry.FlagHalf);
+        s.SetColumn(LodSection.ColumnIndex(10, 10), new[] { LodSection.PackRun(stone, 20, 10) });
+        s.SetColumn(LodSection.ColumnIndex(11, 10), new[]
+        {
+            LodSection.PackRun(slab, 20, 20),
+            LodSection.PackRun(stone, 16, 10),
+        });
+        var job = Fixtures.Job(s, key: LodWorld.SectionKey(0, 0, 0), neighbors: new SectionSnapshot?[8]);
+        job.CaveCullReach = 0;
+        job.HalfBlockLevels = 1;
+        job.OpaqueOutput = LodGpuGeometryRetention.All;
+        MeshResult mesh = LodMesher.BuildMesh(job, pooledOutput: false);
+        List<(float MinY, float MaxY)> slabWalls = WallQuadsOnPlaneX(mesh, 11f);
+        c.Eq(1, slabWalls.Count, "zero-height slab at cur exposes exactly one shared wall quad at x=11");
+        c.True(slabWalls.Count == 1 && MathF.Abs(slabWalls[0].MinY - 16f) < 0.01f && MathF.Abs(slabWalls[0].MaxY - 20f) < 0.01f,
+            "the exposed shared wall spans [16, 20) only, keeping [10, 16) covered by the solid run below");
+
+        // Case 2: Out-of-order thin run [3, 4) before solid cover [10, 20) on east neighbor (x=11)
+        // must NOT trigger an early break before the thin filter; shared wall at x=11 must stay hidden.
+        var sThin = new LodSection();
+        int stoneT = sThin.FindOrAddPaletteEntry(blockId: 1, color: 0x00808080, flags: 0);
+        int thinT = sThin.FindOrAddPaletteEntry(blockId: 2, color: 0x00408040, flags: LodPaletteEntry.FlagThin);
+        sThin.SetColumn(LodSection.ColumnIndex(10, 10), new[] { LodSection.PackRun(stoneT, 20, 10) });
+        sThin.SetColumn(LodSection.ColumnIndex(11, 10), new[]
+        {
+            LodSection.PackRun(thinT, 4, 3),
+            LodSection.PackRun(stoneT, 20, 10),
+        });
+        var thinJob = Fixtures.Job(sThin, key: LodWorld.SectionKey(0, 0, 0), neighbors: new SectionSnapshot?[8]);
+        thinJob.CaveCullReach = 0;
+        thinJob.OpaqueOutput = LodGpuGeometryRetention.All;
+        MeshResult thinMesh = LodMesher.BuildMesh(thinJob, pooledOutput: false);
+        List<(float MinY, float MaxY)> thinWalls = WallQuadsOnPlaneX(thinMesh, 11f);
+        c.False(thinWalls.Any(w => w.MaxY > 10.01f && w.MinY < 19.99f),
+            "out-of-order thin run below yBottom does not expose the shared solid wall [10, 20) at x=11");
     }
 }

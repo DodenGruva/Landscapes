@@ -1526,6 +1526,15 @@ public static class LodMesher
 
         for (int i = 0; i < neighborRuns.Length && cur > yBottom; i++)
         {
+            // Conservative half-block upper bound: neither TopHalf nor SubBlockSideCover can
+            // drop below RunYBottom*2. Skip positive-height runs strictly above cur before
+            // palette/flag checks; the lower-bound break stays after cover filters so an
+            // out-of-order non-covering run below yBottom cannot hide a solid cover after it.
+            ulong nRun = neighborRuns[i];
+            int rawTop = LodSection.RunYTop(nRun) * 2;
+            int rawBottom = LodSection.RunYBottom(nRun) * 2;
+            if (rawBottom >= cur && rawBottom < rawTop) continue;
+
             int nTop, nBottom;
             if (IsSubBlockRun(nb!, neighborRuns[i]))
             {
@@ -1542,8 +1551,9 @@ public static class LodMesher
                 if (IsThinRun(nb!, neighborRuns[i])) continue;
                 if (IsSnowLayerRun(nb!, neighborRuns[i])) continue;
                 if (IsCutoutRun(nb!, neighborRuns[i], cutoutsCover)) continue;
-                if (solidCoverOnly && IsTranslucentRun(nb!, neighborRuns[i])) continue;
-                if (seamPlane && SeeThroughAtSeam(nb!, neighborRuns[i])) continue;
+                if (solidCoverOnly && IsTranslucentRun(nb!, nRun)) continue;
+                if (seamPlane && SeeThroughAtSeam(nb!, nRun)) continue;
+                if (rawTop <= yBottom) break;
 
                 nTop = TopHalf(nb!, neighborRuns, i, half, surfaceHalfOnly, cave, ncx, ncz);
                 // A slab covers only its lower half on a chunk plane, whatever this level draws:

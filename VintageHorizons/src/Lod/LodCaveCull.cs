@@ -89,7 +89,6 @@ public static class LodCaveCull
         public ulong[] SightVisible = Array.Empty<ulong>();
         public ulong[] SightStateA = Array.Empty<ulong>();
         public ulong[] SightStateB = Array.Empty<ulong>();
-        public ulong[] SightThrough = Array.Empty<ulong>();
         public int[] SightColumns = Array.Empty<int>();
         public List<int>[] Buckets = Array.Empty<List<int>>();
         public readonly List<int> Pocket = new();
@@ -122,8 +121,6 @@ public static class LodCaveCull
                 else Array.Clear(SightVisible, 0, sightWords);
                 if (SightStateA.Length < words) SightStateA = new ulong[words];
                 if (SightStateB.Length < words) SightStateB = new ulong[words];
-                if (SightThrough.Length < horizontalSpan * words)
-                    SightThrough = new ulong[horizontalSpan * words];
                 if (SightColumns.Length < horizontalSpan) SightColumns = new int[horizontalSpan];
             }
 
@@ -300,6 +297,9 @@ public static class LodCaveCull
         public SectionSnapshot Self { get; }
         public bool HasBoundaryCoverage => cells != null;
         internal int WorldHeight => worldHeight;
+        internal ReadOnlySpan<byte> CellsSpan => cells == null
+            ? ReadOnlySpan<byte>.Empty
+            : cells.AsSpan(0, span * span * worldHeight);
 
         public Prepared(SectionSnapshot self)
         {
@@ -360,6 +360,9 @@ public static class LodCaveCull
         SectionSnapshot self, SectionSnapshot?[] neighbors, int level, int reach)
         => Prepare(self, neighbors, level, reach, preserveSurfaceSight: true, borrowRebuild: true);
 
+    /// <summary>Checks seam: force the original daylight seeding path for raw-byte A/B verification.</summary>
+    internal static bool ForceLegacyDaylightForChecks;
+
     /// <summary>Checks seam: inspect <see cref="Prepared"/> with surface sight on or off.</summary>
     internal static Prepared Prepare(
         SectionSnapshot self, SectionSnapshot?[] neighbors, int level, int reach,
@@ -394,9 +397,10 @@ public static class LodCaveCull
         work.Ensure(span * span * worldHeight, targetSpan * targetSpan * worldHeight,
             effectiveReach, span * span, worldHeight, span, preserveSurfaceSight);
 
-        BuildOccupancy(work, self, neighbors, span, margin, worldHeight,
-            preserveSurfaceSight);
-        SpreadDaylight(work, span, worldHeight, effectiveReach, step);
+        bool surfaceMatchesOccupancy = BuildOccupancy(work, self, neighbors, span, margin,
+            worldHeight, preserveSurfaceSight);
+        bool useBulkSky = preserveSurfaceSight && surfaceMatchesOccupancy && !ForceLegacyDaylightForChecks;
+        SpreadDaylight(work, span, worldHeight, effectiveReach, step, useBulkSky);
         if (preserveSurfaceSight) KeepSurfaceSightlines(work, span, margin, worldHeight);
 
         SectionSnapshot filled = Rebuild(work, self, span, margin, worldHeight, borrowRebuild);
@@ -467,16 +471,18 @@ public static class LodCaveCull
         return true;
     }
 
-    static void BuildOccupancy(Workspace work, SectionSnapshot self, SectionSnapshot?[] neighbors,
+    static bool BuildOccupancy(Workspace work, SectionSnapshot self, SectionSnapshot?[] neighbors,
         int span, int margin, int worldHeight, bool prepareSurfaceSight)
     {
         byte[] cells = work.Cells;
         int[] surfaceTop = work.SurfaceTop;
         ulong[] solidBits = work.SightSolid;
         int words = (worldHeight + 63) >> 6;
+        bool surfaceMatchesOccupancy = true;
 
         for (int wz = 0; wz < span; wz++)
         {
+            int rowCol = wz * span;
             for (int wx = 0; wx < span; wx++)
             {
                 if (!Locate(self, neighbors, wx, wz, margin, out SectionSnapshot section, out int col))
@@ -485,25 +491,44 @@ public static class LodCaveCull
                     continue; // uncaptured: all air (fail-open)
 
                 Span<ulong> columnRuns = section.ColumnRuns(col);
-                if (prepareSurfaceSight)
-                {
-                    surfaceTop[wz * span + wx] = columnRuns.Length == 0
-                        ? 0 : Math.Min(worldHeight, LodSection.RunYTop(columnRuns[0]));
-                }
+                int colIdx = rowCol + wx;
+                int topForSight = columnRuns.Length == 0
+                    ? 0 : Math.Clamp(LodSection.RunYTop(columnRuns[0]), 0, worldHeight);
+                if (prepareSurfaceSight) surfaceTop[colIdx] = topForSight;
 
+                int colBase = colIdx * worldHeight;
+                int bitBase = colIdx * words;
+                int occupiedTop = 0;
                 foreach (ulong run in columnRuns)
                 {
                     int yTop = Math.Min(worldHeight, LodSection.RunYTop(run));
                     int yBottom = Math.Max(0, LodSection.RunYBottom(run));
-                    for (int y = yBottom; y < yTop; y++)
+                    if (yTop <= yBottom) continue;
+
+                    if (yTop > occupiedTop) occupiedTop = yTop;
+                    cells.AsSpan(colBase + yBottom, yTop - yBottom).Fill(Solid);
+                    if (prepareSurfaceSight)
                     {
-                        cells[Index(wx, wz, y, span, worldHeight)] = Solid;
-                        if (prepareSurfaceSight)
-                            solidBits[(wz * span + wx) * words + (y >> 6)] |= 1UL << (y & 63);
+                        int first = yBottom >> 6;
+                        int last = (yTop - 1) >> 6;
+                        ulong head = ulong.MaxValue << (yBottom & 63);
+                        ulong tail = ulong.MaxValue >> (63 - ((yTop - 1) & 63));
+                        if (first == last)
+                        {
+                            solidBits[bitBase + first] |= head & tail;
+                        }
+                        else
+                        {
+                            solidBits[bitBase + first] |= head;
+                            for (int w = first + 1; w < last; w++) solidBits[bitBase + w] = ulong.MaxValue;
+                            solidBits[bitBase + last] |= tail;
+                        }
                     }
                 }
+                if (occupiedTop != topForSight) surfaceMatchesOccupancy = false;
             }
         }
+        return surfaceMatchesOccupancy;
     }
 
     // Horizontal projections for the 26-neighbour direction set. Each is combined with vertical
@@ -541,7 +566,6 @@ public static class LodCaveCull
         ulong[] visible = work.SightVisible;
         ulong[] stateA = work.SightStateA;
         ulong[] stateB = work.SightStateB;
-        ulong[] through = work.SightThrough;
         int[] columns = work.SightColumns;
         int grid = LodSection.GridSize;
         int targetMin = margin - 1;
@@ -640,34 +664,41 @@ public static class LodCaveCull
         void ScanLine(int sx, int sz, int dx, int dz)
         {
             int count = 0;
-            bool touchesTarget = false;
+            int firstTarget = -1;
+            int lastTarget = -1;
             for (int x = sx, z = sz;
                  x >= 0 && x < span && z >= 0 && z < span;
                  x += dx, z += dz)
             {
-                columns[count++] = z * span + x;
-                touchesTarget |= x >= targetMin && x <= targetMax
-                    && z >= targetMin && z <= targetMax;
+                columns[count] = z * span + x;
+                if (x >= targetMin && x <= targetMax && z >= targetMin && z <= targetMax)
+                {
+                    if (firstTarget < 0) firstTarget = count;
+                    lastTarget = count;
+                }
+                count++;
             }
-            if (!touchesTarget) return;
+            if (firstTarget < 0) return;
 
             for (int dy = -1; dy <= 1; dy++)
             {
-                Sweep(count, dy, reverse: false);
-                Sweep(count, -dy, reverse: true);
-                SweepThroughWindow(count, dy);
+                Sweep(count, dy, reverse: false, firstTarget, lastTarget);
+                Sweep(count, -dy, reverse: true, firstTarget, lastTarget);
+                SweepThroughWindow(count, dy, firstTarget, lastTarget);
             }
         }
 
-        void Sweep(int count, int dy, bool reverse)
+        void Sweep(int count, int dy, bool reverse, int firstTarget, int lastTarget)
         {
             Array.Clear(stateA, 0, words);
             ulong[] prior = stateA;
             ulong[] next = stateB;
+            int steps = reverse ? count - firstTarget : lastTarget + 1;
 
-            for (int at = 0; at < count; at++)
+            for (int stepAt = 0; stepAt < steps; stepAt++)
             {
-                int column = columns[reverse ? count - 1 - at : at];
+                int idx = reverse ? count - 1 - stepAt : stepAt;
+                int column = columns[idx];
                 int bitBase = column * words;
                 int top = surfaceTop[column];
 
@@ -693,9 +724,7 @@ public static class LodCaveCull
                     next[word] = (shifted | exterior) & ~solid[bitBase + word] & valid;
                 }
 
-                int x = column % span;
-                int z = column / span;
-                if (x >= targetMin && x <= targetMax && z >= targetMin && z <= targetMax)
+                if (reverse ? idx <= lastTarget : idx >= firstTarget)
                 {
                     for (int word = 0; word < words; word++)
                         visible[bitBase + word] |= next[word];
@@ -705,75 +734,63 @@ public static class LodCaveCull
             }
         }
 
-        void SweepThroughWindow(int count, int dy)
+        void SweepThroughWindow(int count, int dy, int firstTarget, int lastTarget)
         {
-            // Carry every air cell on the line's entry edge forward, remembering which heights
-            // survive at every column. No interior column may start a ray in this sweep.
-            Array.Clear(stateA, 0, words);
-            ulong[] prior = stateA;
-            ulong[] next = stateB;
-            for (int at = 0; at < count; at++)
+            // A straight ray across the complete window survives iff every column along
+            // 0..count-1 is air at height y(at) = y0 + at * dy inside [0, worldHeight).
+            if (dy == 0)
             {
-                int bitBase = columns[at] * words;
-                int savedBase = at * words;
                 for (int word = 0; word < words; word++)
                 {
                     int validBits = Math.Min(64, worldHeight - (word << 6));
-                    ulong valid = validBits == 64
-                        ? ulong.MaxValue : (1UL << validBits) - 1;
-                    ulong shifted = dy switch
-                    {
-                        > 0 => (prior[word] << 1)
-                            | (word > 0 ? prior[word - 1] >> 63 : 0),
-                        < 0 => (prior[word] >> 1)
-                            | (word + 1 < words ? prior[word + 1] << 63 : 0),
-                        _ => prior[word],
-                    };
-                    ulong air = ~solid[bitBase + word] & valid;
-                    next[word] = at == 0 ? air : shifted & air;
-                    through[savedBase + word] = next[word];
+                    ulong open = validBits == 64 ? ulong.MaxValue : (1UL << validBits) - 1;
+                    for (int at = 0; at < count && open != 0; at++)
+                        open &= ~solid[columns[at] * words + word];
+                    if (open == 0) continue;
+                    for (int at = firstTarget; at <= lastTarget; at++)
+                        visible[columns[at] * words + word] |= open;
                 }
-                (prior, next) = (next, prior);
+                return;
             }
 
-            // Carry the opposite edge backward. The two results must meet at the same height,
-            // proving one straight line crosses the entire available window rather than merely
-            // touching one unknown boundary.
-            Array.Clear(stateA, 0, words);
-            prior = stateA;
-            next = stateB;
-            for (int reverseAt = 0; reverseAt < count; reverseAt++)
+            // A sloped ray moves by count - 1 blocks vertically; none can stay in [0, worldHeight)
+            // when count > worldHeight.
+            if (count > worldHeight) return;
+            int maxStart = worldHeight - count;
+            for (int baseY = 0; baseY <= maxStart; baseY += 64)
             {
-                int at = count - 1 - reverseAt;
-                int column = columns[at];
-                int bitBase = column * words;
-                int savedBase = at * words;
-                for (int word = 0; word < words; word++)
+                int groupLen = Math.Min(64, maxStart - baseY + 1);
+                ulong open = groupLen == 64 ? ulong.MaxValue : (1UL << groupLen) - 1;
+                for (int at = 0; at < count && open != 0; at++)
                 {
-                    int validBits = Math.Min(64, worldHeight - (word << 6));
-                    ulong valid = validBits == 64
-                        ? ulong.MaxValue : (1UL << validBits) - 1;
-                    ulong shifted = dy switch
+                    int y = dy > 0 ? baseY + at : baseY + (count - 1 - at);
+                    int w = y >> 6;
+                    int b = y & 63;
+                    int bitBase = columns[at] * words;
+                    ulong s = b == 0
+                        ? solid[bitBase + w]
+                        : (solid[bitBase + w] >> b)
+                            | (w + 1 < words ? solid[bitBase + w + 1] << (64 - b) : 0UL);
+                    open &= ~s;
+                }
+                if (open == 0) continue;
+
+                for (int at = firstTarget; at <= lastTarget; at++)
+                {
+                    int y = dy > 0 ? baseY + at : baseY + (count - 1 - at);
+                    int w = y >> 6;
+                    int b = y & 63;
+                    int bitBase = columns[at] * words;
+                    if (b == 0)
                     {
-                        > 0 => (prior[word] >> 1)
-                            | (word + 1 < words ? prior[word + 1] << 63 : 0),
-                        < 0 => (prior[word] << 1)
-                            | (word > 0 ? prior[word - 1] >> 63 : 0),
-                        _ => prior[word],
-                    };
-                    ulong air = ~solid[bitBase + word] & valid;
-                    next[word] = reverseAt == 0 ? air : shifted & air;
+                        visible[bitBase + w] |= open;
+                    }
+                    else
+                    {
+                        visible[bitBase + w] |= open << b;
+                        if (w + 1 < words) visible[bitBase + w + 1] |= open >> (64 - b);
+                    }
                 }
-
-                int x = column % span;
-                int z = column / span;
-                if (x >= targetMin && x <= targetMax && z >= targetMin && z <= targetMax)
-                {
-                    for (int word = 0; word < words; word++)
-                        visible[bitBase + word] |= through[savedBase + word] & next[word];
-                }
-
-                (prior, next) = (next, prior);
             }
         }
     }
@@ -787,7 +804,8 @@ public static class LodCaveCull
     /// time it is written and nothing is ever revisited: the free downward step lands back
     /// in the bucket being drained, and every dimmer step lands in a later one.
     /// </summary>
-    static void SpreadDaylight(Workspace work, int span, int worldHeight, int reach, int step)
+    static void SpreadDaylight(Workspace work, int span, int worldHeight, int reach, int step,
+        bool useBulkSky)
     {
         byte[] cells = work.Cells;
         List<int>[] buckets = work.Buckets;
@@ -800,20 +818,109 @@ public static class LodCaveCull
             buckets[reach].Add(i);
         }
 
-        // Seed the four window walls and the open sky above the volume.
-        for (int y = 0; y < worldHeight; y++)
+        if (useBulkSky)
         {
+            int[] surfaceTop = work.SurfaceTop;
+            byte reachByte = (byte)reach;
+            int totalCols = span * span;
+
+            // 1. Bulk-mark unobstructed sky [surfaceTop[col], worldHeight) at full daylight without
+            // queuing it: free downward fall already reaches every cell in that range and stops at
+            // solid surfaceTop[col] - 1, upward moves stay in sky, and horizontal exits can improve
+            // only sub-surface air in a taller neighbour (seeded in step 3 below).
+            for (int col = 0; col < totalCols; col++)
+            {
+                int top = surfaceTop[col];
+                if (top < worldHeight)
+                    cells.AsSpan(col * worldHeight + top, worldHeight - top).Fill(reachByte);
+            }
+
+            // 2. Seed subterranean air on the four exterior walls at full daylight before side
+            // openings so wall cavities always retain reach rather than reach - step.
             for (int t = 0; t < span; t++)
             {
-                Seed(0, t, y);
-                Seed(span - 1, t, y);
-                Seed(t, 0, y);
-                Seed(t, span - 1, y);
+                SeedWallColumn(0, t);
+                SeedWallColumn(span - 1, t);
+                SeedWallColumn(t, 0);
+                SeedWallColumn(t, span - 1);
+            }
+
+            void SeedWallColumn(int x, int z)
+            {
+                int col = z * span + x;
+                int top = surfaceTop[col];
+                int colBase = col * worldHeight;
+                for (int y = 0; y < top; y++)
+                {
+                    int i = colBase + y;
+                    if (cells[i] != Dark) continue;
+                    cells[i] = reachByte;
+                    buckets[reach].Add(i);
+                }
+            }
+
+            // 3. Seed sub-surface horizontal openings beside shorter columns at reach - step.
+            // Must run after step 2 (exterior wall seeding) and before the bucket drain.
+            if (reach > step)
+            {
+                int sideLevel = reach - step;
+                byte sideByte = (byte)sideLevel;
+                List<int> sideBucket = buckets[sideLevel];
+
+                void SeedSideOpening(int colBase, int yFrom, int yTo)
+                {
+                    for (int y = yFrom; y < yTo; y++)
+                    {
+                        int i = colBase + y;
+                        if (cells[i] != Dark) continue;
+                        cells[i] = sideByte;
+                        sideBucket.Add(i);
+                    }
+                }
+
+                for (int z = 0; z < span; z++)
+                {
+                    int rowCol = z * span;
+                    for (int x = 0; x < span; x++)
+                    {
+                        int col = rowCol + x;
+                        int top = surfaceTop[col];
+                        if (x + 1 < span)
+                        {
+                            int eastCol = col + 1;
+                            int eastTop = surfaceTop[eastCol];
+                            if (eastTop > top) SeedSideOpening(eastCol * worldHeight, top, eastTop);
+                            else if (top > eastTop) SeedSideOpening(col * worldHeight, eastTop, top);
+                        }
+                        if (z + 1 < span)
+                        {
+                            int southCol = col + span;
+                            int southTop = surfaceTop[southCol];
+                            if (southTop > top) SeedSideOpening(southCol * worldHeight, top, southTop);
+                            else if (top > southTop) SeedSideOpening(col * worldHeight, southTop, top);
+                        }
+                    }
+                }
             }
         }
-        for (int z = 0; z < span; z++)
+        else
         {
-            for (int x = 0; x < span; x++) Seed(x, z, worldHeight - 1);
+            // Original seeding path: retained when surface sight / surfaceTop data is unavailable
+            // or when a column's first run differs from its occupied top.
+            for (int y = 0; y < worldHeight; y++)
+            {
+                for (int t = 0; t < span; t++)
+                {
+                    Seed(0, t, y);
+                    Seed(span - 1, t, y);
+                    Seed(t, 0, y);
+                    Seed(t, span - 1, y);
+                }
+            }
+            for (int z = 0; z < span; z++)
+            {
+                for (int x = 0; x < span; x++) Seed(x, z, worldHeight - 1);
+            }
         }
 
         void Spread(int x, int z, int y, int value)
@@ -837,10 +944,8 @@ public static class LodCaveCull
                 int i = bucket[at];
                 if (cells[i] != level) continue;              // a brighter path got here first
 
-                int y = i % worldHeight;
-                int column = i / worldHeight;
-                int x = column % span;
-                int z = column / span;
+                int column = Math.DivRem(i, worldHeight, out int y);
+                int z = Math.DivRem(column, span, out int x);
 
                 Spread(x, z, y - 1, level == reach ? reach : level - 1);
                 Spread(x, z, y + 1, level - 1);
@@ -898,11 +1003,8 @@ public static class LodCaveCull
                     continue;
                 }
 
-                bool anyFilled = false;
-                for (int y = columnBottom; y < columnTop && !anyFilled; y++)
-                {
-                    if (cells[Index(wx, wz, y, span, worldHeight)] == Dark) anyFilled = true;
-                }
+                bool anyFilled = cells.AsSpan(Index(wx, wz, columnBottom, span, worldHeight),
+                    columnTop - columnBottom).IndexOf(Dark) >= 0;
                 if (!anyFilled)
                 {
                     foreach (ulong run in source) runs.Add(run);

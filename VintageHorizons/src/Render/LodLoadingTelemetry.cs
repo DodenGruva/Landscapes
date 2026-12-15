@@ -80,6 +80,24 @@ internal sealed class LodLoadingTelemetry
     public bool NeedsFreeze => started && !frozen;
     public bool IsFrozen => frozen;
 
+    /// <summary>
+    /// Rejects non-finite coordinates and an all-zero Frame-1 <c>CameraPos</c> placeholder
+    /// while the player entity already has a real non-zero position, while still accepting a
+    /// genuine spawn at world origin (0, 0, 0).
+    /// </summary>
+    public static bool IsUsableCamera(double camX, double camY, double camZ,
+        double posX, double posY, double posZ)
+    {
+        if (!double.IsFinite(camX) || !double.IsFinite(camY) || !double.IsFinite(camZ)
+            || !double.IsFinite(posX) || !double.IsFinite(posY) || !double.IsFinite(posZ))
+        {
+            return false;
+        }
+        bool camZero = camX == 0.0 && camY == 0.0 && camZ == 0.0;
+        bool posNonZero = posX != 0.0 || posY != 0.0 || posZ != 0.0;
+        return !(camZero && posNonZero);
+    }
+
     // ---- Live sample state ----
     ulong[] covered = Array.Empty<ulong>();
     ulong[] ground = Array.Empty<ulong>();
@@ -560,7 +578,8 @@ internal sealed class LodLoadingTelemetry
             return text.Append("; no usable camera, nothing sampled").ToString();
         }
 
-        text.Append(CultureInfo.InvariantCulture, $" | cells of {CellBlocks} blocks within {range}: start any {FrozenAnyCells}, target {FrozenTargetCells}, sectors ")
+        text.Append(CultureInfo.InvariantCulture,
+                $" | cells of {CellBlocks} blocks within {range} at ({originX:0},{originZ:0}): start any {FrozenAnyCells}, target {FrozenTargetCells}, sectors ")
             .Append(string.Join(',', FrozenSectorCells));
         if (FrozenL0OutsideVanillaCells >= 0)
         {
