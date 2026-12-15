@@ -10,6 +10,9 @@ public static class RadialDemandChecks
         RefinementAndOuterCoverageShareTheNextWave(c);
         ClosestFoundationReachesFinestStoredLevel(c);
         FoundationAndOutwardWindowsStayBoundedTogether(c);
+        SameWaveCardinalSidePriorityPreservesSectorFairness(c);
+        ContinuousPendingStallTriggersBoundedLookAhead(c);
+        SharedIdleCapacityTransferRespectsLiveBounds(c);
     }
 
     static void ExactRowsExcludeStructuralAncestors(Check c)
@@ -161,6 +164,207 @@ public static class RadialDemandChecks
             "outward progress retains at least one outstanding slot per radial lane");
         c.True(LodTerrainRenderer.OutwardDemandRequestsPerFrame > 0,
             "near-first acceleration never stops the outward wave");
+    }
+
+    static void SameWaveCardinalSidePriorityPreservesSectorFairness(Check c)
+    {
+        const double camera = 6432; // inside L0 (100, 100)
+        // Dense +X sector ((103,100), (105,100), (106,100)) competing with opposite -X ((97,100)).
+        long nearNonNb = LodWorld.SectionKey(0, 103, 100);
+        long anchor = LodWorld.SectionKey(0, 105, 100);
+        long farCardinal = LodWorld.SectionKey(0, 106, 100);
+        long opp = LodWorld.SectionKey(0, 97, 100);
+        var available = new[] { nearNonNb, anchor, farCardinal, opp };
+        var pending = new HashSet<long>();
+        var requested = new List<long>();
+        var planner = new LodRadialDemandPlanner(sectorCount: 8, outstandingLimit: 8, requestsPerFrame: 2);
+
+        // Pump 1 with 2-start budget: must give one start to +X and one start to -X (sector fairness).
+        planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 2048,
+            _ => false, pending.Contains, _ => false,
+            k => { pending.Add(k); requested.Add(k); return true; });
+        c.Eq(2, requested.Count, "first pump uses both starts");
+        c.True(requested.Contains(nearNonNb) && requested.Contains(opp),
+            "dense sector does not starve opposite sparse sector under a 2-start budget");
+
+        // Explicit same-wave cardinal preference over a nearer same-sector non-neighbour:
+        // admit anchor (105,100), then offer both nearer non-neighbour (104,101) and farther
+        // cardinal neighbour (106,100) in +X; (106,100) must be chosen first.
+        long nonNbCloser = LodWorld.SectionKey(0, 104, 101);
+        var prefAvail = new[] { anchor, nonNbCloser, farCardinal };
+        var prefPending = new HashSet<long>();
+        var prefRequested = new List<long>();
+        var prefPlanner = new LodRadialDemandPlanner(sectorCount: 8, outstandingLimit: 8, requestsPerFrame: 1);
+        prefPlanner.Pump(new[] { anchor }, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 2048,
+            _ => false, prefPending.Contains, _ => false,
+            k => { prefPending.Add(k); prefRequested.Add(k); return true; });
+        c.Eq(anchor, prefRequested[0], "anchor admitted first");
+        prefPlanner.Pump(prefAvail, 2, LodWorld.DetailPolicyRevision, camera, camera, 0, 2048,
+            _ => false, prefPending.Contains, _ => false,
+            k => { prefPending.Add(k); prefRequested.Add(k); return true; });
+        c.Eq(farCardinal, prefRequested[1],
+            "same-wave cardinal neighbour of an admitted key beats a nearer non-neighbour in the same sector");
+
+        // Verify out-of-range keys are never pulled by side priority.
+        long outOfRange = LodWorld.SectionKey(0, 200, 100);
+        prefPlanner.Pump(new[] { anchor, outOfRange }, 3, LodWorld.DetailPolicyRevision, camera, camera, 0, 512,
+            _ => false, prefPending.Contains, _ => false,
+            k => { prefPending.Add(k); prefRequested.Add(k); return true; });
+        c.False(prefRequested.Contains(outOfRange), "side priority never pulls out-of-range keys");
+    }
+
+    static void ContinuousPendingStallTriggersBoundedLookAhead(Check c)
+    {
+        const double camera = 7680;
+        long w0 = LodWorld.SectionKey(6, 1, 1);           // wave 0 (sector A)
+        long w1SameLane = LodWorld.SectionKey(5, 3, 3);   // wave 1 (same lane as w0)
+        long w1OtherLane = LodWorld.SectionKey(6, 2, 1);  // wave 1 (different lane)
+        long w2OtherLane = LodWorld.SectionKey(5, 5, 3);  // wave 2 (different lane)
+        var available = new[] { w0, w1SameLane, w1OtherLane, w2OtherLane };
+        var ready = new HashSet<long>();
+        var pending = new HashSet<long>();
+        var planner = new LodRadialDemandPlanner(sectorCount: 8, outstandingLimit: 8, requestsPerFrame: 8);
+
+        // Rejected request at wave 0 must NOT start the stall timer.
+        planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
+            ready.Contains, pending.Contains, _ => false, _ => false, nowMs: 0);
+        planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
+            ready.Contains, pending.Contains, _ => false, _ => false, nowMs: 500);
+        c.Eq(0, pending.Count, "rejected wave-0 requests do not trigger look-ahead");
+
+        // Now admit w0 cleanly at t=1000: Pump 1 must NOT look ahead immediately.
+        planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
+            ready.Contains, pending.Contains, _ => false, k => pending.Add(k), nowMs: 1000);
+        c.SeqEq(new[] { w0 }, pending.ToArray(), "fresh wave-0 admission does not look ahead");
+
+        // First fully-pending observation at t=1050 starts the stall timer; at t=1199 (149ms) still no look-ahead.
+        planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
+            ready.Contains, pending.Contains, _ => false, k => pending.Add(k), nowMs: 1050);
+        planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
+            ready.Contains, pending.Contains, _ => false, k => pending.Add(k), nowMs: 1199);
+        c.SeqEq(new[] { w0 }, pending.ToArray(), "no look-ahead at 149 ms continuous stall");
+
+        // At t=1200 (150ms): other lane at W+1 starts; same lane stays blocked behind w0; W+2 never starts.
+        planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
+            ready.Contains, pending.Contains, _ => false, k => pending.Add(k), nowMs: 1200);
+        c.True(pending.Contains(w1OtherLane), "at 150 ms stall, another lane at W+1 starts via look-ahead");
+        c.False(pending.Contains(w1SameLane), "same lane behind stalled W item stays blocked");
+        c.False(pending.Contains(w2OtherLane), "look-ahead never jumps to W+2");
+
+        // Reserve 2 slots for W retries: with outstandingLimit=3 and 1 pending at W, look-ahead budget is 0.
+        var tightPending = new HashSet<long>();
+        var tightPlanner = new LodRadialDemandPlanner(sectorCount: 8, outstandingLimit: 3, requestsPerFrame: 8);
+        tightPlanner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
+            _ => false, tightPending.Contains, _ => false, k => tightPending.Add(k), nowMs: 0);
+        tightPlanner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
+            _ => false, tightPending.Contains, _ => false, k => tightPending.Add(k), nowMs: 10);
+        tightPlanner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
+            _ => false, tightPending.Contains, _ => false, k => tightPending.Add(k), nowMs: 500);
+        c.SeqEq(new[] { w0 }, tightPending.ToArray(),
+            "look-ahead keeps two slots reserved for W retries");
+    }
+
+    static void SharedIdleCapacityTransferRespectsLiveBounds(Check c)
+    {
+        // Idle foundation lends all 24 slots and 6 starts to outward (total 32 / 8).
+        var idle = LodTerrainRenderer.ComputeSharedDemandBudgets(
+            foundationPending: 0, outwardPending: 0, foundationStarted: 0);
+        c.Eq((24, 32, 8), idle, "idle foundation lends its full 24/6 allowance to outward");
+
+        // Outward borrowed 12 extra slots (20 pending): when foundation wakes up, loans are subtracted
+        // so foundation gets 12 (12 + 20 = 32) and outward never exceeds the shared 32 cap.
+        var wakeup = LodTerrainRenderer.ComputeSharedDemandBudgets(
+            foundationPending: 12, outwardPending: 20, foundationStarted: 6);
+        c.Eq((12, 20, 2), wakeup, "foundation wake-up subtracts outward loans while outward keeps 2 starts");
+
+        // Full contention: foundation holds 24/6, outward retains its reserved 8/2.
+        var full = LodTerrainRenderer.ComputeSharedDemandBudgets(
+            foundationPending: 24, outwardPending: 8, foundationStarted: 6);
+        c.Eq((24, 8, 2), full, "under full contention both bands stay at their exact 24/6 and 8/2 shares");
+
+        // Live two-planner loop: outward borrows all 32 slots while foundation is idle, then
+        // foundation wakes up while outward repeatedly finishes and tries to refill. Preparing
+        // both planners' admissions first ensures foundation reclaims every freed slot immediately!
+        // Place 48 distinct L1 rows inside the L1 band [foundationRadius, ThresholdForLevel(2))
+        // so all 48 share the exact same outward wave and can fill all 32 borrowed slots cleanly.
+        const double camera = 6432;
+        int foundationRadius = (int)Math.Ceiling(LodWorld.ThresholdForLevel(1));
+        int l2Radius = (int)Math.Floor(LodWorld.ThresholdForLevel(2));
+        double ringRadius = foundationRadius + Math.Min(256, Math.Max(128, (l2Radius - foundationRadius) * 0.5));
+        int centerS1 = (int)Math.Floor(camera / 128.0);
+        var outwardSet = new HashSet<long>();
+        for (int dz = -20; dz <= 20 && outwardSet.Count < 48; dz++)
+        {
+            for (int dx = -20; dx <= 20 && outwardSet.Count < 48; dx++)
+            {
+                long k = LodWorld.SectionKey(1, centerS1 + dx, centerS1 + dz);
+                double d = Math.Sqrt(LodWorld.NearestDistanceSqTo(k, camera, camera));
+                if (d > foundationRadius + 16 && d < l2Radius - 16 && LodWorld.WantedLevelForSq(d * d) == 1)
+                    outwardSet.Add(k);
+            }
+        }
+        var outwardKeys = outwardSet.ToList();
+        _ = ringRadius;
+        var foundationKeys = new List<long>
+        {
+            LodWorld.SectionKey(0, 100, 100),
+            LodWorld.SectionKey(0, 101, 100),
+            LodWorld.SectionKey(0, 100, 101),
+            LodWorld.SectionKey(0, 99, 100),
+        };
+        var ready = new HashSet<long>();
+        var pending = new HashSet<long>();
+        var foundation = new LodRadialDemandPlanner(
+            outstandingLimit: LodTerrainRenderer.FoundationDemandOutstanding,
+            requestsPerFrame: LodTerrainRenderer.FoundationDemandRequestsPerFrame);
+        var outward = new LodRadialDemandPlanner(
+            outstandingLimit: LodTerrainRenderer.OutwardDemandOutstanding,
+            requestsPerFrame: LodTerrainRenderer.OutwardDemandRequestsPerFrame);
+
+        void PumpPair(IEnumerable<long> avail, int rev, long nowMs)
+        {
+            foundation.PrepareAdmissions(avail, rev, LodWorld.DetailPolicyRevision, camera, camera,
+                0, foundationRadius, ready.Contains, pending.Contains, _ => false);
+            outward.PrepareAdmissions(avail, rev, LodWorld.DetailPolicyRevision, camera, camera,
+                foundationRadius, 32768, ready.Contains, pending.Contains, _ => false);
+            int loans = Math.Max(0, outward.PendingCount - LodTerrainRenderer.OutwardDemandOutstanding);
+            int fLimit = Math.Max(0, LodTerrainRenderer.FoundationDemandOutstanding - loans);
+            int fBefore = foundation.RequestsStarted;
+            foundation.Pump(avail, rev, LodWorld.DetailPolicyRevision, camera, camera,
+                0, foundationRadius, ready.Contains, pending.Contains, _ => false,
+                k => pending.Add(k), nowMs: nowMs,
+                outstandingLimitOverride: fLimit,
+                requestsPerFrameOverride: LodTerrainRenderer.FoundationDemandRequestsPerFrame);
+            int fStarted = foundation.RequestsStarted - fBefore;
+            (_, int oLimit, int oStarts) = LodTerrainRenderer.ComputeSharedDemandBudgets(
+                foundation.PendingCount, outward.PendingCount, fStarted);
+            outward.Pump(avail, rev, LodWorld.DetailPolicyRevision, camera, camera,
+                foundationRadius, 32768, ready.Contains, pending.Contains, _ => false,
+                k => pending.Add(k), nowMs: nowMs,
+                outstandingLimitOverride: oLimit,
+                requestsPerFrameOverride: oStarts);
+        }
+
+        // Phase 1: only outward rows exist; outward borrows up to 32 slots across frames.
+        for (int f = 0; f < 6; f++) PumpPair(outwardKeys, rev: 1, nowMs: f * 16);
+        int borrowed = outward.PendingCount;
+        c.True(borrowed > LodTerrainRenderer.OutwardDemandOutstanding && borrowed <= 32,
+            $"idle foundation lets outward borrow past 8 up to 32 (borrowed={borrowed})");
+
+        // Phase 2: foundation wakes up with 4 nearby L0 rows while outward completes 1 row per frame.
+        var combined = outwardKeys.Concat(foundationKeys).ToList();
+        int fBeforeWake = foundation.RequestsStarted;
+        for (int step = 0; step < 4; step++)
+        {
+            long finishedOutward = pending.First(k => LodWorld.KeyLevel(k) == 1);
+            pending.Remove(finishedOutward);
+            ready.Add(finishedOutward);
+            PumpPair(combined, rev: 2, nowMs: 200 + step * 16);
+            c.True(foundation.PendingCount + outward.PendingCount <= 32,
+                "live combined pending count stays within the shared 32-slot ceiling");
+        }
+        c.Eq(fBeforeWake + 4, foundation.RequestsStarted,
+            "foundation immediately reclaims every freed slot on wake-up without being starved by outward");
     }
 
     static LodWorld RingOfL0Rows()

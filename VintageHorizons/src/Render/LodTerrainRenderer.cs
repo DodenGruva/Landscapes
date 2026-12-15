@@ -36,12 +36,13 @@ public partial class LodTerrainRenderer : IRenderer
         : PreVanillaRenderOrder;
     public int RenderRange => 9999;
 
-    const int MeshSchedulesPerFrame = 4;
+    const int MeshSchedulesPerFrame = 6;
     const int MeshUploadsPerFrame = 4;
     // Initial frame-local ceilings. Item caps remain as a final safety rail, while live
     // telemetry records enough time/byte/backlog evidence to tune these without guessing.
     internal const long MeshSnapshotMaxBytesPerFrame = 2 * 1024 * 1024;
     internal const double MeshSnapshotMaxMillisecondsPerFrame = 1.0;
+    internal const long SideWaitMaxMilliseconds = 100;
     internal const long MaxInFlightMeshRetainedBytes = 64L * 1024 * 1024;
     internal const long MeshUploadMaxBytesPerFrame = 4 * 1024 * 1024;
     internal const double MeshUploadMaxMillisecondsPerFrame = 2.0;
@@ -217,6 +218,7 @@ public partial class LodTerrainRenderer : IRenderer
     public long FirstMeshPublications { get; private set; }
     public long ReplacementMeshPublications { get; private set; }
     public long FailedMeshResults { get; private set; }
+    public long SupersededMeshResultsCancelled { get; private set; }
     public long EpochRejectedMeshResults { get; private set; }
     public long TextureModeRejectedMeshResults { get; private set; }
     public long OpaqueDrawCalls { get; private set; }
@@ -1680,6 +1682,7 @@ public partial class LodTerrainRenderer : IRenderer
         FirstMeshPublications = 0;
         ReplacementMeshPublications = 0;
         FailedMeshResults = 0;
+        SupersededMeshResultsCancelled = 0;
         EpochRejectedMeshResults = 0;
         TextureModeRejectedMeshResults = 0;
         OpaqueDrawCalls = 0;
@@ -1795,6 +1798,15 @@ public partial class LodTerrainRenderer : IRenderer
     /// newer job for the same key.
     /// </summary>
     readonly Dictionary<long, long> meshJobInFlight = new();
+
+    readonly record struct ActiveMeshJobState(
+        long JobId, long WorldEpoch, long RenderRevision, long TextureModeRevision,
+        MeshCancellation Cancellation);
+
+    // Lightweight per-key cancellation metadata (never retains SectionSnapshots).
+    readonly Dictionary<long, ActiveMeshJobState> activeMeshJobs = new();
+    // Non-renewing first-deferral timestamps for resident L0-L3 keys waiting on LoadsInFlight sides.
+    readonly Dictionary<long, long> sideWaitFirstMs = new();
 
     /// <summary>Never reset, so ids stay unique across worlds as well as within one.</summary>
     long nextMeshJobId;
@@ -3837,17 +3849,58 @@ public partial class LodTerrainRenderer : IRenderer
         || (world.Sections.TryGetValue(key, out LodSection? section)
             && section.CapturedColumns == 0);
 
+    internal static (int FoundationLimit, int OutwardLimit, int OutwardStarts) ComputeSharedDemandBudgets(
+        int foundationPending, int outwardPending, int foundationStarted)
+    {
+        int outwardLoans = Math.Max(0, outwardPending - OutwardDemandOutstanding);
+        int foundationLimit = Math.Max(0, FoundationDemandOutstanding - outwardLoans);
+        int unusedFoundationSlots = Math.Max(0, FoundationDemandOutstanding - foundationPending);
+        int unusedFoundationStarts = Math.Max(0, FoundationDemandRequestsPerFrame - foundationStarted);
+        return (foundationLimit,
+            OutwardDemandOutstanding + unusedFoundationSlots,
+            OutwardDemandRequestsPerFrame + unusedFoundationStarts);
+    }
+
     void PlanRadialDemand()
     {
         // The first configured transition is exactly the area whose final target is L0.
         // Prepare it under the player even while vanilla suppresses the cache: movement
         // may expose those meshes later, and discovering a coarse fallback at that point
         // looks like terrain regressed. Its independent planner lets this foundation keep
-        // refining while outward coverage also advances.
+        // refining while outward coverage also advances, lending idle slots and starts to
+        // outward demand within the shared 32-outstanding / 8-starts budget.
+        long nowMs = Environment.TickCount64;
         int foundationRadius = (int)Math.Ceiling(LodWorld.ThresholdForLevel(1));
         int outer = FarViewDistanceCap > 0
             ? FarViewDistanceCap
             : LodRadialDemandPlanner.UnlimitedPlanningRadius;
+        // Refresh BOTH planners' admissions before computing shared-budget loans so any slot
+        // freed by a finished outward mesh is immediately claimable by foundation demand.
+        foundationDemand.PrepareAdmissions(
+            world.AvailableDataSet,
+            world.AvailableDataRevision,
+            LodWorld.DetailPolicyRevision,
+            camPos.X,
+            camPos.Z,
+            0,
+            foundationRadius,
+            radialDemandReady,
+            radialDemandPending,
+            radialDemandTerminal);
+        radialDemand.PrepareAdmissions(
+            world.AvailableDataSet,
+            world.AvailableDataRevision,
+            LodWorld.DetailPolicyRevision,
+            camPos.X,
+            camPos.Z,
+            foundationRadius,
+            outer,
+            radialDemandReady,
+            radialDemandPending,
+            radialDemandTerminal);
+        int outwardLoans = Math.Max(0, radialDemand.PendingCount - OutwardDemandOutstanding);
+        int foundationLimit = Math.Max(0, FoundationDemandOutstanding - outwardLoans);
+        int foundationBefore = foundationDemand.RequestsStarted;
         foundationDemand.Pump(
             world.AvailableDataSet,
             world.AvailableDataRevision,
@@ -3859,7 +3912,13 @@ public partial class LodTerrainRenderer : IRenderer
             radialDemandReady,
             radialDemandPending,
             radialDemandTerminal,
-            startRadialDemand);
+            startRadialDemand,
+            nowMs: nowMs,
+            outstandingLimitOverride: foundationLimit,
+            requestsPerFrameOverride: FoundationDemandRequestsPerFrame);
+        int foundationStarted = foundationDemand.RequestsStarted - foundationBefore;
+        (_, int outwardLimit, int outwardStarts) = ComputeSharedDemandBudgets(
+            foundationDemand.PendingCount, radialDemand.PendingCount, foundationStarted);
         radialDemand.Pump(
             world.AvailableDataSet,
             world.AvailableDataRevision,
@@ -3871,7 +3930,10 @@ public partial class LodTerrainRenderer : IRenderer
             radialDemandReady,
             radialDemandPending,
             radialDemandTerminal,
-            startRadialDemand);
+            startRadialDemand,
+            nowMs: nowMs,
+            outstandingLimitOverride: outwardLimit,
+            requestsPerFrameOverride: outwardStarts);
     }
 
     public string DescribeRadialDemand() => $"inner {foundationDemand.Describe()}; "
@@ -3964,8 +4026,74 @@ public partial class LodTerrainRenderer : IRenderer
     /// </summary>
     void PruneRenderDirty()
     {
+        MarkSupersededMeshJobs();
         dirtyScheduler.Refresh(world.RenderDirty, camPos.X, camPos.Z,
             LodWorld.DetailPolicyRevision, keepRenderDirty);
+    }
+
+    /// <summary>Signals cooperative cancellation for every currently tracked in-flight mesh job.</summary>
+    internal void CancelInFlightMeshJobs()
+    {
+        foreach (ActiveMeshJobState state in activeMeshJobs.Values)
+            state.Cancellation.MarkSuperseded();
+    }
+
+    void MarkSupersededMeshJobs()
+    {
+        if (activeMeshJobs.Count == 0) return;
+        long epoch = currentWorldEpoch();
+        foreach ((long key, ActiveMeshJobState state) in activeMeshJobs)
+        {
+            if (state.Cancellation.IsSuperseded) continue;
+            if (state.WorldEpoch != epoch
+                || state.TextureModeRevision != textureModeRevision
+                || world.RenderDirty.Revision(key) != state.RenderRevision)
+            {
+                state.Cancellation.MarkSuperseded();
+            }
+        }
+    }
+
+    internal static bool ShouldDeferForLoadingSides(
+        long key, LodWorld world, Dictionary<long, long> sideWaitFirstMs, long nowMs)
+    {
+        // Coarse panorama gates (L4-L6) never wait; non-resident keys must start their own load.
+        if (LodWorld.KeyLevel(key) >= 4 || !world.Sections.ContainsKey(key))
+        {
+            sideWaitFirstMs.Remove(key);
+            return false;
+        }
+
+        bool anySideLoading = false;
+        for (int d = 0; d < 4; d++)
+        {
+            long nk = LodWorld.NeighborKey(key, d == 0 ? -1 : d == 1 ? 1 : 0, d == 2 ? -1 : d == 3 ? 1 : 0);
+            if (!world.Sections.ContainsKey(nk)
+                && world.HasDataSet.Contains(nk)
+                && !world.LoadFailed.Contains(nk)
+                && world.LoadsInFlight.Contains(nk))
+            {
+                anySideLoading = true;
+                break;
+            }
+        }
+
+        if (!anySideLoading)
+        {
+            sideWaitFirstMs.Remove(key);
+            return false;
+        }
+
+        if (!sideWaitFirstMs.TryGetValue(key, out long firstMs))
+        {
+            sideWaitFirstMs[key] = nowMs;
+            return true;
+        }
+
+        // Keep the expired timestamp through any retained-byte or snapshot-budget restore so
+        // the same dirty obligation cannot restart a fresh 100 ms wait; cleared on submission,
+        // examination with no loading sides, removal, world reset, or empty LoadsInFlight.
+        return nowMs - firstMs < SideWaitMaxMilliseconds;
     }
 
     bool KeepRenderDirty(long key) => HasAnyMesh(key)
@@ -3987,6 +4115,8 @@ public partial class LodTerrainRenderer : IRenderer
     void ScheduleMeshJobs()
     {
         if (!renderPathConfigured) return;
+        MarkSupersededMeshJobs();
+        if (world.LoadsInFlight.Count == 0 && sideWaitFirstMs.Count > 0) sideWaitFirstMs.Clear();
         if (world.RenderDirty.Count == 0) return;
         if (worker.PendingMeshes >= maxWorkerMeshBacklog)
         {
@@ -4047,12 +4177,19 @@ public partial class LodTerrainRenderer : IRenderer
 
         // Empty/missing candidates charge neither work budget, so keep a separate hard
         // examination limit. Priority lookup itself stays independent of dirty-set size.
+        long scheduleNowMs = Environment.TickCount64;
+        Predicate<long>? sideWaitSoftDefer = world.LoadsInFlight.Count > 0
+            ? key => ShouldDeferForLoadingSides(key, world, sideWaitFirstMs, scheduleNowMs)
+            : null;
         int examinations = MeshSchedulesPerFrame + MeshLoadRequestsPerFrame;
-        int priorityExaminationBudget = examinations + meshJobInFlight.Count + world.LoadsInFlight.Count;
+        int priorityExaminationBudget = examinations + meshJobInFlight.Count
+            + world.LoadsInFlight.Count + sideWaitFirstMs.Count;
         while (meshBudget > 0 && loadBudget > 0 && examinations-- > 0
             && dirtyScheduler.TryTake(world.RenderDirty, keepRenderDirty,
                 renderDirtyBlocked, priorityExaminationBudget,
-                out long best))
+                out long best,
+                softDeferred: sideWaitSoftDefer,
+                allowSoftFallback: worker.ActiveOrQueuedMeshes < worker.MeshThreads))
         {
             // Non-blocking: an evicted section starts a background reload and is
             // re-requested by the radial planner once it lands, rather than stalling
@@ -4204,13 +4341,19 @@ public partial class LodTerrainRenderer : IRenderer
             }
 
             meshBudget--;
+            sideWaitFirstMs.Remove(best);
             long jobId = ++nextMeshJobId;
+            long jobEpoch = currentWorldEpoch();
+            var cancellation = new MeshCancellation();
             meshJobInFlight[best] = jobId;
+            activeMeshJobs[best] = new ActiveMeshJobState(
+                jobId, jobEpoch, renderRevision, textureModeRevision, cancellation);
             worker.EnqueueMesh(new MeshJob
             {
-                WorldEpoch = currentWorldEpoch(),
+                WorldEpoch = jobEpoch,
                 Key = best,
                 JobId = jobId,
+                Cancellation = cancellation,
                 ContentRevision = contentRevision,
                 RenderRevision = renderRevision,
                 Self = self,
@@ -4347,6 +4490,7 @@ public partial class LodTerrainRenderer : IRenderer
         result.WorldEpoch != currentEpoch
         || !IsActiveMeshJob(inFlight, result.Key, result.JobId)
         || result.Failed
+        || result.Superseded
         || result.RenderRevision != dirty.Revision(result.Key)
         || result.TextureModeRevision != textureModeRevision;
 
@@ -4445,7 +4589,13 @@ public partial class LodTerrainRenderer : IRenderer
                 // same key is obsolete by construction: the newer job owns the obligation.
                 if (!TryReleaseMeshJob(meshJobInFlight, result.Key, result.JobId))
                 {
+                    if (result.Superseded) SupersededMeshResultsCancelled++;
                     continue;
+                }
+                if (activeMeshJobs.TryGetValue(result.Key, out ActiveMeshJobState releasedState)
+                    && releasedState.JobId == result.JobId)
+                {
+                    activeMeshJobs.Remove(result.Key);
                 }
 
                 // A build that threw comes back as a terminal outcome so the slot above is
@@ -4464,6 +4614,21 @@ public partial class LodTerrainRenderer : IRenderer
                         // The halted marker has no mesh behind it; give eviction a way to age it out.
                         lastResidencyMs[result.Key] = Environment.TickCount64;
                         QueueMeshEvictionCheck(result.Key);
+                    }
+                    continue;
+                }
+
+                // Cooperatively cancelled before finishing: release the slot cleanly without
+                // counting a build fault or consuming failure retries, and preserve any live mesh.
+                if (result.Superseded)
+                {
+                    SupersededMeshResultsCancelled++;
+                    if (result.WorldEpoch == currentEpoch
+                        && (result.RenderRevision != world.RenderDirty.Revision(result.Key)
+                            || result.TextureModeRevision != textureModeRevision)
+                        && !world.RenderDirty.Contains(result.Key))
+                    {
+                        world.RenderDirty.Add(result.Key);
                     }
                     continue;
                 }
@@ -4938,6 +5103,7 @@ public partial class LodTerrainRenderer : IRenderer
         arenaUploadFailed.Remove(key);
         transientMirrorRetries.Remove(key);
         meshBuildFailureRetries.Remove(key);
+        sideWaitFirstMs.Remove(key);
         meshedWithoutNeighbor.Remove(key);
         RemoveTemporalOcclusionQuery(key);
         if (!HasAnyMesh(key)) return;
@@ -6347,6 +6513,7 @@ public partial class LodTerrainRenderer : IRenderer
 
         textureSlotsReady = enabled;
         unchecked { textureModeRevision++; }
+        CancelInFlightMeshJobs();
 
         int queued = 0;
         foreach (long key in opaqueSections)
@@ -13069,6 +13236,9 @@ public partial class LodTerrainRenderer : IRenderer
         appliedZFar = 0;
         EffectiveFarDistance = LodFarDistance.MinimumProjectionDistance;
         TerrainFadeDistance = LodFarDistance.MinimumProjectionDistance;
+        CancelInFlightMeshJobs();
+        activeMeshJobs.Clear();
+        sideWaitFirstMs.Clear();
         meshJobInFlight.Clear();
         meshBuildFailureRetries.Clear();
         lastResidencyMs.Clear();

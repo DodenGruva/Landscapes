@@ -25,6 +25,8 @@ public static class LoadingCorrectnessChecks
         ReplacementClearsTracking(c);
         WorkerPublishesTerminalFailure(c);
         WorkerAccountsForQueuedAndLateMeshes(c);
+        CooperativeCancellationAccounting(c);
+        SoftDeferredReadyOvertakeAndSideWait(c);
         MixedUploadAllowances(c);
         FailureRetriesThenHalts(c);
         FailureAfterNewerRevision(c);
@@ -327,6 +329,191 @@ public static class LoadingCorrectnessChecks
             if (shutdown == null) worker.Dispose();
             else shutdown.Wait(5000);
         }
+    }
+
+    static void CooperativeCancellationAccounting(Check c)
+    {
+        // 1. Pre-build cancellation skips build(job) completely, publishes one zero-byte
+        //    Superseded result, never increments MeshErrors, and drains OutstandingMeshBytes to 0.
+        int buildCalls = 0;
+        SectionSnapshot snapshot = SectionSnapshot.Of(Fixtures.SolidSection());
+        using (var worker = new LodWorker(job =>
+        {
+            Interlocked.Increment(ref buildCalls);
+            return LodMesher.BuildMesh(job, pooledOutput: true);
+        }, meshThreadCount: 1))
+        {
+            var cancel = new MeshCancellation();
+            cancel.MarkSuperseded();
+            worker.EnqueueMesh(new MeshJob
+            {
+                WorldEpoch = 7, Key = A, JobId = 101, RenderRevision = 2, TextureModeRevision = 3,
+                Cancellation = cancel, Self = snapshot, Neighbors = new SectionSnapshot?[8],
+                EstimatedRetainedBytes = snapshot.EstimatedRetainedBytes,
+            });
+            WaitFor(() => worker.PendingMeshResults == 1 && worker.ActiveOrQueuedMeshes == 0);
+            c.Eq(0, buildCalls, "a pre-cancelled job skips the mesher callback completely");
+            c.Eq(0, worker.MeshErrors, "cooperative cancellation never increments MeshErrors");
+            c.Eq(0L, worker.OutstandingMeshBytes, "a superseded result releases all snapshot bytes");
+            c.True(worker.TryTakeMeshResult(out MeshResult? cancelled) && cancelled != null,
+                "a superseded job still publishes one terminal outcome to release its slot");
+            c.True(cancelled!.Superseded && !cancelled.Failed && !cancelled.ArraysPooled
+                && cancelled.ComputeRetainedBytes() == 0 && cancelled.EstimatedUploadBytes == 0,
+                "the superseded outcome is zero-byte, non-failed, and carries empty unpooled arrays");
+            c.Eq((7L, A, 101L, 2L, 3L),
+                (cancelled.WorldEpoch, cancelled.Key, cancelled.JobId,
+                    cancelled.RenderRevision, cancelled.TextureModeRevision),
+                "and preserves exact job identity for safe slot release");
+
+            var inFlight = new Dictionary<long, long> { [A] = 101 };
+            var dirty = new LodRenderDirtySet();
+            dirty.Add(A);
+            c.True(LodTerrainRenderer.IsPreUploadDiscard(cancelled, 7, inFlight, dirty, 3),
+                "a superseded result drains on the zero-GPU discard allowance");
+            worker.ReleaseMeshResult(cancelled);
+            c.Eq(0L, worker.OutstandingMeshBytes, "releasing the superseded result leaves zero bytes");
+        }
+
+        // 2. Direct LodMesher.BuildMesh checkpoint returns a zero-byte Superseded result.
+        long keyB = LodWorld.NeighborKey(A, 1, 0);
+        var midCancel = new MeshCancellation();
+        midCancel.MarkSuperseded();
+        MeshResult midResult = LodMesher.BuildMesh(new MeshJob
+        {
+            WorldEpoch = 9, Key = keyB, JobId = 202, RenderRevision = 4, TextureModeRevision = 5,
+            Cancellation = midCancel, Self = snapshot, Neighbors = new SectionSnapshot?[8],
+            CaveCullReach = LodCaveCull.DefaultReach,
+        }, pooledOutput: true);
+        c.True(midResult.Superseded && !midResult.Failed && !midResult.ArraysPooled
+            && midResult.VertexCount == 0 && midResult.ComputeRetainedBytes() == 0,
+            "LodMesher.BuildMesh exits cleanly with an unpooled zero-byte Superseded result");
+
+        // 3. Cancel queued + active jobs, clear work, and verify counters return to zero cleanly.
+        using var started = new ManualResetEventSlim(false);
+        using var gate = new ManualResetEventSlim(false);
+        var activeCancel = new MeshCancellation();
+        var queuedCancel = new MeshCancellation();
+        using (var worker = new LodWorker(job =>
+        {
+            started.Set();
+            gate.Wait(5000);
+            return LodMesher.BuildMesh(job, pooledOutput: true);
+        }, meshThreadCount: 1))
+        {
+            worker.EnqueueMesh(new MeshJob
+            {
+                WorldEpoch = 7, Key = A, JobId = 301, Cancellation = activeCancel,
+                Self = snapshot, Neighbors = new SectionSnapshot?[8],
+                EstimatedRetainedBytes = snapshot.EstimatedRetainedBytes,
+            });
+            c.True(started.Wait(5000), "active job enters worker");
+            worker.EnqueueMesh(new MeshJob
+            {
+                WorldEpoch = 7, Key = keyB, JobId = 302, Cancellation = queuedCancel,
+                Self = snapshot, Neighbors = new SectionSnapshot?[8],
+                EstimatedRetainedBytes = snapshot.EstimatedRetainedBytes,
+            });
+            activeCancel.MarkSuperseded();
+            queuedCancel.MarkSuperseded();
+            worker.ClearMeshWork();
+            gate.Set();
+            WaitFor(() => worker.ActiveOrQueuedMeshes == 0);
+            while (worker.TryTakeMeshResult(out MeshResult? late))
+                worker.ReleaseMeshResult(late);
+            c.Eq(0L, worker.OutstandingMeshBytes, "cancelling and clearing returns outstanding bytes to zero");
+            c.Eq(0L, worker.PendingMeshBytes, "and pending snapshot bytes to zero");
+            c.Eq(0L, worker.PendingMeshResultBytes, "and pending result bytes to zero");
+            c.Eq(0, worker.ActiveOrQueuedMeshes, "and active/queued count to zero");
+        }
+    }
+
+    static void SoftDeferredReadyOvertakeAndSideWait(Check c)
+    {
+        // 1. Soft-preference overtake in LodRenderDirtyScheduler.TryTake
+        // Scheduler snaps priorities to cell center (128, 128), so (2, 2) is nearest.
+        var dirty = new LodRenderDirtySet();
+        long nearKey = LodWorld.SectionKey(0, 2, 2);
+        long midKey = LodWorld.SectionKey(0, 4, 2);
+        long farKey = LodWorld.SectionKey(0, 6, 2);
+        dirty.Add(nearKey);
+        dirty.Add(midKey);
+        dirty.Add(farKey);
+        long nearRevBefore = dirty.Revision(nearKey);
+
+        var scheduler = new LodRenderDirtyScheduler();
+        scheduler.Refresh(dirty, 32, 32, 1.0, _ => true);
+
+        // Near and mid are soft-deferred; far is ready -> far overtakes both without advancing revisions.
+        var soft = new HashSet<long> { nearKey, midKey };
+        c.True(scheduler.TryTake(dirty, _ => true, _ => false, examinationBudget: 16,
+            out long picked, softDeferred: soft.Contains, allowSoftFallback: false),
+            "ready work deeper in the heap overtakes soft-deferred heads");
+        c.Eq(farKey, picked, "the ready section is picked ahead of soft-deferred closer sections");
+        c.True(dirty.Contains(nearKey) && dirty.Contains(midKey),
+            "soft-deferred keys stay in RenderDirty");
+        c.Eq(nearRevBefore, dirty.Revision(nearKey),
+            "soft deferral does not advance RenderDirty revision");
+
+        // No ready work left: allowSoftFallback=false yields nothing; allowSoftFallback=true picks nearest.
+        c.False(scheduler.TryTake(dirty, _ => true, _ => false, examinationBudget: 16,
+            out _, softDeferred: soft.Contains, allowSoftFallback: false),
+            "without idle fallback, soft-deferred keys remain waiting");
+        c.True(scheduler.TryTake(dirty, _ => true, _ => false, examinationBudget: 16,
+            out long fallback, softDeferred: soft.Contains, allowSoftFallback: true),
+            "with idle-worker fallback, the nearest soft-deferred key progresses immediately");
+        c.Eq(nearKey, fallback, "idle fallback picks the nearest deferred key");
+
+        // 2. ShouldDeferForLoadingSides: L0-L3 resident vs coarse L4, non-resident, 100ms non-renewing, arrival/fail.
+        var world = new LodWorld();
+        long center = LodWorld.SectionKey(0, 10, 10);
+        long east = LodWorld.NeighborKey(center, 1, 0);
+        long coarse = LodWorld.SectionKey(4, 1, 1);
+        long coarseEast = LodWorld.NeighborKey(coarse, 1, 0);
+        world.InstallLoaded(center, Fixtures.SolidSection());
+        world.InstallStoredKey(0, 11, 10, applyToParent: false);
+        world.InstallLoaded(coarse, Fixtures.SolidSection());
+        world.InstallStoredKey(4, 2, 1, applyToParent: false);
+        world.LoadsInFlight.Add(east);
+        world.LoadsInFlight.Add(coarseEast);
+
+        var waits = new Dictionary<long, long>();
+        c.True(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 1000),
+            "resident L0 with an in-flight cardinal side defers on first check");
+        c.True(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 1099),
+            "stays deferred at 99 ms (below 100 ms cap)");
+        c.False(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 1100),
+            "expires at 100 ms non-renewing deadline");
+        c.True(waits.ContainsKey(center),
+            "expired timestamp stays recorded through a budget restore so the same obligation cannot restart a 100 ms wait");
+        c.False(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 1105),
+            "re-examining after a budget restore stays expired rather than restarting the wait");
+        waits.Remove(center); // simulates submission clearing the entry
+
+        // Coarse L4 gate never defers even when its side is loading.
+        c.False(LodTerrainRenderer.ShouldDeferForLoadingSides(coarse, world, waits, nowMs: 2000),
+            "coarse L4-L6 panorama gates never defer behind loading sides");
+
+        // Non-resident section never defers (must start its own disk load).
+        long missing = LodWorld.SectionKey(0, 12, 10);
+        world.InstallStoredKey(0, 12, 10, applyToParent: false);
+        c.False(LodTerrainRenderer.ShouldDeferForLoadingSides(missing, world, waits, nowMs: 2000),
+            "non-resident keys never defer so their own disk read starts immediately");
+
+        // Neighbour arrival or terminal failure immediately clears deferral.
+        c.True(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 2000),
+            "starts a fresh deferral while east is loading");
+        world.InstallLoaded(east, Fixtures.SolidSection());
+        world.LoadsInFlight.Remove(east);
+        c.False(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 2010),
+            "neighbour arrival wakes the section immediately");
+        long west = LodWorld.NeighborKey(center, -1, 0);
+        world.InstallStoredKey(0, 9, 10, applyToParent: false);
+        world.LoadsInFlight.Add(west);
+        c.True(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 3000),
+            "defers while west is loading");
+        world.LoadFailed.Add(west);
+        c.False(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 3010),
+            "failed neighbour immediately clears deferral");
     }
 
     static void MixedUploadAllowances(Check c)
@@ -709,8 +896,19 @@ public static class LoadingCorrectnessChecks
         c.True(arrival.Contains("QueueSeamRepairsForArrival(", StringComparison.Ordinal),
             "arrivals use the same repair helper the checks exercise");
         c.True(renderer.Contains("JobId = jobId,", StringComparison.Ordinal)
-            && renderer.Contains("meshJobInFlight[best] = jobId;", StringComparison.Ordinal),
-            "scheduling records the id it gives the job");
+            && renderer.Contains("meshJobInFlight[best] = jobId;", StringComparison.Ordinal)
+            && renderer.Contains("activeMeshJobs[best] = new ActiveMeshJobState(", StringComparison.Ordinal),
+            "scheduling records the id and lightweight cancellation handle without retaining snapshots");
+        c.True(reset.Contains("CancelInFlightMeshJobs()", StringComparison.Ordinal)
+            && reset.Contains("activeMeshJobs.Clear()", StringComparison.Ordinal)
+            && reset.Contains("sideWaitFirstMs.Clear()", StringComparison.Ordinal),
+            "a world reset cancels active mesh jobs and clears tracking tables");
+
+        string modSystem = Source("VintageHorizonsModSystem.cs");
+        int cancelIdx = modSystem.IndexOf("renderer.CancelInFlightMeshJobs();", StringComparison.Ordinal);
+        int closeIdx = modSystem.IndexOf("pipeline.Close();", StringComparison.Ordinal);
+        c.True(cancelIdx >= 0 && closeIdx > cancelIdx,
+            "world leave signals mesh cancellation before pipeline.Close() drains persistence");
 
         string pipeline = Source("Lod", "LodPipeline.cs");
         string install = Body(pipeline, "void InstallLoadedSections(LodPipelineTickBudgets budgets)");

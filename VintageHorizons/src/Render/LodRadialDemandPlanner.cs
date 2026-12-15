@@ -10,6 +10,8 @@ internal sealed class LodRadialDemandPlanner
     internal const int DefaultSectorCount = 8;
     internal const int DefaultOutstandingLimit = 32;
     internal const int DefaultRequestsPerFrame = 8;
+    internal const long DefaultWaveLookAheadDelayMs = 150;
+    internal const int LookAheadReservedSlots = 2;
     internal const int AnchorBlocks = LodRenderDirtyScheduler.PriorityCellBlocks;
     internal const int UnlimitedPlanningRadius = LodWorld.MaxLevelThreshold;
 
@@ -18,7 +20,7 @@ internal sealed class LodRadialDemandPlanner
     readonly int requestsPerFrame;
     readonly List<Candidate>[] lanes;
     readonly HashSet<long> candidateKeys = new();
-    readonly HashSet<long> admitted = new();
+    readonly Dictionary<long, int> admitted = new();
     readonly List<long> completedAdmissions = new();
 
     int sourceRevision = int.MinValue;
@@ -28,6 +30,8 @@ internal sealed class LodRadialDemandPlanner
     int innerRadius = int.MinValue;
     int outerRadius = int.MinValue;
     int nextSector;
+    int stalledWave = -1;
+    long stalledSinceMs = -1;
 
     readonly record struct Candidate(long Key, int Wave, double DistanceSq);
 
@@ -49,7 +53,12 @@ internal sealed class LodRadialDemandPlanner
     internal int RebuildCount { get; private set; }
     internal int CurrentWave { get; private set; } = -1;
 
-    internal void Pump(
+    /// <summary>
+    /// Rebuilds the lane index if inputs changed and retires completed/terminal admissions
+    /// without starting new work. Call on both planners before computing shared-budget loans
+    /// so freshly freed outward slots are immediately claimable by foundation demand.
+    /// </summary>
+    internal void PrepareAdmissions(
         IEnumerable<long> availableData,
         int currentSourceRevision,
         int currentDetailRevision,
@@ -59,8 +68,7 @@ internal sealed class LodRadialDemandPlanner
         int requestedOuterRadius,
         Predicate<long> ready,
         Predicate<long> pending,
-        Predicate<long> terminal,
-        Func<long, bool> request)
+        Predicate<long> terminal)
     {
         int nextAnchorX = CellFor(cameraX);
         int nextAnchorZ = CellFor(cameraZ);
@@ -78,31 +86,109 @@ internal sealed class LodRadialDemandPlanner
         }
 
         RefreshAdmissions(ready, pending, terminal);
+    }
 
-        int capacity = outstandingLimit - admitted.Count;
-        int requestBudget = Math.Min(requestsPerFrame, capacity);
-        while (requestBudget > 0)
+    internal void Pump(
+        IEnumerable<long> availableData,
+        int currentSourceRevision,
+        int currentDetailRevision,
+        double cameraX,
+        double cameraZ,
+        int requestedInnerRadius,
+        int requestedOuterRadius,
+        Predicate<long> ready,
+        Predicate<long> pending,
+        Predicate<long> terminal,
+        Func<long, bool> request,
+        long nowMs = 0,
+        int? outstandingLimitOverride = null,
+        int? requestsPerFrameOverride = null)
+    {
+        PrepareAdmissions(availableData, currentSourceRevision, currentDetailRevision,
+            cameraX, cameraZ, requestedInnerRadius, requestedOuterRadius,
+            ready, pending, terminal);
+
+        int effectiveOutstanding = Math.Max(0, outstandingLimitOverride ?? outstandingLimit);
+        int effectiveRequestsPerFrame = Math.Max(0, requestsPerFrameOverride ?? requestsPerFrame);
+        int capacity = Math.Max(0, effectiveOutstanding - admitted.Count);
+        int requestBudget = Math.Min(effectiveRequestsPerFrame, capacity);
+
+        int minimumWave = MinimumUnresolvedWave(ready, terminal);
+        CurrentWave = minimumWave == int.MaxValue ? -1 : minimumWave;
+        if (minimumWave == int.MaxValue)
         {
-            int minimumWave = MinimumUnresolvedWave(ready, terminal);
-            CurrentWave = minimumWave == int.MaxValue ? -1 : minimumWave;
-            if (minimumWave == int.MaxValue) break;
-
-            bool startedAny = false;
-            for (int offset = 0; offset < sectorCount && requestBudget > 0; offset++)
+            stalledWave = -1;
+            stalledSinceMs = -1;
+        }
+        else if (requestBudget > 0)
+        {
+            bool sawRequestableAtMin = false;
+            while (requestBudget > 0)
             {
-                int sector = (nextSector + offset) % sectorCount;
-                if (!TryFindRequestable(sector, minimumWave,
-                    ready, pending, terminal, out long key)) continue;
-                if (!request(key)) continue;
+                minimumWave = MinimumUnresolvedWave(ready, terminal);
+                CurrentWave = minimumWave == int.MaxValue ? -1 : minimumWave;
+                if (minimumWave == int.MaxValue) break;
 
-                admitted.Add(key);
-                RequestsStarted++;
-                requestBudget--;
-                startedAny = true;
+                bool startedAny = false;
+                for (int offset = 0; offset < sectorCount && requestBudget > 0; offset++)
+                {
+                    int sector = (nextSector + offset) % sectorCount;
+                    if (!TryFindRequestable(sector, minimumWave,
+                        ready, pending, terminal, out long key, out int keyWave)) continue;
+                    sawRequestableAtMin = true;
+                    if (!request(key)) continue;
+
+                    admitted[key] = keyWave;
+                    RequestsStarted++;
+                    requestBudget--;
+                    startedAny = true;
+                }
+
+                nextSector = (nextSector + 1) % sectorCount;
+                if (!startedAny) break;
             }
 
-            nextSector = (nextSector + 1) % sectorCount;
-            if (!startedAny) break;
+            if (sawRequestableAtMin || minimumWave == int.MaxValue)
+            {
+                stalledWave = -1;
+                stalledSinceMs = -1;
+            }
+            else
+            {
+                // Every unresolved item at minimumWave is pending (not rejected): track continuous
+                // stall and allow bounded one-wave look-ahead in other lanes after 150 ms while
+                // keeping two slots reserved for minimumWave retries.
+                if (stalledWave != minimumWave)
+                {
+                    stalledWave = minimumWave;
+                    stalledSinceMs = nowMs;
+                }
+                else if (nowMs - stalledSinceMs >= DefaultWaveLookAheadDelayMs)
+                {
+                    int lookAheadBudget = Math.Min(requestBudget,
+                        Math.Max(0, effectiveOutstanding - admitted.Count - LookAheadReservedSlots));
+                    int lookAheadWave = minimumWave + 1;
+                    while (lookAheadBudget > 0)
+                    {
+                        bool startedAny = false;
+                        for (int offset = 0; offset < sectorCount && lookAheadBudget > 0; offset++)
+                        {
+                            int sector = (nextSector + offset) % sectorCount;
+                            if (!TryFindRequestable(sector, lookAheadWave,
+                                ready, pending, terminal, out long key, out int keyWave)) continue;
+                            if (!request(key)) continue;
+
+                            admitted[key] = keyWave;
+                            RequestsStarted++;
+                            lookAheadBudget--;
+                            startedAny = true;
+                        }
+
+                        nextSector = (nextSector + 1) % sectorCount;
+                        if (!startedAny) break;
+                    }
+                }
+            }
         }
 
         CountReady(ready, terminal);
@@ -151,11 +237,19 @@ internal sealed class LodRadialDemandPlanner
         }
 
         completedAdmissions.Clear();
-        foreach (long key in admitted)
+        foreach (long key in admitted.Keys)
         {
             if (!candidateKeys.Contains(key)) completedAdmissions.Add(key);
         }
         foreach (long key in completedAdmissions) admitted.Remove(key);
+        // Keep admitted wave tags synced to the rebuilt camera/detail policy.
+        foreach (List<Candidate> lane in lanes)
+        {
+            foreach (Candidate candidate in lane)
+            {
+                if (admitted.ContainsKey(candidate.Key)) admitted[candidate.Key] = candidate.Wave;
+            }
+        }
 
         sourceRevision = currentSourceRevision;
         detailRevision = currentDetailRevision;
@@ -163,6 +257,8 @@ internal sealed class LodRadialDemandPlanner
         anchorZ = nextAnchorZ;
         innerRadius = boundedInner;
         outerRadius = boundedOuter;
+        stalledWave = -1;
+        stalledSinceMs = -1;
         RequiredCount = candidateKeys.Count;
         RebuildCount++;
     }
@@ -170,7 +266,7 @@ internal sealed class LodRadialDemandPlanner
     void RefreshAdmissions(Predicate<long> ready, Predicate<long> pending, Predicate<long> terminal)
     {
         completedAdmissions.Clear();
-        foreach (long key in admitted)
+        foreach (long key in admitted.Keys)
         {
             if (ready(key) || terminal(key) || !candidateKeys.Contains(key) || !pending(key))
                 completedAdmissions.Add(key);
@@ -194,21 +290,50 @@ internal sealed class LodRadialDemandPlanner
     }
 
     bool TryFindRequestable(int sector, int maximumWave,
-        Predicate<long> ready, Predicate<long> pending, Predicate<long> terminal, out long key)
+        Predicate<long> ready, Predicate<long> pending, Predicate<long> terminal,
+        out long key, out int keyWave)
     {
         key = 0;
+        keyWave = 0;
         List<Candidate> lane = lanes[sector];
         int laneWave = int.MaxValue;
+        bool haveFallback = false;
+        long fallbackKey = 0;
         foreach (Candidate candidate in lane)
         {
             if (ready(candidate.Key) || terminal(candidate.Key)) continue;
             if (laneWave == int.MaxValue) laneWave = candidate.Wave;
-            if (candidate.Wave != laneWave || laneWave > maximumWave) return false;
+            if (candidate.Wave != laneWave || laneWave > maximumWave) break;
             if (pending(candidate.Key)) continue;
-            key = candidate.Key;
-            return true;
+            if (!haveFallback)
+            {
+                haveFallback = true;
+                fallbackKey = candidate.Key;
+                if (admitted.Count == 0) break;
+            }
+            // Prefer an in-range same-wave cardinal neighbour of an already-admitted section
+            // within this sector's turn so adjacent rows load together without pulling outer rings
+            // or borrowing adjacency across waves during look-ahead.
+            if (IsAdjacentToAdmittedInWave(candidate.Key, laneWave))
+            {
+                key = candidate.Key;
+                keyWave = laneWave;
+                return true;
+            }
         }
-        return false;
+        if (!haveFallback) return false;
+        key = fallbackKey;
+        keyWave = laneWave;
+        return true;
+    }
+
+    bool IsAdjacentToAdmittedInWave(long key, int wave)
+    {
+        if (admitted.Count == 0) return false;
+        return (admitted.TryGetValue(LodWorld.NeighborKey(key, -1, 0), out int w0) && w0 == wave)
+            || (admitted.TryGetValue(LodWorld.NeighborKey(key, 1, 0), out int w1) && w1 == wave)
+            || (admitted.TryGetValue(LodWorld.NeighborKey(key, 0, -1), out int w2) && w2 == wave)
+            || (admitted.TryGetValue(LodWorld.NeighborKey(key, 0, 1), out int w3) && w3 == wave);
     }
 
     void CountReady(Predicate<long> ready, Predicate<long> terminal)

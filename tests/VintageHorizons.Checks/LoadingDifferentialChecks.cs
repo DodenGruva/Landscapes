@@ -74,6 +74,7 @@ public static class LoadingDifferentialChecks
         RawDaylightParityAndEdgeCases(c);
         SlopedThroughWindowRays(c);
         ZeroHeightSlabSideBounds(c);
+        LateDiagonalArrivalIsCullingOnly(c);
         TallToShortWorkspaceReuse(c);
         MeshFieldDigestVerification(c);
     }
@@ -1429,5 +1430,184 @@ public static class LoadingDifferentialChecks
         List<(float MinY, float MaxY)> thinWalls = WallQuadsOnPlaneX(thinMesh, 11f);
         c.False(thinWalls.Any(w => w.MaxY > 10.01f && w.MinY < 19.99f),
             "out-of-order thin run below yBottom does not expose the shared solid wall [10, 20) at x=11");
+    }
+
+    /// <summary>
+    /// Positive-control proof that accepting late diagonal neighbour arrivals as culling-only
+    /// (without forcing a seam repair) is visually safe:
+    ///  1. With NW diagonal absent, a buried corner cavity stays open (fail-open).
+    ///  2. With NW diagonal present, that buried cell fills, every cell filled in the absent
+    ///     case remains filled (monotone subset), and all exterior/top/cardinal-border faces
+    ///     remain identical, including when a cardinal neighbour published with NW absent.
+    /// </summary>
+    static void LateDiagonalArrivalIsCullingOnly(Check c)
+    {
+        const int rock = 0;
+        const int topY = 96;
+        LodSection MakeCornerCave()
+        {
+            LodSection s = MakeSolidSection(topY);
+            // Buried cavity touching the NW corner (cx=0..6, cz=0..6, y=20..26), completely roofed
+            // by 70 blocks of rock (> reach 64) and connecting into the west/north galleries.
+            for (int z = 0; z <= 6; z++)
+            {
+                for (int x = 0; x <= 6; x++)
+                {
+                    s.SetColumn(LodSection.ColumnIndex(x, z), new[]
+                    {
+                        LodSection.PackRun(rock, topY, 26),
+                        LodSection.PackRun(rock, 20, 0),
+                    });
+                }
+            }
+            return s;
+        }
+
+        // West and North cardinal neighbours have a buried corridor reaching toward the NW corner
+        // so light from an absent NW diagonal floods through the corner into (cx=3, cz=3, y=22),
+        // while solid rock seals the exterior surface and cardinal edges when NW is present.
+        LodSection MakeWestWithCornerGallery()
+        {
+            LodSection s = MakeSolidSection(topY);
+            for (int z = 0; z <= 6; z++)
+            {
+                for (int x = Grid - 10; x < Grid; x++)
+                {
+                    s.SetColumn(LodSection.ColumnIndex(x, z), new[]
+                    {
+                        LodSection.PackRun(rock, topY, 26),
+                        LodSection.PackRun(rock, 20, 0),
+                    });
+                }
+            }
+            return s;
+        }
+
+        LodSection MakeNorthWithCornerGallery()
+        {
+            LodSection s = MakeSolidSection(topY);
+            for (int z = Grid - 10; z < Grid; z++)
+            {
+                for (int x = 0; x <= 6; x++)
+                {
+                    s.SetColumn(LodSection.ColumnIndex(x, z), new[]
+                    {
+                        LodSection.PackRun(rock, topY, 26),
+                        LodSection.PackRun(rock, 20, 0),
+                    });
+                }
+            }
+            return s;
+        }
+
+        SectionSnapshot self = Fixtures.Snap(MakeCornerCave());
+        SectionSnapshot west = Fixtures.Snap(MakeWestWithCornerGallery());
+        SectionSnapshot north = Fixtures.Snap(MakeNorthWithCornerGallery());
+        SectionSnapshot solid = Fixtures.Snap(MakeSolidSection(topY));
+
+        var nbAbsentNw = new SectionSnapshot?[] { west, solid, north, solid, null, solid, solid, solid };
+        var nbPresentNw = new SectionSnapshot?[] { west, solid, north, solid, solid, solid, solid, solid };
+
+        CaveOutcome absent = CaptureCaveOutcome(self, nbAbsentNw, 0, LodCaveCull.DefaultReach,
+            preserveSurfaceSight: true, borrowRebuild: false);
+        CaveOutcome present = CaptureCaveOutcome(self, nbPresentNw, 0, LodCaveCull.DefaultReach,
+            preserveSurfaceSight: true, borrowRebuild: false);
+
+        static bool MaskBit(CaveOutcome o, int cx, int cz, int y)
+        {
+            int bit = ((cz + 1) * BorderSpan + (cx + 1)) * o.WorldHeight + y;
+            return (o.FillMask[bit >> 6] & (1UL << (bit & 63))) != 0;
+        }
+
+        // Positive control: with NW absent, buried corner cell (3,3,22) stays open; with NW present, it fills.
+        c.False(MaskBit(absent, 3, 3, 22), "positive control: absent NW diagonal fails open on buried corner cavity");
+        c.True(MaskBit(present, 3, 3, 22), "present NW diagonal fills the buried corner cavity");
+
+        // Monotonicity: every cell filled when NW is absent stays filled when NW arrives (culling-only).
+        bool monotone = true;
+        for (int w = 0; w < absent.FillMask.Length; w++)
+        {
+            if ((absent.FillMask[w] & ~present.FillMask[w]) != 0)
+            {
+                monotone = false;
+                break;
+            }
+        }
+        c.True(monotone, "late diagonal arrival only adds fills and never un-fills previously filled cells");
+
+        // Mesh check: top surface (y == topY) and cardinal-border surface geometry stay intact;
+        // present-NW mesh has strictly fewer vertices than absent-NW mesh (cave faces removed only).
+        var jobAbsent = new MeshJob
+        {
+            Key = LodWorld.SectionKey(0, 1, 1), Self = self, Neighbors = nbAbsentNw,
+            CaveCullReach = LodCaveCull.DefaultReach, OpaqueOutput = LodGpuGeometryRetention.All,
+        };
+        var jobPresent = new MeshJob
+        {
+            Key = LodWorld.SectionKey(0, 1, 1), Self = self, Neighbors = nbPresentNw,
+            CaveCullReach = LodCaveCull.DefaultReach, OpaqueOutput = LodGpuGeometryRetention.All,
+        };
+        MeshResult meshAbsent = LodMesher.BuildMesh(jobAbsent, pooledOutput: false);
+        MeshResult meshPresent = LodMesher.BuildMesh(jobPresent, pooledOutput: false);
+        c.True(meshPresent.VertexCount < meshAbsent.VertexCount,
+            "present NW diagonal removes buried cave geometry rather than adding faces");
+
+        // Surface cap at y=topY AND all shared cardinal-border faces (x=0, z=0) must be identical
+        // across absent/present NW, proving the late diagonal changes buried cave geometry only.
+        static List<(float MinX, float MaxX, float MinY, float MaxY, float MinZ, float MaxZ)> QuadsMatching(
+            MeshResult mesh, Func<float, float, float, float, float, float, bool> pred)
+        {
+            var list = new List<(float, float, float, float, float, float)>();
+            for (int t = 0; t + 5 < mesh.IndexCount; t += 6)
+            {
+                float minX = float.PositiveInfinity, maxX = float.NegativeInfinity;
+                float minY = float.PositiveInfinity, maxY = float.NegativeInfinity;
+                float minZ = float.PositiveInfinity, maxZ = float.NegativeInfinity;
+                for (int k = 0; k < 6; k++)
+                {
+                    int v = mesh.Indices[t + k];
+                    float x = mesh.Xyz[v * 3], y = mesh.Xyz[v * 3 + 1], z = mesh.Xyz[v * 3 + 2];
+                    if (x < minX) minX = x; if (x > maxX) maxX = x;
+                    if (y < minY) minY = y; if (y > maxY) maxY = y;
+                    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+                }
+                if (pred(minX, maxX, minY, maxY, minZ, maxZ))
+                    list.Add((minX, maxX, minY, maxY, minZ, maxZ));
+            }
+            list.Sort();
+            return list;
+        }
+
+        var topAbsent = QuadsMatching(meshAbsent, (_, _, y0, y1, _, _) => MathF.Abs(y0 - topY) < 0.01f && MathF.Abs(y1 - topY) < 0.01f);
+        var topPresent = QuadsMatching(meshPresent, (_, _, y0, y1, _, _) => MathF.Abs(y0 - topY) < 0.01f && MathF.Abs(y1 - topY) < 0.01f);
+        c.True(topAbsent.Count > 0 && topAbsent.SequenceEqual(topPresent),
+            "late diagonal arrival leaves every exterior top-surface quad identical");
+
+        var westBorderAbsent = QuadsMatching(meshAbsent, (x0, x1, _, _, _, _) => MathF.Abs(x0) < 0.01f && MathF.Abs(x1) < 0.01f);
+        var westBorderPresent = QuadsMatching(meshPresent, (x0, x1, _, _, _, _) => MathF.Abs(x0) < 0.01f && MathF.Abs(x1) < 0.01f);
+        c.True(westBorderAbsent.SequenceEqual(westBorderPresent),
+            "late diagonal arrival leaves west cardinal-border faces identical");
+
+        var northBorderAbsent = QuadsMatching(meshAbsent, (_, _, _, _, z0, z1) => MathF.Abs(z0) < 0.01f && MathF.Abs(z1) < 0.01f);
+        var northBorderPresent = QuadsMatching(meshPresent, (_, _, _, _, z0, z1) => MathF.Abs(z0) < 0.01f && MathF.Abs(z1) < 0.01f);
+        c.True(northBorderAbsent.SequenceEqual(northBorderPresent),
+            "late diagonal arrival leaves north cardinal-border faces identical");
+
+        c.True(GroundCoverageEqual(meshAbsent.OpaqueGroundCoverage, meshPresent.OpaqueGroundCoverage),
+            "late diagonal arrival leaves exterior ground coverage completely unchanged");
+        c.Eq(meshAbsent.Heights.Opaque.MaxY, meshPresent.Heights.Opaque.MaxY,
+            "late diagonal arrival preserves exterior roof height");
+        var westMixedJob = new MeshJob
+        {
+            Key = LodWorld.SectionKey(0, 0, 1), Self = west,
+            Neighbors = new SectionSnapshot?[] { solid, self, null, solid, solid, north, solid, solid },
+            CaveCullReach = LodCaveCull.DefaultReach, OpaqueOutput = LodGpuGeometryRetention.All,
+        };
+        MeshResult westMixed = LodMesher.BuildMesh(westMixedJob, pooledOutput: false);
+        c.Eq(topY, (int)westMixed.Heights.Opaque.MaxY,
+            "adjacent cardinal neighbour built with missing diagonal preserves full surface roof");
+        var westMixedEastEdge = QuadsMatching(westMixed, (x0, x1, _, _, _, _) => MathF.Abs(x0 - Grid) < 0.01f && MathF.Abs(x1 - Grid) < 0.01f);
+        c.Eq(0, westMixedEastEdge.Count,
+            "adjacent cardinal neighbour built with missing diagonal emits no spurious wall on the shared east seam");
     }
 }

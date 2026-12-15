@@ -545,9 +545,26 @@ public class CaptureResult
     public int ChiselsWithoutMaterial;
 }
 
+/// <summary>
+/// Lightweight shared cancellation flag for an in-flight <see cref="MeshJob"/>. Held by both
+/// the renderer's active-job table and the job itself so the renderer never retains immutable
+/// input snapshots past worker completion.
+/// </summary>
+public sealed class MeshCancellation
+{
+    volatile bool superseded;
+
+    public bool IsSuperseded => superseded;
+    public void MarkSuperseded() => superseded = true;
+}
+
 public class MeshJob
 {
     internal long trackedRetainedBytes;
+
+    /// <summary>Optional cooperative cancellation flag signalled when this job is superseded.</summary>
+    public MeshCancellation? Cancellation;
+    internal bool IsSuperseded => Cancellation is { IsSuperseded: true };
 
     /// <summary>
     /// World identity captured before this immutable snapshot leaves the render thread.
@@ -718,6 +735,13 @@ public class MeshResult
     /// </summary>
     public bool Failed;
 
+    /// <summary>
+    /// The job was cooperatively cancelled before completion because a newer obligation,
+    /// texture-mode switch or world reset superseded it. Terminal and zero-byte like
+    /// <see cref="Failed"/>, but never counts as an error or consumes failure retries.
+    /// </summary>
+    public bool Superseded;
+
     public required float[] Xyz;
     public required byte[] Rgba;
     public required int[] Indices;
@@ -833,7 +857,7 @@ public class MeshResult
         EstimatedOpaqueUploadBytes,
         UploadBytes(WaterVertexCount, WaterIndexCount));
 
-    internal long ComputeRetainedBytes() => Failed ? 0 :
+    internal long ComputeRetainedBytes() => (Failed || Superseded) ? 0 :
         Xyz.LongLength * sizeof(float) + Rgba.LongLength + Indices.LongLength * sizeof(int)
         + PackedOpaqueQuads.LongLength * sizeof(uint) + ClusteredPackedOpaqueQuads.LongLength * sizeof(uint)
         + PackedOpaqueClusters.LongLength * Unsafe.SizeOf<LodPackedCluster>()
@@ -917,7 +941,7 @@ public class LodWorker : IDisposable
     /// least six logical processors, reserve two more for the game's render/simulation
     /// work; smaller machines still get one mesh worker so the pipeline can progress.
     /// </summary>
-    static int MeshThreadCount => Math.Clamp(Environment.ProcessorCount - 4, 1, 4);
+    static int MeshThreadCount => Math.Clamp(Environment.ProcessorCount - 4, 1, 6);
 
     public int MeshThreads => meshThreads.Length;
 
@@ -1124,16 +1148,23 @@ public class LodWorker : IDisposable
         try
         {
             MeshResult result;
-            try
+            if (job.IsSuperseded)
             {
-                result = build(job);
+                result = SupersededMeshResult(job);
             }
-            catch (Exception e)
+            else
             {
-                // Snapshot inconsistency; the renderer decides whether to retry.
-                Interlocked.Increment(ref MeshErrors);
-                Interlocked.CompareExchange(ref FirstMeshError, e.ToString(), null);
-                result = FailedMeshResult(job);
+                try
+                {
+                    result = build(job);
+                }
+                catch (Exception e)
+                {
+                    // Snapshot inconsistency; the renderer decides whether to retry.
+                    Interlocked.Increment(ref MeshErrors);
+                    Interlocked.CompareExchange(ref FirstMeshError, e.ToString(), null);
+                    result = FailedMeshResult(job);
+                }
             }
 
             long resultBytes = result.ComputeRetainedBytes();
@@ -1147,6 +1178,29 @@ public class LodWorker : IDisposable
             Interlocked.Decrement(ref activeOrQueuedMeshes);
         }
     }
+
+    /// <summary>
+    /// A terminal cooperative-cancellation outcome for <paramref name="job"/>: identity only,
+    /// empty unpooled arrays and zero counts, so the owning thread releases the slot cleanly
+    /// without treating cancellation as a build fault.
+    /// </summary>
+    internal static MeshResult SupersededMeshResult(MeshJob job) => new()
+    {
+        WorldEpoch = job.WorldEpoch,
+        Key = job.Key,
+        JobId = job.JobId,
+        ContentRevision = job.ContentRevision,
+        RenderRevision = job.RenderRevision,
+        TextureModeRevision = job.TextureModeRevision,
+        AssumedCoveredSides = job.AssumedCoveredSides,
+        Superseded = true,
+        Xyz = Array.Empty<float>(),
+        Rgba = Array.Empty<byte>(),
+        Indices = Array.Empty<int>(),
+        ArraysPooled = false,
+        OpaqueOutput = job.OpaqueOutput,
+        ReadyAtMilliseconds = Environment.TickCount64,
+    };
 
     /// <summary>
     /// A terminal failure outcome for <paramref name="job"/>: identity only, empty unpooled

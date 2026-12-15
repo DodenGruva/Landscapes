@@ -275,6 +275,7 @@ public static class LodMesher
     /// </param>
     public static MeshResult BuildMesh(MeshJob job, bool pooledOutput = false)
     {
+        if (job.IsSuperseded) return LodWorker.SupersededMeshResult(job);
         // Every job works its sub-block columns out afresh (HoldsSubBlock).
         subBlockColumnsOf = null;
         // Where this level draws no half blocks, a slab at the waterline is its water, whole, as
@@ -323,6 +324,7 @@ public static class LodMesher
             Interlocked.Increment(ref AuditSections);
         }
 
+        if (job.IsSuperseded) return LodWorker.SupersededMeshResult(job);
         int level = LodWorld.KeyLevel(job.Key);
         int step = LodSection.ColumnStepBlocks << level;
         int gs = LodSection.GridSize;
@@ -350,6 +352,7 @@ public static class LodMesher
             }
         }
         SectionSnapshot self = cave.Self;
+        if (job.IsSuperseded) return LodWorker.SupersededMeshResult(job);
 
         // Whether slabs are drawn at their real half height here. Off at coarse levels by
         // default: a column already merges a whole neighbourhood, so half a block of
@@ -391,6 +394,7 @@ public static class LodMesher
 
         for (int cz = 0; cz < gs; cz++)
         {
+            if (job.IsSuperseded) return LodWorker.SupersededMeshResult(job);
             for (int cx = 0; cx < gs; cx++)
             {
                 int col = LodSection.ColumnIndex(cx, cz);
@@ -776,6 +780,8 @@ public static class LodMesher
                 }
             }
         }
+
+        if (job.IsSuperseded) return LodWorker.SupersededMeshResult(job);
 
         // ---- Phase 2: greedy-merge and emit ----
 

@@ -78,6 +78,7 @@ internal sealed class LodRenderDirtyScheduler
     readonly PriorityQueue<long, double> queue = new();
     readonly List<long> prune = new();
     readonly List<(long Key, double Priority)> blocked = new();
+    readonly List<(long Key, double Priority)> softBlocked = new();
 
     int cellX = int.MinValue;
     int cellZ = int.MinValue;
@@ -126,6 +127,7 @@ internal sealed class LodRenderDirtyScheduler
     {
         queue.Clear();
         blocked.Clear();
+        softBlocked.Clear();
         prune.Clear();
         dirty.DiscardAdditions();
 
@@ -141,15 +143,21 @@ internal sealed class LodRenderDirtyScheduler
 
     /// <summary>
     /// Remove and return the nearest key that can start work. Busy keys retain both
-    /// their dirty obligation and priority. The caller supplies a finite examination
-    /// budget so stale or temporarily blocked entries can never recreate a whole-set
-    /// frame scan.
+    /// their dirty obligation and priority. When <paramref name="softDeferred"/> is given,
+    /// deferred keys are bypassed in favour of ready work within the same bounded scan;
+    /// if no ready work is found and <paramref name="allowSoftFallback"/> is true, the
+    /// nearest soft-deferred key is returned so workers never idle behind a preference.
     /// </summary>
     internal bool TryTake(LodRenderDirtySet dirty, Predicate<long> keep,
-        Predicate<long> isBlocked, int examinationBudget, out long key)
+        Predicate<long> isBlocked, int examinationBudget, out long key,
+        Predicate<long>? softDeferred = null, bool allowSoftFallback = false)
     {
         blocked.Clear();
+        softBlocked.Clear();
         int examined = 0;
+        bool hasSoftFallback = false;
+        long softFallbackKey = default;
+        double softFallbackPriority = 0;
 
         while (examined++ < examinationBudget && queue.TryDequeue(out long candidate, out double priority))
         {
@@ -164,11 +172,38 @@ internal sealed class LodRenderDirtyScheduler
                 blocked.Add((candidate, priority));
                 continue;
             }
+            if (softDeferred != null && softDeferred(candidate))
+            {
+                if (!hasSoftFallback)
+                {
+                    hasSoftFallback = true;
+                    softFallbackKey = candidate;
+                    softFallbackPriority = priority;
+                }
+                else
+                {
+                    softBlocked.Add((candidate, priority));
+                }
+                continue;
+            }
 
             dirty.Remove(candidate);
+            if (hasSoftFallback) queue.Enqueue(softFallbackKey, softFallbackPriority);
             RestoreBlocked();
             key = candidate;
             return true;
+        }
+
+        if (hasSoftFallback)
+        {
+            if (allowSoftFallback)
+            {
+                dirty.Remove(softFallbackKey);
+                RestoreBlocked();
+                key = softFallbackKey;
+                return true;
+            }
+            queue.Enqueue(softFallbackKey, softFallbackPriority);
         }
 
         RestoreBlocked();
@@ -180,6 +215,8 @@ internal sealed class LodRenderDirtyScheduler
     {
         foreach ((long key, double priority) in blocked) queue.Enqueue(key, priority);
         blocked.Clear();
+        foreach ((long key, double priority) in softBlocked) queue.Enqueue(key, priority);
+        softBlocked.Clear();
     }
 
     double Priority(long key) => LodWorld.NearestDistanceSqTo(key, anchorX, anchorZ);

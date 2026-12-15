@@ -4438,11 +4438,12 @@ public partial class VintageHorizonsModSystem : ModSystem
 
             Mod.Logger.Detail(
                 "  drains: install({0}) | schedule({1}) | upload({2}) | pubs first={3} replace={4} | "
-                + "discards stale={5} failed={6} epoch={7} texmode={8} | loadQ peak={9:0.0} MiB",
+                + "discards stale={5} cancelled={6} failed={7} epoch={8} texmode={9} | loadQ peak={10:0.0} MiB",
                 pipeline.LoadInstallStops.Describe(), renderer.ScheduleStops.Describe(),
                 renderer.UploadStops.Describe(),
                 renderer.FirstMeshPublications, renderer.ReplacementMeshPublications,
-                renderer.StaleMeshResultsRejected, renderer.FailedMeshResults,
+                renderer.StaleMeshResultsRejected, renderer.SupersededMeshResultsCancelled,
+                renderer.FailedMeshResults,
                 renderer.EpochRejectedMeshResults, renderer.TextureModeRejectedMeshResults,
                 (pipeline.StorageThread?.PeakLoadResultBytes ?? 0) / (1024.0 * 1024.0));
 
@@ -4700,6 +4701,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         // patches to the storage worker, and Close disposes that worker. Afterwards the
         // reference is dropped, because the next world's Open builds a new one and a stale
         // handle would be written to.
+        renderer.CancelInFlightMeshJobs();
         renderer.SaveClimateMemory();
         pipeline.Close();
         renderer.ClimateStorage = null;
