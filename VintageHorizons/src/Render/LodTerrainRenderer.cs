@@ -1509,7 +1509,7 @@ public partial class LodTerrainRenderer : IRenderer
     public int RemeshAll()
     {
         int queued = 0;
-        foreach (long key in opaqueSections.Concat(waterMeshes.Keys).Concat(meshJobInFlight).Distinct().ToArray())
+        foreach (long key in opaqueSections.Concat(waterMeshes.Keys).Concat(meshJobInFlight.Keys).Distinct().ToArray())
         {
             world.RenderDirty.Add(key);
             queued++;
@@ -1770,7 +1770,30 @@ public partial class LodTerrainRenderer : IRenderer
     readonly LodSubtreeHeights subtreeHeights = new();
     readonly LodMeshBounds meshBounds = new();
     readonly LodFarPlaneState farPlaneState = new();
-    readonly HashSet<long> meshJobInFlight = new();
+    /// <summary>
+    /// Section key to the <see cref="MeshJob.JobId"/> of its one mesh job in flight. Only the
+    /// result carrying that id releases the slot, so an older completion can never free a
+    /// newer job for the same key.
+    /// </summary>
+    readonly Dictionary<long, long> meshJobInFlight = new();
+
+    /// <summary>Never reset, so ids stay unique across worlds as well as within one.</summary>
+    long nextMeshJobId;
+
+    /// <summary>
+    /// Re-tries after a mesh build threw, per render revision of the obligation. A build
+    /// that keeps throwing on the same input stops after this many re-tries; a newer
+    /// revision (an edit, a neighbour) starts afresh.
+    /// </summary>
+    internal const int MaxMeshBuildFailureRetries = 3;
+
+    /// <summary>
+    /// Keys whose last mesh build threw: the revision the next attempt carries and how many
+    /// re-tries were spent on that chain. Attempts above <see cref="MaxMeshBuildFailureRetries"/>
+    /// marks a halted key. Cleared on a successful publication, on removal and on reset.
+    /// </summary>
+    readonly Dictionary<long, (long InputRevision, int Attempts)> meshBuildFailureRetries = new();
+
     readonly LodRenderDirtyScheduler dirtyScheduler = new();
     // The first LOD band is where the eye judges sharpness first. Give it three quarters
     // of the unchanged global admission/request allowance while reserving enough outward
@@ -3202,7 +3225,7 @@ public partial class LodTerrainRenderer : IRenderer
     void CountCoarseWait(long childKey)
     {
         if (world.LoadsInFlight.Contains(childKey)) CoarseWaitingLoad++;
-        else if (meshJobInFlight.Contains(childKey)) CoarseWaitingMesh++;
+        else if (meshJobInFlight.ContainsKey(childKey)) CoarseWaitingMesh++;
         else if (world.RenderDirty.Contains(childKey)) CoarseWaitingSchedule++;
         else CoarseWaitingOther++;
     }
@@ -3698,7 +3721,7 @@ public partial class LodTerrainRenderer : IRenderer
     /// <summary>Transfer one planner or content-change obligation into exact dirty ownership.</summary>
     bool RequestMesh(long key)
     {
-        if (meshJobInFlight.Contains(key)) return false;
+        if (meshJobInFlight.ContainsKey(key)) return false;
 
         // RAM-evicted sections still count: HasDataSet says whether the subtree has
         // data at all; the scheduler reloads the row from disk when it picks the job.
@@ -3716,11 +3739,13 @@ public partial class LodTerrainRenderer : IRenderer
 
     bool RadialDemandPending(long key) => world.RenderDirty.Contains(key)
         || world.LoadsInFlight.Contains(key)
-        || meshJobInFlight.Contains(key);
+        || meshJobInFlight.ContainsKey(key);
 
     bool RadialDemandTerminal(long key) => world.LoadFailed.Contains(key)
         || arenaRefused.Contains(key)
         || arenaUploadFailed.Contains(key)
+        // A build that kept throwing on this input; an edit's new revision retries it.
+        || MeshBuildHalted(meshBuildFailureRetries, key, world.RenderDirty.InputRevision(key))
         || (opaqueWithheld.Contains(key) && (!renderPaths.ShadowEnabled || gpuShadow.Mirror == null))
         || (world.Sections.TryGetValue(key, out LodSection? section)
             && section.CapturedColumns == 0);
@@ -3776,9 +3801,15 @@ public partial class LodTerrainRenderer : IRenderer
         {
             long key = meshEvictionOrder.Dequeue();
             bool hasMesh = HasAnyMesh(key);
-            bool hasMarker = opaqueWithheld.Contains(key) || arenaUploadFailed.Contains(key);
+            bool hasMarker = opaqueWithheld.Contains(key) || arenaUploadFailed.Contains(key)
+                || MeshBuildHalted(meshBuildFailureRetries, key, world.RenderDirty.InputRevision(key));
             if (!hasMesh && !hasMarker)
             {
+                if (meshBuildFailureRetries.TryGetValue(key, out var staleRetry)
+                    && staleRetry.InputRevision != world.RenderDirty.InputRevision(key))
+                {
+                    meshBuildFailureRetries.Remove(key);
+                }
                 meshEvictionQueued.Remove(key);
                 lastResidencyMs.Remove(key);
                 continue;
@@ -3855,7 +3886,7 @@ public partial class LodTerrainRenderer : IRenderer
 
     bool RenderDirtyBlocked(long key)
     {
-        if (meshJobInFlight.Contains(key) || world.LoadsInFlight.Contains(key)) return true;
+        if (meshJobInFlight.ContainsKey(key) || world.LoadsInFlight.Contains(key)) return true;
 
         // Palette resolution can discover a climate/season tint after the last completed
         // refresh. Keep this exact mesh obligation queued until every slot it uses has a
@@ -4010,7 +4041,7 @@ public partial class LodTerrainRenderer : IRenderer
             // stopping. The first eligible snapshot always progresses even if oversized.
             if (!snapshotBudget.TryStart(estimatedBytes))
             {
-                world.RenderDirty.Add(best);
+                world.RenderDirty.Restore(best);
                 break;
             }
 
@@ -4056,16 +4087,18 @@ public partial class LodTerrainRenderer : IRenderer
             // invalidate mip work without forcing an otherwise identical terrain mesh.
             if (renderRevision != world.RenderDirty.Revision(best))
             {
-                world.RenderDirty.Add(best);
+                world.RenderDirty.Restore(best);
                 continue;
             }
 
             meshBudget--;
-            meshJobInFlight.Add(best);
+            long jobId = ++nextMeshJobId;
+            meshJobInFlight[best] = jobId;
             worker.EnqueueMesh(new MeshJob
             {
                 WorldEpoch = currentWorldEpoch(),
                 Key = best,
+                JobId = jobId,
                 ContentRevision = contentRevision,
                 RenderRevision = renderRevision,
                 Self = self,
@@ -4112,11 +4145,23 @@ public partial class LodTerrainRenderer : IRenderer
         if (opaqueWithheld.Contains(key) && renderPaths.ShadowEnabled && gpuShadow.Mirror != null)
             world.RenderDirty.Add(key);
 
-        if (meshedWithoutNeighbor.Count == 0) return;
+        SeamRepairsQueued += QueueSeamRepairsForArrival(meshedWithoutNeighbor, key, world.RenderDirty);
+    }
 
+    /// <summary>
+    /// The arrival half of the seam bookkeeping (see <see cref="OnSectionBecameResident"/>):
+    /// clears each neighbour's bit facing <paramref name="arrivedKey"/> and queues that
+    /// neighbour once. Returns the repairs queued.
+    /// </summary>
+    internal static int QueueSeamRepairsForArrival(
+        Dictionary<long, byte> meshedWithoutNeighbor, long arrivedKey, LodRenderDirtySet renderDirty)
+    {
+        if (meshedWithoutNeighbor.Count == 0) return 0;
+
+        int queued = 0;
         for (int d = 0; d < 4; d++)
         {
-            long nk = LodWorld.NeighborKey(key, d == 0 ? -1 : d == 1 ? 1 : 0, d == 2 ? -1 : d == 3 ? 1 : 0);
+            long nk = LodWorld.NeighborKey(arrivedKey, d == 0 ? -1 : d == 1 ? 1 : 0, d == 2 ? -1 : d == 3 ? 1 : 0);
             if (!meshedWithoutNeighbor.TryGetValue(nk, out byte sides)) continue;
 
             // Our neighbour to the west has us to ITS east: W/E and N/S are the low bit
@@ -4128,9 +4173,105 @@ public partial class LodTerrainRenderer : IRenderer
             if (sides == 0) meshedWithoutNeighbor.Remove(nk);
             else meshedWithoutNeighbor[nk] = sides;
 
-            world.RenderDirty.Add(nk);
-            SeamRepairsQueued++;
+            renderDirty.Add(nk);
+            queued++;
         }
+        return queued;
+    }
+
+    /// <summary>
+    /// The publication half. A mesh's guessed sides were decided when its snapshot was taken;
+    /// a neighbour that became resident - or failed to load, or lost its data - while the mesh
+    /// was being built raised no repair, because the arrival found nothing recorded for this
+    /// key yet. Records only the sides still waiting on a neighbour, so every stored bit names
+    /// one that is absent from RAM and still has data, and queues this key once if any guessed
+    /// side was already resolved. Returns the repairs queued (0 or 1).
+    /// </summary>
+    internal static int RecordPublishedSeamGuesses(
+        Dictionary<long, byte> meshedWithoutNeighbor, long key, byte assumedCoveredSides, LodWorld world)
+    {
+        byte pending = 0;
+        for (int d = 0; d < 4; d++)
+        {
+            if ((assumedCoveredSides & (1 << d)) == 0) continue;
+            long nk = LodWorld.NeighborKey(key, d == 0 ? -1 : d == 1 ? 1 : 0, d == 2 ? -1 : d == 3 ? 1 : 0);
+            bool stillAbsent = !world.Sections.ContainsKey(nk)
+                && world.HasDataSet.Contains(nk)
+                && !world.LoadFailed.Contains(nk);
+            if (stillAbsent) pending |= (byte)(1 << d);
+        }
+
+        if (pending != 0) meshedWithoutNeighbor[key] = pending;
+        else meshedWithoutNeighbor.Remove(key);
+
+        // Only bits 0-3 are sides; anything else was never a guess to repair.
+        if (pending == (assumedCoveredSides & 0x0F)) return 0;
+        world.RenderDirty.Add(key);
+        return 1;
+    }
+
+    /// <summary>
+    /// Releases <paramref name="key"/>'s in-flight slot only for the job that holds it.
+    /// False means the result belongs to an older (or forgotten) scheduling and must not be
+    /// published or allowed to change the newer job's bookkeeping.
+    /// </summary>
+    internal static bool TryReleaseMeshJob(Dictionary<long, long> inFlight, long key, long jobId)
+    {
+        if (!inFlight.TryGetValue(key, out long active) || active != jobId) return false;
+        inFlight.Remove(key);
+        return true;
+    }
+
+    internal enum MeshBuildFailureOutcome
+    {
+        /// <summary>A newer obligation already exists; it builds with a fresh retry budget.</summary>
+        Superseded,
+        /// <summary>The same input was queued again.</summary>
+        Retried,
+        /// <summary>The retry budget for this input ran out on this failure; log once.</summary>
+        HaltedNow,
+    }
+
+    internal static bool MeshBuildHalted(
+        Dictionary<long, (long InputRevision, int Attempts)> retries, long key, long currentInputRevision) =>
+        retries.TryGetValue(key, out var entry)
+        && entry.Attempts > MaxMeshBuildFailureRetries
+        && entry.InputRevision == currentInputRevision;
+
+    /// <summary>
+    /// Decides what a terminal build failure for <paramref name="key"/> does to its dirty
+    /// obligation. The retry chain is tracked by the key's input revision, which only a
+    /// genuine invalidation (<see cref="LodRenderDirtySet.Add"/>) advances; retries and
+    /// budget deferrals use <see cref="LodRenderDirtySet.Restore"/> and leave it alone. A
+    /// failure at an unchanged input revision continues the count, anything else is new
+    /// input and starts afresh. The live mesh, if any, is never touched here.
+    /// </summary>
+    internal static MeshBuildFailureOutcome HandleMeshBuildFailure(
+        long key, long resultRenderRevision, LodRenderDirtySet renderDirty,
+        Dictionary<long, (long InputRevision, int Attempts)> retries)
+    {
+        if (resultRenderRevision != renderDirty.Revision(key))
+        {
+            retries.Remove(key);
+            renderDirty.Restore(key); // no-op when the newer obligation is already queued
+            return MeshBuildFailureOutcome.Superseded;
+        }
+
+        long inputRevision = renderDirty.InputRevision(key);
+        int attempts = retries.TryGetValue(key, out var entry) && entry.InputRevision == inputRevision
+            ? entry.Attempts
+            : 0;
+        if (attempts >= MaxMeshBuildFailureRetries)
+        {
+            // Not re-queued, so nothing builds this input again; the marker keeps the
+            // radial planner from restarting the chain until a real change advances it.
+            retries[key] = (inputRevision, MaxMeshBuildFailureRetries + 1);
+            return MeshBuildFailureOutcome.HaltedNow;
+        }
+
+        renderDirty.Restore(key);
+        retries[key] = (inputRevision, attempts + 1);
+        return MeshBuildFailureOutcome.Retried;
     }
 
     void UploadFinishedMeshes()
@@ -4152,7 +4293,33 @@ public partial class LodTerrainRenderer : IRenderer
                 continue;
             }
 
-            meshJobInFlight.Remove(result.Key);
+            // Only the job that holds the slot may release it. An older completion for the
+            // same key is obsolete by construction: the newer job owns the obligation.
+            if (!TryReleaseMeshJob(meshJobInFlight, result.Key, result.JobId))
+            {
+                result.ReturnPooledArrays();
+                continue;
+            }
+
+            // A build that threw comes back as a terminal outcome so the slot above is
+            // released. Nothing to publish: the live mesh, water and mirrors stay as they are.
+            if (result.Failed)
+            {
+                MeshBuildFailureOutcome outcome = HandleMeshBuildFailure(
+                    result.Key, result.RenderRevision, world.RenderDirty, meshBuildFailureRetries);
+                if (outcome == MeshBuildFailureOutcome.HaltedNow)
+                {
+                    capi.Logger.Warning(
+                        "[Landscapes] mesh build for section {0} failed {1} times on the same input; "
+                        + "retrying when it next changes; prior mesh retained if any.",
+                        result.Key, MaxMeshBuildFailureRetries + 1);
+                    // The halted marker has no mesh behind it; give eviction a way to age it out.
+                    lastResidencyMs[result.Key] = Environment.TickCount64;
+                    QueueMeshEvictionCheck(result.Key);
+                }
+                result.ReturnPooledArrays();
+                continue;
+            }
 
             // Keep the currently live mesh until a result built from the newest complete
             // render input arrives. Snow recapture made this race common: an older result
@@ -4587,6 +4754,7 @@ public partial class LodTerrainRenderer : IRenderer
         arenaRefused.Remove(key);
         arenaUploadFailed.Remove(key);
         transientMirrorRetries.Remove(key);
+        meshBuildFailureRetries.Remove(key);
         meshedWithoutNeighbor.Remove(key);
         RemoveTemporalOcclusionQuery(key);
         if (!HasAnyMesh(key)) return;
@@ -4622,15 +4790,15 @@ public partial class LodTerrainRenderer : IRenderer
         arenaRefused.Remove(key);
         arenaUploadFailed.Remove(key);
         transientMirrorRetries.Remove(key);
+        meshBuildFailureRetries.Remove(key);
 
         PublishLiveMeshStats(publication);
 
         // Tracks the mesh that is actually live, so a repair can only ever be owed by
-        // geometry that is on screen.
-        if (publication.AssumedCoveredSides != 0)
-            meshedWithoutNeighbor[key] = publication.AssumedCoveredSides;
-        else
-            meshedWithoutNeighbor.Remove(key);
+        // geometry that is on screen - and re-checks its guesses against what landed (or
+        // failed) while it was being built, which no arrival could have repaired.
+        SeamRepairsQueued += RecordPublishedSeamGuesses(
+            meshedWithoutNeighbor, key, publication.AssumedCoveredSides, world);
 
         if (!hadMesh && hasMesh) meshBounds.Include(key);
         else if (hadMesh && !hasMesh) meshBounds.Remove(key);
@@ -12703,6 +12871,7 @@ public partial class LodTerrainRenderer : IRenderer
         EffectiveFarDistance = LodFarDistance.MinimumProjectionDistance;
         TerrainFadeDistance = LodFarDistance.MinimumProjectionDistance;
         meshJobInFlight.Clear();
+        meshBuildFailureRetries.Clear();
         lastResidencyMs.Clear();
         meshEvictionOrder.Clear();
         meshEvictionQueued.Clear();

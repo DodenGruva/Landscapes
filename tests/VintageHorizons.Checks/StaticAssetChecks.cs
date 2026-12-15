@@ -3684,7 +3684,7 @@ public static class StaticAssetChecks
             "ApplyGpuShadowRequest runs before UpdateLodShadowMap in PrepareRenderFrame");
         c.True(renderer.Contains("childOpaqueAwaitingBackfill = opaqueSections.Contains(key)", StringComparison.Ordinal)
             && renderer.Contains("opaqueWithheld.Contains(key) && (!renderPaths.ShadowEnabled || gpuShadow.Mirror == null)", StringComparison.Ordinal)
-            && renderer.Contains("bool hasMarker = opaqueWithheld.Contains(key) || arenaUploadFailed.Contains(key);", StringComparison.Ordinal)
+            && renderer.Contains("bool hasMarker = opaqueWithheld.Contains(key) || arenaUploadFailed.Contains(key)", StringComparison.Ordinal)
             && renderer.Contains("ShouldEvictMarker(key)", StringComparison.Ordinal)
             && renderer.Contains("clusterDrawingThisFrame || !opaqueSections.Contains(key)", StringComparison.Ordinal),
             "stand-in gate, water-only quarter clipping, radial demand terminal check, and finite marker eviction all honor opaqueWithheld");

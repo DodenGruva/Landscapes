@@ -19,6 +19,7 @@ public static class Program
         ("pure", "section merge", SectionMergeChecks.Run),
         ("pure", "mip downsample", MipChecks.Run),
         ("pure", "residency", ResidencyChecks.Run),
+        ("pure", "loading correctness", LoadingCorrectnessChecks.Run),
         ("pure", "change locality", ChangeLocalityChecks.Run),
         ("pure", "render dirty scheduling", RenderDirtySchedulerChecks.Run),
         ("pure", "radial cache demand", RadialDemandChecks.Run),

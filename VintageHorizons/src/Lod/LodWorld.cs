@@ -445,16 +445,18 @@ public class LodWorld
     /// Install a section that finished loading in the background. A section that
     /// became resident while the read was in flight (a capture created or reloaded it
     /// inline) is strictly newer, so the arriving copy is discarded.
+    /// Returns whether <paramref name="section"/> was actually adopted, so a caller that
+    /// changed the arriving copy (a palette repair) does not report or dirty a discarded one.
     /// </summary>
-    public void InstallLoaded(long key, LodSection? section)
+    public bool InstallLoaded(long key, LodSection? section)
     {
         LoadsInFlight.Remove(key);
         if (section == null)
         {
             LoadFailed.Add(key);
-            return;
+            return false;
         }
-        if (Sections.ContainsKey(key)) return;
+        if (Sections.ContainsKey(key)) return false;
 
         Sections[key] = section;
         TrackResident(key);
@@ -470,6 +472,7 @@ public class LodWorld
         // same reason. Only a neighbour that actually built a mesh against our absence
         // needs one, which is a question about meshes and so belongs to the renderer.
         SectionBecameResident?.Invoke(key);
+        return true;
     }
 
     /// <summary>

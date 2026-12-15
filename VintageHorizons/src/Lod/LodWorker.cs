@@ -539,6 +539,13 @@ public class MeshJob
     public long Key;
 
     /// <summary>
+    /// Renderer-assigned, monotonic per world: which scheduling of <see cref="Key"/> this is.
+    /// The result carries it back so an older completion can never release the in-flight
+    /// slot of a newer job for the same key.
+    /// </summary>
+    public long JobId;
+
+    /// <summary>
     /// Content identity of <see cref="Self"/> when the snapshot was taken, carried through
     /// the worker for diagnostics and correlation. Publication deliberately gates on
     /// <see cref="RenderRevision"/> instead: provenance-only snow changes advance content
@@ -675,8 +682,20 @@ public class MeshResult
     public long WorldEpoch;
 
     public long Key;
+
+    /// <summary>The originating job's <see cref="MeshJob.JobId"/>.</summary>
+    public long JobId;
+
     public long ContentRevision;
     public long RenderRevision;
+
+    /// <summary>
+    /// The build threw: a terminal outcome carrying only the job's identity and empty
+    /// geometry, so the renderer can release the in-flight slot and decide on a retry
+    /// instead of stranding the key behind it forever. Never published as a mesh.
+    /// </summary>
+    public bool Failed;
+
     public required float[] Xyz;
     public required byte[] Rgba;
     public required int[] Indices;
@@ -1020,19 +1039,58 @@ public class LodWorker : IDisposable
             // Timed wait rather than indefinite, so shutdown never depends on a permit.
             if (!meshSignal.Wait(250)) continue;
             if (!meshJobs.TryDequeue(out MeshJob? job)) continue;
-
-            try
-            {
-                PublishMeshResult(LodMesher.BuildMesh(job, pooledOutput: true));
-            }
-            catch (Exception e)
-            {
-                // Snapshot inconsistency; section will re-mesh on its next change.
-                Interlocked.Increment(ref MeshErrors);
-                Interlocked.CompareExchange(ref FirstMeshError, e.ToString(), null);
-            }
+            ProcessMeshJob(job, BuildPooledMesh);
         }
     }
+
+    static readonly System.Func<MeshJob, MeshResult> BuildPooledMesh =
+        job => LodMesher.BuildMesh(job, pooledOutput: true);
+
+    /// <summary>
+    /// Builds one job and publishes exactly one result for it: the mesh, or - when the build
+    /// throws - a terminal <see cref="MeshResult.Failed"/> outcome carrying the job's identity.
+    /// Dropping the job instead left the renderer's in-flight slot held forever, which blocks
+    /// every later dirty obligation for that key. The builder is a parameter so checks can
+    /// drive the failure path deterministically.
+    /// </summary>
+    internal void ProcessMeshJob(MeshJob job, System.Func<MeshJob, MeshResult> build)
+    {
+        MeshResult result;
+        try
+        {
+            result = build(job);
+        }
+        catch (Exception e)
+        {
+            // Snapshot inconsistency; the renderer decides whether to retry.
+            Interlocked.Increment(ref MeshErrors);
+            Interlocked.CompareExchange(ref FirstMeshError, e.ToString(), null);
+            result = FailedMeshResult(job);
+        }
+        PublishMeshResult(result);
+    }
+
+    /// <summary>
+    /// A terminal failure outcome for <paramref name="job"/>: identity only, empty unpooled
+    /// arrays (so <see cref="MeshResult.ReturnPooledArrays"/> is a no-op) and zero counts.
+    /// </summary>
+    internal static MeshResult FailedMeshResult(MeshJob job) => new()
+    {
+        WorldEpoch = job.WorldEpoch,
+        Key = job.Key,
+        JobId = job.JobId,
+        ContentRevision = job.ContentRevision,
+        RenderRevision = job.RenderRevision,
+        TextureModeRevision = job.TextureModeRevision,
+        AssumedCoveredSides = job.AssumedCoveredSides,
+        Failed = true,
+        Xyz = Array.Empty<float>(),
+        Rgba = Array.Empty<byte>(),
+        Indices = Array.Empty<int>(),
+        ArraysPooled = false,
+        OpaqueOutput = job.OpaqueOutput,
+        ReadyAtMilliseconds = Environment.TickCount64,
+    };
 
     /// <summary>
     /// Enqueues a finished mesh result unless shutdown has closed the queue, in which case

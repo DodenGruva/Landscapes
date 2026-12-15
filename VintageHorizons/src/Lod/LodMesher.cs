@@ -301,6 +301,7 @@ public static class LodMesher
             {
                 WorldEpoch = job.WorldEpoch,
                 Key = job.Key,
+                JobId = job.JobId,
                 ContentRevision = job.ContentRevision,
                 RenderRevision = job.RenderRevision,
                 Self = job.Self,
@@ -814,6 +815,7 @@ public static class LodMesher
         {
             WorldEpoch = job.WorldEpoch,
             Key = job.Key,
+            JobId = job.JobId,
             ContentRevision = job.ContentRevision,
             RenderRevision = job.RenderRevision,
             Xyz = opaque.EmitExpanded ? Output(opaque.Xyz, pooledOutput) : Array.Empty<float>(),

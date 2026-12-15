@@ -10,12 +10,16 @@ public sealed class LodRenderDirtySet : IEnumerable<long>
     readonly HashSet<long> keys = new();
     readonly Queue<long> additions = new();
     readonly Dictionary<long, long> revisions = new();
+    readonly Dictionary<long, long> inputRevisions = new();
 
     public int Count => keys.Count;
     internal long Generation { get; private set; }
 
     public bool Add(long key)
     {
+        // Counts every genuine invalidation, including one coalesced onto an already-queued
+        // retry, so a real change always gives a failing build a fresh retry budget.
+        inputRevisions[key] = inputRevisions.GetValueOrDefault(key) + 1;
         if (!keys.Add(key)) return false;
         // This is the identity of the mesh obligation, not merely set membership. A key is
         // removed when a worker snapshots it; if capture, a neighbour edge, or a render-mode
@@ -27,15 +31,29 @@ public sealed class LodRenderDirtySet : IEnumerable<long>
         return true;
     }
 
+    /// <summary>
+    /// Puts an unchanged obligation back into the pending set without advancing either
+    /// <see cref="Revision"/> or <see cref="InputRevision"/>. Used for budget deferral and
+    /// unchanged-input failure retries so neither defeats revision-keyed retry caps.
+    /// </summary>
+    internal bool Restore(long key)
+    {
+        if (!keys.Add(key)) return false;
+        additions.Enqueue(key);
+        return true;
+    }
+
     public bool Remove(long key) => keys.Remove(key);
     public bool Contains(long key) => keys.Contains(key);
     public long Revision(long key) => revisions.GetValueOrDefault(key);
+    internal long InputRevision(long key) => inputRevisions.GetValueOrDefault(key);
 
     public void Clear()
     {
         keys.Clear();
         additions.Clear();
         revisions.Clear();
+        inputRevisions.Clear();
         Generation++;
     }
 

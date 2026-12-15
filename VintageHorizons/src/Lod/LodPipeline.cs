@@ -1084,20 +1084,26 @@ public class LodPipeline
                 result.Section.RemoveRunsWithFlag(LodPaletteEntry.FlagSkip);
                 repaired = RepairUncoloredPalette?.Invoke(result.Section) ?? 0;
             }
-            World.InstallLoaded(result.Key, result.Section);
-
-            // Written back, so the repair is done once rather than on every load for the
-            // rest of the world's life. This is the only reason a read marks a section
-            // dirty, and it stops as soon as the cache is clean.
-            if (repaired > 0)
-            {
-                PaletteEntriesRepaired += repaired;
-                World.MarkChanged(result.Key);
-            }
+            PaletteEntriesRepaired += AdoptLoadedSection(World, result.Key, result.Section, repaired);
         }
 
         LoadInstallItems += budget.Items;
         LoadInstallBytes += budget.Bytes;
+    }
+
+    /// <summary>
+    /// Installs a background read and returns how many palette repairs it may credit.
+    /// A repaired copy is written back (marked changed), so the repair is done once rather
+    /// than on every load for the rest of the world's life - but only when the copy was
+    /// actually adopted. A live section that won the race is newer and was not repaired;
+    /// crediting or dirtying it for the discarded copy's repair would be wrong.
+    /// </summary>
+    internal static int AdoptLoadedSection(LodWorld world, long key, LodSection? section, int repaired)
+    {
+        bool adopted = world.InstallLoaded(key, section);
+        if (!adopted || repaired <= 0) return 0;
+        world.MarkChanged(key);
+        return repaired;
     }
 
     // ---- Capture scheduling (world thread gathers refs, worker reads blocks) ----
