@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using VintageHorizons.Net;
 
 namespace VintageHorizons.Checks;
@@ -20,6 +21,7 @@ public static class PersistenceChecks
         GatedWorkerWaitsForCheckpoint(c);
         FullWorkerBacklogDrains(c);
         NewestRevisionSurvivesRestart(c);
+        LoadReadAhead(c);
         RetryDelayIsBounded(c);
     }
 
@@ -384,6 +386,132 @@ public static class PersistenceChecks
         finally
         {
             try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    static void LoadReadAhead(Check c)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "vh-load-read-ahead-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            using var store = new LodStore(new CaptureLogger());
+            if (!store.Open(Path.Combine(dir, "cache.db"))) throw new InvalidOperationException("Could not open read-ahead fixture");
+            LodSection row = Fixtures.SolidSection();
+            long climateKey = LodClimateMemory.PatchKey(2, 3);
+            byte[] climate = { 1, 2, 3 };
+            store.SaveClimatePatch(2, 3, climate);
+
+            using (var inFirstRead = new ManualResetEventSlim(false))
+            using (var finishFirstRead = new ManualResetEventSlim(false))
+            using (var worker = new LodStorageThread(store, autoCommitSaves: false) { LoadReadsPerPass = 2 })
+            {
+                int reads = 0, readsAtCommit = 0;
+                worker.SetLoader(_ =>
+                {
+                    if (++reads == 1)
+                    {
+                        inFirstRead.Set();
+                        if (!finishFirstRead.Wait(5000)) throw new TimeoutException("Read pass fixture did not release");
+                    }
+                    return row;
+                });
+                worker.BeforeSaveBatchForChecks = _ => Volatile.Write(ref readsAtCommit, reads);
+                worker.RequestLoad(1);
+                try
+                {
+                    if (!inFirstRead.Wait(5000)) throw new TimeoutException("Read pass fixture did not start");
+                    for (int i = 2; i <= 5; i++) worker.RequestLoad(i);
+                    worker.Enqueue(Fixtures.Snapshot(row, sx: 4));
+                    worker.CommitPendingSaves();
+                }
+                finally
+                {
+                    finishFirstRead.Set();
+                }
+                c.True(SpinWait.SpinUntil(() => worker.PendingLoadResults == 5, 5000),
+                    "read-ahead continues through successive bounded passes");
+                c.Eq(2, Volatile.Read(ref readsAtCommit), "a pending save batch runs between read passes");
+                c.True(worker.TryTakeSaveCompletion(out LodSaveCompletion save) && save.Succeeded,
+                    "the intervening save commits successfully");
+            }
+
+            LoadResultCap(c, store, row, climateKey, climate, itemCap: true);
+            LoadResultCap(c, store, row, climateKey, climate, itemCap: false);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    static void LoadResultCap(Check c, LodStore store, LodSection row, long climateKey, byte[] climate, bool itemCap)
+    {
+        int admitted = itemCap ? 2 : 1;
+        using var idleWhileFull = new AutoResetEvent(false);
+        using var resumed = new ManualResetEventSlim(false);
+        var worker = new LodStorageThread(store, autoCommitSaves: false)
+        {
+            LoadResultMaxItems = itemCap ? admitted : LodStorageThread.MaxPendingLoadResults,
+            LoadResultMaxBytes = itemCap ? long.MaxValue : row.EstimatedContentBytes - 1,
+        };
+        try
+        {
+            worker.SetLoader(key =>
+            {
+                if (key == admitted + 1) resumed.Set();
+                return row;
+            });
+            worker.BeforeIdleWaitForChecks = () =>
+            {
+                if (worker.PendingLoadResults == admitted) idleWhileFull.Set();
+            };
+            for (int key = 1; key <= admitted + 2; key++) worker.RequestLoad(key);
+            c.True(idleWhileFull.WaitOne(5000), "full read-ahead lets the storage thread sleep");
+            c.Eq(admitted, worker.PendingLoadResults, itemCap
+                ? "the item cap leaves later read requests pending"
+                : "a row above the byte cap is admitted to an empty queue and pauses further reads");
+            c.Eq(admitted * row.EstimatedContentBytes, worker.PendingLoadResultBytes,
+                "the queued rows retain exactly their measured bytes");
+
+            LodSaveSnapshot snapshot = Fixtures.Snapshot(row, sx: itemCap ? 5 : 6);
+            c.True(worker.TryEnqueueForeign(7, snapshot.Key, LodForeignSource.LocalOffer, LodStore.Serialize(snapshot)),
+                "foreign work can be queued while demand reads are paused");
+            worker.RequestClimate(climateKey);
+            worker.Enqueue(snapshot);
+            worker.CommitPendingSaves();
+            LodSaveCompletion saved = default;
+            LodClimateLoadResult loadedClimate = default;
+            LodForeignDecodeResult decoded = default;
+            c.True(SpinWait.SpinUntil(() => worker.TryTakeSaveCompletion(out saved), 5000) && saved.Succeeded,
+                "a save checkpoint completes while load results are full");
+            c.True(SpinWait.SpinUntil(() => worker.TryTakeClimateResult(out loadedClimate), 5000)
+                && loadedClimate.Key == climateKey && loadedClimate.Data?.SequenceEqual(climate) == true,
+                "climate rows are read while load results are full");
+            c.True(SpinWait.SpinUntil(() => worker.TryTakeForeignResult(out decoded), 5000)
+                && decoded.Key == snapshot.Key && decoded.Section != null,
+                "foreign blobs are decoded while load results are full");
+            c.False(resumed.IsSet, "servicing other lanes cannot bypass the demand read cap");
+
+            // Wait for a fresh idle edge, then give the worker time to enter its 200 ms wait.
+            idleWhileFull.Reset();
+            c.True(idleWhileFull.WaitOne(1000), "the full worker returns to its idle wait");
+            Thread.Sleep(15);
+            var wake = Stopwatch.StartNew();
+            c.True(worker.TryTakeLoadResult(out LodLoadResult first) && first.Key == 1,
+                "the consumer takes the first demand result in FIFO order");
+            c.True(resumed.Wait(120) && wake.ElapsedMilliseconds < 150,
+                "consuming a result wakes the paused load lane well before the 200 ms poll");
+            c.True(SpinWait.SpinUntil(() => worker.PendingLoadResults == admitted, 5000),
+                "the resumed lane fills the available slot and pauses again");
+            c.Eq(admitted * row.EstimatedContentBytes, worker.PendingLoadResultBytes,
+                "taking one result releases its bytes before the next result replaces it");
+        }
+        finally
+        {
+            var shutdown = Stopwatch.StartNew();
+            worker.Dispose();
+            c.True(shutdown.ElapsedMilliseconds < 1000, "shutdown completes promptly with a full load result queue");
         }
     }
 

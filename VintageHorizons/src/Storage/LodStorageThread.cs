@@ -73,6 +73,12 @@ public class LodStorageThread : IDisposable
     // section arriving a few frames late; the capture path still loads inline
     // because it must merge into stored data before it may create anything.
     readonly ConcurrentQueue<long> loadRequests = new();
+    internal const int MaxReadsPerPass = 8;
+    internal const long MaxPendingLoadResultBytes = 16L * 1024 * 1024;
+    internal const int MaxPendingLoadResults = 64;
+    internal int LoadReadsPerPass { get; set; } = MaxReadsPerPass;
+    internal long LoadResultMaxBytes { get; set; } = MaxPendingLoadResultBytes;
+    internal int LoadResultMaxItems { get; set; } = MaxPendingLoadResults;
     readonly ConcurrentQueue<LodLoadResult> loadResults = new();
     long loadResultBytes;
     long peakLoadResultBytes;
@@ -148,8 +154,12 @@ public class LodStorageThread : IDisposable
     {
         if (!loadResults.TryDequeue(out result)) return false;
         Interlocked.Add(ref loadResultBytes, -result.EstimatedBytes);
+        if (running && !loadRequests.IsEmpty && HasLoadResultCapacity()) signal.Set();
         return true;
     }
+
+    bool HasLoadResultCapacity() => loadResults.IsEmpty
+        || (loadResults.Count < LoadResultMaxItems && Volatile.Read(ref loadResultBytes) < LoadResultMaxBytes);
 
     public int PendingLoadResults => loadResults.Count;
     public long PendingLoadResultBytes => Math.Max(0, Interlocked.Read(ref loadResultBytes));
@@ -395,9 +405,11 @@ public class LodStorageThread : IDisposable
 
             // Loads first: a pending read is blocking terrain from appearing, a
             // pending write is not blocking anything.
-            while (loadRequests.TryDequeue(out long key))
+            int readsThisPass = 0;
+            while (readsThisPass < LoadReadsPerPass && HasLoadResultCapacity() && loadRequests.TryDequeue(out long key))
             {
                 didWork = true;
+                readsThisPass++;
                 ReadOne(key);
             }
 
@@ -450,7 +462,11 @@ public class LodStorageThread : IDisposable
                 WriteBatch(batch);
             }
 
-            if (!didWork) signal.WaitOne(200);
+            if (!didWork)
+            {
+                BeforeIdleWaitForChecks?.Invoke();
+                signal.WaitOne(200);
+            }
         }
 
         // Shutting down: never drop queued work, the rows are the player's cache.
@@ -604,6 +620,7 @@ public class LodStorageThread : IDisposable
 
     /// <summary>Checks only: runs after the writer takes ownership of a frozen batch.</summary>
     internal Action<IReadOnlyList<LodSaveSnapshot>>? BeforeSaveBatchForChecks;
+    internal Action? BeforeIdleWaitForChecks;
 
     void WriteBatch(List<LodSaveSnapshot> batch)
     {

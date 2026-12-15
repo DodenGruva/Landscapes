@@ -81,6 +81,13 @@ public static class DrainBudgetChecks
         c.Eq(expectedPlainSnapshot, plainSnapshot.EstimatedRetainedBytes,
             "the off-pipeline estimate matches the completed snapshot");
 
+        long sharedBytes = section.Runs.LongLength * sizeof(ulong) + section.ColumnStart.LongLength * sizeof(int);
+        c.Eq(expectedSnapshot - sharedBytes, SectionSnapshot.EstimateCopiedBytes(section),
+            "a snapshot reservation excludes shared runs and offsets");
+        c.Eq(expectedPlainSnapshot - sharedBytes, plainSnapshot.EstimatedCopiedBytes,
+            "a completed snapshot counts the arrays it actually copied");
+        SeasonalSnapshotBytes(c);
+
         var meshResult = new MeshResult
         {
             Xyz = Array.Empty<float>(),
@@ -93,6 +100,21 @@ public static class DrainBudgetChecks
         };
         c.Eq(880L, meshResult.EstimatedUploadBytes,
             "mesh upload estimates use live vertex and index counts for both passes");
+        meshResult.Xyz = new float[64];
+        meshResult.Rgba = new byte[80];
+        meshResult.Indices = new int[40];
+        meshResult.PackedOpaqueQuads = new uint[24];
+        meshResult.ClusteredPackedOpaqueQuads = new uint[36];
+        meshResult.PackedOpaqueClusters = new LodPackedCluster[3];
+        meshResult.WaterXyz = new float[120];
+        meshResult.WaterRgba = new byte[160];
+        meshResult.WaterIndices = new int[80];
+        meshResult.ShadowTops = new ushort[25];
+        meshResult.FineShadowTops = new ushort[81];
+        c.Eq(4L * (64 + 40 + 24 + 36 + 120 + 80) + 80 + 160 + 3 * 36 + 2 * (25 + 81),
+            meshResult.ComputeRetainedBytes(), "mesh retention includes allocated capacities for every array");
+        meshResult.Failed = true;
+        c.Eq(0L, meshResult.ComputeRetainedBytes(), "a terminal failure counts no retained payload");
 
         c.Eq(long.MaxValue, SectionSnapshot.SaturatingAdd(long.MaxValue - 1, 2),
             "mesh byte accounting saturates instead of wrapping");
@@ -104,13 +126,51 @@ public static class DrainBudgetChecks
             "mesh result upload has byte and elapsed-time ceilings");
     }
 
+    static void SeasonalSnapshotBytes(Check c)
+    {
+        var section = new LodSection();
+        int pid = section.FindOrAddPaletteEntry(1, 0, 0, variant: "cherry:bare");
+        ulong[] run = { LodSection.PackRun(pid, 8, 0) };
+        section.SetColumn(0, run);
+        section.SetColumn(1, run);
+
+        var plain = SectionSnapshot.Of(section);
+        var singleLook = SectionSnapshot.Of(section, seasonal: new SeasonalLooks(false));
+        c.True(ReferenceEquals(section.Runs, singleLook.Runs), "a uniform seasonal look keeps shared runs");
+        c.Eq(plain.EstimatedCopiedBytes, singleLook.EstimatedCopiedBytes,
+            "asking about seasons alone does not charge a run clone");
+
+        var split = SectionSnapshot.Of(section, seasonal: new SeasonalLooks(true),
+            wallColors: _ => (0, 0), crossedShapes: _ => 0, nonTerrainShadow: new[] { false, true },
+            seeThroughInVanilla: new[] { false, true }, subBlocks: new ushort[] { 0, 1 });
+        c.False(ReferenceEquals(section.Runs, split.Runs), "different seasonal looks clone the runs");
+        c.True(ReferenceEquals(section.ColumnStart, split.ColumnStart), "column offsets stay shared");
+        c.Eq(plain.EstimatedCopiedBytes + run.LongLength * 2 * sizeof(ulong) + 8 + 2 * (8 + 1 + 1 + 1 + 2),
+            split.EstimatedCopiedBytes, "a split charges the run clone, extra palette entry and optional arrays");
+        c.Eq(plain.EstimatedCopiedBytes + section.Runs.LongLength * sizeof(ulong),
+            SectionSnapshot.EstimateCopiedBytes(section, includeSeasonalRunClone: true),
+            "a known seasonal clone can be included in the reservation");
+    }
+
+    sealed class SeasonalLooks(bool split) : ISeasonalLooks
+    {
+        public int SlotOf(LodPaletteEntry entry, int column, ulong run) => split ? column : 0;
+
+        public LodPaletteEntry? Resolve(LodPaletteEntry entry, int slot)
+        {
+            if (slot == 0) return null;
+            entry.Variant = "cherry:bloom";
+            return entry;
+        }
+    }
+
     static void PipelinePresets(Check c)
     {
         const long sectionBytes = 394 * 1024;
         var cases = new[]
         {
             (LodPipelineTickBudgets.ClientDefault,
-                new LodPipelineTickBudgets(8, 512 << 10, 2.0, 3, 12, 512 << 10, 2.0, 512 << 10, 2.0), 1),
+                new LodPipelineTickBudgets(8, 512 << 10, 2.0, 3, 12, 512 << 10, 2.0, 4 << 20, 2.0), 1),
             (LodPipelineTickBudgets.ServerLiveSingleplayer,
                 new LodPipelineTickBudgets(8, 2 << 20, 2.0, 6, 24, 2 << 20, 2.0, 2 << 20, 2.0), 5),
             (LodPipelineTickBudgets.ServerLiveDedicated,

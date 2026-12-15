@@ -42,8 +42,11 @@ public partial class LodTerrainRenderer : IRenderer
     // telemetry records enough time/byte/backlog evidence to tune these without guessing.
     internal const long MeshSnapshotMaxBytesPerFrame = 2 * 1024 * 1024;
     internal const double MeshSnapshotMaxMillisecondsPerFrame = 1.0;
+    internal const long MaxInFlightMeshRetainedBytes = 64L * 1024 * 1024;
     internal const long MeshUploadMaxBytesPerFrame = 4 * 1024 * 1024;
     internal const double MeshUploadMaxMillisecondsPerFrame = 2.0;
+    internal const int MaxPreUploadDiscardsPerFrame = 32;
+    internal const double MaxPreUploadDiscardMillisecondsPerFrame = 0.5;
     internal const double SafeTemporalTranslationBlocks = 0.25;
     internal const float SafeTemporalRotationMatrix = 0.0005f;
     internal const int ReadinessProbeMaxItemsPerFrame = 256;
@@ -4039,6 +4042,8 @@ public partial class LodTerrainRenderer : IRenderer
         int loadBudget = MeshLoadRequestsPerFrame;
         var snapshotBudget = new LodDrainBudget(
             MeshSnapshotMaxBytesPerFrame, MeshSnapshotMaxMillisecondsPerFrame);
+        long actualCopiedBytes = 0;
+        bool stoppedByRetainedCap = false;
 
         // Empty/missing candidates charge neither work budget, so keep a separate hard
         // examination limit. Priority lookup itself stays independent of dirty-set size.
@@ -4071,6 +4076,14 @@ public partial class LodTerrainRenderer : IRenderer
                 continue;
             }
 
+            if (worker.OutstandingMeshBytes >= MaxInFlightMeshRetainedBytes
+                && (worker.ActiveOrQueuedMeshes > 0 || worker.PendingMeshResults > 0))
+            {
+                world.RenderDirty.Restore(best);
+                stoppedByRetainedCap = true;
+                break;
+            }
+
             // Eight, not four. The mesher's side-face culling only ever asks about the four
             // edges, but cave culling floods light through a window around the section, and
             // an absent DIAGONAL leaves a section-sized block of assumed-open air touching
@@ -4081,7 +4094,7 @@ public partial class LodTerrainRenderer : IRenderer
             // Glacier seam faces are a level-0 rule (LodMesher.SeeThroughAtSeam), so only level 0
             // carries which blocks the game draws see-through, on itself and its four sides.
             bool seeThroughHere = LodWorld.KeyLevel(best) == 0;
-            long estimatedBytes = SectionSnapshot.EstimateRetainedBytes(
+            long copiedBytes = SectionSnapshot.EstimateCopiedBytes(
                 section, includeTextureSlots, includeWallColors: wallColors != null,
                 includeCrossedShapes: true, includeSeeThroughInVanilla: seeThroughHere);
 
@@ -4103,8 +4116,8 @@ public partial class LodTerrainRenderer : IRenderer
                 if (world.Sections.TryGetValue(nk, out LodSection? nb))
                 {
                     neighborSections[d] = nb;
-                    estimatedBytes = SectionSnapshot.SaturatingAdd(
-                        estimatedBytes, SectionSnapshot.EstimateRetainedBytes(nb, includeTextureSlots,
+                    copiedBytes = SectionSnapshot.SaturatingAdd(
+                        copiedBytes, SectionSnapshot.EstimateCopiedBytes(nb, includeTextureSlots,
                             includeSeeThroughInVanilla: seeThroughHere));
                 }
                 else if (world.HasDataSet.Contains(nk) && !world.LoadFailed.Contains(nk))
@@ -4121,14 +4134,14 @@ public partial class LodTerrainRenderer : IRenderer
                 long ck = LodWorld.NeighborKey(best, cornerX, cornerZ);
                 if (!world.Sections.TryGetValue(ck, out LodSection? corner)) continue;
                 neighborSections[d] = corner;
-                estimatedBytes = SectionSnapshot.SaturatingAdd(
-                    estimatedBytes, SectionSnapshot.EstimateRetainedBytes(corner, includeTextureSlots));
+                copiedBytes = SectionSnapshot.SaturatingAdd(
+                    copiedBytes, SectionSnapshot.EstimateCopiedBytes(corner, includeTextureSlots));
             }
 
             // TryTake transferred the exact dirty obligation to us. If this frame has
             // spent its snapshot time/byte allowance, restore that obligation before
             // stopping. The first eligible snapshot always progresses even if oversized.
-            if (!snapshotBudget.TryStart(estimatedBytes))
+            if (!snapshotBudget.TryStart(copiedBytes))
             {
                 world.RenderDirty.Restore(best);
                 break;
@@ -4142,6 +4155,8 @@ public partial class LodTerrainRenderer : IRenderer
             ushort[]? subBlocksHere = LodWorld.KeyLevel(best) == 0 ? subBlocks : null;
             long contentRevision = world.ContentRevision(best);
             long renderRevision = world.RenderDirty.Revision(best);
+            long estimatedBytes = 0;
+            long jobCopiedBytes = 0;
             for (int d = 0; d < neighborSections.Length; d++)
             {
                 // The four sides answer what covers what; the corners are read for light only.
@@ -4150,12 +4165,15 @@ public partial class LodTerrainRenderer : IRenderer
                     long neighborKey = d < 4
                         ? LodWorld.NeighborKey(best, d == 0 ? -1 : d == 1 ? 1 : 0, d == 2 ? -1 : d == 3 ? 1 : 0)
                         : LodWorld.NeighborKey(best, (d == 4 || d == 6) ? -1 : 1, d < 6 ? -1 : 1);
-                    neighbors[d] = SectionSnapshot.Of(neighborSections[d]!, includeTextureSlots,
+                    SectionSnapshot neighbor = SectionSnapshot.Of(neighborSections[d]!, includeTextureSlots,
                         leafPlanes: leafPlanesHere, canopyWood: fruitWoodTable, bushSheets: bushSheetsHere,
                         seeThroughInVanilla: d < 4 ? seeThroughGlacier : null, wetLiquids: wetLiquidTable,
                         subBlocks: d < 4 ? subBlocksHere : null,
                         seasonal: FruitSeason?.ResolverFor(neighborKey, neighborSections[d]!,
                             world.ContentRevision(neighborKey)));
+                    neighbors[d] = neighbor;
+                    estimatedBytes = SectionSnapshot.SaturatingAdd(estimatedBytes, neighbor.EstimatedRetainedBytes);
+                    jobCopiedBytes = SectionSnapshot.SaturatingAdd(jobCopiedBytes, neighbor.EstimatedCopiedBytes);
                 }
             }
 
@@ -4166,6 +4184,11 @@ public partial class LodTerrainRenderer : IRenderer
                 seeThroughGlacier, wetLiquidTable, subBlocksHere,
                 FruitSeason?.ResolverFor(best, section, contentRevision),
                 snowableBlockTable);
+            estimatedBytes = SectionSnapshot.SaturatingAdd(estimatedBytes, self.EstimatedRetainedBytes);
+            jobCopiedBytes = SectionSnapshot.SaturatingAdd(jobCopiedBytes, self.EstimatedCopiedBytes);
+            // Seasonal run clones and lazy palette arrays are known once the snapshot exists.
+            snapshotBudget.AddBytes(jobCopiedBytes - copiedBytes);
+            actualCopiedBytes = SectionSnapshot.SaturatingAdd(actualCopiedBytes, jobCopiedBytes);
             if (DistantLightsEnabled)
                 blockLightTiles.Set(best, section.BlockLight, capi.World.BlockLightLevels);
 
@@ -4210,13 +4233,14 @@ public partial class LodTerrainRenderer : IRenderer
         }
 
         // Why this frame's scheduling stopped (telemetry only).
-        if (snapshotBudget.LastRefusal != LodDrainRefusal.None) ScheduleStops.Record(snapshotBudget.LastRefusal);
+        if (stoppedByRetainedCap) ScheduleStops.Backlog++;
+        else if (snapshotBudget.LastRefusal != LodDrainRefusal.None) ScheduleStops.Record(snapshotBudget.LastRefusal);
         else if (meshBudget == 0 || loadBudget == 0 || examinations < 0) ScheduleStops.Count++;
         else if (snapshotBudget.Items > 0) ScheduleStops.Drained++;
 
         MeshSnapshotItems += snapshotBudget.Items;
         MeshSnapshotBytes = SectionSnapshot.SaturatingAdd(
-            MeshSnapshotBytes, snapshotBudget.Bytes);
+            MeshSnapshotBytes, actualCopiedBytes);
     }
 
     LodGpuGeometryRetention DesiredOpaqueOutput() =>
@@ -4310,10 +4334,26 @@ public partial class LodTerrainRenderer : IRenderer
     /// </summary>
     internal static bool TryReleaseMeshJob(Dictionary<long, long> inFlight, long key, long jobId)
     {
-        if (!inFlight.TryGetValue(key, out long active) || active != jobId) return false;
+        if (!IsActiveMeshJob(inFlight, key, jobId)) return false;
         inFlight.Remove(key);
         return true;
     }
+
+    static bool IsActiveMeshJob(Dictionary<long, long> inFlight, long key, long jobId) =>
+        inFlight.TryGetValue(key, out long active) && active == jobId;
+
+    internal static bool IsPreUploadDiscard(MeshResult result, long currentEpoch,
+        Dictionary<long, long> inFlight, LodRenderDirtySet dirty, long textureModeRevision) =>
+        result.WorldEpoch != currentEpoch
+        || !IsActiveMeshJob(inFlight, result.Key, result.JobId)
+        || result.Failed
+        || result.RenderRevision != dirty.Revision(result.Key)
+        || result.TextureModeRevision != textureModeRevision;
+
+    internal static bool TryStartMeshDrainItem(bool discard, int discardBudget, long discardTicks,
+        int itemBudget, long uploadBytes, ref LodDrainBudget uploadBudget) => discard
+        ? discardBudget > 0 && discardTicks < MaxPreUploadDiscardMillisecondsPerFrame * Stopwatch.Frequency / 1000.0
+        : itemBudget > 0 && uploadBudget.TryStart(uploadBytes);
 
     internal enum MeshBuildFailureOutcome
     {
@@ -4372,145 +4412,153 @@ public partial class LodTerrainRenderer : IRenderer
         if (!renderPathConfigured) return;
 
         int itemBudget = MeshUploadsPerFrame;
+        int discardBudget = MaxPreUploadDiscardsPerFrame;
+        long discardTicks = 0;
         var uploadBudget = new LodDrainBudget(
             MeshUploadMaxBytesPerFrame, MeshUploadMaxMillisecondsPerFrame);
         bool stoppedByCount = false;
+        bool stoppedByDiscardTime = false;
         while (worker.MeshResults.TryPeek(out MeshResult? waiting))
         {
-            if (itemBudget <= 0)
+            bool discard = IsPreUploadDiscard(waiting, currentWorldEpoch(), meshJobInFlight,
+                world.RenderDirty, textureModeRevision);
+            long uploadBytes = !discard && itemBudget > 0 ? EstimateUploadBytesWithMirror(waiting) : 0;
+            if (!TryStartMeshDrainItem(discard, discardBudget, discardTicks, itemBudget, uploadBytes, ref uploadBudget))
             {
-                stoppedByCount = true;
+                stoppedByCount = discard ? discardBudget <= 0 : itemBudget <= 0;
+                stoppedByDiscardTime = discard && !stoppedByCount;
                 break;
             }
-            if (!uploadBudget.TryStart(EstimateUploadBytesWithMirror(waiting))) break;
-            if (!worker.MeshResults.TryDequeue(out MeshResult? result)) break;
-            itemBudget--;
-            long currentEpoch = currentWorldEpoch();
-            if (result.WorldEpoch != currentEpoch)
-            {
-                EpochRejectedMeshResults++;
-                result.ReturnPooledArrays();
-                continue;
-            }
-
-            // Only the job that holds the slot may release it. An older completion for the
-            // same key is obsolete by construction: the newer job owns the obligation.
-            if (!TryReleaseMeshJob(meshJobInFlight, result.Key, result.JobId))
-            {
-                result.ReturnPooledArrays();
-                continue;
-            }
-
-            // A build that threw comes back as a terminal outcome so the slot above is
-            // released. Nothing to publish: the live mesh, water and mirrors stay as they are.
-            if (result.Failed)
-            {
-                FailedMeshResults++;
-                MeshBuildFailureOutcome outcome = HandleMeshBuildFailure(
-                    result.Key, result.RenderRevision, world.RenderDirty, meshBuildFailureRetries);
-                if (outcome == MeshBuildFailureOutcome.HaltedNow)
-                {
-                    capi.Logger.Warning(
-                        "[Landscapes] mesh build for section {0} failed {1} times on the same input; "
-                        + "retrying when it next changes; prior mesh retained if any.",
-                        result.Key, MaxMeshBuildFailureRetries + 1);
-                    // The halted marker has no mesh behind it; give eviction a way to age it out.
-                    lastResidencyMs[result.Key] = Environment.TickCount64;
-                    QueueMeshEvictionCheck(result.Key);
-                }
-                result.ReturnPooledArrays();
-                continue;
-            }
-
-            // Keep the currently live mesh until a result built from the newest complete
-            // render input arrives. Snow recapture made this race common: an older result
-            // could otherwise replace the mesh for a frame or more, followed by the queued
-            // correction, which appeared as a flash exactly when vanilla handed ownership
-            // to the cache.
-            if (result.RenderRevision != world.RenderDirty.Revision(result.Key))
-            {
-                if (!world.RenderDirty.Contains(result.Key))
-                    world.RenderDirty.Add(result.Key);
-                StaleMeshResultsRejected++;
-                result.ReturnPooledArrays();
-                continue;
-            }
-
-            // The blend master switch changes what word two of an L0 packed quad means.
-            // Never publish work built for the other interpretation after the switch: put
-            // the exact section obligation back and let the ordinary bounded scheduler
-            // snapshot it again under the current identity.
-            if (result.TextureModeRevision != textureModeRevision)
-            {
-                TextureModeRejectedMeshResults++;
-                world.RenderDirty.Add(result.Key);
-                result.ReturnPooledArrays();
-                continue;
-            }
-
-            MeshRef? newWater = null;
-            bool hasStagedWater = false;
-            LodGpuGeometryMirror.StagedMirror stagedWater = default;
+            if (!worker.TryTakeMeshResult(out MeshResult? result)) break;
+            long discardStarted = discard ? Stopwatch.GetTimestamp() : 0;
+            if (!discard) itemBudget--;
             try
             {
-                if (result.WaterIndexCount > 0 && result.WaterXyz != null)
+                long currentEpoch = currentWorldEpoch();
+                if (result.WorldEpoch != currentEpoch)
                 {
-                    newWater = Upload(result.WaterXyz, result.WaterRgba!, result.WaterIndices!,
-                        result.WaterVertexCount, result.WaterIndexCount);
+                    EpochRejectedMeshResults++;
+                    continue;
                 }
-            }
-            catch
-            {
-                // A partial replacement is not a replacement. Keep the old opaque/water
-                // pair live, free anything newly created, and restore the dirty obligation.
-                DisposeMeshRef(newWater);
-                world.RenderDirty.Add(result.Key);
-                result.ReturnPooledArrays();
-                throw;
-            }
 
-            // Stage the indirect water mirror in its own isolated try/catch so a thrown
-            // water-mirror exception NEVER vetoes terrain + MeshRef publication (CLAUDE.md).
-            if (waterMirror != null)
-            {
-                LodPhaseStart waterStageStart = LodPhaseCost.Start(TrackPhaseAllocations);
-                try
+                // Only the job that holds the slot may release it. An older completion for the
+                // same key is obsolete by construction: the newer job owns the obligation.
+                if (!TryReleaseMeshJob(meshJobInFlight, result.Key, result.JobId))
                 {
-                    stagedWater = waterMirror.StageExpanded(
-                        new LodRenderResourceIdentity(currentEpoch, result.Key, 0, 0, 0),
-                        result.WaterXyz, result.WaterRgba, result.WaterIndices,
-                        result.WaterVertexCount, result.WaterIndexCount);
-                    hasStagedWater = true;
-                    if (stagedWater.TransferredBytes > 0)
-                    {
-                        MeshUploadBytes = SectionSnapshot.SaturatingAdd(
-                            MeshUploadBytes, stagedWater.TransferredBytes);
-                    }
+                    continue;
                 }
-                catch (Exception waterStageError)
+
+                // A build that threw comes back as a terminal outcome so the slot above is
+                // released. Nothing to publish: the live mesh, water and mirrors stay as they are.
+                if (result.Failed)
                 {
-                    stagedWater = new LodGpuGeometryMirror.StagedMirror(
-                        result.Key, LodGpuMirrorOutcome.Failed, default,
-                        hadPrevious: false, previous: default,
-                        liveBytes: 0, transferredBytes: 0,
-                        failureReason: LodGpuMirrorFailureReason.UploadRejected);
-                    hasStagedWater = true;
-                    if (!waterArenaFailed.Contains(result.Key))
+                    FailedMeshResults++;
+                    MeshBuildFailureOutcome outcome = HandleMeshBuildFailure(
+                        result.Key, result.RenderRevision, world.RenderDirty, meshBuildFailureRetries);
+                    if (outcome == MeshBuildFailureOutcome.HaltedNow)
                     {
                         capi.Logger.Warning(
-                            "[Landscapes] indirect water arena staging threw for section {0}: {1}; "
-                            + "terrain remains live and .dlwater indirect off remains available.",
-                            result.Key, waterStageError.Message);
+                            "[Landscapes] mesh build for section {0} failed {1} times on the same input; "
+                            + "retrying when it next changes; prior mesh retained if any.",
+                            result.Key, MaxMeshBuildFailureRetries + 1);
+                        // The halted marker has no mesh behind it; give eviction a way to age it out.
+                        lastResidencyMs[result.Key] = Environment.TickCount64;
+                        QueueMeshEvictionCheck(result.Key);
+                    }
+                    continue;
+                }
+
+                // Keep the currently live mesh until a result built from the newest complete
+                // render input arrives. Snow recapture made this race common: an older result
+                // could otherwise replace the mesh for a frame or more, followed by the queued
+                // correction, which appeared as a flash exactly when vanilla handed ownership
+                // to the cache.
+                if (result.RenderRevision != world.RenderDirty.Revision(result.Key))
+                {
+                    if (!world.RenderDirty.Contains(result.Key))
+                        world.RenderDirty.Add(result.Key);
+                    StaleMeshResultsRejected++;
+                    continue;
+                }
+
+                // The blend master switch changes what word two of an L0 packed quad means.
+                // Never publish work built for the other interpretation after the switch: put
+                // the exact section obligation back and let the ordinary bounded scheduler
+                // snapshot it again under the current identity.
+                if (result.TextureModeRevision != textureModeRevision)
+                {
+                    TextureModeRejectedMeshResults++;
+                    world.RenderDirty.Add(result.Key);
+                    continue;
+                }
+
+                // A discard that passes fresh validation must wait for a GPU allowance.
+                if (discard)
+                {
+                    world.RenderDirty.Restore(result.Key);
+                    continue;
+                }
+
+                MeshRef? newWater = null;
+                bool hasStagedWater = false;
+                LodGpuGeometryMirror.StagedMirror stagedWater = default;
+                try
+                {
+                    if (result.WaterIndexCount > 0 && result.WaterXyz != null)
+                    {
+                        newWater = Upload(result.WaterXyz, result.WaterRgba!, result.WaterIndices!,
+                            result.WaterVertexCount, result.WaterIndexCount);
                     }
                 }
-                finally
+                catch
                 {
-                    GlUploadCost.Add(waterStageStart);
+                    // A partial replacement is not a replacement. Keep the old opaque/water
+                    // pair live, free anything newly created, and restore the dirty obligation.
+                    DisposeMeshRef(newWater);
+                    world.RenderDirty.Add(result.Key);
+                    throw;
                 }
-            }
 
-            try
-            {
+                // Stage the indirect water mirror in its own isolated try/catch so a thrown
+                // water-mirror exception NEVER vetoes terrain + MeshRef publication (CLAUDE.md).
+                if (waterMirror != null)
+                {
+                    LodPhaseStart waterStageStart = LodPhaseCost.Start(TrackPhaseAllocations);
+                    try
+                    {
+                        stagedWater = waterMirror.StageExpanded(
+                            new LodRenderResourceIdentity(currentEpoch, result.Key, 0, 0, 0),
+                            result.WaterXyz, result.WaterRgba, result.WaterIndices,
+                            result.WaterVertexCount, result.WaterIndexCount);
+                        hasStagedWater = true;
+                        if (stagedWater.TransferredBytes > 0)
+                        {
+                            MeshUploadBytes = SectionSnapshot.SaturatingAdd(
+                                MeshUploadBytes, stagedWater.TransferredBytes);
+                        }
+                    }
+                    catch (Exception waterStageError)
+                    {
+                        stagedWater = new LodGpuGeometryMirror.StagedMirror(
+                            result.Key, LodGpuMirrorOutcome.Failed, default,
+                            hadPrevious: false, previous: default,
+                            liveBytes: 0, transferredBytes: 0,
+                            failureReason: LodGpuMirrorFailureReason.UploadRejected);
+                        hasStagedWater = true;
+                        if (!waterArenaFailed.Contains(result.Key))
+                        {
+                            capi.Logger.Warning(
+                                "[Landscapes] indirect water arena staging threw for section {0}: {1}; "
+                                + "terrain remains live and .dlwater indirect off remains available.",
+                                result.Key, waterStageError.Message);
+                        }
+                    }
+                    finally
+                    {
+                        GlUploadCost.Add(waterStageStart);
+                    }
+                }
+
                 bool published;
                 long opaqueUploadBytes;
                 // Captured before the publish replaces anything: first sighting or replacement.
@@ -4675,7 +4723,12 @@ public partial class LodTerrainRenderer : IRenderer
             {
                 // Both water upload and the arena mirror have copied what they need by now,
                 // which is what lets the mesh threads rent these (0.4.131).
-                result.ReturnPooledArrays();
+                worker.ReleaseMeshResult(result);
+                if (discard)
+                {
+                    discardBudget--;
+                    discardTicks += Stopwatch.GetTimestamp() - discardStarted;
+                }
             }
         }
 
@@ -4686,11 +4739,15 @@ public partial class LodTerrainRenderer : IRenderer
         {
             UploadStops.Record(uploadBudget.LastRefusal);
         }
+        else if (stoppedByDiscardTime)
+        {
+            UploadStops.Time++;
+        }
         else if (stoppedByCount)
         {
             UploadStops.Count++;
         }
-        else if (uploadBudget.Items > 0)
+        else if (uploadBudget.Items > 0 || discardBudget < MaxPreUploadDiscardsPerFrame)
         {
             UploadStops.Drained++;
         }
@@ -7935,7 +7992,10 @@ public partial class LodTerrainRenderer : IRenderer
 
         camPos = capi.World.Player.Entity.CameraPos;
         long loadingNow = Environment.TickCount64;
-        LoadingTelemetry.NoteFrame(loadingNow, capi.IsGamePaused);
+        // Join coverage must not freeze on a pre-playerdata (0,0) placeholder: only note frames
+        // and freeze the footprint once the server has delivered the real player position.
+        bool playerReady = capi.PlayerReadyFired && capi.World.Player?.Entity is { EntityId: > 0 };
+        if (playerReady) LoadingTelemetry.NoteFrame(loadingNow, capi.IsGamePaused);
         // Once a frame, before any cached terrain draws: where the game's last cloud map lies.
         cloudShadow = Render.FarCloudShadows.Read(capi, camPos);
         cloudShadowReadsCurrentMap = false;
@@ -7979,7 +8039,7 @@ public partial class LodTerrainRenderer : IRenderer
         ConfigureRenderPaths();
         // Before anything reads a threshold: radial demand, residency and traversal all do.
         UpdateAutoThresholds();
-        if (LoadingTelemetry.NeedsFreeze) FreezeLoadingFootprint(loadingNow);
+        if (playerReady && LoadingTelemetry.NeedsFreeze) FreezeLoadingFootprint(loadingNow);
         // Apply .dlgpu toggles and detect any shadow fault BEFORE preparing the 3D shadow
         // map so a detached or swapped mirror never keeps a stale depth image.
         ApplyGpuShadowRequest();

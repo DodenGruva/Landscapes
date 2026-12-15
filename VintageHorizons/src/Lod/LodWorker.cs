@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using Vintagestory.API.Common;
 using Vintagestory.API.Config;
 
@@ -119,6 +121,12 @@ public class SectionSnapshot
             + PaletteSeeThroughInVanilla.LongLength + 2L * PaletteWetWater.LongLength
             + 2L * PaletteSubBlock.LongLength,
         PaletteTintSlots.LongLength, PaletteTextureSlots.LongLength);
+
+    bool copiedRuns;
+
+    /// <summary>Snapshot array payload allocated on the scheduling thread.</summary>
+    public long EstimatedCopiedBytes => EstimatedRetainedBytes - ColumnStart.LongLength * sizeof(int)
+        - (copiedRuns ? 0 : Runs.LongLength * sizeof(ulong));
 
     public Span<ulong> ColumnRuns(int col) =>
         Runs.AsSpan(ColumnStart[col], ColumnStart[col + 1] - ColumnStart[col]);
@@ -281,6 +289,7 @@ public class SectionSnapshot
         return new SectionSnapshot
         {
             Runs = runs,
+            copiedRuns = !ReferenceEquals(runs, s.Runs),
             ColumnStart = s.ColumnStart,
             Captured = (bool[])s.Captured.Clone(),
             SnowStateObservedBits = (ulong[])s.SnowStateObservedBits.Clone(),
@@ -408,6 +417,15 @@ public class SectionSnapshot
             + (includeSeeThroughInVanilla ? s.Palette.Count : 0), s.Palette.Count,
         includeTextureSlots ? s.Palette.Count : 0);
 
+    /// <summary>Prices a snapshot before allocation. Seasonal palette expansion and lazy arrays
+    /// can be measured from the completed snapshot.</summary>
+    public static long EstimateCopiedBytes(LodSection s, bool includeTextureSlots = true,
+        bool includeWallColors = false, bool includeCrossedShapes = false,
+        bool includeSeeThroughInVanilla = false, bool includeSeasonalRunClone = false) =>
+        EstimateRetainedBytes(s, includeTextureSlots, includeWallColors, includeCrossedShapes,
+            includeSeeThroughInVanilla) - s.ColumnStart.LongLength * sizeof(int)
+            - (includeSeasonalRunClone ? 0 : s.Runs.LongLength * sizeof(ulong));
+
     static long EstimateRetainedBytes(long runs, long columnStarts, long captured,
         long snowStateObserved, long snowCovered,
         long paletteColors, long paletteFlags, long paletteTintSlots, long paletteTextureSlots)
@@ -529,6 +547,8 @@ public class CaptureResult
 
 public class MeshJob
 {
+    internal long trackedRetainedBytes;
+
     /// <summary>
     /// World identity captured before this immutable snapshot leaves the render thread.
     /// Queue clearing cannot stop a job already owned by a worker, so publication must reject
@@ -678,6 +698,8 @@ public class MeshJob
 
 public class MeshResult
 {
+    internal long trackedRetainedBytes;
+
     /// <summary>The originating job's world identity; see <see cref="MeshJob.WorldEpoch"/>.</summary>
     public long WorldEpoch;
 
@@ -771,6 +793,7 @@ public class MeshResult
     /// <see cref="ReturnPooledArrays"/> once the upload has copied them.
     /// </summary>
     internal bool ArraysPooled;
+    int pooledArraysReturned;
 
     /// <summary>
     /// Returns rented arrays to the pool and leaves this result holding empty ones, so nothing
@@ -778,7 +801,7 @@ public class MeshResult
     /// </summary>
     internal void ReturnPooledArrays()
     {
-        if (!ArraysPooled) return;
+        if (!ArraysPooled || Interlocked.Exchange(ref pooledArraysReturned, 1) != 0) return;
         ArraysPooled = false;
         LodMeshArrays.Return(Xyz);
         LodMeshArrays.Return(Rgba);
@@ -809,6 +832,14 @@ public class MeshResult
     public long EstimatedUploadBytes => SectionSnapshot.SaturatingAdd(
         EstimatedOpaqueUploadBytes,
         UploadBytes(WaterVertexCount, WaterIndexCount));
+
+    internal long ComputeRetainedBytes() => Failed ? 0 :
+        Xyz.LongLength * sizeof(float) + Rgba.LongLength + Indices.LongLength * sizeof(int)
+        + PackedOpaqueQuads.LongLength * sizeof(uint) + ClusteredPackedOpaqueQuads.LongLength * sizeof(uint)
+        + PackedOpaqueClusters.LongLength * Unsafe.SizeOf<LodPackedCluster>()
+        + (WaterXyz?.LongLength ?? 0) * sizeof(float) + (WaterRgba?.LongLength ?? 0)
+        + (WaterIndices?.LongLength ?? 0) * sizeof(int)
+        + ((ShadowTops?.LongLength ?? 0) + (FineShadowTops?.LongLength ?? 0)) * sizeof(ushort);
 
     long EstimatedOpaqueUploadBytes =>
         OpaqueOutput.HasFlag(LodGpuGeometryRetention.Expanded)
@@ -853,6 +884,10 @@ public class LodWorker : IDisposable
     public readonly ConcurrentQueue<MeshResult> MeshResults = new();
     public readonly ConcurrentQueue<MipResult> MipResults = new();
     int activeCaptures;
+    long outstandingMeshBytes;
+    int activeOrQueuedMeshes;
+    long pendingMeshBytes;
+    long pendingMeshResultBytes;
 
     /// <summary>Wakes the capture thread. One job, one thread, so auto-reset is right.</summary>
     readonly AutoResetEvent captureSignal = new(false);
@@ -867,6 +902,7 @@ public class LodWorker : IDisposable
     readonly Thread captureThread;
     readonly Thread mipThread;
     readonly Thread[] meshThreads;
+    readonly System.Func<MeshJob, MeshResult> buildMesh;
     readonly object meshPublishLock = new();
     bool meshOutputClosed;
     volatile bool running = true;
@@ -895,12 +931,14 @@ public class LodWorker : IDisposable
         ? Math.Max(0, Environment.TickCount64 - oldest.ReadyAtMilliseconds)
         : 0;
     public int PendingMeshes => meshJobs.Count;
-    public long PendingMeshBytes => meshJobs.Sum(job => job.EstimatedRetainedBytes);
+    public long PendingMeshBytes => Math.Max(0, Volatile.Read(ref pendingMeshBytes));
     public long OldestMeshAgeMs => meshJobs.TryPeek(out MeshJob? oldestMesh)
         ? Math.Max(0, Environment.TickCount64 - oldestMesh.ReadyAtMilliseconds)
         : 0;
     public int PendingMeshResults => MeshResults.Count;
-    public long PendingMeshResultBytes => MeshResults.Sum(result => result.EstimatedUploadBytes);
+    public long PendingMeshResultBytes => Math.Max(0, Volatile.Read(ref pendingMeshResultBytes));
+    public long OutstandingMeshBytes => Math.Max(0, Volatile.Read(ref outstandingMeshBytes));
+    public int ActiveOrQueuedMeshes => Math.Max(0, Volatile.Read(ref activeOrQueuedMeshes));
     public long OldestMeshResultAgeMs => MeshResults.TryPeek(out MeshResult? oldestResult)
         ? Math.Max(0, Environment.TickCount64 - oldestResult.ReadyAtMilliseconds)
         : 0;
@@ -915,8 +953,11 @@ public class LodWorker : IDisposable
     public string? FirstMeshError;
     public string? FirstMipError;
 
-    public LodWorker()
+    public LodWorker() : this(job => LodMesher.BuildMesh(job, pooledOutput: true)) { }
+
+    internal LodWorker(System.Func<MeshJob, MeshResult> buildMesh, int? meshThreadCount = null)
     {
+        this.buildMesh = buildMesh;
         captureThread = new Thread(CaptureLoop)
         {
             Name = "dodenslandscapes-capture",
@@ -936,7 +977,7 @@ public class LodWorker : IDisposable
         };
         mipThread.Start();
 
-        meshThreads = new Thread[MeshThreadCount];
+        meshThreads = new Thread[meshThreadCount ?? MeshThreadCount];
         for (int i = 0; i < meshThreads.Length; i++)
         {
             meshThreads[i] = new Thread(MeshLoop)
@@ -957,8 +998,30 @@ public class LodWorker : IDisposable
 
     public void EnqueueMesh(MeshJob job)
     {
-        meshJobs.Enqueue(job);
-        meshSignal.Release();
+        lock (meshPublishLock)
+        {
+            if (meshOutputClosed) return;
+            long bytes = Math.Max(0, job.EstimatedRetainedBytes);
+            job.trackedRetainedBytes = bytes;
+            Interlocked.Increment(ref activeOrQueuedMeshes);
+            Interlocked.Add(ref outstandingMeshBytes, bytes);
+            Interlocked.Add(ref pendingMeshBytes, bytes);
+            meshJobs.Enqueue(job);
+            meshSignal.Release();
+        }
+    }
+
+    internal bool TryTakeMeshResult([NotNullWhen(true)] out MeshResult? result)
+    {
+        if (!MeshResults.TryDequeue(out result)) return false;
+        Interlocked.Add(ref pendingMeshResultBytes, -result.EstimatedUploadBytes);
+        return true;
+    }
+
+    internal void ReleaseMeshResult(MeshResult result)
+    {
+        Interlocked.Add(ref outstandingMeshBytes, -Interlocked.Exchange(ref result.trackedRetainedBytes, 0));
+        result.ReturnPooledArrays();
     }
 
     public void EnqueueMip(MipJob job)
@@ -983,9 +1046,15 @@ public class LodWorker : IDisposable
     /// </summary>
     public void ClearMeshWork()
     {
-        meshJobs.Clear();
-        while (MeshResults.TryDequeue(out MeshResult? dropped))
-            dropped.ReturnPooledArrays();
+        while (meshJobs.TryDequeue(out MeshJob? droppedJob))
+        {
+            long bytes = Interlocked.Exchange(ref droppedJob.trackedRetainedBytes, 0);
+            Interlocked.Add(ref pendingMeshBytes, -bytes);
+            Interlocked.Add(ref outstandingMeshBytes, -bytes);
+            Interlocked.Decrement(ref activeOrQueuedMeshes);
+        }
+        while (TryTakeMeshResult(out MeshResult? dropped))
+            ReleaseMeshResult(dropped);
     }
 
     /// <summary>
@@ -1039,35 +1108,44 @@ public class LodWorker : IDisposable
             // Timed wait rather than indefinite, so shutdown never depends on a permit.
             if (!meshSignal.Wait(250)) continue;
             if (!meshJobs.TryDequeue(out MeshJob? job)) continue;
-            ProcessMeshJob(job, BuildPooledMesh);
+            Interlocked.Add(ref pendingMeshBytes, -job.trackedRetainedBytes);
+            ProcessMeshJob(job, buildMesh);
         }
     }
-
-    static readonly System.Func<MeshJob, MeshResult> BuildPooledMesh =
-        job => LodMesher.BuildMesh(job, pooledOutput: true);
 
     /// <summary>
     /// Builds one job and publishes exactly one result for it: the mesh, or - when the build
     /// throws - a terminal <see cref="MeshResult.Failed"/> outcome carrying the job's identity.
     /// Dropping the job instead left the renderer's in-flight slot held forever, which blocks
-    /// every later dirty obligation for that key. The builder is a parameter so checks can
-    /// drive the failure path deterministically.
+    /// every later dirty obligation for that key.
     /// </summary>
-    internal void ProcessMeshJob(MeshJob job, System.Func<MeshJob, MeshResult> build)
+    void ProcessMeshJob(MeshJob job, System.Func<MeshJob, MeshResult> build)
     {
-        MeshResult result;
         try
         {
-            result = build(job);
+            MeshResult result;
+            try
+            {
+                result = build(job);
+            }
+            catch (Exception e)
+            {
+                // Snapshot inconsistency; the renderer decides whether to retry.
+                Interlocked.Increment(ref MeshErrors);
+                Interlocked.CompareExchange(ref FirstMeshError, e.ToString(), null);
+                result = FailedMeshResult(job);
+            }
+
+            long resultBytes = result.ComputeRetainedBytes();
+            result.trackedRetainedBytes = resultBytes;
+            long jobBytes = Interlocked.Exchange(ref job.trackedRetainedBytes, 0);
+            Interlocked.Add(ref outstandingMeshBytes, resultBytes - jobBytes);
+            PublishMeshResult(result);
         }
-        catch (Exception e)
+        finally
         {
-            // Snapshot inconsistency; the renderer decides whether to retry.
-            Interlocked.Increment(ref MeshErrors);
-            Interlocked.CompareExchange(ref FirstMeshError, e.ToString(), null);
-            result = FailedMeshResult(job);
+            Interlocked.Decrement(ref activeOrQueuedMeshes);
         }
-        PublishMeshResult(result);
     }
 
     /// <summary>
@@ -1103,9 +1181,13 @@ public class LodWorker : IDisposable
         lock (meshPublishLock)
         {
             accepted = !meshOutputClosed;
-            if (accepted) MeshResults.Enqueue(result);
+            if (accepted)
+            {
+                Interlocked.Add(ref pendingMeshResultBytes, result.EstimatedUploadBytes);
+                MeshResults.Enqueue(result);
+            }
         }
-        if (!accepted) result.ReturnPooledArrays();
+        if (!accepted) ReleaseMeshResult(result);
     }
 
     void MipLoop()
@@ -1440,6 +1522,7 @@ public class LodWorker : IDisposable
         {
             meshOutputClosed = true;
         }
+        ClearMeshWork();
         captureSignal.Set();
         mipSignal.Set();
         meshSignal.Release(meshThreads.Length);
@@ -1447,8 +1530,6 @@ public class LodWorker : IDisposable
         captureThread.Join(2000);
         mipThread.Join(2000);
         foreach (Thread t in meshThreads) t.Join(2000);
-
-        ClearMeshWork();
 
         captureSignal.Dispose();
         mipSignal.Dispose();

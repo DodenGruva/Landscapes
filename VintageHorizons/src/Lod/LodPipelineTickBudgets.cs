@@ -12,7 +12,7 @@ internal readonly record struct LodPipelineTickBudgets(
         LodPipeline.PersistenceSnapshotsPerTick, LodDrainBudget.DefaultMaxBytes, LodDrainBudget.DefaultMaxMilliseconds,
         LodPipeline.PropagationsPerTick, LodPipeline.MaxMipBacklog,
         LodDrainBudget.DefaultMaxBytes, LodDrainBudget.DefaultMaxMilliseconds,
-        LodDrainBudget.DefaultMaxBytes, LodDrainBudget.DefaultMaxMilliseconds);
+        4 * MiB, LodDrainBudget.DefaultMaxMilliseconds);
 
     public static readonly LodPipelineTickBudgets ServerLiveSingleplayer = new(
         8, 2 * MiB, 2.0,

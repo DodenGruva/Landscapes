@@ -1200,7 +1200,7 @@ public static class DirectImportChecks
     {
         var cases = new[]
         {
-            ("client", LodPipelineTickBudgets.ClientDefault, 1),
+            ("client", LodPipelineTickBudgets.ClientDefault, 2),
             ("live singleplayer", LodPipelineTickBudgets.ServerLiveSingleplayer, 2),
             ("paused", LodPipelineTickBudgets.ServerPaused, 2),
         };

@@ -88,6 +88,19 @@ public static class LoadingTelemetryChecks
         withVanilla.Freeze(0, CameraX, CameraZ, 1024, new[] { L0 }, vanillaRadiusBlocks: 4);
         c.Eq(4, withVanilla.FrozenL0OutsideVanillaCells + withVanilla.FrozenL0UnderVanillaCells,
             "level-0 start cells are split between beyond and under vanilla");
+
+        // A genuine spawn at (0, 0) freezes cleanly once playerReady is true.
+        var origin = Started(100);
+        long originKey = LodWorld.SectionKey(0, 0, 0);
+        origin.NoteFrame(200, paused: false);
+        origin.Freeze(200, 0, 0, 1024, new[] { originKey });
+        c.Eq(4, origin.FrozenAnyCells, "a real spawn at world origin (0,0) still freezes its cached cells");
+        c.Eq(100L, origin.FirstCameraMs, "and records first camera at the ready frame");
+
+        // Rejoin resets cleanly after a completed join.
+        origin.Begin(5000);
+        c.True(origin.NeedsFreeze && origin.FirstCameraMs == -1 && origin.FrozenAnyCells == 0,
+            "rejoin Begin resets frozen state and clocks cleanly");
     }
 
     static void ClocksAndSettling(Check c)
@@ -282,9 +295,10 @@ public static class LoadingTelemetryChecks
             StringComparison.Ordinal),
             "FreezeLoadingFootprint freezes exact AvailableDataSet rows, never synthetic HasDataSet");
         int autoIdx = renderer.IndexOf("UpdateAutoThresholds();", StringComparison.Ordinal);
-        int freezeIdx = renderer.IndexOf("if (LoadingTelemetry.NeedsFreeze) FreezeLoadingFootprint(loadingNow);", StringComparison.Ordinal);
-        c.True(autoIdx >= 0 && freezeIdx > autoIdx,
-            "FreezeLoadingFootprint runs after UpdateAutoThresholds on the first frame");
+        int freezeIdx = renderer.IndexOf("if (playerReady && LoadingTelemetry.NeedsFreeze) FreezeLoadingFootprint(loadingNow);", StringComparison.Ordinal);
+        c.True(renderer.Contains("capi.PlayerReadyFired", StringComparison.Ordinal)
+            && autoIdx >= 0 && freezeIdx > autoIdx,
+            "FreezeLoadingFootprint waits for PlayerReadyFired and runs after UpdateAutoThresholds");
         c.True(renderer.Contains("readiness.ActiveWidth", StringComparison.Ordinal)
             && renderer.Contains("readiness.ActiveDepth", StringComparison.Ordinal)
             && !renderer.Contains("minZ + readinessMask.Height", StringComparison.Ordinal),

@@ -24,6 +24,8 @@ public static class LoadingCorrectnessChecks
         NeighbourFailsWhileBuilding(c);
         ReplacementClearsTracking(c);
         WorkerPublishesTerminalFailure(c);
+        WorkerAccountsForQueuedAndLateMeshes(c);
+        MixedUploadAllowances(c);
         FailureRetriesThenHalts(c);
         FailureAfterNewerRevision(c);
         EditPruneReturnUnhalts(c);
@@ -204,7 +206,9 @@ public static class LoadingCorrectnessChecks
     /// <summary>A thrown build publishes one terminal outcome carrying the job's identity.</summary>
     static void WorkerPublishesTerminalFailure(Check c)
     {
-        var worker = new LodWorker();
+        var worker = new LodWorker(job => job.JobId == 42
+            ? throw new InvalidOperationException("mesher fixture failure")
+            : LodMesher.BuildMesh(job, pooledOutput: true), meshThreadCount: 1);
         try
         {
             var job = new MeshJob
@@ -218,14 +222,16 @@ public static class LoadingCorrectnessChecks
                 AssumedCoveredSides = E,
                 Self = SectionSnapshot.Of(Fixtures.SolidSection(), includeTextureSlots: false),
                 Neighbors = new SectionSnapshot?[8],
+                EstimatedRetainedBytes = 123,
             };
 
-            worker.ProcessMeshJob(job, _ => throw new InvalidOperationException("mesher fixture failure"));
+            worker.EnqueueMesh(job);
+            WaitFor(() => worker.PendingMeshResults == 1 && worker.ActiveOrQueuedMeshes == 0);
             c.Eq(1, worker.MeshErrors, "the error is still counted");
             c.True(worker.FirstMeshError?.Contains("mesher fixture failure") == true,
                 "and the first error is still kept for the log");
             c.Eq(1, worker.MeshResults.Count, "exactly one result is published for the failed job");
-            worker.MeshResults.TryDequeue(out MeshResult? failed);
+            worker.TryTakeMeshResult(out MeshResult? failed);
             c.True(failed != null && failed.Failed, "and it is a terminal failure");
             c.Eq((7L, A, 42L, 3L, 5L, 9L),
                 (failed!.WorldEpoch, failed.Key, failed.JobId, failed.ContentRevision,
@@ -234,19 +240,165 @@ public static class LoadingCorrectnessChecks
             c.True(!failed.ArraysPooled && failed.Xyz.Length == 0 && failed.Indices.Length == 0
                 && failed.VertexCount == 0 && failed.IndexCount == 0 && failed.WaterIndexCount == 0,
                 "with empty unpooled geometry");
-            failed.ReturnPooledArrays();
+            c.Eq(0L, worker.OutstandingMeshBytes, "failed jobs exchange their snapshot bytes for zero");
+            worker.ReleaseMeshResult(failed);
             c.True(failed.Xyz.Length == 0, "returning its arrays is a safe no-op");
 
-            worker.ProcessMeshJob(job, j => LodMesher.BuildMesh(j));
-            worker.MeshResults.TryDequeue(out MeshResult? built);
-            c.True(built != null && !built.Failed && built.JobId == 42 && built.Key == A,
+            job.JobId = 43;
+            worker.EnqueueMesh(job);
+            WaitFor(() => worker.PendingMeshResults == 1 && worker.ActiveOrQueuedMeshes == 0);
+            worker.TryTakeMeshResult(out MeshResult? built);
+            c.True(built != null && !built.Failed && built.JobId == 43 && built.Key == A,
                 "a successful build carries the job id and is not failed");
+            c.Eq(built!.ComputeRetainedBytes(), worker.OutstandingMeshBytes,
+                "a taken result retains its bytes until the consumer finishes with it");
+            c.Eq(0L, worker.PendingMeshResultBytes, "taking the result removes its queued upload estimate");
+            worker.ReleaseMeshResult(built);
             c.Eq(1, worker.MeshErrors, "and counts no error");
         }
         finally
         {
             worker.Dispose();
         }
+    }
+
+    static void WaitFor(Func<bool> ready)
+    {
+        if (!SpinWait.SpinUntil(ready, 5000)) throw new TimeoutException("Mesh fixture did not finish");
+    }
+
+    static void WorkerAccountsForQueuedAndLateMeshes(Check c)
+    {
+        using var building = new AutoResetEvent(false);
+        using var finish = new AutoResetEvent(false);
+        SectionSnapshot snapshot = SectionSnapshot.Of(Fixtures.SolidSection());
+        MeshJob Job() => new()
+        {
+            WorldEpoch = 7, Key = A, Self = snapshot, Neighbors = new SectionSnapshot?[8],
+            EstimatedRetainedBytes = snapshot.EstimatedRetainedBytes,
+        };
+
+        MeshResult? last = null;
+        var worker = new LodWorker(job =>
+        {
+            building.Set();
+            if (!finish.WaitOne(5000)) throw new TimeoutException("Mesh fixture was not released");
+            return last = LodMesher.BuildMesh(job, pooledOutput: true);
+        }, meshThreadCount: 1);
+        Task? shutdown = null;
+        try
+        {
+            long snapshotBytes = snapshot.EstimatedRetainedBytes;
+            worker.EnqueueMesh(Job());
+            if (!building.WaitOne(5000)) throw new TimeoutException("Mesh fixture did not start");
+            worker.EnqueueMesh(Job());
+            c.Eq(2, worker.ActiveOrQueuedMeshes, "one building job and one queued job retain snapshots");
+            c.Eq(snapshotBytes * 2, worker.OutstandingMeshBytes, "both snapshots count while the build is paused");
+            c.Eq(snapshotBytes, worker.PendingMeshBytes, "queued snapshot telemetry excludes the active job");
+
+            worker.ClearMeshWork();
+            c.Eq(1, worker.ActiveOrQueuedMeshes, "reset removes queued jobs and keeps the old active job counted");
+            c.Eq(snapshotBytes, worker.OutstandingMeshBytes, "reset releases exactly the queued snapshot bytes");
+            c.Eq(0L, worker.PendingMeshBytes, "reset empties the queued snapshot telemetry");
+            finish.Set();
+            WaitFor(() => worker.PendingMeshResults == 1 && worker.ActiveOrQueuedMeshes == 0);
+            c.True(last!.ArraysPooled, "the old-epoch result is still pooled while waiting to be discarded");
+            c.True(worker.OutstandingMeshBytes > 0, "the late result keeps its allocation counted after reset");
+            worker.ClearMeshWork();
+            c.False(last.ArraysPooled, "a subsequent clear returns the old-epoch arrays");
+            c.Eq(0L, worker.OutstandingMeshBytes, "clearing queued results releases their allocations");
+
+            worker.EnqueueMesh(Job());
+            if (!building.WaitOne(5000)) throw new TimeoutException("Shutdown mesh fixture did not start");
+            worker.EnqueueMesh(Job());
+            shutdown = Task.Run(worker.Dispose);
+            WaitFor(() => worker.ActiveOrQueuedMeshes == 1);
+            c.Eq(snapshotBytes, worker.OutstandingMeshBytes, "shutdown drops queued snapshots before the active build ends");
+            finish.Set();
+            c.True(shutdown.Wait(5000), "shutdown completes with a mesh finishing after output closes");
+            c.False(last!.ArraysPooled, "publication after shutdown returns the late result's arrays");
+            c.Eq(0, worker.PendingMeshResults, "publication cannot refill a closed queue");
+            c.Eq(0L, worker.OutstandingMeshBytes, "late shutdown publication releases all remaining bytes");
+            c.Eq(0, worker.ActiveOrQueuedMeshes, "the late shutdown build releases the active slot");
+        }
+        finally
+        {
+            finish.Set();
+            if (shutdown == null) worker.Dispose();
+            else shutdown.Wait(5000);
+        }
+    }
+
+    static void MixedUploadAllowances(Check c)
+    {
+        const long epoch = 7, textureRevision = 3;
+        SectionSnapshot snapshot = SectionSnapshot.Of(Fixtures.SolidSection());
+        var dirty = new LodRenderDirtySet();
+        var inFlight = new Dictionary<long, long>();
+        using var worker = new LodWorker(job => job.JobId == 3
+            ? LodWorker.FailedMeshResult(job)
+            : LodMesher.BuildMesh(job, pooledOutput: true), meshThreadCount: 1);
+        for (int id = 1; id <= 8; id++)
+        {
+            long key = LodWorld.SectionKey(0, id, 0);
+            dirty.Add(key);
+            inFlight[key] = id == 4 ? 50 : id;
+            worker.EnqueueMesh(new MeshJob
+            {
+                WorldEpoch = id == 1 ? epoch - 1 : epoch,
+                Key = key, JobId = id,
+                RenderRevision = dirty.Revision(key) - (id == 6 ? 1 : 0),
+                TextureModeRevision = id == 7 ? textureRevision - 1 : textureRevision,
+                Self = snapshot, Neighbors = new SectionSnapshot?[8],
+                EstimatedRetainedBytes = snapshot.EstimatedRetainedBytes,
+            });
+        }
+        WaitFor(() => worker.PendingMeshResults == 8 && worker.ActiveOrQueuedMeshes == 0);
+        c.True(worker.PendingMeshResultBytes > 0, "queued meshes expose live upload bytes separately");
+        c.True(worker.OutstandingMeshBytes > worker.PendingMeshResultBytes,
+            "outstanding result bytes include pooled slack and other retained arrays");
+
+        var uploaded = new List<long>();
+        var discarded = new List<long>();
+        var uploadBudget = new LodDrainBudget(long.MaxValue, 0, 1, () => 0);
+        int uploadsRemaining = 2, discardsRemaining = LodTerrainRenderer.MaxPreUploadDiscardsPerFrame;
+        long uploadBytes = 0;
+        while (worker.MeshResults.TryPeek(out MeshResult? head))
+        {
+            bool discard = LodTerrainRenderer.IsPreUploadDiscard(head, epoch, inFlight, dirty, textureRevision);
+            if (!LodTerrainRenderer.TryStartMeshDrainItem(discard, discardsRemaining, 0,
+                uploadsRemaining, head.EstimatedUploadBytes, ref uploadBudget)) break;
+            if (!worker.TryTakeMeshResult(out MeshResult? result)) throw new InvalidOperationException("Missing FIFO head");
+            if (discard)
+            {
+                discarded.Add(result.JobId);
+                discardsRemaining--;
+            }
+            else
+            {
+                uploaded.Add(result.JobId);
+                uploadBytes += result.EstimatedUploadBytes;
+                uploadsRemaining--;
+            }
+            long expectedRemaining = worker.OutstandingMeshBytes - result.ComputeRetainedBytes();
+            worker.ReleaseMeshResult(result);
+            worker.ReleaseMeshResult(result);
+            c.False(result.ArraysPooled, "discarded and uploaded results both return their pooled arrays");
+            c.Eq(expectedRemaining, worker.OutstandingMeshBytes, "double release subtracts retained bytes only once");
+        }
+        c.SeqEq(new long[] { 1, 3, 4, 6, 7 }, discarded, "discard guards and allowances preserve FIFO order");
+        c.SeqEq(new long[] { 2, 5 }, uploaded, "discards leave both upload slots available");
+        c.Eq(uploadBytes, uploadBudget.Bytes, "only GPU candidates charge upload bytes");
+        c.Eq(2, uploadBudget.Items, "only GPU candidates charge the upload allowance");
+        c.True(worker.MeshResults.TryPeek(out MeshResult? waiting) && waiting.JobId == 8,
+            "the first GPU candidate beyond the allowance remains at the head");
+        c.False(LodTerrainRenderer.TryStartMeshDrainItem(true, 0, 0, 1, 0, ref uploadBudget),
+            "the discard count limit holds even when uploads could proceed");
+        c.False(LodTerrainRenderer.TryStartMeshDrainItem(true, 1, System.Diagnostics.Stopwatch.Frequency,
+            1, 0, ref uploadBudget), "the discard time limit holds independently of the upload clock");
+        worker.ClearMeshWork();
+        c.Eq(0L, worker.OutstandingMeshBytes, "clearing the last result releases its remaining bytes");
+        c.Eq(0L, worker.PendingMeshResultBytes, "clearing the last result empties queued upload telemetry");
     }
 
     /// <summary>The renderer's scheduling and completion, reduced to its bookkeeping.</summary>
@@ -385,6 +537,12 @@ public static class LoadingCorrectnessChecks
         c.True(schedule.Contains("RenderDirty.Restore(best)", StringComparison.Ordinal)
             && !schedule.Contains("RenderDirty.Add(best)", StringComparison.Ordinal),
             "snapshot-budget deferral restores the obligation without advancing revisions");
+        int loadRoute = schedule.IndexOf("world.TryGetForRender(best", StringComparison.Ordinal);
+        int retainedCap = schedule.IndexOf("worker.OutstandingMeshBytes >= MaxInFlightMeshRetainedBytes", StringComparison.Ordinal);
+        int copyBudget = schedule.IndexOf("snapshotBudget.TryStart(copiedBytes)", StringComparison.Ordinal);
+        c.True(loadRoute >= 0 && loadRoute < retainedCap && retainedCap < copyBudget
+            && schedule.Contains("worker.ActiveOrQueuedMeshes > 0 || worker.PendingMeshResults > 0", StringComparison.Ordinal),
+            "retained-byte backpressure leaves disk routing eligible and includes worker-owned old-epoch work");
 
         int terminalAt = renderer.IndexOf("bool RadialDemandTerminal(long key)", StringComparison.Ordinal);
         int terminalEnd = renderer.IndexOf("void PlanRadialDemand()", terminalAt, StringComparison.Ordinal);
@@ -397,7 +555,7 @@ public static class LoadingCorrectnessChecks
         string upload = Body(renderer, "void UploadFinishedMeshes()");
         int halted = upload.IndexOf("outcome == MeshBuildFailureOutcome.HaltedNow", StringComparison.Ordinal);
         int queued = upload.IndexOf("QueueMeshEvictionCheck(result.Key)", halted < 0 ? 0 : halted, StringComparison.Ordinal);
-        int next = upload.IndexOf("result.ReturnPooledArrays();", halted < 0 ? 0 : halted, StringComparison.Ordinal);
+        int next = upload.IndexOf("continue;", halted < 0 ? 0 : halted, StringComparison.Ordinal);
         c.True(halted >= 0 && queued > halted && queued < next
             && upload.Substring(halted, next - halted).Contains(
                 "lastResidencyMs[result.Key] = Environment.TickCount64;", StringComparison.Ordinal),
@@ -520,16 +678,19 @@ public static class LoadingCorrectnessChecks
         int release = upload.IndexOf("TryReleaseMeshJob(meshJobInFlight, result.Key, result.JobId)", StringComparison.Ordinal);
         int failed = upload.IndexOf("if (result.Failed)", StringComparison.Ordinal);
         int stale = upload.IndexOf("result.RenderRevision != world.RenderDirty.Revision(result.Key)", StringComparison.Ordinal);
+        int texture = upload.IndexOf("result.TextureModeRevision != textureModeRevision", StringComparison.Ordinal);
         int firstUpload = upload.IndexOf("Upload(result.WaterXyz", StringComparison.Ordinal);
-        c.True(epoch >= 0 && epoch < release && release < failed && failed < stale && stale < firstUpload,
-            "upload checks the epoch, then job ownership, then failure, before any GPU work");
+        c.True(epoch >= 0 && epoch < release && release < failed && failed < stale && stale < texture && texture < firstUpload,
+            "upload checks epoch, ownership, failure and both revisions before any GPU work");
         string failedBranch = upload.Substring(failed, stale - failed);
         c.True(failedBranch.Contains("HandleMeshBuildFailure(", StringComparison.Ordinal)
-            && failedBranch.Contains("ReturnPooledArrays()", StringComparison.Ordinal)
             && failedBranch.Contains("continue;", StringComparison.Ordinal)
             && !failedBranch.Contains("TryPublish", StringComparison.Ordinal)
             && !failedBranch.Contains("RemoveMeshes", StringComparison.Ordinal),
             "a failed result decides its retry and leaves the live mesh alone");
+        c.True(upload.Contains("finally", StringComparison.Ordinal)
+            && upload.Contains("worker.ReleaseMeshResult(result)", StringComparison.Ordinal),
+            "every taken result releases its arrays and tracked bytes through the common finally");
         c.False(upload.Contains("meshJobInFlight.Remove(", StringComparison.Ordinal),
             "no upload path releases the slot without checking the job id");
 
@@ -559,7 +720,7 @@ public static class LoadingCorrectnessChecks
 
         string worker = Source("Lod", "LodWorker.cs");
         string loop = Body(worker, "void MeshLoop()");
-        c.True(loop.Contains("ProcessMeshJob(job, BuildPooledMesh)", StringComparison.Ordinal),
+        c.True(loop.Contains("ProcessMeshJob(job, buildMesh)", StringComparison.Ordinal),
             "the mesh threads go through the checked failure path");
     }
 
