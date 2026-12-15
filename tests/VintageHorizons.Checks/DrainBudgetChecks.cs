@@ -109,10 +109,14 @@ public static class DrainBudgetChecks
         const long sectionBytes = 394 * 1024;
         var cases = new[]
         {
-            (LodPipelineTickBudgets.ClientDefault, new LodPipelineTickBudgets(8, 512 << 10, 2.0, 3, 12, 512 << 10, 2.0), 1),
-            (LodPipelineTickBudgets.ServerLiveSingleplayer, new LodPipelineTickBudgets(8, 2 << 20, 2.0, 6, 24, 2 << 20, 2.0), 5),
-            (LodPipelineTickBudgets.ServerLiveDedicated, new LodPipelineTickBudgets(16, 6 << 20, 2.0, 8, 24, 4 << 20, 2.0), 15),
-            (LodPipelineTickBudgets.ServerPaused, new LodPipelineTickBudgets(16, 8 << 20, 4.0, 12, 32, 6 << 20, 4.0), 16),
+            (LodPipelineTickBudgets.ClientDefault,
+                new LodPipelineTickBudgets(8, 512 << 10, 2.0, 3, 12, 512 << 10, 2.0, 512 << 10, 2.0), 1),
+            (LodPipelineTickBudgets.ServerLiveSingleplayer,
+                new LodPipelineTickBudgets(8, 2 << 20, 2.0, 6, 24, 2 << 20, 2.0, 2 << 20, 2.0), 5),
+            (LodPipelineTickBudgets.ServerLiveDedicated,
+                new LodPipelineTickBudgets(16, 6 << 20, 2.0, 8, 24, 4 << 20, 2.0, 6 << 20, 2.0), 15),
+            (LodPipelineTickBudgets.ServerPaused,
+                new LodPipelineTickBudgets(16, 8 << 20, 4.0, 12, 32, 6 << 20, 4.0, 8 << 20, 4.0), 16),
         };
         foreach (var (preset, expected, sections) in cases)
         {

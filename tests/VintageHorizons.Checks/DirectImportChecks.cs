@@ -46,6 +46,7 @@ public static class DirectImportChecks
             InFlightClaimInvalidation(c, Path.Combine(dir, "in-flight"));
             MultiSnapshotCheckpoint(c, Path.Combine(dir, "multi-snapshot"));
             ServerResidency(c, Path.Combine(dir, "residency"));
+            WarmCacheReloadBudget(c, Path.Combine(dir, "warm-cache"));
             ClientConvergence(c);
             SweepAccounting(c);
             EndToEndRestart(c, Path.Combine(dir, "e2e"));
@@ -1058,6 +1059,95 @@ public static class DirectImportChecks
         c.True(row != null && row.ColumnRuns(LodSection.ColumnIndex(0, 0)).Length == 1
             && LodSection.RunYTop(row.ColumnRuns(LodSection.ColumnIndex(0, 0))[0]) == 52,
             "residency: and the stored row is the live one");
+    }
+
+    static void WarmCacheReloadBudget(Check c, string dir)
+    {
+        var cases = new[]
+        {
+            ("client", LodPipelineTickBudgets.ClientDefault, 1),
+            ("live singleplayer", LodPipelineTickBudgets.ServerLiveSingleplayer, 2),
+            ("paused", LodPipelineTickBudgets.ServerPaused, 2),
+        };
+
+        const int sectionCount = 2;
+        // One detailed quadrant gives each cached section about 380 KiB of decoded content.
+        ulong[] cachedRuns = Enumerable.Range(0, 45).Reverse()
+            .Select(y => LodSection.PackRun(Rock, y * 2, y * 2)).ToArray();
+        foreach (var (label, budgets, expected) in cases)
+        {
+            string context = $"warm-cache {label}";
+            Session session = Session.Open(Path.Combine(dir, label), Path.Combine(dir, "unused.vcdbs"),
+                chunksY: 8, clock: () => 100_000, startThread: false);
+            try
+            {
+                LodPipeline pipeline = session.Pipeline;
+                // Keep the production load-install limits. Freeze the separate publication
+                // clock so time spent merging the first group cannot mask the load limit.
+                pipeline.AfterCaptureApply = (maxBytes, maxMs) => session.Import.ApplyReady(
+                    new LodDrainBudget(maxBytes, 0, (long)(maxMs * 1_000), () => 0));
+                var keys = new long[sectionCount];
+                for (int index = 0; index < keys.Length; index++)
+                {
+                    int cx = 20 + index * 4;
+                    CaptureResult cached = Capture(cx, 20, Rock, 88, EnumCaptureSource.DirectSavegameImport);
+                    for (int col = 0; col < cached.RunsByColumn.Length; col++)
+                    {
+                        if (cached.RunsByColumn[col] != null) cached.RunsByColumn[col] = cachedRuns.ToArray();
+                    }
+                    keys[index] = cached.SectionKey;
+                    pipeline.ApplyDirectImportGroup(cached.SectionKey, new[] { cached }, Array.Empty<LodColumnClaim>());
+                }
+                Persist(pipeline);
+                c.Eq(0, pipeline.LoadColumnFingerprints().Count, $"{context}: the existing cache has no fingerprints");
+                pipeline.EvictCleanToBudget(0, 256);
+                c.True(keys.All(key => !pipeline.World.Sections.ContainsKey(key)),
+                    $"{context}: both durable sections were evicted");
+
+                foreach (long key in keys)
+                {
+                    int cx = LodWorld.KeySx(key) * 2 + 1, cz = LodWorld.KeySz(key) * 2;
+                    c.Eq(EnumDirectAdmit.Admit, session.Import.Check(cx, cz), $"{context}: missing quadrant admitted");
+                    session.Import.Admit(cx, cz, expected: null);
+                }
+                session.Import.Tick();
+                while (session.Worker.TryTakeTicketForChecks(out LodDirectImportTicket ticket))
+                {
+                    session.Worker.PublishForChecks(new LodDirectImportResult
+                    {
+                        Ticket = ticket,
+                        Kind = EnumDirectImportRead.Ok,
+                        Capture = Capture(ticket.Cx, ticket.Cz, Grass, 91, EnumCaptureSource.DirectSavegameImport),
+                        Fingerprint = Fingerprint(ticket.Cx, ticket.Cz),
+                        FingerprintValid = true,
+                        PassFinished = true,
+                    });
+                }
+                session.Import.Tick();
+
+                // Ready groups request their missing sections. Wait for storage without ticking
+                // the pipeline, so the measured tick starts with both reloads already queued.
+                var storage = pipeline.StorageThread!;
+                session.Import.ApplyReady(new LodDrainBudget(LodDrainBudget.DefaultMaxBytes, 0, 1, () => 0));
+                c.Eq(0L, session.Import.GroupsPublished, $"{context}: groups wait for their disk reloads");
+                c.True(SpinWait.SpinUntil(() => storage.PendingLoadResults == sectionCount, 5000),
+                    $"{context}: both reload results are queued before the tick");
+                c.True(storage.TryPeekLoadResult(out LodLoadResult first)
+                    && first.EstimatedBytes is >= 350 * 1024 and <= 400 * 1024
+                    && storage.PendingLoadResultBytes - first.EstimatedBytes is >= 350 * 1024 and <= 400 * 1024,
+                    $"{context}: each decoded reload is 350–400 KiB");
+
+                pipeline.Tick(scheduleLiveCaptures: false, budgets);
+
+                c.Eq(expected, keys.Count(pipeline.World.Sections.ContainsKey),
+                    $"{context}: sections installed in one tick");
+                c.Eq((long)expected, session.Import.GroupsPublished, $"{context}: groups published in that same tick");
+            }
+            finally
+            {
+                session.Close();
+            }
+        }
     }
 
     // ---- Client precedence: Option A convergence ----

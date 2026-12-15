@@ -846,7 +846,7 @@ public class LodPipeline
         ForeignInstallCost.Add(phaseStart);
 
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
-        InstallLoadedSections();
+        InstallLoadedSections(budgets);
         // Right after loads land, so a fill whose target just arrived is wanted this tick;
         // timed with the loads it follows.
         Remote.PumpFills(FillChecksPerTick);
@@ -1060,11 +1060,11 @@ public class LodPipeline
     /// off-thread, but palette resolution and policy repair still touch the live registry
     /// here, so publication is bounded by both elapsed time and estimated section bytes.
     /// </summary>
-    void InstallLoadedSections()
+    void InstallLoadedSections(LodPipelineTickBudgets budgets)
     {
         if (storageThread == null) return;
 
-        var budget = new LodDrainBudget();
+        var budget = new LodDrainBudget(budgets.LoadInstallMaxBytes, budgets.LoadInstallMaxMs);
         while (storageThread.TryPeekLoadResult(out LodLoadResult waiting)
             && budget.TryStart(waiting.EstimatedBytes))
         {
