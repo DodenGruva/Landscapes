@@ -1,6 +1,6 @@
 # Faster imports for existing worlds
 
-**Proposed implementation plan · 2026-12-13 (revised after 3-AI review) · baseline 0.5.4 (`a32341b`)**
+**Implementation plan · 2026-12-13 (revised after 3-AI review) · baseline 0.5.4 (`a32341b`) · Phases 1–4 + warm-cache reload budgets + zero-copy save snapshots implemented and owner-played in `0.5.5-dev.1`–`0.5.5-dev.8` (`765a52e`, [Session 158](../sessions/SESSION_158.md))**
 
 ## What players should experience
 

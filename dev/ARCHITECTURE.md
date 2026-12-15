@@ -1435,6 +1435,43 @@ live until the exact replacement persistence revision is acknowledged.
     permanent or alternating pyramid failures never stall steady frames (G373, G482). `LodGpuDrawBackend` and `LodGpuPackedDrawBackend`
     restore GL state unconditionally on cull/draw failure via `AbortCull` / `finally`, and `GpuRendererChecks` pins the executable
     `GL.GetError()` file inventory.
+163. **Read-only direct savegame import with atomic claims, live-ownership veto, and bounded server residency** (`0.5.5-dev.1`–`dev.3`, [Session 158](sessions/SESSION_158.md), [PLAN_DIRECT_SAVEGAME_IMPORT](plans/PLAN_DIRECT_SAVEGAME_IMPORT.md)).
+    Instead of loading dormant explored terrain one column at a time through Vintage Story's server chunk thread, the startup savegame
+    sweep reads finished columns directly from the savegame SQLite database on a private read-only connection (`LodSavegameImportReader`,
+    `LodSavegameColumnDecoder`, `LodColumnBlockSource`) and feeds them into the existing LOD builder in 2×2 level-0 section groups
+    (`LodDirectImport`, `LodDirectImportWorker`, controlled by `DirectSavegameImport` default `"enabled"`, optional `DirectImportFrontier`
+    default `false`, and `VINTAGEHORIZONS_DIRECT_IMPORT*` overrides). Live gameplay always wins: `LodLiveColumnOwnership` tracks loaded,
+    dirty, and recently touched columns so live captures veto or supersede dormant imports, while clients converge via Option A eventual
+    consistency when a live edit briefly races a freshly committed import. `LodColumnClaim` attaches column fingerprints directly to
+    `LodSaveSnapshot` so `LodStorageThread` and `LodStore` commit each level-0 section row and all its uncommitted claims in one SQLite
+    transaction (with coalesced snapshots carrying all pending claims and live-invalidated claims deleted cleanly). `LodPipeline` bounds
+    clean durable server RAM via `ServerResidentSectionMiB` (default `128`), keeping dirty, top-level, active, and claim-holding sections
+    pinned and reloading evicted rows asynchronously on late quadrant merges or parent mip updates.
+164. **Index-time `CurrentIncompletePass == Done` gate, terminal `Unfinished` outcome, and `RainHeight == 0` parity** (`0.5.5-dev.4`–`dev.5`, [Session 158](sessions/SESSION_158.md)).
+    `LodSavegameScan.ReadExistence` parses each mapchunk's `CurrentIncompletePass` (`LodSavegameColumnDecoder.TryReadMapChunkPass`)
+    during the startup scan, populating `LodColumnMap Finished` while keeping every existing row in `Exists` so the 9×9 neighbourhood
+    safety test stays exact. Unfinished interior columns resolve to terminal `EnumDirectImportOutcome.Unfinished` and never enter the
+    engine-loading `fallbackQueue`, eliminating worldgen fallback stalls and inaccurate ETAs (G488). `RainHeight == 0` columns are
+    captured cleanly and `LiveChunkColumnSource` guards against mid-scan chunk disposal (G487).
+165. **Singleplayer pause-time direct import integrated with "Load Terrain while Paused"** (`0.5.5-dev.4`, [Session 158](sessions/SESSION_158.md)).
+    When singleplayer is paused with "Load Terrain while Paused" enabled, `PausedDirectImportPump` and `LodSingleplayerPauseBridge` keep
+    advancing read-only direct savegame import and persistence without invoking worldgen or the engine chunk loader. Any worldgen leases
+    that finish while paused are queued and drained at the top of `LodServerCaptureSystem.TickPipeline()` on unpause rather than from the
+    pause pump (G489).
+166. **Context-aware server tick budgets and proportional singleplayer paused rate boost** (`0.5.5-dev.6`–`dev.7`, [Session 158](sessions/SESSION_158.md)).
+    Client-sized `512 KiB / 2 ms` drain caps bottlenecked `350–400 KiB` server sections to 1 section/tick across checkpoints, ready-group
+    application, and warm-cache disk reloads (G490). `LodPipelineTickBudgets` separates `ClientDefault` (`512 KiB / 2 ms`, unchanged),
+    `ServerLiveSingleplayer` (`2 MiB / 2 ms`), `ServerLiveDedicated` (`6 MiB / 2 ms`), and `ServerPaused` (`8 MiB / 4 ms`) across
+    `PumpPersistenceCheckpoint`, `ApplyReady` (with elapsed-time guard), and `InstallLoadedSections(budgets)`. Worker `MaxInFlight` scales
+    to `12` at `ChunksY = 12`, and `DirectImportColumnsPerSecond` defaults to `64` (clamped `1..512`) with a proportional singleplayer
+    paused boost (`PausedRateFor`: `4×` live up to `256/s`) that immediately clamps leftover burst tokens back to live limits on resume.
+167. **Copy-on-write immutable `LodSection.Runs` and `ColumnStart` arrays shared zero-copy by save, mip, and mesh snapshots** (`0.5.5-dev.8`, [Session 158](sessions/SESSION_158.md)).
+    `LodSection.Runs` and `LodSection.ColumnStart` are never mutated in place after publication: `LodSection.ColumnRuns(int)` returns
+    `ReadOnlySpan<ulong>`, and `SetColumn` (alongside `ReplaceColumns` and `RemoveRunsWithFlag`) always allocates replacement arrays even
+    when the column run count is unchanged. `LodSaveSnapshot.Of` therefore shares `section.Runs` and `section.ColumnStart` directly —
+    matching `LodMip.CreateJob` and `SectionSnapshot.From` — while keeping `Captured` and snow bitmasks cloned and retaining conservative
+    `EstimatedBytes` for backpressure. This eliminates server main-thread Large Object Heap snapshot copies during fast direct import
+    (G491) and closes the latent equal-length `SetColumn` race against mip and mesh workers.
 
 ## Concurrency invariants
 

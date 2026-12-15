@@ -8052,3 +8052,63 @@ Installs stay copy-only (`cp -n`), which kept the owner's installed `dev.68` int
 **Safer action:** Compute each tile's undarkened parcel brightness (`RainClouds.SunlitBrightness` via `CloudTile.brightnessRand`) while Far Clouds is enabled — even when no precipitation field is active — and write `B_top - B_ref` into unused `TextureDataBuffer2.b` alongside `B_ref - B_visible` in `.g`. In `cloudmap.fsh`, compute the full sunlit-top RGB lift (`vhDeltaB + vhTopExtraB`) and pack it (`7+7+7` mantissas + `4`-bit shared exponent `-12..+3`) together with the `6`-bit reference-rain fraction `vhRainFrac = vhDeltaB / vhTopDeltaB` (`0..62`) into `tile.g` (`[0x00800001u, 0x7E7FFFFFu]`). Apply full `lift.rgb` at cloud tops in `lodprecipitationbody.fsh` and patched `cloudvolumetric.fsh` (`vhUnpackRainLift`), and `lift.rgb * lift.a` to falling precipitation so rain, snow, and hail stay at exact reference brightness (`0.5.4-dev.71`).
 
 **Found:** 2026-12-13, Session 157 (owner above-cloud screenshot `2026-12-13_16-08-38` + `WeatherDataReaderBase` / `weather.json` inspection; covered by `RainCloudChecks`, `StormLightningChecks`, and `scripts/rain-curtain-check.py --volume` on `1.22.0` and `1.22.7`).
+
+### G486 - Direct-import head-of-line stalls and tight storage-backlog gates freeze sweep progress
+
+**Symptom:** Early live testing of direct savegame import (`0.5.5-dev.1`–`dev.2`) stalled or dropped throughput to near zero whenever an admitted column became live-owned, a column needed fallback handling, or the storage queue briefly backed up.
+
+**Cause:** Three interacting scheduling traps: (1) a live-owned column sitting at the head of an in-flight/ready queue blocked sibling columns behind it; (2) the direct-import fallback queue was not drained cleanly alongside normal sweep steps; and (3) an overly tight storage-backlog gate stopped new admission before pending checkpoints could flush.
+
+**Safer action:** Evict/retire live-owned columns promptly without blocking sibling quadrants, drain fallback outcomes cleanly on each sweep step, and gate admission against bounded pending bytes/dirty counts rather than stalling on transient single-batch storage work (`0.5.5-dev.3`).
+
+**Found:** 2026-12-14, Session 158 (live testing `dev.2`, fixed in `dev.3`, covered by `DirectImportChecks`).
+
+### G487 - `RainHeight == 0` columns and concurrent chunk unloading break live-source capture parity
+
+**Symptom:** Columns whose mapchunk `RainHeight` is `0` were skipped or captured inconsistently, and scanning a live column could hit a disposed chunk when the server unloaded chunks mid-scan.
+
+**Cause:** Capture treated `RainHeight == 0` as empty/absent even when valid terrain existed, and `LiveChunkColumnSource` read chunk slices without guarding against concurrent chunk disposal between column lookup and block reads.
+
+**Safer action:** Handle `RainHeight == 0` explicitly using the actual column block data (pinned by `RainHeightZeroChecks`) and guard `LiveChunkColumnSource` against mid-scan chunk disposal so concurrent unloads abort cleanly instead of throwing (`0.5.5-dev.4`).
+
+**Found:** 2026-12-14, Session 158 (fixed in `dev.4`, covered by `RainHeightZeroChecks` and `DirectImportChecks`).
+
+### G488 - Unfinished worldgen columns (`CurrentIncompletePass < Done`) stall the sweep via engine fallback loads
+
+**Symptom:** On large existing worlds (e.g. `52k+` columns), the direct import progress meter stalled around 92% with a multi-hour ETA while triggering engine chunk loads on interior columns.
+
+**Cause:** Over a thousand interior columns passed the 9×9 existence check even though their saved `mapchunk` had `CurrentIncompletePass < Done (6)`. Discovering the incomplete pass only during worker decode routed each one into `fallbackQueue` (the engine chunk loader), reintroducing slow worldgen/chunk-thread contention and skewing completion ETA.
+
+**Safer action:** Parse `CurrentIncompletePass` during startup `LodSavegameScan.ReadExistence` (`LodSavegameColumnDecoder.TryReadMapChunkPass`), populating `LodColumnMap Finished` while retaining all existing columns in `Exists` so 9×9 safety checks stay exact. Treat unfinished columns as terminal `EnumDirectImportOutcome.Unfinished` so they never enter `fallbackQueue` (`0.5.5-dev.5`).
+
+**Found:** 2026-12-14, Session 158 (BodanBoys live run on `dev.4` + Python DB audit showing `1,131` unfinished interior columns; fixed in `dev.5`, verified to 100% with `0` engine fallback loads).
+
+### G489 - Releasing worldgen leases from the pause-time pump races server tick state
+
+**Symptom:** Integrating direct import with singleplayer pause ("Load Terrain while Paused") risks releasing or mutating worldgen leases outside the normal server tick lifecycle.
+
+**Cause:** `PausedDirectImportPump` runs while the singleplayer server simulation tick is paused. Any code path that releases worldgen leases or drains deferred live captures inside `LogStats()` or the pause pump runs out of order relative to `LodServerCaptureSystem.TickPipeline()`.
+
+**Safer action:** Keep `PausedDirectImportPump` strictly scoped to read-only direct import and persistence; queue any deferred worldgen lease releases and drain them exclusively at the start of `LodServerCaptureSystem.TickPipeline()` once gameplay resumes (`0.5.5-dev.4`, pinned by `PausedWorldGenLeaseDeferredUntilResume`).
+
+**Found:** 2026-12-14, Session 158 (caught during `dev.4` Sol review; fixed and pinned in `DirectImportChecks`).
+
+### G490 - Client-sized `512 KiB` drain caps throttle server direct import and warm-cache reloads to 1 section/tick
+
+**Symptom:** Even though the private read/decode/capture worker can run at `~575–620 cols/s` and Zstandard v5 serialization runs at `1,860 sections/s`, server direct import capped near `19 cols/s` (cold cache, `dev.5`) and `~32 cols/s` / `20 saves/s` (warm cache with pre-existing sections on disk, `dev.6`).
+
+**Cause:** `LodDrainBudget.DefaultMaxBytes` (`512 KiB`, tuned for client render-frame pacing) was reused on the server in `PumpPersistenceCheckpoint`, `ApplyReady`, and `InstallLoadedSections`. Because a tall 384–448-block section averages `~357–394 KiB`, `512 KiB` only allowed **1 section per server tick** in each stage — and after `dev.6` lifted checkpoints and `ApplyReady`, `InstallLoadedSections` remained hardcoded to `512 KiB`, capping warm-cache late-quadrant merges to `1` reload per tick.
+
+**Safer action:** Drive all three server stages (`PumpPersistenceCheckpoint`, `ApplyReady`, and `InstallLoadedSections`) from context-aware `LodPipelineTickBudgets` (`ClientDefault` `512 KiB / 2 ms`, `ServerLiveSingleplayer` `2 MiB / 2 ms`, `ServerLiveDedicated` `6 MiB / 2 ms`, `ServerPaused` `8 MiB / 4 ms`), leaving client pacing untouched (`0.5.5-dev.6`–`dev.7`, pinned by `MultiSnapshotCheckpoint` and `WarmCacheReloadBudget`).
+
+**Found:** 2026-12-14, Session 158 (stage microbenchmarks on BodanBoys + live warm-cache test on `awesome kingdom story.vcdbs`; lifting all three tripled warm-cache live speed to `97.5 durable cols/s` / `62.79 saves/s`).
+
+### G491 - Cloning `LodSection.Runs` in `LodSaveSnapshot.Of` drives `74–96 MB/s` server LOH churn and Gen2 GC hitches
+
+**Symptom:** At fast direct-import rates (`60+ saves/s`), live `.dlhitch` reports showed `server main thread UInt64[]` Large Object Heap allocations of `74–96 MB/s` and `11–14` Gen2 GCs/min (`623 ms` paused in peak minute), causing noticeable micro-stutters.
+
+**Cause:** Each `350–400 KiB` section's `ulong[] Runs` exceeds .NET's `85 KiB` LOH threshold (freed only by full Gen2 GC). `LodSaveSnapshot.Of` cloned `section.Runs` and `section.ColumnStart` on the server main thread on every checkpoint solely because `LodSection.SetColumn` (which had zero production callers) mutated `Runs` in place on equal-length replacements — even though `LodMip.CreateJob` and `SectionSnapshot.From` already shared those arrays directly.
+
+**Safer action:** Enforce strict copy-on-write immutability on `LodSection.Runs` and `ColumnStart` after publication (`ColumnRuns` returns `ReadOnlySpan<ulong>`, `SetColumn` always allocates new arrays) and share them zero-copy in `LodSaveSnapshot.Of` while keeping `Captured`/snow masks cloned and `EstimatedBytes` conservative (`0.5.5-dev.8`, pinned by `FrozenTerrainArrays` and `InFlightTerrainSnapshot`). Cut offline total process allocations `17–23%` (`-17 to -39 MB/s` pure LOH) and live server main-thread LOH from `74–96 MB/s` down to `36.6–58.0 MB/s` (`7–10` Gen2 GCs/min, slowest-1% frame times `7.3 ms`).
+
+**Found:** 2026-12-14, Session 158 (live `.dlhitch` logs on `dev.7` + 3-AI audit; verified offline and in game on `dev.8`).
