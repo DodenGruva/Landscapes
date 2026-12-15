@@ -236,7 +236,7 @@ public static class CutoutField
         int total = LodSection.GridSize * LodSection.GridSize;
         for (int col = 0; col < total; col++)
         {
-            Span<ulong> runs = section.ColumnRuns(col);
+            ReadOnlySpan<ulong> runs = section.ColumnRuns(col);
             if (runs.Length == 0) continue;
             columns++;
             for (int r = 0; r < runs.Length; r++)

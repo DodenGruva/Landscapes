@@ -3,16 +3,10 @@ using Vintagestory.API.Common;
 namespace VintageHorizons;
 
 /// <summary>
-/// A section frozen for off-thread persistence.
-///
-/// Everything the storage thread needs is copied on the main thread, because the
-/// live section keeps mutating: palette entries are appended, Captured is written
-/// in place, and LodSection.SetColumn edits Runs/ColumnStart in place when a
-/// column's run count is unchanged. Block CODES are resolved here too - the
-/// storage thread must never touch the game's block registry.
-///
-/// The copies are a few hundred KB of memcpy, against the ~20ms of deflate and
-/// SQLite work they let us move off the render thread.
+/// A section frozen for off-thread persistence. Runs and ColumnStart are shared
+/// copy-on-write arrays. The section replaces them wholesale and never edits them
+/// after publication. The owning thread copies mutable capture and snow masks and
+/// resolves block codes for the palette so the storage worker can serialize independently.
 /// </summary>
 public sealed class LodSaveSnapshot
 {
@@ -55,12 +49,16 @@ public sealed class LodSaveSnapshot
     /// <summary>Live-invalidated claims to remove in the same transaction as this level-0 row.</summary>
     public LodColumnClaim[]? ColumnClaimDeletions;
 
-    /// <summary>Bytes this frozen copy holds, for the server's memory backpressure.</summary>
+    /// <summary>Conservative retained bytes, including shared arrays, for server memory backpressure.</summary>
     public long EstimatedBytes =>
         Runs.LongLength * sizeof(ulong) + ColumnStart.LongLength * sizeof(int) + Captured.LongLength
         + (SnowStateObservedBits.LongLength + SnowCoveredBits.LongLength) * sizeof(ulong)
         + PaletteCodes.LongLength * 32 + PaletteColors.LongLength * sizeof(int) + PaletteFlags.LongLength;
 
+    /// <summary>
+    /// Call on the section's owning thread to capture a consistent pair of copy-on-write
+    /// Runs and ColumnStart arrays along with the mutable section state.
+    /// </summary>
     public static LodSaveSnapshot Of(int level, int sx, int sz, long revision,
         LodSection section, IWorldAccessor world, bool applyToParent)
     {
@@ -95,8 +93,8 @@ public sealed class LodSaveSnapshot
             PaletteColors = colors,
             PaletteFlags = flags,
             PaletteVariants = variants,
-            Runs = (ulong[])section.Runs.Clone(),
-            ColumnStart = (int[])section.ColumnStart.Clone(),
+            Runs = section.Runs,
+            ColumnStart = section.ColumnStart,
             Captured = (bool[])section.Captured.Clone(),
             SnowStateObservedBits = (ulong[])section.SnowStateObservedBits.Clone(),
             SnowCoveredBits = (ulong[])section.SnowCoveredBits.Clone(),

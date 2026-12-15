@@ -43,6 +43,8 @@ public static class DirectImportChecks
             ApplyReadyBudget(c);
             StoreClaimsAtomic(c, Path.Combine(dir, "store"));
             PipelineClaims(c, Path.Combine(dir, "pipeline"));
+            FrozenTerrainArrays(c);
+            InFlightTerrainSnapshot(c, Path.Combine(dir, "in-flight-terrain"));
             InFlightClaimInvalidation(c, Path.Combine(dir, "in-flight"));
             MultiSnapshotCheckpoint(c, Path.Combine(dir, "multi-snapshot"));
             ServerResidency(c, Path.Combine(dir, "residency"));
@@ -830,6 +832,139 @@ public static class DirectImportChecks
             "pipeline claims: the durable claim survives a restart");
         c.False(claims.ContainsKey(LodColumnMap.Key(q[1].Cx, q[1].Cz)), "pipeline claims: the invalidated column was never claimed");
         pipeline.Dispose();
+    }
+
+    static void FrozenTerrainArrays(Check c)
+    {
+        var section = new LodSection();
+        int rock = section.FindOrAddPaletteEntry(Rock, 0x808080, 0);
+        int thin = section.FindOrAddPaletteEntry(Grass, 0x408040, LodPaletteEntry.FlagThin);
+        ulong original = LodSection.PackRun(rock, 20, 0);
+        ulong flagged = LodSection.PackRun(thin, 30, 25);
+        ulong edit = LodSection.PackRun(rock, 24, 0);
+        section.SetColumn(0, [original]);
+        section.SetColumn(5, [original]);
+
+        var world = TestApi.World();
+        MipJob mip = LodMip.CreateJob(0, 0, 1, section, 0, 0);
+        ulong[] mipRuns = (ulong[])section.Runs.Clone();
+        int[] mipStarts = (int[])section.ColumnStart.Clone();
+
+        CheckEdit("equal-length SetColumn", false,
+            () => c.True(section.SetColumn(0, [edit]), "the equal-length edit changes terrain"));
+        CheckEdit("growing SetColumn", true,
+            () => c.True(section.SetColumn(0, [flagged, edit]), "the column grows by a run"));
+        CheckEdit("shrinking SetColumn", true,
+            () => c.True(section.SetColumn(0, [edit]), "the column shrinks by a run"));
+
+        var replacement = new ulong[]?[Fixtures.Total];
+        replacement[5] = [flagged, original];
+        CheckEdit("ReplaceColumns", true, () =>
+        {
+            section.ReplaceColumns(replacement, out bool changed);
+            c.True(changed, "the batch replacement adds a flagged run");
+        });
+        CheckEdit("RemoveRunsWithFlag", true, () => section.RemoveRunsWithFlag(LodPaletteEntry.FlagThin));
+        c.True(section.ColumnRuns(5).SequenceEqual(new[] { original }), "the flagged run is removed from live terrain");
+
+        void CheckEdit(string name, bool offsetsChange, Action mutate)
+        {
+            LodSaveSnapshot snapshot = LodSaveSnapshot.Of(0, 0, 0, 1, section, world, applyToParent: false);
+            c.True(ReferenceEquals(snapshot.Runs, section.Runs), $"{name}: snapshot shares runs at capture");
+            c.True(ReferenceEquals(snapshot.ColumnStart, section.ColumnStart), $"{name}: snapshot shares offsets at capture");
+            c.False(ReferenceEquals(snapshot.Captured, section.Captured), $"{name}: snapshot owns its capture mask");
+            c.False(ReferenceEquals(snapshot.SnowStateObservedBits, section.SnowStateObservedBits), $"{name}: snapshot owns its snow observation mask");
+            c.False(ReferenceEquals(snapshot.SnowCoveredBits, section.SnowCoveredBits), $"{name}: snapshot owns its snow coverage mask");
+            ulong[] runs = (ulong[])section.Runs.Clone();
+            int[] starts = (int[])section.ColumnStart.Clone();
+
+            mutate();
+
+            c.False(ReferenceEquals(snapshot.Runs, section.Runs), $"{name}: the live runs are replaced");
+            c.Eq(!offsetsChange, ReferenceEquals(snapshot.ColumnStart, section.ColumnStart), $"{name}: live offset array identity");
+            c.Eq(offsetsChange, !starts.AsSpan().SequenceEqual(section.ColumnStart), $"{name}: live offset values");
+            c.SeqEq(runs, snapshot.Runs, $"{name}: snapshot keeps the exact old runs");
+            c.SeqEq(starts, snapshot.ColumnStart, $"{name}: snapshot keeps the exact old offsets");
+            c.SeqEq(mipRuns, mip.Runs, $"{name}: mip keeps the exact original runs");
+            c.SeqEq(mipStarts, mip.ColumnStart, $"{name}: mip keeps the exact original offsets");
+        }
+    }
+
+    static void InFlightTerrainSnapshot(Check c, string dir)
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        LodPipeline pipeline = OpenPipeline(TestApi.Create(dir));
+        try
+        {
+            const int cx = 2, cz = 2;
+            long key = LodWorldGenSections.KeyForChunk(cx, cz);
+            pipeline.ApplyDirectImportGroup(key,
+                [Capture(cx, cz, Rock, 40, EnumCaptureSource.DirectSavegameImport)], Array.Empty<LodColumnClaim>());
+            LodSection section = pipeline.World.Sections[key];
+            pipeline.World.MipDirty.Clear();
+            long originalRevision = pipeline.World.PersistenceRevision(key);
+            ulong[] originalRuns = (ulong[])section.Runs.Clone();
+            int[] originalStarts = (int[])section.ColumnStart.Clone();
+            bool[] originalCaptured = (bool[])section.Captured.Clone();
+
+            LodStorageThread writer = pipeline.StorageThread!;
+            writer.BeforeSaveBatchForChecks = batch =>
+            {
+                if (!batch.Any(snapshot => snapshot.Key == key && snapshot.Revision == originalRevision)) return;
+                entered.Set();
+                if (!release.Wait(5_000)) throw new TimeoutException("the test did not release the frozen terrain snapshot");
+            };
+
+            try
+            {
+                pipeline.RequestPersistenceCheckpoint();
+                pipeline.Tick(scheduleLiveCaptures: false);
+                bool held = entered.Wait(5_000);
+                c.True(held, "the storage thread holds the original revision before encoding");
+                if (!held) return;
+
+                int paletteId = LodSection.RunPaletteId(section.ColumnRuns(0)[0]);
+                ulong edit = LodSection.PackRun(paletteId, 55, 0);
+                c.True(section.SetColumn(0, [edit]), "the owner edits a column without changing its run count");
+                var replacement = new ulong[]?[Fixtures.Total];
+                replacement[1] = [LodSection.PackRun(paletteId, 65, 60), edit];
+                section.ReplaceColumns(replacement, out bool changed);
+                c.True(changed, "the owner replaces another column and shifts the offsets");
+                pipeline.World.MarkChanged(key);
+                pipeline.World.MipDirty.Clear();
+            }
+            finally
+            {
+                release.Set();
+            }
+
+            c.True(writer.Drain(5_000), "the held checkpoint finishes");
+            pipeline.Tick(scheduleLiveCaptures: false);
+            c.Eq(0L, pipeline.World.QueuedSaveRevision(key), "the old checkpoint acknowledgement is processed");
+            c.True(pipeline.World.PersistenceRevision(key) > originalRevision && pipeline.World.SaveDirty.Contains(key),
+                "acknowledging the old write leaves the newer terrain dirty for the next checkpoint");
+
+            LodSection? row = pipeline.World.LoadFromStore!(key);
+            c.True(row != null, "the held checkpoint commits a decodable row");
+            if (row != null)
+            {
+                c.SeqEq(originalRuns, row.Runs, "the row contains the exact pre-edit runs");
+                c.SeqEq(originalStarts, row.ColumnStart, "the row contains the exact pre-edit offsets");
+                c.SeqEq(originalCaptured, row.Captured, "the row contains the exact pre-edit capture mask");
+            }
+
+            Persist(pipeline);
+            c.False(pipeline.World.SaveDirty.Contains(key), "the next checkpoint persists the newer revision");
+            LodSection? updated = pipeline.World.LoadFromStore!(key);
+            c.True(updated != null && section.Runs.AsSpan().SequenceEqual(updated.Runs)
+                && section.ColumnStart.AsSpan().SequenceEqual(updated.ColumnStart),
+                "the next checkpoint contains the edited terrain");
+        }
+        finally
+        {
+            pipeline.Dispose();
+        }
     }
 
     static void InFlightClaimInvalidation(Check c, string dir)
@@ -3110,7 +3245,7 @@ public static class DirectImportChecks
     static int TopAt(LodSection? section, int x, int z)
     {
         if (section == null) return -1;
-        Span<ulong> runs = section.ColumnRuns(LodSection.ColumnIndex(x, z));
+        ReadOnlySpan<ulong> runs = section.ColumnRuns(LodSection.ColumnIndex(x, z));
         return runs.IsEmpty ? -1 : LodSection.RunYTop(runs[0]);
     }
 

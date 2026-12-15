@@ -78,12 +78,12 @@ public static class SectionChecks
         c.False(s.SetColumn(3, two), "rewriting identical content reports no change");
         c.Eq(1, s.CapturedColumns, "a no-op write does not double-count the column");
 
-        // Same length: the in-place fast path, which skips the array rebuild entirely.
+        // Same length: replace the runs while keeping the existing column offsets.
         ulong[] sameLength = { LodSection.PackRun(0, 12, 6), LodSection.PackRun(1, 6, 0) };
         int[] startsBefore = (int[])s.ColumnStart.Clone();
         c.True(s.SetColumn(3, sameLength), "an equal-length change reports a change");
-        c.SeqEq(sameLength, s.ColumnRuns(3).ToArray(), "the in-place path writes the new runs");
-        c.SeqEq(startsBefore, s.ColumnStart, "the in-place path leaves offsets untouched");
+        c.SeqEq(sameLength, s.ColumnRuns(3).ToArray(), "the equal-length path writes the new runs");
+        c.SeqEq(startsBefore, s.ColumnStart, "the equal-length path leaves offsets untouched");
 
         // Growing and shrinking must shift every later column's offset, or neighbouring
         // columns start reading from the middle of someone else's runs.

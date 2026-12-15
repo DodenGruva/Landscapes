@@ -532,7 +532,7 @@ public static class HzbField
 
                     int col = LodSection.ColumnIndex(cx, cz);
                     if (!section.Captured[col]) continue;
-                    Span<ulong> runs = section.ColumnRuns(col);
+                    ReadOnlySpan<ulong> runs = section.ColumnRuns(col);
                     if (runs.Length == 0) continue;
 
                     y = LodSection.RunYTop(runs[0]);

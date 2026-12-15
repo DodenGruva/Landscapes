@@ -154,9 +154,16 @@ public class LodSection
     public static int RunYTop(ulong run) => (int)((run >> 14) & 0x3FFF);
     public static int RunYBottom(ulong run) => (int)(run & 0x3FFF);
 
-    /// <summary>Prefix offsets into Runs; column c owns Runs[ColumnStart[c] .. ColumnStart[c+1]).</summary>
+    /// <summary>
+    /// Prefix offsets into Runs. Column c owns Runs[ColumnStart[c] .. ColumnStart[c+1]).
+    /// Copy-on-write: never edited in place after publication. The owning thread replaces the array wholesale.
+    /// </summary>
     public int[] ColumnStart = new int[GridSize * GridSize + 1];
 
+    /// <summary>
+    /// Packed column runs. Copy-on-write: never edited in place after publication.
+    /// The owning thread replaces the array wholesale.
+    /// </summary>
     public ulong[] Runs = Array.Empty<ulong>();
 
     public readonly List<LodPaletteEntry> Palette = new();
@@ -265,7 +272,7 @@ public class LodSection
     }
 
     /// <summary>Enumerate a column's runs: callback(paletteId, yTop, yBottom).</summary>
-    public Span<ulong> ColumnRuns(int col) =>
+    public ReadOnlySpan<ulong> ColumnRuns(int col) =>
         Runs.AsSpan(ColumnStart[col], ColumnStart[col + 1] - ColumnStart[col]);
 
     public int FindOrAddPaletteEntry(
@@ -330,7 +337,7 @@ public class LodSection
     /// </summary>
     public bool SetColumn(int col, ReadOnlySpan<ulong> newRuns)
     {
-        Span<ulong> oldRuns = ColumnRuns(col);
+        ReadOnlySpan<ulong> oldRuns = ColumnRuns(col);
         bool same = Captured[col] && oldRuns.Length == newRuns.Length;
         if (same)
         {
@@ -349,21 +356,26 @@ public class LodSection
 
         int oldLen = oldRuns.Length;
         int delta = newRuns.Length - oldLen;
+        int start = ColumnStart[col];
 
         if (delta == 0)
         {
-            newRuns.CopyTo(Runs.AsSpan(ColumnStart[col]));
+            var replacement = new ulong[Runs.Length];
+            Runs.AsSpan().CopyTo(replacement);
+            newRuns.CopyTo(replacement.AsSpan(start, oldLen));
+            Runs = replacement;
             return true;
         }
 
         var next = new ulong[Runs.Length + delta];
-        int start = ColumnStart[col];
         Runs.AsSpan(0, start).CopyTo(next);
         newRuns.CopyTo(next.AsSpan(start));
         Runs.AsSpan(start + oldLen).CopyTo(next.AsSpan(start + newRuns.Length));
-        Runs = next;
 
-        for (int c = col + 1; c < ColumnStart.Length; c++) ColumnStart[c] += delta;
+        var nextStart = (int[])ColumnStart.Clone();
+        for (int c = col + 1; c < nextStart.Length; c++) nextStart[c] += delta;
+        Runs = next;
+        ColumnStart = nextStart;
         return true;
     }
 
@@ -399,7 +411,7 @@ public class LodSection
                 continue;
             }
 
-            Span<ulong> oldRuns = ColumnRuns(col);
+            ReadOnlySpan<ulong> oldRuns = ColumnRuns(col);
             bool same = Captured[col] && oldRuns.Length == repl.Length;
             if (same)
             {
@@ -445,7 +457,7 @@ public class LodSection
             }
             else
             {
-                Span<ulong> keep = ColumnRuns(col);
+                ReadOnlySpan<ulong> keep = ColumnRuns(col);
                 keep.CopyTo(nextRuns.AsSpan(offset));
                 offset += keep.Length;
             }
@@ -525,7 +537,7 @@ public class LodSection
                 }
             }
 
-            Span<ulong> runs = source.ColumnRuns(col);
+            ReadOnlySpan<ulong> runs = source.ColumnRuns(col);
             var remapped = new ulong[runs.Length];
             for (int i = 0; i < runs.Length; i++)
             {

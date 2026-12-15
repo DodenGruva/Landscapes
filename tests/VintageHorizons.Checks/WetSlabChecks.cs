@@ -251,7 +251,7 @@ public static class WetSlabChecks
                 child.SetColumn(LodSection.ColumnIndex(x, z), WetCell());
         var parent = new LodSection();
         LodMip.DownsampleIntoParent(child, parent, 0, 0, Liquids);
-        Span<ulong> runs = parent.ColumnRuns(0);
+        ReadOnlySpan<ulong> runs = parent.ColumnRuns(0);
         c.True(runs.Length > 0 && parent.Palette[LodSection.RunPaletteId(runs[0])].BlockId == WaterId,
             "a parent takes a shore of wet slabs as its water");
         c.False(parent.Palette.Any(e => LodWetSlab.IsWet(e.Variant)), "and holds no wet slab");
@@ -304,7 +304,7 @@ public static class WetSlabChecks
             for (int z = 0; z < 2; z++)
                 child.SetColumn(LodSection.ColumnIndex(x, z), WetCell());
         LodMip.DownsampleIntoParent(child, parent, 0, 0);
-        Span<ulong> runs = parent.ColumnRuns(0);
+        ReadOnlySpan<ulong> runs = parent.ColumnRuns(0);
         c.True(runs.Length > 0 && LodWetSlab.IsWet(parent.Palette[LodSection.RunPaletteId(runs[0])].Variant)
                 && parent.Palette.Any(e => e.BlockId == WaterId && e.Variant == null),
             "a parent made without the liquids keeps the wet slab, its liquid's entry beside it");

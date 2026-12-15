@@ -231,7 +231,7 @@ public static class SlabField
         int total = LodSection.GridSize * LodSection.GridSize;
         for (int col = 0; col < total; col++)
         {
-            Span<ulong> runs = section.ColumnRuns(col);
+            ReadOnlySpan<ulong> runs = section.ColumnRuns(col);
             if (runs.Length == 0) continue;
             columns++;
             int pid = LodSection.RunPaletteId(runs[0]);
@@ -335,7 +335,7 @@ public static class SlabField
         int total = LodSection.GridSize * LodSection.GridSize;
         for (int col = 0; col < total; col++)
         {
-            Span<ulong> runs = section.ColumnRuns(col);
+            ReadOnlySpan<ulong> runs = section.ColumnRuns(col);
             for (int r = 0; r < runs.Length; r++)
             {
                 int pid = LodSection.RunPaletteId(runs[r]);

@@ -1026,7 +1026,7 @@ public static class CaveField
         for (int col = 0; col < columns; col++)
         {
             if (!before.Captured[col]) continue;
-            Span<ulong> was = before.ColumnRuns(col);
+            ReadOnlySpan<ulong> was = before.ColumnRuns(col);
             Span<ulong> now = after.ColumnRuns(col);
             if (was.Length == 0 || now.Length == 0) continue;
 
@@ -1075,7 +1075,7 @@ public static class CaveField
         for (int col = 0; col < columns && palettesReported < 3; col++)
         {
             if (!before.Captured[col]) continue;
-            Span<ulong> was = before.ColumnRuns(col);
+            ReadOnlySpan<ulong> was = before.ColumnRuns(col);
             Span<ulong> now = after.ColumnRuns(col);
             if (was.Length == now.Length) continue;
 
@@ -1143,7 +1143,7 @@ public static class CaveField
             for (int col = 0; col < Grid * Grid; col++)
             {
                 if (!s.Captured[col]) continue;
-                Span<ulong> runs = s.ColumnRuns(col);
+                ReadOnlySpan<ulong> runs = s.ColumnRuns(col);
                 if (runs.Length > 0) top = Math.Max(top, LodSection.RunYTop(runs[0]));
             }
         }
@@ -1641,7 +1641,7 @@ public static class CaveField
                 starts[col] = runs.Count;
                 if (!s.Captured[col]) continue;
 
-                Span<ulong> source = s.ColumnRuns(col);
+                ReadOnlySpan<ulong> source = s.ColumnRuns(col);
                 if (source.Length == 0) continue;
 
                 int columnTop = LodSection.RunYTop(source[0]);

@@ -6,13 +6,8 @@ namespace VintageHorizons.Checks;
 /// Random sequences of column edits, with the structural invariants re-checked after
 /// every single one.
 ///
-/// SectionChecks covers chosen cases, and chosen cases are chosen by whoever already
-/// understands the code. This suite is here for the cases nobody thought of. The reason
-/// it exists at all is that the worst bug in this file was a shape nobody would pick by
-/// hand: SetColumn edits Runs IN PLACE when the run count happens to be unchanged, so a
-/// snapshot that borrowed the array instead of copying it saw a section mutate under it.
-/// A path that only breaks when two lengths coincide is exactly what random sequences
-/// find and hand-written cases miss.
+/// SectionChecks covers chosen cases. Random sequences exercise combinations of edits,
+/// including replacements whose run counts happen to match.
 ///
 /// The seed is fixed. A property test that varies run to run reports a failure the next
 /// run cannot reproduce, which is worse than no test.
@@ -25,7 +20,7 @@ public static class SectionPropertyChecks
     public static void Run(Check c)
     {
         RandomEditsKeepTheInvariants(c);
-        InPlaceEditsDoNotEscape(c);
+        EditsPreservePublishedRuns(c);
     }
 
     /// <summary>
@@ -152,12 +147,9 @@ public static class SectionPropertyChecks
     }
 
     /// <summary>
-    /// The in-place path, pinned directly. When a replacement has the same run count,
-    /// SetColumn writes into the existing array rather than allocating a new one - so
-    /// anything that kept a reference to Runs sees the change. That is correct and
-    /// deliberate for speed, and it is also the trap: a save snapshot must COPY.
+    /// Workers may retain the published runs across both equal-length edits and growth.
     /// </summary>
-    static void InPlaceEditsDoNotEscape(Check c)
+    static void EditsPreservePublishedRuns(Check c)
     {
         var section = new LodSection();
         var first = new[] { LodSection.PackRun(3, 10, 4) };
@@ -166,9 +158,8 @@ public static class SectionPropertyChecks
         ulong[] borrowed = section.Runs;
         var sameLength = new[] { LodSection.PackRun(9, 20, 12) };
         c.True(section.SetColumn(0, sameLength), "a differing same-length column reports a change");
-        c.True(ReferenceEquals(borrowed, section.Runs),
-            "a same-length edit reuses the array, which is why a snapshot must copy it");
-        c.Eq(sameLength[0], borrowed[0], "the borrowed array saw the edit, as the hazard describes");
+        c.False(ReferenceEquals(borrowed, section.Runs), "a same-length edit replaces the run array");
+        c.Eq(first[0], borrowed[0], "the published array still contains the original run");
         c.Eq(null, Violation(section), "a same-length edit keeps the invariants");
 
         // A different length must rebuild instead, leaving any borrowed array behind.
