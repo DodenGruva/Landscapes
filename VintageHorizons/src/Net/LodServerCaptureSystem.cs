@@ -48,6 +48,20 @@ public class LodServerCaptureSystem : ModSystem
     long lastBackgroundSweepSignature;
     long lastPipelineTickMs;
     long overloadedUntilMs;
+
+    /// <summary>
+    /// Where the first online player last stood on an unpaused tick: the paused import's progress
+    /// is measured from here, so the pause pump reads no entity while the game is suspended.
+    /// </summary>
+    double lastPlayerX, lastPlayerZ;
+    bool hasLastPlayerPos;
+    long nextPlayerPosMs;
+
+    /// <summary>How often the pause pump hands the client a progress snapshot.</summary>
+    const long ImportStatusIntervalMs = 2_000;
+    long nextPausedStatusMs;
+    bool inPausedTick;
+    readonly Queue<(int Cx, int Cz)> deferredWorldGenCaptures = new();
     bool columnLoadedSubscribed;
 
     sealed record PendingWorldGen(
@@ -302,6 +316,10 @@ public class LodServerCaptureSystem : ModSystem
             };
             sweep.DirectImport = directImport = CreateDirectImport(savegamePath);
             sweep.Start();
+
+            // Integrated singleplayer only: keeps the direct import moving behind the pause menu.
+            if (directImport != null && !sapi.Server.IsDedicated && sapi.World is Vintagestory.Server.ServerMain)
+                PausedDirectImportPump.Install(sapi, Mod.Logger, TickPausedDirectImport);
         }
 
         if (Config.PregenRadiusChunks > 0)
@@ -479,7 +497,7 @@ public class LodServerCaptureSystem : ModSystem
         pipeline = new LodPipeline(sapi, Mod.Logger, (_, _, _, _) => (0, 0));
         pipeline.TrackPhaseAllocations = allocationTelemetryEnabled;
         pipeline.SectionPersisted = key => worldGen?.ObservePersisted(key);
-        pipeline.ColumnCaptured = (cx, cz) => worldGen?.ObserveCaptured(cx, cz);
+        pipeline.ColumnCaptured = OnPipelineColumnCaptured;
         pipeline.ColumnCapturedSequence = (cx, cz, sequence) => sweep?.ObserveCaptured(cx, cz, sequence);
         pipeline.SnowStateCaptured = (cx, cz, observed, covered) =>
             sweep?.ObserveSnowState(cx, cz, observed, covered);
@@ -1556,12 +1574,39 @@ public class LodServerCaptureSystem : ModSystem
             + "the next server refresh offer. /dlrefresh status shows progress; /dlrefresh stop cancels.");
     }
 
+    /// <summary>Checks only: observes each capture forwarded to <see cref="LodWorldGenJob.ObserveCaptured"/>.</summary>
+    internal Action<int, int>? ObserveWorldGenCapturedForChecks;
+
+    void OnPipelineColumnCaptured(int cx, int cz)
+    {
+        if (inPausedTick) deferredWorldGenCaptures.Enqueue((cx, cz));
+        else ObserveWorldGenCaptured(cx, cz);
+    }
+
+    void ObserveWorldGenCaptured(int cx, int cz)
+    {
+        worldGen?.ObserveCaptured(cx, cz);
+        ObserveWorldGenCapturedForChecks?.Invoke(cx, cz);
+    }
+
+    void DrainDeferredWorldGenCaptures()
+    {
+        while (deferredWorldGenCaptures.TryDequeue(out var deferredCapture))
+            ObserveWorldGenCaptured(deferredCapture.Cx, deferredCapture.Cz);
+    }
+
     void TickPipeline()
     {
+        DrainDeferredWorldGenCaptures();
         long now = Environment.TickCount64;
         if (lastPipelineTickMs != 0 && now - lastPipelineTickMs > 250)
             overloadedUntilMs = now + 1000;
         lastPipelineTickMs = now;
+        if (now >= nextPlayerPosMs && sweep is { ImportActive: true })
+        {
+            nextPlayerPosMs = now + 1_000;
+            RememberPlayerPosition();
+        }
 
         LodPhaseStart phaseStart = LodPhaseCost.Start(allocationTelemetryEnabled);
         // Before the pipeline ticks, so results the import collects publish in the same tick,
@@ -1599,6 +1644,59 @@ public class LodServerCaptureSystem : ModSystem
             // A later job gets a full minute before its first coarse progress line.
             nextActiveWorkStatusLogMs = now + ActiveWorkStatusLogIntervalMs;
         }
+    }
+
+    void RememberPlayerPosition()
+    {
+        foreach (IPlayer player in sapi.World.AllOnlinePlayers)
+        {
+            if (player.Entity == null) continue;
+            lastPlayerX = player.Entity.Pos.X;
+            lastPlayerZ = player.Entity.Pos.Z;
+            hasLastPlayerPos = true;
+            return;
+        }
+    }
+
+    /// <summary>
+    /// One step of the direct import while singleplayer is paused (<see cref="PausedDirectImportPump"/>,
+    /// server main thread). Only the import's own work: collect and dispatch savegame reads, admit
+    /// dormant columns, publish and persist them, keep RAM bounded. No live capture is scheduled,
+    /// no column is loaded, and no other job ticks. Every <see cref="ImportStatusIntervalMs"/> the
+    /// client is handed a progress snapshot, which network messages cannot carry while paused.
+    /// </summary>
+    void TickPausedDirectImport()
+    {
+        if (pipeline == null || sweep == null || directImport is not { Accepting: true } import) return;
+
+        inPausedTick = true;
+        try
+        {
+            import.Tick();
+            sweep.StepPausedDirectImport();
+            pipeline.Tick(scheduleLiveCaptures: false);
+            pipeline.EvictCleanToBudget(Config.ServerResidentSectionMiB * 1024L * 1024, 64,
+                key => sweep?.HoldsSection(key) == true || worldGen?.HoldsSection(key) == true);
+        }
+        finally
+        {
+            inPausedTick = false;
+        }
+
+        long now = Environment.TickCount64;
+        if (now < nextPausedStatusMs || !sweep.ImportActive) return;
+        nextPausedStatusMs = now + ImportStatusIntervalMs;
+        double x = hasLastPlayerPos ? lastPlayerX : sapi.World.DefaultSpawnPosition.X;
+        double z = hasLastPlayerPos ? lastPlayerZ : sapi.World.DefaultSpawnPosition.Z;
+        LodSingleplayerPauseBridge.PublishPausedImportStatus(new AssistImportStatus
+        {
+            Active = true,
+            Finished = false,
+            BandBlocks = LodImportStatusBands.BandBlocks,
+            PendingByBand = sweep.ImportHistogram(x, z),
+            ColumnsPerSecond = sweep.ImportColumnsPerSecond,
+            PendingTotal = sweep.ImportPending,
+        });
     }
 
     /// <summary>
@@ -1796,6 +1894,10 @@ public class LodServerCaptureSystem : ModSystem
 
     public override void Dispose()
     {
+        // First: no paused step may run against what is torn down below.
+        PausedDirectImportPump.Uninstall();
+        LodSingleplayerPauseBridge.PublishPausedImportStatus(null);
+        deferredWorldGenCaptures.Clear();
         // Before the pipeline closes, or a peek landing during shutdown would enqueue a
         // capture into a closed pipeline. CaptureColumn also refuses once Active drops,
         // as the second layer of the same guard.

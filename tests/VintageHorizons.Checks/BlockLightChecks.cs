@@ -190,6 +190,7 @@ public static class BlockLightChecks
                 chunkY * 32 + (int)args![0]! / (32 * 32) <= 100 ? Soil : 0,
             nameof(IWorldChunk.Unpack_AndReadLight) => Light((int)args![0]!, args),
             "get_" + nameof(IWorldChunk.Disposed) => false,
+            "get_" + nameof(IWorldChunk.Empty) => false,
             _ => throw new NotSupportedException("capture reached for IWorldChunk." + targetMethod?.Name),
         };
     }

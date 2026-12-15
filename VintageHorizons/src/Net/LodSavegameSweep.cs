@@ -123,6 +123,13 @@ public class LodSavegameSweep
     readonly LodRateMeter importRate = new();
 
     /// <summary>
+    /// The one clock every <see cref="importRate"/> sample is taken on. Monotonic, not the game's
+    /// elapsed time, which stands still while singleplayer is paused and would mix with the pause
+    /// pump's samples.
+    /// </summary>
+    readonly Func<long> monotonicClock;
+
+    /// <summary>
     /// Imports that finished, counted once each: a durable capture of a column that was pending
     /// (or, with no store to ask, a load submitted). This is what the pace is measured over.
     /// </summary>
@@ -480,8 +487,9 @@ public class LodSavegameSweep
         Action<int, int, ulong>? rememberFingerprint = null,
         Action<int, int>? forgetFingerprint = null, int auditPerSecond = 0,
         System.Func<int, int, bool>? columnQueued = null,
-        Func<long>? captureSequence = null)
+        Func<long>? captureSequence = null, Func<long>? monotonicClock = null)
     {
+        this.monotonicClock = monotonicClock ?? (() => Environment.TickCount64);
         this.columnQueued = columnQueued;
         this.captureSequence = captureSequence;
         this.forgetFingerprint = forgetFingerprint;
@@ -774,7 +782,7 @@ public class LodSavegameSweep
                     break;
             }
         }
-        importRate.Note(sapi.World.ElapsedMilliseconds, importCompleted);
+        importRate.Note(monotonicClock(), importCompleted);
     }
 
     /// <summary>
@@ -1559,7 +1567,7 @@ public class LodSavegameSweep
             if (!TracksCompletion) NoteImportCompleted(key);
         }
         loadAllowance.Spend(loaded);
-        importRate.Note(now, importCompleted);
+        importRate.Note(monotonicClock(), importCompleted);
         // Only a held tick draws on the floor. Leaving it untouched otherwise keeps its own
         // credit capped at one tick's share, so resuming after a long hold cannot burst.
         if (playerHeld)
@@ -1568,13 +1576,7 @@ public class LodSavegameSweep
             PlayerHoldFloorLoads += loaded;
         }
 
-        int percent = loadOrder.Total == 0 ? 100 : loadOrder.Visited * 100 / loadOrder.Total;
-        if (percent >= reported + 10)
-        {
-            reported = percent - percent % 10;
-            logger.Detail("Savegame sweep: loaded {0}% ({1} columns, {2} skipped as edge)",
-                reported, Loaded, SkippedEdge);
-        }
+        ReportLoadProgress();
 
         if (!loadOrder.Finished || snowPending != null) return;
         if (!StepDrain(now)) return;
@@ -1587,6 +1589,109 @@ public class LodSavegameSweep
             exists.AbsentBesideFrontier(frontierSeen, LodAbsenceVerifier.MaxSample,
                 LodAbsenceVerifier.AwayFromPlayers(sapi)),
             Finish).Start();
+    }
+
+    void ReportLoadProgress()
+    {
+        int percent = loadOrder.Total == 0 ? 100 : loadOrder.Visited * 100 / loadOrder.Total;
+        if (percent < reported + 10) return;
+        reported = percent - percent % 10;
+        logger.Detail("Savegame sweep: loaded {0}% ({1} columns, {2} skipped as edge)",
+            reported, Loaded, SkippedEdge);
+    }
+
+    /// <summary>
+    /// The load pass's direct-import half, for the singleplayer pause pump (server main thread,
+    /// game suspended). It takes direct-import outcomes, walks the order exactly as
+    /// <see cref="StepLoad"/> does and admits dormant columns, but never asks the engine for
+    /// anything: no load, no fallback load, no player or world-generation reads, no absence
+    /// verification, snow, audit or claim-refresh work. A live interior column is parked on the
+    /// fallback queue for the unpaused sweep to load; any other column that would need the
+    /// engine, or a full import, holds the order where it is. Draining and finishing are left to
+    /// the ordinary tick after unpausing.
+    /// </summary>
+    internal void StepPausedDirectImport()
+    {
+        if (!active || Probing || AwaitingSavegameIndex || Done || verifying
+            || DirectImport is not { Accepting: true } direct) return;
+
+        DrainDirectOutcomes();
+        if (!StepPlanning()) return;
+        loadOrder.Collect();
+
+        var tickBudget = new LodWorkBudget(TickWorkBudgetMs);
+        while (!tickBudget.Expired && loadOrder.TryPeek(out long key))
+        {
+            int cx = LodColumnMap.KeyCx(key);
+            int cz = LodColumnMap.KeyCz(key);
+            bool alreadyCaptured = ledger.AlreadyCaptured(key);
+            EnumSweepColumnAction action = LodSweepDecision.Decide(exists.Classify(cx, cz), alreadyCaptured);
+            bool frontier = action == EnumSweepColumnAction.Frontier;
+            bool recoverFrontier = frontier && direct.AllowFrontier;
+
+            EnumDirectAdmit admit = EnumDirectAdmit.Off;
+            if (action == EnumSweepColumnAction.Load || (recoverFrontier && !alreadyCaptured))
+            {
+                admit = !frontier && fallbackQueue.Count >= MaxFallbackQueue
+                    ? EnumDirectAdmit.Full
+                    : direct.Check(cx, cz);
+                if (admit == EnumDirectAdmit.Full) break;
+            }
+
+            if (action == EnumSweepColumnAction.Load && admit == EnumDirectAdmit.Live)
+            {
+                // Parked for the unpaused sweep's loader; never loaded from here.
+                if (fallbackQueue.Count >= MaxFallbackQueue) break;
+                loadOrder.Advance();
+                importTally.Add(key);
+                if (LodSweepDecision.RegistersSnowCandidate(action))
+                    snowRefresh.Add(cx, cz, chunksPerRegion);
+                if (fallbackQueued.Add(key)) fallbackQueue.Enqueue(key);
+                continue;
+            }
+            // Anything else a load would need waits for the engine, after unpausing.
+            if (action == EnumSweepColumnAction.Load && admit != EnumDirectAdmit.Admit) break;
+            loadOrder.Advance();
+
+            if (action == EnumSweepColumnAction.Load) importTally.Add(key);
+            else if (!frontier) importTally.Remove(key);
+            if (LodSweepDecision.RegistersSnowCandidate(action))
+                snowRefresh.Add(cx, cz, chunksPerRegion);
+
+            if (action == EnumSweepColumnAction.Nothing) continue;
+
+            if (frontier)
+            {
+                frontierSeen.Add(key);
+                if (!alreadyCaptured) frontierPool++;
+                if (admit == EnumDirectAdmit.Admit)
+                {
+                    if (direct.Mode == EnumDirectImportMode.Enabled) importTally.Add(key);
+                    else importTally.Remove(key);
+                    direct.Admit(cx, cz, ledger.SavegamePrint(key), isFrontier: true);
+                    DirectAdmitted++;
+                }
+                else
+                {
+                    importTally.Remove(key);
+                    if (recoverFrontier && alreadyCaptured) SkippedUnchanged++;
+                    else SkippedEdge++;
+                }
+                continue;
+            }
+
+            if (action == EnumSweepColumnAction.AlreadyCaptured)
+            {
+                SkippedUnchanged++;
+                continue;
+            }
+
+            // Only an admitted Load reaches here.
+            direct.Admit(cx, cz, ledger.SavegamePrint(key));
+            DirectAdmitted++;
+        }
+        importRate.Note(monotonicClock(), importCompleted);
+        ReportLoadProgress();
     }
 
     void Finish(LodAbsenceVerifier verified)

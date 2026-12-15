@@ -824,8 +824,13 @@ public class LodPipeline
     /// </summary>
     const int FillChecksPerTick = 256;
 
-    /// <summary>One step of the whole pipeline. Call once per game tick.</summary>
-    public void Tick()
+    /// <summary>
+    /// One step of the whole pipeline. Call once per game tick. <paramref name="scheduleLiveCaptures"/>
+    /// false (the singleplayer pause pump) skips only new live capture scheduling, which reads the
+    /// engine's chunks; results already captured, section reloads, direct-import publication, mips,
+    /// saves, checkpoints and claim handling all still run, so a paused import never stalls on them.
+    /// </summary>
+    public void Tick(bool scheduleLiveCaptures = true)
     {
         if (!Active) return;
 
@@ -844,9 +849,12 @@ public class LodPipeline
         Remote.PumpFills(FillChecksPerTick);
         LoadInstallCost.Add(phaseStart);
 
-        phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
-        ScheduleCaptures();
-        CaptureScheduleCost.Add(phaseStart);
+        if (scheduleLiveCaptures)
+        {
+            phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
+            ScheduleCaptures();
+            CaptureScheduleCost.Add(phaseStart);
+        }
 
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
         ApplyCaptureResults();

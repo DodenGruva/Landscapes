@@ -1145,7 +1145,19 @@ public class LodWorker : IDisposable
                 int lx = cx * step;
                 int lz = cz * step;
                 int startY = Math.Min(source.RainHeight(lx, lz), maxY);
-                if (startY <= 0) continue;
+                if (startY <= 0)
+                {
+                    // A rain height of 0 can hide terrain (or be genuinely empty). Scan the stack:
+                    // an incomplete one is never taken for air.
+                    if (!source.TryFindHighestOccupiedY(lx, lz, out int foundY)) continue;
+                    if (foundY <= 0)
+                    {
+                        batch[LodSection.ColumnIndex(colOffsetX + cx, colOffsetZ + cz)] = Array.Empty<ulong>();
+                        anyColumn = true;
+                        continue;
+                    }
+                    startY = Math.Min(foundY, maxY);
+                }
 
                 // The rain map ends under a reed; the reed is one block taller than the ground.
                 if (startY < maxY && source.TryReadSolid(lx, startY + 1, lz, out int above)

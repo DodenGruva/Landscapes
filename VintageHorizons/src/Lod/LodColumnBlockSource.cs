@@ -45,6 +45,13 @@ internal interface IColumnBlockSource
 
     /// <summary>The chunk's light word and saturation, as <c>IWorldChunk.Unpack_AndReadLight</c>.</summary>
     bool TryReadLight(int lx, int y, int lz, out ushort lightWord, out int saturation);
+
+    /// <summary>
+    /// The highest y &gt;= 1 holding a block or fluid in the column (0 when none). Returns false
+    /// when any vertical chunk is missing, disposed or unreadable, so a partial stack is never
+    /// taken for air.
+    /// </summary>
+    bool TryFindHighestOccupiedY(int lx, int lz, out int highestY);
 }
 
 /// <summary>Live engine chunks, read exactly as the capture always read them.</summary>
@@ -105,6 +112,38 @@ internal readonly struct LiveChunkColumnSource : IColumnBlockSource
         saturation = 0;
         return false;
     }
+
+    public bool TryFindHighestOccupiedY(int lx, int lz, out int highestY)
+    {
+        highestY = 0;
+        if (chunks.Length == 0) return false;
+        for (int chunkY = chunks.Length - 1; chunkY >= 0; chunkY--)
+        {
+            if (chunks[chunkY] is not { Disposed: false } chunk) return false;
+            bool empty = chunk.Empty;
+            if (chunk.Disposed) return false;
+            if (empty) continue;
+            int bottom = Math.Max(1, chunkY * ChunkSize);
+            for (int y = chunkY * ChunkSize + ChunkSize - 1; y >= bottom; y--)
+            {
+                if (!TryReadFluidOrSolid(lx, y, lz, out int bid)) return false;
+                if (chunk.Disposed) return false;
+                if (bid != 0)
+                {
+                    highestY = y;
+                    return true;
+                }
+            }
+        }
+        // Re-verify no chunk disposed during the scan before declaring the column proven air:
+        // disposal sets Empty = true and swaps to an air sentinel, which could otherwise erase
+        // valid cached terrain if it landed mid-scan.
+        for (int chunkY = chunks.Length - 1; chunkY >= 0; chunkY--)
+        {
+            if (chunks[chunkY] is not { Disposed: false }) return false;
+        }
+        return true;
+    }
 }
 
 /// <summary>A column decoded from the savegame into private layers (<see cref="LodSavegameColumnDecoder"/>).</summary>
@@ -160,5 +199,27 @@ internal readonly struct DecodedColumnSource : IColumnBlockSource
         lightWord = 0;
         saturation = 0;
         return false;
+    }
+
+    public bool TryFindHighestOccupiedY(int lx, int lz, out int highestY)
+    {
+        highestY = 0;
+        for (int chunkY = column.ChunksY - 1; chunkY >= 0; chunkY--)
+        {
+            if (column.Chunks[chunkY] is not { } chunk) return false;
+            if ((chunk.Blocks == null || chunk.Blocks.Bits == 0)
+                && (chunk.Fluids == null || chunk.Fluids.Bits == 0))
+                continue;
+            int bottom = Math.Max(1, chunkY * ChunkSize);
+            for (int y = chunkY * ChunkSize + ChunkSize - 1; y >= bottom; y--)
+            {
+                if (chunk.FluidOrSolid(Index(lx, y, lz)) != 0)
+                {
+                    highestY = y;
+                    return true;
+                }
+            }
+        }
+        return true;
     }
 }

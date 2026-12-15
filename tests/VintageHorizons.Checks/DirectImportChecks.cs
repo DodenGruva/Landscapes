@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
 using Microsoft.Data.Sqlite;
@@ -50,10 +51,15 @@ public static class DirectImportChecks
             FrontierAuditQueueBounds(c);
             LiveColumnDoesNotHeadOfLineBlockDirectImport(c);
             FrontierPoolMeasurement(c, Path.Combine(dir, "frontier-pool"));
-            PartialCaptureFallsBack(c, Path.Combine(dir, "partial"));
+            ZeroRainHeightRecoversHiddenTerrain(c, Path.Combine(dir, "partial"));
             ScratchCacheIsolation(c, Path.Combine(dir, "scratch"));
             InterruptReadTransactions(c, Path.Combine(dir, "interrupt"));
             ShutdownWhileBusy(c, Path.Combine(dir, "busy"));
+            PausedPumpEligibility(c);
+            PausedDirectImportStep(c, Path.Combine(dir, "paused"));
+            PausedWorldGenLeaseDeferredUntilResume(c, Path.Combine(dir, "paused-lease"));
+            UnfinishedPassFallbackTelemetry(c);
+            CompleteCoverageRule(c);
         }
         finally
         {
@@ -1265,9 +1271,9 @@ public static class DirectImportChecks
         c.Eq(1, run.Sweep.SkippedEdge, "frontier safety: a live admission refusal counts as an edge skip");
         c.Eq(2L, run.Session.Import.Vetoed, "frontier safety: the read-time and locked apply-time touches both veto");
         c.Eq(1L, run.Session.Worker.Reader.OversizedColumns, "frontier safety: the real reader rejects the oversized row");
-        c.Eq(2L, run.Session.Worker.Decoder.ColumnsDecoded, "frontier safety: the last case decodes but cannot capture full coverage");
-        c.Eq(4L, run.Sweep.FrontierDeferred, "frontier safety: the four tickets defer cleanly");
-        c.Eq(0L, run.Session.Import.Published, "frontier safety: no unsuitable terrain reaches the cache");
+        c.Eq(2L, run.Session.Worker.Decoder.ColumnsDecoded, "frontier safety: the last case decodes and, its rain height 0 hiding real terrain, captures full coverage");
+        c.Eq(3L, run.Sweep.FrontierDeferred, "frontier safety: the three unsuitable tickets defer cleanly");
+        c.Eq(1L, run.Session.Import.Published, "frontier safety: only the recovered rain-height-0 column reaches the cache");
         c.Eq(0, run.Sweep.ImportPending, "frontier safety: the live skips and deferrals leave the tally");
         NoFrontierFallback(c, run.Sweep, run.EngineLoads, "frontier safety");
 
@@ -1777,11 +1783,13 @@ public static class DirectImportChecks
         c.False(claims.ContainsKey(LodColumnMap.Key(4, 4)), "shutdown: the interrupted column stays unclaimed");
     }
 
-    static void PartialCaptureFallsBack(Check c, string dir)
+    static void ZeroRainHeightRecoversHiddenTerrain(Check c, string dir)
     {
         Directory.CreateDirectory(dir);
         string save = Path.Combine(dir, "partial.vcdbs");
         var world = SavegameDecoderChecks.SmallWorld();
+        // A rain height of 0 over real terrain is no longer an incomplete column: capture scans the
+        // stack and recovers it, so this one imports whole instead of falling back.
         var originalRain = world.Rain;
         world.Rain = (x, z) => x == 63 && z == 63 ? 0 : originalRain(x, z);
         SavegameDecoderChecks.WriteWorld(save, world, new[] { (1, 1) }, journal: "DELETE");
@@ -1801,17 +1809,16 @@ public static class DirectImportChecks
             }
             session.Import.Admit(1, 1, null);
             session.RunUntil(() => session.Outcomes.Count > 0, c, label + ": answered");
-            c.Eq(EnumDirectImportOutcome.Fallback, session.Outcomes.Single().Outcome, label + ": goes to the engine loader");
-            c.Eq(0L, session.Import.Published, label + ": no partial capture is published");
-            c.Eq(0, session.Committed.Count, label + ": no claim is confirmed");
+            c.Eq(EnumDirectImportOutcome.Committed, session.Outcomes.Single().Outcome, label + ": the recovered column imports whole");
+            c.Eq(1L, session.Import.Published, label + ": it is published");
+            c.Eq(1, session.Committed.Count, label + ": and its claim is confirmed");
             string path = session.Pipeline.DbPath!;
             session.Close();
             using var store = new LodStore(new CaptureLogger(), versionSections: true);
             store.Open(path);
-            c.Eq(0, store.LoadColumnFingerprints().Count, label + ": reopening finds no column claim");
             LodSection? row = store.LoadSection(0, 0, 0, TestApi.World());
-            c.Eq(warm ? 57 : -1, TopAt(row, 63, 63), label + ": the skipped sample keeps its original terrain");
-            c.Eq(warm ? 57 : -1, TopAt(row, 32, 32), label + ": a captured sample was not partially applied either");
+            int hidden = TopAt(row, 63, 63);
+            c.True(hidden > 0 && hidden == TopAt(row, 32, 32), label + ": the rain-height-0 sample holds its terrain like its neighbours (" + hidden + ")");
         }
     }
 
@@ -1927,6 +1934,395 @@ public static class DirectImportChecks
         finally
         {
             finish.Set();
+        }
+    }
+
+    // ---- Singleplayer pause: the pump's guards, the paused step, unfinished-pass telemetry ----
+
+    static void PausedPumpEligibility(Check c)
+    {
+        const EnumServerRunPhase Run = EnumServerRunPhase.RunGame;
+        c.True(PausedDirectImportPump.ShouldPump(true, true, false, false, Run, true, 1_000, 1_000),
+            "pause pump: every guard holding pumps");
+        c.False(PausedDirectImportPump.ShouldPump(false, true, false, false, Run, true, 1_000, 0),
+            "pause pump: another server instance never pumps");
+        c.False(PausedDirectImportPump.ShouldPump(true, false, false, false, Run, true, 1_000, 0),
+            "pause pump: a running (not suspended) server never pumps");
+        c.False(PausedDirectImportPump.ShouldPump(true, true, true, false, Run, true, 1_000, 0),
+            "pause pump: a suspension for an autosave never pumps");
+        c.False(PausedDirectImportPump.ShouldPump(true, true, false, true, Run, true, 1_000, 0),
+            "pause pump: a stopping server never pumps");
+        c.False(PausedDirectImportPump.ShouldPump(true, true, false, false, EnumServerRunPhase.Shutdown, true, 1_000, 0),
+            "pause pump: outside the game phase never pumps");
+        c.False(PausedDirectImportPump.ShouldPump(true, true, false, false, Run, false, 1_000, 0),
+            "pause pump: the bridge refusing never pumps");
+        c.False(PausedDirectImportPump.ShouldPump(true, true, false, false, Run, true, 1_000, 1_000 + PausedDirectImportPump.PumpIntervalMs - 1),
+            "pause pump: inside the throttle it waits");
+        c.Eq(50L, PausedDirectImportPump.PumpIntervalMs, "pause pump: 20 steps a second at most");
+
+        try
+        {
+            LodSingleplayerPauseBridge.Reset();
+            c.False(LodSingleplayerPauseBridge.CanPumpPausedImport(1_000_000), "pause bridge: not paused at start");
+            LodSingleplayerPauseBridge.SetClientPaused(true, 10_000);
+            c.False(LodSingleplayerPauseBridge.CanPumpPausedImport(10_050), "pause bridge: 50 ms into a pause is inside the grace");
+            c.True(LodSingleplayerPauseBridge.CanPumpPausedImport(10_000 + LodSingleplayerPauseBridge.PauseSettleGraceMs),
+                "pause bridge: 100 ms into a pause may pump");
+            c.False(LodSingleplayerPauseBridge.CanPumpPausedImport(9_000), "pause bridge: a clock earlier than the pause never passes");
+            LodSingleplayerPauseBridge.SetClientPaused(true, 20_000);
+            c.Eq(10_000L, LodSingleplayerPauseBridge.PausedSinceMs, "pause bridge: a repeated pause keeps its first moment");
+            LodSingleplayerPauseBridge.SetLoadWhilePaused(false);
+            c.False(LodSingleplayerPauseBridge.CanPumpPausedImport(30_000), "pause bridge: Load Terrain while Paused off never pumps");
+            LodSingleplayerPauseBridge.SetLoadWhilePaused(true);
+            c.True(LodSingleplayerPauseBridge.CanPumpPausedImport(30_000), "pause bridge: switched back on, it pumps again");
+
+            var first = new AssistImportStatus { Active = true, PendingTotal = 7 };
+            var second = new AssistImportStatus { Active = true, PendingTotal = 5 };
+            LodSingleplayerPauseBridge.PublishPausedImportStatus(first);
+            LodSingleplayerPauseBridge.PublishPausedImportStatus(second);
+            c.True(LodSingleplayerPauseBridge.TryTakePausedImportStatus(out AssistImportStatus? taken) && ReferenceEquals(taken, second),
+                "pause bridge: the newest snapshot replaces an untaken one");
+            c.False(LodSingleplayerPauseBridge.TryTakePausedImportStatus(out _), "pause bridge: a snapshot is taken once");
+
+            LodSingleplayerPauseBridge.PublishPausedImportStatus(first);
+            LodSingleplayerPauseBridge.SetClientPaused(false, 0);
+            c.False(LodSingleplayerPauseBridge.ClientPaused, "pause bridge: resume clears the pause");
+            c.False(LodSingleplayerPauseBridge.CanPumpPausedImport(1_000_000), "pause bridge: resumed never pumps");
+            c.False(LodSingleplayerPauseBridge.TryTakePausedImportStatus(out _), "pause bridge: resume drops an untaken snapshot");
+
+            LodSingleplayerPauseBridge.SetClientPaused(true, 40_000);
+            c.Eq(40_000L, LodSingleplayerPauseBridge.PausedSinceMs, "pause bridge: a new pause records its own moment");
+            c.False(LodSingleplayerPauseBridge.CanPumpPausedImport(40_050), "pause bridge: and its own grace");
+            LodSingleplayerPauseBridge.PublishPausedImportStatus(first);
+            LodSingleplayerPauseBridge.Reset();
+            c.False(LodSingleplayerPauseBridge.ClientPaused || LodSingleplayerPauseBridge.TryTakePausedImportStatus(out _),
+                "pause bridge: leaving the world clears the pause and the snapshot");
+        }
+        finally
+        {
+            LodSingleplayerPauseBridge.Reset();
+        }
+    }
+
+    static void PausedDirectImportStep(Check c, string dir)
+    {
+        Directory.CreateDirectory(dir);
+        string save = Path.Combine(dir, "world.vcdbs"), cache = Path.Combine(dir, "cache");
+        // A 12 x 12 block: the 4 x 4 in its middle (cx, cz 4..7) has full 9x9 neighbourhoods.
+        var columns = Rectangle(12, 12).ToArray();
+        var world = FlatWorld();
+        using (var conn = SavegameDecoderChecks.OpenWritable(save))
+        {
+            SavegameDecoderChecks.CreateSchema(conn);
+            SavegameDecoderChecks.Execute(conn, "BEGIN;");
+            var done = SavegameDecoderChecks.BuildColumn(world, 0, 0);
+            foreach ((int cx, int cz) in columns) WriteRows(conn, cx, cz, done);
+            SavegameDecoderChecks.Execute(conn, "COMMIT;");
+        }
+
+        long directNow = 100_000, mono = 100_000, gameNow = 10_000_000;
+        var engineLoads = new List<long>();
+        var api = TestApi.CreateServer((method, args) =>
+        {
+            switch (method.Name)
+            {
+                case "get_ElapsedMilliseconds": return gameNow;
+                case "get_AllOnlinePlayers": return Array.Empty<IPlayer>();
+                case "get_DefaultSpawnPosition": return new EntityPos();
+                case "LoadChunkColumnPriority": engineLoads.Add(LodColumnMap.Key((int)args[0]!, (int)args[1]!)); break;
+            }
+            return null;
+        });
+        Session session = Session.Open(cache, save, world.ChunksY, clock: () => directNow, startThread: false);
+        bool closed = false;
+        try
+        {
+            LodPipeline pipeline = session.Pipeline;
+
+            // An earlier quadrant of the (6..7, 6..7) group is durable and evicted, so publishing
+            // that group must reload it through InstallLoadedSections while paused.
+            long evictedGroup = LodWorldGenSections.KeyForChunk(6, 6);
+            pipeline.ApplyDirectImportGroup(evictedGroup,
+                new[] { Capture(6, 6, Dirt, 20, EnumCaptureSource.DirectSavegameImport) }, Array.Empty<LodColumnClaim>());
+            Persist(pipeline);
+            pipeline.EvictCleanToBudget(0, 256);
+            c.False(pipeline.World.Sections.ContainsKey(evictedGroup), "paused step: the target section starts evicted");
+
+            // A live capture result already waiting (it would hold direct publication back), and a
+            // live column queued for capture, which no paused tick may schedule.
+            ConcurrentQueue<CaptureResult> liveResults = (ConcurrentQueue<CaptureResult>)typeof(LodWorker)
+                .GetField("captureResults", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(pipeline.Worker)!;
+            CaptureResult live = Capture(40, 40, Grass, 30, EnumCaptureSource.Live, observed: true);
+            live.Epoch = pipeline.WorldEpoch;
+            liveResults.Enqueue(live);
+            pipeline.QueueColumn(50, 50);
+            c.Eq(1, pipeline.LiveCaptureResultsWaiting, "paused step: a live result is waiting before the pause");
+
+            var sweep = new LodSavegameSweep(api, new CaptureLogger(), 16, 0, null, (_, _) => { }, () => 0,
+                capturedFingerprints: pipeline.LoadColumnFingerprints(), columnDurable: (_, _) => false,
+                rememberFingerprint: pipeline.RememberColumnFingerprint, monotonicClock: () => mono)
+            { DirectImport = session.Import };
+            typeof(LodSavegameSweep).GetField("active", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(sweep, true);
+            typeof(LodSavegameSweep).GetProperty("Probing")!.SetValue(sweep, false);
+            var exists = SweepField<LodColumnMap>(sweep, "exists");
+            foreach ((int cx, int cz) in columns) exists.Add(cx, cz);
+
+            // The live interior column sorts first, nearest its own target.
+            long liveKey = LodColumnMap.Key(4, 4);
+            pipeline.LiveOwnership.Touch(4, 4);
+            var loadOrder = SweepField<LodSweepOrder>(sweep, "loadOrder");
+            loadOrder.Begin(columns.Select(p => LodColumnMap.Key(p.Cx, p.Cz)).ToArray(), new[] { (4, 4) });
+            for (int wait = 0; wait < 400 && !loadOrder.TryPeek(out _); wait++)
+            {
+                loadOrder.Collect();
+                Thread.Sleep(5);
+            }
+            c.True(loadOrder.TryPeek(out long head) && head == liveKey, "paused step: the live interior column heads the order");
+
+            var dormant = columns.Where(p => p.Cx is >= 4 and <= 7 && p.Cz is >= 4 and <= 7 && !(p.Cx == 4 && p.Cz == 4))
+                .Select(p => LodColumnMap.Key(p.Cx, p.Cz)).ToHashSet();
+            var fallbackQueue = SweepField<Queue<long>>(sweep, "fallbackQueue");
+            long firstMono = mono;
+            bool sawLiveDrained = false, queuedThroughout = true;
+            var timeout = Stopwatch.StartNew();
+            // The order TickPausedDirectImport runs, with the worker answered by hand.
+            while (timeout.ElapsedMilliseconds < 15_000 && sweep.DirectCommitted < dormant.Count)
+            {
+                session.Import.Tick();
+                sweep.StepPausedDirectImport();
+                while (session.Worker.TryTakeTicketForChecks(out LodDirectImportTicket ticket))
+                    session.Worker.PublishForChecks(session.Worker.Process(ticket));
+                pipeline.Tick(scheduleLiveCaptures: false);
+                if (pipeline.LiveCaptureResultsWaiting == 0 && pipeline.World.Sections.ContainsKey(LodWorldGenSections.KeyForChunk(40, 40)))
+                    sawLiveDrained = true;
+                queuedThroughout &= pipeline.IsColumnQueued(50, 50);
+                pipeline.StorageThread?.CommitPendingSaves();
+                mono += 50;
+                directNow += 50;
+                Thread.Sleep(2);
+            }
+            c.Eq((long)dormant.Count, sweep.DirectCommitted, "paused step: every dormant interior column commits while paused | " + sweep.Status);
+            c.True(sawLiveDrained, "paused step: the waiting live result is applied, so it cannot hold direct publication back");
+            c.True(pipeline.World.Sections.ContainsKey(evictedGroup), "paused step: the evicted section was reloaded and published into");
+            c.True(fallbackQueue.SequenceEqual(new[] { liveKey }), "paused step: the live interior column is parked for the unpaused loader");
+            c.False(dormant.Contains(liveKey) || session.Committed.Any(cl => LodColumnMap.Key(cl.Cx, cl.Cz) == liveKey),
+                "paused step: the live column is never imported");
+            c.Eq(0, engineLoads.Count, "paused step: zero engine loads while paused");
+            c.True(queuedThroughout, "paused step: no live capture is scheduled while paused");
+
+            // A single staged claim flushes automatically via PaceCheckpoints after CheckpointPaceMs
+            // without any manual RequestPersistenceCheckpoint() call.
+            session.Import.Admit(3, 4, null);
+            directNow += LodDirectImport.CheckpointPaceMs;
+            timeout.Restart();
+            while (timeout.ElapsedMilliseconds < 10_000
+                && !session.Committed.Any(cl => cl.Cx == 3 && cl.Cz == 4))
+            {
+                session.Import.Tick();
+                while (session.Worker.TryTakeTicketForChecks(out LodDirectImportTicket ticket))
+                    session.Worker.PublishForChecks(session.Worker.Process(ticket));
+                pipeline.Tick(scheduleLiveCaptures: false);
+                pipeline.StorageThread?.CommitPendingSaves();
+                Thread.Sleep(2);
+            }
+            c.True(session.Committed.Any(cl => cl.Cx == 3 && cl.Cz == 4),
+                "paused step: baseline single claim flushed at exact directNow");
+
+            // Now lastCheckpointMs == directNow. Admit one more dormant column and stage it.
+            session.Import.Admit(3, 3, null);
+            timeout.Restart();
+            while (timeout.ElapsedMilliseconds < 10_000 && pipeline.StagedClaimCount == 0)
+            {
+                session.Import.Tick();
+                while (session.Worker.TryTakeTicketForChecks(out LodDirectImportTicket ticket))
+                    session.Worker.PublishForChecks(session.Worker.Process(ticket));
+                pipeline.Tick(scheduleLiveCaptures: false);
+                Thread.Sleep(2);
+            }
+            c.Eq(1, pipeline.StagedClaimCount, "paused step: single claim is staged");
+
+            directNow += LodDirectImport.CheckpointPaceMs - 1;
+            session.Import.Tick();
+            pipeline.Tick(scheduleLiveCaptures: false);
+            pipeline.StorageThread?.CommitPendingSaves();
+            Thread.Sleep(20);
+            pipeline.Tick(scheduleLiveCaptures: false);
+            c.Eq(1, pipeline.StagedClaimCount, "paused step: single claim waits before CheckpointPaceMs");
+
+            directNow += 1;
+            timeout.Restart();
+            while (timeout.ElapsedMilliseconds < 10_000
+                && !session.Committed.Any(cl => cl.Cx == 3 && cl.Cz == 3))
+            {
+                session.Import.Tick();
+                pipeline.Tick(scheduleLiveCaptures: false);
+                pipeline.StorageThread?.CommitPendingSaves();
+                Thread.Sleep(2);
+            }
+            c.True(session.Committed.Any(cl => cl.Cx == 3 && cl.Cz == 3) && pipeline.StagedClaimCount == 0,
+                "paused step: single staged claim flushes automatically via PaceCheckpoints at CheckpointPaceMs");
+            while (session.Import.TryTakeOutcome(out _)) { }
+
+            Dictionary<long, ulong> claims = pipeline.LoadColumnFingerprints();
+            c.True(dormant.All(claims.ContainsKey), "paused step: every committed claim is in the cache file's claims");
+            Persist(pipeline);
+            LodSection quadrants = pipeline.World.Sections[evictedGroup];
+            c.True(quadrants.Captured[LodSection.ColumnIndex(0, 0)] && quadrants.Captured[LodSection.ColumnIndex(63, 63)],
+                "paused step: the reloaded section holds the imported group");
+
+            // The import rate is measured on the monotonic clock in paused and unpaused steps alike.
+            while (mono < firstMono + 40_000)
+            {
+                mono += 5_000;
+                sweep.StepPausedDirectImport();
+            }
+            double paused = sweep.ImportColumnsPerSecond;
+            c.True(paused > 0, "paused step: the import rate advances while the game clock stands still (" + paused + ")");
+            mono += 5_000;
+            MethodInfo stepLoad = typeof(LodSavegameSweep).GetMethod("StepLoad", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            stepLoad.Invoke(sweep, new object[] { gameNow });
+            double expected = dormant.Count * 1000.0 / (mono - firstMono);
+            c.Near(expected, sweep.ImportColumnsPerSecond, 1e-9,
+                "paused step: an unpaused sample lands on the same clock (" + sweep.ImportColumnsPerSecond + " vs " + expected + ")");
+            gameNow += 1_000;
+            stepLoad.Invoke(sweep, new object[] { gameNow });
+            c.True(engineLoads.SequenceEqual(new[] { liveKey }),
+                "paused step: unpaused, the parked live column goes to the game's loader");
+
+            pipeline.Tick();
+            c.False(pipeline.IsColumnQueued(50, 50), "paused step: an unpaused tick schedules the queued live capture");
+
+            session.Close();
+            closed = true;
+            Dictionary<long, ulong> durable = Session.Claims(cache);
+            c.True(dormant.All(durable.ContainsKey) && !durable.ContainsKey(liveKey),
+                "paused step: the claims are durable in SQLite, the live column's is not");
+        }
+        finally
+        {
+            if (!closed) session.Close();
+        }
+    }
+
+    static void PausedWorldGenLeaseDeferredUntilResume(Check c, string dir)
+    {
+        Directory.CreateDirectory(dir);
+        LodPipeline pipeline = OpenPipeline(TestApi.Create(dir));
+        var reader = new LodSavegameImportReader(new CaptureLogger(), Path.Combine(dir, "unused.vcdbs"));
+        var worker = new LodDirectImportWorker(reader, Tables(8), pipeline.LiveOwnership, shadow: false, startThread: false);
+        var host = new LodPipelineDirectImportHost(pipeline, (_, _) => false, (_, _) => false);
+        using var import = new LodDirectImport(EnumDirectImportMode.Enabled, host, worker, pipeline.LiveOwnership,
+            new CaptureLogger(), 8, 256, 128L << 20);
+        try
+        {
+            ICoreServerAPI api = TestApi.CreateServer((method, _) => method.Name switch
+            {
+                "get_ElapsedMilliseconds" => 10_000L,
+                "get_AllOnlinePlayers" => Array.Empty<IPlayer>(),
+                "get_DefaultSpawnPosition" => new EntityPos(),
+                _ => null,
+            });
+            var sweep = new LodSavegameSweep(api, new CaptureLogger(), 16, 0, null, (_, _) => { }, () => 0)
+            {
+                DirectImport = import,
+            };
+            var system = new LodServerCaptureSystem();
+            var observed = new List<(int Cx, int Cz)>();
+            system.ObserveWorldGenCapturedForChecks = (cx, cz) => observed.Add((cx, cz));
+
+            BindingFlags priv = BindingFlags.NonPublic | BindingFlags.Instance;
+            typeof(LodServerCaptureSystem).GetField("sapi", priv)!.SetValue(system, api);
+            typeof(LodServerCaptureSystem).GetField("pipeline", priv)!.SetValue(system, pipeline);
+            typeof(LodServerCaptureSystem).GetField("sweep", priv)!.SetValue(system, sweep);
+            typeof(LodServerCaptureSystem).GetField("directImport", priv)!.SetValue(system, import);
+            typeof(LodServerCaptureSystem).GetField("nextActiveWorkStatusLogMs", priv)!.SetValue(system, long.MaxValue);
+            c.False((bool)typeof(LodServerCaptureSystem).GetField("allocationTelemetryEnabled", priv)!.GetValue(system)!,
+                "paused worldgen lease: allocation telemetry is off");
+
+            MethodInfo onCaptured = typeof(LodServerCaptureSystem).GetMethod("OnPipelineColumnCaptured", priv)!;
+            pipeline.ColumnCaptured = (cx, cz) => onCaptured.Invoke(system, new object[] { cx, cz });
+
+            ConcurrentQueue<CaptureResult> liveResults = (ConcurrentQueue<CaptureResult>)typeof(LodWorker)
+                .GetField("captureResults", priv)!.GetValue(pipeline.Worker)!;
+            CaptureResult live = Capture(12, 14, Grass, 35, EnumCaptureSource.Live, observed: true);
+            live.Epoch = pipeline.WorldEpoch;
+            liveResults.Enqueue(live);
+
+            // Paused tick applies the queued live capture so direct import can publish,
+            // but defers worldGen.ObserveCaptured so no engine lease is released while suspended.
+            typeof(LodServerCaptureSystem).GetMethod("TickPausedDirectImport", priv)!.Invoke(system, null);
+            c.True(pipeline.World.Sections.ContainsKey(LodWorldGenSections.KeyForChunk(12, 14)),
+                "paused worldgen lease: queued live capture still applies during pause");
+            c.Eq(0, observed.Count, "paused worldgen lease: lease release is deferred while paused");
+
+            // First resumed TickPipeline (with telemetry off) replays the deferred capture immediately.
+            typeof(LodServerCaptureSystem).GetMethod("TickPipeline", priv)!.Invoke(system, null);
+            c.True(observed.SequenceEqual(new[] { (12, 14) }),
+                "paused worldgen lease: first resumed tick releases the deferred lease with telemetry off");
+
+            // Unpaused captures still forward immediately on the same tick.
+            observed.Clear();
+            CaptureResult live2 = Capture(16, 18, Rock, 42, EnumCaptureSource.Live, observed: true);
+            live2.Epoch = pipeline.WorldEpoch;
+            liveResults.Enqueue(live2);
+            typeof(LodServerCaptureSystem).GetMethod("TickPipeline", priv)!.Invoke(system, null);
+            c.True(observed.SequenceEqual(new[] { (16, 18) }),
+                "paused worldgen lease: unpaused captures still release immediately");
+        }
+        finally
+        {
+            pipeline.Close();
+            pipeline.Dispose();
+        }
+    }
+
+    static void UnfinishedPassFallbackTelemetry(Check c)
+    {
+        using var rig = new Rig(allowFrontier: true);
+        c.True(rig.Import.Status.Contains("0 to the game's loader, 0 vetoed live", StringComparison.Ordinal),
+            "unfinished pass: the status reads as before with none");
+        var server = TestApi.CreateServer((method, _) => method.Name == "get_ElapsedMilliseconds" ? 10_000L : null);
+        var sweep = new LodSavegameSweep(server, new CaptureLogger(), 16, 0, null, (_, _) => { }, () => 0)
+        {
+            DirectImport = rig.Import,
+        };
+        Admit(c, rig, 10, 10);
+        rig.Import.Admit(20, 20, null, isFrontier: true);
+        rig.Import.Tick();
+        foreach (LodDirectImportTicket ticket in rig.TakeTickets()) rig.Complete(ticket, EnumDirectImportRead.UnfinishedPass);
+        rig.Import.Tick();
+        c.Eq(1L, rig.Import.UnfinishedPassFallbacks, "unfinished pass: the interior column counts");
+        c.Eq(1L, rig.Import.FrontierUnfinishedPass, "unfinished pass: the frontier one counts as frontier only");
+        c.Eq(1L, rig.Import.Fallbacks, "unfinished pass: only the interior column goes to the game's loader");
+        c.True(rig.Import.Status.Contains("1 to the game's loader (1 unfinished pass), ", StringComparison.Ordinal),
+            "unfinished pass: the status names the unfinished passes | " + rig.Import.Status);
+        SweepCall(sweep, "DrainDirectOutcomes");
+        c.True(SweepField<Queue<long>>(sweep, "fallbackQueue").SequenceEqual(new[] { LodColumnMap.Key(10, 10) }),
+            "unfinished pass: the frontier column never enters the fallback queue");
+    }
+
+    static void CompleteCoverageRule(Check c)
+    {
+        MethodInfo rule = typeof(LodDirectImportWorker).GetMethod("HasCompleteCoverage", BindingFlags.NonPublic | BindingFlags.Static)!;
+        CaptureResult capture = Capture(3, 5, Rock, 40, EnumCaptureSource.DirectSavegameImport);
+        try
+        {
+            int ox = LodWorldGenSections.ChunkColumnOffset(3), oz = LodWorldGenSections.ChunkColumnOffset(5);
+            c.True((bool)rule.Invoke(null, new object[] { capture })!, "coverage: all 1,024 columns present is complete");
+            for (int z = 0; z < LodWorldGenSections.ChunkBlocks; z++)
+            for (int x = 0; x < LodWorldGenSections.ChunkBlocks; x++)
+                if ((x + z) % 2 == 0) capture.RunsByColumn[LodSection.ColumnIndex(ox + x, oz + z)] = Array.Empty<ulong>();
+            c.True((bool)rule.Invoke(null, new object[] { capture })!, "coverage: empty (all-air) columns count as present");
+            int last = LodSection.ColumnIndex(ox + LodWorldGenSections.ChunkBlocks - 1, oz + LodWorldGenSections.ChunkBlocks - 1);
+            capture.RunsByColumn[last] = null;
+            c.False((bool)rule.Invoke(null, new object[] { capture })!, "coverage: one missing column of 1,024 is incomplete");
+            capture.RunsByColumn[last] = Array.Empty<ulong>();
+            capture.RunsByColumn[LodSection.ColumnIndex(ox, oz)] = null;
+            c.False((bool)rule.Invoke(null, new object[] { capture })!, "coverage: so is a missing first column");
+        }
+        finally
+        {
+            LodMeshArrays.ReturnColumnBatch(capture.RunsByColumn);
         }
     }
 

@@ -74,6 +74,7 @@ public static class Program
         ("pure", "hzb projection", HzbProjectionChecks.Run),
         ("pure", "hzb field harness", HzbFieldChecks.Run),
         ("pure", "tick allowances", AllowanceChecks.Run),
+        ("fixture", "rain height zero columns", RainHeightZeroChecks.Run),
         ("pure", "drain budgets", DrainBudgetChecks.Run),
         ("pure", "texture slot backfill", TextureSlotBackfillChecks.Run),
         ("fixture", "persistence acknowledgements", PersistenceChecks.Run),

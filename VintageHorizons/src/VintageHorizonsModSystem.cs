@@ -805,6 +805,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 Environment.GetEnvironmentVariable("VINTAGEHORIZONS_DEPTH_PYRAMID") != "0",
         };
         renderer.ContinueLoadingWhilePaused = config.LoadWhilePaused;
+        LodSingleplayerPauseBridge.SetLoadWhilePaused(config.LoadWhilePaused);
         renderer.PausedLoadingPump = PumpPausedLoading;
         renderer.FruitSeason = CreateFruitSeason(renderer, pipeline);
         CreateSilhouettes();
@@ -882,6 +883,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         capi.Event.ChunkDirty += OnChunkDirty;
         capi.Event.LevelFinalize += OnLevelFinalize;
         capi.Event.LeaveWorld += OnLeaveWorld;
+        capi.Event.PauseResume += OnClientPauseResume;
 
         tickListenerId = capi.Event.RegisterGameTickListener(
             LodHitchActivity.Measured("client tick", OnGameTick), 50);
@@ -1102,7 +1104,8 @@ public partial class VintageHorizonsModSystem : ModSystem
     /// the server's newest report and this player's own Cache distance; nothing shows on a server
     /// without the mod or once the import is done.
     /// </summary>
-    void UpdateImportProgress()
+    /// <param name="allowPopup">False from the pause pump: the corner line updates, the one-time notice waits for play.</param>
+    void UpdateImportProgress(bool allowPopup = true)
     {
         int cacheBlocks = renderer?.FarViewDistanceCap ?? config.FarViewDistanceCap;
         long now = Environment.TickCount64;
@@ -1125,7 +1128,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         }
 
         // Not over the login notices: wait until no other window of this mod is open.
-        if (config.HideImportNotice || !importPresenter.PopupDue || AnyLoginDialogOpen()) return;
+        if (!allowPopup || config.HideImportNotice || !importPresenter.PopupDue || AnyLoginDialogOpen()) return;
         importPresenter.PopupShown();
         var notice = new LodImportNotice(capi, LodImportNotice.Text(
             importPresenter.PendingNearby, cacheBlocks,
@@ -1196,6 +1199,16 @@ public partial class VintageHorizonsModSystem : ModSystem
     /// </summary>
     void PumpPausedLoading()
     {
+        // Singleplayer: the server's paused import hands its progress over in-process, because
+        // network messages do not move while paused. Delivered exactly as a status packet is.
+        // Game tick listeners are stopped too, so the progress line is refreshed from here.
+        if (LodSingleplayerPauseBridge.TryTakePausedImportStatus(out AssistImportStatus? pausedStatus)
+            && pausedStatus != null && assist != null)
+        {
+            assist.OnImportStatus(pausedStatus);
+            UpdateImportProgress(allowPopup: false);
+        }
+
         long now = Environment.TickCount64;
         if (!PausedLodLoadingPolicy.IsDue(now, lastLodWorkMs)) return;
         lastLodWorkMs = now;
@@ -4623,8 +4636,13 @@ public partial class VintageHorizonsModSystem : ModSystem
             MiB(renderer.ReadinessCost.AllocatedBytes), KiB(renderer.ReadinessCost.MaxAllocatedBytes));
     }
 
+    /// <summary>Tells the integrated server's paused import when the player opens or closes the pause menu.</summary>
+    void OnClientPauseResume(bool paused) =>
+        LodSingleplayerPauseBridge.SetClientPaused(paused, Environment.TickCount64);
+
     void OnLeaveWorld()
     {
+        LodSingleplayerPauseBridge.SetClientPaused(false, 0);
         hitches?.Flush("leaving the world");
         frameCapture?.Close("leaving the world");
         settingsIntegration?.CancelActivePage();
@@ -7735,6 +7753,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         config.AutoLodThresholds = autoThresholds;
         config.FarViewDistanceCap = farViewDistanceCap;
         config.LoadWhilePaused = loadWhilePaused;
+        LodSingleplayerPauseBridge.SetLoadWhilePaused(loadWhilePaused);
         WriteSilhouetteSettings(silhouetteSettings);
         // First, with or without a renderer: SaveConfig reads the plant switches back from here, so
         // a choice that only reached the renderer drew at once and was then saved over.
@@ -8269,6 +8288,7 @@ public partial class VintageHorizonsModSystem : ModSystem
             capi.Event.LevelFinalize -= RegisterAutoCommand;
             capi.Event.LevelFinalize -= ShowLoginDialogs;
             capi.Event.LeaveWorld -= OnLeaveWorld;
+            capi.Event.PauseResume -= OnClientPauseResume;
 
             // Nothing to unregister if the renderer never started: no listener was registered.
             if (renderer != null) capi.Event.UnregisterGameTickListener(tickListenerId);
@@ -8281,6 +8301,8 @@ public partial class VintageHorizonsModSystem : ModSystem
             localOffers?.Dispose();
             localOffers = null;
         });
+        // Not paused any more, and no paused progress left for a later session to pick up.
+        LodSingleplayerPauseBridge.Reset();
 
         // Editors restore any unsaved live AA preview while the renderer still exists.
         Quietly(() => settingsIntegration?.Dispose());

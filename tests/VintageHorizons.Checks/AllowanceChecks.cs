@@ -101,6 +101,7 @@ public static class AllowanceChecks
         c.Eq(1, floor.Available(600_000, floorRate),
             "ten minutes of holding cannot release a catch-up burst at the floor");
 
+        BurstWindow(c);
         CaptureLedger(c);
         SweepDecision(c);
         SweepOrder(c);
@@ -120,6 +121,49 @@ public static class AllowanceChecks
         SweepDrainAndStop(c);
         StaleDurableRowDoesNotSatisfyRecapture(c);
         OffThreadClassification(c);
+    }
+
+    /// <summary>A 150 ms burst window lets 32/s survive 66-100 ms server ticks.</summary>
+    static void BurstWindow(Check c)
+    {
+        c.Eq(5, LodTickAllowance.MaxPerTick(32, 150), "a 150 ms window at 32/s holds 5");
+        c.Eq(2, LodTickAllowance.MaxPerTick(32), "the one-argument cap is unchanged");
+
+        double Rate(Func<int, int> tick)
+        {
+            var a = new LodTickAllowance(150);
+            long now = 0, issued = 0;
+            int n = 0;
+            int first = a.Available(now, 32);
+            a.Spend(first);
+            for (; now < 60_000; n++)
+            {
+                now += tick(n);
+                int got = a.Available(now, 32);
+                issued += got;
+                a.Spend(got);
+            }
+            return issued * 1000.0 / now;
+        }
+        foreach ((string name, Func<int, int> tick) in new (string, Func<int, int>)[]
+        {
+            ("66 ms", _ => 66), ("82 ms", _ => 82), ("50-100 ms", n => 50 + (n * 37) % 51),
+        })
+        {
+            double rate = Rate(tick);
+            c.True(Math.Abs(rate - 32) <= 0.64, "32/s over " + name + " ticks sustains " + rate.ToString("F2") + "/s");
+        }
+        c.True(Rate(_ => 82) > 24.5 + 1, "the burst window beats the 24.5/s the one-tick cap clips to");
+
+        var stall = new LodTickAllowance(150);
+        stall.Spend(stall.Available(0, 32));
+        c.Eq(5, stall.Available(5_000, 32), "a 5 s stall grants one burst cap, not a catch-up");
+
+        var plain = new LodTickAllowance();
+        var explicit50 = new LodTickAllowance(50);
+        var tiny = new LodTickAllowance(1);
+        c.True(plain.Available(0, 32) == 2 && explicit50.Available(0, 32) == 2 && tiny.Available(0, 32) == 2,
+            "the default and anything under one tick keep the one-tick cap");
     }
 
     static string ReadSweepSource() => File.ReadAllText(Path.Combine(

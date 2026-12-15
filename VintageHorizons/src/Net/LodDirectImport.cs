@@ -170,7 +170,9 @@ internal sealed class LodDirectImport : IDisposable
     readonly long residentBudgetBytes;
     readonly long budgetBytes;
     readonly int maxInFlight;
-    readonly LodTickAllowance allowance = new();
+    /// <summary>Burst window: 32/s then holds 5 columns, so 66-100 ms ticks still average 32/s.</summary>
+    internal const int DirectImportBurstMilliseconds = 150;
+    readonly LodTickAllowance allowance = new(DirectImportBurstMilliseconds);
     readonly Dictionary<long, Entry> entries = new();
     readonly LinkedList<long> waitingGroups = new();
     readonly Dictionary<long, List<long>> waitingByGroup = new();
@@ -202,6 +204,9 @@ internal sealed class LodDirectImport : IDisposable
     public long Admitted, Dispatched, Published, Committed, Fallbacks, Shadowed, Vetoed, Deferred,
         Failed, Missing, Corrupt, TransientRetries, LiveAtAdmission, GroupsPublished, StoredBytes;
     public long FrontierAdmitted, FrontierCommitted, FrontierShadowed, FrontierUnfinishedPass, FrontierDeferred;
+
+    /// <summary>Interior columns sent to the game's loader because their savegame copy had an unfinished generation pass.</summary>
+    public long UnfinishedPassFallbacks;
     public double ReadMs, DecodeMs, CaptureMs;
 
     public LodDirectImport(EnumDirectImportMode mode, ILodDirectImportHost host, LodDirectImportWorker worker,
@@ -376,6 +381,7 @@ internal sealed class LodDirectImport : IDisposable
                     break;
                 case EnumDirectImportRead.UnfinishedPass:
                     if (entry.Ticket.IsFrontier) FrontierUnfinishedPass++;
+                    else UnfinishedPassFallbacks++;
                     End(key, EnumDirectImportOutcome.Fallback);
                     break;
                 case EnumDirectImportRead.Fallback:
@@ -790,7 +796,9 @@ internal sealed class LodDirectImport : IDisposable
             if (Disabled) line.Append(" (reader off)");
             line.Append(": ").Append(Admitted).Append(" admitted, ").Append(Published).Append(" published, ")
                 .Append(Committed).Append(" committed, ").Append(Shadowed).Append(" shadowed, ")
-                .Append(Fallbacks).Append(" to the game's loader, ").Append(Vetoed).Append(" vetoed live, ")
+                .Append(Fallbacks).Append(" to the game's loader");
+            if (UnfinishedPassFallbacks > 0) line.Append(" (").Append(UnfinishedPassFallbacks).Append(" unfinished pass)");
+            line.Append(", ").Append(Vetoed).Append(" vetoed live, ")
                 .Append(Deferred).Append(" deferred, ").Append(Failed).Append(" failed (").Append(Missing).Append(" missing, ")
                 .Append(Corrupt).Append(" corrupt reads, ").Append(TransientRetries).Append(" busy retries); ")
                 .Append(entries.Count).Append(" outstanding, ").Append(worker.InFlight).Append(" reading, ")

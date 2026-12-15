@@ -11,9 +11,17 @@ internal sealed class LodTickAllowance
 {
     public const int TickMilliseconds = 50;
 
+    readonly int maxBurstMilliseconds;
     double credit;
     long lastMilliseconds;
     bool started;
+
+    /// <summary>
+    /// <paramref name="maxBurstMilliseconds"/> (at least one tick) is the longest span of work a
+    /// single grant may cover; the default keeps the one-tick cap.
+    /// </summary>
+    public LodTickAllowance(int maxBurstMilliseconds = TickMilliseconds) =>
+        this.maxBurstMilliseconds = Math.Max(TickMilliseconds, maxBurstMilliseconds);
 
     /// <summary>
     /// Accrue through <paramref name="nowMilliseconds"/> and return the whole credit that
@@ -23,7 +31,7 @@ internal sealed class LodTickAllowance
     public int Available(long nowMilliseconds, int perSecond)
     {
         perSecond = Math.Max(1, perSecond);
-        int cap = MaxPerTick(perSecond);
+        int cap = MaxPerTick(perSecond, maxBurstMilliseconds);
 
         if (!started)
         {
@@ -67,8 +75,10 @@ internal sealed class LodTickAllowance
         credit -= count;
     }
 
-    internal static int MaxPerTick(int perSecond) =>
-        Math.Max(1, (Math.Max(1, perSecond) * TickMilliseconds + 999) / 1000);
+    internal static int MaxPerTick(int perSecond) => MaxPerTick(perSecond, TickMilliseconds);
+
+    internal static int MaxPerTick(int perSecond, int burstMilliseconds) =>
+        Math.Max(1, (int)(((long)Math.Max(1, perSecond) * Math.Max(TickMilliseconds, burstMilliseconds) + 999) / 1000));
 }
 
 /// <summary>Small owning-thread deadline checked between independently resumable items.</summary>

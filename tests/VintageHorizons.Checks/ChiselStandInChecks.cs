@@ -286,6 +286,7 @@ public static class ChiselStandInChecks
             nameof(IWorldChunk.UnpackAndReadBlock) => Read((int)args![0]!, (int)args![1]!),
             nameof(IWorldChunk.Unpack_AndReadLight) => NoLight(args!),
             "get_" + nameof(IWorldChunk.Disposed) => false,
+            "get_" + nameof(IWorldChunk.Empty) => false,
             "get_" + nameof(IWorldChunk.BlockEntities) => entities,
             _ => throw new NotSupportedException("capture reached for IWorldChunk." + targetMethod?.Name),
         };
