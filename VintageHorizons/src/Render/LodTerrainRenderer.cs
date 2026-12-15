@@ -207,6 +207,15 @@ public partial class LodTerrainRenderer : IRenderer
     public int MeshSnapshotItems { get; private set; }
     public int MeshUploadItems { get; private set; }
     public int StaleMeshResultsRejected { get; private set; }
+    // Loading telemetry (measurement only; reset with the other interval stats).
+    internal LodDrainStopStats ScheduleStops, UploadStops;
+    /// <summary>Join clocks and 32-block-cell coverage; the sampler runs about 4 times a second.</summary>
+    internal readonly LodLoadingTelemetry LoadingTelemetry = new();
+    public long FirstMeshPublications { get; private set; }
+    public long ReplacementMeshPublications { get; private set; }
+    public long FailedMeshResults { get; private set; }
+    public long EpochRejectedMeshResults { get; private set; }
+    public long TextureModeRejectedMeshResults { get; private set; }
     public long OpaqueDrawCalls { get; private set; }
     public long WaterDrawCalls { get; private set; }
     public long OpaqueDrawVertices { get; private set; }
@@ -1663,6 +1672,13 @@ public partial class LodTerrainRenderer : IRenderer
         MeshSnapshotItems = 0;
         MeshUploadItems = 0;
         StaleMeshResultsRejected = 0;
+        ScheduleStops = default;
+        UploadStops = default;
+        FirstMeshPublications = 0;
+        ReplacementMeshPublications = 0;
+        FailedMeshResults = 0;
+        EpochRejectedMeshResults = 0;
+        TextureModeRejectedMeshResults = 0;
         OpaqueDrawCalls = 0;
         WaterDrawCalls = 0;
         OpaqueDrawVertices = 0;
@@ -3305,6 +3321,74 @@ public partial class LodTerrainRenderer : IRenderer
     }
 
     /// <summary>
+    /// The starting footprint for the loading telemetry: every section the local data set knows,
+    /// around the first usable camera, out to the cache range.
+    /// </summary>
+    void FreezeLoadingFootprint(long nowTick)
+    {
+        int rangeBlocks = FarViewDistanceCap > 0 ? FarViewDistanceCap : LodLoadingTelemetry.DefaultRangeBlocks;
+        // Exact available section rows only (never HasDataSet, which includes synthetic ancestors).
+        LoadingTelemetry.Freeze(nowTick, camPos.X, camPos.Z, rangeBlocks, world.AvailableDataSet,
+            (int)ApprovedViewDistance());
+    }
+
+    /// <summary>One coverage sample: what would draw this instant, with no frustum, as 32-block cells.</summary>
+    void SampleLoadingCoverage(long nowTick)
+    {
+        long started = LoadingTelemetry.BeginSample();
+        System.Func<int, int, bool>? isVanillaOwned = null;
+        if (readinessMaskActive && readinessMask != null && readiness != null
+            && readiness.ActiveWidth > 0 && readiness.ActiveDepth > 0)
+        {
+            int minX = readiness.ActiveMinChunkX;
+            int minZ = readiness.ActiveMinChunkZ;
+            // Use world-space ActiveWidth / ActiveDepth (never readinessMask.Height, which is
+            // the packed vertical-slice texture height and would wrap modulo capacity).
+            int maxX = minX + readiness.ActiveWidth;
+            int maxZ = minZ + readiness.ActiveDepth;
+            VanillaReadinessMask mask = readinessMask;
+            isVanillaOwned = (cx, cz) =>
+                cx >= minX && cx < maxX && cz >= minZ && cz < maxZ && mask.ColumnHasReady(cx, cz);
+        }
+
+        foreach (long top in world.TopLevelKeys)
+        {
+            LodLoadingTelemetry.CollectCoverageTree(
+                top, camPos.X, camPos.Z, StandInFix, clusterDrawingThisFrame,
+                opaqueSections.Contains, waterMeshes.ContainsKey, world.HasDataSet.Contains,
+                CoverageUncoveredChildren, LoadingTelemetry, isVanillaOwned);
+        }
+
+        // Eligible work still to do: dirty sections, builds/loads in flight, or unresolved radial demand.
+        bool pending = world.RenderDirty.Count > 0
+            || meshJobInFlight.Count > 0
+            || world.LoadsInFlight.Count > 0
+            || foundationDemand.RequiredCount > foundationDemand.ReadyCount
+            || radialDemand.RequiredCount > radialDemand.ReadyCount;
+        LoadingTelemetry.EndSample(nowTick, pending, started);
+    }
+
+    /// <summary><see cref="UncoveredVisibleChildren"/> without the frustum or the wait counters.</summary>
+    int CoverageUncoveredChildren(long key)
+    {
+        int uncovered = 0;
+        for (int qz = 0; qz < 2; qz++)
+        {
+            for (int qx = 0; qx < 2; qx++)
+            {
+                long ck = LodWorld.ChildKey(key, qx, qz);
+                if (!world.HasDataSet.Contains(ck)) continue;
+                if (world.Sections.TryGetValue(ck, out LodSection? child) && child.CapturedColumns == 0) continue;
+                bool childOpaqueAwaitingBackfill = opaqueSections.Contains(key)
+                    && opaqueWithheld.Contains(ck);
+                if (!HasAnyMesh(ck) || childOpaqueAwaitingBackfill)
+                    uncovered |= LodStandInPolicy.QuarterBit(qx, qz);
+            }
+        }
+        return uncovered;
+    }
+
+    /// <summary>
     /// Walks the children that exist, except those in <paramref name="skipQuarters"/>, and says
     /// whether any of them drew.
     /// </summary>
@@ -3900,7 +3984,12 @@ public partial class LodTerrainRenderer : IRenderer
     void ScheduleMeshJobs()
     {
         if (!renderPathConfigured) return;
-        if (world.RenderDirty.Count == 0 || worker.PendingMeshes >= maxWorkerMeshBacklog) return;
+        if (world.RenderDirty.Count == 0) return;
+        if (worker.PendingMeshes >= maxWorkerMeshBacklog)
+        {
+            ScheduleStops.Backlog++;
+            return;
+        }
 
         bool includeTextureSlots = textureSlotsReady;
 
@@ -4120,6 +4209,10 @@ public partial class LodTerrainRenderer : IRenderer
             });
         }
 
+        // Why this frame's scheduling stopped (telemetry only).
+        if (snapshotBudget.LastRefusal != LodDrainRefusal.None) ScheduleStops.Record(snapshotBudget.LastRefusal);
+        else if (meshBudget == 0 || loadBudget == 0 || examinations < 0) ScheduleStops.Count++;
+        else if (snapshotBudget.Items > 0) ScheduleStops.Drained++;
 
         MeshSnapshotItems += snapshotBudget.Items;
         MeshSnapshotBytes = SectionSnapshot.SaturatingAdd(
@@ -4281,14 +4374,21 @@ public partial class LodTerrainRenderer : IRenderer
         int itemBudget = MeshUploadsPerFrame;
         var uploadBudget = new LodDrainBudget(
             MeshUploadMaxBytesPerFrame, MeshUploadMaxMillisecondsPerFrame);
-        while (itemBudget-- > 0
-            && worker.MeshResults.TryPeek(out MeshResult? waiting)
-            && uploadBudget.TryStart(EstimateUploadBytesWithMirror(waiting))
-            && worker.MeshResults.TryDequeue(out MeshResult? result))
+        bool stoppedByCount = false;
+        while (worker.MeshResults.TryPeek(out MeshResult? waiting))
         {
+            if (itemBudget <= 0)
+            {
+                stoppedByCount = true;
+                break;
+            }
+            if (!uploadBudget.TryStart(EstimateUploadBytesWithMirror(waiting))) break;
+            if (!worker.MeshResults.TryDequeue(out MeshResult? result)) break;
+            itemBudget--;
             long currentEpoch = currentWorldEpoch();
             if (result.WorldEpoch != currentEpoch)
             {
+                EpochRejectedMeshResults++;
                 result.ReturnPooledArrays();
                 continue;
             }
@@ -4305,6 +4405,7 @@ public partial class LodTerrainRenderer : IRenderer
             // released. Nothing to publish: the live mesh, water and mirrors stay as they are.
             if (result.Failed)
             {
+                FailedMeshResults++;
                 MeshBuildFailureOutcome outcome = HandleMeshBuildFailure(
                     result.Key, result.RenderRevision, world.RenderDirty, meshBuildFailureRetries);
                 if (outcome == MeshBuildFailureOutcome.HaltedNow)
@@ -4341,6 +4442,7 @@ public partial class LodTerrainRenderer : IRenderer
             // snapshot it again under the current identity.
             if (result.TextureModeRevision != textureModeRevision)
             {
+                TextureModeRejectedMeshResults++;
                 world.RenderDirty.Add(result.Key);
                 result.ReturnPooledArrays();
                 continue;
@@ -4411,6 +4513,8 @@ public partial class LodTerrainRenderer : IRenderer
             {
                 bool published;
                 long opaqueUploadBytes;
+                // Captured before the publish replaces anything: first sighting or replacement.
+                bool hadLiveMesh = HasAnyMesh(result.Key);
                 deferWaterDisposal = true;
                 try
                 {
@@ -4465,6 +4569,12 @@ public partial class LodTerrainRenderer : IRenderer
                 {
                     MeshUploadBytes = SectionSnapshot.SaturatingAdd(
                         MeshUploadBytes, opaqueUploadBytes);
+                }
+
+                if (published && HasAnyMesh(result.Key))
+                {
+                    if (hadLiveMesh) ReplacementMeshPublications++;
+                    else FirstMeshPublications++;
                 }
 
                 if (!published)
@@ -4567,6 +4677,22 @@ public partial class LodTerrainRenderer : IRenderer
                 // which is what lets the mesh threads rent these (0.4.131).
                 result.ReturnPooledArrays();
             }
+        }
+
+        // Why this frame's upload drain stopped (telemetry only).
+        // Uses the exact loop exit reason so a concurrent worker enqueue after drain cannot
+        // produce a false count stop.
+        if (uploadBudget.LastRefusal != LodDrainRefusal.None)
+        {
+            UploadStops.Record(uploadBudget.LastRefusal);
+        }
+        else if (stoppedByCount)
+        {
+            UploadStops.Count++;
+        }
+        else if (uploadBudget.Items > 0)
+        {
+            UploadStops.Drained++;
         }
 
         MeshUploadItems += uploadBudget.Items;
@@ -7808,6 +7934,8 @@ public partial class LodTerrainRenderer : IRenderer
         }
 
         camPos = capi.World.Player.Entity.CameraPos;
+        long loadingNow = Environment.TickCount64;
+        LoadingTelemetry.NoteFrame(loadingNow, capi.IsGamePaused);
         // Once a frame, before any cached terrain draws: where the game's last cloud map lies.
         cloudShadow = Render.FarCloudShadows.Read(capi, camPos);
         cloudShadowReadsCurrentMap = false;
@@ -7851,6 +7979,7 @@ public partial class LodTerrainRenderer : IRenderer
         ConfigureRenderPaths();
         // Before anything reads a threshold: radial demand, residency and traversal all do.
         UpdateAutoThresholds();
+        if (LoadingTelemetry.NeedsFreeze) FreezeLoadingFootprint(loadingNow);
         // Apply .dlgpu toggles and detect any shadow fault BEFORE preparing the 3D shadow
         // map so a detached or swapped mirror never keeps a stale depth image.
         ApplyGpuShadowRequest();
@@ -7998,6 +8127,10 @@ public partial class LodTerrainRenderer : IRenderer
         }
         finally { seasonalPart.Leave(); }
         SeasonalCost.Add(phaseStart);
+        // Before the no-mesh return, so a join that has built nothing yet is sampled too. One
+        // integer comparison on almost every frame; its own walk, because the draw walk below
+        // drops what the frustum rejects and coverage must not change when the player turns.
+        if (LoadingTelemetry.ShouldSample(loadingNow)) SampleLoadingCoverage(loadingNow);
         if (opaqueSections.Count == 0 && waterMeshes.Count == 0)
         {
             // Nothing to draw, so traversal is skipped. Radial demand and scheduling have
@@ -8042,6 +8175,7 @@ public partial class LodTerrainRenderer : IRenderer
         finally { walkPart.Leave(); }
         WalkCost.Add(phaseStart);
         LastDrawCount = drawList.Count;
+        if (drawList.Count > 0) LoadingTelemetry.NoteFirstDraw(loadingNow);
         LastTraversalCulledCount = traversalCulledThisFrame;
         LastSubtreeCulledCount = subtreeCulledThisFrame;
         SubtreeCulledNodes += subtreeCulledThisFrame;

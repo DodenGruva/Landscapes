@@ -20,6 +20,7 @@ public static class Program
         ("pure", "mip downsample", MipChecks.Run),
         ("pure", "residency", ResidencyChecks.Run),
         ("pure", "loading correctness", LoadingCorrectnessChecks.Run),
+        ("pure", "loading differential", LoadingDifferentialChecks.Run),
         ("pure", "change locality", ChangeLocalityChecks.Run),
         ("pure", "render dirty scheduling", RenderDirtySchedulerChecks.Run),
         ("pure", "radial cache demand", RadialDemandChecks.Run),
@@ -77,6 +78,7 @@ public static class Program
         ("pure", "tick allowances", AllowanceChecks.Run),
         ("fixture", "rain height zero columns", RainHeightZeroChecks.Run),
         ("pure", "drain budgets", DrainBudgetChecks.Run),
+        ("pure", "loading telemetry", LoadingTelemetryChecks.Run),
         ("pure", "texture slot backfill", TextureSlotBackfillChecks.Run),
         ("fixture", "persistence acknowledgements", PersistenceChecks.Run),
         ("pure", "far distance", FarDistanceChecks.Run),
@@ -213,6 +215,12 @@ public static class Program
         if (string.Equals(only, "siblingfield", StringComparison.OrdinalIgnoreCase))
         {
             return SiblingField.Run(args);
+        }
+
+        // Offline differential verifier and mesher/cave-cull benchmark over a real cache.
+        if (string.Equals(only, "meshfield", StringComparison.OrdinalIgnoreCase))
+        {
+            return MeshField.Run(args);
         }
 
         Console.WriteLine();

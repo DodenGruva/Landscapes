@@ -3853,8 +3853,16 @@ public partial class VintageHorizonsModSystem : ModSystem
     /// </summary>
     const double JoinStallSeconds = 10;
 
+    /// <summary>Writes the finished join-coverage report, once. A separate detail line: Fill-in and Stats are untouched.</summary>
+    void LogLoadingCoverage()
+    {
+        if (renderer.LoadingTelemetry.TryTakeReport(out string coverage))
+            Mod.Logger.Detail("{0}", coverage);
+    }
+
     void ReportFillIn()
     {
+        LogLoadingCoverage();
         while (nextMilestone < FillInMilestones.Length && renderer.MeshCount >= FillInMilestones[nextMilestone])
         {
             Mod.Logger.Detail(
@@ -3886,6 +3894,9 @@ public partial class VintageHorizonsModSystem : ModSystem
 
     void OnLevelFinalize()
     {
+        // The loading telemetry's join clock starts before anything else here, including the
+        // cache open. The older joinClock below stays as it was: Fill-in lines depend on it.
+        renderer.LoadingTelemetry.Begin(Environment.TickCount64);
         ResolvePlantTintFallback();
         // Read once here rather than per palette entry: the atlas exists by now, and a
         // reload would change the position object but not what magenta looks like.
@@ -3901,6 +3912,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         ResolveSnowSurfaceTexture();
         renderer.ApplyZFar();
         pipeline.Open("ModData/dodenslandscapes");
+        renderer.LoadingTelemetry.NoteCacheOpened(Environment.TickCount64);
         SetSilhouetteWorldStore();
 
         // AFTER Open, which is what creates the writer. Taking this at startup instead read a
@@ -4425,6 +4437,16 @@ public partial class VintageHorizonsModSystem : ModSystem
                 worker.OldestMeshResultAgeMs, renderer.StaleMeshResultsRejected);
 
             Mod.Logger.Detail(
+                "  drains: install({0}) | schedule({1}) | upload({2}) | pubs first={3} replace={4} | "
+                + "discards stale={5} failed={6} epoch={7} texmode={8} | loadQ peak={9:0.0} MiB",
+                pipeline.LoadInstallStops.Describe(), renderer.ScheduleStops.Describe(),
+                renderer.UploadStops.Describe(),
+                renderer.FirstMeshPublications, renderer.ReplacementMeshPublications,
+                renderer.StaleMeshResultsRejected, renderer.FailedMeshResults,
+                renderer.EpochRejectedMeshResults, renderer.TextureModeRejectedMeshResults,
+                (pipeline.StorageThread?.PeakLoadResultBytes ?? 0) / (1024.0 * 1024.0));
+
+            Mod.Logger.Detail(
                 "  render gpu calls p95/p99/max us: upload {0:0}/{1:0}/{2:0} | dispose {3:0}/{4:0}/{5:0}",
                 renderer.GlUploadCost.P95Us, renderer.GlUploadCost.P99Us, renderer.GlUploadCost.MaxUs,
                 renderer.MeshDisposeCost.P95Us, renderer.MeshDisposeCost.P99Us, renderer.MeshDisposeCost.MaxUs);
@@ -4644,6 +4666,10 @@ public partial class VintageHorizonsModSystem : ModSystem
     {
         LodSingleplayerPauseBridge.SetClientPaused(false, 0);
         hitches?.Flush("leaving the world");
+        // A join still being watched is reported from what was seen, then forgotten.
+        renderer.LoadingTelemetry.Flush(Environment.TickCount64, "left world");
+        LogLoadingCoverage();
+        renderer.LoadingTelemetry.Reset();
         frameCapture?.Close("leaving the world");
         settingsIntegration?.CancelActivePage();
         configDialog?.TryClose();

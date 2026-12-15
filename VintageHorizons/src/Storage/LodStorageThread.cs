@@ -75,6 +75,7 @@ public class LodStorageThread : IDisposable
     readonly ConcurrentQueue<long> loadRequests = new();
     readonly ConcurrentQueue<LodLoadResult> loadResults = new();
     long loadResultBytes;
+    long peakLoadResultBytes;
     Func<long, LodSection?>? loadFunc;
 
     // Foreign blobs already live in bounded transport/read queues. Keep separate caps
@@ -152,6 +153,8 @@ public class LodStorageThread : IDisposable
 
     public int PendingLoadResults => loadResults.Count;
     public long PendingLoadResultBytes => Math.Max(0, Interlocked.Read(ref loadResultBytes));
+    /// <summary>Highest estimated byte total ever waiting in the load-result queue.</summary>
+    public long PeakLoadResultBytes => Volatile.Read(ref peakLoadResultBytes);
     public long OldestLoadResultAgeMs => loadResults.TryPeek(out LodLoadResult oldest)
         ? Math.Max(0, Environment.TickCount64 - oldest.ReadyAtMilliseconds)
         : 0;
@@ -517,7 +520,14 @@ public class LodStorageThread : IDisposable
         // Always answer, even on failure/miss: the requester clears its in-flight
         // marker from this queue and would otherwise never retry the key.
         long estimatedBytes = section?.EstimatedContentBytes ?? 0;
-        Interlocked.Add(ref loadResultBytes, estimatedBytes);
+        long queuedBytes = Interlocked.Add(ref loadResultBytes, estimatedBytes);
+        long seenPeak = Volatile.Read(ref peakLoadResultBytes);
+        while (queuedBytes > seenPeak)
+        {
+            long previous = Interlocked.CompareExchange(ref peakLoadResultBytes, queuedBytes, seenPeak);
+            if (previous == seenPeak) break;
+            seenPeak = previous;
+        }
         loadResults.Enqueue(new LodLoadResult(
             key, section, estimatedBytes, Environment.TickCount64));
     }

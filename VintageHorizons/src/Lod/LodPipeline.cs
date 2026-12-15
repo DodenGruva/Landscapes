@@ -462,6 +462,7 @@ public class LodPipeline
         DirectImportApplyCost.Reset();
         LoadInstallItems = 0;
         LoadInstallBytes = 0;
+        LoadInstallStops = default;
         ForeignInstallItems = 0;
         ForeignInstallBytes = 0;
         CaptureApplyItems = 0;
@@ -1089,7 +1090,16 @@ public class LodPipeline
 
         LoadInstallItems += budget.Items;
         LoadInstallBytes += budget.Bytes;
+
+        // Why the drain stopped. Idle ticks (nothing admitted, nothing waiting) count nothing.
+        var stops = LoadInstallStops;
+        if (storageThread.TryPeekLoadResult(out _)) stops.Record(budget.LastRefusal);
+        else if (budget.Items > 0) stops.Drained++;
+        LoadInstallStops = stops;
     }
+
+    /// <summary>Why load installs stopped each tick (telemetry only).</summary>
+    internal LodDrainStopStats LoadInstallStops { get; private set; }
 
     /// <summary>
     /// Installs a background read and returns how many palette repairs it may credit.

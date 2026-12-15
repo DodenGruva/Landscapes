@@ -299,6 +299,7 @@ public static class LodCaveCull
 
         public SectionSnapshot Self { get; }
         public bool HasBoundaryCoverage => cells != null;
+        internal int WorldHeight => worldHeight;
 
         public Prepared(SectionSnapshot self)
         {
@@ -359,7 +360,8 @@ public static class LodCaveCull
         SectionSnapshot self, SectionSnapshot?[] neighbors, int level, int reach)
         => Prepare(self, neighbors, level, reach, preserveSurfaceSight: true, borrowRebuild: true);
 
-    static Prepared Prepare(
+    /// <summary>Checks seam: inspect <see cref="Prepared"/> with surface sight on or off.</summary>
+    internal static Prepared Prepare(
         SectionSnapshot self, SectionSnapshot?[] neighbors, int level, int reach,
         bool preserveSurfaceSight, bool borrowRebuild)
     {

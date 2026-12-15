@@ -316,6 +316,12 @@ public static class HitchRecorderChecks
         c.True(log.Contains("longest 0 ms in one frame, 0 frames held 10 ms or more; memory: collected heap"),
             "the collections line says the longest collection freeze and what memory the game holds");
         c.False(log.Contains("worst:"), "a steady run lists no worst frames");
+        c.True(log.Contains("0 frames 10 ms or more over the median; moved"),
+            "the summary line counts frames 10 ms or more over the median, right after the 50 ms count");
+        c.False(LodHitchRecorder.IsOverMedianOverrun(16.7 + 9.9, 16.7),
+            "a frame 9.9 ms over the median is not an overrun");
+        c.True(LodHitchRecorder.IsOverMedianOverrun(16.5 + 10.0, 16.5),
+            "a frame 10.0 ms over the median is an overrun");
     }
 
     /// <summary>A root profile as the engine leaves it: top-level marks under "all".</summary>

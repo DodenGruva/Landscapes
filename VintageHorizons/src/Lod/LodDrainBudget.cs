@@ -2,6 +2,39 @@ using System.Diagnostics;
 
 namespace VintageHorizons;
 
+/// <summary>Why a <see cref="LodDrainBudget"/> last refused an item.</summary>
+internal enum LodDrainRefusal
+{
+    None,
+    Time,
+    Bytes,
+}
+
+/// <summary>
+/// Counts why per-tick drains stopped: ran out of work, hit the time or byte budget,
+/// hit an item-count cap, or stood behind a full downstream backlog. Telemetry only.
+/// </summary>
+internal struct LodDrainStopStats
+{
+    public long Drained;
+    public long Time;
+    public long Bytes;
+    public long Count;
+    public long Backlog;
+
+    public void Record(LodDrainRefusal refusal)
+    {
+        switch (refusal)
+        {
+            case LodDrainRefusal.Time: Time++; break;
+            case LodDrainRefusal.Bytes: Bytes++; break;
+        }
+    }
+
+    public readonly string Describe() =>
+        $"drained {Drained}, time {Time}, bytes {Bytes}, count {Count}, backlog {Backlog}";
+}
+
 /// <summary>
 /// Bounds an owning-thread FIFO drain by elapsed time and estimated content bytes.
 /// The first item is always admitted: one section can exceed either limit by itself,
@@ -20,6 +53,8 @@ internal struct LodDrainBudget
 
     public int Items { get; private set; }
     public long Bytes { get; private set; }
+    /// <summary>Reason the most recent <see cref="TryStart"/> refused; None after a success.</summary>
+    public LodDrainRefusal LastRefusal { get; private set; }
     public readonly bool Expired => timestamp() >= deadline;
 
     // Struct construction with `new LodDrainBudget()` otherwise zero-initializes every
@@ -52,9 +87,22 @@ internal struct LodDrainBudget
     public bool TryStart(long estimatedBytes)
     {
         estimatedBytes = Math.Max(0, estimatedBytes);
-        if (Items > 0
-            && (Expired || WouldExceedByteLimit(estimatedBytes))) return false;
+        if (Items > 0)
+        {
+            // One timestamp read only: Expired is checked first and not repeated.
+            if (Expired)
+            {
+                LastRefusal = LodDrainRefusal.Time;
+                return false;
+            }
+            if (WouldExceedByteLimit(estimatedBytes))
+            {
+                LastRefusal = LodDrainRefusal.Bytes;
+                return false;
+            }
+        }
 
+        LastRefusal = LodDrainRefusal.None;
         Items++;
         Bytes = SaturatingAdd(Bytes, estimatedBytes);
         return true;

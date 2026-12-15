@@ -960,6 +960,12 @@ public sealed class LodHitchRecorder : IRenderer
     /// The report's lines, each written after "[Landscapes]". Reads only the closed
     /// window, so it may run on any thread.
     /// </summary>
+    /// <summary>A frame this far or more above the median counts as a smoothness overrun.</summary>
+    internal const double OverMedianMs = 10.0;
+
+    internal static bool IsOverMedianOverrun(double periodMs, double medianMs) =>
+        periodMs >= medianMs + OverMedianMs;
+
     List<string> ReportLines(Window w)
     {
         var lines = new List<string>();
@@ -976,13 +982,14 @@ public sealed class LodHitchRecorder : IRenderer
         double worstMs = 0;
         for (int i = 0; i < w.WorstCount; i++) worstMs = Math.Max(worstMs, w.Worst[i].PeriodMs);
 
-        int overDouble = 0, over50 = 0;
+        int overDouble = 0, over50 = 0, overMedianTenMs = 0;
         var candidates = new List<int>();
         for (int i = 0; i < w.RecordCount; i++)
         {
             ref FrameRecord record = ref w.Records[i];
             if (record.PeriodMs >= medianMs * 2) overDouble++;
             if (record.PeriodMs >= 50) over50++;
+            if (IsOverMedianOverrun(record.PeriodMs, medianMs)) overMedianTenMs++;
             if (record.PeriodMs >= lowThresholdMs) candidates.Add(i);
         }
 
@@ -1004,10 +1011,12 @@ public sealed class LodHitchRecorder : IRenderer
         lines.Add(string.Format(
             " hitches {0}{1}: {2} frames in {3:0}s, average {4:0} FPS, median frame "
             + "{5:0.0} ms; 1% low {6:0} FPS (slowest 1% averaged {7:0.0} ms), 0.1% low {8:0} FPS; "
-            + "worst {9:0.0} ms; {10} frames over twice the median, {11} over 50 ms; moved {12:0} blocks",
+            + "worst {9:0.0} ms; {10} frames over twice the median, {11} over 50 ms, "
+            + "{13} frames 10 ms or more over the median; moved {12:0} blocks",
             span, w.Reason == null ? "" : " (" + w.Reason + ")", w.Frames, seconds,
             1000.0 / averageMs, medianMs, lowMean > 0 ? 1000.0 / lowMean : 0, lowMean,
-            tenthMean > 0 ? 1000.0 / tenthMean : 0, worstMs, overDouble, over50, w.MovedBlocks));
+            tenthMean > 0 ? 1000.0 / tenthMean : 0, worstMs, overDouble, over50, w.MovedBlocks,
+            overMedianTenMs));
 
         if (slowest > 0)
         {
