@@ -735,6 +735,7 @@ public partial class VintageHorizonsModSystem : ModSystem
             textureSlotsEnabled: config.BlendPipeline || startupVisuals.PlantTexturesOn)
         {
             VariantLook = FruitTreeLook,
+            IsVariantLookCached = IsFruitTreeLookCached,
         };
         pipeline.TrackPhaseAllocations = allocationTelemetryEnabled;
 
@@ -807,6 +808,9 @@ public partial class VintageHorizonsModSystem : ModSystem
         renderer.ContinueLoadingWhilePaused = config.LoadWhilePaused;
         LodSingleplayerPauseBridge.SetLoadWhilePaused(config.LoadWhilePaused);
         renderer.PausedLoadingPump = PumpPausedLoading;
+        renderer.ReadyLoadInstallPump = (maxBytes, maxMs, maxItems) =>
+            pipeline.PumpReadyLoadInstalls(maxBytes, maxMs, maxItems);
+        renderer.FrameInstallSkipped = pipeline.MarkFrameInstallPumpSkipped;
         renderer.FruitSeason = CreateFruitSeason(renderer, pipeline);
         CreateSilhouettes();
         ApplySilhouetteSettings(ConfiguredSilhouetteSettings());
@@ -1720,6 +1724,25 @@ public partial class VintageHorizonsModSystem : ModSystem
             : default;
     }
 
+    bool IsFruitTreeLookCached(int blockId, string variant)
+    {
+        if (blockId <= 0 || blockId >= capi.World.Blocks.Count) return true;
+        Block? block = capi.World.Blocks[blockId];
+        if (block == null) return true;
+        if (LodBlockPolicy.IsFruitWood(block))
+        {
+            string key = fruitTreeColors ? LodFruitTrees.LookKey(variant) : "";
+            return fruitWoodLooks.ContainsKey((block.BlockId, key));
+        }
+        if (LodBlockPolicy.IsFruitFoliage(block))
+        {
+            if (LodFruitTwigs.IsTwigs(variant)) return fruitTwigLooks.ContainsKey(block.BlockId);
+            string key = fruitTreeColors ? variant : "";
+            return fruitLooks.ContainsKey((block.BlockId, key));
+        }
+        return true;
+    }
+
     /// <summary>
     /// The client half of palette registration: the untinted colour a block is drawn as
     /// at distance, plus which live tint applies. Stored untinted on purpose, so the
@@ -1940,22 +1963,34 @@ public partial class VintageHorizonsModSystem : ModSystem
     /// </summary>
     static readonly int StructureWoodColor = PackMean(new TextureMean(54f, 46f, 33f, 1f));
 
+    readonly Dictionary<int, int> tintSlotByBlockId = new();
+
     int TintSlotOf(Block block)
     {
         if (LodBlockPolicy.IsFruitFoliage(block)) return FruitFoliageLook(block, null).TintSlot;
         if (LodBlockPolicy.IsFruitWood(block)) return tints.UnmappedSlotFor(block);
         if (LodBlockPolicy.HasNoLookOfItsOwn(block)) return LodTintRegistry.SlotNone;
         block = AppearanceOf(block);
-        if (!TryTopSoilColor(block, out _, out _) && TryModelPartColor(block, out ModelPartColor parts))
+        if (block.BlockId > 0 && tintSlotByBlockId.TryGetValue(block.BlockId, out int cached)) return cached;
+
+        int resolved;
+        bool isTopSoil = TryTopSoilColor(block, out _, out LodUntintedShare share);
+        if (!isTopSoil && TryModelPartColor(block, out ModelPartColor parts))
         {
             // Each exact share is a slot of 64. Should the table fill before anything on these
             // maps registers, the answer is untinted; the block's old slot beats grey.
             int slot = tints.SlotFor(parts.TintFrom, parts.Share);
-            if (slot != LodTintRegistry.SlotNone) return slot;
+            resolved = slot != LodTintRegistry.SlotNone
+                ? slot
+                : tints.SlotFor(block, LodUntintedShare.None);
         }
-        return tints.SlotFor(block, TryTopSoilColor(block, out _, out LodUntintedShare share)
-            ? share
-            : LodUntintedShare.None);
+        else
+        {
+            resolved = tints.SlotFor(block, isTopSoil ? share : LodUntintedShare.None);
+        }
+
+        if (block.BlockId > 0) tintSlotByBlockId[block.BlockId] = resolved;
+        return resolved;
     }
 
     /// <summary>The Fruit Tree Colors switch as it stands; off, every variant reads as the block's look.</summary>
@@ -4448,6 +4483,18 @@ public partial class VintageHorizonsModSystem : ModSystem
                 (pipeline.StorageThread?.PeakLoadResultBytes ?? 0) / (1024.0 * 1024.0));
 
             Mod.Logger.Detail(
+                "  frame install: {0} (cold {1}) | {2} items/{3:0.00} MiB, p95/p99/max {4:0}/{5:0}/{6:0} us | "
+                + "fill pump p95/max {13:0}/{14:0} us | "
+                + "classify cache: {7} hits, {8} misses, {9} clears | "
+                + "stand-in: {10} quarter-frames ({11} parent-frames, peak {12})",
+                pipeline.FrameLoadInstallStops.Describe(), pipeline.FrameLoadInstallColdYields,
+                pipeline.FrameLoadInstallItems, pipeline.FrameLoadInstallBytes / (1024.0 * 1024.0),
+                pipeline.FrameLoadInstallCost.P95Us, pipeline.FrameLoadInstallCost.P99Us, pipeline.FrameLoadInstallCost.MaxUs,
+                pipeline.ClassifyCacheHits, pipeline.ClassifyCacheMisses, pipeline.ClassifyCacheClears,
+                renderer.StandInQuarterFrames, renderer.StandInParentFrames, renderer.StandInQuartersPeak,
+                pipeline.FillPumpCost.P95Us, pipeline.FillPumpCost.MaxUs);
+
+            Mod.Logger.Detail(
                 "  render gpu calls p95/p99/max us: upload {0:0}/{1:0}/{2:0} | dispose {3:0}/{4:0}/{5:0}",
                 renderer.GlUploadCost.P95Us, renderer.GlUploadCost.P99Us, renderer.GlUploadCost.MaxUs,
                 renderer.MeshDisposeCost.P95Us, renderer.MeshDisposeCost.P99Us, renderer.MeshDisposeCost.MaxUs);
@@ -4709,6 +4756,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         renderer.ResetBlockTextureStateForWorld();
         blockTextures.Clear();
         textureMeans.Clear();
+        tintSlotByBlockId.Clear();
         // Fruit tree looks hold texture slots from the registry just cleared; the next world hands
         // those numbers to other pictures (Sol, review of 0.5.4-dev.34).
         ClearFruitLooks();

@@ -37,6 +37,11 @@ public static class LoadingCorrectnessChecks
         OldCompletionCannotReleaseNewerJob(c);
         InstallLoadedReportsAdoption(c);
         RepairCreditedOnlyWhenAdopted(c);
+        BlockClassificationCacheBehavior(c);
+        ColdPaletteBlockDetection(c);
+        FrameLoadingBudgetAndOverrunDebt(c);
+        SharedUploadDeadlineBlocksFreshUploadAfterDiscardOverrun(c);
+        FrameInstallPumpAndTickFallbackBehavior(c);
         RendererWiring(c);
     }
 
@@ -920,6 +925,452 @@ public static class LoadingCorrectnessChecks
         string loop = Body(worker, "void MeshLoop()");
         c.True(loop.Contains("ProcessMeshJob(job, buildMesh)", StringComparison.Ordinal),
             "the mesh threads go through the checked failure path");
+
+        // Phase 2A/2B wiring: per-frame install pump placement, pause gate, explicit 0-budget
+        // guards, classify cache invalidation, and single TryTopSoilColor evaluation.
+        string prepare = Body(renderer, "void PrepareRenderFrame(float deltaTime)");
+        int frameWidthGuard = prepare.IndexOf("rapi.FrameWidth == 0", StringComparison.Ordinal);
+        int installCall = prepare.IndexOf("ReadyLoadInstallPump(", StringComparison.Ordinal);
+        int publishTable = prepare.IndexOf("PublishBlockTextureTable();", StringComparison.Ordinal);
+        int shaderGuard = prepare.IndexOf("if (prog == null || !shaderOk || prog.LoadError) return;", StringComparison.Ordinal);
+        c.True(frameWidthGuard >= 0 && installCall > frameWidthGuard
+            && publishTable > installCall && shaderGuard > publishTable,
+            "per-frame ready-load installs run after FrameWidth==0 and before texture table publish and shader early return");
+        c.True(prepare.Contains("!capi.IsGamePaused || ContinueLoadingWhilePaused", StringComparison.Ordinal)
+            && prepare.Contains("FrameInstallSkipped?.Invoke()", StringComparison.Ordinal),
+            "per-frame ready-load installs respect pause settings and report overrun-debt skips");
+        int claimVisiblePaused = prepare.IndexOf("if (rapi.FrameWidth > 0 && ReadyLoadInstallPump != null) FrameInstallSkipped?.Invoke();", StringComparison.Ordinal);
+        int pausedPumpCall = prepare.IndexOf("PausedLoadingPump?.Invoke();", StringComparison.Ordinal);
+        c.True(claimVisiblePaused >= 0 && pausedPumpCall > claimVisiblePaused,
+            "visible paused frames claim ready-load ownership before PausedLoadingPump ticks");
+
+        string scheduleBody = Body(renderer, "void ScheduleMeshJobs()");
+        int schedZeroGuard = scheduleBody.IndexOf("if (frameScheduleMaxMs <= 0.0)", StringComparison.Ordinal);
+        int schedBudgetCtor = scheduleBody.IndexOf("new LodDrainBudget(", StringComparison.Ordinal);
+        c.True(schedZeroGuard >= 0 && schedBudgetCtor > schedZeroGuard,
+            "ScheduleMeshJobs gates zero remaining frame time before constructing LodDrainBudget");
+
+        int uploadZeroGuard = upload.IndexOf("if (frameUploadMaxMs <= 0.0 && !frameUploadProgressOnly)", StringComparison.Ordinal);
+        int uploadBudgetCtor = upload.IndexOf("new LodDrainBudget(", StringComparison.Ordinal);
+        c.True(uploadZeroGuard >= 0 && uploadBudgetCtor > uploadZeroGuard,
+            "UploadFinishedMeshes gates zero remaining frame time before constructing LodDrainBudget");
+
+        c.True(Body(pipeline, "public void Open(string subdir, string suffix = \"\")")
+                .Contains("classifyCache.Clear()", StringComparison.Ordinal)
+            && Body(pipeline, "public void Close()")
+                .Contains("classifyCache.Clear()", StringComparison.Ordinal)
+            && Body(pipeline, "public int SetTextureSlotsEnabled(bool enabled)")
+                .Contains("classifyCache.Clear()", StringComparison.Ordinal)
+            && Body(pipeline, "public void RefreshVariantLooks()")
+                .Contains("classifyCache.Clear()", StringComparison.Ordinal),
+            "classify cache is cleared on Open, Close, texture-slot toggle, and variant look refresh");
+
+        string tickBody = Body(pipeline, "internal void Tick(bool scheduleLiveCaptures, LodPipelineTickBudgets budgets)");
+        int tickInstallEnd = tickBody.IndexOf("LoadInstallCost.Add(phaseStart);", StringComparison.Ordinal);
+        int tickFills = tickBody.IndexOf("Remote.PumpFills(FillChecksPerTick);", StringComparison.Ordinal);
+        int tickFillCost = tickBody.IndexOf("FillPumpCost.Add(phaseStart);", StringComparison.Ordinal);
+        c.True(tickInstallEnd >= 0 && tickFills > tickInstallEnd && tickFillCost > tickFills,
+            "Remote.PumpFills is timed in its own FillPumpCost bucket outside LoadInstallCost");
+        c.True(install.Contains("if (frameInstallPumpRanSinceLastTick)", StringComparison.Ordinal),
+            "tick InstallLoadedSections yields when the per-frame install pump serviced the frame");
+        c.True(prepare.Contains("wholeParentStandInsThisFrame * 4", StringComparison.Ordinal),
+            "stand-in telemetry counts whole-parent stand-in cover as well as partial quarters");
+
+        string tintSlotBody = Body(modSystem, "int TintSlotOf(Block block)");
+        int firstTopSoil = tintSlotBody.IndexOf("TryTopSoilColor(", StringComparison.Ordinal);
+        int secondTopSoil = firstTopSoil >= 0
+            ? tintSlotBody.IndexOf("TryTopSoilColor(", firstTopSoil + 1, StringComparison.Ordinal)
+            : -1;
+        c.True(firstTopSoil >= 0 && secondTopSoil < 0
+            && tintSlotBody.Contains("tintSlotByBlockId", StringComparison.Ordinal)
+            && modSystem.Contains("tintSlotByBlockId.Clear();", StringComparison.Ordinal),
+            "TintSlotOf evaluates TryTopSoilColor at most once, caches by block id, and clears on world leave");
+    }
+
+    static void BlockClassificationCacheBehavior(Check c)
+    {
+        var cache = new LodBlockClassificationCache();
+        int resolveCalls = 0;
+
+        // Non-positive and missing/unresolved block ids are never cached.
+        var zero = cache.GetOrAdd(0, _ => { resolveCalls++; return (true, new LodBlockClassification(1, 2, 3, 4)); });
+        c.Eq(default(LodBlockClassification), zero, "blockId 0 returns default without invoking resolver");
+        c.Eq(0, resolveCalls, "blockId 0 does not call resolver");
+
+        var missing = cache.GetOrAdd(7, _ => { resolveCalls++; return (false, default); });
+        c.Eq(default(LodBlockClassification), missing, "invalid lookup returns default");
+        c.False(cache.Contains(7), "unresolved block id is not cached");
+
+        // Later resolution succeeds and is cached across repeated calls.
+        ushort currentTexSlot = 12;
+        LodBlockClassification first = cache.GetOrAdd(7, _ =>
+        {
+            resolveCalls++;
+            return (true, new LodBlockClassification(LodPaletteEntry.FlagHalf, 5, 0x112233, currentTexSlot));
+        });
+        LodBlockClassification second = cache.GetOrAdd(7, _ =>
+        {
+            resolveCalls++;
+            return (true, new LodBlockClassification(0, 0, 0, 999));
+        });
+        c.Eq(2, resolveCalls, "second lookup for a valid block hits cache");
+        c.Eq(first, second, "cached tuple matches first resolved classification");
+        c.Eq(1L, cache.Hits, "hit counter incremented");
+        c.Eq(2L, cache.Misses, "miss counter includes initial unresolved miss plus valid fill");
+
+        // Texture-slot toggle / world reset clears cache so updated values are picked up.
+        currentTexSlot = 0;
+        cache.Clear();
+        c.Eq(1L, cache.Clears, "clear counter incremented");
+        c.False(cache.Contains(7), "clear removes prior entries");
+        LodBlockClassification afterToggle = cache.GetOrAdd(7, _ =>
+        {
+            resolveCalls++;
+            return (true, new LodBlockClassification(LodPaletteEntry.FlagHalf, 5, 0x112233, currentTexSlot));
+        });
+        c.Eq((ushort)0, afterToggle.TextureSlot, "after Clear(), updated texture slot 0 is resolved");
+
+        // Color == 0 (entity/chiselled blocks) must preserve each section's distinct stored colour.
+        var store = new LodStore(null!);
+        int classifyCalls = 0;
+        store.ClassifyBlock = id =>
+        {
+            LodBlockClassification value = cache.GetOrAdd(id, _ =>
+            {
+                classifyCalls++;
+                return (true, new LodBlockClassification(0, 3, 0, 0));
+            });
+            return (value.Flags, value.TintSlot, value.Color, value.TextureSlot);
+        };
+
+        var s1 = new LodSection();
+        s1.FindOrAddPaletteEntry(blockId: 0, color: 0x00AA1122, flags: 0, tintSlot: 0);
+        s1.PendingPaletteCodes = new[] { "game:chiseledblock" };
+        var s2 = new LodSection();
+        s2.FindOrAddPaletteEntry(blockId: 0, color: 0x003344BB, flags: 0, tintSlot: 0);
+        s2.PendingPaletteCodes = new[] { "game:chiseledblock" };
+
+        store.ResolvePendingPalette(s1, _ => 55);
+        store.ResolvePendingPalette(s2, _ => 55);
+        c.Eq(1, classifyCalls, "repeated entity block across sections classifies once");
+        c.Eq(0x00AA1122, s1.Palette[0].Color, "section 1 keeps its own stored entity colour when cached Color==0");
+        c.Eq(0x003344BB, s2.Palette[0].Color, "section 2 keeps its own stored entity colour when cached Color==0");
+        c.Eq((byte)3, s2.Palette[0].TintSlot, "while still applying the cached tint slot");
+    }
+
+    static void ColdPaletteBlockDetection(Check c)
+    {
+        var store = new LodStore(null!);
+        var cache = new LodBlockClassificationCache();
+        store.ClassifyBlock = id =>
+        {
+            var v = cache.GetOrAdd(id, _ => (true, new LodBlockClassification(0, 1, 0x00556677, 2)));
+            return (v.Flags, v.TintSlot, v.Color, v.TextureSlot);
+        };
+
+        var section = new LodSection();
+        section.FindOrAddPaletteEntry(blockId: 0, color: 0, flags: 0, tintSlot: 0);
+        section.PendingPaletteCodes = new[] { "game:rock-granite" };
+
+        c.True(store.HasUncachedPaletteBlock(section, cache.Contains),
+            "unseen block code is treated as cold");
+
+        // Resolve and classify the block: a second section with the same code is now warm.
+        store.ResolvePendingPalette(section, _ => 10);
+        var warmSection = new LodSection();
+        warmSection.FindOrAddPaletteEntry(blockId: 0, color: 0, flags: 0, tintSlot: 0);
+        warmSection.PendingPaletteCodes = new[] { "game:rock-granite" };
+        c.False(store.HasUncachedPaletteBlock(warmSection, cache.Contains),
+            "block code already resolved and classified is warm");
+
+        // Clearing the classify cache makes the known block id cold again until re-classified.
+        cache.Clear();
+        c.True(store.HasUncachedPaletteBlock(warmSection, cache.Contains),
+            "known block id whose classify cache was cleared is detected as cold");
+
+        // A missing/removed-mod block already recorded as unresolved must not perpetually look cold.
+        var missingSection = new LodSection();
+        missingSection.FindOrAddPaletteEntry(blockId: 0, color: 0, flags: 0, tintSlot: 0);
+        missingSection.PendingPaletteCodes = new[] { "removedmod:ghostblock" };
+        c.True(store.HasUncachedPaletteBlock(missingSection, cache.Contains),
+            "first sight of an unknown code is cold");
+        store.ResolvePendingPalette(missingSection, _ => 0);
+        missingSection.PendingPaletteCodes = new[] { "removedmod:ghostblock" };
+        c.False(store.HasUncachedPaletteBlock(missingSection, cache.Contains),
+            "already-recorded unresolved code does not keep triggering cold-item yields");
+
+        // A warm block id carrying an unseen non-wet variant (e.g. fruit-tree species/state) is cold.
+        store.ResolvePendingPalette(warmSection, _ => 10);
+        var variantSection = new LodSection();
+        variantSection.FindOrAddPaletteEntry(blockId: 0, color: 0, flags: 0, tintSlot: 0, variant: "cherry:flowering");
+        variantSection.PendingPaletteCodes = new[] { "game:rock-granite" };
+        var warmVariants = new HashSet<(int, string)>();
+        c.True(store.HasUncachedPaletteBlock(variantSection, cache.Contains,
+                (id, v) => warmVariants.Contains((id, v))),
+            "warm block id with an unseen non-wet variant is detected as cold");
+        warmVariants.Add((10, "cherry:flowering"));
+        c.False(store.HasUncachedPaletteBlock(variantSection, cache.Contains,
+                (id, v) => warmVariants.Contains((id, v))),
+            "once the variant look is cached, the section is warm");
+
+        // Wet-slab variants reuse the base block look and never count as an uncached variant.
+        var wetSection = new LodSection();
+        wetSection.FindOrAddPaletteEntry(blockId: 0, color: 0, flags: 0, tintSlot: 0, variant: LodWetSlab.Prefix + "game:water-still-7");
+        wetSection.PendingPaletteCodes = new[] { "game:rock-granite" };
+        c.False(store.HasUncachedPaletteBlock(wetSection, cache.Contains, (_, _) => false),
+            "wet-slab variant does not trigger a cold variant check");
+    }
+
+    static void FrameLoadingBudgetAndOverrunDebt(Check c)
+    {
+        var budget = new LodFrameLoadingBudget();
+
+        // Warm frame: install runs, zero overrun debt, downstream stages keep full caps.
+        c.True(budget.TryConsumeInstallTurn(), "warm frame allows install");
+        budget.RecordInstallElapsedMs(0.6);
+        c.Eq(0, budget.PendingInstallSkipFrames, "sub-2ms install incurs no skip debt");
+        c.True(Math.Abs(LodFrameLoadingBudget.RemainingStageBudgetMs(0.6, 1.0) - 1.0) < 1e-6,
+            "schedule keeps its full 1 ms allowance inside the 3 ms ceiling");
+        c.True(Math.Abs(LodFrameLoadingBudget.RemainingStageBudgetMs(1.1, 2.0) - 1.9) < 1e-6,
+            "upload receives remaining frame ceiling up to its 2 ms cap");
+
+        // Cold PNG spike (69 ms): zeroes remaining stage budgets for this frame and caps skip debt at 4.
+        budget.RecordInstallElapsedMs(69.0);
+        c.Eq(LodFrameLoadingBudget.DefaultMaxInstallSkipFrames, budget.PendingInstallSkipFrames,
+            "large cold-PNG spike caps install skip debt at 4 frames");
+        c.Eq(0.0, LodFrameLoadingBudget.RemainingStageBudgetMs(69.0, 1.0),
+            "schedule receives 0 ms on the spike frame itself");
+        c.Eq(0.0, LodFrameLoadingBudget.RemainingStageBudgetMs(69.0, 2.0),
+            "upload receives 0 ms on the spike frame itself");
+
+        // Next 4 frames yield install so schedule and upload get uncontested full budgets.
+        for (int f = 0; f < LodFrameLoadingBudget.DefaultMaxInstallSkipFrames; f++)
+        {
+            c.False(budget.TryConsumeInstallTurn(), $"skip frame {f + 1} yields install to downstream stages");
+            c.True(Math.Abs(LodFrameLoadingBudget.RemainingStageBudgetMs(0.0, 1.0) - 1.0) < 1e-6,
+                "yielded frame gives schedule full 1 ms");
+            c.True(Math.Abs(LodFrameLoadingBudget.RemainingStageBudgetMs(0.4, 2.0) - 2.0) < 1e-6,
+                "yielded frame gives upload full 2 ms");
+        }
+        c.True(budget.TryConsumeInstallTurn(), "install resumes immediately after skip debt clears");
+
+        // Mild 2.2 ms overrun charges exactly 1 skip frame, and Reset clears pending debt.
+        budget.RecordInstallElapsedMs(2.2);
+        c.Eq(1, budget.PendingInstallSkipFrames, "2.2 ms overrun charges 1 skip frame");
+        budget.Reset();
+        c.Eq(0, budget.PendingInstallSkipFrames, "world reset clears pending skip debt");
+    }
+
+    static void SharedUploadDeadlineBlocksFreshUploadAfterDiscardOverrun(Check c)
+    {
+        // Fake clock with a tight shared deadline (20 ticks).
+        long now = 0;
+        var uploadBudget = new LodDrainBudget(long.MaxValue, started: 0, durationTicks: 20, () => now);
+
+        // Stale discard #1 is admitted before the deadline expires.
+        c.True(LodTerrainRenderer.TryStartMeshDrainItem(
+                discard: true, discardBudget: 32, discardTicks: 0,
+                itemBudget: 4, uploadBytes: 0, ref uploadBudget, discardsProcessed: 0),
+            "stale discard starts while shared upload deadline has time remaining");
+
+        // Discard #1 exhausts the shared deadline (now = 25 >= 20).
+        now = 25;
+        c.False(LodTerrainRenderer.TryStartMeshDrainItem(
+                discard: true, discardBudget: 31, discardTicks: 1,
+                itemBudget: 4, uploadBytes: 0, ref uploadBudget, discardsProcessed: 1),
+            "subsequent stale discard stops once the shared upload deadline expires");
+        c.False(LodTerrainRenderer.TryStartMeshDrainItem(
+                discard: false, discardBudget: 31, discardTicks: 1,
+                itemBudget: 4, uploadBytes: 4096, ref uploadBudget, discardsProcessed: 1),
+            "fresh upload cannot bypass an expired deadline after discards already ran");
+
+        // Progress-only two-frame [stale, valid] queue: retires exactly one queue head per frame
+        // (discarding the stale head on frame 1, then uploading the valid item on frame 2).
+        var queue = new Queue<bool>(new[] { true, false }); // true = stale, false = valid
+        int dequeuedFrame1 = 0, dequeuedFrame2 = 0;
+        for (int frame = 0; frame < 2; frame++)
+        {
+            var progressBudget = new LodDrainBudget(long.MaxValue, started: 0, durationTicks: 1, () => now);
+            int itemsLeft = 1, discardsLeft = 1, frameDiscards = 0;
+            while (queue.TryPeek(out bool isStale))
+            {
+                if (!LodTerrainRenderer.TryStartMeshDrainItem(
+                    isStale, discardsLeft, discardTicks: 0,
+                    itemsLeft, isStale ? 0 : 4096, ref progressBudget, frameDiscards))
+                {
+                    break;
+                }
+                queue.Dequeue();
+                if (isStale) { discardsLeft--; frameDiscards++; }
+                else { itemsLeft--; }
+                if (frame == 0) dequeuedFrame1++;
+                else dequeuedFrame2++;
+            }
+        }
+        c.Eq(1, dequeuedFrame1, "progress-only frame 1 retires the stale queue head and stops");
+        c.Eq(1, dequeuedFrame2, "progress-only frame 2 uploads the valid mesh now at the head");
+        c.Eq(0, queue.Count, "both [stale, valid] entries retire cleanly across two progress-only frames");
+    }
+
+    public class CheckBlockApi : System.Reflection.DispatchProxy
+    {
+        Dictionary<string, Vintagestory.API.Common.Block> byCode = new();
+        Dictionary<int, Vintagestory.API.Common.Block> byId = new();
+
+        public static Vintagestory.API.Common.ICoreAPI Create(params (int Id, string Code)[] blocks)
+        {
+            var codeMap = new Dictionary<string, Vintagestory.API.Common.Block>();
+            var idMap = new Dictionary<int, Vintagestory.API.Common.Block>();
+            foreach ((int id, string code) in blocks)
+            {
+                var b = new Vintagestory.API.Common.Block
+                {
+                    BlockId = id,
+                    Code = new Vintagestory.API.Common.AssetLocation(code),
+                };
+                codeMap[code] = b;
+                idMap[id] = b;
+            }
+            return (Vintagestory.API.Common.ICoreAPI)Make(typeof(Vintagestory.API.Common.ICoreAPI), codeMap, idMap);
+        }
+
+        static object Make(Type type,
+            Dictionary<string, Vintagestory.API.Common.Block> codeMap,
+            Dictionary<int, Vintagestory.API.Common.Block> idMap)
+        {
+            var create = typeof(System.Reflection.DispatchProxy).GetMethods()
+                .First(m => m.Name == nameof(System.Reflection.DispatchProxy.Create) && m.IsGenericMethodDefinition)
+                .MakeGenericMethod(type, typeof(CheckBlockApi));
+            object proxy = create.Invoke(null, null)!;
+            var p = (CheckBlockApi)proxy;
+            p.byCode = codeMap;
+            p.byId = idMap;
+            return proxy;
+        }
+
+        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args)
+        {
+            string? name = targetMethod?.Name;
+            if (name == "get_Side") return Vintagestory.API.Common.EnumAppSide.Client;
+            if (name == "GetBlock" && args is { Length: 1 })
+            {
+                if (args[0] is int id) return byId.GetValueOrDefault(id);
+                if (args[0] is Vintagestory.API.Common.AssetLocation loc)
+                    return byCode.GetValueOrDefault(loc.ToString());
+            }
+            Type? result = targetMethod?.ReturnType;
+            if (result == null || result == typeof(void)) return null;
+            if (result.IsInterface) return Make(result, byCode, byId);
+            return result.IsValueType ? Activator.CreateInstance(result) : null;
+        }
+    }
+
+    static void FrameInstallPumpAndTickFallbackBehavior(Check c)
+    {
+        var api = CheckBlockApi.Create((10, "game:rock-granite"), (20, "game:soil-medium-none"));
+        var pipeline = new LodPipeline(api, new CaptureLogger(), (_, _, _, _) => (0, 0),
+            tintSlotFor: b => (byte)(b.BlockId == 10 ? 1 : 2),
+            stableColorFor: b => b.BlockId == 10 ? 0x00111111 : 0x00222222);
+
+        using var store = new LodStore(new CaptureLogger());
+        var sectionsByKey = new Dictionary<long, LodSection>();
+        static LodSection MakeDeferred(string code)
+        {
+            var s = new LodSection();
+            s.FindOrAddPaletteEntry(blockId: 0, color: 0, flags: 0, tintSlot: 0);
+            s.SetColumn(0, new[] { LodSection.PackRun(0, 10, 0) });
+            s.PendingPaletteCodes = new[] { code };
+            return s;
+        }
+
+        long kWarm1 = LodWorld.SectionKey(0, 1, 1);
+        long kCold2 = LodWorld.SectionKey(0, 2, 1);
+        long kWarm3 = LodWorld.SectionKey(0, 3, 1);
+        long kWarm4 = LodWorld.SectionKey(0, 4, 1);
+        long kWarm5 = LodWorld.SectionKey(0, 5, 1);
+        long kPaused1 = LodWorld.SectionKey(0, 6, 1);
+        long kPaused2 = LodWorld.SectionKey(0, 7, 1);
+        sectionsByKey[kWarm1] = MakeDeferred("game:rock-granite");
+        sectionsByKey[kCold2] = MakeDeferred("game:soil-medium-none");
+        sectionsByKey[kWarm3] = MakeDeferred("game:rock-granite");
+        sectionsByKey[kWarm4] = MakeDeferred("game:rock-granite");
+        sectionsByKey[kWarm5] = MakeDeferred("game:rock-granite");
+        sectionsByKey[kPaused1] = MakeDeferred("game:rock-granite");
+        sectionsByKey[kPaused2] = MakeDeferred("game:rock-granite");
+
+        using var storage = new LodStorageThread(store, _ => { });
+        storage.SetLoader(key => sectionsByKey[key]);
+        pipeline.AttachStorageForChecks(store, storage);
+
+        // Pre-warm rock-granite (id 10) while leaving soil-medium-none (id 20) cold.
+        var seed = MakeDeferred("game:rock-granite");
+        store.ResolvePendingPalette(seed, api.World);
+
+        // 1. Cold-item-only-first: warm item #1 installs, cold item #2 yields without inflating Count.
+        storage.RequestLoad(kWarm1);
+        storage.RequestLoad(kCold2);
+        WaitFor(() => storage.PendingLoadResults == 2);
+
+        long fakeClock = 0;
+        int installed = pipeline.PumpReadyLoadInstalls(4 * 1024 * 1024, 10.0, 8, () => fakeClock);
+        c.Eq(1, installed, "frame pump installs the warm first item and yields before the cold second item");
+        c.True(pipeline.World.Sections.ContainsKey(kWarm1), "warm first item is resident");
+        c.False(pipeline.World.Sections.ContainsKey(kCold2), "cold second item waits for the next frame");
+        c.Eq(1L, pipeline.FrameLoadInstallColdYields, "cold yield counter incremented");
+        c.Eq(0L, pipeline.FrameLoadInstallStops.Count, "cold yield does not inflate the item-count stop stat");
+
+        // Next frame admits the cold section as item #1 and drains the queue.
+        installed = pipeline.PumpReadyLoadInstalls(4 * 1024 * 1024, 10.0, 8, () => fakeClock);
+        c.Eq(1, installed, "next frame admits the cold item as item #1");
+        c.True(pipeline.World.Sections.ContainsKey(kCold2), "cold item is now resident");
+        c.Eq(1L, pipeline.FrameLoadInstallStops.Drained, "draining the queue records a Drained stop");
+
+        // 2. Item cap and deterministic time cap.
+        storage.RequestLoad(kWarm3);
+        storage.RequestLoad(kWarm4);
+        storage.RequestLoad(kWarm5);
+        WaitFor(() => storage.PendingLoadResults == 3);
+
+        installed = pipeline.PumpReadyLoadInstalls(4 * 1024 * 1024, 10.0, maxItems: 1, () => fakeClock);
+        c.Eq(1, installed, "maxItems=1 admits exactly one item");
+        c.Eq(1L, pipeline.FrameLoadInstallStops.Count, "item cap records a Count stop");
+
+        // Deterministic fake clock expires after the first item's Start check.
+        long tickReads = 0;
+        installed = pipeline.PumpReadyLoadInstalls(4 * 1024 * 1024, 1.0, maxItems: 8, () =>
+        {
+            // First two reads (budget creation + item 1) stay at 0; read 3 jumps past the deadline.
+            return ++tickReads <= 1 ? 0 : System.Diagnostics.Stopwatch.Frequency;
+        });
+        c.Eq(1, installed, "expired deterministic clock stops after admitting the first item");
+        c.Eq(1L, pipeline.FrameLoadInstallStops.Time, "time cap records a Time stop");
+        // Drain the remaining warm5 item.
+        c.Eq(1, pipeline.PumpReadyLoadInstalls(4 * 1024 * 1024, 10.0, maxItems: 8, () => fakeClock),
+            "remaining item drains on the next frame");
+
+        // 3. Minimized-to-visible paused-frame ownership and tick fallback.
+        // Simulate minimized: a tick runs and clears the frame-pump flag; no frame pump ran.
+        pipeline.Tick(scheduleLiveCaptures: false);
+        storage.RequestLoad(kPaused1);
+        storage.RequestLoad(kPaused2);
+        WaitFor(() => storage.PendingLoadResults == 2);
+
+        // Restoring to visible while paused claims ownership BEFORE PausedLoadingPump ticks.
+        pipeline.MarkFrameInstallPumpSkipped();
+        pipeline.Tick(scheduleLiveCaptures: false);
+        c.False(pipeline.World.Sections.ContainsKey(kPaused1),
+            "paused tick does not double-drain when the visible frame claimed ready-load ownership");
+        c.Eq(2, storage.PendingLoadResults, "both queued results remain for the visible frame pump");
+
+        // Frame pump drains one (capped at maxItems=1); then window minimizes again so no frame
+        // pump runs before the next two ticks -> tick fallback takes over cleanly.
+        c.Eq(1, pipeline.PumpReadyLoadInstalls(4 * 1024 * 1024, 10.0, maxItems: 1, () => fakeClock),
+            "visible frame pump installs under its own cap");
+        pipeline.Tick(scheduleLiveCaptures: false); // consumes the flag from the frame pump above
+        c.Eq(1, storage.PendingLoadResults, "tick right after a frame pump skips double-drain");
+        pipeline.Tick(scheduleLiveCaptures: false); // no frame pump ran -> tick fallback installs!
+        c.True(pipeline.World.Sections.ContainsKey(kPaused2),
+            "when frame rendering stops (minimized), tick fallback installs the remaining section");
     }
 
     static string Source(params string[] parts) => File.ReadAllText(Path.Combine(

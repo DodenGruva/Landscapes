@@ -1069,6 +1069,41 @@ public class LodStore : SQLiteDBConnection
         section.PendingPaletteCodes = null;
     }
 
+    /// <summary>
+    /// True when <paramref name="section"/> has at least one pending block code or non-wet
+    /// palette variant that has not been resolved and classified yet this session (and is not
+    /// already known to be missing from the registry). Used by the per-frame install pump so
+    /// cold PNG/atlas decodes only run as a frame's first item rather than stacking onto warm work.
+    /// </summary>
+    internal bool HasUncachedPaletteBlock(LodSection section, System.Predicate<int> isClassified,
+        System.Func<int, string, bool>? isVariantCached = null)
+    {
+        string[]? codes = section.PendingPaletteCodes;
+        if (codes == null) return false;
+
+        for (int i = 0; i < codes.Length && i < section.Palette.Count; i++)
+        {
+            string code = codes[i];
+            if (code.Length == 0) continue;
+
+            if (!blockIdByCode.TryGetValue(code, out int blockId))
+            {
+                if (!unresolvedCodes.ContainsKey(code)) return true;
+                continue;
+            }
+            if (!isClassified(blockId)) return true;
+
+            string? variant = section.Palette[i].Variant;
+            if (variant != null && !LodWetSlab.IsWet(variant)
+                && isVariantCached != null && !isVariantCached(blockId, variant))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     bool DeleteSectionIfMatching(int level, int sx, int sz, long expectedRowid, byte[] expectedBytes,
         long expectedGeneration)
     {

@@ -324,13 +324,29 @@ public class LodPipeline
         ?? new Net.LodAssistSyncState("", Net.LodAssistSync.NoRecord, new());
 
     /// <summary>Owning-thread pipeline phases since the last telemetry report.</summary>
-    public LodPhaseCost LoadInstallCost, ForeignInstallCost, CaptureScheduleCost, CaptureApplyCost,
-        MipApplyCost, MipScheduleCost, SaveSnapshotCost, DirectImportApplyCost;
+    public LodPhaseCost LoadInstallCost, FrameLoadInstallCost, FillPumpCost, ForeignInstallCost,
+        CaptureScheduleCost, CaptureApplyCost, MipApplyCost, MipScheduleCost, SaveSnapshotCost,
+        DirectImportApplyCost;
     public bool TrackPhaseAllocations { get; set; }
 
     /// <summary>Completed background-load publications since the last telemetry reset.</summary>
     public int LoadInstallItems { get; private set; }
     public long LoadInstallBytes { get; private set; }
+    public int FrameLoadInstallItems { get; private set; }
+    public long FrameLoadInstallBytes { get; private set; }
+    public long FrameLoadInstallColdYields { get; private set; }
+    public long ClassifyCacheHits => classifyCache.Hits;
+    public long ClassifyCacheMisses => classifyCache.Misses;
+    public long ClassifyCacheClears => classifyCache.Clears;
+    /// <summary>
+    /// Optional owning-thread check for whether a non-wet palette variant (e.g. fruit-tree
+    /// species/season look) is already warm in the client's look caches.
+    /// </summary>
+    public System.Func<int, string, bool>? IsVariantLookCached { get; set; }
+    readonly LodBlockClassificationCache classifyCache = new();
+    readonly System.Func<int, (bool Valid, LodBlockClassification Value)> resolveBlockClassification;
+    readonly System.Predicate<int> isBlockClassified;
+    bool frameInstallPumpRanSinceLastTick;
     public int PendingLoadResults => storageThread?.PendingLoadResults ?? 0;
     public long PendingLoadResultBytes => storageThread?.PendingLoadResultBytes ?? 0;
     public long OldestLoadResultAgeMs => storageThread?.OldestLoadResultAgeMs ?? 0;
@@ -413,6 +429,8 @@ public class LodPipeline
         this.stableColorFor = stableColorFor ?? (_ => 0);
         this.textureSlotFor = textureSlotFor ?? (_ => 0);
         TextureSlotsEnabled = textureSlotsEnabled;
+        resolveBlockClassification = ResolveBlockClassification;
+        isBlockClassified = classifyCache.Contains;
         World = new LodWorld();
         Worker = new LodWorker();
         Remote = new LodRemoteKeySet(World);
@@ -427,6 +445,7 @@ public class LodPipeline
         if (TextureSlotsEnabled == enabled) return textureSlotBackfill.PendingSections;
 
         TextureSlotsEnabled = enabled;
+        classifyCache.Clear();
         if (!enabled)
         {
             textureSlotBackfill.Cancel();
@@ -453,6 +472,8 @@ public class LodPipeline
     public void ResetPhaseCosts()
     {
         LoadInstallCost.Reset();
+        FrameLoadInstallCost.Reset();
+        FillPumpCost.Reset();
         ForeignInstallCost.Reset();
         CaptureScheduleCost.Reset();
         CaptureApplyCost.Reset();
@@ -463,6 +484,10 @@ public class LodPipeline
         LoadInstallItems = 0;
         LoadInstallBytes = 0;
         LoadInstallStops = default;
+        FrameLoadInstallItems = 0;
+        FrameLoadInstallBytes = 0;
+        FrameLoadInstallStops = default;
+        FrameLoadInstallColdYields = 0;
         ForeignInstallItems = 0;
         ForeignInstallBytes = 0;
         CaptureApplyItems = 0;
@@ -627,6 +652,8 @@ public class LodPipeline
     public void Open(string subdir, string suffix = "")
     {
         worldEpoch++;
+        classifyCache.Clear();
+        frameInstallPumpRanSinceLastTick = false;
         LiveOwnership.Reset(worldEpoch);
         ClearStagedClaims();
         textureSlotBackfill.Cancel();
@@ -648,14 +675,7 @@ public class LodPipeline
         store = newStore;
         DbPath = dbPath;
         if (VariantLook != null) newStore.ClassifyVariant = VariantLookOf;
-        newStore.ClassifyBlock = blockId =>
-        {
-            Block? block = blockId > 0 ? api.World.GetBlock(blockId) : null;
-            return block == null
-                ? ((byte)0, (byte)0, 0, (ushort)0)
-                : (LodBlockPolicy.FlagsFor(block), tintSlotFor(block), stableColorFor(block),
-                    ResolveTextureSlot(block));
-        };
+        newStore.ClassifyBlock = ClassifyBlockCached;
         // In integrated singleplayer both pipelines share one process and therefore one
         // environment. The guarded crash hook belongs to the client cache only; a server
         // row winning the marker race would not prove client recovery on restart.
@@ -848,10 +868,13 @@ public class LodPipeline
 
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
         InstallLoadedSections(budgets);
-        // Right after loads land, so a fill whose target just arrived is wanted this tick;
-        // timed with the loads it follows.
-        Remote.PumpFills(FillChecksPerTick);
         LoadInstallCost.Add(phaseStart);
+
+        // Right after loads land, so a fill whose target just arrived is wanted this tick;
+        // timed in its own FillPumpCost bucket so LoadInstallCost reflects section installs only.
+        phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
+        Remote.PumpFills(FillChecksPerTick);
+        FillPumpCost.Add(phaseStart);
 
         if (scheduleLiveCaptures)
         {
@@ -1056,6 +1079,32 @@ public class LodPipeline
         return tickCounter % 1200 == 0;
     }
 
+    (bool Valid, LodBlockClassification Value) ResolveBlockClassification(int blockId)
+    {
+        Block? block = api.World.GetBlock(blockId);
+        if (block == null) return (false, default);
+        return (true, new LodBlockClassification(
+            LodBlockPolicy.FlagsFor(block), tintSlotFor(block), stableColorFor(block),
+            ResolveTextureSlot(block)));
+    }
+
+    (byte Flags, byte TintSlot, int Color, ushort TextureSlot) ClassifyBlockCached(int blockId)
+    {
+        LodBlockClassification classified = classifyCache.GetOrAdd(blockId, resolveBlockClassification);
+        return (classified.Flags, classified.TintSlot, classified.Color, classified.TextureSlot);
+    }
+
+    int PrepareLoadedSection(LodSection? section)
+    {
+        if (section == null || store == null) return 0;
+        store.ResolvePendingPalette(section, api.World);
+        // Reclassify has just refreshed flags from the live blocks, so this drops
+        // runs for anything that is no longer terrain (fire, meta) from sections
+        // captured under an older policy, without needing a re-explore.
+        section.RemoveRunsWithFlag(LodPaletteEntry.FlagSkip);
+        return RepairUncoloredPalette?.Invoke(section) ?? 0;
+    }
+
     /// <summary>
     /// Adopt sections the storage thread finished reading. Decompression already happened
     /// off-thread, but palette resolution and policy repair still touch the live registry
@@ -1063,6 +1112,11 @@ public class LodPipeline
     /// </summary>
     void InstallLoadedSections(LodPipelineTickBudgets budgets)
     {
+        if (frameInstallPumpRanSinceLastTick)
+        {
+            frameInstallPumpRanSinceLastTick = false;
+            return;
+        }
         if (storageThread == null) return;
 
         var budget = new LodDrainBudget(budgets.LoadInstallMaxBytes, budgets.LoadInstallMaxMs);
@@ -1073,18 +1127,9 @@ public class LodPipeline
             // during teardown, in which case no live world remains to publish into.
             if (!storageThread.TryTakeLoadResult(out LodLoadResult result)) break;
 
-            int repaired = 0;
             // Palette ids are resolved here, on the world thread, before anything can
             // read them: the storage thread must not touch the block registry.
-            if (result.Section != null && store != null)
-            {
-                store.ResolvePendingPalette(result.Section, api.World);
-                // Reclassify has just refreshed flags from the live blocks, so this drops
-                // runs for anything that is no longer terrain (fire, meta) from sections
-                // captured under an older policy, without needing a re-explore.
-                result.Section.RemoveRunsWithFlag(LodPaletteEntry.FlagSkip);
-                repaired = RepairUncoloredPalette?.Invoke(result.Section) ?? 0;
-            }
+            int repaired = PrepareLoadedSection(result.Section);
             PaletteEntriesRepaired += AdoptLoadedSection(World, result.Key, result.Section, repaired);
         }
 
@@ -1098,8 +1143,87 @@ public class LodPipeline
         LoadInstallStops = stops;
     }
 
+    /// <summary>Record that the frame install pump deliberately yielded this frame (e.g. overrun debt)
+    /// so the 20 Hz tick fallback does not immediately override that yield.
+    /// </summary>
+    internal void MarkFrameInstallPumpSkipped() => frameInstallPumpRanSinceLastTick = true;
+
+    /// <summary>Test seam: attach an isolated store and storage thread without touching disk paths.</summary>
+    internal void AttachStorageForChecks(LodStore testStore, LodStorageThread testStorage)
+    {
+        classifyCache.Clear();
+        frameInstallPumpRanSinceLastTick = false;
+        store = testStore;
+        storageThread = testStorage;
+        if (VariantLook != null) testStore.ClassifyVariant = VariantLookOf;
+        testStore.ClassifyBlock = ClassifyBlockCached;
+        Active = true;
+    }
+
+    /// <summary>
+    /// Adopt ready background loads on a rendered client frame under a tight time, byte, and
+    /// item ceiling. Sections containing blocks not yet classified this session are only
+    /// admitted as the frame's first item so a cold PNG/atlas decode never stacks onto warm work.
+    /// </summary>
+    internal int PumpReadyLoadInstalls(long maxBytes, double maxMs, int maxItems,
+        System.Func<long>? timestamp = null)
+    {
+        if (!Active || storageThread == null || maxItems <= 0 || maxMs <= 0.0) return 0;
+        frameInstallPumpRanSinceLastTick = true;
+
+        LodPhaseStart phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
+        long durationTicks = Math.Max(1,
+            (long)Math.Ceiling(maxMs * System.Diagnostics.Stopwatch.Frequency / 1000.0));
+        System.Func<long> clock = timestamp ?? System.Diagnostics.Stopwatch.GetTimestamp;
+        var budget = new LodDrainBudget(maxBytes, clock(), durationTicks, clock);
+        bool stoppedByCount = false;
+        bool stoppedByCold = false;
+
+        while (storageThread.TryPeekLoadResult(out LodLoadResult waiting))
+        {
+            if (budget.Items >= maxItems)
+            {
+                stoppedByCount = true;
+                break;
+            }
+            if (budget.Items > 0 && waiting.Section != null && store != null
+                && store.HasUncachedPaletteBlock(waiting.Section, isBlockClassified, IsVariantLookCached))
+            {
+                stoppedByCold = true;
+                break;
+            }
+            if (!budget.TryStart(waiting.EstimatedBytes)) break;
+            if (!storageThread.TryTakeLoadResult(out LodLoadResult result)) break;
+
+            int repaired = PrepareLoadedSection(result.Section);
+            PaletteEntriesRepaired += AdoptLoadedSection(World, result.Key, result.Section, repaired);
+        }
+
+        FrameLoadInstallItems += budget.Items;
+        FrameLoadInstallBytes += budget.Bytes;
+        if (stoppedByCold) FrameLoadInstallColdYields++;
+
+        var stops = FrameLoadInstallStops;
+        if (storageThread.TryPeekLoadResult(out _))
+        {
+            if (stoppedByCount) stops.Count++;
+            else if (!stoppedByCold) stops.Record(budget.LastRefusal);
+        }
+        else if (budget.Items > 0)
+        {
+            stops.Drained++;
+        }
+        FrameLoadInstallStops = stops;
+
+        if (budget.Items > 0) FrameLoadInstallCost.Add(phaseStart);
+        return budget.Items;
+    }
+
     /// <summary>Why load installs stopped each tick (telemetry only).</summary>
     internal LodDrainStopStats LoadInstallStops { get; private set; }
+
+    /// <summary>Why per-frame load installs stopped (telemetry only).</summary>
+    internal LodDrainStopStats FrameLoadInstallStops { get; private set; }
 
     /// <summary>
     /// Installs a background read and returns how many palette repairs it may credit.
@@ -1909,8 +2033,9 @@ public class LodPipeline
     {
         if (LodWetSlab.IsWet(variant))
         {
-            Block? block = blockId > 0 ? api.World.GetBlock(blockId) : null;
-            return block == null ? default : (tintSlotFor(block), stableColorFor(block), ResolveTextureSlot(block));
+            if (blockId <= 0) return default;
+            (_, byte wetTint, int wetColor, ushort wetTex) = ClassifyBlockCached(blockId);
+            return (wetTint, wetColor, wetTex);
         }
         if (VariantLook == null) return ServerVariantLook(blockId > 0 ? api.World.GetBlock(blockId) : null);
         (byte tintSlot, int color, ushort textureSlot) = VariantLook(blockId, variant);
@@ -1934,6 +2059,7 @@ public class LodPipeline
     /// </summary>
     public void RefreshVariantLooks()
     {
+        classifyCache.Clear();
         foreach (LodSection section in World.Sections.Values)
         {
             for (int i = 0; i < section.Palette.Count; i++)
@@ -2206,6 +2332,8 @@ public class LodPipeline
     {
         Active = false;
         worldEpoch++;
+        classifyCache.Clear();
+        frameInstallPumpRanSinceLastTick = false;
         World.LoadFromStore = null;
         World.RequestAsyncLoad = null;
 
@@ -2348,5 +2476,47 @@ public sealed class LodColumnQueue
             pending.Clear();
             urgent.Clear();
         }
+    }
+}
+
+internal readonly record struct LodBlockClassification(
+    byte Flags, byte TintSlot, int Color, ushort TextureSlot);
+
+/// <summary>
+/// Owning-thread per-world cache of derived block classification tuples used when reclassifying
+/// decoded palettes. Invalidated on world open/close, texture-slot mode toggles, and variant
+/// look refreshes. Never caches non-positive or unresolved block ids.
+/// </summary>
+internal sealed class LodBlockClassificationCache
+{
+    readonly Dictionary<int, LodBlockClassification> entries = new();
+
+    public long Hits { get; private set; }
+    public long Misses { get; private set; }
+    public long Clears { get; private set; }
+    public int Count => entries.Count;
+
+    public bool Contains(int blockId) => blockId > 0 && entries.ContainsKey(blockId);
+
+    public LodBlockClassification GetOrAdd(
+        int blockId, System.Func<int, (bool Valid, LodBlockClassification Value)> resolve)
+    {
+        if (blockId <= 0) return default;
+        if (entries.TryGetValue(blockId, out LodBlockClassification cached))
+        {
+            Hits++;
+            return cached;
+        }
+
+        Misses++;
+        (bool valid, LodBlockClassification value) = resolve(blockId);
+        if (valid) entries[blockId] = value;
+        return value;
+    }
+
+    public void Clear()
+    {
+        entries.Clear();
+        Clears++;
     }
 }

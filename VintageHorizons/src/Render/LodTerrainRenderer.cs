@@ -1655,6 +1655,9 @@ public partial class LodTerrainRenderer : IRenderer
     public long CoarseWaitingMesh { get; private set; }
     public long CoarseWaitingSchedule { get; private set; }
     public long CoarseWaitingOther { get; private set; }
+    public long StandInQuarterFrames { get; private set; }
+    public long StandInParentFrames { get; private set; }
+    public int StandInQuartersPeak { get; private set; }
 
     public void ResetPhaseCosts()
     {
@@ -1685,6 +1688,9 @@ public partial class LodTerrainRenderer : IRenderer
         SupersededMeshResultsCancelled = 0;
         EpochRejectedMeshResults = 0;
         TextureModeRejectedMeshResults = 0;
+        StandInQuarterFrames = 0;
+        StandInParentFrames = 0;
+        StandInQuartersPeak = 0;
         OpaqueDrawCalls = 0;
         WaterDrawCalls = 0;
         OpaqueDrawVertices = 0;
@@ -2301,6 +2307,21 @@ public partial class LodTerrainRenderer : IRenderer
     /// that owner rate-limits it to the normal game-tick cadence.
     /// </summary>
     public Action? PausedLoadingPump { get; set; }
+
+    /// <summary>
+    /// Supplied by the owning mod system to drain decoded background loads on rendered frames
+    /// under the shared per-frame loading ceiling. Called on the owning render/main thread.
+    /// </summary>
+    public System.Func<long, double, int, int>? ReadyLoadInstallPump { get; set; }
+
+    /// <summary>Notifies the pipeline when the per-frame install pump skips a frame for overrun debt.</summary>
+    public Action? FrameInstallSkipped { get; set; }
+
+    LodFrameLoadingBudget frameLoadBudget;
+    double frameScheduleMaxMs = MeshSnapshotMaxMillisecondsPerFrame;
+    double frameUploadMaxMs = MeshUploadMaxMillisecondsPerFrame;
+    bool frameUploadProgressOnly;
+    int wholeParentStandInsThisFrame;
 
     // Live seasonal state, refreshed incrementally and fed to the shader as uniforms.
     const long SeasonalRefreshIntervalMs = 30_000;
@@ -3321,6 +3342,10 @@ public partial class LodTerrainRenderer : IRenderer
                 CollectChildren(key, skipQuarters: quarters);
                 standInQuarters[key] = (byte)quarters;
             }
+            else
+            {
+                wholeParentStandInsThisFrame++;
+            }
             drawList.Add(key);
             return true;
         }
@@ -4118,6 +4143,11 @@ public partial class LodTerrainRenderer : IRenderer
         MarkSupersededMeshJobs();
         if (world.LoadsInFlight.Count == 0 && sideWaitFirstMs.Count > 0) sideWaitFirstMs.Clear();
         if (world.RenderDirty.Count == 0) return;
+        if (frameScheduleMaxMs <= 0.0)
+        {
+            ScheduleStops.Time++;
+            return;
+        }
         if (worker.PendingMeshes >= maxWorkerMeshBacklog)
         {
             ScheduleStops.Backlog++;
@@ -4171,7 +4201,7 @@ public partial class LodTerrainRenderer : IRenderer
         int meshBudget = MeshSchedulesPerFrame;
         int loadBudget = MeshLoadRequestsPerFrame;
         var snapshotBudget = new LodDrainBudget(
-            MeshSnapshotMaxBytesPerFrame, MeshSnapshotMaxMillisecondsPerFrame);
+            MeshSnapshotMaxBytesPerFrame, frameScheduleMaxMs);
         long actualCopiedBytes = 0;
         bool stoppedByRetainedCap = false;
 
@@ -4495,9 +4525,22 @@ public partial class LodTerrainRenderer : IRenderer
         || result.TextureModeRevision != textureModeRevision;
 
     internal static bool TryStartMeshDrainItem(bool discard, int discardBudget, long discardTicks,
-        int itemBudget, long uploadBytes, ref LodDrainBudget uploadBudget) => discard
-        ? discardBudget > 0 && discardTicks < MaxPreUploadDiscardMillisecondsPerFrame * Stopwatch.Frequency / 1000.0
-        : itemBudget > 0 && uploadBudget.TryStart(uploadBytes);
+        int itemBudget, long uploadBytes, ref LodDrainBudget uploadBudget, int discardsProcessed = 0)
+    {
+        if (discard)
+        {
+            if (discardBudget <= 0) return false;
+            if (discardsProcessed == 0 && uploadBudget.Items == 0) return true;
+            return discardTicks < MaxPreUploadDiscardMillisecondsPerFrame * Stopwatch.Frequency / 1000.0
+                && !uploadBudget.Expired;
+        }
+        if (itemBudget <= 0) return false;
+        // Share the upload deadline across stale discards and fresh uploads: once discards have
+        // already consumed the remaining frame allowance, do not bypass the deadline via the
+        // first-item progress exemption.
+        if (uploadBudget.Items == 0 && discardsProcessed > 0 && uploadBudget.Expired) return false;
+        return uploadBudget.TryStart(uploadBytes);
+    }
 
     internal enum MeshBuildFailureOutcome
     {
@@ -4554,12 +4597,19 @@ public partial class LodTerrainRenderer : IRenderer
     void UploadFinishedMeshes()
     {
         if (!renderPathConfigured) return;
+        if (frameUploadMaxMs <= 0.0 && !frameUploadProgressOnly)
+        {
+            if (worker.MeshResults.TryPeek(out _)) UploadStops.Time++;
+            return;
+        }
 
-        int itemBudget = MeshUploadsPerFrame;
-        int discardBudget = MaxPreUploadDiscardsPerFrame;
+        int itemBudget = frameUploadProgressOnly ? 1 : MeshUploadsPerFrame;
+        int discardBudget = frameUploadProgressOnly ? 1 : MaxPreUploadDiscardsPerFrame;
         long discardTicks = 0;
-        var uploadBudget = new LodDrainBudget(
-            MeshUploadMaxBytesPerFrame, MeshUploadMaxMillisecondsPerFrame);
+        int discardsProcessed = 0;
+        var uploadBudget = frameUploadProgressOnly
+            ? new LodDrainBudget(MeshUploadMaxBytesPerFrame, started: 0, durationTicks: 1, Stopwatch.GetTimestamp)
+            : new LodDrainBudget(MeshUploadMaxBytesPerFrame, frameUploadMaxMs);
         bool stoppedByCount = false;
         bool stoppedByDiscardTime = false;
         while (worker.MeshResults.TryPeek(out MeshResult? waiting))
@@ -4567,15 +4617,18 @@ public partial class LodTerrainRenderer : IRenderer
             bool discard = IsPreUploadDiscard(waiting, currentWorldEpoch(), meshJobInFlight,
                 world.RenderDirty, textureModeRevision);
             long uploadBytes = !discard && itemBudget > 0 ? EstimateUploadBytesWithMirror(waiting) : 0;
-            if (!TryStartMeshDrainItem(discard, discardBudget, discardTicks, itemBudget, uploadBytes, ref uploadBudget))
+            if (!TryStartMeshDrainItem(discard, discardBudget, discardTicks, itemBudget, uploadBytes,
+                ref uploadBudget, discardsProcessed))
             {
                 stoppedByCount = discard ? discardBudget <= 0 : itemBudget <= 0;
-                stoppedByDiscardTime = discard && !stoppedByCount;
+                stoppedByDiscardTime = !stoppedByCount
+                    && (discard || (uploadBudget.Items == 0 && discardsProcessed > 0 && uploadBudget.Expired));
                 break;
             }
             if (!worker.TryTakeMeshResult(out MeshResult? result)) break;
             long discardStarted = discard ? Stopwatch.GetTimestamp() : 0;
-            if (!discard) itemBudget--;
+            if (discard) discardsProcessed++;
+            else itemBudget--;
             try
             {
                 long currentEpoch = currentWorldEpoch();
@@ -4912,7 +4965,7 @@ public partial class LodTerrainRenderer : IRenderer
         {
             UploadStops.Count++;
         }
-        else if (uploadBudget.Items > 0 || discardBudget < MaxPreUploadDiscardsPerFrame)
+        else if (uploadBudget.Items > 0 || discardsProcessed > 0)
         {
             UploadStops.Drained++;
         }
@@ -8121,6 +8174,7 @@ public partial class LodTerrainRenderer : IRenderer
     const string HitchPrepareRevalidate = "vh:prepare:revalidate";
     const string HitchPrepareResync = "vh:prepare:resync";
     const string HitchPrepareBlockTable = "vh:prepare:blocktable";
+    const string HitchPrepareInstall = "vh:prepare:install";
     const string HitchPrepareDemand = "vh:prepare:demand";
     const string HitchPrepareSchedule = "vh:prepare:schedule";
     const string HitchPrepareUpload = "vh:prepare:upload";
@@ -8146,10 +8200,16 @@ public partial class LodTerrainRenderer : IRenderer
         InvalidateWaterFrame();
         drawList.Clear();
         standInQuarters.Clear();
-        if (AutoUnpause && capi.IsGamePaused) capi.PauseGame(false);
-        if (ContinueLoadingWhilePaused && capi.IsGamePaused) PausedLoadingPump?.Invoke();
-
         var rapi = capi.Render;
+        if (AutoUnpause && capi.IsGamePaused) capi.PauseGame(false);
+        if (ContinueLoadingWhilePaused && capi.IsGamePaused)
+        {
+            // Claim ready-load ownership BEFORE a due paused tick runs on visible frames, so
+            // restoring from minimized does not double-drain in both the tick and frame pump.
+            if (rapi.FrameWidth > 0 && ReadyLoadInstallPump != null) FrameInstallSkipped?.Invoke();
+            PausedLoadingPump?.Invoke();
+        }
+
         gpuTelemetry.BeginFrame();
         if (rapi.FrameWidth == 0)
         {
@@ -8287,6 +8347,35 @@ public partial class LodTerrainRenderer : IRenderer
             && indirectDrawingThisFrame
             && ActiveFarBuilder != null;
 
+        // Adopt decoded background loads on rendered frames before publishing the texture table
+        // or planning demand, under a shared 3 ms ceiling across install, schedule, and upload.
+        double frameLoadSpentMs = 0.0;
+        double frameInstallMs = 0.0;
+        if (ReadyLoadInstallPump != null && (!capi.IsGamePaused || ContinueLoadingWhilePaused))
+        {
+            if (frameLoadBudget.TryConsumeInstallTurn())
+            {
+                long installStart = Stopwatch.GetTimestamp();
+                LodHitchMarks.Scope installPart = LodHitchMarks.EnterPart(
+                    HitchPrepareBetween, HitchPrepareInstall, timeGpu: false);
+                try
+                {
+                    ReadyLoadInstallPump(
+                        LodFrameLoadingBudget.DefaultInstallMaxBytes,
+                        LodFrameLoadingBudget.DefaultInstallMaxMilliseconds,
+                        LodFrameLoadingBudget.DefaultInstallMaxItems);
+                }
+                finally { installPart.Leave(); }
+                frameInstallMs = (Stopwatch.GetTimestamp() - installStart) * 1000.0 / Stopwatch.Frequency;
+                frameLoadSpentMs += frameInstallMs;
+                frameLoadBudget.RecordInstallElapsedMs(frameInstallMs);
+            }
+            else
+            {
+                FrameInstallSkipped?.Invoke();
+            }
+        }
+
         LodPhaseStart phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
         LodHitchMarks.Scope readinessPart = LodHitchMarks.EnterPart(
             HitchPrepareBetween, HitchPrepareReadiness, timeGpu: false);
@@ -8327,13 +8416,25 @@ public partial class LodTerrainRenderer : IRenderer
         PruneCost.Add(phaseStart);
 
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
+        frameScheduleMaxMs = LodFrameLoadingBudget.RemainingStageBudgetMs(
+            frameLoadSpentMs, MeshSnapshotMaxMillisecondsPerFrame);
+        long scheduleStart = Stopwatch.GetTimestamp();
         LodHitchMarks.Scope schedulePart = LodHitchMarks.EnterPart(
             HitchPrepareBetween, HitchPrepareSchedule, timeGpu: false);
         try { ScheduleMeshJobs(); }
-        finally { schedulePart.Leave(); }
+        finally
+        {
+            frameScheduleMaxMs = MeshSnapshotMaxMillisecondsPerFrame;
+            schedulePart.Leave();
+        }
+        frameLoadSpentMs += (Stopwatch.GetTimestamp() - scheduleStart) * 1000.0 / Stopwatch.Frequency;
         ScheduleCost.Add(phaseStart);
 
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
+        frameUploadMaxMs = LodFrameLoadingBudget.RemainingStageBudgetMs(
+            frameLoadSpentMs, MeshUploadMaxMillisecondsPerFrame);
+        frameUploadProgressOnly = frameUploadMaxMs <= 0.0
+            && frameInstallMs < LodFrameLoadingBudget.DefaultFrameLoadMaxMilliseconds;
         LodHitchMarks.Scope uploadPart = LodHitchMarks.EnterPart(
             HitchPrepareBetween, HitchPrepareUpload, timeGpu: false);
         try
@@ -8341,7 +8442,12 @@ public partial class LodTerrainRenderer : IRenderer
             UploadFinishedMeshes();
             SyncShadowLossInvalidation();
         }
-        finally { uploadPart.Leave(); }
+        finally
+        {
+            frameUploadMaxMs = MeshUploadMaxMillisecondsPerFrame;
+            frameUploadProgressOnly = false;
+            uploadPart.Leave();
+        }
         UploadCost.Add(phaseStart);
 
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
@@ -8395,6 +8501,7 @@ public partial class LodTerrainRenderer : IRenderer
         LastTemporalOcclusionSeamDraws = 0;
         LastTemporalOcclusionEdgeDraws = 0;
 
+        wholeParentStandInsThisFrame = 0;
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
         LodHitchMarks.Scope walkPart = LodHitchMarks.EnterPart(
             HitchPrepareBetween, HitchPrepareWalk, timeGpu: false);
@@ -8406,6 +8513,16 @@ public partial class LodTerrainRenderer : IRenderer
         }
         finally { walkPart.Leave(); }
         WalkCost.Add(phaseStart);
+        if (standInQuarters.Count > 0 || wholeParentStandInsThisFrame > 0)
+        {
+            int activeStandInQuarters = wholeParentStandInsThisFrame * 4;
+            foreach (byte q in standInQuarters.Values)
+                activeStandInQuarters += System.Numerics.BitOperations.PopCount(q);
+            StandInQuarterFrames += activeStandInQuarters;
+            StandInParentFrames += standInQuarters.Count + wholeParentStandInsThisFrame;
+            if (activeStandInQuarters > StandInQuartersPeak)
+                StandInQuartersPeak = activeStandInQuarters;
+        }
         LastDrawCount = drawList.Count;
         if (drawList.Count > 0) LoadingTelemetry.NoteFirstDraw(loadingNow);
         LastTraversalCulledCount = traversalCulledThisFrame;
@@ -13177,6 +13294,7 @@ public partial class LodTerrainRenderer : IRenderer
 
     public void ClearMeshes()
     {
+        frameLoadBudget.Reset();
         renderPaths.Clear(currentWorldEpoch());
         blockLightTiles.Clear();
     }

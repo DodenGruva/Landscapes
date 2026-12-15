@@ -65,10 +65,12 @@ internal struct LodDrainBudget
     {
     }
 
+    static readonly Func<long> TimestampClock = Stopwatch.GetTimestamp;
+
     public LodDrainBudget(long maxBytes, double maxMilliseconds)
         : this(maxBytes, Stopwatch.GetTimestamp(),
             Math.Max(1, (long)Math.Ceiling(maxMilliseconds * Stopwatch.Frequency / 1000.0)),
-            Stopwatch.GetTimestamp)
+            TimestampClock)
     {
     }
 
@@ -119,4 +121,58 @@ internal struct LodDrainBudget
 
     static long SaturatingAdd(long left, long right) =>
         right > long.MaxValue - left ? long.MaxValue : left + right;
+}
+
+/// <summary>
+/// Coordinates one per-frame loading time ceiling across ready-load installation, mesh
+/// scheduling, and GPU upload. Cold-block installs that overrun pay skip-frame debt on the
+/// install stage only, so downstream scheduling and uploads never starve behind an install spike.
+/// </summary>
+internal struct LodFrameLoadingBudget
+{
+    public const double DefaultFrameLoadMaxMilliseconds = 3.0;
+    public const double DefaultInstallMaxMilliseconds = 1.0;
+    public const long DefaultInstallMaxBytes = 4L * 1024 * 1024;
+    public const int DefaultInstallMaxItems = 8;
+    public const double DefaultInstallOverrunThresholdMilliseconds = 2.0;
+    public const int DefaultMaxInstallSkipFrames = 4;
+
+    int installSkipFrames;
+
+    public readonly int PendingInstallSkipFrames => installSkipFrames;
+
+    /// <summary>
+    /// Whether the frame's ready-load install pump may run this frame. Returns false while
+    /// paying off overrun debt from an earlier cold-block spike and consumes one skip frame.
+    /// </summary>
+    public bool TryConsumeInstallTurn()
+    {
+        if (installSkipFrames <= 0) return true;
+        installSkipFrames--;
+        return false;
+    }
+
+    /// <summary>
+    /// Charges overrun debt to the install stage when a single frame's install pass exceeds
+    /// twice its nominal 1 ms cap, bounding the pause so installs resume quickly while giving
+    /// downstream mesh scheduling and GPU uploads uncontested frames in between.
+    /// </summary>
+    public void RecordInstallElapsedMs(double elapsedMs)
+    {
+        if (elapsedMs < DefaultInstallOverrunThresholdMilliseconds) return;
+        int debt = Math.Clamp(
+            (int)(elapsedMs / DefaultInstallOverrunThresholdMilliseconds),
+            1, DefaultMaxInstallSkipFrames);
+        if (debt > installSkipFrames) installSkipFrames = debt;
+    }
+
+    public static double RemainingStageBudgetMs(double elapsedFrameMs, double stageDefaultMs,
+        double frameCeilingMs = DefaultFrameLoadMaxMilliseconds)
+    {
+        double remaining = frameCeilingMs - Math.Max(0.0, elapsedFrameMs);
+        if (remaining <= 0.0) return 0.0;
+        return Math.Min(stageDefaultMs, remaining);
+    }
+
+    public void Reset() => installSkipFrames = 0;
 }
