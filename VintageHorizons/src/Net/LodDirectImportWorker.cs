@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using Vintagestory.API.Common;
+using Vintagestory.API.Server;
 
 namespace VintageHorizons.Net;
 
@@ -225,6 +226,17 @@ internal sealed class LodDirectImportWorker : IDisposable
                 result.FingerprintValid = rows.FingerprintValid;
                 if (rows.FingerprintValid) result.Fingerprint = rows.SealedFingerprint;
                 result.Reason = rows.Reason;
+            }
+
+            // A usable map row can prove unfinished generation even when a missing or
+            // unhashable vertical row would prevent the column from reaching the decoder.
+            if (rows is { MapChunk: { } map } && (read == EnumImportReadOutcome.Missing || !rows.FingerprintValid)
+                && LodSavegameColumnDecoder.TryReadMapChunkPass(map, out int pass)
+                && pass != (int)EnumWorldGenPass.Done)
+            {
+                result.Kind = EnumDirectImportRead.UnfinishedPass;
+                result.Reason = $"the column stopped at generation pass {pass}, not {(int)EnumWorldGenPass.Done}";
+                return result;
             }
 
             switch (read)

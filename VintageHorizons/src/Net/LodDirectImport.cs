@@ -15,6 +15,9 @@ internal enum EnumDirectImportOutcome
     /// <summary>Not imported this session and left unclaimed, so the next sweep or audit examines it.</summary>
     Deferred,
 
+    /// <summary>The saved generation pass is unfinished. No engine fallback or retry.</summary>
+    Unfinished,
+
     /// <summary>The direct import failed; the sweep must report an incomplete import.</summary>
     Failed,
 }
@@ -205,8 +208,8 @@ internal sealed class LodDirectImport : IDisposable
         Failed, Missing, Corrupt, TransientRetries, LiveAtAdmission, GroupsPublished, StoredBytes;
     public long FrontierAdmitted, FrontierCommitted, FrontierShadowed, FrontierUnfinishedPass, FrontierDeferred;
 
-    /// <summary>Interior columns sent to the game's loader because their savegame copy had an unfinished generation pass.</summary>
-    public long UnfinishedPassFallbacks;
+    /// <summary>Columns left for live play because their saved generation pass is unfinished.</summary>
+    public long UnfinishedPassDeferred;
     public double ReadMs, DecodeMs, CaptureMs;
 
     public LodDirectImport(EnumDirectImportMode mode, ILodDirectImportHost host, LodDirectImportWorker worker,
@@ -310,6 +313,10 @@ internal sealed class LodDirectImport : IDisposable
                 if (frontier) FrontierCommitted++;
                 break;
             case EnumDirectImportOutcome.Fallback: Fallbacks++; break;
+            case EnumDirectImportOutcome.Unfinished:
+                UnfinishedPassDeferred++;
+                if (frontier) FrontierUnfinishedPass++;
+                break;
             case EnumDirectImportOutcome.Failed: Failed++; break;
             default:
                 Deferred++;
@@ -380,9 +387,7 @@ internal sealed class LodDirectImport : IDisposable
                     End(key, EnumDirectImportOutcome.Fallback);
                     break;
                 case EnumDirectImportRead.UnfinishedPass:
-                    if (entry.Ticket.IsFrontier) FrontierUnfinishedPass++;
-                    else UnfinishedPassFallbacks++;
-                    End(key, EnumDirectImportOutcome.Fallback);
+                    End(key, EnumDirectImportOutcome.Unfinished);
                     break;
                 case EnumDirectImportRead.Fallback:
                     End(key, EnumDirectImportOutcome.Fallback);
@@ -797,12 +802,13 @@ internal sealed class LodDirectImport : IDisposable
             line.Append(": ").Append(Admitted).Append(" admitted, ").Append(Published).Append(" published, ")
                 .Append(Committed).Append(" committed, ").Append(Shadowed).Append(" shadowed, ")
                 .Append(Fallbacks).Append(" to the game's loader");
-            if (UnfinishedPassFallbacks > 0) line.Append(" (").Append(UnfinishedPassFallbacks).Append(" unfinished pass)");
             line.Append(", ").Append(Vetoed).Append(" vetoed live, ")
                 .Append(Deferred).Append(" deferred, ").Append(Failed).Append(" failed (").Append(Missing).Append(" missing, ")
                 .Append(Corrupt).Append(" corrupt reads, ").Append(TransientRetries).Append(" busy retries); ")
                 .Append(entries.Count).Append(" outstanding, ").Append(worker.InFlight).Append(" reading, ")
                 .Append(readyOrder.Count).Append(" groups ready, ").Append(host.StagedClaims).Append(" claims waiting; ");
+            if (UnfinishedPassDeferred > 0)
+                line.Append(UnfinishedPassDeferred).Append(" skipped with unfinished generation, ");
             double columns = Math.Max(1, Dispatched);
             line.Append(string.Format(System.Globalization.CultureInfo.InvariantCulture,
                 "{0:0.00}/{1:0.00}/{2:0.00} ms read/decode/capture per column, {3:0.0} MiB read",

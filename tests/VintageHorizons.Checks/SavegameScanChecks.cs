@@ -29,6 +29,7 @@ public static class SavegameScanChecks
             FingerprintWatchesFruitTreeFoliage(c, Path.Combine(dir, "fruit.vcdbs"));
             ClaimRereadsPassAFullAuditBacklog(c, Path.Combine(dir, "claims.vcdbs"));
             StartupPlanFromTheFile(c, Path.Combine(dir, "plan.vcdbs"));
+            StartupPlanWithGenerationPasses(c, Path.Combine(dir, "passes.vcdbs"));
         }
         finally
         {
@@ -94,6 +95,63 @@ public static class SavegameScanChecks
         // of every unclaimed column in a cold cache.
         var cold = LodSweepPlan.Classify(exists.KeysSnapshot(), exists, new LodCaptureLedger());
         c.Eq(1, cold.LoadKeys.Count, "a column without an index-time fingerprint is still planned");
+    }
+
+    static void StartupPlanWithGenerationPasses(Check c, string path)
+    {
+        // Four interior columns in a 10 x 10 neighbourhood. A PreDone interior column
+        // and unreadable rows at the edge still supply neighbours to all four.
+        using (var conn = SavegameDecoderChecks.OpenWritable(path))
+        {
+            SavegameDecoderChecks.CreateSchema(conn);
+            byte[] done = Varint(4, 6);
+            byte[] preDone = Varint(4, 5);
+            const int cap = LodSavegameImportReader.DefaultMaxChunkRowBytes;
+            var prefix = new List<byte>(done);
+            WriteVarint(prefix, (5 << 3) | 2);
+            WriteVarint(prefix, cap);
+            byte[] oversized = new byte[cap + prefix.Count];
+            prefix.CopyTo(oversized);
+
+            for (int x = 100; x < 110; x++)
+            for (int z = 200; z < 210; z++)
+            {
+                byte[]? map = (x, z) switch
+                {
+                    (104, 204) or (100, 200) => preDone,
+                    (101, 201) => null,
+                    (102, 202) => oversized,
+                    _ => done,
+                };
+                SavegameDecoderChecks.Insert(conn, "mapchunk", Index(x, 0, z), map);
+            }
+            SavegameDecoderChecks.Insert(conn, "mapchunk", Index(900, 0, 900, dimension: 1), done);
+        }
+
+        using var reader = new LodSavegameReader(new CaptureLogger(), path);
+        c.True(reader.Open(), "the pass-aware plan fixture opens");
+        var scan = new LodSavegameScan(reader);
+        var exists = new LodColumnMap();
+        var finished = new LodColumnMap();
+        c.True(scan.ReadExistence(exists, finished: finished), "pass-aware existence scan reads");
+        c.Eq(100, exists.Count, "only overworld columns are indexed, regardless of map data");
+        c.Eq(96, finished.Count, "only the Done rows within the size cap are indexed as finished");
+        c.True(exists.Contains(101, 201) && !finished.Contains(101, 201),
+            "a NULL map blob still counts towards existence");
+        c.True(exists.Contains(102, 202) && !finished.Contains(102, 202),
+            "an oversized valid map blob still counts towards existence");
+
+        var plan = LodSweepPlan.Classify(exists.KeysSnapshot(), exists, new LodCaptureLedger(), finished: finished);
+        c.Eq(4, plan.UnfinishedCount, "the plan counts unfinished and unknown passes");
+        c.True(plan.LoadKeys.ToHashSet().SetEquals(new[]
+        {
+            LodColumnMap.Key(104, 205), LodColumnMap.Key(105, 204), LodColumnMap.Key(105, 205),
+        }), "the PreDone interior column is excluded while all three finished neighbours stay interior");
+        c.True(plan.FrontierKeys.Contains(LodColumnMap.Key(100, 201)),
+            "the finished frontier column is eligible for DirectImportFrontier");
+        c.False(plan.FrontierKeys.Contains(LodColumnMap.Key(100, 200)),
+            "the PreDone frontier column is excluded from DirectImportFrontier");
+        c.Eq(96, plan.ExistingKeys.Count, "snow registration gets only finished columns");
     }
 
     static void DecodesPositions(Check c)

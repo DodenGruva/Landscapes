@@ -61,6 +61,7 @@ public class LodServerCaptureSystem : ModSystem
     const long ImportStatusIntervalMs = 2_000;
     long nextPausedStatusMs;
     bool inPausedTick;
+    bool seededLiveOwnership;
     readonly Queue<(int Cx, int Cz)> deferredWorldGenCaptures = new();
     bool columnLoadedSubscribed;
 
@@ -257,7 +258,6 @@ public class LodServerCaptureSystem : ModSystem
 
         OpenPipeline();
 
-        EnsureColumnLoadedSubscription();
         sapi.Event.ChunkDirty += OnChunkDirty;
         sapi.Event.DidBreakBlock += (_, _, blockSel) => QueueAt(blockSel?.Position);
         sapi.Event.DidPlaceBlock += (_, _, blockSel, _) => QueueAt(blockSel?.Position);
@@ -318,7 +318,8 @@ public class LodServerCaptureSystem : ModSystem
             sweep.Start();
 
             // Integrated singleplayer only: keeps the direct import moving behind the pause menu.
-            if (directImport != null && !sapi.Server.IsDedicated && sapi.World is Vintagestory.Server.ServerMain)
+            if (directImport != null && seededLiveOwnership
+                && !sapi.Server.IsDedicated && sapi.World is Vintagestory.Server.ServerMain)
                 PausedDirectImportPump.Install(sapi, Mod.Logger, TickPausedDirectImport);
         }
 
@@ -376,7 +377,8 @@ public class LodServerCaptureSystem : ModSystem
             var worker = new LodDirectImportWorker(reader, tables, pipeline.LiveOwnership,
                 shadow: mode == EnumDirectImportMode.Shadow);
             var host = new LodPipelineDirectImportHost(pipeline,
-                (cx, cz) => sapi.WorldManager.GetMapChunk(cx, cz) != null,
+                // The paused pump uses the seeded live-ownership, capture queue and lease vetoes.
+                (cx, cz) => !inPausedTick && sapi.WorldManager.GetMapChunk(cx, cz) != null,
                 (cx, cz) => worldGen is { Done: false } job && job.HoldsLease(cx, cz));
             var import = new LodDirectImport(mode, host, worker, pipeline.LiveOwnership, Mod.Logger, chunksY,
                 Config.DirectImportColumnsPerSecond, Config.ServerResidentSectionMiB * 1024L * 1024,
@@ -436,6 +438,7 @@ public class LodServerCaptureSystem : ModSystem
                 opened.LiveOwnership.Touch(pos.X, pos.Y);
                 seeded++;
             }
+            seededLiveOwnership = true;
         }
         catch (Exception e)
         {
@@ -520,6 +523,7 @@ public class LodServerCaptureSystem : ModSystem
             Mod.Logger.Notification("[Landscapes] Using scratch cache {0}/*{1}.db for this session. Network terrain serving is paused.",
                 cacheSubdir, suffix);
         pipeline.Open(cacheSubdir, suffix);
+        if (captureDrivenByLoads) EnsureColumnLoadedSubscription();
         SeedLiveOwnership(pipeline);
         nextActiveWorkStatusLogMs = Environment.TickCount64 + ActiveWorkStatusLogIntervalMs;
 
@@ -1686,8 +1690,9 @@ public class LodServerCaptureSystem : ModSystem
         long now = Environment.TickCount64;
         if (now < nextPausedStatusMs || !sweep.ImportActive) return;
         nextPausedStatusMs = now + ImportStatusIntervalMs;
-        double x = hasLastPlayerPos ? lastPlayerX : sapi.World.DefaultSpawnPosition.X;
-        double z = hasLastPlayerPos ? lastPlayerZ : sapi.World.DefaultSpawnPosition.Z;
+        (int spawnCx, int spawnCz) = sweep.SpawnChunk;
+        double x = hasLastPlayerPos ? lastPlayerX : spawnCx * (double)GlobalConstants.ChunkSize;
+        double z = hasLastPlayerPos ? lastPlayerZ : spawnCz * (double)GlobalConstants.ChunkSize;
         LodSingleplayerPauseBridge.PublishPausedImportStatus(new AssistImportStatus
         {
             Active = true,
@@ -1896,6 +1901,9 @@ public class LodServerCaptureSystem : ModSystem
     {
         // First: no paused step may run against what is torn down below.
         PausedDirectImportPump.Uninstall();
+        var logger = Mod?.Logger;
+        if (sweep != null && logger != null)
+            logger.Detail("Shutdown sweep status: {0}", sweep.Status);
         LodSingleplayerPauseBridge.PublishPausedImportStatus(null);
         deferredWorldGenCaptures.Clear();
         // Before the pipeline closes, or a peek landing during shutdown would enqueue a
@@ -1931,6 +1939,7 @@ public class LodServerCaptureSystem : ModSystem
         pipeline = null;
         pendingWorldGens.Clear();
         ChunkThreadRest.Uninstall();
-        FruitTreeStateWatch.Uninstall(Mod.Logger);
+        if (Mod != null) FruitTreeStateWatch.Uninstall(Mod.Logger);
+        else FruitTreeStateWatch.Uninstall();
     }
 }

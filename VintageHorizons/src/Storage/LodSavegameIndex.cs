@@ -21,6 +21,9 @@ public sealed class LodSavegameIndexResult
     /// <summary>Every column the savegame holds, whole-world rather than a sweep-sized square.</summary>
     public required LodColumnMap Exists { get; init; }
 
+    /// <summary>Columns whose map chunk records a completed generation pass.</summary>
+    public LodColumnMap? Finished { get; init; }
+
     /// <summary>Sealed content fingerprint per column, keyed by <see cref="LodColumnMap.Key"/>.</summary>
     public required Dictionary<long, ulong> Fingerprints { get; init; }
 
@@ -192,7 +195,8 @@ public sealed class LodSavegameIndex : IDisposable
 
             var scan = new LodSavegameScan(reader, captureBlockEntityClasses);
             var exists = new LodColumnMap();
-            if (!reader.Available || !scan.ReadExistence(exists, ShouldStop))
+            var finishedColumns = new LodColumnMap();
+            if (!reader.Available || !scan.ReadExistence(exists, ShouldStop, finishedColumns))
             {
                 Fail();
                 return;
@@ -214,6 +218,7 @@ public sealed class LodSavegameIndex : IDisposable
             var finishedResult = new LodSavegameIndexResult
             {
                 Exists = exists,
+                Finished = finishedColumns,
                 Fingerprints = prints,
                 ChangeCounter = reader.ReadChangeCounter(),
                 IsWal = reader.IsWal,

@@ -275,6 +275,12 @@ public sealed class LodSavegameColumnDecoder
             reason = "the column has no map chunk";
             return EnumColumnDecodeOutcome.Missing;
         }
+        if (TryReadMapChunkPass(rows.MapChunk, out int quickPass) && quickPass != (int)EnumWorldGenPass.Done)
+        {
+            unfinishedPass = true;
+            reason = $"the column stopped at generation pass {quickPass}, not {(int)EnumWorldGenPass.Done}";
+            return EnumColumnDecodeOutcome.FallbackRequired;
+        }
         for (int y = 0; y < chunksY; y++)
         {
             if (rows.Chunks[y] == null)
@@ -336,6 +342,31 @@ public sealed class LodSavegameColumnDecoder
     }
 
     // ---- ServerMapChunk ----
+
+    /// <summary>Reads the generation pass from a well-framed map chunk. The last value wins.</summary>
+    public static bool TryReadMapChunkPass(ReadOnlySpan<byte> blob, out int pass)
+    {
+        pass = 0;
+        int offset = 0;
+        while (offset < blob.Length)
+        {
+            if (!LodSavegameScan.TryReadVarint(blob, ref offset, out ulong tag)
+                || (tag >> 3) == 0 || (tag >> 3) > 0x1FFFFFFF) return false;
+
+            int wire = (int)(tag & 7);
+            if ((tag >> 3) == CurrentPassField)
+            {
+                if (wire != 0 || !LodSavegameScan.TryReadVarint(blob, ref offset, out ulong value))
+                    return false;
+                pass = (int)value; // protobuf int32: the low 32 bits
+            }
+            else if (!TrySkipField(blob, ref offset, wire))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 
     /// <summary>
     /// The rain map (field 3, exactly 1,024 heights) and generation pass (field 4; absent is 0,
@@ -738,7 +769,7 @@ public sealed class LodSavegameColumnDecoder
         {
             case 0: return LodSavegameScan.TryReadVarint(blob, ref offset, out _);
             case 1:
-                if (offset + 8 > blob.Length) return false;
+                if (blob.Length - offset < 8) return false;
                 offset += 8;
                 return true;
             case 2:
@@ -746,7 +777,7 @@ public sealed class LodSavegameColumnDecoder
                 offset += length;
                 return true;
             case 5:
-                if (offset + 4 > blob.Length) return false;
+                if (blob.Length - offset < 4) return false;
                 offset += 4;
                 return true;
             default:

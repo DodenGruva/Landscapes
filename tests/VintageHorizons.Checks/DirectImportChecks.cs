@@ -4,7 +4,10 @@ using System.Reflection;
 using Microsoft.Data.Sqlite;
 using Vintagestory.API.Common;
 using Vintagestory.API.Common.Entities;
+using Vintagestory.API.Config;
 using Vintagestory.API.Server;
+using Vintagestory.GameContent;
+using Vintagestory.Server;
 using VintageHorizons.Net;
 
 namespace VintageHorizons.Checks;
@@ -58,7 +61,9 @@ public static class DirectImportChecks
             PausedPumpEligibility(c);
             PausedDirectImportStep(c, Path.Combine(dir, "paused"));
             PausedWorldGenLeaseDeferredUntilResume(c, Path.Combine(dir, "paused-lease"));
-            UnfinishedPassFallbackTelemetry(c);
+            UnfinishedPassIsTerminal(c);
+            IndexedPassAdmission(c, Path.Combine(dir, "indexed-pass"));
+            PausedIndexHandoff(c, Path.Combine(dir, "paused-index"));
             CompleteCoverageRule(c);
         }
         finally
@@ -1045,7 +1050,7 @@ public static class DirectImportChecks
         (int Cx, int Cz)[] good = Quadrants(0, 0).Concat(Quadrants(2, 0)).ToArray();
         SavegameDecoderChecks.WriteWorld(save, world, good, journal: "DELETE");
         (int Cx, int Cz)[] columns = good.Concat(new[] { (6, 0), (7, 0) }).ToArray();
-        // One column with an unfinished pass, one whose chunk row is damaged.
+        // One column with an unfinished pass and missing vertical terrain, one damaged.
         using (SqliteConnection conn = SavegameDecoderChecks.OpenWritable(save))
         {
             var unfinished = SavegameDecoderChecks.SmallWorld();
@@ -1056,8 +1061,7 @@ public static class DirectImportChecks
             SavegameDecoderChecks.Insert(conn, "mapchunk", LodSavegameScan.Index(7, 0, 0), map7);
             SavegameDecoderChecks.Insert(conn, "chunk", LodSavegameScan.Index(7, 0, 0), rows7[0]);
             SavegameDecoderChecks.Insert(conn, "chunk", LodSavegameScan.Index(7, 1, 0), new byte[] { 0xFF, 0xFF, 0xFF, 0xFF });
-            for (int y = 0; y < rows7.Length; y++)
-                SavegameDecoderChecks.Insert(conn, "chunk", LodSavegameScan.Index(6, y, 0), rows7[y]);
+            SavegameDecoderChecks.Insert(conn, "chunk", LodSavegameScan.Index(6, 0, 0), rows7[0]);
         }
         var prints = new Dictionary<long, ulong>();
         using (var probe = new LodSavegameImportReader(new CaptureLogger(), save))
@@ -1093,8 +1097,8 @@ public static class DirectImportChecks
         foreach ((int cx, int cz) in todo) run2.Import.Admit(cx, cz, prints[LodColumnMap.Key(cx, cz)]);
         run2.RunUntil(() => run2.Import.Outstanding == 0, c, "restart: the second run finishes");
         List<LodDirectImportOutcome> outcomes2 = run2.Outcomes;
-        c.True(outcomes2.Single(o => o.Key == LodColumnMap.Key(6, 0)).Outcome == EnumDirectImportOutcome.Fallback,
-            "restart: an unfinished generation pass goes to the game's loader");
+        c.Eq(EnumDirectImportOutcome.Unfinished, outcomes2.Single(o => o.Key == LodColumnMap.Key(6, 0)).Outcome,
+            "restart: an unfinished generation pass is still terminal with a missing vertical chunk");
         c.True(outcomes2.Single(o => o.Key == LodColumnMap.Key(7, 0)).Outcome == EnumDirectImportOutcome.Failed,
             "restart: a damaged row fails after its retries");
         c.Eq(4, outcomes2.Count(o => o.Outcome == EnumDirectImportOutcome.Committed), "restart: the rest commit");
@@ -1171,7 +1175,7 @@ public static class DirectImportChecks
             c.True(off.Reads.SequenceEqual(new[] { interior }), "frontier off: the one interior column still imports");
             c.Eq(0L, off.Sweep.FrontierAdmitted, "frontier off: zero frontier admissions");
             c.Eq(0L, off.Sweep.FrontierCommitted, "frontier off: zero frontier commits");
-            c.Eq(83, off.Sweep.SkippedEdge, "frontier off: the old frontier skip wins over existing claims");
+            c.Eq(82, off.Sweep.SkippedEdge, "frontier off: finished edges still skip regardless of existing claims");
             c.Eq(0, off.EngineLoads.Count, "frontier off: no frontier load requests reach the engine");
         }
 
@@ -1179,23 +1183,24 @@ public static class DirectImportChecks
         using (var on = new FrontierSweepFixture(cache, save, world.ChunksY, columns, captured: RimClaims()))
         {
             on.RunUntil(c, () => on.Sweep.ImportPending > 0, "frontier on: the startup tally is ready");
-            c.Eq(4, on.Sweep.ImportPending, "frontier on: the plan counts one interior and three unclaimed frontier columns");
+            c.Eq(3, on.Sweep.ImportPending, "frontier on: the plan counts one interior and two eligible frontier columns");
             on.RunUntil(c, () => on.Sweep.Done, "frontier on: import and absence verification finish");
-            c.True(on.Reads.ToHashSet().SetEquals(new[] { interior, finished, unfinished, missing }) && on.Reads.Count == 4,
-                "frontier on: the worker reads each unclaimed existing column once");
-            c.Eq(3L, on.Sweep.FrontierAdmitted, "frontier on: all three unclaimed frontier columns admitted");
+            c.True(on.Reads.ToHashSet().SetEquals(new[] { interior, finished, missing }) && on.Reads.Count == 3,
+                "frontier on: the worker reads each eligible unclaimed column once");
+            c.False(on.Reads.Contains(unfinished), "frontier on: the known unfinished column has no ticket");
+            c.Eq(2L, on.Sweep.FrontierAdmitted, "frontier on: both eligible unclaimed frontier columns admitted");
             c.Eq(1L, on.Sweep.FrontierCommitted, "frontier on: only the finished frontier column commits");
-            c.Eq(1L, on.Sweep.FrontierUnfinishedPass, "frontier on: exactly one skips for an unfinished pass");
+            c.Eq(0L, on.Sweep.FrontierUnfinishedPass, "frontier on: admission filters the unfinished pass before the worker");
             c.Eq(1L, on.Session.Import.Missing, "frontier on: exactly one lacks a vertical row");
-            c.Eq(2L, on.Sweep.FrontierDeferred, "frontier on: unfinished and missing both defer");
+            c.Eq(1L, on.Sweep.FrontierDeferred, "frontier on: the missing vertical row defers");
             c.Eq(0, on.Sweep.ImportPending, "frontier on: deferrals leave the ETA and drain");
             c.Eq(0, on.Sweep.ImportIncomplete, "frontier on: expected skips do not mark the sweep incomplete");
             c.Eq(80, on.Sweep.SkippedUnchanged, "frontier on: claimed rim skips without private reads");
-            c.Eq(columns.Length, on.Sweep.RefreshCandidates, "frontier on: every real column stays a snow candidate");
+            c.Eq(columns.Length - 1, on.Sweep.RefreshCandidates, "frontier on: finished map chunks stay snow candidates");
             NoFrontierFallback(c, on.Sweep, on.EngineLoads, "frontier on");
 
             var seen = SweepField<List<long>>(on.Sweep, "frontierSeen");
-            c.True(seen.ToHashSet().SetEquals(rim.Concat(new[] { finished, unfinished, missing })),
+            c.True(seen.ToHashSet().SetEquals(rim.Concat(new[] { finished, missing })),
                 "frontier on: admitted, deferred and already captured frontier keys feed the absence verifier");
             c.True(on.AbsenceProbes.Any(k => Math.Abs(LodColumnMap.KeyCx(k) - 40) <= 4),
                 "frontier on: the verifier actually probes absent neighbours beside the imported column");
@@ -1218,8 +1223,8 @@ public static class DirectImportChecks
         {
             warm.RunUntil(c, () => warm.Sweep.Done, "frontier warm: startup finishes");
             c.Eq(82, warm.Sweep.SkippedUnchanged, "frontier warm: the newly claimed frontier and interior also skip");
-            c.True(warm.Reads.Count == 2 && warm.Reads.ToHashSet().SetEquals(new[] { unfinished, missing }),
-                "frontier warm: neither committed column is privately re-read");
+            c.True(warm.Reads.SequenceEqual(new[] { missing }),
+                "frontier warm: only the column with a missing vertical row is privately re-read");
             c.Eq(0L, warm.Sweep.FrontierCommitted, "frontier warm: no unchanged terrain is republished");
             NoFrontierFallback(c, warm.Sweep, warm.EngineLoads, "frontier warm");
         }
@@ -1234,8 +1239,8 @@ public static class DirectImportChecks
             c.Eq(0, shadow.Sweep.ImportPending, "frontier shadow: in-flight measurements are excluded from the ETA");
             shadow.RunUntil(c, () => shadow.Sweep.Done, "frontier shadow: measurements drain");
             c.Eq(1L, shadow.Sweep.FrontierShadowed, "frontier shadow: the finished read is measured");
-            c.Eq(1L, shadow.Sweep.FrontierUnfinishedPass, "frontier shadow: the unfinished pass is measured separately");
-            c.Eq(3L, shadow.Sweep.FrontierDeferred, "frontier shadow: every measured frontier column ends deferred");
+            c.Eq(0L, shadow.Sweep.FrontierUnfinishedPass, "frontier shadow: the unfinished pass is filtered at admission");
+            c.Eq(2L, shadow.Sweep.FrontierDeferred, "frontier shadow: both measured frontier columns end deferred");
             c.Eq(0, shadow.Session.Pipeline.World.Sections.Count, "frontier shadow: the cache is untouched");
             NoFrontierFallback(c, shadow.Sweep, shadow.EngineLoads, "frontier shadow");
         }
@@ -1317,10 +1322,12 @@ public static class DirectImportChecks
             }
             var outcomes = rig.Outcomes();
             c.Eq(kinds.Length + 1, outcomes.Count, $"{mode}: every frontier ticket ends, including live before dispatch");
-            c.True(outcomes.All(o => o.IsFrontier && o.Outcome ==
-                (mode == EnumDirectImportMode.Enabled && o.Key == LodColumnMap.Key(4, 0)
-                    ? EnumDirectImportOutcome.Failed : EnumDirectImportOutcome.Deferred)),
+            c.True(outcomes.All(o => o.IsFrontier && o.Outcome != EnumDirectImportOutcome.Fallback),
                 $"{mode}: all read exits and retry exhaustion stay off the engine path");
+            c.Eq(EnumDirectImportOutcome.Unfinished, outcomes.Single(o => o.Key == LodColumnMap.Key(0, 0)).Outcome,
+                $"{mode}: an unfinished frontier read has its own terminal outcome");
+            c.Eq(mode == EnumDirectImportMode.Enabled ? EnumDirectImportOutcome.Failed : EnumDirectImportOutcome.Deferred,
+                outcomes.Single(o => o.Key == LodColumnMap.Key(4, 0)).Outcome, $"{mode}: the corrupt exit keeps its retry policy");
             c.Eq((long)LodDirectImport.MaxTransientAttempts, rig.Import.TransientRetries, $"{mode}: all transient retries were exercised");
             c.Eq((long)LodDirectImport.MaxCorruptAttempts, rig.Import.Corrupt, $"{mode}: all corrupt retries were exercised");
             c.Eq(1L, rig.Import.FrontierUnfinishedPass, $"{mode}: the unfinished-pass reason is counted separately from other exits");
@@ -1671,7 +1678,7 @@ public static class DirectImportChecks
         Directory.CreateDirectory(dir);
         string save = Path.Combine(dir, "world.vcdbs"), cache = Path.Combine(dir, "cache");
         // A warm four-column rim gives the 4 x 29 interior its real 9x9 neighbourhoods.
-        // The 150 unclaimed candidates consist of that interior and 34 isolated frontier columns.
+        // The 150 unclaimed rows include 13 unfinished frontier columns.
         var square = Rectangle(12, 37).ToArray();
         var frontier = Enumerable.Range(0, 34).Select(i => (Cx: 50 + i * 10, Cz: 0)).ToArray();
         var columns = square.Concat(frontier).ToArray();
@@ -1691,16 +1698,16 @@ public static class DirectImportChecks
             .Select(p => LodColumnMap.Key(p.Cx, p.Cz)).ToDictionary(k => k, k => prints[k]);
         using var run = new FrontierSweepFixture(cache, save, world.ChunksY, columns, captured: captured);
         run.RunUntil(c, () => run.Sweep.ImportPending > 0, "Dec 9 fixture: initial estimate ready");
-        c.Eq(150, run.Sweep.ImportPending, "Dec 9 fixture: 116 interior plus 34 frontier candidates");
-        c.True(run.Sweep.DirectAdmitted < 150, "Dec 9 fixture: Full holds the remaining candidates for the next tick");
+        c.Eq(137, run.Sweep.ImportPending, "Dec 9 fixture: 116 interior plus 21 finished frontier candidates");
+        c.True(run.Sweep.DirectAdmitted < 137, "Dec 9 fixture: Full holds the remaining candidates for the next tick");
         run.RunUntil(c, () => run.Sweep.Done, "Dec 9 fixture: the sweep drains");
         c.Eq(116L, run.Sweep.DirectCommitted - run.Sweep.FrontierCommitted, "Dec 9 fixture: 116 interior commits");
-        c.Eq(34L, run.Sweep.FrontierAdmitted, "Dec 9 fixture: all 34 frontier candidates are examined");
+        c.Eq(21L, run.Sweep.FrontierAdmitted, "Dec 9 fixture: all 21 eligible frontier candidates are examined");
         c.Eq(21L, run.Sweep.FrontierCommitted, "Dec 9 fixture: 21 finished frontier commits");
-        c.Eq(13L, run.Sweep.FrontierUnfinishedPass, "Dec 9 fixture: 13 unfinished passes");
-        c.Eq(13L, run.Sweep.FrontierDeferred, "Dec 9 fixture: those 13 stay unclaimed");
-        c.True(run.Sweep.Status.Contains("startup frontier 21/34 committed", StringComparison.Ordinal)
-            && run.Log.Contains("startup frontier 21/34 committed"), "Dec 9 fixture: status and finish log report the exact share");
+        c.Eq(0L, run.Sweep.FrontierUnfinishedPass, "Dec 9 fixture: unfinished passes are filtered at admission");
+        c.Eq(0L, run.Sweep.FrontierDeferred, "Dec 9 fixture: every admitted frontier column commits");
+        c.True(run.Sweep.Status.Contains("startup frontier 21/21 committed", StringComparison.Ordinal)
+            && run.Log.Contains("startup frontier 21/21 committed"), "Dec 9 fixture: status and finish log report the eligible share");
         NoFrontierFallback(c, run.Sweep, run.EngineLoads, "Dec 9 fixture");
     }
 
@@ -1739,8 +1746,11 @@ public static class DirectImportChecks
     static T SweepField<T>(LodSavegameSweep sweep, string name) =>
         (T)typeof(LodSavegameSweep).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(sweep)!;
 
-    static void SweepCall(LodSavegameSweep sweep, string name) =>
-        typeof(LodSavegameSweep).GetMethod(name, BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(sweep, null);
+    static void SetSweepField(LodSavegameSweep sweep, string name, object value) =>
+        typeof(LodSavegameSweep).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(sweep, value);
+
+    static void SweepCall(LodSavegameSweep sweep, string name, params object[] args) =>
+        typeof(LodSavegameSweep).GetMethod(name, BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(sweep, args);
 
     static void NoFrontierFallback(Check c, LodSavegameSweep sweep, IReadOnlyCollection<long> loads, string label)
     {
@@ -2276,29 +2286,275 @@ public static class DirectImportChecks
         }
     }
 
-    static void UnfinishedPassFallbackTelemetry(Check c)
+    static void UnfinishedPassIsTerminal(Check c)
     {
         using var rig = new Rig(allowFrontier: true);
-        c.True(rig.Import.Status.Contains("0 to the game's loader, 0 vetoed live", StringComparison.Ordinal),
-            "unfinished pass: the status reads as before with none");
-        var server = TestApi.CreateServer((method, _) => method.Name == "get_ElapsedMilliseconds" ? 10_000L : null);
+        var engineLoads = new List<long>();
+        var server = TestApi.CreateServer((method, args) =>
+        {
+            if (method.Name == "get_ElapsedMilliseconds") return 10_000L;
+            if (method.Name == "LoadChunkColumnPriority")
+                engineLoads.Add(LodColumnMap.Key((int)args[0]!, (int)args[1]!));
+            return null;
+        });
         var sweep = new LodSavegameSweep(server, new CaptureLogger(), 16, 0, null, (_, _) => { }, () => 0)
         {
             DirectImport = rig.Import,
         };
-        Admit(c, rig, 10, 10);
-        rig.Import.Admit(20, 20, null, isFrontier: true);
+        var exists = SweepField<LodColumnMap>(sweep, "exists");
+        var tally = SweepField<LodImportTally>(sweep, "importTally");
+        long interior = LodColumnMap.Key(4, 4), frontier = LodColumnMap.Key(24, 24);
+        foreach ((int cx, int cz) in Rectangle(9, 9)) exists.Add(cx, cz);
+        exists.Add(24, 24);
+        tally.Add(interior);
+        tally.Add(frontier);
+        Admit(c, rig, 4, 4);
+        rig.Import.Admit(24, 24, null, isFrontier: true);
         rig.Import.Tick();
-        foreach (LodDirectImportTicket ticket in rig.TakeTickets()) rig.Complete(ticket, EnumDirectImportRead.UnfinishedPass);
+        var tickets = rig.TakeTickets();
+        c.Eq(2, tickets.Count, "unfinished pass: both the interior and frontier reads are in flight");
+
+        // While the audit's frontier read is in flight, normal play fills its neighbourhood.
+        // A plain Deferred here would send this newly interior column to the engine.
+        typeof(LodSavegameSweep).GetProperty("Done")!.SetValue(sweep, true);
+        foreach ((int cx, int cz) in Rectangle(9, 9)) exists.Add(cx + 20, cz + 20);
+        c.Eq(EnumColumnAction.Load, exists.Classify(24, 24), "unfinished pass: the audit target is now interior");
+        var retries = SweepField<Dictionary<long, (int Attempts, long NotBeforeMs)>>(sweep, "auditFrontierRetries");
+        retries.Add(frontier, (1, long.MaxValue));
+        foreach (LodDirectImportTicket ticket in tickets) rig.Complete(ticket, EnumDirectImportRead.UnfinishedPass);
         rig.Import.Tick();
-        c.Eq(1L, rig.Import.UnfinishedPassFallbacks, "unfinished pass: the interior column counts");
-        c.Eq(1L, rig.Import.FrontierUnfinishedPass, "unfinished pass: the frontier one counts as frontier only");
-        c.Eq(1L, rig.Import.Fallbacks, "unfinished pass: only the interior column goes to the game's loader");
-        c.True(rig.Import.Status.Contains("1 to the game's loader (1 unfinished pass), ", StringComparison.Ordinal),
-            "unfinished pass: the status names the unfinished passes | " + rig.Import.Status);
+        c.Eq(2L, rig.Import.UnfinishedPassDeferred, "unfinished pass: both reads count as unfinished");
+        c.Eq(1L, rig.Import.FrontierUnfinishedPass, "unfinished pass: the frontier outcome has its own counter");
+        c.True(rig.Import.Status.Contains("0 to the game's loader", StringComparison.Ordinal)
+            && rig.Import.Status.Contains("2 skipped with unfinished generation", StringComparison.Ordinal),
+            "unfinished pass: status reports deferrals separately from loader fallbacks");
         SweepCall(sweep, "DrainDirectOutcomes");
-        c.True(SweepField<Queue<long>>(sweep, "fallbackQueue").SequenceEqual(new[] { LodColumnMap.Key(10, 10) }),
-            "unfinished pass: the frontier column never enters the fallback queue");
+        c.Eq(0, tally.Pending, "unfinished pass: both keys leave the import tally");
+        c.Eq(0, retries.Count, "unfinished pass: the audit retry state is cleared");
+        c.Eq(0, SweepField<Queue<long>>(sweep, "fallbackQueue").Count,
+            "unfinished pass: neither key enters the fallback queue");
+        SweepCall(sweep, "StepPostStartupFallback", 10_000L);
+        NoFrontierFallback(c, sweep, engineLoads, "unfinished pass, including a post-startup audit");
+    }
+
+    static void IndexedPassAdmission(Check c, string dir)
+    {
+        Directory.CreateDirectory(dir);
+        string save = Path.Combine(dir, "world.vcdbs");
+        var world = FlatWorld();
+        var columns = Rectangle(10, 9).ToArray();
+        long preDone = LodColumnMap.Key(4, 4), unknown = LodColumnMap.Key(5, 4);
+        SavegameDecoderChecks.WriteWorld(save, world, columns, journal: "DELETE");
+        using (var conn = SavegameDecoderChecks.OpenWritable(save))
+        {
+            WriteColumn(conn, FlatWorld(pass: (EnumWorldGenPass)5), 4, 4);
+            SavegameDecoderChecks.Insert(conn, "mapchunk", LodSavegameScan.Index(5, 0, 4), null);
+        }
+        var claims = SavegamePrints(save).Where(pair => pair.Key != preDone && pair.Key != unknown)
+            .ToDictionary(pair => pair.Key, pair => pair.Value);
+
+        foreach (EnumDirectImportMode mode in new[] { EnumDirectImportMode.Enabled, EnumDirectImportMode.Off, EnumDirectImportMode.Shadow })
+        {
+            using var run = new FrontierSweepFixture(Path.Combine(dir, mode.ToString()), save, world.ChunksY, columns,
+                mode: mode, captured: claims);
+            run.RunUntil(c, () => run.Sweep.Done, $"{mode} pass gate: indexed startup finishes");
+            c.True(run.Sweep.UsedSavegameIndex, $"{mode} pass gate: the real savegame index was used");
+            c.Eq(0, run.Reads.Count, $"{mode} pass gate: no private reads for Pass 5 or unknown");
+            c.Eq(0, run.EngineLoads.Count, $"{mode} pass gate: no startup engine loads for Pass 5 or unknown");
+            c.Eq(columns.Length - 2, run.Sweep.RefreshCandidates,
+                $"{mode} pass gate: Pass 5 and unknown are excluded from plan snow registration");
+            c.Eq(0, run.Sweep.ImportPending, $"{mode} pass gate: excluded rows never inflate the tally");
+            var exists = SweepField<LodColumnMap>(run.Sweep, "exists");
+            c.True(exists.Classify(4, 4) == EnumColumnAction.Load && exists.Classify(5, 4) == EnumColumnAction.Load,
+                $"{mode} pass gate: both neighborhoods are otherwise safe to load");
+
+            VerifyPassGatesAfterStartup(c, run.Session.Import, exists, SweepField<LodColumnMap>(run.Sweep, "finished"));
+        }
+    }
+
+    static void VerifyPassGatesAfterStartup(Check c, LodDirectImport direct, LodColumnMap exists, LodColumnMap finished)
+    {
+        EnumDirectImportMode mode = direct.Mode;
+        long preDone = LodColumnMap.Key(4, 4), unknown = LodColumnMap.Key(5, 4);
+        long now = 100_000;
+        var engineLoads = new List<long>();
+        var server = TestApi.CreateServer((method, args) =>
+        {
+            switch (method.Name)
+            {
+                case "get_ElapsedMilliseconds": return now;
+                case "get_RegionSize": return GlobalConstants.ChunkSize * 16;
+                case "get_AllOnlinePlayers": return Array.Empty<IPlayer>();
+                case "GetBool" when Equals(args[0], "snowAccum"): return true;
+                case "LoadChunkColumnPriority": engineLoads.Add(LodColumnMap.Key((int)args[0]!, (int)args[1]!)); break;
+            }
+            return null;
+        });
+        // Run the actual maintenance dispatchers without ticking vanilla's weather simulation.
+        var sweep = new LodSavegameSweep(server, new CaptureLogger(), 256, 256, new WeatherSystemServer(),
+            (_, _) => { }, () => 0, capturedFingerprints: new Dictionary<long, ulong> { [preDone] = 1, [unknown] = 1 })
+        {
+            DirectImport = direct,
+        };
+        SetSweepField(sweep, "active", true);
+        SetSweepField(sweep, "exists", exists);
+        SetSweepField(sweep, "finished", finished);
+        sweep.ObserveLoadedColumn(4, 4);
+        sweep.ObserveLoadedColumn(5, 4);
+        c.Eq(0, sweep.RefreshCandidates, $"{mode} pass gate: load observations do not register unfinished snow candidates");
+
+        var fallback = SweepField<Queue<long>>(sweep, "fallbackQueue");
+        var tally = SweepField<LodImportTally>(sweep, "importTally");
+        foreach (long key in new[] { preDone, unknown })
+        {
+            tally.Add(key);
+            fallback.Enqueue(key);
+        }
+        SweepCall(sweep, "StepFallback", 2, new LodWorkBudget(1000));
+        c.Eq(0, tally.Pending, $"{mode} pass gate: stale fallback entries leave the tally");
+        c.Eq(0, fallback.Count, $"{mode} pass gate: stale fallback entries are drained");
+        c.Eq(0, engineLoads.Count, $"{mode} pass gate: stale fallback entries cause no engine loads");
+
+        var snow = SweepField<LodSnowRefreshScheduler>(sweep, "snowRefresh");
+        snow.Add(4, 4, chunksPerRegion: 16);
+        snow.Add(5, 4, chunksPerRegion: 16);
+        SweepCall(sweep, "TryWakeOneDormantRegion", now);
+        c.Eq(0, engineLoads.Count, $"{mode} pass gate: a stale snow canary cannot load unfinished terrain");
+        c.Eq(2, snow.Signal(0, 0, EnumLodSnowChange.Accumulating),
+            $"{mode} pass gate: both stale snow candidates enter the weather campaign");
+        for (int step = 0; step < 20 && snow.Pending > 0; step++)
+        {
+            now += 50;
+            SweepCall(sweep, "StepRefresh");
+        }
+        c.Eq(0, snow.Pending, $"{mode} pass gate: the weather campaign visits both unfinished candidates");
+        c.Eq(0, engineLoads.Count, $"{mode} pass gate: weather recapture cannot load unfinished terrain");
+
+        var audit = SweepField<List<LodAuditedColumn>>(sweep, "auditScratch");
+        audit.Add(new LodAuditedColumn(preDone, 2, 2));
+        audit.Add(new LodAuditedColumn(unknown, 2, 2));
+        SweepCall(sweep, "ApplyAuditResults");
+        c.Eq(0, engineLoads.Count, $"{mode} pass gate: audit mismatch cannot load unfinished terrain");
+        c.Eq(0L, sweep.AuditMismatches, $"{mode} pass gate: ineligible mismatched claims remain eligible for future audit");
+
+        // A real capture provides completion evidence during this session. The same queued
+        // maintenance paths should now be able to act on this column.
+        sweep.ObserveCaptured(4, 4);
+        c.True(finished.Contains(4, 4), $"{mode} pass gate: live capture promotes Pass 5");
+        snow.BeginPriorityRound();
+        now += 50;
+        SweepCall(sweep, "TryWakeOneDormantRegion", now);
+        c.True(engineLoads.SequenceEqual(new[] { preDone }),
+            $"{mode} pass gate: the promoted column is now eligible as a snow canary");
+        snow.Signal(0, 0, EnumLodSnowChange.Accumulating);
+        for (int step = 0; step < 20 && snow.Pending > 0; step++)
+        {
+            now += 50;
+            SweepCall(sweep, "StepRefresh");
+        }
+        c.True(engineLoads.SequenceEqual(new[] { preDone, preDone }),
+            $"{mode} pass gate: weather refresh loads the promoted column only");
+        audit.Add(new LodAuditedColumn(preDone, 2, 2));
+        audit.Add(new LodAuditedColumn(unknown, 2, 2));
+        SweepCall(sweep, "ApplyAuditResults");
+        c.True(engineLoads.SequenceEqual(new[] { preDone, preDone, preDone }),
+            $"{mode} pass gate: the audit can now recapture the promoted column");
+    }
+
+    static void PausedIndexHandoff(Check c, string dir)
+    {
+        Directory.CreateDirectory(dir);
+        string save = Path.Combine(dir, "world.vcdbs");
+        var world = FlatWorld();
+        var columns = Rectangle(14, 9).ToArray();
+        long unfinished = LodColumnMap.Key(4, 4), nearSpawn = LodColumnMap.Key(5, 4);
+        SavegameDecoderChecks.WriteWorld(save, world, columns, journal: "DELETE");
+        using (var conn = SavegameDecoderChecks.OpenWritable(save))
+            WriteColumn(conn, FlatWorld(pass: (EnumWorldGenPass)5), 4, 4);
+
+        bool paused = false;
+        int pausedEntityOrEngineReads = 0, onlinePlayerListsRead = 0, engineLoads = 0;
+        var playerData = ServerWorldPlayerData.CreateNew("Paused handoff", "paused-index-player");
+        EntityPlayer playerEntity = playerData.EntityPlayer;
+        playerEntity.Pos.X = 30 * GlobalConstants.ChunkSize;
+        playerEntity.Pos.Z = 7 * GlobalConstants.ChunkSize;
+        var player = (ServerPlayer)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(ServerPlayer));
+        typeof(ServerPlayer).GetField("worlddata", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .SetValue(player, playerData);
+        Action<float>? tick = null;
+        var server = TestApi.CreateServer((method, args) =>
+        {
+            if (paused && (method.Name is "get_World" or "get_WorldManager" or "get_AllOnlinePlayers"))
+                pausedEntityOrEngineReads++;
+            switch (method.Name)
+            {
+                case "get_ElapsedMilliseconds": return 100_000L;
+                case "get_DefaultSpawnPosition": return new EntityPos(4 * GlobalConstants.ChunkSize, 0, 4 * GlobalConstants.ChunkSize);
+                case "get_AllOnlinePlayers": onlinePlayerListsRead++; return new IPlayer[] { player };
+                case "RegisterGameTickListener": tick = (Action<float>)args[0]!; return 1L;
+                case "TestMapChunkExists": ((Action<bool>)args[2]!)(false); break;
+                case "LoadChunkColumnPriority": engineLoads++; break;
+            }
+            return null;
+        });
+        using var rig = new Rig(perSecond: 1);
+        using var index = new LodSavegameIndex(new CaptureLogger(), save);
+        var sweep = new LodSavegameSweep(server, new CaptureLogger(), 16, 0, null, (_, _) => { }, () => 0, index)
+        {
+            DirectImport = rig.Import,
+        };
+        sweep.Start();
+        try
+        {
+            c.True(sweep.AwaitingSavegameIndex, "paused handoff: pause begins while the index is awaiting adoption");
+            paused = true;
+            var timeout = Stopwatch.StartNew();
+            while (sweep.DirectAdmitted == 0 && timeout.ElapsedMilliseconds < 10_000)
+            {
+                sweep.StepPausedDirectImport();
+                rig.Import.Tick();
+                Thread.Sleep(2);
+            }
+            c.True(sweep.UsedSavegameIndex && !sweep.AwaitingSavegameIndex,
+                "paused handoff: the paused pump consumes the finished index");
+            c.Eq(1L, sweep.DirectAdmitted, "paused handoff: the paused pump starts direct import");
+            var tickets = rig.TakeTickets();
+            c.True(tickets.Count == 1 && LodColumnMap.Key(tickets[0].Cx, tickets[0].Cz) == nearSpawn,
+                "paused handoff: cached spawn targets the closest eligible column and skips Pass 5");
+            c.False(SweepField<LodColumnMap>(sweep, "finished").Contains(4, 4),
+                "paused handoff: the index's pass proof is used while paused");
+            c.True(SweepField<LodCaptureLedger>(sweep, "ledger").SavegamePrint(unfinished).HasValue,
+                "paused handoff: even an unfinished column's fingerprint is adopted");
+            c.Eq(0, pausedEntityOrEngineReads, "paused handoff: no entity or engine reads while paused");
+            c.Eq(0, onlinePlayerListsRead, "paused handoff: no online player enumeration until resume");
+            c.Eq(0, engineLoads, "paused handoff: no engine load requests while paused");
+
+            paused = false;
+            tick?.Invoke(0.05f);
+            c.True(onlinePlayerListsRead > 0, "paused handoff: targets are read on the first unpaused tick");
+            var order = SweepField<LodSweepOrder>(sweep, "loadOrder");
+            var sortedFor = ((int Cx, int Cz)[])typeof(LodSweepOrder)
+                .GetField("sortedFor", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(order)!;
+            c.True(sortedFor.SequenceEqual(new[] { (30, 7) }),
+                "paused handoff: the first unpaused tick initiates a resort around the live player");
+            timeout.Restart();
+            while (order.Sorts < 2 && timeout.ElapsedMilliseconds < 10_000)
+            {
+                tick?.Invoke(0.05f);
+                Thread.Sleep(2);
+            }
+            rig.Now += 1_000;
+            tick?.Invoke(0.05f);
+            rig.Import.Tick();
+            var resumed = rig.TakeTickets();
+            c.True(resumed.Count == 1 && resumed[0].Cx == 8 && resumed[0].Cz == 4,
+                "paused handoff: the next ticket comes from the player's nearest remaining section");
+            c.Eq(0, engineLoads, "paused handoff: no engine loads are needed when resuming direct import");
+        }
+        finally
+        {
+            sweep.Stop();
+        }
     }
 
     static void CompleteCoverageRule(Check c)
@@ -2338,13 +2594,13 @@ public static class DirectImportChecks
         public readonly LodDirectImport Import;
         public long Now = 100_000;
 
-        public Rig(EnumDirectImportMode mode = EnumDirectImportMode.Enabled, bool allowFrontier = false)
+        public Rig(EnumDirectImportMode mode = EnumDirectImportMode.Enabled, bool allowFrontier = false, int perSecond = 256)
         {
             Ownership.Reset(1);
             Host = new FakeHost(Pipeline);
             var reader = new LodSavegameImportReader(new CaptureLogger(), Path.Combine(Path.GetTempPath(), "no-such-world.vcdbs"));
             Worker = new LodDirectImportWorker(reader, Tables(8), Ownership, mode == EnumDirectImportMode.Shadow, startThread: false);
-            Import = new LodDirectImport(mode, Host, Worker, Ownership, new CaptureLogger(), 8, 256, 128L << 20,
+            Import = new LodDirectImport(mode, Host, Worker, Ownership, new CaptureLogger(), 8, perSecond, 128L << 20,
                 () => Now, allowFrontier);
         }
 
@@ -2720,6 +2976,8 @@ public static class DirectImportChecks
                     Directory.CreateDirectory(path);
                     return path;
                 case "get_SavegameIdentifier": return "direct-import-check";
+                case "GetMapRegion":
+                case "GetMapChunk": return null;
                 case "get_Blocks": return Registry;
                 case "GetBlock" when args?.Length == 1 && args[0] is int id:
                     return id >= 0 && id < Registry.Count ? Registry[id] : null;

@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using Microsoft.Data.Sqlite;
+using Vintagestory.API.Server;
 using VintageHorizons.Net;
 
 namespace VintageHorizons;
@@ -166,13 +167,22 @@ public sealed class LodSavegameScan
     /// Fills <paramref name="into"/> with every column the savegame holds, replacing what
     /// 70,225 paced engine probes answer today. Returns false when the read path is
     /// unavailable or the read failed, and the caller must then fall back to probing.
+    /// If requested, records positive evidence of generation completion in <paramref name="finished"/>.
     /// </summary>
-    public bool ReadExistence(LodColumnMap into, Func<bool>? shouldStop = null) =>
-        reader.ReadTable("mapchunk", "", row =>
+    public bool ReadExistence(LodColumnMap into, Func<bool>? shouldStop = null, LodColumnMap? finished = null) =>
+        reader.ReadTable("mapchunk", finished == null ? "" : ", data", row =>
         {
             long position = row.GetInt64(0);
             if (PositionDimension(position) != 0) return;
-            into.Add(PositionX(position), PositionZ(position));
+            int cx = PositionX(position), cz = PositionZ(position);
+            into.Add(cx, cz);
+            if (finished == null || row.IsDBNull(1)
+                || row.GetBytes(1, 0, null, 0, 0) > LodSavegameImportReader.DefaultMaxChunkRowBytes) return;
+
+            int length = ReadBlob(row);
+            if (LodSavegameColumnDecoder.TryReadMapChunkPass(blobBuffer.AsSpan(0, length), out int pass)
+                && pass == (int)EnumWorldGenPass.Done)
+                finished.Add(cx, cz);
         }, shouldStop);
 
     /// <summary>
@@ -438,6 +448,7 @@ public sealed class LodSavegameScan
         while (offset < blob.Length && shift <= 63)
         {
             byte piece = blob[offset++];
+            if (shift == 63 && piece > 1) return false;
             value |= (ulong)(piece & 0x7F) << shift;
             if (piece < 0x80) return true;
             shift += 7;

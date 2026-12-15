@@ -59,6 +59,10 @@ public class LodSavegameSweep
 
     /// <summary>Which positions hold generated terrain, and the safety rule over them.</summary>
     LodColumnMap exists = new();
+    LodColumnMap? finished;
+    LodColumnMap? capturedWhileIndexing;
+
+    bool IsPassFinished(int cx, int cz) => finished == null || finished.Contains(cx, cz);
 
     /// <summary>Which columns may be skipped, and when a capture has earned its fingerprint.</summary>
     readonly LodCaptureLedger ledger;
@@ -100,10 +104,12 @@ public class LodSavegameSweep
 
     int spawnCx;
     int spawnCz;
+    internal (int Cx, int Cz) SpawnChunk => (spawnCx, spawnCz);
 
     /// <summary>Every explored column, nearest a player first. See <see cref="LodSweepOrder"/>.</summary>
     readonly LodSweepOrder loadOrder = new();
     long nextResortCheckMs;
+    bool needsUnpausedResort;
 
     /// <summary>How often the load pass asks whether the players have moved enough to re-sort.</summary>
     const long ResortCheckMs = 5_000;
@@ -526,35 +532,8 @@ public class LodSavegameSweep
 
         if (savegameIndex.TryTake(out LodSavegameIndexResult? indexed) && indexed != null)
         {
-            // Columns the game loaded while the file was being read (ObserveLoadedColumn) are
-            // already in `exists` and are newer than the read: merge them in rather than
-            // replacing the map and losing them.
-            LodSweepPlan.MergeObserved(indexed.Exists, exists);
-            exists = indexed.Exists;
-            ledger.SetSavegame(indexed.Fingerprints);
-            AwaitingSavegameIndex = false;
-            UsedSavegameIndex = true;
-            Probing = false;
-            reported = 0;
-
-            // The audit checks the claims this cache makes, so its rotation is built once
-            // the savegame truth is known. It grows as the sweep proves more columns; a
-            // column captured after this is picked up on the next pass.
-            auditOrder = ledger.CapturedKeys();
-            auditCursor = 0;
-
+            AdoptSavegameIndex(indexed);
             BeginLoadOrder();
-
-            logger.Detail(
-                "Savegame sweep: {0} columns hold generated terrain, read from the savegame "
-                + "itself rather than by probing the engine. {1} carry a fingerprint this cache "
-                + "already matches and will be skipped. Loading the rest with a complete "
-                + "neighbourhood, nearest a player first.{2}",
-                exists.Count, ledger.AlreadyCapturedCount,
-                auditPerSecond > 0
-                    ? $" Afterwards {auditPerSecond} columns/s are re-read in the background and "
-                        + "compared against what this cache proved it captured."
-                    : "");
             return;
         }
 
@@ -563,11 +542,40 @@ public class LodSavegameSweep
         // Failed. The probe pass below is what every build did before the read path existed,
         // which is the point of it being an accelerator - except for where it is centred.
         AwaitingSavegameIndex = false;
+        capturedWhileIndexing = null;
         Probing = true;
         logger.Notification(
             "Savegame sweep: reading the savegame directly was not available, so the engine is "
             + "asked about each position instead. That can only cover a bounded area: {0} blocks "
             + "around the first player to join.", FallbackRadiusChunks * GlobalConstants.ChunkSize);
+    }
+
+    void AdoptSavegameIndex(LodSavegameIndexResult indexed)
+    {
+        // Keep live observations made while the index was reading its snapshot.
+        LodSweepPlan.MergeObserved(indexed.Exists, exists);
+        exists = indexed.Exists;
+        finished = indexed.Finished;
+        if (finished != null && capturedWhileIndexing != null)
+            LodSweepPlan.MergeObserved(finished, capturedWhileIndexing);
+        capturedWhileIndexing = null;
+        ledger.SetSavegame(indexed.Fingerprints);
+        AwaitingSavegameIndex = false;
+        UsedSavegameIndex = true;
+        Probing = false;
+        reported = 0;
+
+        auditOrder = ledger.CapturedKeys();
+        auditCursor = 0;
+
+        logger.Detail(
+            "Savegame sweep: {0} columns read directly from the savegame. "
+            + "{1} have matching cache fingerprints. Loading finished columns with a complete neighbourhood.{2}",
+            exists.Count, ledger.AlreadyCapturedCount,
+            auditPerSecond > 0
+                ? $" Afterwards {auditPerSecond} columns/s are re-read in the background and "
+                    + "compared against what this cache proved it captured."
+                : "");
     }
 
     /// <summary>
@@ -591,7 +599,15 @@ public class LodSavegameSweep
     /// <summary>Hands every known explored column to the load pass, ordered off-thread.</summary>
     void BeginLoadOrder()
     {
+        long[] keys = BeginPlan();
+        loadOrder.Begin(keys, LoadTargets());
+        nextResortCheckMs = sapi.World.ElapsedMilliseconds + ResortCheckMs;
+    }
+
+    long[] BeginPlan()
+    {
         long[] keys = exists.KeysSnapshot();
+        long[]? finishedKeys = finished?.KeysSnapshot();
 
         // Every column is classified once, by the same rule the load pass applies at dispatch,
         // but off the server thread: a long-played world holds tens of thousands of columns and
@@ -611,14 +627,20 @@ public class LodSavegameSweep
             long started = System.Diagnostics.Stopwatch.GetTimestamp();
             var local = new LodColumnMap();
             foreach (long key in keys) local.Add(LodColumnMap.KeyCx(key), LodColumnMap.KeyCz(key));
-            LodSweepPlan plan = LodSweepPlan.Classify(keys, local, already);
+            LodColumnMap? localFinished = null;
+            if (finishedKeys != null)
+            {
+                localFinished = new LodColumnMap();
+                foreach (long key in finishedKeys)
+                    localFinished.Add(LodColumnMap.KeyCx(key), LodColumnMap.KeyCz(key));
+            }
+            LodSweepPlan plan = LodSweepPlan.Classify(keys, local, already, localFinished);
             return (plan, (long)System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         });
         importRate.Clear();
         importCompleted = 0;
 
-        loadOrder.Begin(keys, LoadTargets());
-        nextResortCheckMs = sapi.World.ElapsedMilliseconds + ResortCheckMs;
+        return keys;
     }
 
     /// <summary>
@@ -654,10 +676,10 @@ public class LodSavegameSweep
         snowPending = plan.ExistingKeys;
         snowPendingCursor = 0;
         logger.Detail(
-            "Savegame sweep plan: {0} real columns of {1}; {2} to import, {3} on the frontier, "
-            + "{4} already captured; classified off-thread in {5} ms.",
+            "Savegame sweep plan: {0} eligible columns of {1}; {2} to import, {3} on the frontier, "
+            + "{4} already captured, {5} unfinished or unknown; classified off-thread in {6} ms.",
             plan.ExistingKeys.Count, planningColumns, importTally.Pending, plan.FrontierKeys.Count,
-            plan.AlreadyCapturedCount, ms);
+            plan.AlreadyCapturedCount, plan.UnfinishedCount, ms);
         return true;
     }
 
@@ -671,7 +693,8 @@ public class LodSavegameSweep
         while (snowPendingCursor < snowPending.Count)
         {
             long key = snowPending[snowPendingCursor++];
-            snowRefresh.Add(LodColumnMap.KeyCx(key), LodColumnMap.KeyCz(key), chunksPerRegion);
+            int cx = LodColumnMap.KeyCx(key), cz = LodColumnMap.KeyCz(key);
+            if (IsPassFinished(cx, cz)) snowRefresh.Add(cx, cz, chunksPerRegion);
             if ((++n & 63) == 0 && budget.Expired) break;
         }
         if (snowPendingCursor >= snowPending.Count) snowPending = null;
@@ -690,7 +713,8 @@ public class LodSavegameSweep
         {
             fallbackQueued.Remove(key);
             int cx = LodColumnMap.KeyCx(key), cz = LodColumnMap.KeyCz(key);
-            if (exists.Classify(cx, cz) != EnumColumnAction.Load || ledger.AlreadyCaptured(key))
+            if (!IsPassFinished(cx, cz) || exists.Classify(cx, cz) != EnumColumnAction.Load
+                || ledger.AlreadyCaptured(key))
             {
                 importTally.Remove(key);
                 continue;
@@ -734,6 +758,7 @@ public class LodSavegameSweep
         if (DirectImport == null) return;
         while (DirectImport.TryTakeOutcome(out LodDirectImportOutcome outcome))
         {
+            int cx = LodColumnMap.KeyCx(outcome.Key), cz = LodColumnMap.KeyCz(outcome.Key);
             switch (outcome.Outcome)
             {
                 case EnumDirectImportOutcome.Committed:
@@ -749,6 +774,11 @@ public class LodSavegameSweep
                     break;
                 case EnumDirectImportOutcome.Fallback:
                     if (outcome.IsFrontier) goto case EnumDirectImportOutcome.Deferred;
+                    if (!IsPassFinished(cx, cz))
+                    {
+                        importTally.Remove(outcome.Key);
+                        break;
+                    }
                     if (fallbackQueued.Add(outcome.Key)) fallbackQueue.Enqueue(outcome.Key);
                     break;
                 case EnumDirectImportOutcome.Failed:
@@ -759,16 +789,28 @@ public class LodSavegameSweep
                     if (!Done || wasPending) ImportIncomplete++;
                     else ScheduleAuditFrontierRetry(outcome);
                     break;
+                case EnumDirectImportOutcome.Unfinished:
+                    importTally.Remove(outcome.Key);
+                    auditFrontierRetries.Remove(outcome.Key);
+                    if (auditFrontierQueue.Contains(outcome.Key))
+                    {
+                        int queued = auditFrontierQueue.Count;
+                        for (int i = 0; i < queued; i++)
+                        {
+                            long key = auditFrontierQueue.Dequeue();
+                            if (key != outcome.Key) auditFrontierQueue.Enqueue(key);
+                        }
+                    }
+                    break;
                 case EnumDirectImportOutcome.Deferred:
                     // Unclaimed and left for the next sweep or audit; no longer this import's work.
                     importTally.Remove(outcome.Key);
                     DirectDeferred++;
                     // If a post-startup frontier recapture deferred after its missing neighbours
                     // arrived, it is now safely interior and the engine loader can finish it.
-                    if (Done && outcome.IsFrontier && !ledger.AlreadyCaptured(outcome.Key))
+                    if (Done && outcome.IsFrontier && IsPassFinished(cx, cz) && !ledger.AlreadyCaptured(outcome.Key))
                     {
-                        EnumColumnAction current = exists.Classify(
-                            LodColumnMap.KeyCx(outcome.Key), LodColumnMap.KeyCz(outcome.Key));
+                        EnumColumnAction current = exists.Classify(cx, cz);
                         if (current == EnumColumnAction.Load)
                         {
                             auditFrontierRetries.Remove(outcome.Key);
@@ -847,8 +889,14 @@ public class LodSavegameSweep
     /// A fresh capture of this column was applied at <paramref name="sequence"/>. Lets a
     /// submitted recapture be satisfied only by a capture scheduled after submission.
     /// </summary>
-    public void ObserveCaptured(int cx, int cz, long sequence = long.MaxValue) =>
+    public void ObserveCaptured(int cx, int cz, long sequence = long.MaxValue)
+    {
         ledger.MarkCaptured(LodColumnMap.Key(cx, cz), sequence);
+        if (AwaitingSavegameIndex)
+            (capturedWhileIndexing ??= new LodColumnMap()).Add(cx, cz);
+        if (finished?.Add(cx, cz) == true && active)
+            snowRefresh.Add(cx, cz, chunksPerRegion);
+    }
 
     /// <summary>
     /// The background audit: re-read a rotating slice of the world from the savegame and
@@ -945,6 +993,7 @@ public class LodSavegameSweep
 
             int cx = LodColumnMap.KeyCx(audited.Key);
             int cz = LodColumnMap.KeyCz(audited.Key);
+            if (!IsPassFinished(cx, cz)) continue;
             EnumColumnAction action = exists.Classify(cx, cz);
 
             // Frontier recapture may only use the read-only path. The engine still needs the
@@ -1058,6 +1107,12 @@ public class LodSavegameSweep
         while (!budget.Expired && auditFrontierQueue.TryPeek(out long key))
         {
             int cx = LodColumnMap.KeyCx(key), cz = LodColumnMap.KeyCz(key);
+            if (!IsPassFinished(cx, cz))
+            {
+                auditFrontierQueue.Dequeue();
+                auditFrontierRetries.Remove(key);
+                continue;
+            }
             EnumDirectAdmit admit = direct.Check(cx, cz);
             if (admit == EnumDirectAdmit.Full) break;
             auditFrontierQueue.Dequeue();
@@ -1232,8 +1287,9 @@ public class LodSavegameSweep
     public void Start()
     {
         active = true;
-        spawnCx = (int)sapi.World.DefaultSpawnPosition.X / GlobalConstants.ChunkSize;
-        spawnCz = (int)sapi.World.DefaultSpawnPosition.Z / GlobalConstants.ChunkSize;
+        var spawn = sapi.World.DefaultSpawnPosition;
+        spawnCx = (int)Math.Floor((spawn?.X ?? 0) / GlobalConstants.ChunkSize);
+        spawnCz = (int)Math.Floor((spawn?.Z ?? 0) / GlobalConstants.ChunkSize);
         ObserveOtherGenerationQueue();
 
         if (savegameIndex != null)
@@ -1437,11 +1493,13 @@ public class LodSavegameSweep
                 + "sweep carries on in its previous order.", sortError.Message);
             loadOrder.ClearError();
         }
-        if (now >= nextResortCheckMs)
+        if (needsUnpausedResort || now >= nextResortCheckMs)
         {
             nextResortCheckMs = now + ResortCheckMs;
             (int Cx, int Cz)[] targets = LoadTargets();
-            if (loadOrder.WantsResort(targets, ResortMoveChunks)) loadOrder.Resort(targets);
+            if (needsUnpausedResort || loadOrder.WantsResort(targets, ResortMoveChunks))
+                loadOrder.Resort(targets);
+            needsUnpausedResort = false;
         }
 
         var tickBudget = new LodWorkBudget(TickWorkBudgetMs);
@@ -1456,6 +1514,12 @@ public class LodSavegameSweep
         {
             int cx = LodColumnMap.KeyCx(key);
             int cz = LodColumnMap.KeyCz(key);
+            if (!IsPassFinished(cx, cz))
+            {
+                loadOrder.Advance();
+                importTally.Remove(key);
+                continue;
+            }
             bool alreadyCaptured = ledger.AlreadyCaptured(key);
             EnumSweepColumnAction action = LodSweepDecision.Decide(exists.Classify(cx, cz), alreadyCaptured);
             bool frontier = action == EnumSweepColumnAction.Frontier;
@@ -1612,8 +1676,17 @@ public class LodSavegameSweep
     /// </summary>
     internal void StepPausedDirectImport()
     {
-        if (!active || Probing || AwaitingSavegameIndex || Done || verifying
+        if (!active || Done || verifying
             || DirectImport is not { Accepting: true } direct) return;
+
+        if (AwaitingSavegameIndex)
+        {
+            if (savegameIndex?.TryTake(out LodSavegameIndexResult? indexed) != true || indexed == null) return;
+            AdoptSavegameIndex(indexed);
+            loadOrder.Begin(BeginPlan(), new[] { (spawnCx, spawnCz) });
+            needsUnpausedResort = true;
+        }
+        if (Probing) return;
 
         DrainDirectOutcomes();
         if (!StepPlanning()) return;
@@ -1624,6 +1697,12 @@ public class LodSavegameSweep
         {
             int cx = LodColumnMap.KeyCx(key);
             int cz = LodColumnMap.KeyCz(key);
+            if (!IsPassFinished(cx, cz))
+            {
+                loadOrder.Advance();
+                importTally.Remove(key);
+                continue;
+            }
             bool alreadyCaptured = ledger.AlreadyCaptured(key);
             EnumSweepColumnAction action = LodSweepDecision.Decide(exists.Classify(cx, cz), alreadyCaptured);
             bool frontier = action == EnumSweepColumnAction.Frontier;
@@ -1788,7 +1867,7 @@ public class LodSavegameSweep
     {
         if (!active) return;
         exists.Add(cx, cz);
-        snowRefresh.Add(cx, cz, chunksPerRegion);
+        if (!AwaitingSavegameIndex && IsPassFinished(cx, cz)) snowRefresh.Add(cx, cz, chunksPerRegion);
         if (Done && weather != null)
         {
             QueueWeatherPoll(LodColumnMap.Key(
@@ -1926,7 +2005,8 @@ public class LodSavegameSweep
             targets,
             regionKey => sapi.WorldManager.GetMapRegion(regionKey) != null,
             (candidateX, candidateZ) =>
-                exists.Classify(candidateX, candidateZ) == EnumColumnAction.Load,
+                IsPassFinished(candidateX, candidateZ)
+                && exists.Classify(candidateX, candidateZ) == EnumColumnAction.Load,
             QueueWeatherPoll,
             MaxCanarySafetyChecksPerTick,
             now,
@@ -2073,7 +2153,7 @@ public class LodSavegameSweep
             // Re-prove the neighbourhood for every campaign. A candidate may have been a frontier
             // column at startup, and loading it before ordinary exploration filled the edge
             // would violate the sweep's central promise by invoking worldgen.
-            if (exists.Classify(cx, cz) != EnumColumnAction.Load) continue;
+            if (!IsPassFinished(cx, cz) || exists.Classify(cx, cz) != EnumColumnAction.Load) continue;
 
             if (sapi.WorldManager.GetMapChunk(cx, cz) != null)
             {
@@ -2278,7 +2358,7 @@ internal static class LodSweepDecision
 /// applies again at dispatch (<see cref="LodSweepDecision"/>), so the two cannot disagree about
 /// what counts as work. Only <see cref="LoadKeys"/> is import work; the other lists exist so the
 /// things that are not work are not lost: frontier columns feed the absence check, and every real
-/// column - matches and edges included - stays a snow-maintenance candidate. Game-free.
+/// finished column, including matches and edges, stays a snow-maintenance candidate. Game-free.
 /// </summary>
 internal sealed class LodSweepPlan
 {
@@ -2288,29 +2368,32 @@ internal sealed class LodSweepPlan
     /// <summary>Held columns with a missing neighbour; the sweep will refuse to load these.</summary>
     public List<long> FrontierKeys { get; } = new();
 
-    /// <summary>Every column the savegame holds, whatever happens to it.</summary>
+    /// <summary>Every eligible snow candidate the savegame holds.</summary>
     public List<long> ExistingKeys { get; } = new();
 
     /// <summary>Columns skipped because the cache already proved it holds this content.</summary>
     public int AlreadyCapturedCount { get; private set; }
+
+    public int UnfinishedCount { get; private set; }
 
     /// <summary>
     /// Classifies each key once. A key the map does not hold is ignored: it is not in the
     /// savegame, so it is neither work nor something to maintain.
     /// </summary>
     public static LodSweepPlan Classify(IReadOnlyList<long> keys, LodColumnMap exists,
-        LodCaptureLedger ledger) =>
-        Classify(keys, exists, i => ledger.AlreadyCaptured(keys[i]));
+        LodCaptureLedger ledger, LodColumnMap? finished = null) =>
+        Classify(keys, exists, i => ledger.AlreadyCaptured(keys[i]), finished);
 
     /// <summary>
     /// As above, over a captured-flag array taken beside <paramref name="keys"/> (same index),
     /// so a background thread can classify without touching the owner thread's ledger.
     /// </summary>
     public static LodSweepPlan Classify(IReadOnlyList<long> keys, LodColumnMap exists,
-        bool[] alreadyCaptured) => Classify(keys, exists, i => alreadyCaptured[i]);
+        bool[] alreadyCaptured, LodColumnMap? finished = null) =>
+        Classify(keys, exists, i => alreadyCaptured[i], finished);
 
     static LodSweepPlan Classify(IReadOnlyList<long> keys, LodColumnMap exists,
-        System.Func<int, bool> alreadyCaptured)
+        System.Func<int, bool> alreadyCaptured, LodColumnMap? finished)
     {
         var plan = new LodSweepPlan();
         for (int i = 0; i < keys.Count; i++)
@@ -2318,6 +2401,11 @@ internal sealed class LodSweepPlan
             long key = keys[i];
             int cx = LodColumnMap.KeyCx(key), cz = LodColumnMap.KeyCz(key);
             if (!exists.Contains(cx, cz)) continue;
+            if (finished != null && !finished.Contains(cx, cz))
+            {
+                plan.UnfinishedCount++;
+                continue;
+            }
 
             // Asked first: a column the cache already holds needs no neighbourhood test, which
             // is 81 lookups, and it can never be work either way. Its frontier status is not
@@ -2566,6 +2654,7 @@ internal sealed class LodSweepOrder
     HashSet<long>? skip;
     HashSet<long>? visitedWhileSorting;
     Task<long[]>? sorting;
+    long[]? initialKeys;
     (int Cx, int Cz)[] sortedFor = Array.Empty<(int, int)>();
 
     /// <summary>Columns in the pass when it started.</summary>
@@ -2594,6 +2683,7 @@ internal sealed class LodSweepOrder
         order = Array.Empty<long>();
         cursor = 0;
         skip = null;
+        initialKeys = keys;
         StartSort(keys, 0, null, targets);
     }
 
@@ -2625,8 +2715,9 @@ internal sealed class LodSweepOrder
     /// <summary>Sorts what is left for new targets; the current order serves until it is ready.</summary>
     public void Resort((int Cx, int Cz)[] targets)
     {
-        if (sorting != null) return;
-        StartSort(order, cursor, skip, targets);
+        // Resuming before the spawn sort lands can replace it immediately.
+        if (initialKeys != null) StartSort(initialKeys, 0, null, targets);
+        else if (sorting == null) StartSort(order, cursor, skip, targets);
     }
 
     void StartSort(long[] from, int start, HashSet<long>? alreadyVisited, (int Cx, int Cz)[] targets)
@@ -2653,6 +2744,7 @@ internal sealed class LodSweepOrder
             LastError = sorting.Exception?.GetBaseException();
         }
         sorting = null;
+        initialKeys = null;
         visitedWhileSorting = null;
     }
 

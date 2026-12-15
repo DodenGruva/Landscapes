@@ -45,6 +45,7 @@ public static class SavegameDecoderChecks
             CaptureKinds(c);
             ParityCorpus(c, Path.Combine(dir, "corpus.vcdbs"));
             TallWorld(c, Path.Combine(dir, "tall.vcdbs"));
+            MapChunkPassReading(c);
             MapChunkFailures(c);
             ChunkRowFailures(c);
             BlockEntityFailures(c);
@@ -871,6 +872,27 @@ public static class SavegameDecoderChecks
         return decoder.Decode(Rows(map, rows), out _, out reason);
     }
 
+    static void MapChunkPassReading(Check c)
+    {
+        byte[] done = VarintField(4, 6), preDone = VarintField(4, 5);
+        c.True(LodSavegameColumnDecoder.TryReadMapChunkPass(done, out int pass) && pass == 6,
+            "the pass reader accepts Done (6)");
+        c.True(LodSavegameColumnDecoder.TryReadMapChunkPass(preDone, out pass) && pass == 5,
+            "the pass reader distinguishes PreDone (5)");
+        c.True(LodSavegameColumnDecoder.TryReadMapChunkPass(Concat(new[] { done, preDone }), out pass) && pass == 5,
+            "the last generation pass field wins");
+        c.True(LodSavegameColumnDecoder.TryReadMapChunkPass(VarintField(3, 40), out pass) && pass == 0,
+            "an absent generation pass has the protobuf default of zero");
+        c.False(LodSavegameColumnDecoder.TryReadMapChunkPass(new byte[] { 0x20, 0x80 }, out _),
+            "the pass reader rejects a truncated pass varint");
+        c.False(LodSavegameColumnDecoder.TryReadMapChunkPass(LengthField(4, new byte[] { 6 }), out _),
+            "the pass reader rejects field 4 with the wrong wire type");
+        c.False(LodSavegameColumnDecoder.TryReadMapChunkPass(Concat(new[] { done, new byte[] { 0 } }), out _),
+            "the pass reader rejects a malformed tag after a completed pass");
+        c.False(LodSavegameColumnDecoder.TryReadMapChunkPass(Concat(new[] { done, new byte[] { 0x2A, 0x01 } }), out _),
+            "the pass reader rejects a truncated skipped field after a completed pass");
+    }
+
     static void MapChunkFailures(Check c)
     {
         FixtureWorld world = SmallWorld();
@@ -882,11 +904,13 @@ public static class SavegameDecoderChecks
             "the engine's own map chunk bytes decode");
         c.True(rain != null && rain[1 * 32 + 1] == 41 && rain[0] == 40 && pass == (int)EnumWorldGenPass.Done,
             "to its rain map and its finished pass");
+        c.True(LodSavegameColumnDecoder.TryReadMapChunkPass(map, out int quickPass) && quickPass == pass,
+            "the pass reader agrees with the full decoder on engine map chunk bytes");
 
         world.Pass = EnumWorldGenPass.Terrain;
         (byte[] early, _) = BuildColumn(world, 0, 0);
         c.Eq(EnumColumnDecodeOutcome.FallbackRequired, DecodeOutcome(early, rows, out reason),
-            "a column stopped at an earlier generation pass goes to the game's loader");
+            "a column stopped at an earlier generation pass cannot be decoded");
         c.True(reason.Contains("pass"), "and says which pass");
 
         ServerMapChunk shortMap = ServerMapChunk.CreateNew(null);
@@ -896,6 +920,12 @@ public static class SavegameDecoderChecks
             "a rain map of 1,023 heights is not one the game wrote");
 
         var decoder = new LodSavegameColumnDecoder(Context(2));
+        var missingVertical = Rows(early, rows);
+        missingVertical.Chunks[1] = null;
+        c.Eq(EnumColumnDecodeOutcome.FallbackRequired,
+            decoder.Decode(missingVertical, out _, out reason, out bool unfinished),
+            "a missing vertical row does not mask the unfinished generation pass");
+        c.True(unfinished && reason.Contains("pass"), "the decoder identifies the unfinished pass for routing");
         var noMap = Rows(map, rows);
         noMap.MapChunk = null;
         c.Eq(EnumColumnDecodeOutcome.Missing, decoder.Decode(noMap, out _, out _), "no map chunk is missing, not corrupt");
