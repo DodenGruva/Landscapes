@@ -94,6 +94,8 @@ public static class ConfigChecks
         // exists, so it costs no worldgen and reveals nowhere a player has not been.
         c.True(config.SweepSavegame, "savegame sweeping is on by default");
         c.True(config.SweepEnabled, "the defaults leave sweeping enabled");
+        c.Eq(64, config.DirectImportColumnsPerSecond,
+            "direct import admits up to 64 columns per second by default");
         c.Eq(1, config.RefreshColumnsPerSecond,
             "existing terrain refreshes at one column per second by default");
         c.True(config.RefreshEnabled, "the defaults leave automatic snow refresh enabled");
@@ -197,6 +199,10 @@ public static class ConfigChecks
             "sweep rate is capped");
         c.Eq(1, Sanitized(cfg => cfg.SweepColumnsPerSecond = 0).SweepColumnsPerSecond,
             "a zero sweep rate becomes one, not a stall");
+        c.Eq(512, Sanitized(cfg => cfg.DirectImportColumnsPerSecond = 1000).DirectImportColumnsPerSecond,
+            "direct import rate is capped at 512 columns per second");
+        c.Eq(1, Sanitized(cfg => cfg.DirectImportColumnsPerSecond = 0).DirectImportColumnsPerSecond,
+            "a zero direct import rate becomes one");
         c.Eq(16, Sanitized(cfg => cfg.RefreshColumnsPerSecond = 1000).RefreshColumnsPerSecond,
             "the snow campaign rate cannot exceed the tested startup cadence");
         c.Eq(0, Sanitized(cfg => cfg.RefreshColumnsPerSecond = -1).RefreshColumnsPerSecond,

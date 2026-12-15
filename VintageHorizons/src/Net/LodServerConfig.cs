@@ -121,7 +121,7 @@ public class LodServerConfig
     /// the engine and player gates do not hold it; memory, dirty sections and the storage queue
     /// do (<see cref="LodDirectImportBudget"/>).
     /// </summary>
-    public int DirectImportColumnsPerSecond = 32;
+    public int DirectImportColumnsPerSecond = 64;
 
     /// <summary>
     /// Clean, durable sections the server keeps in RAM before evicting the oldest, in MiB. A
@@ -332,7 +332,7 @@ public class LodServerConfig
         SweepRadiusChunks = null;
         SweepColumnsPerSecond = Math.Clamp(SweepColumnsPerSecond, 1, 64);
         DirectSavegameImport = ParseDirectImportMode(DirectSavegameImport).ToString().ToLowerInvariant();
-        DirectImportColumnsPerSecond = Math.Clamp(DirectImportColumnsPerSecond, 1, 256);
+        DirectImportColumnsPerSecond = Math.Clamp(DirectImportColumnsPerSecond, 1, 512);
         ServerResidentSectionMiB = Math.Clamp(ServerResidentSectionMiB, 16, 4096);
         // Snow campaigns get a lower ceiling than the finite startup pass. Sixteen is the
         // already-tested startup cadence; the ordinary background default remains one.

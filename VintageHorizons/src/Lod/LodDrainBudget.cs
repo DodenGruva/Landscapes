@@ -20,6 +20,7 @@ internal struct LodDrainBudget
 
     public int Items { get; private set; }
     public long Bytes { get; private set; }
+    public readonly bool Expired => timestamp() >= deadline;
 
     // Struct construction with `new LodDrainBudget()` otherwise zero-initializes every
     // field instead of selecting an overload whose arguments happen to be optional.
@@ -52,7 +53,7 @@ internal struct LodDrainBudget
     {
         estimatedBytes = Math.Max(0, estimatedBytes);
         if (Items > 0
-            && (timestamp() >= deadline || WouldExceedByteLimit(estimatedBytes))) return false;
+            && (Expired || WouldExceedByteLimit(estimatedBytes))) return false;
 
         Items++;
         Bytes = SaturatingAdd(Bytes, estimatedBytes);

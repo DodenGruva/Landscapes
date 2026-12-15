@@ -169,9 +169,10 @@ public class LodPipeline
 {
     const int CaptureSchedulesPerTick = 8;
     const int CaptureAppliesPerTick = 8;
-    const int PropagationsPerTick = 3;
-    const int MaxMipBacklog = 12;
+    internal const int PropagationsPerTick = 3;
+    internal const int MaxMipBacklog = 12;
     internal const int PersistenceSnapshotsPerTick = 8;
+    internal LodPipelineTickBudgets DefaultBudgets { get; set; } = LodPipelineTickBudgets.ClientDefault;
     internal const long PersistenceCheckpointIntervalMs = 30_000;
     const int MaxWorkerCaptureBacklog = 24;
     const int TextureSlotBackfillEntriesPerTick = 256;
@@ -830,7 +831,9 @@ public class LodPipeline
     /// engine's chunks; results already captured, section reloads, direct-import publication, mips,
     /// saves, checkpoints and claim handling all still run, so a paused import never stalls on them.
     /// </summary>
-    public void Tick(bool scheduleLiveCaptures = true)
+    public void Tick(bool scheduleLiveCaptures = true) => Tick(scheduleLiveCaptures, DefaultBudgets);
+
+    internal void Tick(bool scheduleLiveCaptures, LodPipelineTickBudgets budgets)
     {
         if (!Active) return;
 
@@ -864,7 +867,7 @@ public class LodPipeline
         if (AfterCaptureApply != null)
         {
             phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
-            AfterCaptureApply();
+            AfterCaptureApply(budgets.DirectApplyMaxBytes, budgets.DirectApplyMaxMs);
             DirectImportApplyCost.Add(phaseStart);
         }
         InvalidateLiveOwnedClaims();
@@ -877,15 +880,15 @@ public class LodPipeline
         }
 
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
-        ApplyMipResults();
+        ApplyMipResults(budgets);
         MipApplyCost.Add(phaseStart);
 
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
-        ScheduleMipJobs();
+        ScheduleMipJobs(budgets);
         MipScheduleCost.Add(phaseStart);
 
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
-        PumpPersistenceCheckpoint();
+        PumpPersistenceCheckpoint(budgets);
         SaveSnapshotCost.Add(phaseStart);
         tickCounter++;
     }
@@ -1020,21 +1023,21 @@ public class LodPipeline
         if (ready != null) storageThread.SaveSiblingMerges(ready);
     }
 
-    void ApplyMipResults()
+    void ApplyMipResults(LodPipelineTickBudgets budgets)
     {
-        for (int n = 0; n < PropagationsPerTick && Worker.MipResults.TryDequeue(out MipResult? result); n++)
+        for (int n = 0; n < budgets.MipPropagationsPerTick && Worker.MipResults.TryDequeue(out MipResult? result); n++)
         {
             if (result.Epoch == worldEpoch) World.CompletePropagation(result);
         }
     }
 
-    void ScheduleMipJobs()
+    void ScheduleMipJobs(LodPipelineTickBudgets budgets)
     {
-        int capacity = MaxMipBacklog - World.MipInFlightCount;
+        int capacity = budgets.MipMaxBacklog - World.MipInFlightCount;
         if (capacity <= 0) return;
         // A parent votes a wet slab as its liquid, which needs this world's liquid ids.
         foreach (MipJob job in World.CreatePropagationJobs(
-            worldEpoch, Math.Min(PropagationsPerTick, capacity),
+            worldEpoch, Math.Min(budgets.MipPropagationsPerTick, capacity),
             api.World.Blocks.Count > 0 ? WetLiquids : null))
         {
             Worker.EnqueueMip(job);
@@ -1581,7 +1584,7 @@ public class LodPipeline
     public Action<int, int>? DirectClaimInvalidated;
 
     /// <summary>Called after live capture results are applied each tick; the direct import publishes here.</summary>
-    public Action? AfterCaptureApply;
+    internal Action<long, double>? AfterCaptureApply;
 
     public long DirectColumnsApplied { get; private set; }
     public long DirectGroupsApplied { get; private set; }
@@ -2042,7 +2045,7 @@ public class LodPipeline
     /// Snapshot creation must stay on this thread because sections mutate in place, but
     /// its elapsed time, bytes and item count are bounded; compression and I/O are not.
     /// </summary>
-    void PumpPersistenceCheckpoint()
+    void PumpPersistenceCheckpoint(LodPipelineTickBudgets budgets)
     {
         if (store == null || storageThread == null) return;
 
@@ -2071,8 +2074,8 @@ public class LodPipeline
         }
 
         storageClock.Restart();
-        var drain = new LodDrainBudget();
-        int remaining = PersistenceSnapshotsPerTick;
+        var drain = new LodDrainBudget(budgets.SnapshotMaxBytes, budgets.SnapshotMaxMs);
+        int remaining = budgets.SnapshotsPerTick;
         while (remaining > 0 && persistenceCheckpointKeys.TryDequeue(out long key))
         {
             long revision = World.PersistenceRevision(key);

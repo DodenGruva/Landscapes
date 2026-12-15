@@ -93,7 +93,7 @@ internal sealed class LodDirectImportResult
 /// the column decoder and the capture of what they produce, on a thread of its own. Nothing it
 /// does goes through <see cref="LodWorker"/>'s capture queue, whose 24-deep backlog would stall
 /// live captures behind an import; its results wait in a queue of their own, which the owning
-/// thread drains only after every live result (<see cref="LodDirectImport.ApplyReady"/>).
+/// thread drains only after every live result (<see cref="LodDirectImport.ApplyReady(long, double)"/>).
 ///
 /// It reads the live-ownership tracker between reading and decoding and again after capture, so
 /// a column the game touches meanwhile is dropped as early as possible; publication proves it

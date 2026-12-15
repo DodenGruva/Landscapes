@@ -1713,7 +1713,7 @@ public class LodSavegameSweep
             {
                 admit = !frontier && fallbackQueue.Count >= MaxFallbackQueue
                     ? EnumDirectAdmit.Full
-                    : direct.Check(cx, cz);
+                    : direct.Check(cx, cz, paused: true);
                 if (admit == EnumDirectAdmit.Full) break;
             }
 
@@ -1747,7 +1747,7 @@ public class LodSavegameSweep
                 {
                     if (direct.Mode == EnumDirectImportMode.Enabled) importTally.Add(key);
                     else importTally.Remove(key);
-                    direct.Admit(cx, cz, ledger.SavegamePrint(key), isFrontier: true);
+                    direct.Admit(cx, cz, ledger.SavegamePrint(key), isFrontier: true, paused: true);
                     DirectAdmitted++;
                 }
                 else
@@ -1766,7 +1766,7 @@ public class LodSavegameSweep
             }
 
             // Only an admitted Load reaches here.
-            direct.Admit(cx, cz, ledger.SavegamePrint(key));
+            direct.Admit(cx, cz, ledger.SavegamePrint(key), paused: true);
             DirectAdmitted++;
         }
         importRate.Note(monotonicClock(), importCompleted);

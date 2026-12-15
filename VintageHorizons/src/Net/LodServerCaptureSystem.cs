@@ -380,9 +380,12 @@ public class LodServerCaptureSystem : ModSystem
                 // The paused pump uses the seeded live-ownership, capture queue and lease vetoes.
                 (cx, cz) => !inPausedTick && sapi.WorldManager.GetMapChunk(cx, cz) != null,
                 (cx, cz) => worldGen is { Done: false } job && job.HoldsLease(cx, cz));
+            int pausedRate = sapi.Server.IsDedicated
+                ? Config.DirectImportColumnsPerSecond
+                : LodDirectImport.PausedRateFor(Config.DirectImportColumnsPerSecond);
             var import = new LodDirectImport(mode, host, worker, pipeline.LiveOwnership, Mod.Logger, chunksY,
                 Config.DirectImportColumnsPerSecond, Config.ServerResidentSectionMiB * 1024L * 1024,
-                allowFrontier: Config.DirectImportFrontierEnabled);
+                allowFrontier: Config.DirectImportFrontierEnabled, pausedPerSecond: pausedRate);
             pipeline.AfterCaptureApply = import.ApplyReady;
             pipeline.DirectClaimsCommitted = import.OnClaimsCommitted;
             pipeline.DirectClaimInvalidated = import.OnClaimInvalidated;
@@ -498,6 +501,8 @@ public class LodServerCaptureSystem : ModSystem
         // colour-unresolved and the receiving client fills colour in, which it can do
         // from the block code alone. Tint slots are likewise client-only and stay 0.
         pipeline = new LodPipeline(sapi, Mod.Logger, (_, _, _, _) => (0, 0));
+        pipeline.DefaultBudgets = sapi.Server.IsDedicated
+            ? LodPipelineTickBudgets.ServerLiveDedicated : LodPipelineTickBudgets.ServerLiveSingleplayer;
         pipeline.TrackPhaseAllocations = allocationTelemetryEnabled;
         pipeline.SectionPersisted = key => worldGen?.ObservePersisted(key);
         pipeline.ColumnCaptured = OnPipelineColumnCaptured;
@@ -1678,7 +1683,7 @@ public class LodServerCaptureSystem : ModSystem
         {
             import.Tick();
             sweep.StepPausedDirectImport();
-            pipeline.Tick(scheduleLiveCaptures: false);
+            pipeline.Tick(scheduleLiveCaptures: false, budgets: LodPipelineTickBudgets.ServerPaused);
             pipeline.EvictCleanToBudget(Config.ServerResidentSectionMiB * 1024L * 1024, 64,
                 key => sweep?.HoldsSection(key) == true || worldGen?.HoldsSection(key) == true);
         }

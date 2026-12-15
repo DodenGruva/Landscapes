@@ -10,6 +10,7 @@ public static class DrainBudgetChecks
         var productionDefault = new LodDrainBudget();
         c.True(productionDefault.TryStart(1), "the production parameterless budget admits its first item");
         c.True(productionDefault.TryStart(1), "the production parameterless budget has an initialized clock");
+        PipelinePresets(c);
 
         long now = 100;
         var bytes = new LodDrainBudget(100, now, 10, () => now);
@@ -101,5 +102,35 @@ public static class DrainBudgetChecks
         c.True(LodTerrainRenderer.MeshUploadMaxBytesPerFrame > 0
             && LodTerrainRenderer.MeshUploadMaxMillisecondsPerFrame > 0,
             "mesh result upload has byte and elapsed-time ceilings");
+    }
+
+    static void PipelinePresets(Check c)
+    {
+        const long sectionBytes = 394 * 1024;
+        var cases = new[]
+        {
+            (LodPipelineTickBudgets.ClientDefault, new LodPipelineTickBudgets(8, 512 << 10, 2.0, 3, 12, 512 << 10, 2.0), 1),
+            (LodPipelineTickBudgets.ServerLiveSingleplayer, new LodPipelineTickBudgets(8, 2 << 20, 2.0, 6, 24, 2 << 20, 2.0), 5),
+            (LodPipelineTickBudgets.ServerLiveDedicated, new LodPipelineTickBudgets(16, 6 << 20, 2.0, 8, 24, 4 << 20, 2.0), 15),
+            (LodPipelineTickBudgets.ServerPaused, new LodPipelineTickBudgets(16, 8 << 20, 4.0, 12, 32, 6 << 20, 4.0), 16),
+        };
+        foreach (var (preset, expected, sections) in cases)
+        {
+            c.Eq(expected, preset, $"preset for a {sections}-snapshot drain has the expected limits");
+            long tick = 0;
+            long deadline = (long)(preset.SnapshotMaxMs * 1_000);
+            var budget = new LodDrainBudget(preset.SnapshotMaxBytes, tick, deadline, () => tick);
+            while (budget.Items < preset.SnapshotsPerTick && budget.TryStart(sectionBytes)) { }
+            c.Eq(sections, budget.Items, "394 KiB snapshots stop at the byte or count cap");
+
+            budget = new LodDrainBudget(preset.SnapshotMaxBytes, tick, deadline, () => tick);
+            c.True(budget.TryStart(1), "an ordinary snapshot starts before the deadline");
+            tick = deadline;
+            c.False(budget.TryStart(1), "the time cap stops the drain with bytes and count to spare");
+
+            budget = new LodDrainBudget(preset.SnapshotMaxBytes, 0, deadline, () => tick);
+            c.True(budget.TryStart(preset.SnapshotMaxBytes + 1), "an oversized first snapshot still makes progress");
+            c.False(budget.TryStart(1), "a later snapshot waits after the oversized first item");
+        }
     }
 }

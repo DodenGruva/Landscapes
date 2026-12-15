@@ -40,9 +40,11 @@ public static class DirectImportChecks
             ApplyTimeVeto(c);
             ReadOutcomes(c);
             Backpressure(c);
+            ApplyReadyBudget(c);
             StoreClaimsAtomic(c, Path.Combine(dir, "store"));
             PipelineClaims(c, Path.Combine(dir, "pipeline"));
             InFlightClaimInvalidation(c, Path.Combine(dir, "in-flight"));
+            MultiSnapshotCheckpoint(c, Path.Combine(dir, "multi-snapshot"));
             ServerResidency(c, Path.Combine(dir, "residency"));
             ClientConvergence(c);
             SweepAccounting(c);
@@ -64,6 +66,7 @@ public static class DirectImportChecks
             UnfinishedPassIsTerminal(c);
             IndexedPassAdmission(c, Path.Combine(dir, "indexed-pass"));
             PausedIndexHandoff(c, Path.Combine(dir, "paused-index"));
+            PausedRateBoostClampsOnResume(c);
             CompleteCoverageRule(c);
         }
         finally
@@ -139,7 +142,14 @@ public static class DirectImportChecks
         long column = LodDirectImportBudget.ColumnBytes(8);
         c.True(column >= 1_500_000 && column <= 2_200_000, "budget: an 8-chunk column is about 2 MiB, as measured");
         c.True(LodDirectImportBudget.ColumnBytes(16) == 2 * column, "budget: and grows with world height");
-        c.True(LodDirectImportBudget.MaxInFlight(8) >= 2 && LodDirectImportBudget.MaxInFlight(8) <= 8, "budget: a few tickets in flight");
+        for (int chunksY = 4; chunksY <= 16; chunksY++)
+        {
+            int tickets = LodDirectImportBudget.MaxInFlight(chunksY);
+            c.True(tickets is >= 2 and <= 16, $"budget: {chunksY} chunks stays within the ticket bounds");
+            c.True(tickets * LodDirectImportBudget.ColumnBytes(chunksY) <= LodDirectImportBudget.BudgetBytes(chunksY),
+                $"budget: {chunksY} chunks stays within the byte bounds");
+        }
+        c.Eq(12, LodDirectImportBudget.MaxInFlight(12), "budget: a 384-block world admits twelve tickets in flight");
         c.True(LodDirectImportBudget.MaxInFlight(64) <= LodDirectImportBudget.MaxInFlight(8), "budget: fewer for a tall world");
         long budget = LodDirectImportBudget.BudgetBytes(8);
         c.True(LodDirectImportBudget.AdmissionAllowed(0, 0, 0, 128 << 20, 0, 0, budget), "budget: idle admits");
@@ -596,6 +606,50 @@ public static class DirectImportChecks
         c.Eq(1, single.TakeTickets().Count, "backpressure: an idle importer can dispatch one column during a full checkpoint");
     }
 
+    static void ApplyReadyBudget(Check c)
+    {
+        using var rig = new Rig(chunksY: 12);
+        LodPipelineTickBudgets preset = LodPipelineTickBudgets.ServerLiveSingleplayer;
+        long now = 0;
+        long deadline = (long)(preset.DirectApplyMaxMs * 1_000);
+        LodDrainBudget ApplyBudget() => new(preset.DirectApplyMaxBytes, now, deadline, () => now);
+
+        // Four partial groups of 768 KiB each. Two fit under 2 MiB, and each exceeds 512 KiB.
+        for (int group = 0; group < 4; group++)
+        foreach ((int cx, int cz) in Quadrants(2 * group, 0).Take(3))
+            Admit(c, rig, cx, cz);
+        rig.Import.Tick();
+        foreach (LodDirectImportTicket ticket in rig.TakeTickets())
+            rig.Complete(ticket)!.EstimatedBytes = 256 * 1024;
+        rig.Import.Tick();
+        c.Eq(3L << 20, rig.Import.HeldBytes, "apply budget: all four tall-world groups are ready");
+
+        rig.Host.LiveWaiting = 1;
+        rig.Import.ApplyReady(preset.DirectApplyMaxBytes, preset.DirectApplyMaxMs);
+        c.Eq(0, rig.Host.Groups.Count, "apply budget: a pending live result preempts even the larger server drain");
+        rig.Host.LiveWaiting = 0;
+
+        for (int group = 0; group < 4; group++)
+            rig.Host.Reloading.Add(LodWorld.SectionKey(0, group, 0));
+        var checkedSections = new List<long>();
+        rig.Host.OnEnsureResident = key =>
+        {
+            checkedSections.Add(key);
+            now = deadline;
+        };
+        rig.Import.ApplyReady(ApplyBudget());
+        c.Eq(1, checkedSections.Count, "apply budget: a blocked reload can consume the whole time budget");
+        c.Eq(0, rig.Host.Groups.Count, "apply budget: the blocked group was checked without being published");
+
+        rig.Host.Reloading.Clear();
+        rig.Host.OnEnsureResident = null;
+        rig.Import.ApplyReady(ApplyBudget());
+        c.Eq(2, rig.Host.Groups.Count, "apply budget: two groups fit within 2 MiB in one tick");
+        c.Eq(1536L * 1024, rig.Import.HeldBytes, "apply budget: later groups retain their bytes until the next tick");
+        rig.Import.ApplyReady(ApplyBudget());
+        c.Eq(4, rig.Host.Groups.Count, "apply budget: all four groups publish over two ticks");
+    }
+
     // ---- Claims in the row's transaction ----
 
     static void StoreClaimsAtomic(Check c, string dir)
@@ -845,6 +899,85 @@ public static class DirectImportChecks
             c.False(store.LoadColumnFingerprints().ContainsKey(column), label + ": no dormant fingerprint survives reopening");
             LodSection? row = store.LoadSection(0, 1, 1, TestApi.World());
             c.Eq(rewriteLive ? 62 : 40, TopAt(row, 0, 0), label + ": reopening preserves the expected terrain");
+            pipeline.Dispose();
+        }
+    }
+
+    static void MultiSnapshotCheckpoint(Check c, string dir)
+    {
+        LodPipeline pipeline = OpenPipeline(TestApi.Create(dir));
+        try
+        {
+            pipeline.DefaultBudgets = LodPipelineTickBudgets.ServerLiveSingleplayer;
+            LodStorageThread writer = pipeline.StorageThread!;
+            var committed = new List<LodColumnClaim>();
+            pipeline.DirectClaimsCommitted = claims => committed.AddRange(claims);
+
+            const int firstCx = 2, secondCx = 4;
+            long first = LodWorldGenSections.KeyForChunk(firstCx, 0);
+            long second = LodWorldGenSections.KeyForChunk(secondCx, 0);
+            var denseRuns = Enumerable.Range(0, 46)
+                .Select(i => LodSection.PackRun(i % 2 == 0 ? Rock : Dirt, 92 - 2 * i, 91 - 2 * i))
+                .ToArray();
+            foreach (int cx in new[] { firstCx, secondCx })
+            {
+                long key = LodWorldGenSections.KeyForChunk(cx, 0);
+                CaptureResult capture = Capture(cx, 0, Rock, 40, EnumCaptureSource.DirectSavegameImport);
+                for (int col = 0; col < capture.RunsByColumn.Length; col++)
+                {
+                    if (capture.RunsByColumn[col] != null) capture.RunsByColumn[col] = (ulong[])denseRuns.Clone();
+                }
+                pipeline.ApplyDirectImportGroup(key, new[] { capture }, new[] { new LodColumnClaim(cx, 0, 77, cx) });
+                long bytes = pipeline.World.Sections[key].EstimatedContentBytes;
+                c.True(bytes is > (384 * 1024) and < (404 * 1024), "checkpoint: fixture is approximately 394 KiB");
+            }
+
+            // Keep mip acknowledgements from adding competing revisions to this checkpoint.
+            pipeline.World.MipDirty.Clear();
+            pipeline.RequestPersistenceCheckpoint();
+            pipeline.Tick(scheduleLiveCaptures: false);
+            long frozenRevision = pipeline.World.QueuedSaveRevision(first);
+            c.True(frozenRevision > 0 && pipeline.World.QueuedSaveRevision(second) > 0,
+                "checkpoint: the live singleplayer preset freezes both large sections in one tick");
+
+            MethodInfo apply = typeof(LodPipeline).GetMethod("ApplyOneCaptureResult", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            apply.Invoke(pipeline, new object[] { Capture(firstCx + 1, 0, Grass, 107, EnumCaptureSource.Live, observed: true) });
+            pipeline.World.MipDirty.Clear();
+            c.True(writer.Drain(5_000), "checkpoint: the initial frozen batch becomes durable");
+            pipeline.Tick(scheduleLiveCaptures: false);
+            c.Eq(2, committed.Count, "checkpoint: both original claims commit with their rows");
+            c.True(pipeline.World.PersistenceRevision(first) > frozenRevision && pipeline.World.SaveDirty.Contains(first),
+                "checkpoint: acknowledging the old snapshot leaves the live edit dirty");
+            c.False(pipeline.World.SaveDirty.Contains(second), "checkpoint: the unedited section becomes clean");
+            Persist(pipeline);
+            c.False(pipeline.World.SaveDirty.Contains(first), "checkpoint: the next checkpoint saves the live edit");
+
+            const int failedCx = 6;
+            long failedKey = LodWorldGenSections.KeyForChunk(failedCx, 0);
+            var failedClaim = new LodColumnClaim(failedCx, 0, 88, 3);
+            pipeline.ApplyDirectImportGroup(failedKey,
+                new[] { Capture(failedCx, 0, Rock, 40, EnumCaptureSource.DirectSavegameImport) }, new[] { failedClaim });
+            pipeline.World.MipDirty.Clear();
+            writer.BeforeSaveBatchForChecks = _ => throw new IOException("injected checkpoint failure");
+            try
+            {
+                pipeline.RequestPersistenceCheckpoint();
+                pipeline.Tick(scheduleLiveCaptures: false);
+                c.True(writer.Drain(5_000), "checkpoint: the failed write returns an acknowledgement");
+                pipeline.Tick(scheduleLiveCaptures: false);
+                c.Eq(1, writer.SaveErrors, "checkpoint: the writer reported the injected error");
+                c.Eq(2, committed.Count, "checkpoint: the failed writer confirms no extra claims");
+                c.True(pipeline.World.SaveDirty.Contains(failedKey), "checkpoint: the failed section stays dirty for retry");
+                c.False(pipeline.LoadColumnFingerprints().ContainsKey(LodColumnMap.Key(failedCx, 0)),
+                    "checkpoint: the failed claim never reaches the database");
+            }
+            finally
+            {
+                writer.BeforeSaveBatchForChecks = null;
+            }
+        }
+        finally
+        {
             pipeline.Dispose();
         }
     }
@@ -2218,6 +2351,9 @@ public static class DirectImportChecks
     {
         Directory.CreateDirectory(dir);
         LodPipeline pipeline = OpenPipeline(TestApi.Create(dir));
+        pipeline.DefaultBudgets = LodPipelineTickBudgets.ServerLiveSingleplayer;
+        var applyBudgets = new List<(long Bytes, double Milliseconds)>();
+        pipeline.AfterCaptureApply = (bytes, ms) => applyBudgets.Add((bytes, ms));
         var reader = new LodSavegameImportReader(new CaptureLogger(), Path.Combine(dir, "unused.vcdbs"));
         var worker = new LodDirectImportWorker(reader, Tables(8), pipeline.LiveOwnership, shadow: false, startThread: false);
         var host = new LodPipelineDirectImportHost(pipeline, (_, _) => false, (_, _) => false);
@@ -2278,6 +2414,8 @@ public static class DirectImportChecks
             typeof(LodServerCaptureSystem).GetMethod("TickPipeline", priv)!.Invoke(system, null);
             c.True(observed.SequenceEqual(new[] { (16, 18) }),
                 "paused worldgen lease: unpaused captures still release immediately");
+            c.SeqEq(new[] { (6L << 20, 4.0), (2L << 20, 2.0), (2L << 20, 2.0) }, applyBudgets.ToArray(),
+                "paused tick forwards the paused apply budget and resumed ticks use the live preset");
         }
         finally
         {
@@ -2557,6 +2695,39 @@ public static class DirectImportChecks
         }
     }
 
+    static void PausedRateBoostClampsOnResume(Check c)
+    {
+        c.Eq(256, LodDirectImport.PausedRateFor(64), "paused boost: default 64/s boosts to 256/s while paused");
+        c.Eq(64, LodDirectImport.PausedRateFor(16), "paused boost: explicit 16/s throttle boosts proportionally to 64/s");
+        c.Eq(512, LodDirectImport.PausedRateFor(512), "paused boost: live rates above 256/s stay unchanged");
+
+        using var rig = new Rig(perSecond: 64, pausedPerSecond: LodDirectImport.PausedRateFor(64));
+        int expectedPausedCap = LodTickAllowance.MaxPerTick(256, LodDirectImport.DirectImportBurstMilliseconds);
+        int expectedLiveCap = LodTickAllowance.MaxPerTick(64, LodDirectImport.DirectImportBurstMilliseconds);
+
+        // Drain the full paused burst cap (39 columns at 256/s over 150ms).
+        int pausedBurst = 0;
+        for (int i = 0; i < 50 && rig.Import.Check(i, 0, paused: true) == EnumDirectAdmit.Admit; i++)
+        {
+            rig.Import.Admit(i, 0, null, paused: true);
+            pausedBurst++;
+        }
+        c.Eq(expectedPausedCap, pausedBurst, "paused boost: admits at the 256/s paused burst cap");
+
+        // Refill while paused (admit 1 so 38 paused tokens remain), then immediately resume at the same tick:
+        // leftover paused credit must clamp straight down to the 64/s live cap (10).
+        rig.Now += 1_000;
+        c.Eq(EnumDirectAdmit.Admit, rig.Import.Check(0, 1, paused: true), "paused boost: refilled after 1s");
+        rig.Import.Admit(0, 1, null, paused: true);
+        int liveBurst = 0;
+        for (int i = 1; i < 50 && rig.Import.Check(i, 1, paused: false) == EnumDirectAdmit.Admit; i++)
+        {
+            rig.Import.Admit(i, 1, null, paused: false);
+            liveBurst++;
+        }
+        c.Eq(expectedLiveCap, liveBurst, "paused boost: resuming mid-burst clamps leftover paused credit to the 64/s live cap");
+    }
+
     static void CompleteCoverageRule(Check c)
     {
         MethodInfo rule = typeof(LodDirectImportWorker).GetMethod("HasCompleteCoverage", BindingFlags.NonPublic | BindingFlags.Static)!;
@@ -2594,14 +2765,15 @@ public static class DirectImportChecks
         public readonly LodDirectImport Import;
         public long Now = 100_000;
 
-        public Rig(EnumDirectImportMode mode = EnumDirectImportMode.Enabled, bool allowFrontier = false, int perSecond = 256)
+        public Rig(EnumDirectImportMode mode = EnumDirectImportMode.Enabled, bool allowFrontier = false,
+            int perSecond = 256, int chunksY = 8, int pausedPerSecond = 0)
         {
             Ownership.Reset(1);
             Host = new FakeHost(Pipeline);
             var reader = new LodSavegameImportReader(new CaptureLogger(), Path.Combine(Path.GetTempPath(), "no-such-world.vcdbs"));
-            Worker = new LodDirectImportWorker(reader, Tables(8), Ownership, mode == EnumDirectImportMode.Shadow, startThread: false);
-            Import = new LodDirectImport(mode, Host, Worker, Ownership, new CaptureLogger(), 8, perSecond, 128L << 20,
-                () => Now, allowFrontier);
+            Worker = new LodDirectImportWorker(reader, Tables(chunksY), Ownership, mode == EnumDirectImportMode.Shadow, startThread: false);
+            Import = new LodDirectImport(mode, Host, Worker, Ownership, new CaptureLogger(), chunksY, perSecond, 128L << 20,
+                () => Now, allowFrontier, pausedPerSecond);
         }
 
         public List<LodDirectImportTicket> TakeTickets()
@@ -2650,12 +2822,17 @@ public static class DirectImportChecks
         public readonly HashSet<long> Reloading = new();
         public readonly List<List<CaptureResult>> Groups = new();
         public int LiveWaiting, Dirty, Checkpoints;
+        public Action<long>? OnEnsureResident;
         public long PendingSave, Backlog;
         public long WorldEpoch => Epoch;
         public bool IsColumnResident(int cx, int cz) => Resident.Contains((cx, cz));
         public bool IsColumnQueued(int cx, int cz) => Queued.Contains((cx, cz));
         public bool IsClaimedByWorldGen(int cx, int cz) => WorldGen.Contains((cx, cz));
-        public bool EnsureSectionResident(long key) => !Reloading.Contains(key);
+        public bool EnsureSectionResident(long key)
+        {
+            OnEnsureResident?.Invoke(key);
+            return !Reloading.Contains(key);
+        }
         public void ApplyGroup(long key, IReadOnlyList<CaptureResult> results, IReadOnlyList<LodColumnClaim> claims)
         {
             Groups.Add(results.ToList());

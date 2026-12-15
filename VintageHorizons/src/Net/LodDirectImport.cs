@@ -96,7 +96,7 @@ internal static class LodDirectImportBudget
 
     /// <summary>Tickets the worker may hold at once.</summary>
     public static int MaxInFlight(int chunksY) =>
-        (int)Math.Clamp(BudgetBytes(chunksY) / ColumnBytes(chunksY) / 3, 2, 8);
+        (int)Math.Clamp(BudgetBytes(chunksY) / ColumnBytes(chunksY) / 2, 2, 16);
 
     /// <summary>Dirty sections at which admission waits for the disk.</summary>
     public const int MaxDirtySections = 512;
@@ -170,6 +170,7 @@ internal sealed class LodDirectImport : IDisposable
     readonly ILogger logger;
     readonly Func<long> clock;
     readonly int perSecond;
+    readonly int pausedPerSecond;
     readonly long residentBudgetBytes;
     readonly long budgetBytes;
     readonly int maxInFlight;
@@ -214,7 +215,7 @@ internal sealed class LodDirectImport : IDisposable
 
     public LodDirectImport(EnumDirectImportMode mode, ILodDirectImportHost host, LodDirectImportWorker worker,
         LodLiveColumnOwnership ownership, ILogger logger, int chunksY, int perSecond, long residentBudgetBytes,
-        Func<long>? clock = null, bool allowFrontier = false)
+        Func<long>? clock = null, bool allowFrontier = false, int pausedPerSecond = 0)
     {
         Mode = mode;
         AllowFrontier = allowFrontier;
@@ -224,6 +225,7 @@ internal sealed class LodDirectImport : IDisposable
         this.logger = logger;
         this.clock = clock ?? (() => Environment.TickCount64);
         this.perSecond = Math.Max(1, perSecond);
+        this.pausedPerSecond = pausedPerSecond > 0 ? Math.Max(this.perSecond, pausedPerSecond) : this.perSecond;
         this.residentBudgetBytes = residentBudgetBytes;
         budgetBytes = LodDirectImportBudget.BudgetBytes(chunksY);
         maxInFlight = LodDirectImportBudget.MaxInFlight(chunksY);
@@ -244,13 +246,22 @@ internal sealed class LodDirectImport : IDisposable
     /// <summary>Bytes the import holds: tickets being read at their per-column estimate, and ready captures.</summary>
     public long HeldBytes => inFlight * columnBytes + readyBytes;
 
+    /// <summary>Default paused ceiling when boosting singleplayer's configured live rate (4x, up to 256/s).</summary>
+    public const int PausedBoostCeiling = 256;
+
+    /// <summary>Proportional paused rate for integrated singleplayer: 4x the live rate up to 256/s, never below live.</summary>
+    public static int PausedRateFor(int livePerSecond) =>
+        Math.Max(Math.Max(1, livePerSecond), Math.Min(PausedBoostCeiling, Math.Max(1, livePerSecond) * 4));
+
+    int EffectivePerSecond(bool paused) => paused ? pausedPerSecond : perSecond;
+
     /// <summary>Whether the sweep may admit right now. Spends nothing.</summary>
-    public EnumDirectAdmit Check(int cx, int cz)
+    public EnumDirectAdmit Check(int cx, int cz, bool paused = false)
     {
         if (!Accepting) return EnumDirectAdmit.Off;
         if (IsLive(cx, cz)) return EnumDirectAdmit.Live;
         if (entries.Count - CountState(EnumState.Staged) >= MaxQueued + maxInFlight) return EnumDirectAdmit.Full;
-        if (allowance.Available(clock(), perSecond) <= 0) return EnumDirectAdmit.Full;
+        if (allowance.Available(clock(), EffectivePerSecond(paused)) <= 0) return EnumDirectAdmit.Full;
         if (!LodDirectImportBudget.AdmissionAllowed(HeldBytes, host.PendingSaveSnapshotBytes,
                 host.ResidentSectionBytes, residentBudgetBytes, host.DirtySections, host.StorageBacklog,
                 budgetBytes)) return EnumDirectAdmit.Full;
@@ -269,7 +280,7 @@ internal sealed class LodDirectImport : IDisposable
         || host.IsColumnQueued(cx, cz) || host.IsClaimedByWorldGen(cx, cz);
 
     /// <summary>Admit a column <see cref="Check"/> accepted. <paramref name="expected"/> is the index-time fingerprint, if any.</summary>
-    public void Admit(int cx, int cz, ulong? expected, bool isFrontier = false)
+    public void Admit(int cx, int cz, ulong? expected, bool isFrontier = false, bool paused = false)
     {
         if (isFrontier && (!AllowFrontier || !Accepting)) return;
         long key = LodColumnMap.Key(cx, cz);
@@ -279,7 +290,7 @@ internal sealed class LodDirectImport : IDisposable
         entries[key] = new Entry { Ticket = ticket, State = EnumState.Waiting };
         AddWaiting(key, ticket.SectionKey);
         // Check found credit; a caller that admits without asking spends none it does not have.
-        if (allowance.Available(clock(), perSecond) > 0) allowance.Spend(1);
+        if (allowance.Available(clock(), EffectivePerSecond(paused)) > 0) allowance.Spend(1);
         Admitted++;
         if (isFrontier) FrontierAdmitted++;
     }
@@ -517,15 +528,22 @@ internal sealed class LodDirectImport : IDisposable
     /// reload its section needed and serialized with <see cref="LodLiveColumnOwnership.Touch"/>;
     /// one that is not is discarded and deferred.
     /// </summary>
-    public void ApplyReady()
+    public void ApplyReady(long maxBytes = LodDrainBudget.DefaultMaxBytes,
+        double maxMs = LodDrainBudget.DefaultMaxMilliseconds)
     {
-        if (Stopped || readyOrder.Count == 0) return;
-        if (host.LiveResultsWaiting > 0) return;
+        if (readyOrder.Count == 0) return;
+        ApplyReady(new LodDrainBudget(maxBytes, maxMs));
+    }
+
+    internal void ApplyReady(LodDrainBudget budget)
+    {
+        if (Stopped || host.LiveResultsWaiting > 0) return;
         long nowMs = clock();
 
-        var budget = new LodDrainBudget();
-        for (int g = 0; g < readyOrder.Count;)
+        for (int g = 0, groupsChecked = 0; g < readyOrder.Count; groupsChecked++)
         {
+            // Held and reload-blocked groups do work before TryStart, even if none can publish.
+            if (groupsChecked > 0 && budget.Expired) break;
             long sectionKey = readyOrder[g];
             List<long> members = readyByGroup[sectionKey];
 
