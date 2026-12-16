@@ -171,13 +171,12 @@ public partial class LodTerrainRenderer : IRenderer
     /// </summary>
     internal const int BandMaxCapacityCells = 512;
     /// <summary>
-    /// Queue depth allowed at the mesh workers. Per thread, not absolute: a fixed 12 was
-    /// sized for one builder and would leave a four-thread pool idling three quarters of
-    /// the time. Deep enough that a thread finishing a job always has another waiting,
-    /// shallow enough that the queue does not outlive the view that asked for it.
+    /// Allow four queued jobs per worker up to the six-worker control's ceiling.
+    /// The eight-worker trial keeps the same 24-job ceiling.
     /// </summary>
-    const int MeshBacklogPerThread = 4;
-    int maxWorkerMeshBacklog;
+    internal static int MaxPendingMeshJobsFor(int meshWorkers) => Math.Clamp(meshWorkers, 1, 6) * 4;
+
+    readonly int maxWorkerMeshBacklog;
 
     /// <summary>Reload requests per frame; only enqueues a key, so it can far exceed the mesh budget.</summary>
     const int MeshLoadRequestsPerFrame = 32;
@@ -2893,7 +2892,7 @@ public partial class LodTerrainRenderer : IRenderer
         radialDemandPending = RadialDemandPending;
         radialDemandTerminal = RadialDemandTerminal;
         startRadialDemand = RequestMesh;
-        maxWorkerMeshBacklog = worker.MeshThreads * MeshBacklogPerThread;
+        maxWorkerMeshBacklog = MaxPendingMeshJobsFor(worker.MeshThreads);
         world.SectionBecameResident += OnSectionBecameResident;
 
         // Shaders are first built by the engine's reload, never here. This constructor runs
@@ -4452,6 +4451,10 @@ public partial class LodTerrainRenderer : IRenderer
             && !tints.SectionTintsReady(section);
     }
 
+    // If no ready job can overtake a deferred one, use the deferred job to fill an idle worker.
+    internal static bool CanUseSoftMeshFallback(int activeOrQueuedMeshes, int meshWorkers) =>
+        activeOrQueuedMeshes < meshWorkers;
+
     void ScheduleMeshJobs()
     {
         if (!renderPathConfigured) return;
@@ -4465,10 +4468,15 @@ public partial class LodTerrainRenderer : IRenderer
         }
         if (worker.PendingMeshes >= maxWorkerMeshBacklog)
         {
+            RecordPendingMeshJobStop();
+            return;
+        }
+
+        void RecordPendingMeshJobStop()
+        {
             ScheduleStops.Backlog++;
             ScheduleStopsPendingJobs++;
             TotalScheduleStopsPendingJobs++;
-            return;
         }
 
         bool includeTextureSlots = textureSlotsReady;
@@ -4520,6 +4528,7 @@ public partial class LodTerrainRenderer : IRenderer
         var snapshotBudget = new LodDrainBudget(
             MeshSnapshotMaxBytesPerFrame, frameScheduleMaxMs);
         long actualCopiedBytes = 0;
+        bool stoppedByPendingCap = false;
         bool stoppedByRetainedCap = false;
 
         // Empty/missing candidates charge neither work budget, so keep a separate hard
@@ -4531,13 +4540,20 @@ public partial class LodTerrainRenderer : IRenderer
         int examinations = MeshSchedulesPerFrame + MeshLoadRequestsPerFrame;
         int priorityExaminationBudget = examinations + meshJobInFlight.Count
             + world.LoadsInFlight.Count + sideWaitFirstMs.Count;
-        while (meshBudget > 0 && loadBudget > 0 && examinations-- > 0
-            && dirtyScheduler.TryTake(world.RenderDirty, keepRenderDirty,
-                renderDirtyBlocked, priorityExaminationBudget,
-                out long best,
-                softDeferred: sideWaitSoftDefer,
-                allowSoftFallback: worker.ActiveOrQueuedMeshes < worker.MeshThreads))
+        while (meshBudget > 0 && loadBudget > 0 && examinations-- > 0)
         {
+            // Recheck before taking each obligation so a frame's batch cannot overshoot the cap.
+            if (worker.PendingMeshes >= maxWorkerMeshBacklog)
+            {
+                stoppedByPendingCap = true;
+                break;
+            }
+            if (!dirtyScheduler.TryTake(world.RenderDirty, keepRenderDirty,
+                renderDirtyBlocked, priorityExaminationBudget, out long best,
+                softDeferred: sideWaitSoftDefer,
+                allowSoftFallback: CanUseSoftMeshFallback(worker.ActiveOrQueuedMeshes, worker.MeshThreads)))
+                break;
+
             // Non-blocking: an evicted section starts a background reload and is
             // re-requested by the radial planner once it lands, rather than stalling
             // this frame on a decompress.
@@ -4739,7 +4755,8 @@ public partial class LodTerrainRenderer : IRenderer
         }
 
         // Why this frame's scheduling stopped (telemetry only).
-        if (stoppedByRetainedCap)
+        if (stoppedByPendingCap) RecordPendingMeshJobStop();
+        else if (stoppedByRetainedCap)
         {
             ScheduleStops.Backlog++;
             ScheduleStopsRetainedBytes++;

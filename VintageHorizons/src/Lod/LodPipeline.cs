@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.RegularExpressions;
+using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.API.Config;
 using Vintagestory.API.MathTools;
@@ -447,7 +448,9 @@ public class LodPipeline
         resolveBlockClassification = ResolveBlockClassification;
         isBlockClassified = classifyCache.Contains;
         World = new LodWorld();
-        Worker = new LodWorker();
+        bool isClient = api is ICoreClientAPI;
+        Worker = new LodWorker(isClient);
+        if (isClient) logger.Detail("[Landscapes] Mesh workers: {0}", Worker.MeshThreads);
         Remote = new LodRemoteKeySet(World);
     }
 

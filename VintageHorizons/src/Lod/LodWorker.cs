@@ -952,11 +952,21 @@ public class LodWorker : IDisposable
     /// get the same treatment: it reads live IWorldChunk objects the engine owns, and
     /// multiplying that by a thread count multiplies the risk for no comparable gain.
     ///
-    /// Capture and mip each have one dedicated worker as well. On machines with at
-    /// least six logical processors, reserve two more for the game's render/simulation
-    /// work; smaller machines still get one mesh worker so the pipeline can progress.
+    /// Capture and mip each have one dedicated worker as well. The control reserves
+    /// four processors before clamping, with at least one mesh worker for progress.
+    /// The eight-worker trial is limited to clients with at least 16 logical processors.
     /// </summary>
-    static int MeshThreadCount => Math.Clamp(Environment.ProcessorCount - 4, 1, 6);
+    internal static int ResolveMeshWorkerCount(int processorCount, bool isClient, int? overrideCount = null)
+    {
+        // A positive benchmark override may use up to 16 workers, bounded by the processor count.
+        if (overrideCount is int count && count > 0)
+            return Math.Clamp(count, 1, Math.Max(1, Math.Min(processorCount, 16)));
+        return isClient && processorCount >= 16 ? 8 : Math.Clamp(processorCount - 4, 1, 6);
+    }
+
+    static int? ReadMeshWorkerOverride() =>
+        int.TryParse(Environment.GetEnvironmentVariable("VINTAGEHORIZONS_MESH_WORKERS"), out int count)
+            ? count : null;
 
     public int MeshThreads => meshThreads.Length;
 
@@ -992,7 +1002,10 @@ public class LodWorker : IDisposable
     public string? FirstMeshError;
     public string? FirstMipError;
 
-    public LodWorker() : this(job => LodMesher.BuildMesh(job, pooledOutput: true)) { }
+    public LodWorker() : this(isClient: false) { }
+
+    internal LodWorker(bool isClient) : this(job => LodMesher.BuildMesh(job, pooledOutput: true),
+        ResolveMeshWorkerCount(Environment.ProcessorCount, isClient, isClient ? ReadMeshWorkerOverride() : null)) { }
 
     internal LodWorker(System.Func<MeshJob, MeshResult> buildMesh, int? meshThreadCount = null)
     {
@@ -1016,7 +1029,7 @@ public class LodWorker : IDisposable
         };
         mipThread.Start();
 
-        meshThreads = new Thread[meshThreadCount ?? MeshThreadCount];
+        meshThreads = new Thread[meshThreadCount ?? ResolveMeshWorkerCount(Environment.ProcessorCount, isClient: false)];
         busy = new LodWorkerBusyLedger(meshThreads.Length);
         for (int i = 0; i < meshThreads.Length; i++)
         {

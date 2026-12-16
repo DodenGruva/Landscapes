@@ -23,9 +23,12 @@ public static class LoadingCorrectnessChecks
         OlderRecordAndArrivalRepairOnce(c);
         NeighbourFailsWhileBuilding(c);
         ReplacementClearsTracking(c);
+        MeshWorkerCountAndPendingCap(c);
         WorkerPublishesTerminalFailure(c);
         WorkerAccountsForQueuedAndLateMeshes(c);
         CooperativeCancellationAccounting(c);
+        EightWorkerSaturatedCancellation(c);
+        EightWorkerShutdownWithPendingMeshes(c);
         SoftDeferredReadyOvertakeAndSideWait(c);
         MixedUploadAllowances(c);
         FailureRetriesThenHalts(c);
@@ -441,6 +444,168 @@ public static class LoadingCorrectnessChecks
         }
     }
 
+    static void MeshWorkerCountAndPendingCap(Check c)
+    {
+        (int Processors, int Client, int Server)[] defaults =
+        {
+            (1, 1, 1), (4, 1, 1), (8, 4, 4), (10, 6, 6),
+            (12, 6, 6), (16, 8, 6), (24, 8, 6),
+        };
+        foreach (var (processors, client, server) in defaults)
+        {
+            c.Eq(client, LodWorker.ResolveMeshWorkerCount(processors, isClient: true),
+                $"client workers on {processors} threads");
+            c.Eq(server, LodWorker.ResolveMeshWorkerCount(processors, isClient: false),
+                $"server workers on {processors} threads");
+        }
+
+        (int Processors, bool IsClient, int Override, int Expected)[] overrides =
+        {
+            (16, true, 6, 6), (12, false, 3, 3), (1, true, 8, 1), (4, true, 8, 4),
+            (24, true, 24, 16), (16, true, 0, 8), (16, true, -1, 8), (24, false, -1, 6),
+        };
+        foreach (var (processors, isClient, count, expected) in overrides)
+            c.Eq(expected, LodWorker.ResolveMeshWorkerCount(processors, isClient, count),
+                $"override {count} on {processors} threads (client={isClient})");
+
+        int[] pendingCaps = { 4, 8, 12, 16, 20, 24, 24, 24 };
+        for (int i = 0; i < pendingCaps.Length; i++)
+            c.Eq(pendingCaps[i], LodTerrainRenderer.MaxPendingMeshJobsFor(i + 1), $"pending cap for {i + 1} workers");
+    }
+
+    static MeshJob MeshQueueJob(SectionSnapshot snapshot, int index, long demandGeneration = 0) => new()
+    {
+        WorldEpoch = 7,
+        Key = LodWorld.SectionKey(0, index, 5),
+        JobId = index + 1,
+        DemandGeneration = demandGeneration,
+        Cancellation = new MeshCancellation(),
+        Self = snapshot,
+        Neighbors = new SectionSnapshot?[8],
+        EstimatedRetainedBytes = snapshot.EstimatedRetainedBytes,
+    };
+
+    static void EightWorkerSaturatedCancellation(Check c)
+    {
+        const int meshWorkers = 8;
+        int queuedCount = LodTerrainRenderer.MaxPendingMeshJobsFor(meshWorkers);
+        int jobCount = meshWorkers + queuedCount;
+        SectionSnapshot snapshot = SectionSnapshot.Of(Fixtures.SolidSection());
+        using var started = new CountdownEvent(meshWorkers);
+        using var finish = new ManualResetEventSlim(false);
+        int buildCalls = 0;
+        using var worker = new LodWorker(job =>
+        {
+            Interlocked.Increment(ref buildCalls);
+            if (job.JobId <= meshWorkers)
+            {
+                started.Signal();
+                if (!finish.Wait(5000)) throw new TimeoutException("Cancellation fixture was not released");
+            }
+            return LodMesher.BuildMesh(job, pooledOutput: true);
+        }, meshThreadCount: meshWorkers);
+
+        var active = new Dictionary<long, LodTerrainRenderer.ActiveMeshJobState>();
+        var inFlight = new Dictionary<long, long>();
+        long currentJobId = jobCount;
+        try
+        {
+            for (int i = 0; i < jobCount; i++)
+            {
+                MeshJob job = MeshQueueJob(snapshot, i, demandGeneration: i == jobCount - 1 ? 1 : 0);
+                inFlight.Add(job.Key, job.JobId);
+                active.Add(job.Key, new(job.JobId, job.WorldEpoch, job.RenderRevision,
+                    job.TextureModeRevision, job.DemandGeneration, job.Cancellation!));
+                worker.EnqueueMesh(job);
+            }
+            if (!started.Wait(5000)) throw new TimeoutException("The eight mesh workers did not all start");
+            c.Eq(queuedCount, worker.PendingMeshes, "the capped queue is full behind eight active jobs");
+            c.Eq(jobCount, worker.ActiveOrQueuedMeshes, "every submitted job is accepted");
+            c.Eq(jobCount * snapshot.EstimatedRetainedBytes, worker.OutstandingMeshBytes,
+                "all accepted snapshots are accounted for before cancellation");
+
+            active[LodWorld.SectionKey(0, 0, 5)].Cancellation.MarkSuperseded();
+            c.Eq(jobCount - 2, LodTerrainRenderer.CancelObsoleteMeshJobsCore(active, 1, _ => false),
+                "travel cancels remaining obsolete active and queued jobs and keeps the current job");
+            c.Eq(0, LodTerrainRenderer.CancelObsoleteMeshJobsCore(active, 1, _ => false),
+                "a repeated travel scan reports no new cancellations");
+        }
+        finally
+        {
+            finish.Set();
+        }
+
+        WaitFor(() => worker.ActiveOrQueuedMeshes == 0);
+        c.Eq(jobCount, worker.PendingMeshResults, "every accepted job publishes one terminal outcome");
+        c.Eq(meshWorkers + 1, buildCalls, "cancelled queued jobs skip the build callback");
+        while (worker.TryTakeMeshResult(out MeshResult? result))
+        {
+            c.True(LodTerrainRenderer.TryReleaseMeshJob(inFlight, result.Key, result.JobId),
+                $"job {result.JobId} releases its own slot exactly once");
+            c.False(result.Failed, $"job {result.JobId} did not fault");
+            c.Eq(result.JobId != currentJobId, result.Superseded, $"job {result.JobId} cancellation outcome");
+            c.Eq(result.JobId == currentJobId, result.ArraysPooled, $"job {result.JobId} pooled output before release");
+            worker.ReleaseMeshResult(result);
+            c.False(result.ArraysPooled, $"job {result.JobId} retains no pooled arrays after release");
+        }
+        c.Eq(0, inFlight.Count, "cancellation strands no accepted slots");
+        c.Eq(0, worker.MeshErrors, "cancellation raises no mesh errors");
+        c.Eq(0L, worker.PendingMeshBytes, "no cancelled snapshots remain queued");
+        c.Eq(0L, worker.PendingMeshResultBytes, "no outcome upload bytes remain queued");
+        c.Eq(0L, worker.OutstandingMeshBytes, "all accepted jobs and outcomes released their retained bytes");
+    }
+
+    static void EightWorkerShutdownWithPendingMeshes(Check c)
+    {
+        const int meshWorkers = 8;
+        int queuedCount = LodTerrainRenderer.MaxPendingMeshJobsFor(meshWorkers);
+        SectionSnapshot snapshot = SectionSnapshot.Of(Fixtures.SolidSection());
+        using var started = new CountdownEvent(meshWorkers);
+        using var finish = new ManualResetEventSlim(false);
+        var results = new MeshResult?[meshWorkers + queuedCount];
+        int pooledBuilds = 0;
+        var worker = new LodWorker(job =>
+        {
+            if (job.JobId <= meshWorkers)
+            {
+                started.Signal();
+                if (!finish.Wait(5000)) throw new TimeoutException("Shutdown fixture was not released");
+            }
+            MeshResult result = LodMesher.BuildMesh(job, pooledOutput: true);
+            if (result.ArraysPooled) Interlocked.Increment(ref pooledBuilds);
+            results[(int)job.JobId - 1] = result;
+            return result;
+        }, meshThreadCount: meshWorkers);
+        Task? shutdown = null;
+        try
+        {
+            for (int i = 0; i < results.Length; i++) worker.EnqueueMesh(MeshQueueJob(snapshot, i));
+            if (!started.Wait(5000)) throw new TimeoutException("The eight mesh workers did not all start");
+            c.Eq(queuedCount, worker.PendingMeshes, "shutdown starts with a full queue");
+
+            shutdown = Task.Run(worker.Dispose);
+            WaitFor(() => worker.ActiveOrQueuedMeshes == meshWorkers && worker.PendingMeshBytes == 0);
+            c.Eq(meshWorkers * snapshot.EstimatedRetainedBytes, worker.OutstandingMeshBytes,
+                "shutdown releases queued snapshots while all eight builds are still active");
+        }
+        finally
+        {
+            finish.Set();
+            if (shutdown == null) worker.Dispose();
+            else shutdown.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        }
+
+        c.Eq(meshWorkers, pooledBuilds, "all eight late builds produced pooled buffers");
+        for (int i = 0; i < meshWorkers; i++)
+            c.True(results[i] is { ArraysPooled: false, trackedRetainedBytes: 0 },
+                $"shutdown releases late result {i + 1} immediately");
+        c.True(results.Skip(meshWorkers).All(result => result == null), "shutdown never builds dropped jobs");
+        c.Eq(0, worker.MeshErrors, "shutdown raises no mesh errors");
+        c.Eq(0, worker.ActiveOrQueuedMeshes, "shutdown leaves no active or queued jobs");
+        c.Eq(0, worker.PendingMeshResults, "late results cannot refill the closed queue");
+        c.Eq(0L, worker.OutstandingMeshBytes, "shutdown releases every retained byte");
+    }
+
     static void SoftDeferredReadyOvertakeAndSideWait(Check c)
     {
         // 1. Soft-preference overtake in LodRenderDirtyScheduler.TryTake
@@ -468,13 +633,15 @@ public static class LoadingCorrectnessChecks
         c.Eq(nearRevBefore, dirty.Revision(nearKey),
             "soft deferral does not advance RenderDirty revision");
 
-        // No ready work left: allowSoftFallback=false yields nothing; allowSoftFallback=true picks nearest.
+        // With no ready work left, soft fallback fills a free worker without building a queue.
         c.False(scheduler.TryTake(dirty, _ => true, _ => false, examinationBudget: 16,
-            out _, softDeferred: soft.Contains, allowSoftFallback: false),
-            "without idle fallback, soft-deferred keys remain waiting");
+            out _, softDeferred: soft.Contains,
+            allowSoftFallback: LodTerrainRenderer.CanUseSoftMeshFallback(8, 8)),
+            "with eight jobs for eight workers, soft-deferred keys remain waiting");
         c.True(scheduler.TryTake(dirty, _ => true, _ => false, examinationBudget: 16,
-            out long fallback, softDeferred: soft.Contains, allowSoftFallback: true),
-            "with idle-worker fallback, the nearest soft-deferred key progresses immediately");
+            out long fallback, softDeferred: soft.Contains,
+            allowSoftFallback: LodTerrainRenderer.CanUseSoftMeshFallback(7, 8)),
+            "with seven jobs for eight workers, the idle worker may take the nearest soft-deferred key");
         c.Eq(nearKey, fallback, "idle fallback picks the nearest deferred key");
 
         // 2. ShouldDeferForLoadingSides: L0-L3 resident vs coarse L4, non-resident, 100ms non-renewing, arrival/fail.
@@ -958,6 +1125,12 @@ public static class LoadingCorrectnessChecks
         int schedBudgetCtor = scheduleBody.IndexOf("new LodDrainBudget(", StringComparison.Ordinal);
         c.True(schedZeroGuard >= 0 && schedBudgetCtor > schedZeroGuard,
             "ScheduleMeshJobs gates zero remaining frame time before constructing LodDrainBudget");
+        string scheduleLoop = Body(scheduleBody, "while (meshBudget > 0");
+        int queueCap = scheduleLoop.IndexOf("worker.PendingMeshes >= maxWorkerMeshBacklog", StringComparison.Ordinal);
+        int takeDirty = scheduleLoop.IndexOf("dirtyScheduler.TryTake(", StringComparison.Ordinal);
+        c.True(queueCap >= 0 && takeDirty > queueCap
+            && renderer.Contains("maxWorkerMeshBacklog = MaxPendingMeshJobsFor(worker.MeshThreads);", StringComparison.Ordinal),
+            "the worker-specific pending cap is checked before taking each dirty obligation");
 
         int uploadZeroGuard = upload.IndexOf("if (frameUploadMaxMs <= 0.0 && !frameUploadProgressOnly)", StringComparison.Ordinal);
         int uploadBudgetCtor = upload.IndexOf("new LodDrainBudget(", StringComparison.Ordinal);
