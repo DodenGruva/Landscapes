@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace VintageHorizons;
 
 /// <summary>
@@ -661,6 +663,7 @@ public static class LodCaveCull
             halo.Add(nearby);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         void ScanLine(int sx, int sz, int dx, int dz)
         {
             int count = 0;
@@ -688,6 +691,7 @@ public static class LodCaveCull
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         void Sweep(int count, int dy, bool reverse, int firstTarget, int lastTarget)
         {
             Array.Clear(stateA, 0, words);
@@ -734,6 +738,7 @@ public static class LodCaveCull
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         void SweepThroughWindow(int count, int dy, int firstTarget, int lastTarget)
         {
             // A straight ray across the complete window survives iff every column along
@@ -1077,6 +1082,7 @@ public static class LodCaveCull
         };
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static void RebuildColumn(byte[] cells, Span<ulong> source, List<ulong> runs,
         int wx, int wz, int columnBottom, int columnTop, int span, int worldHeight,
         byte[] paletteFlags)

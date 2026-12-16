@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
 
 namespace VintageHorizons;
 
@@ -42,6 +43,7 @@ internal sealed class LodPackedClusterBuilder
         public float MinX, MinY, MinZ, MaxX, MaxY, MaxZ;
         public bool HasGeometry;
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         public void Include(float minX, float minY, float minZ,
             float maxX, float maxY, float maxZ)
         {
@@ -90,6 +92,7 @@ internal sealed class LodPackedClusterBuilder
         bounds[cell].Include(x - reach, y - reach, z - reach, x + 1 + reach, y + 1 + reach, z + 1 + reach);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void Append(
         LodPackedFace face,
         int x0,

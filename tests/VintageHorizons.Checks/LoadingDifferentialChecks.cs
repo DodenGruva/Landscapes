@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
+using System.Reflection;
 using System.Security.Cryptography;
 using Microsoft.Data.Sqlite;
 
@@ -74,6 +75,9 @@ public static class LoadingDifferentialChecks
         BorderMismatchDetected(c);
         MeshMismatchDetected(c);
         CorpusParityAndDigests(c);
+        CorpusKeySetMatchesGoldens(c);
+        PackedEncodeAndClusterParity(c);
+        AggressiveOptimizationSitesPinned(c);
         RawDaylightParityAndEdgeCases(c);
         SlopedThroughWindowRays(c);
         ZeroHeightSlabSideBounds(c);
@@ -650,6 +654,166 @@ public static class LoadingDifferentialChecks
             {
                 pooled.ReturnPooledArrays();
             }
+        }
+    }
+
+    /// <summary>
+    /// The golden digests are the control side of Checkpoint B's comparison (the attribute is
+    /// decided at compile time, so a candidate build is compared against the pinned control
+    /// outputs). The corpus and the pinned table must hold exactly the same keys, so a case
+    /// can be neither dropped nor left unpinned.
+    /// </summary>
+    static void CorpusKeySetMatchesGoldens(Check c)
+    {
+        var corpusKeys = new SortedSet<string>(BuildCorpus().Select(x => x.Name), StringComparer.Ordinal);
+        var goldenKeys = new SortedSet<string>(GoldenDigests.Keys, StringComparer.Ordinal);
+        c.Eq(BuildCorpus().Length, corpusKeys.Count, "corpus case names are unique");
+        c.True(corpusKeys.SetEquals(goldenKeys),
+            $"corpus key set equals golden digest key set (corpus: {string.Join(",", corpusKeys)}; golden: {string.Join(",", goldenKeys)})");
+    }
+
+    /// <summary>
+    /// Direct parity for the packed-quad and cluster sites (LodPackedQuadFormat.Append/Encode,
+    /// LodPackedClusterBuilder.Append/Bounds.Include): Append must store exactly Encode's words,
+    /// pooled and unpooled Finish must agree, and cluster bounds must be the exact union of
+    /// the split pieces, including a sub-block face's cell-ward extension.
+    /// </summary>
+    static void PackedEncodeAndClusterParity(Check c)
+    {
+        Span<uint> encoded = stackalloc uint[LodPackedQuadFormat.WordsPerQuad];
+        var appended = new List<uint>();
+        LodPackedQuadFormat.Encode(encoded, LodPackedFace.Top, 3, 9, 4.5f, 4.5f, 7, 12,
+            0x00336699, 200, textureSlot: 5, profile: 1, snowable: true, snowObserved: true);
+        LodPackedQuadFormat.Append(appended, LodPackedFace.Top, 3, 9, 4.5f, 4.5f, 7, 12,
+            0x00336699, 200, textureSlot: 5, profile: 1, snowable: true, snowObserved: true);
+        c.Eq(LodPackedQuadFormat.WordsPerQuad, appended.Count, "packed Append stores one quad's words");
+        bool same = appended.Count == encoded.Length;
+        for (int i = 0; same && i < encoded.Length; i++) same = appended[i] == encoded[i];
+        c.True(same, "packed Append stores exactly the words Encode writes");
+
+        const int cpc = LodPackedClusterBuilder.ColumnsPerCell;
+        static void Fill(LodPackedClusterBuilder b)
+        {
+            // A top face spanning cells 0 and 1, then a West sub-block face inside cell 0.
+            b.Append(LodPackedFace.Top, 0, cpc + 2, 5f, 5f, 0, 1, 1, 0x00112233, 255);
+            b.Append(LodPackedFace.West, 3, 3, 2f, 3f, 0, 1, 1, 0x00445566, 255, profile: 1);
+        }
+
+        var plain = new LodPackedClusterBuilder();
+        Fill(plain);
+        plain.Finish(out uint[] plainWords, out LodPackedCluster[] plainClusters);
+
+        var pooledBuilder = new LodPackedClusterBuilder();
+        Fill(pooledBuilder);
+        pooledBuilder.Finish(out uint[] pooledWords, out int pooledQuads, out LodPackedCluster[] pooledClusters, pooled: true);
+        try
+        {
+            int wordCount = pooledQuads * LodPackedQuadFormat.WordsPerQuad;
+            c.Eq(plainWords.Length, wordCount, "pooled cluster Finish reports the unpooled word count");
+            bool wordsSame = plainWords.Length == wordCount;
+            for (int i = 0; wordsSame && i < wordCount; i++) wordsSame = plainWords[i] == pooledWords[i];
+            c.True(wordsSame, "pooled and unpooled cluster words are identical");
+            c.True(plainClusters.AsSpan().SequenceEqual(pooledClusters),
+                "pooled and unpooled cluster tables are identical");
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<uint>.Shared.Return(pooledWords);
+        }
+
+        LodPackedCluster? cell0 = null, cell1 = null;
+        foreach (LodPackedCluster cl in plainClusters)
+        {
+            if (cl.Cell == 0) cell0 = cl;
+            else if (cl.Cell == 1) cell1 = cl;
+        }
+        c.Eq(2, plainClusters.Length, "split top face plus sub-block face fill exactly two cluster cells");
+        c.True(cell0 is { QuadCount: 2, MinX: 0f, MinY: 2f, MinZ: 0f, MaxX: cpc, MaxY: 5f, MaxZ: 1f },
+            $"cell 0 bounds are the exact union of its pieces ({cell0})");
+        c.True(cell1 is { QuadCount: 1, MinX: cpc, MinY: 5f, MinZ: 0f, MaxX: cpc + 2, MaxY: 5f, MaxZ: 1f },
+            $"cell 1 bounds hold only the split remainder ({cell1})");
+    }
+
+    /// <summary>
+    /// Checkpoint B (PLAN_FASTER_CACHED_JOINS section 3.2) pins MethodImplOptions.AggressiveOptimization
+    /// to an exact set of meshing and cave-cull methods. The attribute is read from compiled
+    /// metadata, so local functions and any compiler-generated closure class are covered too.
+    /// Anything outside the set (occupancy, daylight, KeepNearby) must stay unannotated: an
+    /// earlier blanket variant made those phases slower.
+    /// </summary>
+    static void AggressiveOptimizationSitesPinned(Check c)
+    {
+        var expected = new SortedSet<string>(StringComparer.Ordinal)
+        {
+            "LodCaveCull.ScanLine", "LodCaveCull.Sweep", "LodCaveCull.SweepThroughWindow",
+            "LodCaveCull.RebuildColumn",
+            "LodMesher.EmitHorizontalGreedy", "LodMesher.EmitVerticalMerged",
+            "LodMesher.CompareHorizontalFaces", "LodMesher.CompareVerticalFaces",
+            "LodMesher.UnderWater", "LodMesher.WetTop", "LodMesher.HoldsHalf",
+            "LodMesher.HoldsSeeThrough", "LodMesher.TopHalf", "LodMesher.IsSurfaceHalfRun",
+            "LodMesher.CollectSide", "LodMesher.CollectSideWithCaveCoverage", "LodMesher.FillCovers",
+            "LodMesher.CoversWall", "LodMesher.HoldsSubBlock",
+            "LodMesher.AddQuad", "LodMesher.TextureSlotFor", "LodMesher.AddVert",
+            "LodPackedClusterBuilder.Bounds.Include", "LodPackedClusterBuilder.Append",
+            "LodPackedQuadFormat.Append", "LodPackedQuadFormat.Encode",
+        };
+
+        const BindingFlags all = BindingFlags.Public | BindingFlags.NonPublic
+            | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+
+        // Local functions compile to "<Outer>g__Name|a_b"; report them by their source name.
+        static string SourceName(string name)
+        {
+            int g = name.IndexOf(">g__", StringComparison.Ordinal);
+            if (g < 0) return name;
+            int start = g + 4;
+            int bar = name.IndexOf('|', start);
+            return bar < 0 ? name[start..] : name[start..bar];
+        }
+
+        var found = new List<string>();
+        var seen = new SortedSet<string>(StringComparer.Ordinal);
+        void Scan(Type type, string label)
+        {
+            foreach (MethodInfo m in type.GetMethods(all))
+            {
+                string key = label + "." + SourceName(m.Name);
+                seen.Add(key);
+                if ((m.MethodImplementationFlags & MethodImplAttributes.AggressiveOptimization) != 0)
+                    found.Add(key);
+            }
+            foreach (Type nested in type.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic))
+            {
+                // Compiler-generated closure classes keep their user type's label.
+                bool generated = nested.Name.StartsWith('<');
+                Scan(nested, generated ? label : label + "." + nested.Name);
+            }
+        }
+        // Scan every type in the mod assembly so stray annotations outside the 4 target types are caught too.
+        foreach (Type topLevel in typeof(LodMesher).Assembly.GetTypes())
+        {
+            if (topLevel.IsNested) continue;
+            Scan(topLevel, topLevel.Name);
+        }
+
+        c.True(typeof(LodPackedClusterBuilder).GetNestedType("Bounds", BindingFlags.NonPublic) != null,
+            "LodPackedClusterBuilder.Bounds is found by reflection");
+        foreach (string site in expected)
+            c.True(seen.Contains(site), $"AggressiveOptimization site {site} exists in compiled metadata");
+
+        var foundSet = new SortedSet<string>(found, StringComparer.Ordinal);
+        c.Eq(expected.Count, found.Count,
+            $"exactly {expected.Count} compiled methods carry AggressiveOptimization (found: {string.Join(",", found)})");
+        foreach (string site in expected)
+            c.True(foundSet.Contains(site), $"{site} carries AggressiveOptimization");
+        foreach (string extra in foundSet.Except(expected))
+            c.True(false, $"{extra} carries AggressiveOptimization but is not a section 3.2 site");
+        foreach (string untouched in new[]
+            { "LodCaveCull.BuildOccupancy", "LodCaveCull.SpreadDaylight", "LodCaveCull.KeepNearby",
+              "LodCaveCull.KeepSurfaceSightlines", "LodCaveCull.Rebuild" })
+        {
+            c.True(seen.Contains(untouched), $"{untouched} exists in compiled metadata");
+            c.False(foundSet.Contains(untouched), $"{untouched} stays without AggressiveOptimization");
         }
     }
 

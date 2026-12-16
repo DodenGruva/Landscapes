@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace VintageHorizons;
 
 /// <summary>
@@ -876,6 +878,60 @@ public static class LodMesher
     [ThreadStatic] static int[]? planeGrid;
     [ThreadStatic] static int planeGridStamp;
 
+    // The sort order EmitHorizontalGreedy's plane scan depends on; see the comment there.
+    // A named static method (not a lambda) so it carries AggressiveOptimization.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    static int CompareHorizontalFaces(HFace a, HFace b)
+    {
+        int c = a.Y.CompareTo(b.Y);
+        if (c != 0) return c;
+        c = a.Pid.CompareTo(b.Pid);
+        if (c != 0) return c;
+        c = a.Bottom.CompareTo(b.Bottom);
+        if (c != 0) return c;
+        c = a.Thin.CompareTo(b.Thin);
+        if (c != 0) return c;
+        c = a.SnowCovered.CompareTo(b.SnowCovered);
+        if (c != 0) return c;
+        c = a.YBottom.CompareTo(b.YBottom);
+        if (c != 0) return c;
+        c = a.Submerged.CompareTo(b.Submerged);
+        if (c != 0) return c;
+        c = a.SeamCell.CompareTo(b.SeamCell);
+        if (c != 0) return c;
+        c = a.LeafTop.CompareTo(b.LeafTop);
+        if (c != 0) return c;
+        c = a.Profile.CompareTo(b.Profile);
+        if (c != 0) return c;
+        c = a.Snowable.CompareTo(b.Snowable);
+        if (c != 0) return c;
+        c = a.SnowObserved.CompareTo(b.SnowObserved);
+        if (c != 0) return c;
+        c = a.Cz.CompareTo(b.Cz);
+        return c != 0 ? c : a.Cx.CompareTo(b.Cx);
+    }
+
+    // The sort order EmitVerticalMerged's strip scan depends on.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    static int CompareVerticalFaces(VFace a, VFace b)
+    {
+        int c = a.Dir.CompareTo(b.Dir);
+        if (c != 0) return c;
+        c = a.Fixed.CompareTo(b.Fixed);
+        if (c != 0) return c;
+        c = a.YTop.CompareTo(b.YTop);
+        if (c != 0) return c;
+        c = a.YBottom.CompareTo(b.YBottom);
+        if (c != 0) return c;
+        c = a.Pid.CompareTo(b.Pid);
+        if (c != 0) return c;
+        c = a.Submerged.CompareTo(b.Submerged);
+        if (c != 0) return c;
+        c = a.Profile.CompareTo(b.Profile);
+        return c != 0 ? c : a.Along.CompareTo(b.Along);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static void EmitHorizontalGreedy(List<HFace> faces, SectionSnapshot self, Buffers opaque,
         Buffers water, int step, bool emitTextureSlots, float[]? absorption)
     {
@@ -894,35 +950,7 @@ public static class LodMesher
         // Sorting on them is only half of it. The other half is not recording a value a
         // face never reads: see the top and floor faces above, which now carry YBottom 0.
         // Otherwise the plane still breaks once per distinct depth underneath it.
-        faces.Sort((a, b) =>
-        {
-            int c = a.Y.CompareTo(b.Y);
-            if (c != 0) return c;
-            c = a.Pid.CompareTo(b.Pid);
-            if (c != 0) return c;
-            c = a.Bottom.CompareTo(b.Bottom);
-            if (c != 0) return c;
-            c = a.Thin.CompareTo(b.Thin);
-            if (c != 0) return c;
-            c = a.SnowCovered.CompareTo(b.SnowCovered);
-            if (c != 0) return c;
-            c = a.YBottom.CompareTo(b.YBottom);
-            if (c != 0) return c;
-            c = a.Submerged.CompareTo(b.Submerged);
-            if (c != 0) return c;
-            c = a.SeamCell.CompareTo(b.SeamCell);
-            if (c != 0) return c;
-            c = a.LeafTop.CompareTo(b.LeafTop);
-            if (c != 0) return c;
-            c = a.Profile.CompareTo(b.Profile);
-            if (c != 0) return c;
-            c = a.Snowable.CompareTo(b.Snowable);
-            if (c != 0) return c;
-            c = a.SnowObserved.CompareTo(b.SnowObserved);
-            if (c != 0) return c;
-            c = a.Cz.CompareTo(b.Cz);
-            return c != 0 ? c : a.Cx.CompareTo(b.Cx);
-        });
+        faces.Sort(CompareHorizontalFaces);
 
         var grid = planeGrid ??= new int[gs * gs];
 
@@ -1040,28 +1068,13 @@ public static class LodMesher
 
     // ---- Vertical faces: merge along the strip axis ----
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static void EmitVerticalMerged(List<VFace> faces, SectionSnapshot self, Buffers opaque,
         Buffers water, int step, bool emitTextureSlots, float[]? absorption)
     {
         if (faces.Count == 0) return;
 
-        faces.Sort((a, b) =>
-        {
-            int c = a.Dir.CompareTo(b.Dir);
-            if (c != 0) return c;
-            c = a.Fixed.CompareTo(b.Fixed);
-            if (c != 0) return c;
-            c = a.YTop.CompareTo(b.YTop);
-            if (c != 0) return c;
-            c = a.YBottom.CompareTo(b.YBottom);
-            if (c != 0) return c;
-            c = a.Pid.CompareTo(b.Pid);
-            if (c != 0) return c;
-            c = a.Submerged.CompareTo(b.Submerged);
-            if (c != 0) return c;
-            c = a.Profile.CompareTo(b.Profile);
-            return c != 0 ? c : a.Along.CompareTo(b.Along);
-        });
+        faces.Sort(CompareVerticalFaces);
 
         int i = 0;
         while (i < faces.Count)
@@ -1260,6 +1273,7 @@ public static class LodMesher
     /// A slab at the waterline (<see cref="LodWetSlab"/>) holds its own water in that half, drawn
     /// by <see cref="WetTop"/> wherever the slab is drawn half; drawn whole it covers the cell anyway.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static bool UnderWater(SectionSnapshot s, Span<ulong> runs, int at) =>
         LodBlockPolicy.IsTerrainHalf(s.PaletteFlags[LodSection.RunPaletteId(runs[at])])
         && (s.WetWater(LodSection.RunPaletteId(runs[at])) >= 0
@@ -1271,6 +1285,7 @@ public static class LodMesher
     /// this level draws the slab half a block tall and no water run rests on it (that water fills
     /// the half itself). -1 otherwise.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static int WetTop(SectionSnapshot s, Span<ulong> runs, int at, bool half, bool surfaceHalfOnly,
         LodCaveCull.Prepared cave, int cx, int cz)
     {
@@ -1345,6 +1360,7 @@ public static class LodMesher
         };
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static bool HoldsHalf(SectionSnapshot s, Span<ulong> runs)
     {
         foreach (ulong run in runs)
@@ -1352,6 +1368,7 @@ public static class LodMesher
         return false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static bool HoldsSeeThrough(SectionSnapshot s, Span<ulong> runs)
     {
         foreach (ulong run in runs)
@@ -1376,6 +1393,7 @@ public static class LodMesher
     /// A run whose top cell is cave fill is whole: cave culling can carry a slab's palette id up
     /// through a sealed pocket, but the fill is rock standing in for dark air, not a slab, and the
     /// seam walk (CollectSideWithCaveCoverage) counts filled cells whole.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static int TopHalf(SectionSnapshot s, Span<ulong> runs, int at, bool half,
         bool surfaceOnly, LodCaveCull.Prepared cave, int cx, int cz)
     {
@@ -1392,6 +1410,7 @@ public static class LodMesher
     /// a column (including under water or thin cover), while distant cave/overhang slabs
     /// keep the established full-block approximation.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static bool IsSurfaceHalfRun(SectionSnapshot s, Span<ulong> runs, int at)
     {
         if (!IsHalfRun(s, runs[at])) return false;
@@ -1452,6 +1471,7 @@ public static class LodMesher
     /// slab beside a full block leaves the top half of that block's wall exposed instead
     /// of culling it and opening a see-through notch into the ground.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static void CollectSide(List<VFace> vf, MeshJob job, SectionSnapshot self,
         LodCaveCull.Prepared cave, int dir, int cx, int cz, int ncx, int ncz,
         int yTop, int yBottom, int pid, bool isTranslucent, bool solidCoverOnly, bool half,
@@ -1615,6 +1635,7 @@ public static class LodMesher
     /// original runs retain water/thin semantics; dark air selected by the cave pass adds
     /// opaque coverage only within the vertical extent that neighbour could rebuild.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static void CollectSideWithCaveCoverage(List<VFace> vf, LodCaveCull.Prepared cave,
         Span<ulong> neighborRuns, SectionSnapshot neighbor, int dir, short fix, short along,
         int ncx, int ncz, int yTop, int yBottom, int pid, bool isTranslucent,
@@ -1724,6 +1745,7 @@ public static class LodMesher
     /// snow layer, else the nearest such run below. A vine over a sealed pocket lends the fill its
     /// palette, and the mesh draws that fill as a vine, which covers nothing.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static bool FillCovers(SectionSnapshot s, Span<ulong> runs, int y, bool solidCoverOnly,
         bool cutoutsCover)
     {
@@ -1744,6 +1766,7 @@ public static class LodMesher
     }
 
     /// <summary>Whether a neighbouring run's material hides a wall beside it (the walk's own test).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static bool CoversWall(SectionSnapshot s, ulong run, bool solidCoverOnly, bool cutoutsCover,
         bool subBlocksCover = false) =>
         !IsThinRun(s, run)
@@ -1761,6 +1784,7 @@ public static class LodMesher
     /// every wall beside an internal column, so the answer for a whole section is worked out once
     /// per thread and kept while the same snapshot is being meshed.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static bool HoldsSubBlock(SectionSnapshot s, int col)
     {
         if (s.PaletteSubBlock.Length == 0) return false;
@@ -2562,6 +2586,7 @@ public static class LodMesher
         AddQuad(buf, LodPackedFace.DiagonalRising, 1, color, alpha,
             x0, y, z0, x0, y, z1, x1, y, z1, x1, y, z0, textureSlot, leafShade);
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static void AddQuad(Buffers buf, LodPackedFace face, int columnBlocks, int color, byte alpha,
         float x0, float y0, float z0, float x1, float y1, float z1,
         float x2, float y2, float z2, float x3, float y3, float z3,
@@ -2684,6 +2709,7 @@ public static class LodMesher
     /// twenty-four), as the darkening the colour form would have baked in, and the vertex stage
     /// applies it after the table lookup. Quads in open air carry zero there and are unchanged.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static int TextureSlotFor(SectionSnapshot self, int pid, int step, bool emitTextureSlots,
         int submerged, float[]? absorption)
     {
@@ -2707,6 +2733,7 @@ public static class LodMesher
         return Math.Clamp((int)((1f - factor) * 255f + 0.5f), 0, LodPackedQuadFormat.MaximumDepthShade);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static void AddVert(Buffers buf, int color, byte alpha, int textureSlot,
         float x, float y, float z)
     {

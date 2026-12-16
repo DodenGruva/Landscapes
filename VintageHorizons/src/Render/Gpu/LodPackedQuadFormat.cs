@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 
 namespace VintageHorizons;
 
@@ -141,6 +142,7 @@ internal static class LodPackedQuadFormat
 
     public static long ExpandedBytes(int quadCount) => Math.Max(0, (long)quadCount) * 88L;
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void Append(
         List<uint> destination,
         LodPackedFace face,
@@ -164,6 +166,7 @@ internal static class LodPackedQuadFormat
         destination.Add(words[2]);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void Encode(
         Span<uint> destination,
         LodPackedFace face,
