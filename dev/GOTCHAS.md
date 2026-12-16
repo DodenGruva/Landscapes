@@ -8252,3 +8252,43 @@ Installs stay copy-only (`cp -n`), which kept the owner's installed `dev.68` int
 **Safer action:** Keep SQLite reads serialized via `ReadSectionBlob` returning `(openGeneration, rowid, blob)` with shared `EnsureLoadOneCommand()`, decode statelessly on 2 below-normal threads with estimated decoded-byte reservations against the `16 MiB` watermark, guard `DeleteCorruptSectionIfCurrent(key, gen, rowid, blob)` on generation + rowid + exact blob bytes, flush saves before joining decode workers on shutdown (preserving the `// Shutting down: never drop queued work` anchor checked by `FruitSeasonViewChecks`), and wrap `DecodeLoop` in an exception guard (`0.5.5-dev.22`).
 
 **Found:** 2026-12-16, Session 160 (`dev.21`–`dev.22` design, 4-AI review, and `storage-split:` live telemetry).
+
+### G506 - Legacy `v4` cache blobs reading `BinaryReader.ReadUInt16()` / `ReadUInt64()` per run directly on `DeflateStream` dominate decode CPU
+
+**Symptom:** In `dev.22`, `storage-split:` spent `5,188.3 ms` decoding `1,631` sections (`3.18 ms`/section, spiking to `5.8–6.3 ms`/section on L0/L1), even though `v5` Zstd sections decode in ~`0.7 ms`.
+
+**Cause:** Long-lived worlds retain large numbers of legacy format-4 rows near spawn (`58%` of near-spawn L0 and `45%` of near-spawn L1 in the owner's reference world). `LodStore.DeserializeV4` called `BinaryReader.ReadUInt16()` 4,096 times and `BinaryReader.ReadUInt64()` ~40k–100k times directly on `LodBoundedReadStream(DeflateStream)`, incurring tens of thousands of tiny virtual stream reads and zlib round-trips per section.
+
+**Safer action:** Bulk-read `counts` (`ushort[4096]`) and `section.Runs` (`ulong[runTotal]`) via `bounded.ReadExactly(MemoryMarshal.AsBytes(...))` with big-endian reversal fallback (preserving the exact `MaxUnpackedSectionBytes - bounded.Consumed` check because `BinaryReader` never buffers ahead), and annotate `DeserializeV5Core` with `[MethodImpl(MethodImplOptions.AggressiveOptimization)]` plus `[AggressiveInlining]` on its per-run helpers (`0.5.5-dev.23`: `8.6×` faster cold `v4`, `2.2–2.7×` faster `v5`, live decode `5,188.3 → 818.7 ms`).
+
+**Found:** 2026-12-16, Session 161 (empirical cache DB format query and fresh-process Release benchmark; fixed in `dev.23`).
+
+### G507 - Deferring or skipping `PumpSidePreloads` ahead of `ScheduleMeshJobs` drops `RenderDirty` seeds before cardinal neighbors enter `LoadsInFlight`
+
+**Symptom:** Moving `PumpSidePreloads()` after `ScheduleMeshJobs()` on borrowing frames — or skipping it when `frameLoadSpentMs` lands between `2.5` and `3.0 ms` while scheduling still runs — lets `ScheduleMeshJobs()` dequeue a seed from `world.RenderDirty` before its cardinal neighbors are preloaded, causing `PumpSidePreloadsCore` to drop the seed and the mesh to snapshot assumed seams.
+
+**Cause:** `PumpSidePreloadsCore` checks `world.RenderDirty.Contains(seed)` and `ShouldDeferForLoadingSides` checks `world.LoadsInFlight` during scheduling. Because `PumpSidePreloads` only performs capped queue enqueues (microseconds), splitting its gate below the `3.0 ms` scheduling ceiling breaks pre-schedule neighbor ordering for no real frame-time savings.
+
+**Safer action:** Keep `PumpSidePreloads()` in its single pre-`ScheduleMeshJobs()` position under the same `3.0 ms` ceiling whenever scheduling has budget (`0.5.5-dev.23` Round-1/Round-2 review with Sol 6.2 and Opus 5.5).
+
+**Found:** 2026-12-16, Session 161 (`dev.23` code review; fixed before shipping `dev.23`).
+
+### G508 - Single-unit-per-frame `RefreshSeasonalState()` stalls join meshing for ~150 frames at startup and again whenever a late tint slot registers
+
+**Symptom:** Warm cached joins waited `~1.0 s` before building the first mesh and then froze all 8 mesh workers at `0%` for `~535 ms` mid-join (`t = 3.1..3.6 s`, `loadQ = 0`) while inflating radial `look-ahead same-lane` blocks to `706` frames (and costing `2.5–5.0 s` per pass at 60/30 FPS).
+
+**Cause:** `RenderDirtyBlocked` withholds sections using any unready tint slot until `tints.CompleteRefresh()` runs. `RefreshSeasonalState()` advanced only 1 tint slot or 1 `climateField` row (`128` rows) per frame, did not publish `tints.CompleteRefresh()` until all 128 climate rows finished, and restarted a full ~150-frame pass from `FirstDynamicSlot` whenever a newly installed section discovered 1–2 new tint slots mid-join.
+
+**Safer action:** Budget blocking seasonal passes (`!seasonalStateInitialized || tints.HasUnreadySlots`) at `1.0 ms/frame` (keeping startup tint+climate publication coupled and non-blocking periodic passes at 1 unit/frame), publish caught-up tints immediately mid-periodic-pass, and handle idle late-discovered slots via a suffix-only fast path without re-walking `climateField` or resetting the 30 s cadence (`0.5.5-dev.25`: first mesh `2.2 → 1.3 s`, `any 100%` `5.3 → 3.4 s`, full target `10.6 → 9.4 s` / `+8.6 s`, `same-lane` blocks `706 → 3`).
+
+**Found:** 2026-12-16, Session 161 (`dev.24` A/B timeline and timestamp correlation; fixed in `dev.25`).
+
+### G509 - Sharing one seasonal refresh cursor across tint slots and climate rows skips mid-pass slots and marks them ready untinted
+
+**Symptom:** A tint slot registered while `RefreshSeasonalState()` was stepping `climateField` rows (`fieldRow = seasonalRefreshSlot - tintUnits`) caused `tintUnits` to grow by 1, shifting `fieldRow` backward to repeat the previous climate row while skipping the new tint slot — and `CompleteRefresh()` then unconditionally set `readySlotCount = representative.Count`, unblocking meshes on that unsampled slot to draw untinted for up to 30 s. Also, sampling idle late slots at the previous full pass's origin after a teleport reads the unloaded departure site's climate instead of the destination biome.
+
+**Cause:** Implicitly deriving `fieldRow` from `seasonalRefreshSlot - tints.RefreshUnitCount` assumes `RefreshUnitCount` is immutable mid-pass, and `CompleteRefresh()` ignored how many slots were actually sampled.
+
+**Safer action:** Use explicit split `TintSlot` and `ClimateRow` cursors (`LodSeasonalRefreshStepper`) with atomic `Reset()` on calendar jumps and world clears, advance readiness monotonically only through the sampled prefix (`CompleteRefresh(int sampledUpTo)`), clear `slotReferenceTaken` inside `InvalidateReadiness()`, and sample idle late-slot suffixes at the current camera `(int)camPos.X, (int)camPos.Z` (`0.5.5-dev.25`).
+
+**Found:** 2026-12-16, Session 161 (`dev.25` design and peer review with Opus 5.5 and Sol 6.2; fixed in `dev.25`).

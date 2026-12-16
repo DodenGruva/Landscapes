@@ -1552,6 +1552,26 @@ live until the exact replacement persistence revision is acknowledged.
     `SideWaitMaxMilliseconds = 250` (G503); tick install allowance pairs the one-shot frame-pump skip latch with a `250 ms` `Volatile`
     window so back-to-back catch-up ticks never pull cold installs onto the game tick (G504); and `MeshUploadsPerFrame` rises from `4` to
     `6` inside the existing 2 ms / 4 MiB / 3 ms ceilings.
+179. **Starving-frame install borrowing and bulk `v4` / Tier-1 `v5` storage decode (`0.5.5-dev.23`, Session 161):**
+    `LodFrameLoadingBudget.InstallBudgetForFrame` borrows `2.0 ms / 16 items` inside the unchanged `3.0 ms` shared frame ceiling
+    (with the overrun debt threshold capped strictly at `3.0 ms` so any install breaching the ceiling still pays skip debt) whenever
+    `ActiveOrQueuedMeshes < MeshThreads && PendingMeshResults == 0`, while keeping `PumpSidePreloads` in its pre-schedule slot inside
+    the `3.0 ms` ceiling so seeds remain in `RenderDirty` and neighbors enter `LoadsInFlight` before seam-hold checks (G507). On
+    storage decode, `LodStore.DeserializeV4` bulk-reads column counts and run arrays via `bounded.ReadExactly(MemoryMarshal.AsBytes(...))`
+    (preserving `MaxUnpackedSectionBytes - bounded.Consumed` and endianness handling, eliminating ~50k–100k per-item `BinaryReader`
+    calls on `DeflateStream`, G506), and `LodStore.DeserializeV5Core` carries `[MethodImpl(MethodImplOptions.AggressiveOptimization)]`
+    (27th pinned site in `AggressiveOptimizationSitesPinned`) with `[AggressiveInlining]` on its per-run helpers (`TryReadCanonicalVarint`,
+    `TryReadCanonicalZigZag3`, `ZigZagDecode`, `LodSection.PackRun`).
+180. **Budgeted seasonal refresh and sampled-prefix tint readiness (`0.5.5-dev.25`, Session 161):**
+    `LodTintRegistry.CompleteRefresh(int sampledUpTo)` advances `ReadySlotCount` monotonically strictly through `sampledUpTo` so slots
+    registered after that cursor stay unready until sampled, and `InvalidateReadiness()` clears `slotReferenceTaken` alongside readiness
+    (G509). `LodSeasonalRefreshStepper` replaces `LodTerrainRenderer`'s single `seasonalRefreshSlot` cursor with split `TintSlot` and
+    `ClimateRow` cursors and atomic `Reset()` on calendar jumps and world clears: when `seasonalStateInitialized` is true and a late
+    tint slot registers while idle, `StepIdleUnreadySlots` samples only the unready suffix at the current camera position under a `1.0 ms`
+    budget and publishes immediately without re-walking the 128-row `climateField` or resetting the 30 s cadence; active full passes
+    batch units up to `1.0 ms/frame` while blocking (`!initialized || HasUnreadySlots`), keep startup tint+climate publication coupled
+    (deferring the final sweep when sampling exhausts the budget), publish caught-up tints early if a late slot arrives mid-periodic-pass,
+    and keep non-blocking periodic refreshes at 1 unit/frame (G508).
 
 ## Concurrency invariants
 
