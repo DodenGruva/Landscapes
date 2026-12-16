@@ -583,6 +583,12 @@ public class MeshJob
     public long JobId;
 
     /// <summary>
+    /// Renderer-assigned travel demand generation active when this job was scheduled.
+    /// Travel cleanup evaluates only jobs whose generation predates the latest large jump.
+    /// </summary>
+    public long DemandGeneration;
+
+    /// <summary>
     /// Content identity of <see cref="Self"/> when the snapshot was taken, carried through
     /// the worker for diagnostics and correlation. Publication deliberately gates on
     /// <see cref="RenderRevision"/> instead: provenance-only snow changes advance content
@@ -724,6 +730,9 @@ public class MeshResult
 
     /// <summary>The originating job's <see cref="MeshJob.JobId"/>.</summary>
     public long JobId;
+
+    /// <summary>The originating job's <see cref="MeshJob.DemandGeneration"/>.</summary>
+    public long DemandGeneration;
 
     public long ContentRevision;
     public long RenderRevision;
@@ -1189,6 +1198,7 @@ public class LodWorker : IDisposable
         WorldEpoch = job.WorldEpoch,
         Key = job.Key,
         JobId = job.JobId,
+        DemandGeneration = job.DemandGeneration,
         ContentRevision = job.ContentRevision,
         RenderRevision = job.RenderRevision,
         TextureModeRevision = job.TextureModeRevision,
@@ -1211,6 +1221,7 @@ public class LodWorker : IDisposable
         WorldEpoch = job.WorldEpoch,
         Key = job.Key,
         JobId = job.JobId,
+        DemandGeneration = job.DemandGeneration,
         ContentRevision = job.ContentRevision,
         RenderRevision = job.RenderRevision,
         TextureModeRevision = job.TextureModeRevision,

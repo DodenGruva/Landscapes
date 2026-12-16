@@ -45,6 +45,12 @@ public static class LoadingCorrectnessChecks
         CardinalPreloadEligibilityAndBounds(c);
         SidePreloadPumpBackpressureAndResume(c);
         SidePreloadDoesNotSuppressRadialAdmission(c);
+        EvictedDirtyKeyRestoresSingleTripOnReload(c);
+        LargeJumpDetectionAndWobbleNoOp(c);
+        TravelPolicyMarginParentGateAndCap(c);
+        RequiredLoadsPromotionAndRemoteReleaseInvariant(c);
+        SaturatedAbaTeleportLoadDrainAndNullMatrix(c);
+        TravelMeshCancellationPreUploadRejectAndLiveRepair(c);
         RendererWiring(c);
     }
 
@@ -1023,6 +1029,44 @@ public static class LoadingCorrectnessChecks
         c.True(modSystem.Contains("renderer.IsRemoteOnly = pipeline.RemoteOnly.Contains;", StringComparison.Ordinal)
             && modSystem.Contains("renderer.ReadAheadBackpressure =", StringComparison.Ordinal),
             "ModSystem wires RemoteOnly exclusion and storage backpressure into the renderer");
+
+        // Phase 5A travel cleanup wiring: large-jump check before installs/demand, owning-thread
+        // decoded-load discard hook, travel-obsolete pre-upload reject, live-repair Restore, and reset.
+        int autoThresh = prepare.IndexOf("UpdateAutoThresholds();", StringComparison.Ordinal);
+        int jumpCheck = prepare.IndexOf("CheckLargeJump(playerReady);", StringComparison.Ordinal);
+        c.True(autoThresh >= 0 && jumpCheck > autoThresh && installCall > jumpCheck,
+            "CheckLargeJump runs after UpdateAutoThresholds and before ReadyLoadInstallPump");
+
+        int travelRejectAt = upload.IndexOf("if (travelObsolete)", StringComparison.Ordinal);
+        int discardRestoreAt = upload.IndexOf("A discard that passes fresh validation", StringComparison.Ordinal);
+        int releaseAt = upload.IndexOf("worker.ReleaseMeshResult(result);", StringComparison.Ordinal);
+        c.True(upload.Contains("IsTravelObsoleteMeshResult(", StringComparison.Ordinal)
+            && travelRejectAt >= 0 && discardRestoreAt > travelRejectAt && releaseAt > discardRestoreAt,
+            "UploadFinishedMeshes rejects travel-obsolete results before generic discard restore and always releases pooled buffers");
+        string keepMeshExpr = renderer.Substring(
+            renderer.IndexOf("bool ShouldKeepMeshForTravel(long key)", StringComparison.Ordinal), 260);
+        c.True(keepMeshExpr.Contains("IsTravelExemptObligation(", StringComparison.Ordinal)
+            && keepMeshExpr.Contains("HasAnyMesh(key)", StringComparison.Ordinal)
+            && keepMeshExpr.Contains("opaqueWithheld.Contains(key)", StringComparison.Ordinal)
+            && keepMeshExpr.Contains("arenaUploadFailed.Contains(key)", StringComparison.Ordinal),
+            "ShouldKeepMeshForTravel exempts live-mesh repairs, opaqueWithheld backfills, and arenaUploadFailed retries");
+        string keepKeyBody = Body(renderer, "bool ShouldKeepKeyForTravel(long key)");
+        c.True(keepKeyBody.Contains("travelDemand.AnchorX, travelDemand.AnchorZ", StringComparison.Ordinal)
+            && !keepKeyBody.Contains("camPos.", StringComparison.Ordinal),
+            "ShouldKeepKeyForTravel uses the last accepted valid anchor rather than raw camPos");
+        c.True(reset.Contains("travelDemand.Reset();", StringComparison.Ordinal)
+            && reset.Contains("world.CurrentDemandGeneration = 0;", StringComparison.Ordinal),
+            "world reset clears travel demand anchor and generation");
+        c.True(modSystem.Contains("pipeline.ShouldKeepTravelDecodedLoad = renderer.ShouldKeepDecodedLoadForTravel;",
+                StringComparison.Ordinal),
+            "ModSystem wires owning-thread travel decoded-load eligibility into LodPipeline");
+        string srcRoot = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "src");
+        var directRemoves = Directory.GetFiles(srcRoot, "*.cs", SearchOption.AllDirectories)
+            .Where(path => !path.EndsWith("LodWorld.cs", StringComparison.OrdinalIgnoreCase)
+                && File.ReadAllText(path).Contains("LoadsInFlight.Remove(", StringComparison.Ordinal))
+            .ToArray();
+        c.Eq(0, directRemoves.Length,
+            "no source file outside LodWorld.cs calls LoadsInFlight.Remove directly (preserving RequiredLoads ⊆ LoadsInFlight)");
     }
 
     static void BlockClassificationCacheBehavior(Check c)
@@ -1634,6 +1678,536 @@ public static class LoadingCorrectnessChecks
         planner.Pump(world.AvailableDataSet, world.AvailableDataRevision, LodWorld.DetailPolicyRevision,
             camX, camZ, 0, 2048, ready, pending, terminal, request, nowMs: 1050);
         c.Eq(2, planner.RequestsStarted, "no second admission trip after install");
+    }
+
+    static void EvictedDirtyKeyRestoresSingleTripOnReload(Check c)
+    {
+        // Direct behavioral check for ScheduleMeshJobs's Restore(best) fallback when a dirty key
+        // was evicted from RAM before scheduling: TryTake pops it, TryGetForRender starts the async
+        // reload, Restore preserves the dirty obligation and input revision, and after InstallLoaded
+        // the scheduler takes it again without a second admission trip.
+        var world = new LodWorld();
+        var asyncLoads = new List<long>();
+        world.RequestAsyncLoad = k => asyncLoads.Add(k);
+
+        long key = LodWorld.SectionKey(0, 4, 4);
+        world.InstallStoredKey(0, 4, 4, applyToParent: false);
+        world.RenderDirty.Add(key);
+        long initialInputRev = world.RenderDirty.InputRevision(key);
+        long initialRenderRev = world.RenderDirty.Revision(key);
+
+        var scheduler = new LodRenderDirtyScheduler();
+        double camX = 4 * 64 + 32, camZ = 4 * 64 + 32;
+        Predicate<long> keep = _ => true;
+        Predicate<long> blocked = k => world.LoadsInFlight.Contains(k);
+
+        scheduler.Refresh(world.RenderDirty, camX, camZ, LodWorld.DetailPolicyRevision, keep);
+        c.True(scheduler.TryTake(world.RenderDirty, keep, blocked, 8, out long best) && best == key,
+            "scheduler pops the evicted dirty key");
+        c.False(world.TryGetForRender(best, out _), "evicted section is not resident yet");
+        c.True(world.LoadsInFlight.Contains(best), "TryGetForRender started an async load");
+        c.Eq(1, asyncLoads.Count, "exactly one async load issued");
+
+        world.RenderDirty.Restore(best);
+        c.True(world.RenderDirty.Contains(best), "Restore keeps the exact dirty obligation queued");
+        c.Eq(initialInputRev, world.RenderDirty.InputRevision(best), "Restore preserves input revision");
+        c.Eq(initialRenderRev, world.RenderDirty.Revision(best), "Restore preserves render revision");
+
+        // While loading, RenderDirtyBlocked prevents re-popping even after next-frame Refresh.
+        scheduler.Refresh(world.RenderDirty, camX, camZ, LodWorld.DetailPolicyRevision, keep);
+        c.False(scheduler.TryTake(world.RenderDirty, keep, blocked, 8, out _),
+            "scheduler skips key while its reload is in flight");
+
+        // Once installed, next-frame Refresh + TryTake pops the same obligation immediately without any re-Add.
+        world.InstallLoaded(best, Fixtures.SolidSection());
+        scheduler.Refresh(world.RenderDirty, camX, camZ, LodWorld.DetailPolicyRevision, keep);
+        c.True(scheduler.TryTake(world.RenderDirty, keep, blocked, 8, out long readyKey) && readyKey == key,
+            "scheduler immediately takes the restored obligation after InstallLoaded");
+        c.True(world.TryGetForRender(readyKey, out _), "section is now resident on the first scheduling pass");
+        c.Eq(1, asyncLoads.Count, "no duplicate disk read");
+    }
+
+    static void LargeJumpDetectionAndWobbleNoOp(Check c)
+    {
+        LodTravelDemandState state = default;
+
+        // 1. Frame-1 (0,0,0) with playerReady=false and non-finite coordinates never anchor or jump.
+        c.False(state.ObserveCamera(playerReady: false, 0, 0, out _), "unready Frame-1 pose ignored");
+        c.False(state.HasValidAnchor, "anchor stays unset while playerReady is false");
+        c.False(state.ObserveCamera(playerReady: true, double.NaN, 100, out _), "NaN pose ignored");
+        c.False(state.HasValidAnchor, "NaN pose never sets anchor");
+
+        // 2. First valid pose sets baseline with 0 jumps.
+        c.False(state.ObserveCamera(playerReady: true, 512_000, 512_000, out _),
+            "first valid pose establishes baseline without jumping");
+        c.True(state.HasValidAnchor, "valid pose sets anchor");
+        c.Eq(0L, state.DemandGeneration, "baseline starts at demandGeneration 0");
+
+        // 3. 1000 frames of +-1-block camera wobble + 1000 frames of 20-block/frame walking (20,000 blocks total).
+        for (int i = 0; i < 1000; i++)
+        {
+            double wobble = (i & 1) == 0 ? 1.0 : -1.0;
+            c.False(state.ObserveCamera(true, 512_000 + wobble, 512_000 - wobble, out _),
+                "wobble never triggers a large jump");
+        }
+        double walkX = 512_000;
+        for (int i = 0; i < 1000; i++)
+        {
+            walkX += 20.0;
+            c.False(state.ObserveCamera(true, walkX, 512_000, out _),
+                "continuous flight never accumulates into a fake jump");
+        }
+        c.Eq(0L, state.DemandGeneration, "zero demand generation bumps across wobble and flight");
+        c.Eq(0L, state.LargeJumpCount, "zero jumps recorded across wobble and flight");
+
+        // 4. Exact threshold boundary: 2047.9 does not jump; 2048.0 does.
+        double baseX = state.AnchorX;
+        c.False(state.ObserveCamera(true, baseX + 2047.9, 512_000, out _),
+            "displacement just below 2048 blocks does not trigger");
+        c.Eq(0L, state.DemandGeneration, "generation unchanged below threshold");
+
+        baseX = state.AnchorX;
+        c.True(state.ObserveCamera(true, baseX + 2048.0, 512_000, out double jumpDist),
+            "exactly 2048-block displacement triggers a large jump");
+        c.Eq(1L, state.DemandGeneration, "jump bumps demandGeneration to 1");
+        c.Eq(1L, state.LargeJumpCount, "jump increments LargeJumpCount");
+        c.True(Math.Abs(jumpDist - 2048.0) < 1e-6, "reports accurate jump distance");
+
+        // 5. Invalid/unsynced pose between B and return-to-A preserves last valid anchor at B,
+        //    and immediate A->B->A return triggers without any artificial cooldown.
+        double anchorBX = state.AnchorX;
+        double anchorBZ = state.AnchorZ;
+        c.False(state.ObserveCamera(playerReady: false, 0, 0, out _),
+            "transient invalid (0,0,0) pose after jump does not trigger or corrupt anchor");
+        c.True(state.HasValidAnchor && state.AnchorX == anchorBX && state.AnchorZ == anchorBZ,
+            "last accepted valid coordinates at B stay intact across an invalid frame");
+        c.True(state.ObserveCamera(true, baseX, 512_000, out _),
+            "immediate return jump B->A triggers with no cooldown");
+        c.Eq(2L, state.DemandGeneration, "return jump bumps demandGeneration to 2");
+
+        // 6. Reset clears anchor and generation.
+        state.Reset();
+        c.False(state.HasValidAnchor, "Reset clears HasValidAnchor");
+        c.Eq(0L, state.DemandGeneration, "Reset clears DemandGeneration");
+        c.Eq(0L, state.LargeJumpCount, "Reset clears LargeJumpCount");
+    }
+
+    static void TravelPolicyMarginParentGateAndCap(Check c)
+    {
+        double camX = 512_000.0;
+        double camZ = 512_000.0;
+        double l1Threshold = LodWorld.ThresholdForLevel(1);
+        int foundationRadius = (int)Math.Ceiling(l1Threshold);
+
+        // 1. L0 section inside 1.15x transition margin is kept; far-away L0 is rejected.
+        int nearSx = (int)((camX + l1Threshold * 1.10) / 64.0);
+        long nearL0 = LodWorld.SectionKey(0, nearSx, (int)(camZ / 64.0));
+        c.True(LodTravelDemandPolicy.ShouldKeepKey(nearL0, camX, camZ, 4096, foundationRadius),
+            "L0 within 1.15x transition margin stays eligible");
+
+        int farSx = (int)((camX + l1Threshold * 3.0) / 64.0);
+        long farL0 = LodWorld.SectionKey(0, farSx, (int)(camZ / 64.0));
+        c.False(LodTravelDemandPolicy.ShouldKeepKey(farL0, camX, camZ, 4096, foundationRadius),
+            "far-away L0 well outside transition margin is obsolete");
+
+        // 2. Parent-gate edge case: L0 child whose own near edge is slightly past 1.15*threshold,
+        //    but whose L1 parent's near edge is inside 1.15*threshold, is kept.
+        int parentFootprint = LodWorld.KeyFootprintBlocks(LodWorld.SectionKey(1, 0, 0)); // 128
+        int parentSx = 4020;
+        int parentSz = (int)Math.Floor(camZ / parentFootprint);
+        long parentKey = LodWorld.SectionKey(1, parentSx, parentSz);
+        long farChildL0 = LodWorld.ChildKey(parentKey, 1, 0); // +64 blocks farther than parent's near edge
+        double parentMinX = parentSx * (double)parentFootprint;
+        // Position camera so parent near edge is 32 blocks inside the margin and far child is 32 blocks past it.
+        double edgeCamX = parentMinX - (l1Threshold * LodTravelDemandPolicy.TransitionMargin - 32.0);
+        double childDist = Math.Sqrt(LodWorld.NearestDistanceSqTo(farChildL0, edgeCamX, camZ));
+        double parentDist = Math.Sqrt(LodWorld.NearestDistanceSqTo(parentKey, edgeCamX, camZ));
+        c.True(parentDist < l1Threshold * LodTravelDemandPolicy.TransitionMargin
+            && childDist > l1Threshold * LodTravelDemandPolicy.TransitionMargin,
+            "fixture places parent inside margin and far child slightly beyond it");
+        c.True(LodTravelDemandPolicy.ShouldKeepKey(farChildL0, edgeCamX, camZ, 4096, foundationRadius),
+            "far immediate child of a descending parent gate is preserved");
+
+        // 3. FarViewDistanceCap=0 (unlimited) preserves distant L6 coarse roots while rejecting distant L0.
+        long distantL6 = LodWorld.SectionKey(LodWorld.MaxLevel,
+            (int)((camX + 20_000) / LodWorld.KeyFootprintBlocks(LodWorld.SectionKey(LodWorld.MaxLevel, 0, 0))),
+            (int)(camZ / LodWorld.KeyFootprintBlocks(LodWorld.SectionKey(LodWorld.MaxLevel, 0, 0))));
+        long distantL0 = LodWorld.SectionKey(0, (int)((camX + 20_000) / 64), (int)(camZ / 64));
+        c.True(LodTravelDemandPolicy.ShouldKeepKey(distantL6, camX, camZ, 0, foundationRadius),
+            "unlimited view cap protects distant L6 coarse roots");
+        c.False(LodTravelDemandPolicy.ShouldKeepKey(distantL0, camX, camZ, 0, foundationRadius),
+            "unlimited view cap still rejects distant L0");
+
+        // 4. Positive FarViewDistanceCap rejects even L6 beyond cap * 1.15 + SectionBlocks.
+        c.False(LodTravelDemandPolicy.ShouldKeepKey(distantL6, camX, camZ, 4096, foundationRadius),
+            "finite view cap rejects keys far beyond 1.15x cap");
+    }
+
+    static void RequiredLoadsPromotionAndRemoteReleaseInvariant(Check c)
+    {
+        var world = new LodWorld();
+        var loadRequests = new List<long>();
+        world.RequestAsyncLoad = k => loadRequests.Add(k);
+
+        long kSpecPromote = LodWorld.SectionKey(0, 10, 10);
+        long kDirectReq = LodWorld.SectionKey(0, 11, 10);
+        long kResident = LodWorld.SectionKey(0, 12, 10);
+        long kFailed = LodWorld.SectionKey(0, 13, 10);
+        long kSynthAncestor = LodWorld.ParentKey(kSpecPromote); // synthetic only, not in AvailableDataSet
+
+        world.InstallStoredKey(0, 10, 10, applyToParent: false);
+        world.InstallStoredKey(0, 11, 10, applyToParent: false);
+        world.InstallStoredKey(0, 12, 10, applyToParent: false);
+        world.InstallStoredKey(0, 13, 10, applyToParent: false);
+        world.InstallLoaded(kResident, Fixtures.SolidSection());
+        world.LoadFailed.Add(kFailed);
+
+        // Resident, synthetic ancestor, and LoadFailed keys never enter RequiredLoads.
+        c.True(world.EnsureResident(kResident), "resident key proceeds immediately");
+        c.True(world.EnsureResident(kSynthAncestor), "synthetic ancestor proceeds immediately");
+        c.True(world.EnsureResident(kFailed), "LoadFailed key proceeds without blocking");
+        c.Eq(0, world.RequiredLoads.Count, "none of resident/synthetic/failed leak into RequiredLoads");
+
+        // Direct EnsureResident starts async load and records RequiredLoads.
+        c.False(world.EnsureResident(kDirectReq), "non-resident available key awaits load");
+        c.True(world.LoadsInFlight.Contains(kDirectReq) && world.RequiredLoads.Contains(kDirectReq),
+            "EnsureResident marks newly started load as required");
+
+        // Speculative load promoted to required without duplicate request.
+        c.False(world.TryGetForRender(kSpecPromote, out _), "speculative render load starts");
+        c.False(world.RequiredLoads.Contains(kSpecPromote), "speculative load is not required yet");
+        int countBeforePromote = loadRequests.Count;
+        c.False(world.EnsureResident(kSpecPromote), "EnsureResident promotes pending speculative load");
+        c.True(world.RequiredLoads.Contains(kSpecPromote), "promoted key is now in RequiredLoads");
+        c.Eq(countBeforePromote, loadRequests.Count, "promotion issues no duplicate read");
+
+        // Live-data-won + racing null does NOT poison LoadFailed, and releases RequiredLoads.
+        world.Sections[kDirectReq] = Fixtures.SolidSection();
+        c.False(world.InstallLoaded(kDirectReq, null), "racing null loses to live resident section");
+        c.False(world.LoadFailed.Contains(kDirectReq), "live-data-won prevents LoadFailed poisoning");
+        c.False(world.RequiredLoads.Contains(kDirectReq) || world.LoadsInFlight.Contains(kDirectReq),
+            "InstallLoaded clears both RequiredLoads and LoadsInFlight");
+
+        // Normal install releases RequiredLoads.
+        c.True(world.InstallLoaded(kSpecPromote, Fixtures.SolidSection()), "promoted load installs");
+        c.Eq(0, world.RequiredLoads.Count, "RequiredLoads empty after settle");
+        c.Eq(0, world.LoadsInFlight.Count, "LoadsInFlight empty after settle");
+
+        // CancelLoaded clears LoadsInFlight ONLY, never touching LoadFailed.
+        long kCancel = LodWorld.SectionKey(0, 14, 10);
+        world.InstallStoredKey(0, 14, 10, applyToParent: false);
+        world.TryGetForRender(kCancel, out _);
+        world.CancelLoaded(kCancel);
+        c.False(world.LoadsInFlight.Contains(kCancel), "CancelLoaded clears LoadsInFlight");
+        c.False(world.LoadFailed.Contains(kCancel), "CancelLoaded never poisons LoadFailed");
+
+        // Every LodRemoteKeySet release path preserves RequiredLoads ⊆ LoadsInFlight.
+        var remote = new LodRemoteKeySet(world);
+        world.RequestAsyncLoad = k => { remote.WantFromRemote(k); };
+        long kOffer = LodWorld.SectionKey(0, 20, 10);
+        long kRetryLocal = LodWorld.SectionKey(0, 21, 10);
+        long kInstalled = LodWorld.SectionKey(0, 22, 10);
+        long kRetryNet = LodWorld.SectionKey(0, 23, 10);
+        long kUnavailResident = LodWorld.SectionKey(0, 24, 10);
+        long kUnavailMissing = LodWorld.SectionKey(0, 25, 10);
+
+        // Offer clears an existing local in-flight + required marker.
+        world.InstallStoredKey(0, 20, 10, applyToParent: false);
+        world.EnsureResident(kOffer);
+        c.True(world.RequiredLoads.Contains(kOffer), "kOffer starts in RequiredLoads");
+        remote.AddRemoteKeys(new[] { kOffer });
+        c.True(world.RequiredLoads.IsSubsetOf(world.LoadsInFlight) && !world.RequiredLoads.Contains(kOffer),
+            "Offer maintains RequiredLoads ⊆ LoadsInFlight");
+
+        remote.AddRemoteKeys(new[] { kRetryLocal, kInstalled, kRetryNet, kUnavailResident, kUnavailMissing });
+        foreach (long k in new[] { kRetryLocal, kInstalled, kRetryNet, kUnavailResident, kUnavailMissing })
+            world.EnsureResident(k);
+        c.Eq(5, world.RequiredLoads.Count, "all 5 remote-backed EnsureResident calls tracked");
+
+        remote.CompleteLocalOffer(kRetryLocal, LodLocalOfferOutcome.RetryableMiss);
+        c.True(world.RequiredLoads.IsSubsetOf(world.LoadsInFlight), "CompleteLocalOffer(RetryableMiss) maintains invariant");
+        remote.MarkInstalled(kInstalled);
+        c.True(world.RequiredLoads.IsSubsetOf(world.LoadsInFlight), "MarkInstalled maintains invariant");
+        remote.MarkRetryable(kRetryNet);
+        c.True(world.RequiredLoads.IsSubsetOf(world.LoadsInFlight), "MarkRetryable maintains invariant");
+        world.Sections[kUnavailResident] = Fixtures.SolidSection();
+        remote.MarkUnavailable(kUnavailResident);
+        c.True(world.RequiredLoads.IsSubsetOf(world.LoadsInFlight), "MarkUnavailable(resident) maintains invariant");
+        remote.MarkUnavailable(kUnavailMissing);
+        c.True(world.RequiredLoads.IsSubsetOf(world.LoadsInFlight), "MarkUnavailable(missing) maintains invariant");
+        c.Eq(0, world.RequiredLoads.Count, "RequiredLoads is completely empty after all remote releases");
+    }
+
+    static void SaturatedAbaTeleportLoadDrainAndNullMatrix(Check c)
+    {
+        var api = CheckBlockApi.Create((10, "game:rock-granite"), (20, "game:soil-medium-none"));
+        var pipeline = new LodPipeline(api, new CaptureLogger(), (_, _, _, _) => (0, 0),
+            tintSlotFor: b => (byte)(b.BlockId == 10 ? 1 : 2),
+            stableColorFor: b => b.BlockId == 10 ? 0x00111111 : 0x00222222);
+
+        using var store = new LodStore(new CaptureLogger());
+        static LodSection MakeDeferred(string code)
+        {
+            var s = new LodSection();
+            s.FindOrAddPaletteEntry(blockId: 0, color: 0, flags: 0, tintSlot: 0);
+            s.SetColumn(0, new[] { LodSection.PackRun(0, 10, 0) });
+            s.PendingPaletteCodes = new[] { code };
+            return s;
+        }
+
+        // Pre-warm rock-granite (id 10); leave soil-medium-none (id 20) cold.
+        var sectionsByKey = new Dictionary<long, LodSection?>();
+        using var storage = new LodStorageThread(store, _ => { });
+        storage.SetLoader(key => sectionsByKey.GetValueOrDefault(key));
+        pipeline.AttachStorageForChecks(store, storage);
+        pipeline.World.RequestAsyncLoad = key =>
+        {
+            long reqId = pipeline.World.RegisterLocalLoadRequest(key);
+            storage.RequestLoad(key, reqId);
+        };
+        store.ResolvePendingPalette(MakeDeferred("game:rock-granite"), api.World);
+
+        // Site A around (640, 640); Site B around (64000, 640).
+        long kColdObsoleteA = LodWorld.SectionKey(0, 10, 10);
+        long kNullObsoleteA = LodWorld.SectionKey(0, 11, 10);
+        long kRequiredA = LodWorld.SectionKey(0, 12, 10);
+        long kReturnA = LodWorld.SectionKey(0, 13, 10);
+        long kValidB = LodWorld.SectionKey(0, 1000, 10);
+        long kNullEligibleB = LodWorld.SectionKey(0, 1001, 10);
+        long kStaleReroute = LodWorld.SectionKey(0, 1002, 10);
+        long kTickObsolete = LodWorld.SectionKey(0, 14, 10);
+
+        foreach (long k in new[] { kColdObsoleteA, kNullObsoleteA, kRequiredA, kReturnA, kValidB, kNullEligibleB, kStaleReroute, kTickObsolete })
+            pipeline.World.InstallStoredKey(LodWorld.KeyLevel(k), LodWorld.KeySx(k), LodWorld.KeySz(k), applyToParent: false);
+
+        sectionsByKey[kColdObsoleteA] = MakeDeferred("game:soil-medium-none"); // COLD!
+        sectionsByKey[kNullObsoleteA] = null;
+        sectionsByKey[kRequiredA] = MakeDeferred("game:rock-granite");
+        sectionsByKey[kReturnA] = MakeDeferred("game:rock-granite");
+        sectionsByKey[kValidB] = MakeDeferred("game:rock-granite");
+        sectionsByKey[kNullEligibleB] = null;
+        sectionsByKey[kStaleReroute] = null;
+        sectionsByKey[kTickObsolete] = MakeDeferred("game:rock-granite");
+
+        double camX = 10 * 64 + 32, camZ = 10 * 64 + 32;
+        int foundationRadius = (int)Math.Ceiling(LodWorld.ThresholdForLevel(1));
+        pipeline.ShouldKeepTravelDecodedLoad = key =>
+            LodTravelDemandPolicy.ShouldKeepKey(key, camX, camZ, 4096, foundationRadius);
+
+        // Request at site A (gen 0): cold obsolete head, obsolete null, required load (promoted!).
+        pipeline.World.TryGetForRender(kColdObsoleteA, out _);
+        pipeline.World.TryGetForRender(kNullObsoleteA, out _);
+        pipeline.World.TryGetForRender(kRequiredA, out _);
+        pipeline.World.EnsureResident(kRequiredA); // promote speculative load to required!
+        WaitFor(() => storage.PendingLoadResults == 3);
+
+        // Jump A -> B (gen 1) and also queue a destination valid load + destination null miss.
+        camX = 1000 * 64 + 32;
+        pipeline.World.CurrentDemandGeneration = 1;
+        pipeline.World.TryGetForRender(kValidB, out _);
+        pipeline.World.TryGetForRender(kNullEligibleB, out _);
+        WaitFor(() => storage.PendingLoadResults == 5);
+
+        // Also test Sol's stale local attempt after remote reroute:
+        // local load starts -> ReleaseInFlight + newer remote LoadsInFlight -> late local null arrives.
+        pipeline.World.TryGetForRender(kStaleReroute, out _);
+        WaitFor(() => storage.PendingLoadResults == 6);
+        pipeline.World.ReleaseInFlight(kStaleReroute);
+        pipeline.World.LoadsInFlight.Add(kStaleReroute); // simulate newer remote fetch owning the slot
+
+        // Drain on ONE frame: cold obsolete head must NOT stall or trigger cold yield; required A,
+        // valid B, and eligible null B all process; obsolete null does NOT poison LoadFailed;
+        // stale reroute null leaves remote LoadsInFlight intact and LoadFailed clean!
+        long fakeClock = 0;
+        int installed = pipeline.PumpReadyLoadInstalls(4 * 1024 * 1024, 10.0, 8, () => fakeClock);
+        c.Eq(3, installed, "installs required A + valid B + eligible null B in the same pass behind cold obsolete head");
+        c.Eq(0L, pipeline.FrameLoadInstallColdYields, "cold obsolete head never triggers a cold yield");
+        c.Eq(2L, pipeline.TravelDiscardedLoads, "discarded both cold obsolete valid and obsolete null loads");
+        c.Eq(1L, pipeline.StaleLoadResultsDropped, "stale rerouted local null dropped without touching newer attempt");
+        c.False(pipeline.World.Sections.ContainsKey(kColdObsoleteA), "obsolete cold A was not installed");
+        c.False(pipeline.World.LoadFailed.Contains(kColdObsoleteA), "obsolete cold A did not poison LoadFailed");
+        c.False(pipeline.World.LoadFailed.Contains(kNullObsoleteA), "obsolete null A did not poison LoadFailed");
+        c.False(pipeline.World.LoadsInFlight.Contains(kColdObsoleteA) || pipeline.World.LoadsInFlight.Contains(kNullObsoleteA),
+            "discarded obsolete keys cleared from LoadsInFlight and remain retryable");
+        c.True(pipeline.World.Sections.ContainsKey(kRequiredA), "promoted RequiredLoads key installed despite jump");
+        c.True(pipeline.World.Sections.ContainsKey(kValidB), "destination key installed");
+        c.True(pipeline.World.LoadFailed.Contains(kNullEligibleB), "eligible destination null recorded in LoadFailed");
+        c.True(pipeline.World.LoadsInFlight.Contains(kStaleReroute), "stale local null preserved newer remote LoadsInFlight");
+        c.False(pipeline.World.LoadFailed.Contains(kStaleReroute), "stale local null did not poison LoadFailed");
+        pipeline.World.ReleaseInFlight(kStaleReroute);
+
+        // Rapid A -> B -> A return: queue kReturnA at gen 1 (from A), jump to B (gen 2), jump back to A (gen 3)
+        // before draining -> live camera is at A, so kReturnA is REUSED and installed cleanly!
+        camX = 10 * 64 + 32;
+        pipeline.World.TryGetForRender(kReturnA, out _);
+        WaitFor(() => storage.PendingLoadResults == 1);
+        camX = 1000 * 64 + 32;
+        pipeline.World.CurrentDemandGeneration = 2; // A -> B
+        camX = 10 * 64 + 32;
+        pipeline.World.CurrentDemandGeneration = 3; // B -> A before drain
+        installed = pipeline.PumpReadyLoadInstalls(4 * 1024 * 1024, 10.0, 8, () => fakeClock);
+        c.Eq(1, installed, "rapid A->B->A reuses queued A decoded result instead of discarding it");
+        c.True(pipeline.World.Sections.ContainsKey(kReturnA), "returned-to-A section installed cleanly");
+
+        // Tick fallback InstallLoadedSections also discards obsolete pre-jump results without poisoning LoadFailed.
+        pipeline.World.TryGetForRender(kTickObsolete, out _);
+        WaitFor(() => storage.PendingLoadResults == 1);
+        camX = 1000 * 64 + 32;
+        pipeline.World.CurrentDemandGeneration = 4;
+        // Clear frame-pump-ran flag with one no-op tick, then run tick fallback.
+        pipeline.Tick(scheduleLiveCaptures: false);
+        pipeline.Tick(scheduleLiveCaptures: false);
+        c.False(pipeline.World.Sections.ContainsKey(kTickObsolete), "tick fallback discarded obsolete load");
+        c.False(pipeline.World.LoadFailed.Contains(kTickObsolete), "tick fallback did not poison LoadFailed");
+        c.Eq(3L, pipeline.TravelDiscardedLoads, "tick fallback incremented TravelDiscardedLoads");
+        c.Eq(0, pipeline.World.RequiredLoads.Count, "RequiredLoads is empty after settle");
+        c.Eq(0, pipeline.World.LoadsInFlight.Count, "LoadsInFlight is empty after settle");
+
+        // Saturated frame-pump discard caps (64-item count cap and 0.5 ms time cap) + null hook keep-all.
+        int capItems = LodPipeline.MaxTravelLoadDiscardsPerFrame + 6;
+        storage.LoadResultMaxItems = capItems + 16;
+        camX = 10 * 64 + 32; // request at site A
+        long[] satKeys = new long[capItems];
+        // Populate the entire dictionary BEFORE enqueueing any storage reads so the worker never
+        // reads sectionsByKey concurrently with mutations.
+        for (int i = 0; i < capItems; i++)
+        {
+            satKeys[i] = LodWorld.SectionKey(0, 10 + (i % 8), 20 + (i / 8));
+            pipeline.World.InstallStoredKey(0, 10 + (i % 8), 20 + (i / 8), applyToParent: false);
+            sectionsByKey[satKeys[i]] = MakeDeferred("game:rock-granite");
+        }
+        for (int i = 0; i < capItems; i++)
+            pipeline.World.TryGetForRender(satKeys[i], out _);
+        WaitFor(() => storage.PendingLoadResults == capItems);
+
+        camX = 1000 * 64 + 32;
+        pipeline.World.CurrentDemandGeneration = 5;
+        long beforeDiscards = pipeline.TravelDiscardedLoads;
+        long beforeCountStops = pipeline.TravelLoadDiscardStops.Count;
+        installed = pipeline.PumpReadyLoadInstalls(4 * 1024 * 1024, 10.0, 8, () => fakeClock);
+        c.Eq(0, installed, "count-capped obsolete batch installs nothing");
+        c.Eq(LodPipeline.MaxTravelLoadDiscardsPerFrame, (int)(pipeline.TravelDiscardedLoads - beforeDiscards),
+            "frame pump caps travel discards at MaxTravelLoadDiscardsPerFrame");
+        c.Eq(beforeCountStops + 1, pipeline.TravelLoadDiscardStops.Count,
+            "hitting the frame discard cap records a travel discard Count stop");
+        c.Eq(6, storage.PendingLoadResults, "remaining 6 obsolete loads stay queued for the next pass");
+
+        // Deterministic 0.5 ms discard time cap: first discard starts at 0, second check sees +2 ms -> stops.
+        long discardClockCalls = 0;
+        long beforeTimeStops = pipeline.TravelLoadDiscardStops.Time;
+        installed = pipeline.PumpReadyLoadInstalls(4 * 1024 * 1024, 10.0, 8, () =>
+            ++discardClockCalls <= 2 ? 0 : System.Diagnostics.Stopwatch.Frequency / 500);
+        c.Eq(0, installed, "time-capped discard pass installs nothing");
+        c.Eq(beforeTimeStops + 1, pipeline.TravelLoadDiscardStops.Time,
+            "exceeding 0.5 ms discard cap records a travel discard Time stop");
+        c.Eq(5, storage.PendingLoadResults, "exactly one discard ran before time cap tripped");
+
+        // Null ShouldKeepTravelDecodedLoad (dedicated server / no renderer) keeps and installs all remaining loads.
+        pipeline.ShouldKeepTravelDecodedLoad = null;
+        installed = pipeline.PumpReadyLoadInstalls(4 * 1024 * 1024, 10.0, 8, () => fakeClock);
+        c.Eq(5, installed, "null travel-keep hook adopts every remaining load (server/no-renderer keep-all)");
+        for (int i = capItems - 5; i < capItems; i++)
+            c.True(pipeline.World.Sections.ContainsKey(satKeys[i]), "kept section became resident under null hook");
+        c.Eq(0, pipeline.World.LoadsInFlight.Count, "all in-flight loads settled after null-hook drain");
+    }
+
+    static void TravelMeshCancellationPreUploadRejectAndLiveRepair(Check c)
+    {
+        double camX = 10 * 64 + 32, camZ = 10 * 64 + 32;
+        int foundationRadius = (int)Math.Ceiling(LodWorld.ThresholdForLevel(1));
+        Predicate<long> keep = k => LodTravelDemandPolicy.ShouldKeepKey(k, camX, camZ, 4096, foundationRadius);
+
+        long kObsoleteA = LodWorld.SectionKey(0, 10, 10);
+        long kCoarseShared = LodWorld.SectionKey(LodWorld.MaxLevel, 0, 0);
+        long kDestB = LodWorld.SectionKey(0, 1000, 10);
+
+        var cObsolete = new MeshCancellation();
+        var cCoarse = new MeshCancellation();
+        var cDest = new MeshCancellation();
+        var active = new Dictionary<long, LodTerrainRenderer.ActiveMeshJobState>
+        {
+            [kObsoleteA] = new(1, 1, 1, 0, DemandGeneration: 0, cObsolete),
+            [kCoarseShared] = new(2, 1, 1, 0, DemandGeneration: 0, cCoarse),
+            [kDestB] = new(3, 1, 1, 0, DemandGeneration: 1, cDest),
+        };
+
+        // At gen 0 (no jump), zero cancellations even under wobble.
+        c.Eq(0, LodTerrainRenderer.CancelObsoleteMeshJobsCore(active, 0, keep),
+            "no mesh jobs cancelled before any large jump");
+
+        // Jump A -> B (gen 1): kObsoleteA cancelled, kCoarseShared within cap kept, kDestB at gen 1 untouched.
+        camX = 1000 * 64 + 32;
+        // Place kCoarseShared near destination so it represents an overlapping coarse gate.
+        long kCoarseNearB = LodWorld.SectionKey(LodWorld.MaxLevel,
+            (int)(camX / LodWorld.KeyFootprintBlocks(kCoarseShared)), 0);
+        active.Remove(kCoarseShared);
+        active[kCoarseNearB] = new(2, 1, 1, 0, DemandGeneration: 0, cCoarse);
+
+        int cancelled = LodTerrainRenderer.CancelObsoleteMeshJobsCore(active, 1, keep);
+        c.Eq(1, cancelled, "only out-of-range pre-jump job is cancelled");
+        c.True(cObsolete.IsSuperseded, "out-of-range job cancellation signalled");
+        c.False(cCoarse.IsSuperseded, "overlapping coarse gate is NOT cancelled");
+        c.False(cDest.IsSuperseded, "current-generation job is NOT cancelled");
+        c.Eq(0, LodTerrainRenderer.CancelObsoleteMeshJobsCore(active, 1, keep),
+            "re-running cancellation does not double-count already-superseded jobs");
+
+        // Pre-upload reject check: finished pre-jump result at A is rejected at B,
+        // but reused on rapid A->B->A return (gen 2, live camera back at A)!
+        c.True(LodTerrainRenderer.IsTravelObsoleteMeshResult(kObsoleteA, 0, 1, keep),
+            "finished pre-jump A mesh is travel-obsolete while at B");
+        c.False(LodTerrainRenderer.IsTravelObsoleteMeshResult(kDestB, 1, 1, keep),
+            "current-generation mesh is never travel-obsolete");
+        c.False(LodTerrainRenderer.IsTravelObsoleteMeshResult(kCoarseNearB, 0, 1, keep),
+            "overlapping coarse mesh is kept at B");
+
+        camX = 10 * 64 + 32; // B -> A (gen 2)
+        c.False(LodTerrainRenderer.IsTravelObsoleteMeshResult(kObsoleteA, 0, 2, keep),
+            "finished pre-jump A mesh is reused on rapid A->B->A return");
+
+        // Live-mesh repairs, opaqueWithheld backfills, and explicit arenaUploadFailed retries are
+        // travel-exempt so A->B->A never strands an arenaUploadFailed retry or rebuilds a repair twice.
+        c.True(LodTerrainRenderer.IsTravelExemptObligation(hasLiveMesh: true, false, false),
+            "live-mesh repair is travel-exempt");
+        c.True(LodTerrainRenderer.IsTravelExemptObligation(false, isOpaqueWithheld: true, false),
+            "opaqueWithheld backfill is travel-exempt");
+        c.True(LodTerrainRenderer.IsTravelExemptObligation(false, false, isArenaUploadFailed: true),
+            "arenaUploadFailed explicit retry is travel-exempt");
+        c.False(LodTerrainRenderer.IsTravelExemptObligation(false, false, false),
+            "ordinary first build is NOT travel-exempt");
+        Predicate<long> keepWithArenaRetry = k =>
+            LodTerrainRenderer.IsTravelExemptObligation(false, false, isArenaUploadFailed: k == kObsoleteA)
+            || keep(k);
+        camX = 1000 * 64 + 32; // at B
+        c.False(LodTerrainRenderer.IsTravelObsoleteMeshResult(kObsoleteA, 0, 1, keepWithArenaRetry),
+            "explicit retry for an arenaUploadFailed section survives a jump and publishes cleanly");
+
+        // Verify pooled buffer accounting on worker when a cancelled job returns a terminal result.
+        using var worker = new LodWorker();
+        var world = new LodWorld();
+        var sec = Fixtures.SolidSection();
+        var snap = SectionSnapshot.Of(sec, includeTextureSlots: false);
+        var cancelFlag = new MeshCancellation();
+        cancelFlag.MarkSuperseded();
+        worker.EnqueueMesh(new MeshJob
+        {
+            WorldEpoch = 1,
+            Key = kObsoleteA,
+            JobId = 99,
+            DemandGeneration = 0,
+            Cancellation = cancelFlag,
+            RenderRevision = 1,
+            Self = snap,
+            Neighbors = new SectionSnapshot?[8],
+            EstimatedRetainedBytes = snap.EstimatedRetainedBytes,
+            ReadyAtMilliseconds = Environment.TickCount64,
+        });
+        WaitFor(() => worker.PendingMeshResults == 1);
+        c.True(worker.TryTakeMeshResult(out MeshResult? cancelledRes) && cancelledRes != null,
+            "worker produces terminal superseded outcome for travel-cancelled job");
+        c.True(cancelledRes!.Superseded, "result carries Superseded=true");
+        c.Eq(0L, cancelledRes.DemandGeneration, "result carries originating DemandGeneration");
+        worker.ReleaseMeshResult(cancelledRes);
+        c.Eq(0L, worker.OutstandingMeshBytes, "outstanding bytes return to zero after release");
     }
 
     static string Source(params string[] parts) => File.ReadAllText(Path.Combine(

@@ -7,7 +7,10 @@ public readonly record struct LodClimateLoadResult(long Key, byte[]? Data);
 
 /// <summary>A completed background read waiting for owning-thread publication.</summary>
 public readonly record struct LodLoadResult(
-    long Key, LodSection? Section, long EstimatedBytes, long ReadyAtMilliseconds);
+    long Key, LodSection? Section, long EstimatedBytes, long ReadyAtMilliseconds,
+    long RequestId = 0);
+
+readonly record struct LodLoadRequest(long Key, long RequestId);
 
 /// <summary>An exact background-save acknowledgement awaiting owning-thread publication.</summary>
 /// <param name="Claims">
@@ -72,7 +75,7 @@ public class LodStorageThread : IDisposable
     // Demand reloads. Requests come from the render path, which can tolerate a
     // section arriving a few frames late; the capture path still loads inline
     // because it must merge into stored data before it may create anything.
-    readonly ConcurrentQueue<long> loadRequests = new();
+    readonly ConcurrentQueue<LodLoadRequest> loadRequests = new();
     internal const int MaxReadsPerPass = 8;
     internal const long MaxPendingLoadResultBytes = 16L * 1024 * 1024;
     internal const int MaxPendingLoadResults = 64;
@@ -142,9 +145,11 @@ public class LodStorageThread : IDisposable
         store.SaveSeenDays(rows);
     }
 
-    public void RequestLoad(long key)
+    public void RequestLoad(long key) => RequestLoad(key, 0);
+
+    public void RequestLoad(long key, long requestId)
     {
-        loadRequests.Enqueue(key);
+        loadRequests.Enqueue(new LodLoadRequest(key, requestId));
         signal.Set();
     }
 
@@ -407,11 +412,11 @@ public class LodStorageThread : IDisposable
             // Loads first: a pending read is blocking terrain from appearing, a
             // pending write is not blocking anything.
             int readsThisPass = 0;
-            while (readsThisPass < LoadReadsPerPass && HasLoadResultCapacity() && loadRequests.TryDequeue(out long key))
+            while (readsThisPass < LoadReadsPerPass && HasLoadResultCapacity() && loadRequests.TryDequeue(out LodLoadRequest request))
             {
                 didWork = true;
                 readsThisPass++;
-                ReadOne(key);
+                ReadOne(request);
             }
 
             // Remembered climate, before the section batch: a pending read is holding a
@@ -519,8 +524,9 @@ public class LodStorageThread : IDisposable
         return false;
     }
 
-    void ReadOne(long key)
+    void ReadOne(LodLoadRequest request)
     {
+        long key = request.Key;
         LodSection? section = null;
         try
         {
@@ -546,7 +552,7 @@ public class LodStorageThread : IDisposable
             seenPeak = previous;
         }
         loadResults.Enqueue(new LodLoadResult(
-            key, section, estimatedBytes, Environment.TickCount64));
+            key, section, estimatedBytes, Environment.TickCount64, request.RequestId));
     }
 
     void DecodeForeign(LodForeignDecodeJob job)

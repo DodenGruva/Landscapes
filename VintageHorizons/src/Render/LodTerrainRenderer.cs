@@ -1667,6 +1667,13 @@ public partial class LodTerrainRenderer : IRenderer
     public long AssumedSidesCandidateUnrequested { get; private set; }
     public long AssumedSidesRemote { get; private set; }
     public long AssumedSidesNonCandidate { get; private set; }
+    public long DemandGeneration => travelDemand.DemandGeneration;
+    public long LargeJumpCount => travelDemand.LargeJumpCount;
+    public long TravelCancelledMeshJobs { get; private set; }
+    public long TravelRejectedMeshResults { get; private set; }
+    public int LastJumpPendingLoadRequests { get; private set; }
+    public long IntervalLargeJumps => intervalLargeJumps;
+    long intervalLargeJumps;
 
     public void ResetPhaseCosts()
     {
@@ -1709,6 +1716,9 @@ public partial class LodTerrainRenderer : IRenderer
         AssumedSidesCandidateUnrequested = 0;
         AssumedSidesRemote = 0;
         AssumedSidesNonCandidate = 0;
+        intervalLargeJumps = 0;
+        TravelCancelledMeshJobs = 0;
+        TravelRejectedMeshResults = 0;
         OpaqueDrawCalls = 0;
         WaterDrawCalls = 0;
         OpaqueDrawVertices = 0;
@@ -1823,12 +1833,14 @@ public partial class LodTerrainRenderer : IRenderer
     /// </summary>
     readonly Dictionary<long, long> meshJobInFlight = new();
 
-    readonly record struct ActiveMeshJobState(
+    internal readonly record struct ActiveMeshJobState(
         long JobId, long WorldEpoch, long RenderRevision, long TextureModeRevision,
-        MeshCancellation Cancellation);
+        long DemandGeneration, MeshCancellation Cancellation);
 
     // Lightweight per-key cancellation metadata (never retains SectionSnapshots).
     readonly Dictionary<long, ActiveMeshJobState> activeMeshJobs = new();
+    LodTravelDemandState travelDemand;
+    readonly Predicate<long> shouldKeepMeshForTravel;
     // Non-renewing first-deferral timestamps for resident L0-L3 keys waiting on LoadsInFlight sides.
     readonly Dictionary<long, long> sideWaitFirstMs = new();
 
@@ -2850,6 +2862,7 @@ public partial class LodTerrainRenderer : IRenderer
             gpuShadow,
             message => capi.Logger.Warning("{0}", message));
         isInActiveDemand = IsInActiveDemand;
+        shouldKeepMeshForTravel = ShouldKeepMeshForTravel;
         keepRenderDirty = KeepRenderDirty;
         renderDirtyBlocked = RenderDirtyBlocked;
         radialDemandReady = HasAnyMesh;
@@ -4217,6 +4230,77 @@ public partial class LodTerrainRenderer : IRenderer
             LodWorld.DetailPolicyRevision, keepRenderDirty);
     }
 
+    /// <summary>
+    /// Owning-thread destination eligibility check for pre-jump decoded background loads.
+    /// Uses the last accepted valid camera anchor (so a transient unsynced pose never drives
+    /// discards) and preserves live-mesh repairs, dry backfills, and explicit upload retries.
+    /// </summary>
+    public bool ShouldKeepDecodedLoadForTravel(long key) => ShouldKeepMeshForTravel(key);
+
+    bool ShouldKeepKeyForTravel(long key)
+    {
+        if (!travelDemand.HasValidAnchor) return true;
+        int foundationRadius = (int)Math.Ceiling(LodWorld.ThresholdForLevel(1));
+        return LodTravelDemandPolicy.ShouldKeepKey(
+            key, travelDemand.AnchorX, travelDemand.AnchorZ, FarViewDistanceCap, foundationRadius);
+    }
+
+    internal static bool IsTravelExemptObligation(
+        bool hasLiveMesh, bool isOpaqueWithheld, bool isArenaUploadFailed) =>
+        hasLiveMesh || isOpaqueWithheld || isArenaUploadFailed;
+
+    bool ShouldKeepMeshForTravel(long key) =>
+        IsTravelExemptObligation(
+            HasAnyMesh(key), opaqueWithheld.Contains(key), arenaUploadFailed.Contains(key))
+        || ShouldKeepKeyForTravel(key);
+
+    internal static int CancelObsoleteMeshJobsCore(
+        Dictionary<long, ActiveMeshJobState> activeJobs,
+        long currentDemandGeneration,
+        Predicate<long> shouldKeep)
+    {
+        if (currentDemandGeneration <= 0 || activeJobs.Count == 0) return 0;
+        int cancelled = 0;
+        foreach ((long key, ActiveMeshJobState state) in activeJobs)
+        {
+            if (state.Cancellation.IsSuperseded) continue;
+            if (state.DemandGeneration == currentDemandGeneration) continue;
+            if (shouldKeep(key)) continue;
+            state.Cancellation.MarkSuperseded();
+            cancelled++;
+        }
+        return cancelled;
+    }
+
+    internal static bool IsTravelObsoleteMeshResult(
+        long key, long resultDemandGeneration, long currentDemandGeneration,
+        Predicate<long> shouldKeep) =>
+        currentDemandGeneration > 0
+        && resultDemandGeneration != currentDemandGeneration
+        && !shouldKeep(key);
+
+    void CheckLargeJump(bool playerReady)
+    {
+        if (!travelDemand.ObserveCamera(playerReady, camPos.X, camPos.Z, out double jumpDistanceBlocks))
+            return;
+
+        world.CurrentDemandGeneration = travelDemand.DemandGeneration;
+        intervalLargeJumps++;
+        sidePreloadSeeds.Clear();
+        sidePreloadSeedSet.Clear();
+        sideWaitFirstMs.Clear();
+        int cancelled = CancelObsoleteMeshJobsCore(
+            activeMeshJobs, travelDemand.DemandGeneration, shouldKeepMeshForTravel);
+        TravelCancelledMeshJobs += cancelled;
+        int pendingStorageReads = ReadAheadBackpressure?.Invoke().PendingRequests ?? 0;
+        LastJumpPendingLoadRequests = pendingStorageReads;
+        capi.Logger.Detail(
+            "[Landscapes] large jump ({0:0} blocks to {1:0},{2:0}, gen {3}): "
+            + "cancelled {4} mesh jobs, {5} loads in flight, {6} storage reads queued",
+            jumpDistanceBlocks, camPos.X, camPos.Z, travelDemand.DemandGeneration,
+            cancelled, world.LoadsInFlight.Count, pendingStorageReads);
+    }
+
     /// <summary>Signals cooperative cancellation for every currently tracked in-flight mesh job.</summary>
     internal void CancelInFlightMeshJobs()
     {
@@ -4548,15 +4632,17 @@ public partial class LodTerrainRenderer : IRenderer
             sideWaitFirstMs.Remove(best);
             long jobId = ++nextMeshJobId;
             long jobEpoch = currentWorldEpoch();
+            long jobDemandGeneration = travelDemand.DemandGeneration;
             var cancellation = new MeshCancellation();
             meshJobInFlight[best] = jobId;
             activeMeshJobs[best] = new ActiveMeshJobState(
-                jobId, jobEpoch, renderRevision, textureModeRevision, cancellation);
+                jobId, jobEpoch, renderRevision, textureModeRevision, jobDemandGeneration, cancellation);
             worker.EnqueueMesh(new MeshJob
             {
                 WorldEpoch = jobEpoch,
                 Key = best,
                 JobId = jobId,
+                DemandGeneration = jobDemandGeneration,
                 Cancellation = cancellation,
                 ContentRevision = contentRevision,
                 RenderRevision = renderRevision,
@@ -4788,8 +4874,10 @@ public partial class LodTerrainRenderer : IRenderer
         bool stoppedByDiscardTime = false;
         while (worker.MeshResults.TryPeek(out MeshResult? waiting))
         {
+            bool travelObsolete = IsTravelObsoleteMeshResult(
+                waiting.Key, waiting.DemandGeneration, travelDemand.DemandGeneration, shouldKeepMeshForTravel);
             bool discard = IsPreUploadDiscard(waiting, currentWorldEpoch(), meshJobInFlight,
-                world.RenderDirty, textureModeRevision);
+                world.RenderDirty, textureModeRevision) || travelObsolete;
             long uploadBytes = !discard && itemBudget > 0 ? EstimateUploadBytesWithMirror(waiting) : 0;
             if (!TryStartMeshDrainItem(discard, discardBudget, discardTicks, itemBudget, uploadBytes,
                 ref uploadBudget, discardsProcessed))
@@ -4881,6 +4969,16 @@ public partial class LodTerrainRenderer : IRenderer
                 {
                     TextureModeRejectedMeshResults++;
                     world.RenderDirty.Add(result.Key);
+                    continue;
+                }
+
+                // Built for a departure site before a large jump and no longer needed at the
+                // current destination: skip GPU upload and return pooled buffers cleanly.
+                // Live-mesh repairs, dry backfills, and explicit upload retries are exempted by
+                // ShouldKeepMeshForTravel; first builds are re-admitted by the radial planner.
+                if (travelObsolete)
+                {
+                    TravelRejectedMeshResults++;
                     continue;
                 }
 
@@ -8445,6 +8543,9 @@ public partial class LodTerrainRenderer : IRenderer
         ConfigureRenderPaths();
         // Before anything reads a threshold: radial demand, residency and traversal all do.
         UpdateAutoThresholds();
+        // Detect large horizontal displacements before ready-load installs and radial demand so
+        // pre-jump decoded loads and out-of-range meshes clean up on the jump frame itself.
+        CheckLargeJump(playerReady);
         if (playerReady && LoadingTelemetry.NeedsFreeze) FreezeLoadingFootprint(loadingNow);
         // Apply .dlgpu toggles and detect any shadow fault BEFORE preparing the 3D shadow
         // map so a detached or swapped mirror never keeps a stale depth image.
@@ -13541,6 +13642,8 @@ public partial class LodTerrainRenderer : IRenderer
         TerrainFadeDistance = LodFarDistance.MinimumProjectionDistance;
         CancelInFlightMeshJobs();
         activeMeshJobs.Clear();
+        travelDemand.Reset();
+        world.CurrentDemandGeneration = 0;
         sideWaitFirstMs.Clear();
         sidePreloadSeeds.Clear();
         sidePreloadSeedSet.Clear();

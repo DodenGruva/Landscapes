@@ -317,6 +317,7 @@ public static class LodMesher
                 SuppressUnknownWaterWalls = job.SuppressUnknownWaterWalls,
                 EmitTextureSlots = job.EmitTextureSlots,
                 TextureModeRevision = job.TextureModeRevision,
+                DemandGeneration = job.DemandGeneration,
                 LeafShape = job.LeafShape,
                 OpaqueOutput = job.OpaqueOutput,
             });
@@ -840,6 +841,7 @@ public static class LodMesher
             PackedOpaqueQuadCount = opaque.EmitFlatPacked ? opaque.Packed.Count / LodPackedQuadFormat.WordsPerQuad : 0,
             HasTextureSlots = opaque.HasTextureSlots,
             TextureModeRevision = job.TextureModeRevision,
+            DemandGeneration = job.DemandGeneration,
             ClusteredPackedOpaqueQuads = clusteredPackedQuads,
             ClusteredPackedOpaqueQuadCount = clusteredPackedQuadCount,
             PackedOpaqueClusters = packedClusters,

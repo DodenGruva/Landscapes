@@ -282,7 +282,7 @@ public class LodRemoteKeySet
         // A key poisoned by that bug, or by an earlier miss before the manifest
         // arrived, has to be given back its chance now that a source exists.
         world.LoadFailed.Remove(key);
-        world.LoadsInFlight.Remove(key);
+        world.ReleaseInFlight(key);
 
         // Into the quadtree skeleton too, or descent will not even consider the key
         // and nothing would ever ask for it. Same call the local key scan uses, minus
@@ -431,7 +431,7 @@ public class LodRemoteKeySet
                 break;
             case LodLocalOfferOutcome.RetryableMiss:
                 if (fills.ContainsKey(key) && !RemoteOnly.Contains(key)) break;
-                world.LoadsInFlight.Remove(key);
+                world.ReleaseInFlight(key);
                 remoteWanted.Add(key);
                 break;
             case LodLocalOfferOutcome.Unavailable:
@@ -461,7 +461,7 @@ public class LodRemoteKeySet
     {
         remoteWanted.Remove(key);
         world.LoadFailed.Remove(key);
-        world.LoadsInFlight.Remove(key);
+        world.ReleaseInFlight(key);
     }
 
     /// <summary>
@@ -598,7 +598,7 @@ public class LodRemoteKeySet
         if (fillInFlight.Remove(key)) EnqueueFillCheck(key);
         if (!RemoteOnly.Contains(key)) return;
         world.LoadFailed.Remove(key);
-        world.LoadsInFlight.Remove(key);
+        world.ReleaseInFlight(key);
         remoteWanted.Add(key);
     }
 
@@ -624,7 +624,7 @@ public class LodRemoteKeySet
         // load failure would block reloading it after a future RAM eviction.
         if (world.Sections.ContainsKey(key))
         {
-            world.LoadsInFlight.Remove(key);
+            world.ReleaseInFlight(key);
             return;
         }
 

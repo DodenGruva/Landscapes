@@ -415,6 +415,78 @@ public class LodWorld
     public readonly HashSet<long> LoadsInFlight = new();
 
     /// <summary>
+    /// Subset of <see cref="LoadsInFlight"/> requested by non-renderer owners (mip propagation,
+    /// deferred live captures, eager fills, direct imports) via <see cref="EnsureResident"/>.
+    /// Travel cleanup never discards a required load. Invariant: RequiredLoads ⊆ LoadsInFlight.
+    /// </summary>
+    public readonly HashSet<long> RequiredLoads = new();
+
+    readonly Dictionary<long, (long RequestId, long DemandGeneration)> localLoadAttempts = new();
+    long nextLocalLoadRequestId;
+
+    /// <summary>
+    /// Owning-thread travel demand generation bumped on large horizontal jumps, independent of
+    /// world epochs and content revisions. Stamped onto outgoing local storage reads so post-jump
+    /// reads are never mistaken for pre-jump speculative reads.
+    /// </summary>
+    public long CurrentDemandGeneration;
+
+    /// <summary>Record a newly queued local storage read and return its monotonic attempt id.</summary>
+    public long RegisterLocalLoadRequest(long key)
+    {
+        long id = ++nextLocalLoadRequestId;
+        localLoadAttempts[key] = (id, CurrentDemandGeneration);
+        return id;
+    }
+
+    /// <summary>
+    /// True when <paramref name="requestId"/> matches the active local storage attempt for
+    /// <paramref name="key"/> (or when <paramref name="requestId"/> is 0 for legacy/untracked callers).
+    /// A stale local completion after a remote reroute or newer attempt returns false so it can
+    /// be dropped without touching the newer attempt's in-flight state.
+    /// </summary>
+    public bool TryGetLocalLoadAttempt(long key, long requestId, out long requestDemandGeneration)
+    {
+        if (requestId == 0)
+        {
+            requestDemandGeneration = localLoadAttempts.TryGetValue(key, out var untracked)
+                ? untracked.DemandGeneration
+                : 0;
+            return true;
+        }
+        if (localLoadAttempts.TryGetValue(key, out var entry) && entry.RequestId == requestId)
+        {
+            requestDemandGeneration = entry.DemandGeneration;
+            return true;
+        }
+        requestDemandGeneration = 0;
+        return false;
+    }
+
+    /// <summary>
+    /// Central release for any completed, failed, retried, or rerouted in-flight load.
+    /// Maintains the RequiredLoads ⊆ LoadsInFlight invariant across both local and remote paths.
+    /// </summary>
+    public void ReleaseInFlight(long key)
+    {
+        LoadsInFlight.Remove(key);
+        RequiredLoads.Remove(key);
+        localLoadAttempts.Remove(key);
+    }
+
+    /// <summary>
+    /// Discard an obsolete pre-jump speculative load on the owning thread without resolving its
+    /// palette or poisoning <see cref="LoadFailed"/>. Leaves the key retryable on a return visit.
+    /// </summary>
+    public void CancelLoaded(long key)
+    {
+        System.Diagnostics.Debug.Assert(!RequiredLoads.Contains(key),
+            "Required loads must never be cancelled by travel cleanup.");
+        LoadsInFlight.Remove(key);
+        localLoadAttempts.Remove(key);
+    }
+
+    /// <summary>
     /// Keys whose reload came back empty (row missing, or deleted as unreadable).
     /// Without this the demand planner would re-request them every frame forever,
     /// since the section never becomes resident.
@@ -450,13 +522,16 @@ public class LodWorld
     /// </summary>
     public bool InstallLoaded(long key, LodSection? section)
     {
-        LoadsInFlight.Remove(key);
+        ReleaseInFlight(key);
+        // Live data already in RAM (a capture created or reloaded it while the read was in
+        // flight) is strictly newer; check this before recording a null miss so a racing
+        // empty read can never poison LoadFailed for a live section.
+        if (Sections.ContainsKey(key)) return false;
         if (section == null)
         {
             LoadFailed.Add(key);
             return false;
         }
-        if (Sections.ContainsKey(key)) return false;
 
         Sections[key] = section;
         TrackResident(key);
@@ -918,7 +993,11 @@ public class LodWorld
     public bool EnsureResident(long key)
     {
         if (!Sections.ContainsKey(key) && !AvailableDataSet.Contains(key)) return true;
-        return TryGetForRender(key, out _) || !LoadsInFlight.Contains(key);
+        if (TryGetForRender(key, out _) || !LoadsInFlight.Contains(key)) return true;
+        // Promote an already-pending speculative load (or mark the newly started one) as
+        // required so travel cleanup never discards it before this caller retries.
+        RequiredLoads.Add(key);
+        return false;
     }
 
     public string DescribeLevels()
@@ -952,6 +1031,9 @@ public class LodWorld
         LastSnowStateObservationChangeMs = 0;
         TopLevelKeys.Clear();
         LoadsInFlight.Clear();
+        RequiredLoads.Clear();
+        localLoadAttempts.Clear();
+        CurrentDemandGeneration = 0;
         LoadFailed.Clear();
         EvictionPins.Clear();
     }

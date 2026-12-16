@@ -811,6 +811,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         renderer.ReadyLoadInstallPump = (maxBytes, maxMs, maxItems) =>
             pipeline.PumpReadyLoadInstalls(maxBytes, maxMs, maxItems);
         renderer.FrameInstallSkipped = pipeline.MarkFrameInstallPumpSkipped;
+        pipeline.ShouldKeepTravelDecodedLoad = renderer.ShouldKeepDecodedLoadForTravel;
         renderer.IsRemoteOnly = pipeline.RemoteOnly.Contains;
         renderer.ReadAheadBackpressure = () =>
             (pipeline.PendingLoadRequests, pipeline.PendingLoadResults, pipeline.PendingLoadResultBytes);
@@ -4505,6 +4506,23 @@ public partial class VintageHorizonsModSystem : ModSystem
                 renderer.SidePreloadsStoppedByCount,
                 renderer.AssumedSidesInFlight, renderer.AssumedSidesCandidateUnrequested,
                 renderer.AssumedSidesRemote, renderer.AssumedSidesNonCandidate);
+
+            if (renderer.IntervalLargeJumps > 0
+                || renderer.TravelCancelledMeshJobs > 0
+                || renderer.TravelRejectedMeshResults > 0
+                || pipeline.TravelDiscardedLoads > 0
+                || pipeline.StaleLoadResultsDropped > 0)
+            {
+                Mod.Logger.Detail(
+                    "  travel: jumps {0} (gen {1}, last-jump queued reads {2}) | "
+                    + "loads discarded={3} stale={4} ({5}) | "
+                    + "meshes cancelled={6} rejected={7}",
+                    renderer.IntervalLargeJumps, renderer.DemandGeneration,
+                    renderer.LastJumpPendingLoadRequests,
+                    pipeline.TravelDiscardedLoads, pipeline.StaleLoadResultsDropped,
+                    pipeline.TravelLoadDiscardStops.Describe(),
+                    renderer.TravelCancelledMeshJobs, renderer.TravelRejectedMeshResults);
+            }
 
             Mod.Logger.Detail(
                 "  render gpu calls p95/p99/max us: upload {0:0}/{1:0}/{2:0} | dispose {3:0}/{4:0}/{5:0}",

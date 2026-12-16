@@ -335,6 +335,19 @@ public class LodPipeline
     public int FrameLoadInstallItems { get; private set; }
     public long FrameLoadInstallBytes { get; private set; }
     public long FrameLoadInstallColdYields { get; private set; }
+    public long TravelDiscardedLoads { get; private set; }
+    public long StaleLoadResultsDropped { get; private set; }
+    internal LodDrainStopStats TravelLoadDiscardStops { get; private set; }
+
+    /// <summary>
+    /// Optional owning-thread keep-check for decoded background loads requested before the
+    /// latest large jump. Null on dedicated servers and tests without travel cleanup (keep all).
+    /// </summary>
+    public System.Func<long, bool>? ShouldKeepTravelDecodedLoad { get; set; }
+
+    internal const int MaxTravelLoadDiscardsPerFrame = 64;
+    internal const int MaxTravelLoadDiscardsPerTick = 256;
+    internal const double MaxTravelLoadDiscardMillisecondsPerFrame = 0.5;
     public long ClassifyCacheHits => classifyCache.Hits;
     public long ClassifyCacheMisses => classifyCache.Misses;
     public long ClassifyCacheClears => classifyCache.Clears;
@@ -489,6 +502,9 @@ public class LodPipeline
         FrameLoadInstallBytes = 0;
         FrameLoadInstallStops = default;
         FrameLoadInstallColdYields = 0;
+        TravelDiscardedLoads = 0;
+        StaleLoadResultsDropped = 0;
+        TravelLoadDiscardStops = default;
         ForeignInstallItems = 0;
         ForeignInstallBytes = 0;
         CaptureApplyItems = 0;
@@ -696,7 +712,11 @@ public class LodPipeline
         // LoadsInFlight bookkeeping covers both paths unchanged.
         World.RequestAsyncLoad = key =>
         {
-            if (!Remote.WantFromRemote(key)) storageThread?.RequestLoad(key);
+            if (!Remote.WantFromRemote(key))
+            {
+                long requestId = World.RegisterLocalLoadRequest(key);
+                storageThread?.RequestLoad(key, requestId);
+            }
         };
 
         World.LoadFromStore = key =>
@@ -1106,6 +1126,28 @@ public class LodPipeline
         return RepairUncoloredPalette?.Invoke(section) ?? 0;
     }
 
+    enum DecodedLoadDisposition
+    {
+        Keep,
+        StaleAttempt,
+        TravelObsolete,
+    }
+
+    DecodedLoadDisposition ClassifyDecodedLoad(in LodLoadResult waiting)
+    {
+        if (!World.TryGetLocalLoadAttempt(waiting.Key, waiting.RequestId, out long requestDemandGeneration))
+            return DecodedLoadDisposition.StaleAttempt;
+        if (ShouldKeepTravelDecodedLoad == null)
+            return DecodedLoadDisposition.Keep;
+        if (World.CurrentDemandGeneration == 0 || requestDemandGeneration == World.CurrentDemandGeneration)
+            return DecodedLoadDisposition.Keep;
+        if (World.RequiredLoads.Contains(waiting.Key) || World.Sections.ContainsKey(waiting.Key))
+            return DecodedLoadDisposition.Keep;
+        return ShouldKeepTravelDecodedLoad(waiting.Key)
+            ? DecodedLoadDisposition.Keep
+            : DecodedLoadDisposition.TravelObsolete;
+    }
+
     /// <summary>
     /// Adopt sections the storage thread finished reading. Decompression already happened
     /// off-thread, but palette resolution and policy repair still touch the live registry
@@ -1121,9 +1163,44 @@ public class LodPipeline
         if (storageThread == null) return;
 
         var budget = new LodDrainBudget(budgets.LoadInstallMaxBytes, budgets.LoadInstallMaxMs);
-        while (storageThread.TryPeekLoadResult(out LodLoadResult waiting)
-            && budget.TryStart(waiting.EstimatedBytes))
+        int discards = 0;
+        bool stoppedByDiscardCount = false;
+        bool stoppedByDiscardTime = false;
+        while (storageThread.TryPeekLoadResult(out LodLoadResult waiting))
         {
+            DecodedLoadDisposition disposition = ClassifyDecodedLoad(in waiting);
+            if (disposition != DecodedLoadDisposition.Keep)
+            {
+                if (discards >= MaxTravelLoadDiscardsPerTick)
+                {
+                    stoppedByDiscardCount = true;
+                    break;
+                }
+                if (discards > 0 && budget.Expired)
+                {
+                    stoppedByDiscardTime = true;
+                    break;
+                }
+                if (!storageThread.TryTakeLoadResult(out LodLoadResult discarded)) break;
+                if (disposition == DecodedLoadDisposition.StaleAttempt)
+                {
+                    StaleLoadResultsDropped++;
+                }
+                else
+                {
+                    World.CancelLoaded(discarded.Key);
+                    TravelDiscardedLoads++;
+                }
+                discards++;
+                continue;
+            }
+            if (budget.Items == 0 && discards > 0 && budget.Expired)
+            {
+                stoppedByDiscardTime = true;
+                break;
+            }
+            if (!budget.TryStart(waiting.EstimatedBytes)) break;
+
             // Single owning-thread consumer: after the successful peek this can fail only
             // during teardown, in which case no live world remains to publish into.
             if (!storageThread.TryTakeLoadResult(out LodLoadResult result)) break;
@@ -1139,9 +1216,20 @@ public class LodPipeline
 
         // Why the drain stopped. Idle ticks (nothing admitted, nothing waiting) count nothing.
         var stops = LoadInstallStops;
-        if (storageThread.TryPeekLoadResult(out _)) stops.Record(budget.LastRefusal);
-        else if (budget.Items > 0) stops.Drained++;
+        var discardStops = TravelLoadDiscardStops;
+        if (storageThread.TryPeekLoadResult(out _))
+        {
+            if (stoppedByDiscardCount) discardStops.Count++;
+            else if (stoppedByDiscardTime) discardStops.Time++;
+            else stops.Record(budget.LastRefusal);
+        }
+        else
+        {
+            if (budget.Items > 0) stops.Drained++;
+            else if (discards > 0) discardStops.Drained++;
+        }
         LoadInstallStops = stops;
+        TravelLoadDiscardStops = discardStops;
     }
 
     /// <summary>Record that the frame install pump deliberately yielded this frame (e.g. overrun debt)
@@ -1175,13 +1263,53 @@ public class LodPipeline
         LodPhaseStart phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
         long durationTicks = Math.Max(1,
             (long)Math.Ceiling(maxMs * System.Diagnostics.Stopwatch.Frequency / 1000.0));
+        long maxDiscardTicks = Math.Max(1,
+            (long)Math.Ceiling(MaxTravelLoadDiscardMillisecondsPerFrame * System.Diagnostics.Stopwatch.Frequency / 1000.0));
         System.Func<long> clock = timestamp ?? System.Diagnostics.Stopwatch.GetTimestamp;
         var budget = new LodDrainBudget(maxBytes, clock(), durationTicks, clock);
         bool stoppedByCount = false;
         bool stoppedByCold = false;
+        bool stoppedByDiscardCount = false;
+        bool stoppedByDiscardTime = false;
+        int discards = 0;
+        long discardStartTicks = 0;
 
         while (storageThread.TryPeekLoadResult(out LodLoadResult waiting))
         {
+            // Classify stale/obsolete heads BEFORE item, cold-palette, and byte gates so an
+            // obsolete cold section from the departure site can never stall destination installs.
+            DecodedLoadDisposition disposition = ClassifyDecodedLoad(in waiting);
+            if (disposition != DecodedLoadDisposition.Keep)
+            {
+                if (discards >= MaxTravelLoadDiscardsPerFrame)
+                {
+                    stoppedByDiscardCount = true;
+                    break;
+                }
+                if (discards > 0 && (budget.Expired || clock() - discardStartTicks >= maxDiscardTicks))
+                {
+                    stoppedByDiscardTime = true;
+                    break;
+                }
+                if (discards == 0) discardStartTicks = clock();
+                if (!storageThread.TryTakeLoadResult(out LodLoadResult discarded)) break;
+                if (disposition == DecodedLoadDisposition.StaleAttempt)
+                {
+                    StaleLoadResultsDropped++;
+                }
+                else
+                {
+                    World.CancelLoaded(discarded.Key);
+                    TravelDiscardedLoads++;
+                }
+                discards++;
+                continue;
+            }
+            if (budget.Items == 0 && discards > 0 && budget.Expired)
+            {
+                stoppedByDiscardTime = true;
+                break;
+            }
             if (budget.Items >= maxItems)
             {
                 stoppedByCount = true;
@@ -1205,18 +1333,23 @@ public class LodPipeline
         if (stoppedByCold) FrameLoadInstallColdYields++;
 
         var stops = FrameLoadInstallStops;
+        var discardStops = TravelLoadDiscardStops;
         if (storageThread.TryPeekLoadResult(out _))
         {
-            if (stoppedByCount) stops.Count++;
+            if (stoppedByDiscardCount) discardStops.Count++;
+            else if (stoppedByDiscardTime) discardStops.Time++;
+            else if (stoppedByCount) stops.Count++;
             else if (!stoppedByCold) stops.Record(budget.LastRefusal);
         }
-        else if (budget.Items > 0)
+        else
         {
-            stops.Drained++;
+            if (budget.Items > 0) stops.Drained++;
+            else if (discards > 0) discardStops.Drained++;
         }
         FrameLoadInstallStops = stops;
+        TravelLoadDiscardStops = discardStops;
 
-        if (budget.Items > 0) FrameLoadInstallCost.Add(phaseStart);
+        if (budget.Items > 0 || discards > 0) FrameLoadInstallCost.Add(phaseStart);
         return budget.Items;
     }
 
