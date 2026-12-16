@@ -8182,3 +8182,73 @@ Installs stay copy-only (`cp -n`), which kept the owner's installed `dev.68` int
 **Safer action:** Read uninterpolated `playerEntity.Pos.X / .Z` for teleport detection and also accumulate consecutive teleport-scale steps (`≥ 64` blocks/frame) from the pre-jump origin in `LodTravelDemandState` while clearing the burst origin on any normal `< 64`-block frame (`0.5.5-dev.17`, verified `4/4` 2,100-block jumps live).
 
 **Found:** 2026-12-15, Session 159 (live owner `/tp` test on `dev.16` + `ilspycmd` check of `PlayerCamera`; fixed and live-verified in `dev.17`).
+
+### G499 - .NET 10 Tiered Compilation holds hot mesher and storage-decode kernels at Tier-0 for ~12.5 s during startup
+
+**Symptom:** The first ~600 meshes on a fresh client join ran ~2–3× slower than warm steady-state meshing (`13.4 s` in `dev.18`), and `dev.22` `storage-split:` later measured `5,188.3 ms` CPU decode vs `144.1 ms` SQL across 1,631 sections (`3.18 ms`/section = `97.3%` pure CPU decode).
+
+**Cause:** Under heavy startup JIT activity on 6–8 background workers, .NET 10 Tiered Compilation defers Tier-1 optimizing promotion for ~12.5 s, leaving tight inner loops (`LodCaveCull`, `LodMesher`, `LodPackedCluster`, `LodPackedQuadFormat`, and un-annotated storage decoders like `DeserializeV5Core` / `LodZstdCodec`) running unoptimized Tier-0 code throughout most of the join window.
+
+**Safer action:** Annotate verified hot inner-loop methods (including local functions and named `static` sort comparers, never blanket-annotating whole classes) with `[MethodImpl(MethodImplOptions.AggressiveOptimization)]` and pin the exact site list with a whole-assembly IL metadata test (`0.5.5-dev.19` cut 600-mesh time `-36%`; decode-path sites queued for `0.5.5-dev.23`).
+
+**Found:** 2026-12-15..16, Session 160 (`dev.18`–`dev.19` timeline & `dev.22` `storage-split:`).
+
+### G500 - Clean empty mesh publications with `CapturedColumns > 0` trap `LodRadialDemandPlanner` in an infinite 170×/s `L4` spin loop
+
+**Symptom:** Outer-ring chunks stayed permanently coarse (`target` stuck at `2,896 / 81,424` = `3.5%`, `762,696` coarse stand-ins) while `LodJoinTimeline` showed ~`45` `L4` builds every `250 ms` forever and `4,676` uploads vs `1,536` non-empty publishes (`dev.18`–`dev.19`).
+
+**Cause:** Sparse outer-edge `L4`/`L3` fringe sections (`12–368 / 4,096` captured columns) had `CapturedColumns > 0` yet legitimately produced zero geometry (`HasAnyMesh == false`). Because `LodRadialDemandPlanner` only treated `HasAnyMesh` (or terminal errors) as complete, those keys stayed permanently non-terminal, pinning `minimumWave` below Wave 6 forever and re-queueing the same empty `L4` sections ~170×/s.
+
+**Safer action:** Record clean empty publications in renderer-owned `publishedEmpty` keyed by `(InputRevision, TextureModeRevision)` in `PublishLegacy` before `RecordPublishedSeamGuesses`, treat matching entries as `RadialDemandTerminal`, include them in `RemeshAll()` so settings toggles (e.g. Plant Detail) still re-mesh, and clear them on non-empty publish, eviction, or reset (`0.5.5-dev.20`, raising settled target coverage `3.5% → 99.4%` with `0/s` steady-state rebuilds).
+
+**Found:** 2026-12-15..16, Session 160 (`dev.18`–`dev.19` `LodJoinTimeline`; fixed in `dev.20`).
+
+### G501 - Do not allow recursive draw-through over `publishedEmpty` intermediates without proving void-sibling and height-span invariants
+
+**Symptom:** Potential terrain holes, leaked coarse ancestors under opaque children, or broken frustum height-span culling if `UncoveredVisibleChildren` / `CoverageUncoveredChildren` recursively skips `publishedEmpty` sections to draw coarser ancestors beneath them.
+
+**Cause:** An empty child section can coexist with void siblings, opaque backfill, or mismatched parent/child height spans; skipping it in draw/coverage selection conflates "demand-satisfied empty mesh" with "visually uncovered stand-in required."
+
+**Safer action:** Keep `publishedEmpty` strictly for radial demand terminality (`RadialDemandTerminal`) and `RemeshAll()`; leave draw and coverage stand-in gates untouched unless void-sibling, opaque-backfill, and height-span invariants are explicitly proved and tested (`0.5.5-dev.20`).
+
+**Found:** 2026-12-16, Session 160 (caught by Opus 5.5 and Sol 6.2 during `dev.20` design review).
+
+### G502 - Hard-yielding after a single cold install per frame throttles cheap cold installs across ~400 frames
+
+**Symptom:** `dev.19` recorded `398` cold-install yields (`FrameLoadInstallColdYields`), starving fast mesh workers behind queued decoded loads and pushing seam repairs up from `185` to `497`.
+
+**Cause:** `dev.14`'s binary 1-cold-item-per-frame stop forced an immediate yield even when a cold install cost only `~0.55 ms`, wasting the remainder of the `1 ms` frame install budget and spreading initial neighbor installs across hundreds of frames.
+
+**Safer action:** Remove the binary 1-cold-item hard yield and batch cold installs inside the existing frame ms/byte/item budgets with overrun skip debt (`0.5.5-dev.20`), and waive overrun skip debt when zero downstream mesh or upload work exists (`0.5.5-dev.22`).
+
+**Found:** 2026-12-16, Session 160 (`dev.19` `join-split:`; fixed in `dev.20` and `dev.22`).
+
+### G503 - Eager `CanUseSoftMeshFallback` (`activeOrQueuedMeshes < meshWorkers`) explodes seam repairs on 8 fast workers
+
+**Symptom:** Scaling from 6 to 8 workers in `dev.21` pushed seam repairs from `464` to `699` (`579` duplicate section replacements) and inflated worker CPU to `69.1 s`.
+
+**Cause:** Whenever even 1 of 8 fast workers momentarily dipped free, `activeOrQueuedMeshes < meshWorkers` triggered `CanUseSoftMeshFallback`, overriding the cardinal-neighbor wait and launching sections before their in-flight neighbors finished loading — forcing duplicate builds as soon as the neighbor arrived milliseconds later.
+
+**Safer action:** Gate `CanUseSoftMeshFallback` on complete downstream idleness (`activeOrQueuedMeshes == 0 && pendingLoadResults == 0 && loadsInFlight == 0`) with `SideWaitMaxMilliseconds = 250` (`0.5.5-dev.22`, cutting seam repairs `699 → 235` `-66%`, duplicate replacements `579 → 207` `-64%`, and worker CPU `69.1 → 58.3 s`).
+
+**Found:** 2026-12-16, Session 160 (`dev.21` live logs; fixed in `dev.22`).
+
+### G504 - A one-shot frame-install skip boolean lets back-to-back catch-up ticks hijack cold installs onto the game tick
+
+**Symptom:** `dev.21` logged a single `70 ms` game tick hitch (`0/1/0`) after a long frame even though rendered-frame installs were active.
+
+**Cause:** Vintage Story runs multiple catch-up 20 Hz game ticks back-to-back after any single long frame. A plain one-shot `frameInstallPumpRanSinceLastTick` boolean was consumed and cleared on the first catch-up tick, letting the second tick in the same burst see `false` and execute `InstallLoadedSections` on the game tick thread.
+
+**Safer action:** Combine the one-shot skip latch with a `250 ms` `Volatile` last-frame-pump timestamp window (`TickAllowanceChecks`), so catch-up ticks stay off the install path while genuinely stalled/minimized render loops still fall back to tick installs after `250 ms` (`0.5.5-dev.22`, restoring `0/0/0` tick hitches, max `19.7 ms`).
+
+**Found:** 2026-12-16, Session 160 (`dev.21` live hitch log; fixed in `dev.22`).
+
+### G505 - Single-threaded SQLite read+decode spends 97% of its time in CPU decompression and requires generation+rowid-guarded corruption deletion when split
+
+**Symptom:** In `dev.21`, single-threaded `LodStorageThread` saturated at `5,113 ms` (`loadQ req = 46`). Splitting SQLite reads from 2 parallel decode workers in `dev.22` measured `144.1 ms` SQL vs `5,188.3 ms` CPU decode across `1,631` sections (`97.3%` pure CPU).
+
+**Cause:** Decoding `libzstd` v5 blobs on the SQLite I/O thread serialized both SQL reads and CPU decompression onto one core. Once decoding moves to background threads, a corrupt-blob delete posted back to SQLite could race against a newer valid write for the same key or an `openGeneration` reopen, and a shutdown that joins decoders before flushing saves or drops an unhandled decode exception could lose work or hang shutdown.
+
+**Safer action:** Keep SQLite reads serialized via `ReadSectionBlob` returning `(openGeneration, rowid, blob)` with shared `EnsureLoadOneCommand()`, decode statelessly on 2 below-normal threads with estimated decoded-byte reservations against the `16 MiB` watermark, guard `DeleteCorruptSectionIfCurrent(key, gen, rowid, blob)` on generation + rowid + exact blob bytes, flush saves before joining decode workers on shutdown (preserving the `// Shutting down: never drop queued work` anchor checked by `FruitSeasonViewChecks`), and wrap `DecodeLoop` in an exception guard (`0.5.5-dev.22`).
+
+**Found:** 2026-12-16, Session 160 (`dev.21`–`dev.22` design, 4-AI review, and `storage-split:` live telemetry).

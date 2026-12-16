@@ -1515,6 +1515,43 @@ live until the exact replacement persistence revision is acknowledged.
     checked before null-miss recording in `InstallLoaded`), while live-mesh repairs, `opaqueWithheld` backfills, and `arenaUploadFailed`
     retries are travel-exempt (`IsTravelExemptObligation`, G497) and out-of-range speculative first builds cancel cooperatively or reject
     pre-upload under the zero-GPU discard allowance.
+174. **250 ms join-convergence timeline, benchmark-gated full-range coverage, and zero-warmup startup probe** (`0.5.5-dev.18`, [Session 160](sessions/SESSION_160.md)).
+    `LodJoinTimeline` samples live join progress at 250 ms cadence (`join-timeline:` / `join-split:`), combining 128-slot per-worker
+    phase-span rings + bounded 64-retry seqlock reads (separating mesh vs cave worker time), race-free `WorkerEpochCounters`,
+    cold vs warm install timing, split pending-job vs retained-byte schedule stops, and submission-based `FirstDrawMs`. Full
+    32,768-block coverage is benchmark-gated behind `VINTAGEHORIZONS_FULL_JOIN_TELEMETRY=1` (default OFF to keep normal joins on
+    `dev.17`'s lightweight footprint, reusing scratch buffers when ON), paired with a fresh-process zero-warmup `MeshField` startup
+    probe (`--pose/--range/--thresholds/--workers/--startup-sim/--copy-cache`, key-sorted SHA-256 parity digest, selected-key-only
+    neighbor isolation).
+175. **26-site `AggressiveOptimization` on hot mesher and cave-cull kernels with assembly metadata pin** (`0.5.5-dev.19`, [Session 160](sessions/SESSION_160.md)).
+    Because .NET 10 Tiered Compilation delays Tier-1 promotion ~12.5 s under startup JIT load (G499), the exact 26 hottest mesher and
+    cave-cull methods (`4` in `LodCaveCull.cs` including local functions `ScanLine`/`Sweep`/`SweepThroughWindow` and `RebuildColumn`;
+    `18` in `LodMesher.cs` with named `static` `CompareHorizontalFaces`/`CompareVerticalFaces`; `2` in `LodPackedCluster.cs`; `2` in
+    `LodPackedQuadFormat.cs`) carry `[MethodImpl(MethodImplOptions.AggressiveOptimization)]`. A whole-assembly IL metadata test
+    (`AggressiveOptimizationSitesPinned`) pins the exact 26-method set while verifying occupancy/daylight/other methods remain unflagged,
+    cutting 600-mesh warm-join time by 36% with bit-for-bit golden parity.
+176. **Demand-terminal clean empty mesh publications and budgeted cold installs** (`0.5.5-dev.20`, [Session 160](sessions/SESSION_160.md)).
+    `LodRenderer` tracks clean empty mesh builds in `publishedEmpty` keyed by `(InputRevision, TextureModeRevision)` (recorded in
+    `PublishLegacy` ahead of `RecordPublishedSeamGuesses`, cleared on non-empty publish/eviction/reset, and included in `RemeshAll()`
+    so settings toggles like Plant Detail still re-mesh). `RadialDemandTerminal` treats matching `publishedEmpty` entries as terminal so
+    sparse fringe sections never trap `LodRadialDemandPlanner.minimumWave` in an infinite rebuild spin loop (G500), while draw/coverage
+    stand-in gates remain untouched so recursive draw-through cannot open terrain holes (G501). `LodPipeline.PumpReadyLoadInstalls`
+    batches cheap cold installs inside its existing ms/byte/item budgets with overrun skip debt instead of hard-yielding after a single
+    cold item per frame (G502).
+177. **8-worker scaling on `≥ 16`-thread clients pinned at 24 pending mesh jobs** (`0.5.5-dev.21`, [Session 160](sessions/SESSION_160.md)).
+    `LodWorker.ResolveMeshWorkerCount(processorCount, isClient, overrideCount)` selects `8` mesh workers on `≥ 16`-thread clients
+    (keeping `clamp(n - 4, 1, 6)` on `< 16`-thread clients and all servers, with an optional client-only `VINTAGEHORIZONS_MESH_WORKERS`
+    override), while pinning `MaxPendingMeshJobsFor` at `24` so deeper queues do not amplify stale work or memory churn.
+178. **2-worker parallel storage decode, startup install debt waiver, catch-up tick latch/window, tightened seam hold, and 6 uploads/frame** (`0.5.5-dev.22`, [Session 160](sessions/SESSION_160.md)).
+    `LodStore` separates serialized SQLite blob reads (`ReadSectionBlob` returning `openGeneration` + `rowid` via `EnsureLoadOneCommand`)
+    from stateless `DecodeSectionBlob` and byte/rowid/generation-guarded `DeleteCorruptSectionIfCurrent`; `LodStorageThread` runs 2
+    below-normal decode workers (`UseParallelStoreDecode()`) with decoded-byte reservations against the 16 MiB watermark, save-first
+    shutdown before bounded decoder join, exception isolation in `DecodeLoop`, and `storage-split:` telemetry (G505). On frames with zero
+    downstream mesh/upload work, `LodDrainBudget.TryConsumeInstallTurn` waives install overrun skip debt; `CanUseSoftMeshFallback`
+    requires all mesh workers and load queues idle (`activeOrQueuedMeshes == 0 && pendingLoadResults == 0 && loadsInFlight == 0`) with
+    `SideWaitMaxMilliseconds = 250` (G503); tick install allowance pairs the one-shot frame-pump skip latch with a `250 ms` `Volatile`
+    window so back-to-back catch-up ticks never pull cold installs onto the game tick (G504); and `MeshUploadsPerFrame` rises from `4` to
+    `6` inside the existing 2 ms / 4 MiB / 3 ms ceilings.
 
 ## Concurrency invariants
 

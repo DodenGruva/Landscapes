@@ -561,3 +561,6 @@ All approved Section 6 steps were implemented, verified on Vintage Story `1.22.0
   `21.2 → 19.3 s`, `0` queued storage reads, `0/0/0` tick hitches, `0` errors).
 - **Deferred:** Piece D quarter-completion ordering, cold block-classification pre-warm study,
   Phase 5B direct descent, and Phase 6 finished-geometry return cache.
+
+For the proposed next round of measurements, startup compilation and worker-count tests,
+see [Faster cached joins after Session 159](PLAN_FASTER_CACHED_JOINS.md).
