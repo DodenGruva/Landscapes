@@ -13,6 +13,139 @@ public static class RadialDemandChecks
         SameWaveCardinalSidePriorityPreservesSectorFairness(c);
         ContinuousPendingStallTriggersBoundedLookAhead(c);
         SharedIdleCapacityTransferRespectsLiveBounds(c);
+        PublishedEmptySectionIsTerminalAndAdvancesWave(c);
+        PublishedEmptyInvalidatesOnInputOrTextureMode(c);
+        PublishedEmptyRecordedBeforeSeamRepairReopens(c);
+    }
+
+    static void PublishedEmptySectionIsTerminalAndAdvancesWave(Check c)
+    {
+        const double camera = 6432; // inside L0 (100, 100)
+        var chain = ChainAbove(LodWorld.SectionKey(0, 100, 100));
+        long emptyL4 = chain.First(k => LodWorld.KeyLevel(k) == 4);
+        long l3 = chain.First(k => LodWorld.KeyLevel(k) == 3);
+        var ready = new HashSet<long>(chain.Where(k => LodWorld.KeyLevel(k) > 4));
+        var pending = new HashSet<long>();
+        var requested = new List<long>();
+        var dirty = new LodRenderDirtySet();
+        var published = new Dictionary<long, (long InputRevision, long TextureModeRevision)>();
+        const long textureMode = 1;
+        bool Terminal(long k) => LodTerrainRenderer.IsPublishedEmptyCurrent(
+            published, k, dirty.InputRevision(k), textureMode);
+        var planner = new LodRadialDemandPlanner(sectorCount: 8, outstandingLimit: 8, requestsPerFrame: 8);
+        void Pump() => planner.Pump(chain, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 2048,
+            ready.Contains, pending.Contains, Terminal,
+            k => { pending.Add(k); requested.Add(k); return true; });
+
+        dirty.Add(emptyL4);
+        Pump();
+        c.SeqEq(new[] { emptyL4 }, requested.ToArray(), "the L4 gate is the first unresolved wave");
+        int emptyWave = planner.CurrentWave;
+
+        // The worker took the obligation and the build committed with nothing to draw.
+        dirty.Remove(emptyL4);
+        c.True(LodTerrainRenderer.NotePublishedEmpty(published, emptyL4,
+                hasOpaque: false, hasWater: false, opaqueWithheld: false, dirty, textureMode),
+            "a clean empty commit is recorded");
+        pending.Clear();
+        Pump();
+        c.Eq(1, requested.Count(k => k == emptyL4), "a published-empty section is not re-requested");
+        c.True(requested.Contains(l3), "the next wave starts at once behind the empty section");
+        c.True(planner.CurrentWave > emptyWave, "the planner's minimum wave advances past the empty section");
+        c.Eq(LodRadialDemandPlanner.WaveFor(l3, camera, camera), planner.CurrentWave,
+            "and lands on the next unresolved wave");
+    }
+
+    static void PublishedEmptyInvalidatesOnInputOrTextureMode(Check c)
+    {
+        long key = LodWorld.SectionKey(4, 3, 3);
+        var dirty = new LodRenderDirtySet();
+        var published = new Dictionary<long, (long InputRevision, long TextureModeRevision)>();
+
+        dirty.Add(key);
+        c.False(LodTerrainRenderer.NotePublishedEmpty(published, key, false, false, false, dirty, 1),
+            "an empty commit whose obligation is queued again is not settled");
+        dirty.Remove(key);
+        c.True(LodTerrainRenderer.NotePublishedEmpty(published, key, false, false, false, dirty, 1),
+            "a settled empty commit is recorded");
+        c.True(LodTerrainRenderer.IsPublishedEmptyCurrent(published, key, dirty.InputRevision(key), 1),
+            "it matches its own input and texture mode");
+        c.False(LodTerrainRenderer.IsPublishedEmptyCurrent(published, key, dirty.InputRevision(key), 2),
+            "a texture-mode change invalidates it");
+
+        // A content edit or seam repair (RecordPublishedSeamGuesses uses Add) re-opens the section.
+        dirty.Add(key);
+        c.False(LodTerrainRenderer.IsPublishedEmptyCurrent(published, key, dirty.InputRevision(key), 1),
+            "an input revision change invalidates it so the section can re-mesh");
+
+        // The rebuild produced geometry: the record is forgotten.
+        dirty.Remove(key);
+        c.False(LodTerrainRenderer.NotePublishedEmpty(published, key, hasOpaque: true, false, false, dirty, 1),
+            "a non-empty publication is not recorded");
+        c.False(published.ContainsKey(key), "and removes the earlier empty record");
+        LodTerrainRenderer.NotePublishedEmpty(published, key, false, false, false, dirty, 1);
+        LodTerrainRenderer.NotePublishedEmpty(published, key, false, false, opaqueWithheld: true, dirty, 1);
+        c.False(published.ContainsKey(key), "a withheld publication is never empty");
+    }
+
+    static void PublishedEmptyRecordedBeforeSeamRepairReopens(Check c)
+    {
+        long key = LodWorld.SectionKey(4, 5, 5);
+        var dirty = new LodRenderDirtySet();
+        var published = new Dictionary<long, (long InputRevision, long TextureModeRevision)>();
+
+        // PublishLegacy order: record the empty publication, then RecordPublishedSeamGuesses
+        // queues a repair (Add), which must re-open the section for an empty-to-nonempty rebuild.
+        c.True(LodTerrainRenderer.NotePublishedEmpty(published, key, false, false, false, dirty, 1),
+            "the empty commit is recorded before seam guesses");
+        long recorded = dirty.InputRevision(key);
+        dirty.Add(key);
+        c.True(dirty.InputRevision(key) != recorded, "a seam repair advances the input revision");
+        c.False(LodTerrainRenderer.IsPublishedEmptyCurrent(published, key, dirty.InputRevision(key), 1),
+            "so the repair invalidates the empty record and the section rebuilds");
+
+        // The rebuild after the repair is empty again: re-recorded against the new revision.
+        dirty.Remove(key);
+        c.True(LodTerrainRenderer.NotePublishedEmpty(published, key, false, false, false, dirty, 1),
+            "an empty rebuild after the repair is recorded again");
+        c.True(LodTerrainRenderer.IsPublishedEmptyCurrent(published, key, dirty.InputRevision(key), 1),
+            "and is terminal at its new input revision");
+
+        // Settings toggle (RemeshAll): a previously empty section (e.g. vine-only coarse section
+        // before toggling plant detail) is included in RemeshAll's dirty pass, which bumps its
+        // input revision so it is no longer terminal and rebuilds into drawable geometry.
+        LodTerrainRenderer.NotePublishedEmpty(published, key, false, false, false, dirty, 1);
+        c.True(LodTerrainRenderer.IsPublishedEmptyCurrent(published, key, dirty.InputRevision(key), 1),
+            "vine-only empty section starts terminal before settings toggle");
+        foreach (long emptyKey in published.Keys.ToArray())
+            dirty.Add(emptyKey);
+        c.False(LodTerrainRenderer.IsPublishedEmptyCurrent(published, key, dirty.InputRevision(key), 1),
+            "RemeshAll over publishedEmpty.Keys invalidates the empty stamp via InputRevision");
+        dirty.Remove(key);
+        c.False(LodTerrainRenderer.NotePublishedEmpty(published, key, hasOpaque: true, hasWater: false, opaqueWithheld: false, dirty, 1),
+            "a non-empty rebuild after toggling settings clears publishedEmpty");
+        c.False(published.ContainsKey(key), "publishedEmpty entry is removed once geometry exists");
+
+        // Eviction (RemoveMeshesLegacy) and reset drop the record; a missing key is never terminal.
+        LodTerrainRenderer.NotePublishedEmpty(published, key, false, false, false, dirty, 1);
+        published.Remove(key);
+        c.False(LodTerrainRenderer.IsPublishedEmptyCurrent(published, key, dirty.InputRevision(key), 1),
+            "an evicted section is not terminal");
+        LodTerrainRenderer.NotePublishedEmpty(published, key, false, false, false, dirty, 1);
+        published.Clear();
+        c.False(LodTerrainRenderer.IsPublishedEmptyCurrent(published, key, dirty.InputRevision(key), 1),
+            "a reset section is not terminal");
+    }
+
+    static List<long> ChainAbove(long finest)
+    {
+        var chain = new List<long>();
+        for (long key = finest; ; key = LodWorld.ParentKey(key))
+        {
+            chain.Add(key);
+            if (LodWorld.KeyLevel(key) == LodWorld.MaxLevel) break;
+        }
+        return chain;
     }
 
     static void ExactRowsExcludeStructuralAncestors(Check c)

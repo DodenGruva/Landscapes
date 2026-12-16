@@ -334,6 +334,7 @@ public class LodPipeline
     public long LoadInstallBytes { get; private set; }
     public int FrameLoadInstallItems { get; private set; }
     public long FrameLoadInstallBytes { get; private set; }
+    /// <summary>Legacy cold-only yield counter retained for the stats and join timeline formats.</summary>
     public long FrameLoadInstallColdYields { get; private set; }
     public long TravelDiscardedLoads { get; private set; }
     public long StaleLoadResultsDropped { get; private set; }
@@ -1257,8 +1258,7 @@ public class LodPipeline
 
     /// <summary>
     /// Adopt ready background loads on a rendered client frame under a tight time, byte, and
-    /// item ceiling. Sections containing blocks not yet classified this session are only
-    /// admitted as the frame's first item so a cold PNG/atlas decode never stacks onto warm work.
+    /// item ceiling. Cold and warm installs share the same deadline.
     /// </summary>
     internal int PumpReadyLoadInstalls(long maxBytes, double maxMs, int maxItems,
         System.Func<long>? timestamp = null)
@@ -1274,7 +1274,6 @@ public class LodPipeline
         System.Func<long> clock = timestamp ?? System.Diagnostics.Stopwatch.GetTimestamp;
         var budget = new LodDrainBudget(maxBytes, clock(), durationTicks, clock);
         bool stoppedByCount = false;
-        bool stoppedByCold = false;
         bool stoppedByDiscardCount = false;
         bool stoppedByDiscardTime = false;
         int discards = 0;
@@ -1282,7 +1281,7 @@ public class LodPipeline
 
         while (storageThread.TryPeekLoadResult(out LodLoadResult waiting))
         {
-            // Classify stale/obsolete heads BEFORE item, cold-palette, and byte gates so an
+            // Classify stale/obsolete heads before install budget checks so an
             // obsolete cold section from the departure site can never stall destination installs.
             DecodedLoadDisposition disposition = ClassifyDecodedLoad(in waiting);
             if (disposition != DecodedLoadDisposition.Keep)
@@ -1321,29 +1320,11 @@ public class LodPipeline
                 stoppedByCount = true;
                 break;
             }
-            // After the first install a cold item must wait for a later frame, so it is classified
-            // before it starts; the first item installs whatever it is and is classified only once
-            // it is certain to run. Either way the classification scan is timed as part of the
-            // install, so cold and warm times both include it.
-            bool? gateCold = null;
-            long gateScanTicks = 0;
-            if (budget.Items > 0)
-            {
-                long scanStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-                gateCold = IsColdInstall(waiting.Section);
-                gateScanTicks = System.Diagnostics.Stopwatch.GetTimestamp() - scanStarted;
-                if (gateCold.Value)
-                {
-                    stoppedByCold = true;
-                    break;
-                }
-            }
             if (!budget.TryStart(waiting.EstimatedBytes)) break;
             if (!storageThread.TryTakeLoadResult(out LodLoadResult result)) break;
 
-            bool sameAsPeek = ReferenceEquals(result.Section, waiting.Section);
-            long installStarted = System.Diagnostics.Stopwatch.GetTimestamp() - (sameAsPeek ? gateScanTicks : 0);
-            bool cold = (sameAsPeek ? gateCold : null) ?? IsColdInstall(result.Section);
+            long installStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+            bool cold = IsColdInstall(result.Section);
             int repaired = PrepareLoadedSection(result.Section);
             PaletteEntriesRepaired += AdoptLoadedSection(World, result.Key, result.Section, repaired);
             NoteInstallTiming(cold, installStarted);
@@ -1351,7 +1332,6 @@ public class LodPipeline
 
         FrameLoadInstallItems += budget.Items;
         FrameLoadInstallBytes += budget.Bytes;
-        if (stoppedByCold) FrameLoadInstallColdYields++;
 
         var stops = FrameLoadInstallStops;
         var discardStops = TravelLoadDiscardStops;
@@ -1360,7 +1340,7 @@ public class LodPipeline
             if (stoppedByDiscardCount) discardStops.Count++;
             else if (stoppedByDiscardTime) discardStops.Time++;
             else if (stoppedByCount) stops.Count++;
-            else if (!stoppedByCold) stops.Record(budget.LastRefusal);
+            else stops.Record(budget.LastRefusal);
         }
         else
         {
@@ -1376,7 +1356,7 @@ public class LodPipeline
 
     /// <summary>
     /// A section that still holds a block (or variant look) not yet classified this session:
-    /// installing it pays a cold texture/atlas decode. Telemetry label and the frame pump's gate.
+    /// installing it can pay for a cold texture/atlas decode. Used for install telemetry.
     /// </summary>
     bool IsColdInstall(LodSection? section) =>
         section != null && store != null

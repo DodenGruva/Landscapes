@@ -1183,7 +1183,7 @@ public static class LoadingCorrectnessChecks
         store.ResolvePendingPalette(missingSection, _ => 0);
         missingSection.PendingPaletteCodes = new[] { "removedmod:ghostblock" };
         c.False(store.HasUncachedPaletteBlock(missingSection, cache.Contains),
-            "already-recorded unresolved code does not keep triggering cold-item yields");
+            "already-recorded unresolved code is no longer classified as cold");
 
         // A warm block id carrying an unseen non-wet variant (e.g. fruit-tree species/state) is cold.
         store.ResolvePendingPalette(warmSection, _ => 10);
@@ -1353,10 +1353,21 @@ public static class LoadingCorrectnessChecks
 
     static void FrameInstallPumpAndTickFallbackBehavior(Check c)
     {
-        var api = CheckBlockApi.Create((10, "game:rock-granite"), (20, "game:soil-medium-none"));
+        const long maxBytes = LodFrameLoadingBudget.DefaultInstallMaxBytes;
+        const double maxMs = LodFrameLoadingBudget.DefaultInstallMaxMilliseconds;
+        const int maxItems = LodFrameLoadingBudget.DefaultInstallMaxItems;
+        long frequency = System.Diagnostics.Stopwatch.Frequency;
+        long fakeClock = 0;
+        var api = CheckBlockApi.Create((10, "game:rock-granite"), (20, "game:soil-medium-none"),
+            (30, "game:rock-basalt"));
         var pipeline = new LodPipeline(api, new CaptureLogger(), (_, _, _, _) => (0, 0),
             tintSlotFor: b => (byte)(b.BlockId == 10 ? 1 : 2),
-            stableColorFor: b => b.BlockId == 10 ? 0x00111111 : 0x00222222);
+            stableColorFor: b =>
+            {
+                // Cache misses simulate 0.5 ms of classification or a 75 ms atlas decode.
+                fakeClock += b.BlockId == 30 ? 75 * frequency / 1000 : frequency / 2000;
+                return 0x00111111;
+            });
 
         using var store = new LodStore(new CaptureLogger());
         var sectionsByKey = new Dictionary<long, LodSection>();
@@ -1369,17 +1380,17 @@ public static class LoadingCorrectnessChecks
             return s;
         }
 
-        long kWarm1 = LodWorld.SectionKey(0, 1, 1);
+        long kCold1 = LodWorld.SectionKey(0, 1, 1);
         long kCold2 = LodWorld.SectionKey(0, 2, 1);
         long kWarm3 = LodWorld.SectionKey(0, 3, 1);
-        long kWarm4 = LodWorld.SectionKey(0, 4, 1);
+        long kSlow4 = LodWorld.SectionKey(0, 4, 1);
         long kWarm5 = LodWorld.SectionKey(0, 5, 1);
         long kPaused1 = LodWorld.SectionKey(0, 6, 1);
         long kPaused2 = LodWorld.SectionKey(0, 7, 1);
-        sectionsByKey[kWarm1] = MakeDeferred("game:rock-granite");
+        sectionsByKey[kCold1] = MakeDeferred("game:rock-granite");
         sectionsByKey[kCold2] = MakeDeferred("game:soil-medium-none");
         sectionsByKey[kWarm3] = MakeDeferred("game:rock-granite");
-        sectionsByKey[kWarm4] = MakeDeferred("game:rock-granite");
+        sectionsByKey[kSlow4] = MakeDeferred("game:rock-basalt");
         sectionsByKey[kWarm5] = MakeDeferred("game:rock-granite");
         sectionsByKey[kPaused1] = MakeDeferred("game:rock-granite");
         sectionsByKey[kPaused2] = MakeDeferred("game:rock-granite");
@@ -1388,53 +1399,56 @@ public static class LoadingCorrectnessChecks
         storage.SetLoader(key => sectionsByKey[key]);
         pipeline.AttachStorageForChecks(store, storage);
 
-        // Pre-warm rock-granite (id 10) while leaving soil-medium-none (id 20) cold.
-        var seed = MakeDeferred("game:rock-granite");
-        store.ResolvePendingPalette(seed, api.World);
-
-        // 1. Cold-item-only-first: warm item #1 installs, cold item #2 yields without inflating Count.
-        storage.RequestLoad(kWarm1);
+        storage.RequestLoad(kCold1);
         storage.RequestLoad(kCold2);
-        WaitFor(() => storage.PendingLoadResults == 2);
-
-        long fakeClock = 0;
-        int installed = pipeline.PumpReadyLoadInstalls(4 * 1024 * 1024, 10.0, 8, () => fakeClock);
-        c.Eq(1, installed, "frame pump installs the warm first item and yields before the cold second item");
-        c.True(pipeline.World.Sections.ContainsKey(kWarm1), "warm first item is resident");
-        c.False(pipeline.World.Sections.ContainsKey(kCold2), "cold second item waits for the next frame");
-        c.Eq(1L, pipeline.FrameLoadInstallColdYields, "cold yield counter incremented");
-        c.Eq(0L, pipeline.FrameLoadInstallStops.Count, "cold yield does not inflate the item-count stop stat");
-
-        // Next frame admits the cold section as item #1 and drains the queue.
-        installed = pipeline.PumpReadyLoadInstalls(4 * 1024 * 1024, 10.0, 8, () => fakeClock);
-        c.Eq(1, installed, "next frame admits the cold item as item #1");
-        c.True(pipeline.World.Sections.ContainsKey(kCold2), "cold item is now resident");
-        c.Eq(1L, pipeline.FrameLoadInstallStops.Drained, "draining the queue records a Drained stop");
-
-        // 2. Item cap and deterministic time cap.
         storage.RequestLoad(kWarm3);
-        storage.RequestLoad(kWarm4);
+        storage.RequestLoad(kSlow4);
         storage.RequestLoad(kWarm5);
-        WaitFor(() => storage.PendingLoadResults == 3);
+        WaitFor(() => storage.PendingLoadResults == 5);
 
-        installed = pipeline.PumpReadyLoadInstalls(4 * 1024 * 1024, 10.0, maxItems: 1, () => fakeClock);
-        c.Eq(1, installed, "maxItems=1 admits exactly one item");
+        int installed = pipeline.PumpReadyLoadInstalls(maxBytes, maxMs, maxItems: 2, () => fakeClock);
+        c.Eq(2, installed, "two cheap cold installs fit the same 1 ms frame");
+        c.True(pipeline.World.Sections.ContainsKey(kCold1) && pipeline.World.Sections.ContainsKey(kCold2),
+            "both cold sections are resident in the same frame");
+        c.Eq(2 * (frequency / 2000), fakeClock, "both cold palettes incur their simulated classification cost");
+        c.Eq(2L, pipeline.InstallTotals.ColdItems, "both uncached palettes count as cold installs");
+        c.Eq(0L, pipeline.InstallTotals.WarmItems, "no warm items run before the item cap");
+        c.Eq(0L, pipeline.FrameLoadInstallColdYields, "batched cold installs do not report a cold-only yield");
         c.Eq(1L, pipeline.FrameLoadInstallStops.Count, "item cap records a Count stop");
 
-        // Deterministic fake clock expires after the first item's Start check.
-        long tickReads = 0;
-        installed = pipeline.PumpReadyLoadInstalls(4 * 1024 * 1024, 1.0, maxItems: 8, () =>
-        {
-            // First two reads (budget creation + item 1) stay at 0; read 3 jumps past the deadline.
-            return ++tickReads <= 1 ? 0 : System.Diagnostics.Stopwatch.Frequency;
-        });
-        c.Eq(1, installed, "expired deterministic clock stops after admitting the first item");
-        c.Eq(1L, pipeline.FrameLoadInstallStops.Time, "time cap records a Time stop");
-        // Drain the remaining warm5 item.
-        c.Eq(1, pipeline.PumpReadyLoadInstalls(4 * 1024 * 1024, 10.0, maxItems: 8, () => fakeClock),
-            "remaining item drains on the next frame");
+        // Allow only the cached section's bytes, so the next cold result stays queued.
+        long warmBytes = sectionsByKey[kWarm3].EstimatedContentBytes;
+        installed = pipeline.PumpReadyLoadInstalls(warmBytes, maxMs, maxItems, () => fakeClock);
+        c.Eq(1, installed, "byte cap admits only the cached palette section");
+        c.Eq(1L, pipeline.FrameLoadInstallStops.Bytes, "byte cap records a Bytes stop");
+        c.Eq(1L, pipeline.InstallTotals.WarmItems, "reused palette counts as a warm install");
 
-        // 3. Minimized-to-visible paused-frame ownership and tick fallback.
+        var frameBudget = new LodFrameLoadingBudget();
+        c.True(frameBudget.TryConsumeInstallTurn(), "the slow cold install starts with no skip debt");
+        long frameStart = fakeClock;
+        installed = pipeline.PumpReadyLoadInstalls(maxBytes, maxMs, maxItems, () => fakeClock);
+        frameBudget.RecordInstallElapsedMs((fakeClock - frameStart) * 1000.0 / frequency);
+        c.Eq(1, installed, "the slow cold install exhausts the frame before a second install starts");
+        c.True(pipeline.World.Sections.ContainsKey(kSlow4), "the slow cold section is still adopted");
+        c.False(pipeline.World.Sections.ContainsKey(kWarm5), "the next warm result waits after the overrun");
+        c.Eq(1, storage.PendingLoadResults, "the next result stays queued after the overrun");
+        c.Eq(3L, pipeline.InstallTotals.ColdItems, "the slow cold install is included in telemetry");
+        c.Eq(1L, pipeline.FrameLoadInstallStops.Time, "time cap records a Time stop");
+        c.Eq(LodFrameLoadingBudget.DefaultMaxInstallSkipFrames, frameBudget.PendingInstallSkipFrames,
+            "the 75 ms install charges bounded skip debt");
+        for (int f = 0; f < LodFrameLoadingBudget.DefaultMaxInstallSkipFrames; f++)
+        {
+            c.False(frameBudget.TryConsumeInstallTurn(), $"skip frame {f + 1} pays down install debt");
+            pipeline.MarkFrameInstallPumpSkipped();
+            pipeline.Tick(scheduleLiveCaptures: false);
+        }
+        c.Eq(1, storage.PendingLoadResults, "tick fallback leaves the result queued while paying down debt");
+        c.True(frameBudget.TryConsumeInstallTurn(), "installs resume immediately after debt is paid");
+        c.Eq(1, pipeline.PumpReadyLoadInstalls(maxBytes, maxMs, maxItems, () => fakeClock),
+            "the queued warm result installs on the first eligible frame");
+        c.Eq(1L, pipeline.FrameLoadInstallStops.Drained, "draining the queue records a Drained stop");
+
+        // Minimized-to-visible paused-frame ownership and tick fallback.
         // Simulate minimized: a tick runs and clears the frame-pump flag; no frame pump ran.
         pipeline.Tick(scheduleLiveCaptures: false);
         storage.RequestLoad(kPaused1);
@@ -1450,7 +1464,7 @@ public static class LoadingCorrectnessChecks
 
         // Frame pump drains one (capped at maxItems=1); then window minimizes again so no frame
         // pump runs before the next two ticks -> tick fallback takes over cleanly.
-        c.Eq(1, pipeline.PumpReadyLoadInstalls(4 * 1024 * 1024, 10.0, maxItems: 1, () => fakeClock),
+        c.Eq(1, pipeline.PumpReadyLoadInstalls(maxBytes, maxMs, maxItems: 1, () => fakeClock),
             "visible frame pump installs under its own cap");
         pipeline.Tick(scheduleLiveCaptures: false); // consumes the flag from the frame pump above
         c.Eq(1, storage.PendingLoadResults, "tick right after a frame pump skips double-drain");
@@ -2042,13 +2056,14 @@ public static class LoadingCorrectnessChecks
         pipeline.World.ReleaseInFlight(kStaleReroute);
         pipeline.World.LoadsInFlight.Add(kStaleReroute); // simulate newer remote fetch owning the slot
 
-        // Drain on ONE frame: cold obsolete head must NOT stall or trigger cold yield; required A,
-        // valid B, and eligible null B all process; obsolete null does NOT poison LoadFailed;
-        // stale reroute null leaves remote LoadsInFlight intact and LoadFailed clean!
+        // Drain on one frame. Discard the obsolete head before palette work, then process
+        // required A, valid B, and eligible null B while preserving the remote reroute.
         long fakeClock = 0;
         int installed = pipeline.PumpReadyLoadInstalls(4 * 1024 * 1024, 10.0, 8, () => fakeClock);
         c.Eq(3, installed, "installs required A + valid B + eligible null B in the same pass behind cold obsolete head");
-        c.Eq(0L, pipeline.FrameLoadInstallColdYields, "cold obsolete head never triggers a cold yield");
+        c.Eq(0L, pipeline.InstallTotals.ColdItems, "cold obsolete head does not count as a cold install");
+        c.True(sectionsByKey[kColdObsoleteA]!.PendingPaletteCodes != null,
+            "cold obsolete head is discarded without resolving its palette");
         c.Eq(2L, pipeline.TravelDiscardedLoads, "discarded both cold obsolete valid and obsolete null loads");
         c.Eq(1L, pipeline.StaleLoadResultsDropped, "stale rerouted local null dropped without touching newer attempt");
         c.False(pipeline.World.Sections.ContainsKey(kColdObsoleteA), "obsolete cold A was not installed");

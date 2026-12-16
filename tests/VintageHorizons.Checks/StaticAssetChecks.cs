@@ -3689,6 +3689,38 @@ public static class StaticAssetChecks
             && renderer.Contains("clusterDrawingThisFrame || !opaqueSections.Contains(key)", StringComparison.Ordinal),
             "stand-in gate, water-only quarter clipping, radial demand terminal check, and finite marker eviction all honor opaqueWithheld");
 
+        // publishedEmpty (0.5.5-dev.20): terminal for radial demand only, recorded before seam
+        // guesses (whose repair Add must invalidate it), dropped on eviction and reset; the
+        // coverage gate does not read it (draw-through deferred).
+        int publishLegacyStart = renderer.IndexOf("void PublishLegacy(", StringComparison.Ordinal);
+        int notePublishedEmptyIdx = renderer.IndexOf("NotePublishedEmpty(publishedEmpty, key,", publishLegacyStart, StringComparison.Ordinal);
+        int seamGuessIdx = renderer.IndexOf("RecordPublishedSeamGuesses(", publishLegacyStart, StringComparison.Ordinal);
+        c.True(publishLegacyStart >= 0 && notePublishedEmptyIdx > publishLegacyStart && seamGuessIdx > notePublishedEmptyIdx,
+            "PublishLegacy records publishedEmpty before RecordPublishedSeamGuesses");
+        int removeMeshesStart = renderer.IndexOf("void RemoveMeshesLegacy(long worldEpoch, long key)", StringComparison.Ordinal);
+        int removePublishedEmptyIdx = renderer.IndexOf("publishedEmpty.Remove(key);", removeMeshesStart, StringComparison.Ordinal);
+        int removeArenaRefusedIdx = renderer.IndexOf("arenaRefused.Remove(key);", removeMeshesStart, StringComparison.Ordinal);
+        int remeshAllStart = renderer.IndexOf("public int RemeshAll()", StringComparison.Ordinal);
+        int remeshAllEnd = renderer.IndexOf("return queued;", remeshAllStart, StringComparison.Ordinal);
+        string remeshAllBody = remeshAllStart >= 0 && remeshAllEnd > remeshAllStart
+            ? renderer.Substring(remeshAllStart, remeshAllEnd - remeshAllStart) : "";
+        int uncoveredStart = renderer.IndexOf("int UncoveredVisibleChildren(long key)", StringComparison.Ordinal);
+        int uncoveredEnd = renderer.IndexOf("void CountCoarseWait(", uncoveredStart, StringComparison.Ordinal);
+        string uncoveredBody = uncoveredStart >= 0 && uncoveredEnd > uncoveredStart
+            ? renderer.Substring(uncoveredStart, uncoveredEnd - uncoveredStart) : "";
+        int covUncoveredStart = renderer.IndexOf("int CoverageUncoveredChildren(long key)", StringComparison.Ordinal);
+        int covUncoveredEnd = renderer.IndexOf("bool CollectChildren(", covUncoveredStart, StringComparison.Ordinal);
+        string covUncoveredBody = covUncoveredStart >= 0 && covUncoveredEnd > covUncoveredStart
+            ? renderer.Substring(covUncoveredStart, covUncoveredEnd - covUncoveredStart) : "";
+        c.True(renderer.Contains("|| IsPublishedEmpty(key);", StringComparison.Ordinal)
+            && removeMeshesStart >= 0 && removePublishedEmptyIdx > removeMeshesStart && removePublishedEmptyIdx < removeArenaRefusedIdx
+            && remeshAllBody.Contains("publishedEmpty.Keys", StringComparison.Ordinal)
+            && renderer.Contains("publishedEmpty.Clear();", StringComparison.Ordinal)
+            && renderer.Contains("|| publishedEmpty.ContainsKey(key)", StringComparison.Ordinal)
+            && !uncoveredBody.Contains("publishedEmpty", StringComparison.OrdinalIgnoreCase)
+            && !covUncoveredBody.Contains("publishedEmpty", StringComparison.OrdinalIgnoreCase),
+            "publishedEmpty is a radial-demand terminal, remeshed on settings toggle, evicted/reset with other markers, and not read by coverage gates");
+
         // Step 1C-1 steady-frame GL query & error-countdown invariants.
         string depthPyramid = File.ReadAllText(Path.Combine(root, "VintageHorizons", "src", "Render", "Gpu", "LodGpuDepthPyramid.cs"));
         string runtimeProbe = File.ReadAllText(Path.Combine(root, "VintageHorizons", "src", "Render", "Gpu", "LodGpuRuntimeProbe.cs"));

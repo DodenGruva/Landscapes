@@ -1533,7 +1533,7 @@ public partial class LodTerrainRenderer : IRenderer
     public int RemeshAll()
     {
         int queued = 0;
-        foreach (long key in opaqueSections.Concat(waterMeshes.Keys).Concat(meshJobInFlight.Keys).Distinct().ToArray())
+        foreach (long key in opaqueSections.Concat(waterMeshes.Keys).Concat(meshJobInFlight.Keys).Concat(publishedEmpty.Keys).Distinct().ToArray())
         {
             world.RenderDirty.Add(key);
             queued++;
@@ -1871,6 +1871,19 @@ public partial class LodTerrainRenderer : IRenderer
     /// marks a halted key. Cleared on a successful publication, on removal and on reset.
     /// </summary>
     readonly Dictionary<long, (long InputRevision, int Attempts)> meshBuildFailureRetries = new();
+
+    /// <summary>
+    /// Sections whose newest build committed cleanly with nothing to draw (no opaque, no water,
+    /// nothing withheld), keyed by the render input revision (<see cref="LodRenderDirtySet.InputRevision"/>,
+    /// which every genuine invalidation advances) and the texture-mode revision current at
+    /// publication. A matching entry makes the section terminal for radial demand only; the
+    /// coverage gate still treats it as uncovered, so its parent keeps standing in (draw-through
+    /// is deferred). Removed on any non-empty publication, on
+    /// removal and on reset; a stale entry never matches because either revision moved.
+    /// </summary>
+    readonly Dictionary<long, (long InputRevision, long TextureModeRevision)> publishedEmpty = new();
+    int emptyMeshLoggedCount;
+    const int MaxEmptyMeshLogs = 5;
 
     readonly LodRenderDirtyScheduler dirtyScheduler = new();
     // The first LOD band is where the eye judges sharpness first. Give it three quarters
@@ -4062,7 +4075,42 @@ public partial class LodTerrainRenderer : IRenderer
         || MeshBuildHalted(meshBuildFailureRetries, key, world.RenderDirty.InputRevision(key))
         || (opaqueWithheld.Contains(key) && (!renderPaths.ShadowEnabled || gpuShadow.Mirror == null))
         || (world.Sections.TryGetValue(key, out LodSection? section)
-            && section.CapturedColumns == 0);
+            && section.CapturedColumns == 0)
+        // A clean empty build of the current input: rebuilding it would publish the same
+        // nothing, and holding it unresolved pinned the wave (and every outward lane) behind it.
+        || IsPublishedEmpty(key);
+
+    bool IsPublishedEmpty(long key) => IsPublishedEmptyCurrent(
+        publishedEmpty, key, world.RenderDirty.InputRevision(key), textureModeRevision);
+
+    internal static bool IsPublishedEmptyCurrent(
+        Dictionary<long, (long InputRevision, long TextureModeRevision)> publishedEmpty,
+        long key, long currentInputRevision, long currentTextureModeRevision) =>
+        publishedEmpty.TryGetValue(key, out var entry)
+        && entry.InputRevision == currentInputRevision
+        && entry.TextureModeRevision == currentTextureModeRevision;
+
+    /// <summary>
+    /// Publication-side bookkeeping for <see cref="publishedEmpty"/>. Records only a clean empty
+    /// commit whose obligation is not queued again (a queued key is about to rebuild, so its
+    /// input is not settled); any non-empty or withheld publication forgets the key. Must run
+    /// before seam-guess recording, whose repair <see cref="LodRenderDirtySet.Add"/> then
+    /// advances the input revision and correctly invalidates the entry. Returns true when an
+    /// entry was recorded.
+    /// </summary>
+    internal static bool NotePublishedEmpty(
+        Dictionary<long, (long InputRevision, long TextureModeRevision)> publishedEmpty,
+        long key, bool hasOpaque, bool hasWater, bool opaqueWithheld,
+        LodRenderDirtySet renderDirty, long textureModeRevision)
+    {
+        if (hasOpaque || hasWater || opaqueWithheld || renderDirty.Contains(key))
+        {
+            publishedEmpty.Remove(key);
+            return false;
+        }
+        publishedEmpty[key] = (renderDirty.InputRevision(key), textureModeRevision);
+        return true;
+    }
 
     internal static (int FoundationLimit, int OutwardLimit, int OutwardStarts) ComputeSharedDemandBudgets(
         int foundationPending, int outwardPending, int foundationStarted)
@@ -4166,6 +4214,7 @@ public partial class LodTerrainRenderer : IRenderer
             long key = meshEvictionOrder.Dequeue();
             bool hasMesh = HasAnyMesh(key);
             bool hasMarker = opaqueWithheld.Contains(key) || arenaUploadFailed.Contains(key)
+                || publishedEmpty.ContainsKey(key)
                 || MeshBuildHalted(meshBuildFailureRetries, key, world.RenderDirty.InputRevision(key));
             if (!hasMesh && !hasMarker)
             {
@@ -5453,6 +5502,7 @@ public partial class LodTerrainRenderer : IRenderer
     void RemoveMeshesLegacy(long worldEpoch, long key)
     {
         opaqueWithheld.Remove(key);
+        publishedEmpty.Remove(key);
         arenaRefused.Remove(key);
         arenaUploadFailed.Remove(key);
         transientMirrorRetries.Remove(key);
@@ -5497,6 +5547,24 @@ public partial class LodTerrainRenderer : IRenderer
 
         PublishLiveMeshStats(publication);
 
+        // Before seam-guess recording: a repair it queues advances the input revision and so
+        // invalidates this entry, letting an empty-to-nonempty seam repair rebuild. The
+        // publication path validated RenderRevision == Revision(key) and the texture mode
+        // before getting here.
+        if (NotePublishedEmpty(publishedEmpty, key, publication.HasOpaque, publication.Water != null,
+                publication.OpaqueWithheld, world.RenderDirty, textureModeRevision)
+            && emptyMeshLoggedCount < MaxEmptyMeshLogs
+            && world.Sections.TryGetValue(key, out LodSection? emptySection)
+            && emptySection.CapturedColumns > 0)
+        {
+            emptyMeshLoggedCount++;
+            capi.Logger.Detail(
+                "[Landscapes] section {0} (L{1} {2},{3}) published an empty mesh with {4} captured columns; "
+                + "treated as settled until its input changes ({5}/{6} logged this world).",
+                key, LodWorld.KeyLevel(key), LodWorld.KeySx(key), LodWorld.KeySz(key),
+                emptySection.CapturedColumns, emptyMeshLoggedCount, MaxEmptyMeshLogs);
+        }
+
         // Tracks the mesh that is actually live, so a repair can only ever be owed by
         // geometry that is on screen - and re-checks its guesses against what landed (or
         // failed) while it was being built, which no arrival could have repaired.
@@ -5508,7 +5576,8 @@ public partial class LodTerrainRenderer : IRenderer
 
         // Fresh uploads and withheld markers both receive an age grace period and share
         // the residency-band eviction sweep so opaqueWithheld stays bounded during travel.
-        if (hasMesh || publication.OpaqueWithheld)
+        // Empty-publication markers ride the same sweep so publishedEmpty stays bounded too.
+        if (hasMesh || publication.OpaqueWithheld || publishedEmpty.ContainsKey(key))
         {
             lastResidencyMs[key] = Environment.TickCount64;
             QueueMeshEvictionCheck(key);
@@ -13644,6 +13713,8 @@ public partial class LodTerrainRenderer : IRenderer
         foreach (MeshRef meshRef in waterMeshes.Values) meshRef.Dispose();
         opaqueSections.Clear();
         opaqueWithheld.Clear();
+        publishedEmpty.Clear();
+        emptyMeshLoggedCount = 0;
         arenaRefused.Clear();
         arenaUploadFailed.Clear();
         waterArenaRefused.Clear();
