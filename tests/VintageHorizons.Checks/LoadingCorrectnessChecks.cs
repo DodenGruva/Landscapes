@@ -1033,9 +1033,13 @@ public static class LoadingCorrectnessChecks
         // Phase 5A travel cleanup wiring: large-jump check before installs/demand, owning-thread
         // decoded-load discard hook, travel-obsolete pre-upload reject, live-repair Restore, and reset.
         int autoThresh = prepare.IndexOf("UpdateAutoThresholds();", StringComparison.Ordinal);
-        int jumpCheck = prepare.IndexOf("CheckLargeJump(playerReady);", StringComparison.Ordinal);
+        int jumpCheck = prepare.IndexOf("CheckLargeJump(playerReady, playerEntity);", StringComparison.Ordinal);
         c.True(autoThresh >= 0 && jumpCheck > autoThresh && installCall > jumpCheck,
             "CheckLargeJump runs after UpdateAutoThresholds and before ReadyLoadInstallPump");
+        string checkJumpBody = Body(renderer, "void CheckLargeJump(bool playerReady, EntityPlayer? playerEntity)");
+        c.True(checkJumpBody.Contains("playerEntity.Pos.X", StringComparison.Ordinal)
+            && checkJumpBody.Contains("playerEntity.Pos.Z", StringComparison.Ordinal),
+            "CheckLargeJump reads uninterpolated Entity.Pos so sub-tick CameraPos interpolation never hides a /tp");
 
         int travelRejectAt = upload.IndexOf("if (travelObsolete)", StringComparison.Ordinal);
         int discardRestoreAt = upload.IndexOf("A discard that passes fresh validation", StringComparison.Ordinal);
@@ -1760,11 +1764,23 @@ public static class LoadingCorrectnessChecks
         c.Eq(0L, state.DemandGeneration, "zero demand generation bumps across wobble and flight");
         c.Eq(0L, state.LargeJumpCount, "zero jumps recorded across wobble and flight");
 
-        // 4. Exact threshold boundary: 2047.9 does not jump; 2048.0 does.
+        // 4. Fast flight (60 blocks/frame < 64) never accumulates into a jump,
+        //    and exact threshold boundary: 2047.9 does not jump; 2048.0 does.
+        double fastX = state.AnchorX;
+        for (int i = 0; i < 100; i++)
+        {
+            fastX += 60.0;
+            c.False(state.ObserveCamera(true, fastX, 512_000, out _),
+                "fast flight below 64 blocks/frame never triggers a teleport burst");
+        }
+        c.Eq(0L, state.DemandGeneration, "fast flight leaves demandGeneration at 0");
+
         double baseX = state.AnchorX;
         c.False(state.ObserveCamera(true, baseX + 2047.9, 512_000, out _),
             "displacement just below 2048 blocks does not trigger");
         c.Eq(0L, state.DemandGeneration, "generation unchanged below threshold");
+        // One normal frame resets any pending burst origin before the exact 2048 test.
+        c.False(state.ObserveCamera(true, state.AnchorX, 512_000, out _), "steady frame resets burst origin");
 
         baseX = state.AnchorX;
         c.True(state.ObserveCamera(true, baseX + 2048.0, 512_000, out double jumpDist),
@@ -1773,7 +1789,18 @@ public static class LoadingCorrectnessChecks
         c.Eq(1L, state.LargeJumpCount, "jump increments LargeJumpCount");
         c.True(Math.Abs(jumpDist - 2048.0) < 1e-6, "reports accurate jump distance");
 
-        // 5. Invalid/unsynced pose between B and return-to-A preserves last valid anchor at B,
+        // 5. Sub-tick interpolated 2,100-block teleport across 4 consecutive frames (525 blocks/frame)
+        //    still triggers cleanly on frame 4 with total displacement 2,100.
+        double interpStartZ = state.AnchorZ;
+        c.False(state.ObserveCamera(true, state.AnchorX, interpStartZ + 525.0, out _), "interp frame 1/4");
+        c.False(state.ObserveCamera(true, state.AnchorX, interpStartZ + 1050.0, out _), "interp frame 2/4");
+        c.False(state.ObserveCamera(true, state.AnchorX, interpStartZ + 1575.0, out _), "interp frame 3/4");
+        c.True(state.ObserveCamera(true, state.AnchorX, interpStartZ + 2100.0, out double interpDist),
+            "4-frame interpolated 2,100-block teleport triggers on frame 4");
+        c.True(Math.Abs(interpDist - 2100.0) < 1e-6, "interpolated jump reports full 2,100-block displacement");
+        c.Eq(2L, state.DemandGeneration, "interpolated jump bumps demandGeneration to 2");
+
+        // 6. Invalid/unsynced pose between B and return-to-A preserves last valid anchor at B,
         //    and immediate A->B->A return triggers without any artificial cooldown.
         double anchorBX = state.AnchorX;
         double anchorBZ = state.AnchorZ;
@@ -1781,9 +1808,9 @@ public static class LoadingCorrectnessChecks
             "transient invalid (0,0,0) pose after jump does not trigger or corrupt anchor");
         c.True(state.HasValidAnchor && state.AnchorX == anchorBX && state.AnchorZ == anchorBZ,
             "last accepted valid coordinates at B stay intact across an invalid frame");
-        c.True(state.ObserveCamera(true, baseX, 512_000, out _),
+        c.True(state.ObserveCamera(true, baseX, interpStartZ, out _),
             "immediate return jump B->A triggers with no cooldown");
-        c.Eq(2L, state.DemandGeneration, "return jump bumps demandGeneration to 2");
+        c.Eq(3L, state.DemandGeneration, "return jump bumps demandGeneration to 3");
 
         // 6. Reset clears anchor and generation.
         state.Reset();

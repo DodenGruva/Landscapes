@@ -10,6 +10,10 @@ internal static class LodTravelDemandPolicy
 {
     internal const double LargeJumpThresholdBlocks = 2048.0;
     internal const double LargeJumpThresholdSq = LargeJumpThresholdBlocks * LargeJumpThresholdBlocks;
+    // Matches LodHitchRecorder / TAA: a single-frame step of >= 64 blocks is a teleport step
+    // (or sub-tick teleport interpolation), never normal walking or flight.
+    internal const double TeleportStepThresholdBlocks = 64.0;
+    internal const double TeleportStepThresholdSq = TeleportStepThresholdBlocks * TeleportStepThresholdBlocks;
     internal const double TransitionMargin = 1.15;
     internal const double TransitionMarginSq = TransitionMargin * TransitionMargin;
 
@@ -55,6 +59,9 @@ internal struct LodTravelDemandState
     public double AnchorZ { get; private set; }
     public long DemandGeneration { get; private set; }
     public long LargeJumpCount { get; private set; }
+    bool hasBurstOrigin;
+    double burstOriginX;
+    double burstOriginZ;
 
     public bool ObserveCamera(bool playerReady, double camX, double camZ, out double jumpDistanceBlocks)
     {
@@ -66,20 +73,44 @@ internal struct LodTravelDemandState
             HasValidAnchor = true;
             AnchorX = camX;
             AnchorZ = camZ;
+            hasBurstOrigin = false;
             return false;
         }
 
-        double dx = camX - AnchorX;
-        double dz = camZ - AnchorZ;
-        double distSq = dx * dx + dz * dz;
+        double prevX = AnchorX;
+        double prevZ = AnchorZ;
+        double dx = camX - prevX;
+        double dz = camZ - prevZ;
+        double stepSq = dx * dx + dz * dz;
         AnchorX = camX;
         AnchorZ = camZ;
 
-        if (distSq >= LodTravelDemandPolicy.LargeJumpThresholdSq)
+        // Normal walking/flight moves far less than 64 blocks per frame: clear any burst origin
+        // so sustained travel never accumulates into a false teleport.
+        if (stepSq < LodTravelDemandPolicy.TeleportStepThresholdSq)
+        {
+            hasBurstOrigin = false;
+            return false;
+        }
+
+        // Consecutive teleport-scale steps (>= 64 blocks/frame) accumulate from the pre-jump
+        // origin so sub-tick camera interpolation across 2-4 frames still detects >= 2048-block jumps.
+        if (!hasBurstOrigin)
+        {
+            hasBurstOrigin = true;
+            burstOriginX = prevX;
+            burstOriginZ = prevZ;
+        }
+
+        double bdx = camX - burstOriginX;
+        double bdz = camZ - burstOriginZ;
+        double burstDistSq = bdx * bdx + bdz * bdz;
+        if (burstDistSq >= LodTravelDemandPolicy.LargeJumpThresholdSq)
         {
             DemandGeneration++;
             LargeJumpCount++;
-            jumpDistanceBlocks = Math.Sqrt(distSq);
+            jumpDistanceBlocks = Math.Sqrt(burstDistSq);
+            hasBurstOrigin = false;
             return true;
         }
 
@@ -93,5 +124,8 @@ internal struct LodTravelDemandState
         AnchorZ = 0;
         DemandGeneration = 0;
         LargeJumpCount = 0;
+        hasBurstOrigin = false;
+        burstOriginX = 0;
+        burstOriginZ = 0;
     }
 }

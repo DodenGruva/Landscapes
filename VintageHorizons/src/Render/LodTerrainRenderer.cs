@@ -4279,9 +4279,14 @@ public partial class LodTerrainRenderer : IRenderer
         && resultDemandGeneration != currentDemandGeneration
         && !shouldKeep(key);
 
-    void CheckLargeJump(bool playerReady)
+    void CheckLargeJump(bool playerReady, EntityPlayer? playerEntity)
     {
-        if (!travelDemand.ObserveCamera(playerReady, camPos.X, camPos.Z, out double jumpDistanceBlocks))
+        // Use Entity.Pos rather than Entity.CameraPos: Vintage Story's PlayerCamera interpolates
+        // CameraPos across 3-4 rendered frames inside a 60 Hz physics tick after /tp, whereas
+        // Entity.Pos updates immediately to the true teleport destination.
+        double jumpX = playerEntity != null ? playerEntity.Pos.X : camPos.X;
+        double jumpZ = playerEntity != null ? playerEntity.Pos.Z : camPos.Z;
+        if (!travelDemand.ObserveCamera(playerReady, jumpX, jumpZ, out double jumpDistanceBlocks))
             return;
 
         world.CurrentDemandGeneration = travelDemand.DemandGeneration;
@@ -4297,7 +4302,7 @@ public partial class LodTerrainRenderer : IRenderer
         capi.Logger.Detail(
             "[Landscapes] large jump ({0:0} blocks to {1:0},{2:0}, gen {3}): "
             + "cancelled {4} mesh jobs, {5} loads in flight, {6} storage reads queued",
-            jumpDistanceBlocks, camPos.X, camPos.Z, travelDemand.DemandGeneration,
+            jumpDistanceBlocks, jumpX, jumpZ, travelDemand.DemandGeneration,
             cancelled, world.LoadsInFlight.Count, pendingStorageReads);
     }
 
@@ -8545,7 +8550,7 @@ public partial class LodTerrainRenderer : IRenderer
         UpdateAutoThresholds();
         // Detect large horizontal displacements before ready-load installs and radial demand so
         // pre-jump decoded loads and out-of-range meshes clean up on the jump frame itself.
-        CheckLargeJump(playerReady);
+        CheckLargeJump(playerReady, playerEntity);
         if (playerReady && LoadingTelemetry.NeedsFreeze) FreezeLoadingFootprint(loadingNow);
         // Apply .dlgpu toggles and detect any shadow fault BEFORE preparing the 3D shadow
         // map so a detached or swapped mirror never keeps a stale depth image.
