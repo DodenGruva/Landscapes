@@ -123,6 +123,13 @@ internal struct LodDrainBudget
         right > long.MaxValue - left ? long.MaxValue : left + right;
 }
 
+/// <summary>Per-frame ready-load install allowance selected from live worker/upload state.</summary>
+internal readonly record struct LodInstallFrameAllowance(
+    double MaxMilliseconds,
+    int MaxItems,
+    double OverrunThresholdMilliseconds,
+    bool Borrowed);
+
 /// <summary>
 /// Coordinates one per-frame loading time ceiling across ready-load installation, mesh
 /// scheduling, and GPU upload. Cold-block installs that overrun pay skip-frame debt on the
@@ -135,11 +142,39 @@ internal struct LodFrameLoadingBudget
     public const long DefaultInstallMaxBytes = 4L * 1024 * 1024;
     public const int DefaultInstallMaxItems = 8;
     public const double DefaultInstallOverrunThresholdMilliseconds = 2.0;
+    public const double StarvingInstallMaxMilliseconds = 2.0;
+    public const int StarvingInstallMaxItems = 16;
+    public const double StarvingInstallOverrunThresholdMilliseconds = DefaultFrameLoadMaxMilliseconds;
     public const int DefaultMaxInstallSkipFrames = 4;
 
     int installSkipFrames;
 
     public readonly int PendingInstallSkipFrames => installSkipFrames;
+
+    /// <summary>
+    /// Select this frame's install cap within the unchanged 3 ms shared loading ceiling.
+    /// When mesh workers have idle capacity and no finished meshes wait for upload, allow
+    /// installs to borrow up to 2 ms / 16 items while capping the overrun debt threshold at
+    /// the 3 ms ceiling so any pass that eclipses scheduling or uploads still pays skip debt.
+    /// </summary>
+    public static LodInstallFrameAllowance InstallBudgetForFrame(
+        int activeOrQueuedMeshes, int meshWorkerCount, int pendingMeshResults)
+    {
+        if (activeOrQueuedMeshes < Math.Max(1, meshWorkerCount) && pendingMeshResults == 0)
+        {
+            return new LodInstallFrameAllowance(
+                StarvingInstallMaxMilliseconds,
+                StarvingInstallMaxItems,
+                StarvingInstallOverrunThresholdMilliseconds,
+                Borrowed: true);
+        }
+
+        return new LodInstallFrameAllowance(
+            DefaultInstallMaxMilliseconds,
+            DefaultInstallMaxItems,
+            DefaultInstallOverrunThresholdMilliseconds,
+            Borrowed: false);
+    }
 
     /// <summary>
     /// Whether the frame's ready-load install pump may run this frame. Returns false while
@@ -160,14 +195,18 @@ internal struct LodFrameLoadingBudget
 
     /// <summary>
     /// Charges overrun debt to the install stage when a single frame's install pass exceeds
-    /// twice its nominal 1 ms cap, bounding the pause so installs resume quickly while giving
-    /// downstream mesh scheduling and GPU uploads uncontested frames in between.
+    /// the active overrun threshold (2 ms normally, or the 3 ms shared frame ceiling when
+    /// borrowing on starving frames), bounding the pause while giving downstream mesh
+    /// scheduling and GPU uploads uncontested frames in between.
     /// </summary>
-    public void RecordInstallElapsedMs(double elapsedMs)
+    public void RecordInstallElapsedMs(
+        double elapsedMs,
+        double overrunThresholdMs = DefaultInstallOverrunThresholdMilliseconds)
     {
-        if (elapsedMs < DefaultInstallOverrunThresholdMilliseconds) return;
+        double threshold = Math.Max(0.1, overrunThresholdMs);
+        if (elapsedMs < threshold) return;
         int debt = Math.Clamp(
-            (int)(elapsedMs / DefaultInstallOverrunThresholdMilliseconds),
+            (int)(elapsedMs / threshold),
             1, DefaultMaxInstallSkipFrames);
         if (debt > installSkipFrames) installSkipFrames = debt;
     }

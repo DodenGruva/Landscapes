@@ -756,6 +756,7 @@ public static class LoadingDifferentialChecks
             "LodMesher.AddQuad", "LodMesher.TextureSlotFor", "LodMesher.AddVert",
             "LodPackedClusterBuilder.Bounds.Include", "LodPackedClusterBuilder.Append",
             "LodPackedQuadFormat.Append", "LodPackedQuadFormat.Encode",
+            "LodStore.DeserializeV5Core",
         };
 
         const BindingFlags all = BindingFlags.Public | BindingFlags.NonPublic

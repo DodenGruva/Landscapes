@@ -4557,11 +4557,13 @@ public partial class VintageHorizonsModSystem : ModSystem
             Mod.Logger.Detail(
                 "  join-split: schedule backlog stops pending-job {0} retained-bytes {1} | "
                 + "totals: install cold {2} items/{3:0.0} ms, warm {4} items/{5:0.0} ms, "
-                + "overrun skip frames {6}, travel discards {7} | join timeline {8}",
+                + "borrowed frames {6}, overrun skip frames {7}, travel discards {8} | "
+                + "look-ahead {9} | join timeline {10}",
                 renderer.ScheduleStopsPendingJobs, renderer.ScheduleStopsRetainedBytes,
                 installTotals.ColdItems, installTotals.ColdTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency,
                 installTotals.WarmItems, installTotals.WarmTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency,
-                renderer.FrameInstallOverrunSkippedFrames, installTotals.TravelDiscards,
+                renderer.FrameInstallBorrowedFrames, renderer.FrameInstallOverrunSkippedFrames,
+                installTotals.TravelDiscards, renderer.DescribeWaveLookAhead(),
                 joinTimeline.Active ? joinTimeline.SampleCount + " samples so far" : "idle");
 
             // Its own line too: where background section reads spend their time, SQL row reads
@@ -4569,10 +4571,11 @@ public partial class VintageHorizonsModSystem : ModSystem
             if (pipeline.StorageThread is { } storageForSplit)
             {
                 (long sqlReads, _, long decodes, _) = storageForSplit.ReadDecodeSplit;
+                (long v4Rows, long v5Rows) = storageForSplit.DecodeFormatCounts;
                 Mod.Logger.Detail(
-                    "  storage-split: sql {0} reads/{1:0.0} ms | decode {2} rows/{3:0.0} ms on {4} workers, "
-                    + "in flight {5} | corrupt rows deleted {6}",
-                    sqlReads, storageForSplit.SqlReadMs, decodes, storageForSplit.DecodeMs,
+                    "  storage-split: sql {0} reads/{1:0.0} ms | decode {2} rows (v4 {3}, v5 {4})/{5:0.0} ms on {6} workers, "
+                    + "in flight {7} | corrupt rows deleted {8}",
+                    sqlReads, storageForSplit.SqlReadMs, decodes, v4Rows, v5Rows, storageForSplit.DecodeMs,
                     LodStorageThread.DecodeWorkerCount, storageForSplit.DecodesInFlight,
                     Interlocked.Read(ref storageForSplit.CorruptRowsDeleted));
             }

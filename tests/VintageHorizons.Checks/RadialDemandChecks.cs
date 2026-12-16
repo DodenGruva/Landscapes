@@ -372,29 +372,58 @@ public static class RadialDemandChecks
 
         // First fully-pending observation at t=1050 starts the stall timer; at t=1199 (149ms) still no look-ahead.
         planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
-            ready.Contains, pending.Contains, _ => false, k => pending.Add(k), nowMs: 1050);
+            ready.Contains, pending.Contains, _ => false, k => pending.Add(k), nowMs: 1050,
+            collectStallDiagnostics: true);
         planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
-            ready.Contains, pending.Contains, _ => false, k => pending.Add(k), nowMs: 1199);
+            ready.Contains, pending.Contains, _ => false, k => pending.Add(k), nowMs: 1199,
+            collectStallDiagnostics: true);
         c.SeqEq(new[] { w0 }, pending.ToArray(), "no look-ahead at 149 ms continuous stall");
 
         // At t=1200 (150ms): other lane at W+1 starts; same lane stays blocked behind w0; W+2 never starts.
         planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
-            ready.Contains, pending.Contains, _ => false, k => pending.Add(k), nowMs: 1200);
+            ready.Contains, pending.Contains, _ => false, k => pending.Add(k), nowMs: 1200,
+            collectStallDiagnostics: true);
         c.True(pending.Contains(w1OtherLane), "at 150 ms stall, another lane at W+1 starts via look-ahead");
         c.False(pending.Contains(w1SameLane), "same lane behind stalled W item stays blocked");
         c.False(pending.Contains(w2OtherLane), "look-ahead never jumps to W+2");
+        c.True(planner.LookAheadWaitFrames >= 2, "stall delay frames are counted before look-ahead opens");
+        c.Eq(1L, planner.LookAheadAdmitted, "look-ahead admission counter records W+1 admission");
+
+        // Next pump at t=1250: w1OtherLane is now pending, only w1SameLane remains at W+1 behind stalled w0.
+        planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
+            ready.Contains, pending.Contains, _ => false, k => pending.Add(k), nowMs: 1250,
+            collectStallDiagnostics: true);
+        c.Eq(1L, planner.LookAheadSameLaneBlocked,
+            "same-lane blocked counter increments when only a same-lane W+1 candidate remains");
+
+        // With diagnostics off, stalled frames skip the extra lane scan and leave counters unchanged.
+        planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
+            ready.Contains, pending.Contains, _ => false, k => pending.Add(k), nowMs: 1300,
+            collectStallDiagnostics: false);
+        c.Eq(1L, planner.LookAheadSameLaneBlocked,
+            "same-lane blocked counter stays idle when stall diagnostics are disabled");
 
         // Reserve 2 slots for W retries: with outstandingLimit=3 and 1 pending at W, look-ahead budget is 0.
         var tightPending = new HashSet<long>();
         var tightPlanner = new LodRadialDemandPlanner(sectorCount: 8, outstandingLimit: 3, requestsPerFrame: 8);
         tightPlanner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
-            _ => false, tightPending.Contains, _ => false, k => tightPending.Add(k), nowMs: 0);
+            _ => false, tightPending.Contains, _ => false, k => tightPending.Add(k), nowMs: 0,
+            collectStallDiagnostics: true);
         tightPlanner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
-            _ => false, tightPending.Contains, _ => false, k => tightPending.Add(k), nowMs: 10);
+            _ => false, tightPending.Contains, _ => false, k => tightPending.Add(k), nowMs: 10,
+            collectStallDiagnostics: true);
         tightPlanner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
-            _ => false, tightPending.Contains, _ => false, k => tightPending.Add(k), nowMs: 500);
+            _ => false, tightPending.Contains, _ => false, k => tightPending.Add(k), nowMs: 500,
+            collectStallDiagnostics: true);
         c.SeqEq(new[] { w0 }, tightPending.ToArray(),
             "look-ahead keeps two slots reserved for W retries");
+        c.Eq(1L, tightPlanner.LookAheadBudgetBlocked,
+            "budget-blocked counter records reserved-slot look-ahead block");
+        tightPlanner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
+            _ => false, tightPending.Contains, _ => false, k => tightPending.Add(k), nowMs: 550,
+            outstandingLimitOverride: 1, collectStallDiagnostics: true);
+        c.Eq(1L, tightPlanner.LookAheadBudgetBlocked,
+            "ordinary capacity exhaustion does not inflate the look-ahead reserved-slot counter");
     }
 
     static void SharedIdleCapacityTransferRespectsLiveBounds(Check c)

@@ -66,6 +66,12 @@ internal sealed class LodRadialDemandPlanner
     internal int RequestsStarted { get; private set; }
     internal int RebuildCount { get; private set; }
     internal int CurrentWave { get; private set; } = -1;
+    // Read-only stall diagnostics for wave-barrier look-ahead (zero scheduling effect).
+    internal long LookAheadWaitFrames { get; private set; }
+    internal long LookAheadBudgetBlocked { get; private set; }
+    internal long LookAheadSameLaneBlocked { get; private set; }
+    internal long LookAheadNoNextWave { get; private set; }
+    internal long LookAheadAdmitted { get; private set; }
 
     /// <summary>
     /// Rebuilds the lane index if inputs changed and retires completed/terminal admissions
@@ -116,7 +122,8 @@ internal sealed class LodRadialDemandPlanner
         Func<long, bool> request,
         long nowMs = 0,
         int? outstandingLimitOverride = null,
-        int? requestsPerFrameOverride = null)
+        int? requestsPerFrameOverride = null,
+        bool collectStallDiagnostics = false)
     {
         PrepareAdmissions(availableData, currentSourceRevision, currentDetailRevision,
             cameraX, cameraZ, requestedInnerRadius, requestedOuterRadius,
@@ -176,30 +183,59 @@ internal sealed class LodRadialDemandPlanner
                 {
                     stalledWave = minimumWave;
                     stalledSinceMs = nowMs;
+                    if (collectStallDiagnostics) LookAheadWaitFrames++;
                 }
-                else if (nowMs - stalledSinceMs >= DefaultWaveLookAheadDelayMs)
+                else if (nowMs - stalledSinceMs < DefaultWaveLookAheadDelayMs)
+                {
+                    if (collectStallDiagnostics) LookAheadWaitFrames++;
+                }
+                else
                 {
                     int lookAheadBudget = Math.Min(requestBudget,
                         Math.Max(0, effectiveOutstanding - admitted.Count - LookAheadReservedSlots));
                     int lookAheadWave = minimumWave + 1;
-                    while (lookAheadBudget > 0)
+                    if (lookAheadBudget <= 0)
                     {
-                        bool startedAny = false;
-                        for (int offset = 0; offset < sectorCount && lookAheadBudget > 0; offset++)
+                        if (collectStallDiagnostics) LookAheadBudgetBlocked++;
+                    }
+                    else
+                    {
+                        int admittedNow = 0;
+                        while (lookAheadBudget > 0)
                         {
-                            int sector = (nextSector + offset) % sectorCount;
-                            if (!TryFindRequestable(sector, lookAheadWave,
-                                ready, pending, terminal, out long key, out int keyWave)) continue;
-                            if (!request(key)) continue;
+                            bool startedAny = false;
+                            for (int offset = 0; offset < sectorCount && lookAheadBudget > 0; offset++)
+                            {
+                                int sector = (nextSector + offset) % sectorCount;
+                                if (!TryFindRequestable(sector, lookAheadWave,
+                                    ready, pending, terminal, out long key, out int keyWave)) continue;
+                                if (!request(key)) continue;
 
-                            admitted[key] = keyWave;
-                            RequestsStarted++;
-                            lookAheadBudget--;
-                            startedAny = true;
+                                admitted[key] = keyWave;
+                                RequestsStarted++;
+                                admittedNow++;
+                                lookAheadBudget--;
+                                startedAny = true;
+                            }
+
+                            nextSector = (nextSector + 1) % sectorCount;
+                            if (!startedAny) break;
                         }
-
-                        nextSector = (nextSector + 1) % sectorCount;
-                        if (!startedAny) break;
+                        if (collectStallDiagnostics)
+                        {
+                            if (admittedNow > 0)
+                            {
+                                LookAheadAdmitted += admittedNow;
+                            }
+                            else if (HasBlockedCandidateAtWave(lookAheadWave, ready, pending, terminal))
+                            {
+                                LookAheadSameLaneBlocked++;
+                            }
+                            else
+                            {
+                                LookAheadNoNextWave++;
+                            }
+                        }
                     }
                 }
             }
@@ -339,6 +375,22 @@ internal sealed class LodRadialDemandPlanner
         key = fallbackKey;
         keyWave = laneWave;
         return true;
+    }
+
+    bool HasBlockedCandidateAtWave(int wave,
+        Predicate<long> ready, Predicate<long> pending, Predicate<long> terminal)
+    {
+        foreach (List<Candidate> lane in lanes)
+        {
+            foreach (Candidate candidate in lane)
+            {
+                if (candidate.Wave > wave) break;
+                if (candidate.Wave != wave) continue;
+                if (!ready(candidate.Key) && !terminal(candidate.Key) && !pending(candidate.Key))
+                    return true;
+            }
+        }
+        return false;
     }
 
     bool IsAdjacentToAdmittedInWave(long key, int wave)

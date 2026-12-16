@@ -1481,6 +1481,49 @@ public static class LoadingCorrectnessChecks
         c.Eq(1, budget.PendingInstallSkipFrames, "2.2 ms overrun charges 1 skip frame");
         budget.Reset();
         c.Eq(0, budget.PendingInstallSkipFrames, "world reset clears pending skip debt");
+
+        // Dynamic install borrowing: starving workers with empty upload queue borrow up to 2 ms / 16 items
+        // inside the unchanged 3 ms ceiling, while saturated workers or pending uploads stay at 1 ms / 8 items.
+        LodInstallFrameAllowance starving = LodFrameLoadingBudget.InstallBudgetForFrame(
+            activeOrQueuedMeshes: 2, meshWorkerCount: 8, pendingMeshResults: 0);
+        c.True(starving.Borrowed, "starving workers with no pending uploads enter borrowed install mode");
+        c.Eq(LodFrameLoadingBudget.StarvingInstallMaxMilliseconds, starving.MaxMilliseconds,
+            "borrowed install cap is 2.0 ms");
+        c.Eq(LodFrameLoadingBudget.StarvingInstallMaxItems, starving.MaxItems,
+            "borrowed install item cap is 16");
+        c.Eq(LodFrameLoadingBudget.DefaultFrameLoadMaxMilliseconds, starving.OverrunThresholdMilliseconds,
+            "borrowed overrun threshold never exceeds the 3.0 ms shared frame ceiling");
+
+        LodInstallFrameAllowance saturated = LodFrameLoadingBudget.InstallBudgetForFrame(
+            activeOrQueuedMeshes: 8, meshWorkerCount: 8, pendingMeshResults: 0);
+        c.False(saturated.Borrowed, "saturated workers stay at the default 1 ms install cap");
+        c.Eq(LodFrameLoadingBudget.DefaultInstallMaxMilliseconds, saturated.MaxMilliseconds,
+            "saturated install cap stays 1.0 ms");
+        c.Eq(LodFrameLoadingBudget.DefaultInstallMaxItems, saturated.MaxItems,
+            "saturated install item cap stays 8");
+
+        LodInstallFrameAllowance uploadWaiting = LodFrameLoadingBudget.InstallBudgetForFrame(
+            activeOrQueuedMeshes: 0, meshWorkerCount: 8, pendingMeshResults: 1);
+        c.False(uploadWaiting.Borrowed, "pending GPU uploads keep installs at the default 1 ms cap");
+        c.Eq(LodFrameLoadingBudget.DefaultInstallMaxMilliseconds, uploadWaiting.MaxMilliseconds,
+            "upload-waiting install cap stays 1.0 ms");
+
+        // A 2.4 ms borrowed pass incurs zero skip debt and still leaves 0.6 ms inside the 3 ms
+        // ceiling for pre-schedule side preloads + mesh scheduling.
+        budget.RecordInstallElapsedMs(2.4, starving.OverrunThresholdMilliseconds);
+        c.Eq(0, budget.PendingInstallSkipFrames, "2.4 ms borrowed install stays below the 3.0 ms debt threshold");
+        c.True(LodFrameLoadingBudget.RemainingStageBudgetMs(2.4, 1.0) > 0.5,
+            "starving borrowed frame leaves positive scheduling budget inside the 3 ms ceiling");
+
+        // An install breaching the 3.0 ms ceiling (3.05 ms) immediately charges debt even in borrowed mode,
+        // so any upload arriving during the install gets an uncontested frame next turn.
+        budget.RecordInstallElapsedMs(3.05, starving.OverrunThresholdMilliseconds);
+        c.Eq(1, budget.PendingInstallSkipFrames,
+            "3.05 ms borrowed install breaching the 3 ms frame ceiling charges 1 skip frame");
+        c.False(budget.TryConsumeInstallTurn(hasDownstreamWork: true),
+            "next frame yields install when an upload arrived during the 3.05 ms overrun");
+        c.True(budget.TryConsumeInstallTurn(hasDownstreamWork: true),
+            "install resumes after the single skip frame clears");
     }
 
     static void SharedUploadDeadlineBlocksFreshUploadAfterDiscardOverrun(Check c)

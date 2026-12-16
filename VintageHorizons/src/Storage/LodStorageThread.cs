@@ -212,7 +212,7 @@ public class LodStorageThread : IDisposable
     long reservedDecodeBytes;
     // At most one raw row waits for enough result space. Its request stays at the head of the FIFO.
     LodDecodeJob? deferredDecode;
-    long sqlReadTicks, sqlReadCount, decodeTicks, decodeCount;
+    long sqlReadTicks, sqlReadCount, decodeTicks, decodeCount, decodeV4Count, decodeV5Count;
     public long CorruptRowsDeleted;
 
     /// <summary>
@@ -249,6 +249,8 @@ public class LodStorageThread : IDisposable
     internal (long SqlReads, long SqlTicks, long Decodes, long DecodeTicks) ReadDecodeSplit =>
         (Interlocked.Read(ref sqlReadCount), Interlocked.Read(ref sqlReadTicks),
          Interlocked.Read(ref decodeCount), Interlocked.Read(ref decodeTicks));
+    internal (long V4, long V5) DecodeFormatCounts =>
+        (Interlocked.Read(ref decodeV4Count), Interlocked.Read(ref decodeV5Count));
     public double SqlReadMs => Interlocked.Read(ref sqlReadTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
     public double DecodeMs => Interlocked.Read(ref decodeTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
     public int PendingLoadResults => loadResults.Count;
@@ -767,6 +769,11 @@ public class LodStorageThread : IDisposable
             long decode = Math.Max(0, System.Diagnostics.Stopwatch.GetTimestamp() - started);
             Interlocked.Add(ref decodeTicks, decode);
             Interlocked.Increment(ref decodeCount);
+            if (job.Blob.Length > 0)
+            {
+                if (job.Blob[0] == LodStore.LegacyBlobFormatVersion) Interlocked.Increment(ref decodeV4Count);
+                else if (job.Blob[0] == LodStore.CurrentBlobFormatVersion) Interlocked.Increment(ref decodeV5Count);
+            }
             Interlocked.Add(ref readDecodeTicks, job.SqlTicks + decode);
             Interlocked.Increment(ref readDecodeCount);
             // Publish the actual bytes and answer before releasing the reservation and slot.

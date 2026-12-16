@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Vintagestory.API.MathTools;
 
 namespace VintageHorizons;
@@ -147,6 +148,7 @@ public class LodSection
     public const int SnowStateObservedByteCount = SnowStateObservedWordCount * sizeof(ulong);
 
     /// <summary>Run packing: paletteId(16) | yTop(14) | yBottom(14). Run spans [yBottom, yTop).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ulong PackRun(int paletteId, int yTop, int yBottom) =>
         ((ulong)(uint)paletteId << 28) | ((ulong)(uint)(yTop & 0x3FFF) << 14) | (uint)(yBottom & 0x3FFF);
 

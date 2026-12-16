@@ -219,7 +219,7 @@ public partial class LodTerrainRenderer : IRenderer
     /// </summary>
     internal long ScheduleStopsPendingJobs, ScheduleStopsRetainedBytes;
     /// <summary>Monotonic totals of the same split and of install overrun skip frames, never reset; the join timeline diffs them.</summary>
-    internal long TotalScheduleStopsPendingJobs, TotalScheduleStopsRetainedBytes, FrameInstallOverrunSkippedFrames;
+    internal long TotalScheduleStopsPendingJobs, TotalScheduleStopsRetainedBytes, FrameInstallOverrunSkippedFrames, FrameInstallBorrowedFrames;
     /// <summary>Join clocks and 32-block-cell coverage; the sampler runs about 4 times a second.</summary>
     /// <remarks>Full 32,768-block range only for benchmark joins (VINTAGEHORIZONS_FULL_JOIN_TELEMETRY=1).</remarks>
     internal readonly LodLoadingTelemetry LoadingTelemetry =
@@ -4163,6 +4163,7 @@ public partial class LodTerrainRenderer : IRenderer
         int outwardLoans = Math.Max(0, radialDemand.PendingCount - OutwardDemandOutstanding);
         int foundationLimit = Math.Max(0, FoundationDemandOutstanding - outwardLoans);
         int foundationBefore = foundationDemand.RequestsStarted;
+        bool collectStallDiagnostics = LoadingTelemetry.Started && !LoadingTelemetry.Finished;
         foundationDemand.Pump(
             world.AvailableDataSet,
             world.AvailableDataRevision,
@@ -4177,7 +4178,8 @@ public partial class LodTerrainRenderer : IRenderer
             startRadialDemand,
             nowMs: nowMs,
             outstandingLimitOverride: foundationLimit,
-            requestsPerFrameOverride: FoundationDemandRequestsPerFrame);
+            requestsPerFrameOverride: FoundationDemandRequestsPerFrame,
+            collectStallDiagnostics: collectStallDiagnostics);
         int foundationStarted = foundationDemand.RequestsStarted - foundationBefore;
         (_, int outwardLimit, int outwardStarts) = ComputeSharedDemandBudgets(
             foundationDemand.PendingCount, radialDemand.PendingCount, foundationStarted);
@@ -4195,11 +4197,20 @@ public partial class LodTerrainRenderer : IRenderer
             startRadialDemand,
             nowMs: nowMs,
             outstandingLimitOverride: outwardLimit,
-            requestsPerFrameOverride: outwardStarts);
+            requestsPerFrameOverride: outwardStarts,
+            collectStallDiagnostics: collectStallDiagnostics);
     }
 
     public string DescribeRadialDemand() => $"inner {foundationDemand.Describe()}; "
         + $"outward {radialDemand.Describe()}";
+
+    public string DescribeWaveLookAhead() =>
+        $"inner(wait {foundationDemand.LookAheadWaitFrames}, same-lane {foundationDemand.LookAheadSameLaneBlocked}, "
+        + $"budget {foundationDemand.LookAheadBudgetBlocked}, no-next {foundationDemand.LookAheadNoNextWave}, "
+        + $"admitted {foundationDemand.LookAheadAdmitted}) / "
+        + $"outward(wait {radialDemand.LookAheadWaitFrames}, same-lane {radialDemand.LookAheadSameLaneBlocked}, "
+        + $"budget {radialDemand.LookAheadBudgetBlocked}, no-next {radialDemand.LookAheadNoNextWave}, "
+        + $"admitted {radialDemand.LookAheadAdmitted})";
 
     public string DescribeTintReadiness() => seasonalRefreshActive
         ? $"{tints.ReadySlotCount}/{tints.SlotCount} slots ready (sampling)"
@@ -8745,6 +8756,8 @@ public partial class LodTerrainRenderer : IRenderer
         // or planning demand, under a shared 3 ms ceiling across install, schedule, and upload.
         double frameLoadSpentMs = 0.0;
         double frameInstallMs = 0.0;
+        LodInstallFrameAllowance installAllowance = LodFrameLoadingBudget.InstallBudgetForFrame(
+            worker.ActiveOrQueuedMeshes, worker.MeshThreads, worker.PendingMeshResults);
         if (ReadyLoadInstallPump != null && (!capi.IsGamePaused || ContinueLoadingWhilePaused))
         {
             if (frameLoadBudget.TryConsumeInstallTurn(hasDownstreamWork:
@@ -8753,17 +8766,20 @@ public partial class LodTerrainRenderer : IRenderer
                 long installStart = Stopwatch.GetTimestamp();
                 LodHitchMarks.Scope installPart = LodHitchMarks.EnterPart(
                     HitchPrepareBetween, HitchPrepareInstall, timeGpu: false);
+                int installed = 0;
                 try
                 {
-                    ReadyLoadInstallPump(
+                    installed = ReadyLoadInstallPump(
                         LodFrameLoadingBudget.DefaultInstallMaxBytes,
-                        LodFrameLoadingBudget.DefaultInstallMaxMilliseconds,
-                        LodFrameLoadingBudget.DefaultInstallMaxItems);
+                        installAllowance.MaxMilliseconds,
+                        installAllowance.MaxItems);
                 }
                 finally { installPart.Leave(); }
+                if (installAllowance.Borrowed && installed > 0) FrameInstallBorrowedFrames++;
                 frameInstallMs = (Stopwatch.GetTimestamp() - installStart) * 1000.0 / Stopwatch.Frequency;
                 frameLoadSpentMs += frameInstallMs;
-                frameLoadBudget.RecordInstallElapsedMs(frameInstallMs);
+                frameLoadBudget.RecordInstallElapsedMs(
+                    frameInstallMs, installAllowance.OverrunThresholdMilliseconds);
             }
             else
             {
@@ -8811,8 +8827,9 @@ public partial class LodTerrainRenderer : IRenderer
         finally { prunePart.Leave(); }
         PruneCost.Add(phaseStart);
 
-        // Decoupled bounded local cardinal side RAM pre-load: runs before ScheduleMeshJobs so
-        // disk reads keep moving even when the mesh worker backlog is full.
+        // Decoupled bounded local cardinal side RAM pre-load: runs before ScheduleMeshJobs on
+        // every frame with remaining 3 ms budget so seeds remain in RenderDirty and neighbors
+        // enter LoadsInFlight before seam-hold checks (each pass is capped queue enqueues).
         if (frameLoadSpentMs < LodFrameLoadingBudget.DefaultFrameLoadMaxMilliseconds
             && sidePreloadSeeds.Count > 0
             && (!capi.IsGamePaused || ContinueLoadingWhilePaused))

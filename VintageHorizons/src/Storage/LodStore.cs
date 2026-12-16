@@ -1,5 +1,7 @@
 using System.IO.Compression;
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Data.Sqlite;
 using Vintagestory.API.Common;
@@ -1997,6 +1999,7 @@ public class LodStore : SQLiteDBConnection
 
     static uint ZigZagEncode(int value) => (uint)((value << 1) ^ (value >> 31));
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     static int ZigZagDecode(uint value) => (int)(value >> 1) ^ -(int)(value & 1u);
 
     static int VarintByteLength(uint value)
@@ -2020,6 +2023,7 @@ public class LodStore : SQLiteDBConnection
         dst[pos++] = (byte)value;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     static bool TryReadCanonicalVarint(ReadOnlySpan<byte> src, ref int pos, int maxBytes, out uint value)
     {
         value = 0;
@@ -2039,6 +2043,7 @@ public class LodStore : SQLiteDBConnection
         return false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     static bool TryReadCanonicalZigZag3(ReadOnlySpan<byte> src, ref int pos, out int value)
     {
         if (!TryReadCanonicalVarint(src, ref pos, maxBytes: 3, out uint raw))
@@ -2080,6 +2085,7 @@ public class LodStore : SQLiteDBConnection
         };
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static LodSection? DeserializeV5Core(byte[] blob, IWorldAccessor? world, LodStore? store)
     {
         if (blob.Length < V5HeaderBytes || blob[0] != CurrentBlobFormatVersion) return null;
@@ -2387,18 +2393,31 @@ public class LodStore : SQLiteDBConnection
 
             int total = LodSection.GridSize * LodSection.GridSize;
             var counts = new ushort[total];
+            bounded.ReadExactly(MemoryMarshal.AsBytes(counts.AsSpan()));
+            if (!BitConverter.IsLittleEndian)
+            {
+                for (int col = 0; col < total; col++)
+                    counts[col] = BinaryPrimitives.ReverseEndianness(counts[col]);
+            }
             int runTotal = 0;
             for (int col = 0; col < total; col++)
             {
-                counts[col] = r.ReadUInt16();
                 if (counts[col] > MaxRunsPerColumn) return null;
                 runTotal += counts[col];
             }
 
             // Checked before the array exists, against what the stream may still deliver.
             if ((long)runTotal * sizeof(ulong) > MaxUnpackedSectionBytes - bounded.Consumed) return null;
-            section.Runs = new ulong[runTotal];
-            for (int i = 0; i < runTotal; i++) section.Runs[i] = r.ReadUInt64();
+            section.Runs = runTotal == 0 ? Array.Empty<ulong>() : new ulong[runTotal];
+            if (runTotal > 0)
+            {
+                bounded.ReadExactly(MemoryMarshal.AsBytes(section.Runs.AsSpan()));
+                if (!BitConverter.IsLittleEndian)
+                {
+                    for (int i = 0; i < runTotal; i++)
+                        section.Runs[i] = BinaryPrimitives.ReverseEndianness(section.Runs[i]);
+                }
+            }
 
             int offset = 0;
             for (int col = 0; col < total; col++)
@@ -2409,6 +2428,7 @@ public class LodStore : SQLiteDBConnection
             section.ColumnStart[total] = offset;
 
             var capturedBits = r.ReadBytes(total / 8);
+            if (capturedBits.Length != total / 8) return null;
             for (int i = 0; i < total; i++)
             {
                 if ((capturedBits[i >> 3] & (1 << (i & 7))) != 0)

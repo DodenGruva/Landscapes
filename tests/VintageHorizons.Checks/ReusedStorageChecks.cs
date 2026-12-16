@@ -16,6 +16,7 @@ public static class ReusedStorageChecks
         try
         {
             ParallelDecodeMatchesInlineLoad(c, Path.Combine(dir, "parity.db"));
+            LegacyV4BulkDecodeParityAndBounds(c, Path.Combine(dir, "v4-bulk.db"));
             CorruptRowsAreDeletedOnlyInTheirSession(c, Path.Combine(dir, "corrupt.db"));
             DisposeWhileDecoding(c, Path.Combine(dir, "dispose.db"));
             ShutdownFlushesWhileDecodeIsHeld(c, Path.Combine(dir, "flush.db"));
@@ -298,5 +299,95 @@ public static class ReusedStorageChecks
         c.True(results.All(r => r.Section?.Runs.Length == snapshot.Runs.Length), "decode reservation: all large rows decode successfully");
         c.True(worker.PeakLoadResultBytes <= LodStorageThread.MaxPendingLoadResultBytes,
             "decode reservation: the stalled consumer never accumulates more than 16 MiB of large results");
+    }
+
+    static void LegacyV4BulkDecodeParityAndBounds(Check c, string path)
+    {
+        using LodStore store = OpenStore(path);
+
+        // Rich multi-run section with snow masks, variants, and block light, plus an empty-run section.
+        var rich = new LodSection();
+        rich.Palette.Add(new LodPaletteEntry { BlockId = 1, Color = unchecked((int)0xFF336699), Flags = 1 });
+        rich.Palette.Add(new LodPaletteEntry { BlockId = 2, Color = unchecked((int)0xFF88AA44), Flags = 2, Variant = "pinkapple:flowering" });
+        var richRuns = new List<ulong>(Fixtures.Total * 6);
+        var rng = new Random(2323);
+        for (int col = 0; col < Fixtures.Total; col++)
+        {
+            rich.ColumnStart[col] = richRuns.Count;
+            rich.Captured[col] = (col % 3) != 0;
+            if (rich.Captured[col]) rich.CapturedColumns++;
+            int count = (col % 5) + 1;
+            int top = 220;
+            for (int r = 0; r < count; r++)
+            {
+                int bottom = top - rng.Next(1, 8);
+                richRuns.Add(LodSection.PackRun(r & 1, top, bottom));
+                top = bottom - 2;
+            }
+            if ((col & 7) == 0)
+            {
+                rich.SetSnowStateObserved(col, true);
+                rich.SetSnowCovered(col, (col & 15) == 0);
+            }
+        }
+        rich.ColumnStart[Fixtures.Total] = richRuns.Count;
+        rich.Runs = richRuns.ToArray();
+        rich.BlockLight = new ushort[Fixtures.Total];
+        rich.BlockLight[17] = 0x1234;
+        rich.BlockLight[4095] = 0x0ABC;
+
+        var empty = new LodSection();
+        empty.Palette.Add(new LodPaletteEntry { BlockId = 1, Color = unchecked((int)0xFF112233), Flags = 0 });
+        empty.Runs = Array.Empty<ulong>();
+        Array.Fill(empty.ColumnStart, 0);
+
+        byte[] richV4 = LodStore.SerializeV4(Fixtures.Snapshot(rich, sx: 1, sz: 2));
+        byte[] richV5 = LodStore.SerializeV5(Fixtures.Snapshot(rich, sx: 1, sz: 2))!;
+        byte[] emptyV4 = LodStore.SerializeV4(Fixtures.Snapshot(empty, sx: 2, sz: 2));
+        byte[] truncatedV4 = richV4[..(richV4.Length / 2)];
+        c.Eq(LodStore.LegacyBlobFormatVersion, richV4[0], "v4 bulk decode: fixture uses legacy v4 header");
+        c.Eq(LodStore.CurrentBlobFormatVersion, richV5[0], "v4 bulk decode: comparison fixture uses v5 header");
+
+        long kRichV4 = LodWorld.SectionKey(0, 1, 2);
+        long kRichV5 = LodWorld.SectionKey(0, 3, 2);
+        long kEmptyV4 = LodWorld.SectionKey(0, 2, 2);
+        long kTruncV4 = LodWorld.SectionKey(0, 4, 2);
+        store.SaveBlob(0, 1, 2, richV4, false);
+        store.SaveBlob(0, 3, 2, richV5, false);
+        store.SaveBlob(0, 2, 2, emptyV4, false);
+        store.SaveBlob(0, 4, 2, truncatedV4, false);
+
+        using var worker = new LodStorageThread(store, autoCommitSaves: false);
+        worker.UseParallelStoreDecode();
+        worker.RequestLoad(kRichV4, 1);
+        worker.RequestLoad(kRichV5, 2);
+        worker.RequestLoad(kEmptyV4, 3);
+        worker.RequestLoad(kTruncV4, 4);
+        List<LodLoadResult> results = TakeResults(worker, 4);
+        c.Eq(4, results.Count, "v4 bulk decode: all four requests answered");
+
+        LodSection? secV4 = results.First(r => r.Key == kRichV4).Section;
+        LodSection? secV5 = results.First(r => r.Key == kRichV5).Section;
+        LodSection? secEmpty = results.First(r => r.Key == kEmptyV4).Section;
+        LodSection? secTrunc = results.First(r => r.Key == kTruncV4).Section;
+
+        c.True(secV4 != null && secV5 != null, "v4 bulk decode: rich v4 and v5 both decode");
+        c.True(secV4 != null && secV5 != null && SameSection(secV4, secV5),
+            "v4 bulk decode: bulk-read v4 runs/columns/captured/palette match v5 bit-for-bit");
+        c.True(secV4 != null && secV5 != null
+            && secV4.SnowStateObservedBits.SequenceEqual(secV5.SnowStateObservedBits)
+            && secV4.SnowCoveredBits.SequenceEqual(secV5.SnowCoveredBits),
+            "v4 bulk decode: snow masks match v5");
+        c.True(secV4 != null && secV5 != null && secV4.Palette[1].Variant == secV5.Palette[1].Variant,
+            "v4 bulk decode: palette variant tail matches v5");
+        c.True(secV4 != null && secV5 != null && secV4.BlockLight != null && secV5.BlockLight != null
+            && secV4.BlockLight.SequenceEqual(secV5.BlockLight),
+            "v4 bulk decode: block light tail matches v5");
+        c.True(secEmpty != null && secEmpty.Runs.Length == 0 && secEmpty.CapturedColumns == 0,
+            "v4 bulk decode: zero-run v4 section decodes cleanly");
+        c.True(secTrunc == null, "v4 bulk decode: truncated v4 blob is rejected cleanly as null");
+        (long v4Count, long v5Count) = worker.DecodeFormatCounts;
+        c.Eq(3L, v4Count, "v4 bulk decode: format counter tracks all 3 v4 decode attempts");
+        c.Eq(1L, v5Count, "v4 bulk decode: format counter tracks the 1 v5 decode attempt");
     }
 }
