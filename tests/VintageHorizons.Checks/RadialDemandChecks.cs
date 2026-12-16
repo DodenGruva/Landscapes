@@ -12,6 +12,7 @@ public static class RadialDemandChecks
         FoundationAndOutwardWindowsStayBoundedTogether(c);
         SameWaveCardinalSidePriorityPreservesSectorFairness(c);
         ContinuousPendingStallTriggersBoundedLookAhead(c);
+        SameLaneLookAheadAllLanesPendingAndRetryPriority(c);
         SharedIdleCapacityTransferRespectsLiveBounds(c);
         PublishedEmptySectionIsTerminalAndAdvancesWave(c);
         PublishedEmptyInvalidatesOnInputOrTextureMode(c);
@@ -379,29 +380,30 @@ public static class RadialDemandChecks
             collectStallDiagnostics: true);
         c.SeqEq(new[] { w0 }, pending.ToArray(), "no look-ahead at 149 ms continuous stall");
 
-        // At t=1200 (150ms): other lane at W+1 starts; same lane stays blocked behind w0; W+2 never starts.
+        // At t=1200 (150ms): exact-wave W+1 starts in both other lanes and the stalled lane; W+2 never starts.
         planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
             ready.Contains, pending.Contains, _ => false, k => pending.Add(k), nowMs: 1200,
             collectStallDiagnostics: true);
         c.True(pending.Contains(w1OtherLane), "at 150 ms stall, another lane at W+1 starts via look-ahead");
-        c.False(pending.Contains(w1SameLane), "same lane behind stalled W item stays blocked");
+        c.True(pending.Contains(w1SameLane), "at 150 ms stall, same lane at W+1 also starts via exact-wave look-ahead");
         c.False(pending.Contains(w2OtherLane), "look-ahead never jumps to W+2");
         c.True(planner.LookAheadWaitFrames >= 2, "stall delay frames are counted before look-ahead opens");
-        c.Eq(1L, planner.LookAheadAdmitted, "look-ahead admission counter records W+1 admission");
+        c.Eq(2L, planner.LookAheadAdmitted, "look-ahead admission counter records both W+1 admissions");
+        c.Eq(1L, planner.LookAheadSameLaneAdmitted, "same-lane admission counter records the stalled-lane W+1 admission");
 
-        // Next pump at t=1250: w1OtherLane is now pending, only w1SameLane remains at W+1 behind stalled w0.
+        // Next pump at t=1250: all W+1 candidates are now pending; W+2 stays blocked and no-next increments.
         planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
             ready.Contains, pending.Contains, _ => false, k => pending.Add(k), nowMs: 1250,
             collectStallDiagnostics: true);
-        c.Eq(1L, planner.LookAheadSameLaneBlocked,
-            "same-lane blocked counter increments when only a same-lane W+1 candidate remains");
+        c.False(pending.Contains(w2OtherLane), "W+2 stays blocked even when every W+1 item is pending");
+        c.Eq(1L, planner.LookAheadNoNextWave, "no-next counter increments when no W+1 candidates remain");
 
-        // With diagnostics off, stalled frames skip the extra lane scan and leave counters unchanged.
+        // With diagnostics off, stalled frames leave counters unchanged.
         planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camera, camera, 0, 32768,
             ready.Contains, pending.Contains, _ => false, k => pending.Add(k), nowMs: 1300,
             collectStallDiagnostics: false);
-        c.Eq(1L, planner.LookAheadSameLaneBlocked,
-            "same-lane blocked counter stays idle when stall diagnostics are disabled");
+        c.Eq(1L, planner.LookAheadNoNextWave,
+            "look-ahead counters stay idle when stall diagnostics are disabled");
 
         // Reserve 2 slots for W retries: with outstandingLimit=3 and 1 pending at W, look-ahead budget is 0.
         var tightPending = new HashSet<long>();
@@ -424,6 +426,87 @@ public static class RadialDemandChecks
             outstandingLimitOverride: 1, collectStallDiagnostics: true);
         c.Eq(1L, tightPlanner.LookAheadBudgetBlocked,
             "ordinary capacity exhaustion does not inflate the look-ahead reserved-slot counter");
+    }
+
+    static void SameLaneLookAheadAllLanesPendingAndRetryPriority(Check c)
+    {
+        // Single-sector layout where the ONLY lane is stalled at W=0 while W+1 and W+2 wait behind it:
+        // - w0=(6,1,1) at dist 0 (wave 0)
+        // - w1First=(5,4,3) at dist 7 (wave 1)
+        // - w1CloserNonAdj=(5,3,4) at dist 22 (wave 1, not adjacent to w1First)
+        // - w1FartherAdj=(5,4,4) at dist 23.1 (wave 1, cardinal neighbour of w1First)
+        // - w2=(4,7,7) (wave 2)
+        const double camX = 8185;
+        const double camZ = 8170;
+        long w0 = LodWorld.SectionKey(6, 1, 1);
+        long w1First = LodWorld.SectionKey(5, 4, 3);
+        long w1CloserNonAdj = LodWorld.SectionKey(5, 3, 4);
+        long w1FartherAdj = LodWorld.SectionKey(5, 4, 4);
+        long w2 = LodWorld.SectionKey(4, 7, 7);
+        c.Eq(0, LodRadialDemandPlanner.WaveFor(w0, camX, camZ), "all-lanes-pending: w0 is wave 0");
+        c.Eq(1, LodRadialDemandPlanner.WaveFor(w1First, camX, camZ), "all-lanes-pending: w1First is wave 1");
+        c.Eq(1, LodRadialDemandPlanner.WaveFor(w1CloserNonAdj, camX, camZ), "all-lanes-pending: w1CloserNonAdj is wave 1");
+        c.Eq(1, LodRadialDemandPlanner.WaveFor(w1FartherAdj, camX, camZ), "all-lanes-pending: w1FartherAdj is wave 1");
+        c.Eq(2, LodRadialDemandPlanner.WaveFor(w2, camX, camZ), "all-lanes-pending: w2 is wave 2");
+
+        var available = new[] { w0, w1First, w1CloserNonAdj, w1FartherAdj, w2 };
+        var pending = new HashSet<long>();
+        var started = new List<long>();
+        var planner = new LodRadialDemandPlanner(sectorCount: 1, outstandingLimit: 5, requestsPerFrame: 1);
+
+        // Admit w0 at t=0, start continuous stall at t=10.
+        planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camX, camZ, 0, 32768,
+            _ => false, pending.Contains, _ => false, k => { started.Add(k); return pending.Add(k); },
+            nowMs: 0, collectStallDiagnostics: true);
+        planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camX, camZ, 0, 32768,
+            _ => false, pending.Contains, _ => false, k => { started.Add(k); return pending.Add(k); },
+            nowMs: 10, collectStallDiagnostics: true);
+        c.SeqEq(new[] { w0 }, started.ToArray(), "all-lanes-pending: w0 admits first");
+
+        // At t=160 (150ms): 5 - 1 - 2 reserved = 2 look-ahead slots; requestsPerFrame=1 admits w1First.
+        planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camX, camZ, 0, 32768,
+            _ => false, pending.Contains, _ => false, k => { started.Add(k); return pending.Add(k); },
+            nowMs: 160, collectStallDiagnostics: true);
+        c.SeqEq(new[] { w0, w1First }, started.ToArray(), "all-lanes-pending: nearest W+1 admits behind stalled W");
+        c.Eq(1L, planner.LookAheadSameLaneAdmitted, "all-lanes-pending: same-lane admission counted");
+
+        // At t=170: w1FartherAdj (dist 23.1) beats w1CloserNonAdj (dist 22) ONLY if w1First was tagged wave W+1.
+        planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camX, camZ, 0, 32768,
+            _ => false, pending.Contains, _ => false, k => { started.Add(k); return pending.Add(k); },
+            nowMs: 170, collectStallDiagnostics: true);
+        c.SeqEq(new[] { w0, w1First, w1FartherAdj }, started.ToArray(),
+            "all-lanes-pending: admitted W+1 carries exact wave tag W+1 for same-wave cardinal adjacency");
+        c.Eq(2L, planner.LookAheadSameLaneAdmitted, "all-lanes-pending: second same-lane admission counted");
+
+        // At t=180: 3 admitted + 2 reserved == 5 outstanding -> look-ahead stops, W+2 never starts.
+        planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camX, camZ, 0, 32768,
+            _ => false, pending.Contains, _ => false, k => { started.Add(k); return pending.Add(k); },
+            nowMs: 180, collectStallDiagnostics: true);
+        c.Eq(3, started.Count, "all-lanes-pending: two slots remain reserved for W retries");
+        c.Eq(1L, planner.LookAheadBudgetBlocked, "all-lanes-pending: reserved-slot ceiling blocks further look-ahead");
+        c.False(pending.Contains(w2), "all-lanes-pending: W+2 never starts while W is unresolved");
+
+        // Now w0 becomes retryable: next pump immediately prioritizes w0 using reserved capacity and resets stall timer.
+        pending.Remove(w0);
+        planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camX, camZ, 0, 32768,
+            _ => false, pending.Contains, _ => false, k => { started.Add(k); return pending.Add(k); },
+            nowMs: 200, outstandingLimitOverride: 8, requestsPerFrameOverride: 8, collectStallDiagnostics: true);
+        c.Eq(4, started.Count, "W retry priority: only w0 re-admits on the retry frame (stall timer resets)");
+        c.Eq(w0, started[3], "W retry priority: w0 preempts remaining W+1 candidates");
+        c.False(pending.Contains(w1CloserNonAdj), "W retry priority: remaining W+1 waits for a fresh stall window");
+
+        // Fresh stall timer starts at t=210; at t=359 (149ms) still no W+1, at t=360 (150ms) w1CloserNonAdj admits.
+        planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camX, camZ, 0, 32768,
+            _ => false, pending.Contains, _ => false, k => { started.Add(k); return pending.Add(k); },
+            nowMs: 210, outstandingLimitOverride: 8, requestsPerFrameOverride: 8, collectStallDiagnostics: true);
+        planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camX, camZ, 0, 32768,
+            _ => false, pending.Contains, _ => false, k => { started.Add(k); return pending.Add(k); },
+            nowMs: 359, outstandingLimitOverride: 8, requestsPerFrameOverride: 8, collectStallDiagnostics: true);
+        c.False(pending.Contains(w1CloserNonAdj), "W retry priority: stall timer reset holds W+1 through 149 ms");
+        planner.Pump(available, 1, LodWorld.DetailPolicyRevision, camX, camZ, 0, 32768,
+            _ => false, pending.Contains, _ => false, k => { started.Add(k); return pending.Add(k); },
+            nowMs: 360, outstandingLimitOverride: 8, requestsPerFrameOverride: 8, collectStallDiagnostics: true);
+        c.True(pending.Contains(w1CloserNonAdj), "W retry priority: W+1 resumes at 150 ms into the fresh stall");
     }
 
     static void SharedIdleCapacityTransferRespectsLiveBounds(Check c)

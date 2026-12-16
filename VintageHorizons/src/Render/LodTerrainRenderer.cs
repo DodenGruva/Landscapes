@@ -4205,10 +4205,10 @@ public partial class LodTerrainRenderer : IRenderer
         + $"outward {radialDemand.Describe()}";
 
     public string DescribeWaveLookAhead() =>
-        $"inner(wait {foundationDemand.LookAheadWaitFrames}, same-lane {foundationDemand.LookAheadSameLaneBlocked}, "
+        $"inner(wait {foundationDemand.LookAheadWaitFrames}, same-lane-admitted {foundationDemand.LookAheadSameLaneAdmitted}, "
         + $"budget {foundationDemand.LookAheadBudgetBlocked}, no-next {foundationDemand.LookAheadNoNextWave}, "
         + $"admitted {foundationDemand.LookAheadAdmitted}) / "
-        + $"outward(wait {radialDemand.LookAheadWaitFrames}, same-lane {radialDemand.LookAheadSameLaneBlocked}, "
+        + $"outward(wait {radialDemand.LookAheadWaitFrames}, same-lane-admitted {radialDemand.LookAheadSameLaneAdmitted}, "
         + $"budget {radialDemand.LookAheadBudgetBlocked}, no-next {radialDemand.LookAheadNoNextWave}, "
         + $"admitted {radialDemand.LookAheadAdmitted})";
 
