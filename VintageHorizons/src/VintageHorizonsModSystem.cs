@@ -3892,15 +3892,68 @@ public partial class VintageHorizonsModSystem : ModSystem
     /// </summary>
     const double JoinStallSeconds = 10;
 
-    /// <summary>Writes the finished join-coverage report, once. A separate detail line: Fill-in and Stats are untouched.</summary>
+    /// <summary>
+    /// Writes the finished join-coverage report, once: the historic <c>Coverage (</c> summary,
+    /// its <c>coverage-detail</c> breakdown, then the join timeline. Separate detail lines:
+    /// Fill-in, Stats, storage thread and drains are untouched.
+    /// </summary>
     void LogLoadingCoverage()
     {
-        if (renderer.LoadingTelemetry.TryTakeReport(out string coverage))
+        if (renderer.LoadingTelemetry.TryTakeReport(out string coverage, out string coverageDetail))
+        {
             Mod.Logger.Detail("{0}", coverage);
+            if (coverageDetail.Length > 0) Mod.Logger.Detail("{0}", coverageDetail);
+            FlushJoinTimeline(renderer.LoadingTelemetry.Settled ? "settled" : "not settled");
+        }
+    }
+
+    /// <summary>250 ms convergence samples for the join being watched (measurement only).</summary>
+    readonly LodJoinTimeline joinTimeline = new();
+    long joinTimelineStartMs;
+    long joinTimelinePrevTicks;
+
+    void BeginJoinTimeline()
+    {
+        joinTimeline.Begin();
+        joinTimelineStartMs = Environment.TickCount64;
+        joinTimelinePrevTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+    }
+
+    /// <summary>One timeline sample when due; one integer comparison on every other tick.</summary>
+    void SampleJoinTimeline()
+    {
+        if (!joinTimeline.Active) return;
+        long ms = Environment.TickCount64 - joinTimelineStartMs;
+        if (!joinTimeline.ShouldSample(ms)) return;
+        LodLoadingTelemetry coverage = renderer.LoadingTelemetry;
+        (long reads, long readTicks) = pipeline.StorageThread?.ReadDecodeTotals ?? (0L, 0L);
+        // Each sample's worker window is exactly [previous sample, now] on the Stopwatch clock.
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        long windowStartTicks = joinTimelinePrevTicks;
+        joinTimelinePrevTicks = nowTicks;
+        joinTimeline.Add(new LodJoinTimelineInput(
+            ms,
+            pipeline.Worker?.SampleWorkerBusy(windowStartTicks, nowTicks, pipeline.WorldEpoch) ?? default,
+            pipeline.InstallTotals,
+            renderer.TotalScheduleStopsPendingJobs,
+            renderer.TotalScheduleStopsRetainedBytes,
+            renderer.FrameInstallOverrunSkippedFrames,
+            reads, readTicks,
+            pipeline.PendingLoadRequests,
+            pipeline.PendingLoadResults,
+            pipeline.Worker?.PendingMeshResults ?? 0,
+            coverage.LastFrozenAnyCovered, coverage.FrozenAnyCells,
+            coverage.LastFrozenTargetCovered, coverage.FrozenTargetCells));
+    }
+
+    void FlushJoinTimeline(string reason)
+    {
+        foreach (string line in joinTimeline.Flush(reason)) Mod.Logger.Detail("{0}", line);
     }
 
     void ReportFillIn()
     {
+        SampleJoinTimeline();
         LogLoadingCoverage();
         while (nextMilestone < FillInMilestones.Length && renderer.MeshCount >= FillInMilestones[nextMilestone])
         {
@@ -3936,6 +3989,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         // The loading telemetry's join clock starts before anything else here, including the
         // cache open. The older joinClock below stays as it was: Fill-in lines depend on it.
         renderer.LoadingTelemetry.Begin(Environment.TickCount64);
+        BeginJoinTimeline();
         ResolvePlantTintFallback();
         // Read once here rather than per palette entry: the atlas exists by now, and a
         // reload would change the position object but not what magenta looks like.
@@ -4498,6 +4552,18 @@ public partial class VintageHorizonsModSystem : ModSystem
                 renderer.StandInQuarterFrames, renderer.StandInParentFrames, renderer.StandInQuartersPeak,
                 pipeline.FillPumpCost.P95Us, pipeline.FillPumpCost.MaxUs);
 
+            // Its own line, so the pinned drains/frame-install formats stay exactly as they were.
+            LodInstallTotals installTotals = pipeline.InstallTotals;
+            Mod.Logger.Detail(
+                "  join-split: schedule backlog stops pending-job {0} retained-bytes {1} | "
+                + "totals: install cold {2} items/{3:0.0} ms, warm {4} items/{5:0.0} ms, "
+                + "overrun skip frames {6}, travel discards {7} | join timeline {8}",
+                renderer.ScheduleStopsPendingJobs, renderer.ScheduleStopsRetainedBytes,
+                installTotals.ColdItems, installTotals.ColdTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency,
+                installTotals.WarmItems, installTotals.WarmTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency,
+                renderer.FrameInstallOverrunSkippedFrames, installTotals.TravelDiscards,
+                joinTimeline.Active ? joinTimeline.SampleCount + " samples so far" : "idle");
+
             Mod.Logger.Detail(
                 "  read-ahead: self {0}, side {1} (stops queue {2}, bytes {3}, count {4}) | "
                 + "assumed sides: inflight {5}, unrequested {6}, remote {7}, non-cand {8}",
@@ -4747,7 +4813,9 @@ public partial class VintageHorizonsModSystem : ModSystem
         // A join still being watched is reported from what was seen, then forgotten.
         renderer.LoadingTelemetry.Flush(Environment.TickCount64, "left world");
         LogLoadingCoverage();
+        FlushJoinTimeline("left world");
         renderer.LoadingTelemetry.Reset();
+        joinTimeline.Reset();
         frameCapture?.Close("leaving the world");
         settingsIntegration?.CancelActivePage();
         configDialog?.TryClose();

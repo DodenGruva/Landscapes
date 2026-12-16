@@ -501,7 +501,9 @@ public class LodPipeline
         FrameLoadInstallItems = 0;
         FrameLoadInstallBytes = 0;
         FrameLoadInstallStops = default;
+        totalColdYields += FrameLoadInstallColdYields;
         FrameLoadInstallColdYields = 0;
+        totalTravelDiscardedLoads += TravelDiscardedLoads;
         TravelDiscardedLoads = 0;
         StaleLoadResultsDropped = 0;
         TravelLoadDiscardStops = default;
@@ -1207,8 +1209,12 @@ public class LodPipeline
 
             // Palette ids are resolved here, on the world thread, before anything can
             // read them: the storage thread must not touch the block registry.
+            // The classification scan is timed with the install, as on the frame pump.
+            long installStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+            bool cold = IsColdInstall(result.Section);
             int repaired = PrepareLoadedSection(result.Section);
             PaletteEntriesRepaired += AdoptLoadedSection(World, result.Key, result.Section, repaired);
+            NoteInstallTiming(cold, installStarted);
         }
 
         LoadInstallItems += budget.Items;
@@ -1315,17 +1321,32 @@ public class LodPipeline
                 stoppedByCount = true;
                 break;
             }
-            if (budget.Items > 0 && waiting.Section != null && store != null
-                && store.HasUncachedPaletteBlock(waiting.Section, isBlockClassified, IsVariantLookCached))
+            // After the first install a cold item must wait for a later frame, so it is classified
+            // before it starts; the first item installs whatever it is and is classified only once
+            // it is certain to run. Either way the classification scan is timed as part of the
+            // install, so cold and warm times both include it.
+            bool? gateCold = null;
+            long gateScanTicks = 0;
+            if (budget.Items > 0)
             {
-                stoppedByCold = true;
-                break;
+                long scanStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                gateCold = IsColdInstall(waiting.Section);
+                gateScanTicks = System.Diagnostics.Stopwatch.GetTimestamp() - scanStarted;
+                if (gateCold.Value)
+                {
+                    stoppedByCold = true;
+                    break;
+                }
             }
             if (!budget.TryStart(waiting.EstimatedBytes)) break;
             if (!storageThread.TryTakeLoadResult(out LodLoadResult result)) break;
 
+            bool sameAsPeek = ReferenceEquals(result.Section, waiting.Section);
+            long installStarted = System.Diagnostics.Stopwatch.GetTimestamp() - (sameAsPeek ? gateScanTicks : 0);
+            bool cold = (sameAsPeek ? gateCold : null) ?? IsColdInstall(result.Section);
             int repaired = PrepareLoadedSection(result.Section);
             PaletteEntriesRepaired += AdoptLoadedSection(World, result.Key, result.Section, repaired);
+            NoteInstallTiming(cold, installStarted);
         }
 
         FrameLoadInstallItems += budget.Items;
@@ -1352,6 +1373,43 @@ public class LodPipeline
         if (budget.Items > 0 || discards > 0) FrameLoadInstallCost.Add(phaseStart);
         return budget.Items;
     }
+
+    /// <summary>
+    /// A section that still holds a block (or variant look) not yet classified this session:
+    /// installing it pays a cold texture/atlas decode. Telemetry label and the frame pump's gate.
+    /// </summary>
+    bool IsColdInstall(LodSection? section) =>
+        section != null && store != null
+        && store.HasUncachedPaletteBlock(section, isBlockClassified, IsVariantLookCached);
+
+    long coldInstallItems, coldInstallTicks, warmInstallItems, warmInstallTicks;
+
+    void NoteInstallTiming(bool cold, long startedTimestamp)
+    {
+        long elapsed = Math.Max(0, System.Diagnostics.Stopwatch.GetTimestamp() - startedTimestamp);
+        if (cold)
+        {
+            coldInstallItems++;
+            coldInstallTicks += elapsed;
+        }
+        else
+        {
+            warmInstallItems++;
+            warmInstallTicks += elapsed;
+        }
+    }
+
+    /// <summary>
+    /// Monotonic, never-reset install totals (owning thread) for the join timeline, which diffs
+    /// consecutive readings: cold vs warm items and Stopwatch ticks, travel discards, stale drops.
+    /// </summary>
+    internal LodInstallTotals InstallTotals => new(
+        coldInstallItems, coldInstallTicks, warmInstallItems, warmInstallTicks,
+        totalTravelDiscardedLoads + TravelDiscardedLoads, totalColdYields + FrameLoadInstallColdYields);
+
+    // ResetPhaseCosts zeroes the interval counters; fold them into these first so totals stay monotonic.
+    long totalTravelDiscardedLoads;
+    long totalColdYields;
 
     /// <summary>Why load installs stopped each tick (telemetry only).</summary>
     internal LodDrainStopStats LoadInstallStops { get; private set; }

@@ -336,11 +336,26 @@ public static class LodMesher
         long caveStarted = job.CaveCullReach > 0
             ? System.Diagnostics.Stopwatch.GetTimestamp()
             : 0;
-        LodCaveCull.Prepared cave = LodCaveCull.Prepare(
-            job.Self, job.Neighbors, level, job.CaveCullReach);
+        // Join telemetry: the worker's busy span switches to a cave span for exactly this call,
+        // and back to mesh even if it throws.
+        if (caveStarted != 0) LodWorker.BeginCurrentJobCave(caveStarted);
+        LodCaveCull.Prepared cave;
+        long caveEnded = 0;
+        try
+        {
+            cave = LodCaveCull.Prepare(job.Self, job.Neighbors, level, job.CaveCullReach);
+        }
+        finally
+        {
+            if (caveStarted != 0)
+            {
+                caveEnded = System.Diagnostics.Stopwatch.GetTimestamp();
+                LodWorker.EndCurrentJobCave(caveEnded);
+            }
+        }
         if (caveStarted != 0)
         {
-            long elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - caveStarted;
+            long elapsed = caveEnded - caveStarted;
             Interlocked.Increment(ref caveCullCalls);
             Interlocked.Add(ref caveCullElapsedTicks, elapsed);
             long previous = Interlocked.Read(ref caveCullMaxTicks);

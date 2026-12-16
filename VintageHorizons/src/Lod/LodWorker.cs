@@ -717,6 +717,12 @@ public class MeshJob
     /// regional format (clustered packed).
     /// </summary>
     internal LodGpuGeometryRetention OpaqueOutput = LodGpuGeometryRetention.All;
+
+    /// <summary>
+    /// Telemetry only: the key already had a live mesh when this job was scheduled, so the
+    /// build replaces one rather than adding unique coverage. Never read by the mesher.
+    /// </summary>
+    internal bool IsReplacement;
 }
 
 public class MeshResult
@@ -1011,9 +1017,16 @@ public class LodWorker : IDisposable
         mipThread.Start();
 
         meshThreads = new Thread[meshThreadCount ?? MeshThreadCount];
+        busy = new LodWorkerBusyLedger(meshThreads.Length);
         for (int i = 0; i < meshThreads.Length; i++)
         {
-            meshThreads[i] = new Thread(MeshLoop)
+            int workerIndex = i;
+            meshThreads[i] = new Thread(() =>
+            {
+                meshWorkerIndex = workerIndex;
+                currentLedger = busy;
+                MeshLoop();
+            })
             {
                 Name = "dodenslandscapes-mesh-" + i,
                 IsBackground = true,
@@ -1042,6 +1055,7 @@ public class LodWorker : IDisposable
             meshJobs.Enqueue(job);
             meshSignal.Release();
         }
+        NoteOutstandingHighWater();
     }
 
     internal bool TryTakeMeshResult([NotNullWhen(true)] out MeshResult? result)
@@ -1134,17 +1148,159 @@ public class LodWorker : IDisposable
         }
     }
 
+    /// <summary>This mesh thread's slot in the busy ledger, set once when the thread starts.</summary>
+    [ThreadStatic] static int meshWorkerIndex;
+
     void MeshLoop()
     {
+        int workerIndex = meshWorkerIndex;
         while (running)
         {
             // Timed wait rather than indefinite, so shutdown never depends on a permit.
             if (!meshSignal.Wait(250)) continue;
             if (!meshJobs.TryDequeue(out MeshJob? job)) continue;
             Interlocked.Add(ref pendingMeshBytes, -job.trackedRetainedBytes);
-            ProcessMeshJob(job, buildMesh);
+            // Busy spans exclude the semaphore wait and the dequeue: only the build and its
+            // publication count, so idle-while-installs-queued stays measurable.
+            busy.BeginJob(workerIndex, job.WorldEpoch, System.Diagnostics.Stopwatch.GetTimestamp());
+            try
+            {
+                ProcessMeshJob(job, buildMesh);
+            }
+            finally
+            {
+                busy.EndJob(workerIndex, System.Diagnostics.Stopwatch.GetTimestamp());
+            }
         }
     }
+
+    // ---------------------------------------------------------------- join telemetry
+
+    readonly LodWorkerBusyLedger busy;
+
+    /// <summary>
+    /// The current telemetry epoch's counters. A reset publishes a brand-new object; a job only
+    /// ever increments the object it captured after checking that object's epoch against its
+    /// own, so an old-world job can never touch the new epoch's counts and nothing is ever zeroed.
+    /// </summary>
+    WorkerEpochCounters epochCounters = new(long.MinValue);
+
+    /// <summary>Completions from a world other than the counters' (monotonic, never reset).</summary>
+    long lateEpochCompletions;
+
+    /// <summary>This mesh thread's ledger; null on any other thread (tests, offline meshing).</summary>
+    [ThreadStatic] static LodWorkerBusyLedger? currentLedger;
+
+    /// <summary>The calling mesh thread's job enters its cave-cull phase at <paramref name="nowTicks"/>.</summary>
+    internal static void BeginCurrentJobCave(long nowTicks) => currentLedger?.BeginCave(meshWorkerIndex, nowTicks);
+
+    /// <summary>The calling mesh thread's job returns to its mesh phase at <paramref name="nowTicks"/>.</summary>
+    internal static void EndCurrentJobCave(long nowTicks) => currentLedger?.EndCave(meshWorkerIndex, nowTicks);
+
+    enum MeshJobOutcome { Built, Cancelled, Failed }
+
+    void NoteCompletion(MeshJob job, MeshJobOutcome outcome) =>
+        RecordCompletion(Volatile.Read(ref epochCounters), job.WorldEpoch, LodWorld.KeyLevel(job.Key),
+            job.IsReplacement,
+            outcome == MeshJobOutcome.Cancelled, outcome == MeshJobOutcome.Failed);
+
+    /// <summary>
+    /// Records one completion into <paramref name="counters"/>, the object the caller captured,
+    /// only when it belongs to <paramref name="jobEpoch"/>; otherwise it is a late completion.
+    /// </summary>
+    internal void RecordCompletion(WorkerEpochCounters counters, long jobEpoch, int level,
+        bool replacement, bool cancelled, bool failed)
+    {
+        if (counters.Epoch != jobEpoch)
+        {
+            Interlocked.Increment(ref lateEpochCompletions);
+            return;
+        }
+        if (cancelled) { Interlocked.Increment(ref counters.Cancelled); return; }
+        if (failed) { Interlocked.Increment(ref counters.Failed); return; }
+        if ((uint)level < (uint)counters.CompletionsByLevel.Length)
+            Interlocked.Increment(ref counters.CompletionsByLevel[level]);
+        if (replacement) Interlocked.Increment(ref counters.Replacement);
+        else Interlocked.Increment(ref counters.Unique);
+    }
+
+    /// <summary>The current epoch's counters (telemetry and checks).</summary>
+    internal WorkerEpochCounters CurrentEpochCounters => Volatile.Read(ref epochCounters);
+
+    /// <summary>
+    /// Publishes a fresh counters object for <paramref name="worldEpoch"/> unless the current one
+    /// already belongs to it. The old object is abandoned, never cleared.
+    /// </summary>
+    internal WorkerEpochCounters BeginTelemetryEpoch(long worldEpoch)
+    {
+        WorkerEpochCounters current = Volatile.Read(ref epochCounters);
+        if (current.Epoch == worldEpoch) return current;
+        var fresh = new WorkerEpochCounters(worldEpoch);
+        Interlocked.Exchange(ref epochCounters, fresh);
+        return fresh;
+    }
+
+    /// <summary>Running maximum of outstanding mesh bytes in the current epoch's counters (CAS, never lowered).</summary>
+    void NoteOutstandingHighWater()
+    {
+        WorkerEpochCounters counters = Volatile.Read(ref epochCounters);
+        long now = Volatile.Read(ref outstandingMeshBytes);
+        long seen = Volatile.Read(ref counters.HighWaterBytes);
+        while (now > seen)
+        {
+            long previous = Interlocked.CompareExchange(ref counters.HighWaterBytes, now, seen);
+            if (previous == seen) break;
+            seen = previous;
+        }
+    }
+
+    /// <summary>
+    /// One interval of the 250 ms join timeline: every mesh and cave span of
+    /// <paramref name="worldEpoch"/> intersected with [<paramref name="windowStartTicks"/>,
+    /// <paramref name="windowEndTicks"/>] (Stopwatch ticks), and completion counts since the
+    /// previous sample. A new epoch publishes fresh counters. High water is the epoch's running
+    /// maximum. Single caller (main thread); it only reads shared counters, never writes them.
+    /// </summary>
+    internal LodWorkerBusySample SampleWorkerBusy(long windowStartTicks, long windowEndTicks, long worldEpoch)
+    {
+        WorkerEpochCounters counters = BeginTelemetryEpoch(worldEpoch);
+        if (!ReferenceEquals(counters, sampledCounters))
+        {
+            // The sampler's own baseline; the counters object itself is never zeroed.
+            sampledCounters = counters;
+            Array.Clear(lastCompletions);
+            lastUnique = lastReplacement = lastCancelled = lastFailed = 0;
+        }
+        LodWorkerBusyLedger.Interval interval = busy.Sample(windowStartTicks, windowEndTicks, worldEpoch);
+
+        var byLevel = new int[counters.CompletionsByLevel.Length];
+        for (int i = 0; i < byLevel.Length; i++)
+        {
+            long total = Interlocked.Read(ref counters.CompletionsByLevel[i]);
+            byLevel[i] = (int)(total - lastCompletions[i]);
+            lastCompletions[i] = total;
+        }
+        static int Delta(ref long counter, ref long last)
+        {
+            long total = Interlocked.Read(ref counter);
+            int delta = (int)(total - last);
+            last = total;
+            return delta;
+        }
+        long highWater = Math.Max(Interlocked.Read(ref counters.HighWaterBytes), OutstandingMeshBytes);
+        return new LodWorkerBusySample(
+            interval.WindowTicks, interval.MeshTicks, interval.CaveTicks, interval.ActiveWorkers,
+            MeshThreads, byLevel,
+            Delta(ref counters.Unique, ref lastUnique), Delta(ref counters.Replacement, ref lastReplacement),
+            Delta(ref counters.Cancelled, ref lastCancelled), Delta(ref counters.Failed, ref lastFailed),
+            Delta(ref lateEpochCompletions, ref lastLate),
+            highWater, PendingMeshes, OldestMeshAgeMs, interval.SkippedWorkers);
+    }
+
+    // Sampler-owned baselines.
+    WorkerEpochCounters? sampledCounters;
+    readonly long[] lastCompletions = new long[LodWorld.MaxLevel + 1];
+    long lastUnique, lastReplacement, lastCancelled, lastFailed, lastLate;
 
     /// <summary>
     /// Builds one job and publishes exactly one result for it: the mesh, or - when the build
@@ -1180,6 +1336,11 @@ public class LodWorker : IDisposable
             result.trackedRetainedBytes = resultBytes;
             long jobBytes = Interlocked.Exchange(ref job.trackedRetainedBytes, 0);
             Interlocked.Add(ref outstandingMeshBytes, resultBytes - jobBytes);
+            NoteOutstandingHighWater();
+            // Counted before publication, so a consumer that has seen the result sees its count.
+            NoteCompletion(job, result.Superseded ? MeshJobOutcome.Cancelled
+                : result.Failed ? MeshJobOutcome.Failed
+                : MeshJobOutcome.Built);
             PublishMeshResult(result);
         }
         finally
@@ -1601,6 +1762,245 @@ public class LodWorker : IDisposable
         meshSignal.Dispose();
     }
 }
+
+/// <summary>One interval of mesh-worker activity for the join timeline (telemetry only).</summary>
+internal readonly record struct LodWorkerBusySample(
+    long WindowTicks,
+    long MeshTicks,
+    long CaveTicks,
+    int ActiveWorkers,
+    int Workers,
+    int[] CompletionsByLevel,
+    int UniqueBuilds,
+    int ReplacementBuilds,
+    int Cancellations,
+    int Failures,
+    int LateEpochCompletions,
+    long HighWaterBytes,
+    int QueuedJobs,
+    long OldestQueuedMs,
+    int SkippedWorkers = 0)
+{
+    static double Ms(long ticks) => ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+    /// <summary>Mesh plus cave time inside the window.</summary>
+    public long BusyTicks => MeshTicks + CaveTicks;
+    public double WindowMs => Ms(WindowTicks);
+    public double BusyMs => Ms(BusyTicks);
+    /// <summary>Cave-cull spans intersected with the window.</summary>
+    public double CaveMs => Ms(CaveTicks);
+    /// <summary>Mesh-phase spans (build and publication, not cave culling) intersected with the window.</summary>
+    public double MeshMs => Ms(MeshTicks);
+    public double CapacityMs => WindowMs * Workers;
+    public double IdleMs => Math.Max(0, CapacityMs - BusyMs);
+}
+
+/// <summary>
+/// The completion counters of one telemetry epoch (Interlocked fields). A reset publishes a new
+/// instance rather than zeroing this one, so a job that captured an older instance can only
+/// ever write into that abandoned object.
+/// </summary>
+internal sealed class WorkerEpochCounters
+{
+    public readonly long Epoch;
+    public readonly long[] CompletionsByLevel = new long[LodWorld.MaxLevel + 1];
+    public long Unique, Replacement, Cancelled, Failed, HighWaterBytes;
+
+    public WorkerEpochCounters(long epoch) => Epoch = epoch;
+}
+
+/// <summary>
+/// Per-worker phase spans on the monotonic Stopwatch clock. Each worker keeps a fixed ring of
+/// <see cref="SpansPerWorker"/> completed spans (start, end, cave or mesh, world epoch) plus its
+/// active span. A job runs as mesh, then cave while <c>LodCaveCull.Prepare</c> runs, then mesh
+/// again; each switch closes one span and opens the next, so cave time is recorded as it happens,
+/// never subtracted afterwards. A sample intersects every span of its epoch with the window
+/// [start, end] it is given, so a job finishing before a late poll is still split exactly at the
+/// window boundary and nothing is counted twice across adjacent windows.
+///
+/// Each worker's slot is a seqlock: the single writer makes the sequence odd while it edits. The
+/// reader retries at most <see cref="MaxReadSpins"/> times and then skips that worker for the
+/// interval (reported as <see cref="Interval.SkippedWorkers"/>), so the render thread never spins
+/// unboundedly. A worker that completes more spans than the ring holds between two samples
+/// loses the oldest ones (an undercount, never an overcount). Writers: one mesh thread per slot.
+/// Reader: one sampling thread.
+/// </summary>
+internal sealed class LodWorkerBusyLedger
+{
+    public const int SpansPerWorker = 128;
+    public const int MaxReadSpins = 64;
+
+    sealed class Slot
+    {
+        public int Seq;
+        public readonly long[] Start = new long[SpansPerWorker];
+        public readonly long[] End = new long[SpansPerWorker];
+        public readonly long[] Epoch = new long[SpansPerWorker];
+        public readonly bool[] Cave = new bool[SpansPerWorker];
+        /// <summary>Spans ever written; the ring holds the last min(Count, SpansPerWorker).</summary>
+        public int Count;
+        public bool Active;
+        public long ActiveStart;
+        public bool ActiveCave;
+        public long ActiveEpoch;
+    }
+
+    internal readonly record struct Interval(long WindowTicks, long MeshTicks, long CaveTicks,
+        int ActiveWorkers, int SkippedWorkers = 0)
+    {
+        public long BusyTicks => MeshTicks + CaveTicks;
+    }
+
+    readonly Slot[] slots;
+
+    public LodWorkerBusyLedger(int workers)
+    {
+        int n = Math.Max(1, workers);
+        slots = new Slot[n];
+        for (int i = 0; i < n; i++) slots[i] = new Slot();
+    }
+
+    public int Workers => slots.Length;
+
+    /// <summary>Test hook: makes reads of <paramref name="worker"/> see a write in progress until released.</summary>
+    internal void HoldWriteForTest(int worker) => Interlocked.Increment(ref slots[worker].Seq);
+
+    static void Open(Slot s) => Interlocked.Increment(ref s.Seq);   // odd: write in progress
+    static void Close(Slot s) => Interlocked.Increment(ref s.Seq);  // even: published
+
+    static void Push(Slot s, long start, long end, bool cave, long epoch)
+    {
+        if (end <= start) return;
+        int i = s.Count % SpansPerWorker;
+        s.Start[i] = start;
+        s.End[i] = end;
+        s.Cave[i] = cave;
+        s.Epoch[i] = epoch;
+        s.Count = s.Count == int.MaxValue ? SpansPerWorker : s.Count + 1;
+    }
+
+    /// <summary>The worker started a job of <paramref name="worldEpoch"/>: a mesh span opens.</summary>
+    public void BeginJob(int worker, long worldEpoch, long nowTicks)
+    {
+        if ((uint)worker >= (uint)slots.Length) return;
+        Slot s = slots[worker];
+        Open(s);
+        if (s.Active) Push(s, s.ActiveStart, nowTicks, s.ActiveCave, s.ActiveEpoch);
+        s.Active = true;
+        s.ActiveStart = nowTicks;
+        s.ActiveCave = false;
+        s.ActiveEpoch = worldEpoch;
+        Close(s);
+    }
+
+    /// <summary>The active job switches to its cave phase: its mesh span closes, a cave span opens.</summary>
+    public void BeginCave(int worker, long nowTicks) => SwitchPhase(worker, nowTicks, cave: true);
+
+    /// <summary>The active job leaves its cave phase: its cave span closes, a mesh span opens.</summary>
+    public void EndCave(int worker, long nowTicks) => SwitchPhase(worker, nowTicks, cave: false);
+
+    void SwitchPhase(int worker, long nowTicks, bool cave)
+    {
+        if ((uint)worker >= (uint)slots.Length) return;
+        Slot s = slots[worker];
+        if (!s.Active || s.ActiveCave == cave) return;
+        Open(s);
+        Push(s, s.ActiveStart, nowTicks, s.ActiveCave, s.ActiveEpoch);
+        s.ActiveStart = nowTicks;
+        s.ActiveCave = cave;
+        Close(s);
+    }
+
+    /// <summary>The worker's current job ended (built, cancelled or failed): its active span closes.</summary>
+    public void EndJob(int worker, long nowTicks)
+    {
+        if ((uint)worker >= (uint)slots.Length) return;
+        Slot s = slots[worker];
+        if (!s.Active) return;
+        Open(s);
+        Push(s, s.ActiveStart, nowTicks, s.ActiveCave, s.ActiveEpoch);
+        s.Active = false;
+        s.ActiveCave = false;
+        Close(s);
+    }
+
+    static long Overlap(long start, long end, long windowStart, long windowEnd) =>
+        Math.Max(0, Math.Min(end, windowEnd) - Math.Max(start, windowStart));
+
+    /// <summary>
+    /// One worker's mesh and cave ticks of <paramref name="epoch"/> inside the window, read
+    /// tear-free; false when the writer held the slot through every bounded retry.
+    /// </summary>
+    static bool TryRead(Slot s, long windowStart, long windowEnd, long epoch,
+        out long mesh, out long cave, out bool active)
+    {
+        for (int attempt = 0; attempt < MaxReadSpins; attempt++)
+        {
+            int before = Volatile.Read(ref s.Seq);
+            if ((before & 1) == 0)
+            {
+                long m = 0, c = 0;
+                int held = Math.Min(s.Count, SpansPerWorker);
+                for (int k = 0; k < held; k++)
+                {
+                    if (s.Epoch[k] != epoch) continue;
+                    long overlap = Overlap(s.Start[k], s.End[k], windowStart, windowEnd);
+                    if (s.Cave[k]) c += overlap; else m += overlap;
+                }
+                bool isActive = s.Active && s.ActiveEpoch == epoch;
+                if (isActive)
+                {
+                    long overlap = Overlap(s.ActiveStart, windowEnd, windowStart, windowEnd);
+                    if (s.ActiveCave) c += overlap; else m += overlap;
+                }
+                Interlocked.MemoryBarrier();
+                if (Volatile.Read(ref s.Seq) == before)
+                {
+                    mesh = m;
+                    cave = c;
+                    active = isActive;
+                    return true;
+                }
+            }
+            Thread.SpinWait(4);
+        }
+        mesh = cave = 0;
+        active = false;
+        return false;
+    }
+
+    /// <summary>
+    /// Mesh and cave time of <paramref name="worldEpoch"/> in [<paramref name="windowStartTicks"/>,
+    /// <paramref name="windowEndTicks"/>]. A worker's total is at most the window; a worker whose
+    /// slot could not be read within the retry limit contributes nothing and is counted as skipped.
+    /// </summary>
+    public Interval Sample(long windowStartTicks, long windowEndTicks, long worldEpoch)
+    {
+        long window = Math.Max(0, windowEndTicks - windowStartTicks);
+        if (window == 0) return new Interval(0, 0, 0, 0);
+        long meshTotal = 0, caveTotal = 0;
+        int activeWorkers = 0, skipped = 0;
+        for (int w = 0; w < slots.Length; w++)
+        {
+            if (!TryRead(slots[w], windowStartTicks, windowEndTicks, worldEpoch,
+                    out long mesh, out long cave, out bool active))
+            {
+                skipped++;
+                continue;
+            }
+            if (active) activeWorkers++;
+            // One worker's spans never overlap, so this only guards a clock anomaly.
+            if (mesh + cave > window)
+            {
+                cave = Math.Min(cave, window);
+                mesh = window - cave;
+            }
+            meshTotal += mesh;
+            caveTotal += cave;
+        }
+        return new Interval(window, meshTotal, caveTotal, activeWorkers, skipped);
+    }
+}
+
 
 /// <summary>
 /// The season's looks for a level-0 section being copied for meshing (LodFruitSeasonView,

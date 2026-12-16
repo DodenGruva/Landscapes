@@ -1,5 +1,8 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Globalization;
 using System.Security.Cryptography;
+using Microsoft.Data.Sqlite;
 
 namespace VintageHorizons.Checks;
 
@@ -77,6 +80,7 @@ public static class LoadingDifferentialChecks
         LateDiagonalArrivalIsCullingOnly(c);
         TallToShortWorkspaceReuse(c);
         MeshFieldDigestVerification(c);
+        MeshFieldStartupProbe(c);
     }
 
     /// <summary>
@@ -735,6 +739,168 @@ public static class LoadingDifferentialChecks
             Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
             try { Directory.Delete(dir, recursive: true); } catch { }
         }
+    }
+
+    static void MeshFieldStartupProbe(Check c)
+    {
+        string dir = Directory.CreateTempSubdirectory("vh-meshfield-startup-check-").FullName;
+        try
+        {
+            string dbPath = Path.Combine(dir, "startup.db");
+            var connectionString = new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false };
+            using (var conn = new SqliteConnection(connectionString.ConnectionString))
+            {
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "PRAGMA journal_mode=WAL; CREATE TABLE Section (Detail INTEGER, SX INTEGER, SZ INTEGER, Data BLOB, PRIMARY KEY (Detail, SX, SZ))";
+                cmd.ExecuteNonQuery();
+                cmd.CommandText = "INSERT INTO Section VALUES (@d, @x, @z, @blob)";
+                var detail = cmd.Parameters.Add("@d", SqliteType.Integer);
+                var sx = cmd.Parameters.Add("@x", SqliteType.Integer);
+                var sz = cmd.Parameters.Add("@z", SqliteType.Integer);
+                var blob = cmd.Parameters.Add("@blob", SqliteType.Blob);
+                // Four near L0s include a diagonal and tied distances. L0 (5,0) is
+                // inside the radius but too fine, and L1 (5,0) is outside the radius.
+                (int Level, int X, int Z)[] rows = [(1, 5, 0), (0, 1, 1), (0, 5, 0),
+                    (0, 1, 0), (2, 0, 0), (0, 0, 1), (1, 4, 0), (0, 0, 0)];
+                foreach (var (level, x, z) in rows)
+                {
+                    detail.Value = level;
+                    sx.Value = x;
+                    sz.Value = z;
+                    blob.Value = LodStore.SerializeV4(Fixtures.Snapshot(MakeSolidSection(8 + x + z), level, x, z));
+                    cmd.ExecuteNonQuery();
+                }
+            }
+
+            File.SetLastWriteTimeUtc(dbPath, new DateTime(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            DateTime sourceTimestamp = File.GetLastWriteTimeUtc(dbPath);
+            byte[] sourceBytes = File.ReadAllBytes(dbPath);
+            string[] probeArgs = ["meshfield", "--cache", dbPath, "--pose", "0.5,0.5",
+                "--range", "600", "--thresholds", "256,768,2048,4096,8192,16384", "--workers", "2", "--copy-cache"];
+            string quiet = RunMeshFieldProcess(c, probeArgs);
+            CheckSource();
+            string simulated = RunMeshFieldProcess(c, [.. probeArgs, "--startup-sim"]);
+            CheckSource();
+
+            long[] expectedKeys = [LodWorld.SectionKey(0, 0, 0), LodWorld.SectionKey(0, 0, 1),
+                LodWorld.SectionKey(0, 1, 0), LodWorld.SectionKey(0, 1, 1),
+                LodWorld.SectionKey(1, 4, 0), LodWorld.SectionKey(2, 0, 0)];
+            string expected = string.Join(',', expectedKeys.Order().Select(key => key.ToString(CultureInfo.InvariantCulture)));
+            const string keyPrefix = "meshfield startup keys: ";
+            c.Eq(expected, OutputValue(quiet, keyPrefix), "quiet startup selects the expected keys in ascending order");
+            c.Eq(expected, OutputValue(simulated, keyPrefix), "simulated startup selects the same sorted keys");
+            c.True(quiet.Contains("workers=2, sections=6, startupSim=False", StringComparison.Ordinal),
+                "quiet startup uses two workers and reports the selected count");
+            c.True(simulated.Contains("workers=2, sections=6, startupSim=True", StringComparison.Ordinal),
+                "--startup-sim is enabled on the second run");
+
+            const string digestPrefix = "meshfield startup SHA-256: ";
+            string digest = OutputValue(quiet, digestPrefix);
+            c.True(digest.Length == 64 && digest.All(Uri.IsHexDigit), "quiet startup reports a SHA-256 digest");
+            c.Eq(digest, OutputValue(simulated, digestPrefix), "combined cave and mesh digest agrees across fresh processes");
+
+            CheckExcludedNeighbor(replacementHeight: 1, "shortening");
+            CheckExcludedNeighbor(replacementHeight: null, "removing");
+
+            foreach (var (option, value) in new[] { ("--warmup", "16"), ("--level", "1"), ("--limit", "256") })
+                RunMeshFieldProcess(c, [.. probeArgs, option, value], rejectedOption: option);
+
+            string digestPath = Path.Combine(dir, "legacy-digests.txt");
+            string[] legacyArgs = ["meshfield", "--cache", dbPath, "--level", "0", "--limit", "2", "--warmup", "0", "--workers", "2"];
+            c.Eq(0, MeshField.Run([.. legacyArgs, "--diff", "--write-digests", digestPath]),
+                "legacy differential and digest writing modes accept the ordered row limit");
+            if (File.Exists(digestPath))
+            {
+                string[] orderedKeys = File.ReadAllLines(digestPath).Select(line => line.Split('\t')[0]).ToArray();
+                c.SeqEq(expectedKeys.Take(2).Select(key => key.ToString(CultureInfo.InvariantCulture)).ToArray(), orderedKeys,
+                    "legacy digest rows are limited in level, SX, SZ order");
+                c.Eq(0, MeshField.Run([.. legacyArgs, "--check-digests", digestPath]),
+                    "legacy digest verification accepts the digest file it wrote");
+            }
+
+            void CheckExcludedNeighbor(int? replacementHeight, string change)
+            {
+                using (var conn = new SqliteConnection(connectionString.ConnectionString))
+                {
+                    conn.Open();
+                    using var cmd = conn.CreateCommand();
+                    const string excludedRow = " WHERE Detail=1 AND SX=5 AND SZ=0";
+                    if (replacementHeight is int height)
+                    {
+                        cmd.CommandText = "UPDATE Section SET Data=@blob" + excludedRow;
+                        cmd.Parameters.AddWithValue("@blob", LodStore.SerializeV4(Fixtures.Snapshot(MakeSolidSection(height), 1, 5, 0)));
+                    }
+                    else
+                    {
+                        cmd.CommandText = "DELETE FROM Section" + excludedRow;
+                    }
+                    c.Eq(1, cmd.ExecuteNonQuery(), $"fixture changes one row when {change} L1 (5,0)");
+                }
+
+                string output = RunMeshFieldProcess(c, probeArgs);
+                c.Eq(expected, OutputValue(output, keyPrefix), $"startup selects the same keys after {change} excluded L1 (5,0)");
+                // L1 (4,0) is the only selected row bordering the changed L1 row.
+                c.Eq(digest, OutputValue(output, digestPrefix),
+                    $"selected L1 (4,0) contributes the same cave and mesh digest after {change} excluded L1 (5,0)");
+            }
+
+            void CheckSource()
+            {
+                c.SeqEq(sourceBytes, File.ReadAllBytes(dbPath), "startup preserves the source DB bytes");
+                c.Eq(sourceTimestamp, File.GetLastWriteTimeUtc(dbPath), "startup preserves the source DB write time");
+                c.SeqEq(new[] { dbPath }, Directory.GetFileSystemEntries(dir), "startup leaves no SQLite sidecars beside the source DB");
+            }
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    static string RunMeshFieldProcess(Check c, string[] args, string? rejectedOption = null)
+    {
+        var start = new ProcessStartInfo(Environment.ProcessPath!)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        if (string.Equals(Path.GetFileNameWithoutExtension(start.FileName), "dotnet", StringComparison.OrdinalIgnoreCase))
+            start.ArgumentList.Add(typeof(Program).Assembly.Location);
+        foreach (string arg in args) start.ArgumentList.Add(arg);
+
+        using Process child = Process.Start(start)!;
+        Task<string> stdout = child.StandardOutput.ReadToEndAsync();
+        Task<string> stderr = child.StandardError.ReadToEndAsync();
+        if (!child.WaitForExit(30000))
+        {
+            child.Kill();
+            child.WaitForExit();
+            c.True(false, "MeshField startup probe exceeded 30 seconds");
+            return "";
+        }
+        string error = stderr.GetAwaiter().GetResult().Trim();
+        if (rejectedOption == null)
+        {
+            c.Eq(0, child.ExitCode, $"MeshField startup probe exits successfully ({error})");
+        }
+        else
+        {
+            c.Eq(2, child.ExitCode, $"MeshField rejects --pose with {rejectedOption} ({error})");
+            c.True(error.Contains("--pose cannot be combined", StringComparison.Ordinal) &&
+                error.Contains(rejectedOption, StringComparison.Ordinal), $"MeshField explains why {rejectedOption} was rejected");
+        }
+        return stdout.GetAwaiter().GetResult();
+    }
+
+    static string OutputValue(string output, string prefix)
+    {
+        using var reader = new StringReader(output);
+        while (reader.ReadLine() is { } line)
+            if (line.StartsWith(prefix, StringComparison.Ordinal)) return line[prefix.Length..];
+        return "";
     }
 
     /// <summary>Prints the golden SHA-256 digest table for the current corpus (invoked via CLI if needed).</summary>

@@ -396,6 +396,8 @@ public partial class LodTerrainRenderer
             WaterDrawIndices += stats.Indices;
             WaterIndirectOitBatches = stats.Batches;
             WaterIndirectOitCommands = stats.Commands;
+            // Join telemetry: OIT water is a real submission too.
+            LoadingTelemetry.NoteFirstDraw(Environment.TickCount64, stats.Batches);
         }
 
         return outcome;

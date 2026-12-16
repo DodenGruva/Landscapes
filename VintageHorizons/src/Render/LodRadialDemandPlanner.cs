@@ -15,6 +15,19 @@ internal sealed class LodRadialDemandPlanner
     internal const int AnchorBlocks = LodRenderDirtyScheduler.PriorityCellBlocks;
     internal const int UnlimitedPlanningRadius = LodWorld.MaxLevelThreshold;
 
+    /// <summary>
+    /// The farthest distance a cached join can plan for: the player's far-view cap
+    /// (<c>.dlfar</c>, 0 = unlimited), never past the coarsest level's threshold. Shared with
+    /// the loading telemetry so its measured footprint is the planner's footprint. A cap above
+    /// <see cref="LodWorld.MaxLevelThreshold"/> is clamped here; the renderer's PlanRadialDemand
+    /// still passes the raw cap to the outward planner, so the telemetry reports such a cap as
+    /// truncated rather than silently changing scheduling.
+    /// </summary>
+    internal static int EffectivePlanningRadius(int farViewDistanceCap) =>
+        farViewDistanceCap > 0
+            ? Math.Min(farViewDistanceCap, LodWorld.MaxLevelThreshold)
+            : LodWorld.MaxLevelThreshold;
+
     readonly int sectorCount;
     readonly int outstandingLimit;
     readonly int requestsPerFrame;

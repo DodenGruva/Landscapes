@@ -213,8 +213,18 @@ public partial class LodTerrainRenderer : IRenderer
     public int StaleMeshResultsRejected { get; private set; }
     // Loading telemetry (measurement only; reset with the other interval stats).
     internal LodDrainStopStats ScheduleStops, UploadStops;
+    /// <summary>
+    /// <see cref="ScheduleStops"/>' combined Backlog split by cause (interval, reset with it):
+    /// the worker's pending-job queue was full, or the retained-snapshot byte cap was reached.
+    /// Kept apart so the pinned <see cref="LodDrainStopStats.Describe"/> format never changes.
+    /// </summary>
+    internal long ScheduleStopsPendingJobs, ScheduleStopsRetainedBytes;
+    /// <summary>Monotonic totals of the same split and of install overrun skip frames, never reset; the join timeline diffs them.</summary>
+    internal long TotalScheduleStopsPendingJobs, TotalScheduleStopsRetainedBytes, FrameInstallOverrunSkippedFrames;
     /// <summary>Join clocks and 32-block-cell coverage; the sampler runs about 4 times a second.</summary>
-    internal readonly LodLoadingTelemetry LoadingTelemetry = new();
+    /// <remarks>Full 32,768-block range only for benchmark joins (VINTAGEHORIZONS_FULL_JOIN_TELEMETRY=1).</remarks>
+    internal readonly LodLoadingTelemetry LoadingTelemetry =
+        new(fullRangeTelemetry: LodLoadingTelemetry.FullRangeFromEnvironment());
     public long FirstMeshPublications { get; private set; }
     public long ReplacementMeshPublications { get; private set; }
     public long FailedMeshResults { get; private set; }
@@ -1697,6 +1707,7 @@ public partial class LodTerrainRenderer : IRenderer
         MeshUploadItems = 0;
         StaleMeshResultsRejected = 0;
         ScheduleStops = default;
+        ScheduleStopsPendingJobs = ScheduleStopsRetainedBytes = 0;
         UploadStops = default;
         FirstMeshPublications = 0;
         ReplacementMeshPublications = 0;
@@ -3412,10 +3423,15 @@ public partial class LodTerrainRenderer : IRenderer
     /// </summary>
     void FreezeLoadingFootprint(long nowTick)
     {
-        int rangeBlocks = FarViewDistanceCap > 0 ? FarViewDistanceCap : LodLoadingTelemetry.DefaultRangeBlocks;
+        // Benchmark joins measure the planner's own effective radius (32,768 uncapped), so the
+        // footprint is the planned one; ordinary joins keep the dev.17 footprint (the cap, or
+        // 8,192 uncapped, at most 16,384). The raw cap is reported beside it either way.
+        int rangeBlocks = LoadingTelemetry.FullRangeTelemetry
+            ? LodRadialDemandPlanner.EffectivePlanningRadius(FarViewDistanceCap)
+            : FarViewDistanceCap > 0 ? FarViewDistanceCap : LodLoadingTelemetry.DefaultRangeBlocks;
         // Exact available section rows only (never HasDataSet, which includes synthetic ancestors).
         LoadingTelemetry.Freeze(nowTick, camPos.X, camPos.Z, rangeBlocks, world.AvailableDataSet,
-            (int)ApprovedViewDistance());
+            (int)ApprovedViewDistance(), configuredCapBlocks: Math.Max(0, FarViewDistanceCap));
     }
 
     /// <summary>One coverage sample: what would draw this instant, with no frustum, as 32-block cells.</summary>
@@ -3442,7 +3458,7 @@ public partial class LodTerrainRenderer : IRenderer
             LodLoadingTelemetry.CollectCoverageTree(
                 top, camPos.X, camPos.Z, StandInFix, clusterDrawingThisFrame,
                 opaqueSections.Contains, waterMeshes.ContainsKey, world.HasDataSet.Contains,
-                CoverageUncoveredChildren, LoadingTelemetry, isVanillaOwned);
+                CoverageUncoveredChildren, LoadingTelemetry, isVanillaOwned, opaqueWithheld.Contains);
         }
 
         // Eligible work still to do: dirty sections, builds/loads in flight, or unresolved radial demand.
@@ -4401,6 +4417,8 @@ public partial class LodTerrainRenderer : IRenderer
         if (worker.PendingMeshes >= maxWorkerMeshBacklog)
         {
             ScheduleStops.Backlog++;
+            ScheduleStopsPendingJobs++;
+            TotalScheduleStopsPendingJobs++;
             return;
         }
 
@@ -4667,11 +4685,17 @@ public partial class LodTerrainRenderer : IRenderer
                 TextureModeRevision = textureModeRevision,
                 LeafShape = LeafShape,
                 OpaqueOutput = DesiredOpaqueOutput(),
+                IsReplacement = HasAnyMesh(best),
             });
         }
 
         // Why this frame's scheduling stopped (telemetry only).
-        if (stoppedByRetainedCap) ScheduleStops.Backlog++;
+        if (stoppedByRetainedCap)
+        {
+            ScheduleStops.Backlog++;
+            ScheduleStopsRetainedBytes++;
+            TotalScheduleStopsRetainedBytes++;
+        }
         else if (snapshotBudget.LastRefusal != LodDrainRefusal.None) ScheduleStops.Record(snapshotBudget.LastRefusal);
         else if (meshBudget == 0 || loadBudget == 0 || examinations < 0) ScheduleStops.Count++;
         else if (snapshotBudget.Items > 0) ScheduleStops.Drained++;
@@ -8652,6 +8676,7 @@ public partial class LodTerrainRenderer : IRenderer
             }
             else
             {
+                FrameInstallOverrunSkippedFrames++;
                 FrameInstallSkipped?.Invoke();
             }
         }
@@ -8815,7 +8840,8 @@ public partial class LodTerrainRenderer : IRenderer
                 StandInQuartersPeak = activeStandInQuarters;
         }
         LastDrawCount = drawList.Count;
-        if (drawList.Count > 0) LoadingTelemetry.NoteFirstDraw(loadingNow);
+        // Selection only; the first draw is noted where the opaque pass actually submits.
+        if (drawList.Count > 0) LoadingTelemetry.NoteFirstSelected(loadingNow);
         LastTraversalCulledCount = traversalCulledThisFrame;
         LastSubtreeCulledCount = subtreeCulledThisFrame;
         SubtreeCulledNodes += subtreeCulledThisFrame;
@@ -8915,9 +8941,12 @@ public partial class LodTerrainRenderer : IRenderer
         // selected section and reuses list capacity; sorting is included in DrawCost so
         // its CPU price stays visible beside any GPU-side gain. The GPU timer ends after
         // command submission and is read only after a later frame reports it available.
+        long waterBatchesBefore = WaterDrawCalls;
         part = LodHitchMarks.EnterPart(HitchLodBetween, HitchLodOpaque);
         try { renderPaths.DrawOpaque(); }
         finally { part.Leave(); }
+        // Join telemetry: the first frame that actually submitted cached opaque batches.
+        LoadingTelemetry.NoteFirstDraw(Environment.TickCount64, LastIndirectBatches);
 
         // `.dlsky`: count sky still showing below the horizon now that all opaque terrain,
         // vanilla's and ours, is in the depth buffer. Off by default; draws nothing visible.
@@ -8933,6 +8962,8 @@ public partial class LodTerrainRenderer : IRenderer
         part = LodHitchMarks.EnterPart(HitchLodBetween, HitchLodWater);
         try { renderPaths.DrawWater(); }
         finally { part.Leave(); }
+        // Only water batches this pass actually submitted count, never a non-empty draw list.
+        LoadingTelemetry.NoteFirstDraw(Environment.TickCount64, (int)(WaterDrawCalls - waterBatchesBefore));
         CaptureWaterImage(waterFrame.UseOit ? "05-opaque-stage-end" : "05-after-cached-water",
             EnumFrameBuffer.Primary, depth: false);
 

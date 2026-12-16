@@ -12,6 +12,14 @@ public readonly record struct LodLoadResult(
 
 readonly record struct LodLoadRequest(long Key, long RequestId);
 
+/// <summary>
+/// Monotonic owning-thread install totals for the join timeline (telemetry only): cold installs
+/// paid a first texture/atlas classification, warm ones did not. Times are Stopwatch ticks.
+/// </summary>
+internal readonly record struct LodInstallTotals(
+    long ColdItems, long ColdTicks, long WarmItems, long WarmTicks,
+    long TravelDiscards, long ColdYields);
+
 /// <summary>An exact background-save acknowledgement awaiting owning-thread publication.</summary>
 /// <param name="Claims">
 /// The direct-import claims the snapshot carried (<see cref="LodSaveSnapshot.ColumnClaims"/>);
@@ -171,6 +179,11 @@ public class LodStorageThread : IDisposable
     public long PendingLoadResultBytes => Math.Max(0, Interlocked.Read(ref loadResultBytes));
     /// <summary>Highest estimated byte total ever waiting in the load-result queue.</summary>
     public long PeakLoadResultBytes => Volatile.Read(ref peakLoadResultBytes);
+
+    long readDecodeTicks, readDecodeCount;
+    /// <summary>Monotonic totals of background section reads (read + decode, Stopwatch ticks) for the join timeline.</summary>
+    internal (long Reads, long Ticks) ReadDecodeTotals =>
+        (Interlocked.Read(ref readDecodeCount), Interlocked.Read(ref readDecodeTicks));
     public long OldestLoadResultAgeMs => loadResults.TryPeek(out LodLoadResult oldest)
         ? Math.Max(0, Environment.TickCount64 - oldest.ReadyAtMilliseconds)
         : 0;
@@ -528,6 +541,7 @@ public class LodStorageThread : IDisposable
     {
         long key = request.Key;
         LodSection? section = null;
+        long readStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
             section = loadFunc?.Invoke(key);
@@ -537,6 +551,9 @@ public class LodStorageThread : IDisposable
             Interlocked.Increment(ref LoadErrors);
             try { FirstLoadError ??= e.ToString(); } catch { /* diagnostics must not kill the thread */ }
         }
+        // Read + decode time, monotonic; the join timeline diffs it (telemetry only).
+        Interlocked.Add(ref readDecodeTicks, Math.Max(0, System.Diagnostics.Stopwatch.GetTimestamp() - readStarted));
+        Interlocked.Increment(ref readDecodeCount);
 
         if (section != null) SectionsRead++;
 
