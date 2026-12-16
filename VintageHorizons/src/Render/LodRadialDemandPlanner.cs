@@ -69,7 +69,7 @@ internal sealed class LodRadialDemandPlanner
     // Read-only stall diagnostics for wave-barrier look-ahead (zero scheduling effect).
     internal long LookAheadWaitFrames { get; private set; }
     internal long LookAheadBudgetBlocked { get; private set; }
-    internal long LookAheadSameLaneAdmitted { get; private set; }
+    internal long LookAheadSameLaneBlocked { get; private set; }
     internal long LookAheadNoNextWave { get; private set; }
     internal long LookAheadAdmitted { get; private set; }
 
@@ -154,12 +154,12 @@ internal sealed class LodRadialDemandPlanner
                 for (int offset = 0; offset < sectorCount && requestBudget > 0; offset++)
                 {
                     int sector = (nextSector + offset) % sectorCount;
-                    if (!TryFindRequestableAtWave(sector, minimumWave,
-                        ready, pending, terminal, trackSameLane: false, out long key, out _)) continue;
+                    if (!TryFindRequestable(sector, minimumWave,
+                        ready, pending, terminal, out long key, out int keyWave)) continue;
                     sawRequestableAtMin = true;
                     if (!request(key)) continue;
 
-                    admitted[key] = minimumWave;
+                    admitted[key] = keyWave;
                     RequestsStarted++;
                     requestBudget--;
                     startedAny = true;
@@ -177,9 +177,8 @@ internal sealed class LodRadialDemandPlanner
             else
             {
                 // Every unresolved item at minimumWave is pending (not rejected): track continuous
-                // stall and allow bounded exact-wave look-ahead at minimumWave + 1 (including in
-                // lanes with a pending minimumWave straggler) after 150 ms while keeping two slots
-                // reserved for minimumWave retries and never reaching minimumWave + 2.
+                // stall and allow bounded one-wave look-ahead in other lanes after 150 ms while
+                // keeping two slots reserved for minimumWave retries.
                 if (stalledWave != minimumWave)
                 {
                     stalledWave = minimumWave;
@@ -202,24 +201,19 @@ internal sealed class LodRadialDemandPlanner
                     else
                     {
                         int admittedNow = 0;
-                        int sameLaneNow = 0;
-                        bool sawRequestableAtLookAhead = false;
                         while (lookAheadBudget > 0)
                         {
                             bool startedAny = false;
                             for (int offset = 0; offset < sectorCount && lookAheadBudget > 0; offset++)
                             {
                                 int sector = (nextSector + offset) % sectorCount;
-                                if (!TryFindRequestableAtWave(sector, lookAheadWave,
-                                    ready, pending, terminal, collectStallDiagnostics,
-                                    out long key, out bool sameLane)) continue;
-                                sawRequestableAtLookAhead = true;
+                                if (!TryFindRequestable(sector, lookAheadWave,
+                                    ready, pending, terminal, out long key, out int keyWave)) continue;
                                 if (!request(key)) continue;
 
-                                admitted[key] = lookAheadWave;
+                                admitted[key] = keyWave;
                                 RequestsStarted++;
                                 admittedNow++;
-                                if (sameLane) sameLaneNow++;
                                 lookAheadBudget--;
                                 startedAny = true;
                             }
@@ -232,9 +226,12 @@ internal sealed class LodRadialDemandPlanner
                             if (admittedNow > 0)
                             {
                                 LookAheadAdmitted += admittedNow;
-                                LookAheadSameLaneAdmitted += sameLaneNow;
                             }
-                            else if (!sawRequestableAtLookAhead)
+                            else if (HasBlockedCandidateAtWave(lookAheadWave, ready, pending, terminal))
+                            {
+                                LookAheadSameLaneBlocked++;
+                            }
+                            else
                             {
                                 LookAheadNoNextWave++;
                             }
@@ -342,28 +339,22 @@ internal sealed class LodRadialDemandPlanner
         return minimum;
     }
 
-    bool TryFindRequestableAtWave(int sector, int targetWave,
+    bool TryFindRequestable(int sector, int maximumWave,
         Predicate<long> ready, Predicate<long> pending, Predicate<long> terminal,
-        bool trackSameLane, out long key, out bool sameLaneBehindPending)
+        out long key, out int keyWave)
     {
         key = 0;
-        sameLaneBehindPending = false;
+        keyWave = 0;
         List<Candidate> lane = lanes[sector];
+        int laneWave = int.MaxValue;
         bool haveFallback = false;
         long fallbackKey = 0;
         foreach (Candidate candidate in lane)
         {
-            if (candidate.Wave < targetWave)
-            {
-                if (trackSameLane && !sameLaneBehindPending
-                    && !ready(candidate.Key) && !terminal(candidate.Key))
-                {
-                    sameLaneBehindPending = true;
-                }
-                continue;
-            }
-            if (candidate.Wave > targetWave) break;
-            if (ready(candidate.Key) || terminal(candidate.Key) || pending(candidate.Key)) continue;
+            if (ready(candidate.Key) || terminal(candidate.Key)) continue;
+            if (laneWave == int.MaxValue) laneWave = candidate.Wave;
+            if (candidate.Wave != laneWave || laneWave > maximumWave) break;
+            if (pending(candidate.Key)) continue;
             if (!haveFallback)
             {
                 haveFallback = true;
@@ -373,15 +364,33 @@ internal sealed class LodRadialDemandPlanner
             // Prefer an in-range same-wave cardinal neighbour of an already-admitted section
             // within this sector's turn so adjacent rows load together without pulling outer rings
             // or borrowing adjacency across waves during look-ahead.
-            if (IsAdjacentToAdmittedInWave(candidate.Key, targetWave))
+            if (IsAdjacentToAdmittedInWave(candidate.Key, laneWave))
             {
                 key = candidate.Key;
+                keyWave = laneWave;
                 return true;
             }
         }
         if (!haveFallback) return false;
         key = fallbackKey;
+        keyWave = laneWave;
         return true;
+    }
+
+    bool HasBlockedCandidateAtWave(int wave,
+        Predicate<long> ready, Predicate<long> pending, Predicate<long> terminal)
+    {
+        foreach (List<Candidate> lane in lanes)
+        {
+            foreach (Candidate candidate in lane)
+            {
+                if (candidate.Wave > wave) break;
+                if (candidate.Wave != wave) continue;
+                if (!ready(candidate.Key) && !terminal(candidate.Key) && !pending(candidate.Key))
+                    return true;
+            }
+        }
+        return false;
     }
 
     bool IsAdjacentToAdmittedInWave(long key, int wave)

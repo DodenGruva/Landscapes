@@ -550,10 +550,18 @@ public class LodTintRegistry
     }
 
     /// <summary>Atomically publish the completely refreshed ramp to the renderer.</summary>
-    public void CompleteRefresh()
+    public void CompleteRefresh() => CompleteRefresh(representative.Count);
+
+    /// <summary>
+    /// Atomically publish the slot table and advance readiness strictly through
+    /// <paramref name="sampledUpTo"/> so any slot registered after that cursor stays unready
+    /// until it is sampled.
+    /// </summary>
+    public void CompleteRefresh(int sampledUpTo)
     {
         BuildSlotTable();
-        readySlotCount = representative.Count;
+        int clamped = Math.Clamp(sampledUpTo, FirstDynamicSlot, representative.Count);
+        if (clamped > readySlotCount) readySlotCount = clamped;
         Version++;
     }
 
@@ -830,7 +838,11 @@ public class LodTintRegistry
     /// A new world must not briefly inherit the previous world's climate table. Existing
     /// slots stay registered, but tinted meshes wait until this world publishes them.
     /// </summary>
-    public void InvalidateReadiness() => readySlotCount = FirstDynamicSlot;
+    public void InvalidateReadiness()
+    {
+        readySlotCount = FirstDynamicSlot;
+        Array.Clear(slotReferenceTaken);
+    }
 
     /// <summary>
     /// Positions each tint is averaged over, on a lattice of this many blocks. A seasonal
@@ -1051,4 +1063,127 @@ public class LodTintRegistry
         share >= 0.999f ? 1f : (diluted - share) / (1f - share);
 
     static string Fmt(float r, float g, float b) => $"R{r:0.000} G{g:0.000} B{b:0.000}";
+}
+
+/// <summary>
+/// Tracks one incremental seasonal tint + climate refresh pass with separate tint-slot and
+/// climate-row cursors. Late tint slots never restart or wait on the 128-row climate pass once
+/// the initial table is live, and blocking startup/unready passes share a 1 ms per-frame sampling
+/// budget while non-blocking periodic refreshes stay at one unit per frame.
+/// </summary>
+internal struct LodSeasonalRefreshStepper
+{
+    public const double BlockingMaxMilliseconds = 1.0;
+
+    public bool Active { get; private set; }
+    public int TintSlot { get; private set; }
+    public int ClimateRow { get; private set; }
+
+    public void BeginFullPass()
+    {
+        Active = true;
+        TintSlot = LodTintRegistry.FirstDynamicSlot;
+        ClimateRow = 0;
+    }
+
+    public void Reset()
+    {
+        Active = false;
+        TintSlot = 0;
+        ClimateRow = 0;
+    }
+
+    /// <summary>
+    /// Sample an unready suffix of newly registered tint slots while no full pass is running,
+    /// without touching the climate field or resetting the periodic full-pass cadence.
+    /// </summary>
+    public static void StepIdleUnreadySlots(
+        int readySlotCount,
+        int totalTintSlots,
+        Action<int> sampleTintSlot,
+        Action<int> publishTintPrefix,
+        double maxMilliseconds = BlockingMaxMilliseconds,
+        Func<long>? timestamp = null,
+        long? ticksPerSecond = null)
+    {
+        int slot = Math.Max(LodTintRegistry.FirstDynamicSlot, readySlotCount);
+        if (slot >= totalTintSlots) return;
+
+        Func<long> clock = timestamp ?? System.Diagnostics.Stopwatch.GetTimestamp;
+        long freq = ticksPerSecond ?? System.Diagnostics.Stopwatch.Frequency;
+        long started = clock();
+        long budgetTicks = Math.Max(1L, (long)Math.Ceiling(maxMilliseconds * freq / 1000.0));
+        int sampled = 0;
+        while (slot < totalTintSlots)
+        {
+            if (sampled > 0 && clock() - started >= budgetTicks) break;
+            sampleTintSlot(slot++);
+            sampled++;
+        }
+        if (sampled > 0) publishTintPrefix(slot);
+    }
+
+    /// <summary>
+    /// Advance an active full pass. When blocking (<paramref name="initialized"/> is false or
+    /// <paramref name="hasUnreadySlots"/> returns true), samples multiple units up to
+    /// <paramref name="blockingMaxMilliseconds"/> per frame (always at least one unit); otherwise
+    /// advances exactly one unit per frame. Once tints catch up on an initialized world with
+    /// unready slots, publishes the sampled tint prefix immediately and lets climate rows continue
+    /// at one row per frame. Defers the final completion sweep to the next frame if sampling
+    /// already consumed the blocking budget.
+    /// </summary>
+    public void StepActiveFullPass(
+        bool initialized,
+        Func<bool> hasUnreadySlots,
+        Func<int> totalTintSlots,
+        int totalClimateRows,
+        Action<int> sampleTintSlot,
+        Action<int> sampleClimateRow,
+        Action<int> publishTintPrefix,
+        Action<int> completeFullPass,
+        double blockingMaxMilliseconds = BlockingMaxMilliseconds,
+        Func<long>? timestamp = null,
+        long? ticksPerSecond = null)
+    {
+        if (!Active) return;
+
+        Func<long> clock = timestamp ?? System.Diagnostics.Stopwatch.GetTimestamp;
+        long freq = ticksPerSecond ?? System.Diagnostics.Stopwatch.Frequency;
+        long started = clock();
+        long budgetTicks = Math.Max(1L, (long)Math.Ceiling(blockingMaxMilliseconds * freq / 1000.0));
+        int unitsDone = 0;
+
+        while (true)
+        {
+            bool blocking = !initialized || hasUnreadySlots();
+            if (unitsDone > 0 && (!blocking || clock() - started >= budgetTicks)) return;
+
+            int tintUnits = totalTintSlots();
+            if (TintSlot < tintUnits)
+            {
+                sampleTintSlot(TintSlot++);
+                unitsDone++;
+                if (initialized && TintSlot >= totalTintSlots() && hasUnreadySlots())
+                {
+                    publishTintPrefix(TintSlot);
+                }
+                continue;
+            }
+
+            if (ClimateRow < totalClimateRows)
+            {
+                sampleClimateRow(ClimateRow++);
+                unitsDone++;
+                continue;
+            }
+
+            // Both phases are done: if we already spent the sampling budget on this frame,
+            // leave the final sweep/publish for the next frame so sampling + sweep never stack.
+            if (unitsDone > 0 && clock() - started >= budgetTicks) return;
+
+            Active = false;
+            completeFullPass(TintSlot);
+            return;
+        }
+    }
 }

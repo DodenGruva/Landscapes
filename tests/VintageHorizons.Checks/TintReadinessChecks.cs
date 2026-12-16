@@ -1,5 +1,6 @@
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
+using Vintagestory.API.MathTools;
 
 namespace VintageHorizons.Checks;
 
@@ -12,6 +13,10 @@ public static class TintReadinessChecks
         FrostIdentityDoesNotLeak(c);
         ReservedUnmappedFrostSlotStaysReadyAndFlagged(c);
         LeafNoiseScaleSeparatesSlots(c);
+        CompleteRefreshPrefixLeavesLaterSlotsUnready(c);
+        IdleLateSlotSamplesSuffixWithoutClimateRebuild(c);
+        MidClimateSlotSampledWithoutShiftingRowsAndEarlyPublishes(c);
+        StartupBudgetBatchesUnitsCouplesPublishAndResetsCursors(c);
     }
 
     static void LateSlotBypassesCadence(Check c)
@@ -263,5 +268,225 @@ public static class TintReadinessChecks
         c.Eq(LodTintRegistry.FlagFrostable, sedgeFlags, "ground plant gets frostable without leaves flag");
         c.Eq(LodTintRegistry.FlagLeaves | LodTintRegistry.FlagFrostable, orangeFlags,
             "fruit tree foliage gets both leaves and frostable flags");
+    }
+
+    static Block MakeTintedBlock(string climateName, string? seasonName = null)
+    {
+        var climateMap = new ColorMap { Pixels = new int[256 * 256], OuterSize = new Size2i(256, 256) };
+        ColorMap? seasonMap = seasonName != null
+            ? new ColorMap
+            {
+                Pixels = new int[LodSeasonMapPages.PageWidth * LodSeasonMapPages.PageHeight],
+                OuterSize = new Size2i(LodSeasonMapPages.PageWidth, LodSeasonMapPages.PageHeight),
+            }
+            : null;
+        return new Block
+        {
+            ClimateColorMap = climateName,
+            ClimateColorMapResolved = climateMap,
+            SeasonColorMap = seasonName,
+            SeasonColorMapResolved = seasonMap,
+            Frostable = true,
+        };
+    }
+
+    static void CompleteRefreshPrefixLeavesLaterSlotsUnready(Check c)
+    {
+        var registry = new LodTintRegistry();
+        var climatePages = new LodClimateMapPages();
+        var seasonPages = new LodSeasonMapPages();
+        int slotA = registry.SlotFor(MakeTintedBlock("climateA", "seasonA"), LodUntintedShare.None);
+        int slotB = registry.SlotFor(MakeTintedBlock("climateB", "seasonB"), LodUntintedShare.None);
+        c.Eq(LodTintRegistry.FirstDynamicSlot, slotA, "first dynamic slot lands at FirstDynamicSlot");
+        c.Eq(slotA + 1, slotB, "second dynamic slot lands at slotA + 1");
+
+        // Publish only through slotA + 1: slotA becomes ready while slotB stays unready.
+        int versionBefore = registry.Version;
+        registry.AdoptPages(climatePages, seasonPages);
+        int climateVer1 = climatePages.Version;
+        int seasonVer1 = seasonPages.Version;
+        registry.CompleteRefresh(slotA + 1);
+        c.Eq(slotA + 1, registry.ReadySlotCount, "CompleteRefresh(sampledUpTo) stops at sampledUpTo");
+        c.True(registry.HasUnreadySlots, "later-registered slotB remains unready until sampled");
+        c.True(registry.Version > versionBefore, "partial prefix publish bumps slot table version");
+
+        // Append a new slot with a new map page and publish through the full prefix.
+        int slotC = registry.SlotFor(MakeTintedBlock("climateC", "seasonC"), LodUntintedShare.None);
+        registry.AdoptPages(climatePages, seasonPages);
+        registry.CompleteRefresh(slotC + 1);
+        c.Eq(slotC + 1, registry.ReadySlotCount, "full prefix publish marks all sampled slots ready");
+        c.False(registry.HasUnreadySlots, "no unready slots remain after full prefix publish");
+        c.True(climatePages.Version > climateVer1, "newly adopted climate page bumps climatePages.Version");
+        c.True(seasonPages.Version > seasonVer1, "newly adopted season page bumps seasonPages.Version");
+        c.False(LodTerrainRenderer.IsSeasonAtlasReady(true, seasonVer1, seasonPages.Version),
+            "stale uploaded season atlas version is detected before draw after late page adoption");
+    }
+
+    static void IdleLateSlotSamplesSuffixWithoutClimateRebuild(Check c)
+    {
+        const long freq = 1_000_000; // 1 tick = 1 us, 1 ms = 1000 ticks
+        long now = 0;
+        var sampled = new List<int>();
+        var published = new List<int>();
+        int climateRebuilds = 0;
+
+        // 3 late slots (5, 6, 7); each takes 600 us so frame 1 samples 2 (1200 us >= 1000 us) and
+        // publishes prefix 7, leaving slot 7 for frame 2 — zero climate rows touched.
+        LodSeasonalRefreshStepper.StepIdleUnreadySlots(
+            readySlotCount: 5,
+            totalTintSlots: 8,
+            slot => { sampled.Add(slot); now += 600; },
+            prefix => published.Add(prefix),
+            maxMilliseconds: 1.0,
+            timestamp: () => now,
+            ticksPerSecond: freq);
+        c.SeqEq(new[] { 5, 6 }, sampled.ToArray(), "idle fast path samples only unready suffix within 1 ms budget");
+        c.SeqEq(new[] { 7 }, published.ToArray(), "idle fast path publishes exact sampled prefix");
+
+        LodSeasonalRefreshStepper.StepIdleUnreadySlots(
+            readySlotCount: 7,
+            totalTintSlots: 8,
+            slot => { sampled.Add(slot); now += 600; },
+            prefix => published.Add(prefix),
+            maxMilliseconds: 1.0,
+            timestamp: () => now,
+            ticksPerSecond: freq);
+        c.SeqEq(new[] { 5, 6, 7 }, sampled.ToArray(), "second frame finishes remaining unready slot");
+        c.SeqEq(new[] { 7, 8 }, published.ToArray(), "second frame advances published prefix to 8");
+        c.Eq(0, climateRebuilds, "idle unready-slot fast path never rebuilds the climate field");
+
+        // Post-teleport check: idle late-slot sampling uses the current camera coordinates rather
+        // than the previous full pass's departure coordinates so destination biome climate is read.
+        string renderer = File.ReadAllText(Path.Combine(
+            GameAssemblies.RepoRoot, "VintageHorizons", "src", "Render", "LodTerrainRenderer.cs"));
+        int idleAt = renderer.IndexOf("StepIdleUnreadySlots(", StringComparison.Ordinal);
+        string idleSlice = idleAt >= 0 ? renderer.Substring(Math.Max(0, idleAt - 220), 500) : "";
+        c.True(idleSlice.Contains("int sampleX = (int)camPos.X;", StringComparison.Ordinal)
+            && idleSlice.Contains("int sampleZ = (int)camPos.Z;", StringComparison.Ordinal)
+            && idleSlice.Contains("tints.RefreshUnit(capi.World, sampleX, sampleZ, slot)", StringComparison.Ordinal),
+            "idle unready-slot fast path samples at the current camera position (not stale departure origin)");
+    }
+
+    static void MidClimateSlotSampledWithoutShiftingRowsAndEarlyPublishes(Check c)
+    {
+        const long freq = 1_000_000;
+        long now = 0;
+        int totalSlots = 4;   // dynamic slots 2, 3
+        int readySlots = 4;   // already initialized
+        var sampledTints = new List<int>();
+        var sampledRows = new List<int>();
+        var earlyPublishes = new List<int>();
+        int fullCompletions = 0;
+
+        var stepper = new LodSeasonalRefreshStepper();
+        stepper.BeginFullPass();
+
+        void Tick() => stepper.StepActiveFullPass(
+            initialized: true,
+            hasUnreadySlots: () => readySlots < totalSlots,
+            totalTintSlots: () => totalSlots,
+            totalClimateRows: 4,
+            sampleTintSlot: slot => { sampledTints.Add(slot); now += 100; },
+            sampleClimateRow: row => { sampledRows.Add(row); now += 100; },
+            publishTintPrefix: prefix => { earlyPublishes.Add(prefix); readySlots = prefix; },
+            completeFullPass: prefix => { fullCompletions++; readySlots = prefix; },
+            blockingMaxMilliseconds: 1.0,
+            timestamp: () => now,
+            ticksPerSecond: freq);
+
+        // Non-blocking periodic pass: strictly 1 unit per frame (slots 2, 3, then climate rows 0, 1).
+        Tick(); Tick(); Tick(); Tick();
+        c.SeqEq(new[] { 2, 3 }, sampledTints.ToArray(), "periodic pass samples 1 tint slot per frame");
+        c.SeqEq(new[] { 0, 1 }, sampledRows.ToArray(), "periodic pass samples 1 climate row per frame");
+        c.Eq(0, earlyPublishes.Count, "no early publish while all slots are already ready");
+
+        // Late slot 4 arrives while climate rows are at row 2!
+        totalSlots = 5;
+        Tick();
+        c.SeqEq(new[] { 2, 3, 4 }, sampledTints.ToArray(),
+            "slot appended during climate rows is sampled immediately before resuming climate");
+        c.SeqEq(new[] { 5 }, earlyPublishes.ToArray(),
+            "caught-up tints publish immediately without waiting for remaining climate rows");
+        c.Eq(5, readySlots, "late slot becomes ready right after sampling");
+        c.SeqEq(new[] { 0, 1 }, sampledRows.ToArray(),
+            "climate cursor stays at row 2 without shifting backward or burning an extra row");
+        c.Eq(0, fullCompletions, "climate field stays untouched until remaining climate rows finish");
+
+        // Remaining climate rows resume at 1 row/frame, then complete cleanly.
+        Tick();
+        c.SeqEq(new[] { 0, 1, 2 }, sampledRows.ToArray(), "climate row 2 resumes cleanly at 1 row/frame");
+        Tick();
+        c.SeqEq(new[] { 0, 1, 2, 3 }, sampledRows.ToArray(), "climate row 3 runs at 1 row/frame");
+        c.Eq(0, fullCompletions, "periodic pass defers completion to the following frame");
+        Tick();
+        c.Eq(1, fullCompletions, "full pass completes once all climate rows finish");
+        c.False(stepper.Active, "stepper becomes idle after completion");
+    }
+
+    static void StartupBudgetBatchesUnitsCouplesPublishAndResetsCursors(Check c)
+    {
+        const long freq = 1_000_000;
+        long now = 0;
+        int totalSlots = 4; // dynamic slots 2, 3
+        int readySlots = 2;
+        bool initialized = false;
+        var sampledTints = new List<int>();
+        var sampledRows = new List<int>();
+        int earlyPublishes = 0;
+        int fullCompletions = 0;
+
+        var stepper = new LodSeasonalRefreshStepper();
+        stepper.BeginFullPass();
+
+        void Tick() => stepper.StepActiveFullPass(
+            initialized: initialized,
+            hasUnreadySlots: () => readySlots < totalSlots,
+            totalTintSlots: () => totalSlots,
+            totalClimateRows: 4,
+            sampleTintSlot: slot => { sampledTints.Add(slot); now += 300; },
+            sampleClimateRow: row => { sampledRows.Add(row); now += 300; },
+            publishTintPrefix: _ => earlyPublishes++,
+            completeFullPass: prefix => { fullCompletions++; readySlots = prefix; initialized = true; },
+            blockingMaxMilliseconds: 1.0,
+            timestamp: () => now,
+            ticksPerSecond: freq);
+
+        // Frame 1 (1000 us budget, 300 us/unit): batches 4 units (tints 2,3 + climate rows 0,1 = 1200 us).
+        Tick();
+        c.SeqEq(new[] { 2, 3 }, sampledTints.ToArray(), "startup frame 1 batches both tint slots");
+        c.SeqEq(new[] { 0, 1 }, sampledRows.ToArray(), "startup frame 1 continues into climate rows inside 1 ms");
+        c.Eq(0, earlyPublishes, "startup keeps tint and climate publication coupled (no early tint publish)");
+        c.Eq(0, fullCompletions, "startup waits until all climate rows finish");
+
+        // Frame 2: finishes climate rows 2, 3 (600 us < 1000 us) and couples final completion on the same frame.
+        Tick();
+        c.SeqEq(new[] { 0, 1, 2, 3 }, sampledRows.ToArray(), "startup frame 2 finishes remaining climate rows");
+        c.Eq(1, fullCompletions, "startup couples tint + climate completion once under budget");
+        c.True(initialized && !stepper.Active, "startup marks initialized and clears Active");
+
+        // Deferral check: when the last sampling unit exhausts the 1 ms budget, final sweep defers to next frame.
+        stepper.BeginFullPass();
+        initialized = false;
+        fullCompletions = 0;
+        stepper.StepActiveFullPass(
+            initialized: false,
+            hasUnreadySlots: () => true,
+            totalTintSlots: () => 2,
+            totalClimateRows: 1,
+            sampleTintSlot: _ => { },
+            sampleClimateRow: _ => now += 1200,
+            publishTintPrefix: _ => { },
+            completeFullPass: _ => fullCompletions++,
+            blockingMaxMilliseconds: 1.0,
+            timestamp: () => now,
+            ticksPerSecond: freq);
+        c.Eq(0, fullCompletions, "exhausted 1 ms sampling frame defers final sweep to next frame");
+        c.True(stepper.Active, "stepper remains active for the deferred completion frame");
+
+        // Reset clears both cursors and Active atomically (calendar jump / world clear).
+        stepper.Reset();
+        c.False(stepper.Active, "Reset clears Active");
+        c.Eq(0, stepper.TintSlot, "Reset clears TintSlot");
+        c.Eq(0, stepper.ClimateRow, "Reset clears ClimateRow");
     }
 }

@@ -2397,8 +2397,7 @@ public partial class LodTerrainRenderer : IRenderer
     float pendingSnowLineY = 99999;
     long lastSeasonRefreshMs;
     bool seasonalStateInitialized;
-    bool seasonalRefreshActive;
-    int seasonalRefreshSlot;
+    LodSeasonalRefreshStepper seasonalRefresh;
     int seasonalRefreshX;
     int seasonalRefreshZ;
     double seasonalRefreshTotalDays;
@@ -3574,13 +3573,10 @@ public partial class LodTerrainRenderer : IRenderer
     void RefreshSeasonalState()
     {
         long now = Environment.TickCount64;
-        if (!seasonalRefreshActive)
+        if (!seasonalRefresh.Active)
         {
-            bool normalRefreshDue = LodTintRegistry.RefreshDue(
-                seasonalStateInitialized,
-                tints.HasUnreadySlots,
-                now - lastSeasonRefreshMs,
-                SeasonalRefreshIntervalMs);
+            bool fullRefreshDue = !seasonalStateInitialized
+                || now - lastSeasonRefreshMs >= SeasonalRefreshIntervalMs;
             bool packedNow = PackedDrawAvailable;
             bool packedModeChanged = seasonalStateInitialized
                 && publishedClimatePackedMode != packedNow;
@@ -3589,70 +3585,89 @@ public partial class LodTerrainRenderer : IRenderer
                 && publishedSnowObservationRevision != world.SnowStateObservationRevision
                 && now - world.LastSnowStateObservationChangeMs
                     >= SnowObservationRefreshDebounceMs;
-            if (!normalRefreshDue && !snowObservationRefreshDue && !packedModeChanged) return;
-
-            seasonalRefreshActive = true;
-            seasonalRefreshSlot = LodTintRegistry.FirstDynamicSlot;   // skip static slots 0 and 1
-            seasonalRefreshX = (int)camPos.X;
-            seasonalRefreshZ = (int)camPos.Z;
-            seasonalRefreshTotalDays = capi.World.Calendar.TotalDays;
-            seasonalRefreshSnowObservationRevision = world.SnowStateObservationRevision;
-            seasonalRefreshClimatePackedMode = packedNow;
-            // The engine's own season uniform, not Calendar.YearRel. The two differ by the
-            // column jitter colormap.vsh applies and the CPU colour call does not; taking the
-            // uniform means the mod reads the season map at the column the shader reads.
-            tints.BeginRefresh(capi.World, capi.Render.ShaderUniforms.SeasonRel);
-            climateField.BeginRefresh(seasonalRefreshX, seasonalRefreshZ,
-                capi.World.SeaLevel - 64f, NoSnowLineY());
-            pendingSnowLineY = CalculateSnowLine(seasonalRefreshX, seasonalRefreshZ);
+            if (fullRefreshDue || snowObservationRefreshDue || packedModeChanged)
+            {
+                seasonalRefresh.BeginFullPass();
+                seasonalRefreshX = (int)camPos.X;
+                seasonalRefreshZ = (int)camPos.Z;
+                seasonalRefreshTotalDays = capi.World.Calendar.TotalDays;
+                seasonalRefreshSnowObservationRevision = world.SnowStateObservationRevision;
+                seasonalRefreshClimatePackedMode = packedNow;
+                // The engine's own season uniform, not Calendar.YearRel. The two differ by the
+                // column jitter colormap.vsh applies and the CPU colour call does not; taking the
+                // uniform means the mod reads the season map at the column the shader reads.
+                tints.BeginRefresh(capi.World, capi.Render.ShaderUniforms.SeasonRel);
+                climateField.BeginRefresh(seasonalRefreshX, seasonalRefreshZ,
+                    capi.World.SeaLevel - 64f, NoSnowLineY());
+                pendingSnowLineY = CalculateSnowLine(seasonalRefreshX, seasonalRefreshZ);
+            }
+            else if (seasonalStateInitialized && tints.HasUnreadySlots)
+            {
+                // Idle between full passes: sample only the newly registered suffix at the current
+                // camera position (so a post-teleport late slot reads the destination's climate
+                // rather than an unloaded departure site) and the last full pass's SeasonRel,
+                // publishing immediately without re-walking the 128-row climate field or disturbing
+                // the 30-second full-pass schedule.
+                int sampleX = (int)camPos.X;
+                int sampleZ = (int)camPos.Z;
+                LodSeasonalRefreshStepper.StepIdleUnreadySlots(
+                    tints.ReadySlotCount,
+                    tints.RefreshUnitCount,
+                    slot => tints.RefreshUnit(capi.World, sampleX, sampleZ, slot),
+                    sampledUpTo =>
+                    {
+                        tints.AdoptPages(climatePages, seasonPages);
+                        tints.CompleteRefresh(sampledUpTo);
+                    });
+                return;
+            }
+            else
+            {
+                return;
+            }
         }
 
-        // Game climate and colour-map APIs are owning-thread state. Keep them here, but
-        // spread the calls over frames and publish only after the whole table is ready.
-        //
-        // One unit is one slot. The colour maps are no longer read per height - the shader
-        // applies the lapse rate at the vertex's own height - so this is back to what it was
-        // before the ramp, and the whole table republishes in as many frames as there are slots.
-        int tintUnits = tints.RefreshUnitCount;
-        if (seasonalRefreshSlot < tintUnits)
-        {
-            tints.RefreshUnit(capi.World, seasonalRefreshX, seasonalRefreshZ,
-                seasonalRefreshSlot++);
-            return;
-        }
+        // Game climate and colour-map APIs are owning-thread state. Blocking startup and unready
+        // tint scans share a 1 ms per-frame sampling budget so join meshing does not stall for
+        // ~150 frames; non-blocking periodic refreshes stay at one unit per frame.
+        seasonalRefresh.StepActiveFullPass(
+            seasonalStateInitialized,
+            () => tints.HasUnreadySlots,
+            () => tints.RefreshUnitCount,
+            climateField.RefreshRowCount,
+            slot => tints.RefreshUnit(capi.World, seasonalRefreshX, seasonalRefreshZ, slot),
+            row => climateField.RefreshRow(row, ClimateSampler),
+            sampledUpTo =>
+            {
+                // Intentional decoupling during an established periodic pass: meshes only wait on
+                // slot-table readiness, while climateField and snowLineY can stay on the previous
+                // live snapshot until the remaining 1-row/frame climate sweep completes.
+                tints.AdoptPages(climatePages, seasonPages);
+                tints.CompleteRefresh(sampledUpTo);
+            },
+            sampledUpTo =>
+            {
+                // What the refresh learned goes to disk, and anything the store answered while it
+                // ran is folded in for the next one. Both are handed to the section worker;
+                // neither touches SQLite from here.
+                if (ClimateStorage != null)
+                {
+                    while (ClimateStorage.TryTakeClimateResult(out LodClimateLoadResult loaded))
+                        ClimateMemory.Accept(loaded.Key, loaded.Data);
+                }
+                SaveClimateMemory();
 
-        // Then the climate field, one row of cells per frame on the same schedule. A row is
-        // 128 map-region lookups of which only the loaded ones cost a climate read, so it is
-        // cheaper per frame than a tint unit and it shares the tint's atomic publish.
-        int fieldRow = seasonalRefreshSlot - tintUnits;
-        if (fieldRow < climateField.RefreshRowCount)
-        {
-            climateField.RefreshRow(fieldRow, ClimateSampler);
-            seasonalRefreshSlot++;
-            return;
-        }
-
-        // What the refresh learned goes to disk, and anything the store answered while it ran
-        // is folded in for the next one. Both are handed to the section worker; neither touches
-        // SQLite from here.
-        if (ClimateStorage != null)
-        {
-            while (ClimateStorage.TryTakeClimateResult(out LodClimateLoadResult loaded))
-                ClimateMemory.Accept(loaded.Key, loaded.Data);
-        }
-        SaveClimateMemory();
-
-        // Pages before the table: the table records which page each slot reads, so a page has
-        // to exist before a slot is sent to it.
-        tints.AdoptPages(climatePages, seasonPages);
-        tints.CompleteRefresh();
-        climateField.CompleteRefresh();
-        snowLineY = pendingSnowLineY;
-        publishedSnowObservationRevision = seasonalRefreshSnowObservationRevision;
-        publishedClimatePackedMode = seasonalRefreshClimatePackedMode;
-        seasonalRefreshActive = false;
-        seasonalStateInitialized = true;
-        lastSeasonRefreshMs = now;
+                // Pages before the table: the table records which page each slot reads, so a page
+                // has to exist before a slot is sent to it.
+                tints.AdoptPages(climatePages, seasonPages);
+                tints.CompleteRefresh(sampledUpTo);
+                climateField.CompleteRefresh();
+                snowLineY = pendingSnowLineY;
+                publishedSnowObservationRevision = seasonalRefreshSnowObservationRevision;
+                publishedClimatePackedMode = seasonalRefreshClimatePackedMode;
+                seasonalStateInitialized = true;
+                lastSeasonRefreshMs = Environment.TickCount64;
+            });
     }
 
     float CalculateSnowLine(int px, int pz)
@@ -3829,7 +3844,7 @@ public partial class LodTerrainRenderer : IRenderer
                     // Cancel the 30-second seasonal timer so tints and climate refresh promptly too,
                     // while snowField publishes its own nearest-player rings immediately.
                     lastSeasonRefreshMs = 0;
-                    if (seasonalRefreshActive) seasonalRefreshActive = false;
+                    seasonalRefresh.Reset();
                     capi.Logger.Notification(
                         "[VintageHorizons] Seasonal snow calendar jump detected (delta={0:+0.0;-0.0;0.0}d, overrideChanged={1}, gen={2}).",
                         deltaDays, overrideChanged, CalendarJumpGeneration);
@@ -4205,14 +4220,14 @@ public partial class LodTerrainRenderer : IRenderer
         + $"outward {radialDemand.Describe()}";
 
     public string DescribeWaveLookAhead() =>
-        $"inner(wait {foundationDemand.LookAheadWaitFrames}, same-lane-admitted {foundationDemand.LookAheadSameLaneAdmitted}, "
+        $"inner(wait {foundationDemand.LookAheadWaitFrames}, same-lane {foundationDemand.LookAheadSameLaneBlocked}, "
         + $"budget {foundationDemand.LookAheadBudgetBlocked}, no-next {foundationDemand.LookAheadNoNextWave}, "
         + $"admitted {foundationDemand.LookAheadAdmitted}) / "
-        + $"outward(wait {radialDemand.LookAheadWaitFrames}, same-lane-admitted {radialDemand.LookAheadSameLaneAdmitted}, "
+        + $"outward(wait {radialDemand.LookAheadWaitFrames}, same-lane {radialDemand.LookAheadSameLaneBlocked}, "
         + $"budget {radialDemand.LookAheadBudgetBlocked}, no-next {radialDemand.LookAheadNoNextWave}, "
         + $"admitted {radialDemand.LookAheadAdmitted})";
 
-    public string DescribeTintReadiness() => seasonalRefreshActive
+    public string DescribeTintReadiness() => seasonalRefresh.Active
         ? $"{tints.ReadySlotCount}/{tints.SlotCount} slots ready (sampling)"
         : $"{tints.ReadySlotCount}/{tints.SlotCount} slots ready";
 
@@ -13798,9 +13813,8 @@ public partial class LodTerrainRenderer : IRenderer
         lastResidencyMs.Clear();
         meshEvictionOrder.Clear();
         meshEvictionQueued.Clear();
-        seasonalRefreshActive = false;
+        seasonalRefresh.Reset();
         seasonalStateInitialized = false;
-        seasonalRefreshSlot = 0;
         seasonalRefreshSnowObservationRevision = 0;
         publishedSnowObservationRevision = 0;
         seasonalRefreshClimatePackedMode = false;
