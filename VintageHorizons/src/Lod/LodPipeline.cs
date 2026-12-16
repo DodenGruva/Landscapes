@@ -347,6 +347,7 @@ public class LodPipeline
     readonly System.Func<int, (bool Valid, LodBlockClassification Value)> resolveBlockClassification;
     readonly System.Predicate<int> isBlockClassified;
     bool frameInstallPumpRanSinceLastTick;
+    public int PendingLoadRequests => storageThread?.PendingLoadRequests ?? 0;
     public int PendingLoadResults => storageThread?.PendingLoadResults ?? 0;
     public long PendingLoadResultBytes => storageThread?.PendingLoadResultBytes ?? 0;
     public long OldestLoadResultAgeMs => storageThread?.OldestLoadResultAgeMs ?? 0;

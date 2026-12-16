@@ -42,6 +42,9 @@ public static class LoadingCorrectnessChecks
         FrameLoadingBudgetAndOverrunDebt(c);
         SharedUploadDeadlineBlocksFreshUploadAfterDiscardOverrun(c);
         FrameInstallPumpAndTickFallbackBehavior(c);
+        CardinalPreloadEligibilityAndBounds(c);
+        SidePreloadPumpBackpressureAndResume(c);
+        SidePreloadDoesNotSuppressRadialAdmission(c);
         RendererWiring(c);
     }
 
@@ -985,6 +988,41 @@ public static class LoadingCorrectnessChecks
             && tintSlotBody.Contains("tintSlotByBlockId", StringComparison.Ordinal)
             && modSystem.Contains("tintSlotByBlockId.Clear();", StringComparison.Ordinal),
             "TintSlotOf evaluates TryTopSoilColor at most once, caches by block id, and clears on world leave");
+
+        // dev.15 read-ahead wiring: admission self-reads, decoupled side pre-load before mesh backlog,
+        // single-trip Restore on LoadsInFlight, side-only LoadsInFlight decoupled from RadialDemandPending,
+        // and 4-bucket assumed-side telemetry.
+        string requestMeshBody = Body(renderer, "bool RequestMesh(long key)");
+        c.True(requestMeshBody.Contains("world.RequestAsyncLoad != null", StringComparison.Ordinal)
+            && requestMeshBody.Contains("world.AvailableDataSet.Contains(key)", StringComparison.Ordinal)
+            && requestMeshBody.Contains("world.TryGetForRender(key, out _)", StringComparison.Ordinal)
+            && requestMeshBody.Contains("EnqueueSidePreloadSeed(key)", StringComparison.Ordinal),
+            "RequestMesh starts non-resident async reads for exact rows and enqueues L0-L3 side preload seeds");
+
+        int pendingAt = renderer.IndexOf("bool RadialDemandPending(long key)", StringComparison.Ordinal);
+        int pendingEnd = renderer.IndexOf("bool RadialDemandTerminal(long key)", pendingAt, StringComparison.Ordinal);
+        string pendingExpr = pendingAt >= 0 && pendingEnd > pendingAt
+            ? renderer.Substring(pendingAt, pendingEnd - pendingAt) : "";
+        c.True(pendingExpr.Contains("world.RenderDirty.Contains(key)", StringComparison.Ordinal)
+            && pendingExpr.Contains("meshJobInFlight.ContainsKey(key)", StringComparison.Ordinal)
+            && !pendingExpr.Contains("LoadsInFlight", StringComparison.Ordinal),
+            "RadialDemandPending tracks actual mesh obligations so side-only LoadsInFlight never suppresses admission");
+
+        int pruneCall = prepare.IndexOf("PruneRenderDirty();", StringComparison.Ordinal);
+        int preloadCall = prepare.IndexOf("PumpSidePreloads();", StringComparison.Ordinal);
+        int scheduleCall = prepare.IndexOf("ScheduleMeshJobs();", StringComparison.Ordinal);
+        c.True(pruneCall >= 0 && preloadCall > pruneCall && scheduleCall > preloadCall,
+            "PumpSidePreloads runs after PruneRenderDirty and before ScheduleMeshJobs (decoupled from mesh backlog)");
+
+        c.True(scheduleBody.Contains("AssumedSidesInFlight +=", StringComparison.Ordinal)
+            && scheduleBody.Contains("AssumedSidesCandidateUnrequested +=", StringComparison.Ordinal)
+            && scheduleBody.Contains("AssumedSidesRemote +=", StringComparison.Ordinal)
+            && scheduleBody.Contains("AssumedSidesNonCandidate +=", StringComparison.Ordinal),
+            "ScheduleMeshJobs commits assumed-side attribution only after snapshotBudget accepts the job");
+
+        c.True(modSystem.Contains("renderer.IsRemoteOnly = pipeline.RemoteOnly.Contains;", StringComparison.Ordinal)
+            && modSystem.Contains("renderer.ReadAheadBackpressure =", StringComparison.Ordinal),
+            "ModSystem wires RemoteOnly exclusion and storage backpressure into the renderer");
     }
 
     static void BlockClassificationCacheBehavior(Check c)
@@ -1371,6 +1409,231 @@ public static class LoadingCorrectnessChecks
         pipeline.Tick(scheduleLiveCaptures: false); // no frame pump ran -> tick fallback installs!
         c.True(pipeline.World.Sections.ContainsKey(kPaused2),
             "when frame rendering stops (minimized), tick fallback installs the remaining section");
+    }
+
+    static void CardinalPreloadEligibilityAndBounds(Check c)
+    {
+        var world = new LodWorld();
+        double camX = 5 * 64 + 32, camZ = 5 * 64 + 32;
+        long nk = LodWorld.SectionKey(0, 6, 5);
+        world.InstallStoredKey(0, 6, 5, applyToParent: false);
+
+        var candidates = new HashSet<long> { nk };
+        var remoteOnly = new HashSet<long>();
+
+        c.True(LodTerrainRenderer.IsEligibleLocalCardinalPreload(
+                nk, world, camX, camZ, farViewDistanceCap: 4096, candidates.Contains, remoteOnly.Contains),
+            "non-resident local in-range candidate side is eligible");
+
+        // RemoteOnly excluded.
+        remoteOnly.Add(nk);
+        c.False(LodTerrainRenderer.IsEligibleLocalCardinalPreload(
+                nk, world, camX, camZ, farViewDistanceCap: 4096, candidates.Contains, remoteOnly.Contains),
+            "RemoteOnly neighbor is excluded from local speculative pre-load");
+        remoteOnly.Clear();
+
+        // Synthetic HasDataSet-only ancestor (absent from AvailableDataSet) excluded.
+        long synthetic = LodWorld.SectionKey(1, 3, 2);
+        world.HasDataSet.Add(synthetic);
+        candidates.Add(synthetic);
+        c.False(LodTerrainRenderer.IsEligibleLocalCardinalPreload(
+                synthetic, world, camX, camZ, farViewDistanceCap: 4096, candidates.Contains, remoteOnly.Contains),
+            "HasDataSet-only synthetic ancestor is never eligible (cannot poison LoadFailed)");
+
+        // Outside active planner candidates excluded.
+        long nonCand = LodWorld.SectionKey(0, 4, 5);
+        world.InstallStoredKey(0, 4, 5, applyToParent: false);
+        c.False(LodTerrainRenderer.IsEligibleLocalCardinalPreload(
+                nonCand, world, camX, camZ, farViewDistanceCap: 4096, candidates.Contains, remoteOnly.Contains),
+            "neighbor outside active planner candidates is excluded");
+
+        // Mid-cell camera movement beyond FarViewDistanceCap or detail policy excluded even if still in candidates.
+        long farL0 = LodWorld.SectionKey(0, 100, 5);
+        world.InstallStoredKey(0, 100, 5, applyToParent: false);
+        candidates.Add(farL0);
+        c.False(LodTerrainRenderer.IsEligibleLocalCardinalPreload(
+                farL0, world, camX, camZ, farViewDistanceCap: 500, candidates.Contains, remoteOnly.Contains),
+            "neighbor beyond live FarViewDistanceCap is excluded even if still in cached candidates");
+        c.False(LodTerrainRenderer.IsEligibleLocalCardinalPreload(
+                farL0, world, camX, camZ, farViewDistanceCap: 0, candidates.Contains, remoteOnly.Contains),
+            "L0 neighbor finer than live WantedLevelForSq is excluded even without a far cap");
+
+        // Already in-flight, failed, or resident excluded.
+        world.LoadsInFlight.Add(nk);
+        c.False(LodTerrainRenderer.IsEligibleLocalCardinalPreload(
+                nk, world, camX, camZ, farViewDistanceCap: 4096, candidates.Contains, remoteOnly.Contains),
+            "already in-flight neighbor is skipped");
+        world.LoadsInFlight.Remove(nk);
+
+        world.LoadFailed.Add(nk);
+        c.False(LodTerrainRenderer.IsEligibleLocalCardinalPreload(
+                nk, world, camX, camZ, farViewDistanceCap: 4096, candidates.Contains, remoteOnly.Contains),
+            "load-failed neighbor is skipped");
+        world.LoadFailed.Remove(nk);
+
+        world.Sections[nk] = Fixtures.SolidSection();
+        c.False(LodTerrainRenderer.IsEligibleLocalCardinalPreload(
+                nk, world, camX, camZ, farViewDistanceCap: 4096, candidates.Contains, remoteOnly.Contains),
+            "already resident neighbor is skipped");
+    }
+
+    static void SidePreloadPumpBackpressureAndResume(Check c)
+    {
+        var world = new LodWorld();
+        var requested = new List<long>();
+        world.RequestAsyncLoad = key => requested.Add(key);
+
+        long seed = LodWorld.SectionKey(0, 5, 5);
+        long west = LodWorld.NeighborKey(seed, -1, 0);
+        long east = LodWorld.NeighborKey(seed, 1, 0);
+        long north = LodWorld.NeighborKey(seed, 0, -1);
+        long south = LodWorld.NeighborKey(seed, 0, 1);
+        long diag = LodWorld.NeighborKey(seed, 1, 1);
+        double camX = 5 * 64 + 32, camZ = 5 * 64 + 32;
+
+        world.InstallStoredKey(0, 5, 5, applyToParent: false);
+        world.InstallStoredKey(0, 4, 5, applyToParent: false); // west: eligible local
+        world.InstallStoredKey(0, 6, 5, applyToParent: false); // east: eligible local
+        world.InstallStoredKey(0, 5, 4, applyToParent: false); // north: RemoteOnly
+        world.HasDataSet.Add(south);                           // south: synthetic ancestor only
+        world.InstallStoredKey(0, 6, 6, applyToParent: false); // diag: must NOT be pre-loaded
+
+        var candidates = new HashSet<long> { seed, west, east, north, south, diag };
+        var remoteOnly = new HashSet<long> { north };
+
+        world.RenderDirty.Add(seed);
+        var seeds = new Queue<long>(new[] { seed });
+        var seedSet = new HashSet<long> { seed };
+
+        // 1. Backpressure on queued requests blocks without dropping seed.
+        int qDepth = LodTerrainRenderer.MaxReadAheadQueuedRequests;
+        int rItems = 0;
+        long rBytes = 0;
+        var res = LodTerrainRenderer.PumpSidePreloadsCore(
+            seeds, seedSet, world, camX, camZ, 4096, candidates.Contains, remoteOnly.Contains,
+            () => (qDepth, rItems, rBytes));
+        c.Eq(0, res.Started, "queued-request cap stops speculative pre-loads");
+        c.Eq(1, res.StoppedQueue, "records queue backpressure stop");
+        c.Eq(1, seeds.Count, "seed stays queued to resume when queue pressure clears");
+
+        // 2. Byte and item backpressure stop without dropping seed.
+        qDepth = 0;
+        rBytes = LodTerrainRenderer.MaxReadAheadPendingBytes;
+        res = LodTerrainRenderer.PumpSidePreloadsCore(
+            seeds, seedSet, world, camX, camZ, 4096, candidates.Contains, remoteOnly.Contains,
+            () => (qDepth, rItems, rBytes));
+        c.Eq(0, res.Started, "result-byte cap stops speculative pre-loads");
+        c.Eq(1, res.StoppedBytes, "records byte backpressure stop");
+        c.Eq(1, seeds.Count, "seed stays queued under byte pressure");
+
+        rBytes = 0;
+        rItems = LodTerrainRenderer.MaxReadAheadPendingItems;
+        res = LodTerrainRenderer.PumpSidePreloadsCore(
+            seeds, seedSet, world, camX, camZ, 4096, candidates.Contains, remoteOnly.Contains,
+            () => (qDepth, rItems, rBytes));
+        c.Eq(0, res.Started, "result-item cap stops speculative pre-loads");
+        c.Eq(1, res.StoppedBytes, "records result-queue backpressure stop on item cap");
+        c.Eq(1, seeds.Count, "seed stays queued under result-item pressure");
+        rItems = 0;
+
+        // 3. Per-frame count cap (maxStarts=1) starts west, keeps seed, then next frame starts east & dequeues seed.
+        rBytes = 0;
+        res = LodTerrainRenderer.PumpSidePreloadsCore(
+            seeds, seedSet, world, camX, camZ, 4096, candidates.Contains, remoteOnly.Contains,
+            () => (qDepth, rItems, rBytes), maxStarts: 1);
+        c.Eq(1, res.Started, "maxStarts=1 starts first eligible cardinal side");
+        c.Eq(1, res.StoppedCount, "records per-frame count stop");
+        c.Eq(1, seeds.Count, "seed stays at head until remaining sides finish");
+
+        res = LodTerrainRenderer.PumpSidePreloadsCore(
+            seeds, seedSet, world, camX, camZ, 4096, candidates.Contains, remoteOnly.Contains,
+            () => (qDepth, rItems, rBytes), maxStarts: 1);
+        c.Eq(1, res.Started, "next frame starts second eligible cardinal side");
+        c.Eq(0, seeds.Count, "seed dequeues once all eligible sides are started");
+        c.Eq(0, seedSet.Count, "seed set stays in sync with queue");
+
+        c.SeqEq(new[] { west, east }, requested, "only eligible local cardinal sides requested (no RemoteOnly, synthetic, or diagonal)");
+        c.False(world.RenderDirty.Contains(west) || world.RenderDirty.Contains(east),
+            "side pre-load is RAM-only and never adds neighbors to RenderDirty");
+        c.Eq(0, world.LoadFailed.Count, "synthetic ancestor was never requested and did not poison LoadFailed");
+
+        // 4. Pruned seed and coarse L4 seed dequeue cleanly with zero reads; null RequestAsyncLoad does nothing.
+        long coarse = LodWorld.SectionKey(4, 0, 0);
+        world.RenderDirty.Add(coarse);
+        seeds.Enqueue(coarse);
+        seedSet.Add(coarse);
+        long pruned = LodWorld.SectionKey(0, 9, 9);
+        seeds.Enqueue(pruned);
+        seedSet.Add(pruned);
+        res = LodTerrainRenderer.PumpSidePreloadsCore(
+            seeds, seedSet, world, camX, camZ, 4096, _ => true, null, null);
+        c.Eq(0, res.Started, "coarse L4 and non-dirty pruned seeds issue no side pre-loads");
+        c.Eq(0, seeds.Count, "and both are cleaned out of the seed queue");
+
+        world.RequestAsyncLoad = null;
+        seeds.Enqueue(seed);
+        seedSet.Add(seed);
+        res = LodTerrainRenderer.PumpSidePreloadsCore(
+            seeds, seedSet, world, camX, camZ, 4096, _ => true, null, null);
+        c.Eq(0, res.Started, "without RequestAsyncLoad, PumpSidePreloadsCore never triggers inline I/O");
+    }
+
+    static void SidePreloadDoesNotSuppressRadialAdmission(Check c)
+    {
+        var world = new LodWorld();
+        var diskReads = new List<long>();
+        world.RequestAsyncLoad = key => diskReads.Add(key);
+
+        long kA = LodWorld.SectionKey(0, 5, 5);
+        long kB = LodWorld.SectionKey(0, 6, 5);
+        world.InstallStoredKey(0, 5, 5, applyToParent: false);
+        world.InstallStoredKey(0, 6, 5, applyToParent: false);
+        double camX = 5 * 64 + 32, camZ = 5 * 64 + 32;
+
+        // Simulate kB already pre-loaded into LoadsInFlight (RAM-only, NOT in RenderDirty).
+        world.TryGetForRender(kB, out _);
+        c.True(world.LoadsInFlight.Contains(kB) && !world.RenderDirty.Contains(kB),
+            "pre-loaded neighbor starts in LoadsInFlight without a RenderDirty entry");
+
+        var planner = new LodRadialDemandPlanner(sectorCount: 1, outstandingLimit: 8, requestsPerFrame: 8);
+        var liveMeshes = new HashSet<long>();
+        var inFlightMeshes = new HashSet<long>();
+        Predicate<long> ready = liveMeshes.Contains;
+        // Exact renderer pending predicate: mesh obligations only, not side-only LoadsInFlight.
+        Predicate<long> pending = k => world.RenderDirty.Contains(k) || inFlightMeshes.Contains(k);
+        Predicate<long> terminal = world.LoadFailed.Contains;
+        Func<long, bool> request = k =>
+        {
+            bool added = world.RenderDirty.Add(k);
+            if (!world.Sections.ContainsKey(k) && world.RequestAsyncLoad != null
+                && world.AvailableDataSet.Contains(k)
+                && !world.LoadFailed.Contains(k) && !world.LoadsInFlight.Contains(k))
+            {
+                world.TryGetForRender(k, out _);
+            }
+            return added;
+        };
+
+        planner.Pump(world.AvailableDataSet, world.AvailableDataRevision, LodWorld.DetailPolicyRevision,
+            camX, camZ, 0, 2048, ready, pending, terminal, request, nowMs: 1000);
+        c.True(planner.ContainsCandidate(kA) && planner.ContainsCandidate(kB),
+            "planner exposes active candidate membership in O(1)");
+        c.True(world.RenderDirty.Contains(kA) && world.RenderDirty.Contains(kB),
+            "side-only pre-load does not suppress radial admission of kB");
+        c.Eq(2, planner.RequestsStarted, "both kA and kB admitted on the first pass");
+        c.Eq(2, diskReads.Count, "kB reuses its in-flight read with no duplicate disk request");
+
+        // Install both sections and verify single-trip completion + eviction safety.
+        world.InstallLoaded(kA, Fixtures.SolidSection());
+        world.InstallLoaded(kB, Fixtures.SolidSection());
+        world.EvictColdSections(camX, camZ, budget: 16);
+        c.True(world.Sections.ContainsKey(kA) && world.Sections.ContainsKey(kB),
+            "EvictColdSections never evicts in-range pre-loaded candidates");
+
+        // Pumping again while both are still in RenderDirty does NOT re-admit them (single trip).
+        planner.Pump(world.AvailableDataSet, world.AvailableDataRevision, LodWorld.DetailPolicyRevision,
+            camX, camZ, 0, 2048, ready, pending, terminal, request, nowMs: 1050);
+        c.Eq(2, planner.RequestsStarted, "no second admission trip after install");
     }
 
     static string Source(params string[] parts) => File.ReadAllText(Path.Combine(

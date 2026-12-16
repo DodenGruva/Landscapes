@@ -811,6 +811,9 @@ public partial class VintageHorizonsModSystem : ModSystem
         renderer.ReadyLoadInstallPump = (maxBytes, maxMs, maxItems) =>
             pipeline.PumpReadyLoadInstalls(maxBytes, maxMs, maxItems);
         renderer.FrameInstallSkipped = pipeline.MarkFrameInstallPumpSkipped;
+        renderer.IsRemoteOnly = pipeline.RemoteOnly.Contains;
+        renderer.ReadAheadBackpressure = () =>
+            (pipeline.PendingLoadRequests, pipeline.PendingLoadResults, pipeline.PendingLoadResultBytes);
         renderer.FruitSeason = CreateFruitSeason(renderer, pipeline);
         CreateSilhouettes();
         ApplySilhouetteSettings(ConfiguredSilhouetteSettings());
@@ -4493,6 +4496,15 @@ public partial class VintageHorizonsModSystem : ModSystem
                 pipeline.ClassifyCacheHits, pipeline.ClassifyCacheMisses, pipeline.ClassifyCacheClears,
                 renderer.StandInQuarterFrames, renderer.StandInParentFrames, renderer.StandInQuartersPeak,
                 pipeline.FillPumpCost.P95Us, pipeline.FillPumpCost.MaxUs);
+
+            Mod.Logger.Detail(
+                "  read-ahead: self {0}, side {1} (stops queue {2}, bytes {3}, count {4}) | "
+                + "assumed sides: inflight {5}, unrequested {6}, remote {7}, non-cand {8}",
+                renderer.SelfReadsStartedAtAdmission, renderer.SidePreloadsStarted,
+                renderer.SidePreloadsStoppedByQueue, renderer.SidePreloadsStoppedByBytes,
+                renderer.SidePreloadsStoppedByCount,
+                renderer.AssumedSidesInFlight, renderer.AssumedSidesCandidateUnrequested,
+                renderer.AssumedSidesRemote, renderer.AssumedSidesNonCandidate);
 
             Mod.Logger.Detail(
                 "  render gpu calls p95/p99/max us: upload {0:0}/{1:0}/{2:0} | dispose {3:0}/{4:0}/{5:0}",

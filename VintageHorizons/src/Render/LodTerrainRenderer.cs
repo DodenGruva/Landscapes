@@ -1658,6 +1658,15 @@ public partial class LodTerrainRenderer : IRenderer
     public long StandInQuarterFrames { get; private set; }
     public long StandInParentFrames { get; private set; }
     public int StandInQuartersPeak { get; private set; }
+    public long SelfReadsStartedAtAdmission { get; private set; }
+    public long SidePreloadsStarted { get; private set; }
+    public long SidePreloadsStoppedByQueue { get; private set; }
+    public long SidePreloadsStoppedByBytes { get; private set; }
+    public long SidePreloadsStoppedByCount { get; private set; }
+    public long AssumedSidesInFlight { get; private set; }
+    public long AssumedSidesCandidateUnrequested { get; private set; }
+    public long AssumedSidesRemote { get; private set; }
+    public long AssumedSidesNonCandidate { get; private set; }
 
     public void ResetPhaseCosts()
     {
@@ -1691,6 +1700,15 @@ public partial class LodTerrainRenderer : IRenderer
         StandInQuarterFrames = 0;
         StandInParentFrames = 0;
         StandInQuartersPeak = 0;
+        SelfReadsStartedAtAdmission = 0;
+        SidePreloadsStarted = 0;
+        SidePreloadsStoppedByQueue = 0;
+        SidePreloadsStoppedByBytes = 0;
+        SidePreloadsStoppedByCount = 0;
+        AssumedSidesInFlight = 0;
+        AssumedSidesCandidateUnrequested = 0;
+        AssumedSidesRemote = 0;
+        AssumedSidesNonCandidate = 0;
         OpaqueDrawCalls = 0;
         WaterDrawCalls = 0;
         OpaqueDrawVertices = 0;
@@ -1845,6 +1863,14 @@ public partial class LodTerrainRenderer : IRenderer
     readonly LodRadialDemandPlanner radialDemand = new(
         outstandingLimit: OutwardDemandOutstanding,
         requestsPerFrame: OutwardDemandRequestsPerFrame);
+    internal const int MaxSidePreloadsPerFrame = 16;
+    internal const int MaxSidePreloadSeedVisitsPerFrame = 64;
+    internal const int MaxReadAheadQueuedRequests = 48;
+    internal const long MaxReadAheadPendingBytes = 12L * 1024 * 1024;
+    internal const int MaxReadAheadPendingItems = 48;
+    readonly Queue<long> sidePreloadSeeds = new();
+    readonly HashSet<long> sidePreloadSeedSet = new();
+    readonly System.Func<long, bool> isInActiveDemand;
     readonly Predicate<long> keepRenderDirty;
     readonly Predicate<long> renderDirtyBlocked;
     readonly Predicate<long> radialDemandReady;
@@ -2316,6 +2342,12 @@ public partial class LodTerrainRenderer : IRenderer
 
     /// <summary>Notifies the pipeline when the per-frame install pump skips a frame for overrun debt.</summary>
     public Action? FrameInstallSkipped { get; set; }
+
+    /// <summary>True when a key is offered only by a remote/sibling source rather than local disk.</summary>
+    public System.Func<long, bool>? IsRemoteOnly { get; set; }
+
+    /// <summary>Current storage read-ahead backpressure (queued requests, ready results, ready result bytes).</summary>
+    public System.Func<(int PendingRequests, int PendingResults, long PendingResultBytes)>? ReadAheadBackpressure { get; set; }
 
     LodFrameLoadingBudget frameLoadBudget;
     double frameScheduleMaxMs = MeshSnapshotMaxMillisecondsPerFrame;
@@ -2817,6 +2849,7 @@ public partial class LodTerrainRenderer : IRenderer
                 ClearMeshesLegacy),
             gpuShadow,
             message => capi.Logger.Warning("{0}", message));
+        isInActiveDemand = IsInActiveDemand;
         keepRenderDirty = KeepRenderDirty;
         renderDirtyBlocked = RenderDirtyBlocked;
         radialDemandReady = HasAnyMesh;
@@ -3842,6 +3875,121 @@ public partial class LodTerrainRenderer : IRenderer
     float NoSnowLineY() => capi.World.BlockAccessor.MapSizeY + 24f;
 
 
+    bool IsInActiveDemand(long key) =>
+        foundationDemand.ContainsCandidate(key) || radialDemand.ContainsCandidate(key);
+
+    void EnqueueSidePreloadSeed(long key)
+    {
+        if (sidePreloadSeedSet.Add(key)) sidePreloadSeeds.Enqueue(key);
+    }
+
+    internal static bool IsEligibleLocalCardinalPreload(
+        long neighborKey,
+        LodWorld world,
+        double camX, double camZ, int farViewDistanceCap,
+        System.Func<long, bool> inActiveDemand,
+        System.Func<long, bool>? isRemoteOnly)
+    {
+        if (world.Sections.ContainsKey(neighborKey)) return false;
+        if (world.LoadFailed.Contains(neighborKey)) return false;
+        if (world.LoadsInFlight.Contains(neighborKey)) return false;
+        // Exact local-disk rows only: never request HasDataSet-only synthetic ancestors
+        // (which would permanently poison LoadFailed) and never speculate on remote keys.
+        if (!world.AvailableDataSet.Contains(neighborKey)) return false;
+        if (isRemoteOnly != null && isRemoteOnly(neighborKey)) return false;
+        if (!inActiveDemand(neighborKey)) return false;
+
+        double distSq = LodWorld.NearestDistanceSqTo(neighborKey, camX, camZ);
+        if (farViewDistanceCap > 0 && distSq > (double)farViewDistanceCap * farViewDistanceCap)
+            return false;
+        return LodWorld.KeyLevel(neighborKey) >= LodWorld.WantedLevelForSq(distSq);
+    }
+
+    internal static (int Started, int StoppedQueue, int StoppedBytes, int StoppedCount) PumpSidePreloadsCore(
+        Queue<long> seeds,
+        HashSet<long> seedSet,
+        LodWorld world,
+        double camX, double camZ, int farViewDistanceCap,
+        System.Func<long, bool> inActiveDemand,
+        System.Func<long, bool>? isRemoteOnly,
+        System.Func<(int PendingRequests, int PendingResults, long PendingResultBytes)>? backpressure,
+        int maxStarts = MaxSidePreloadsPerFrame,
+        int maxSeedVisits = MaxSidePreloadSeedVisitsPerFrame)
+    {
+        if (world.RequestAsyncLoad == null || seeds.Count == 0 || maxStarts <= 0 || maxSeedVisits <= 0)
+            return default;
+
+        int started = 0, visits = 0;
+        int stoppedQueue = 0, stoppedBytes = 0, stoppedCount = 0;
+        while (visits < maxSeedVisits && seeds.Count > 0)
+        {
+            long seed = seeds.Peek();
+            if (!world.RenderDirty.Contains(seed) || LodWorld.KeyLevel(seed) > 3)
+            {
+                seeds.Dequeue();
+                seedSet.Remove(seed);
+                visits++;
+                continue;
+            }
+
+            bool seedIncomplete = false;
+            for (int d = 0; d < 4; d++)
+            {
+                long nk = LodWorld.NeighborKey(seed, d == 0 ? -1 : d == 1 ? 1 : 0, d == 2 ? -1 : d == 3 ? 1 : 0);
+                if (!IsEligibleLocalCardinalPreload(nk, world, camX, camZ, farViewDistanceCap,
+                    inActiveDemand, isRemoteOnly))
+                {
+                    continue;
+                }
+
+                if (started >= maxStarts)
+                {
+                    stoppedCount++;
+                    seedIncomplete = true;
+                    break;
+                }
+                if (backpressure != null)
+                {
+                    (int pendingReqs, int pendingResults, long pendingBytes) = backpressure();
+                    if (pendingReqs >= MaxReadAheadQueuedRequests)
+                    {
+                        stoppedQueue++;
+                        seedIncomplete = true;
+                        break;
+                    }
+                    if (pendingBytes >= MaxReadAheadPendingBytes || pendingResults >= MaxReadAheadPendingItems)
+                    {
+                        stoppedBytes++;
+                        seedIncomplete = true;
+                        break;
+                    }
+                }
+
+                world.TryGetForRender(nk, out _);
+                started++;
+            }
+
+            if (seedIncomplete) break;
+            seeds.Dequeue();
+            seedSet.Remove(seed);
+            visits++;
+        }
+
+        return (started, stoppedQueue, stoppedBytes, stoppedCount);
+    }
+
+    void PumpSidePreloads()
+    {
+        (int started, int stoppedQueue, int stoppedBytes, int stoppedCount) = PumpSidePreloadsCore(
+            sidePreloadSeeds, sidePreloadSeedSet, world,
+            camPos.X, camPos.Z, FarViewDistanceCap,
+            isInActiveDemand, IsRemoteOnly, ReadAheadBackpressure);
+        SidePreloadsStarted += started;
+        SidePreloadsStoppedByQueue += stoppedQueue;
+        SidePreloadsStoppedByBytes += stoppedBytes;
+        SidePreloadsStoppedByCount += stoppedCount;
+    }
+
     /// <summary>Transfer one planner or content-change obligation into exact dirty ownership.</summary>
     bool RequestMesh(long key)
     {
@@ -3858,11 +4006,24 @@ public partial class LodTerrainRenderer : IRenderer
             return false;
         }
 
-        return world.RenderDirty.Add(key);
+        bool added = world.RenderDirty.Add(key);
+        // Start an async load immediately at admission time (never inline blocking I/O) so
+        // non-resident rows read while mesh workers are busy and finish in a single planner trip.
+        if (!world.Sections.ContainsKey(key) && world.RequestAsyncLoad != null
+            && world.AvailableDataSet.Contains(key)
+            && !world.LoadFailed.Contains(key) && !world.LoadsInFlight.Contains(key))
+        {
+            world.TryGetForRender(key, out _);
+            SelfReadsStartedAtAdmission++;
+        }
+        if (LodWorld.KeyLevel(key) <= 3 && world.RequestAsyncLoad != null)
+            EnqueueSidePreloadSeed(key);
+        return added;
     }
 
+    // Track actual mesh obligations only: side-only RAM pre-loads sit in LoadsInFlight without
+    // RenderDirty and must not suppress radial admission or trigger premature wave look-ahead.
     bool RadialDemandPending(long key) => world.RenderDirty.Contains(key)
-        || world.LoadsInFlight.Contains(key)
         || meshJobInFlight.ContainsKey(key);
 
     bool RadialDemandTerminal(long key) => world.LoadFailed.Contains(key)
@@ -4228,7 +4389,10 @@ public partial class LodTerrainRenderer : IRenderer
             {
                 if (world.LoadsInFlight.Contains(best))
                 {
-                    loadBudget--; // a reload is under way; radial demand retains responsibility
+                    // Keep the exact dirty obligation intact while the reload runs so the section
+                    // snapshots immediately upon arrival without a second radial admission trip.
+                    world.RenderDirty.Restore(best);
+                    loadBudget--;
                 }
                 else
                 {
@@ -4277,6 +4441,7 @@ public partial class LodTerrainRenderer : IRenderer
             // meant to end in nothing, and forcing it resident to prove that would pull
             // the whole cache into memory one ring at a time.
             byte assumedCovered = 0;
+            int jobAssumedInFlight = 0, jobAssumedUnrequested = 0, jobAssumedRemote = 0, jobAssumedNonCand = 0;
             for (int d = 0; d < 4; d++)
             {
                 long nk = LodWorld.NeighborKey(best, d == 0 ? -1 : d == 1 ? 1 : 0, d == 2 ? -1 : d == 3 ? 1 : 0);
@@ -4290,6 +4455,11 @@ public partial class LodTerrainRenderer : IRenderer
                 else if (world.HasDataSet.Contains(nk) && !world.LoadFailed.Contains(nk))
                 {
                     assumedCovered |= (byte)(1 << d);
+                    if (world.LoadsInFlight.Contains(nk)) jobAssumedInFlight++;
+                    else if (IsRemoteOnly != null && IsRemoteOnly(nk)) jobAssumedRemote++;
+                    else if (world.AvailableDataSet.Contains(nk) && isInActiveDemand(nk))
+                        jobAssumedUnrequested++;
+                    else jobAssumedNonCand++;
                 }
             }
 
@@ -4313,6 +4483,10 @@ public partial class LodTerrainRenderer : IRenderer
                 world.RenderDirty.Restore(best);
                 break;
             }
+            AssumedSidesInFlight += jobAssumedInFlight;
+            AssumedSidesCandidateUnrequested += jobAssumedUnrequested;
+            AssumedSidesRemote += jobAssumedRemote;
+            AssumedSidesNonCandidate += jobAssumedNonCand;
 
             var neighbors = new SectionSnapshot?[neighborSections.Length];
             bool[]? leafPlanesHere = LodWorld.KeyLevel(best) == 0 ? leafPlanes : null;
@@ -8414,6 +8588,17 @@ public partial class LodTerrainRenderer : IRenderer
         try { PruneRenderDirty(); }
         finally { prunePart.Leave(); }
         PruneCost.Add(phaseStart);
+
+        // Decoupled bounded local cardinal side RAM pre-load: runs before ScheduleMeshJobs so
+        // disk reads keep moving even when the mesh worker backlog is full.
+        if (frameLoadSpentMs < LodFrameLoadingBudget.DefaultFrameLoadMaxMilliseconds
+            && sidePreloadSeeds.Count > 0
+            && (!capi.IsGamePaused || ContinueLoadingWhilePaused))
+        {
+            long preloadStart = Stopwatch.GetTimestamp();
+            PumpSidePreloads();
+            frameLoadSpentMs += (Stopwatch.GetTimestamp() - preloadStart) * 1000.0 / Stopwatch.Frequency;
+        }
 
         phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
         frameScheduleMaxMs = LodFrameLoadingBudget.RemainingStageBudgetMs(
@@ -13357,6 +13542,8 @@ public partial class LodTerrainRenderer : IRenderer
         CancelInFlightMeshJobs();
         activeMeshJobs.Clear();
         sideWaitFirstMs.Clear();
+        sidePreloadSeeds.Clear();
+        sidePreloadSeedSet.Clear();
         meshJobInFlight.Clear();
         meshBuildFailureRetries.Clear();
         lastResidencyMs.Clear();

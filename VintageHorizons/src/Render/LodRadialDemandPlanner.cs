@@ -49,6 +49,7 @@ internal sealed class LodRadialDemandPlanner
     internal int RequiredCount { get; private set; }
     internal int ReadyCount { get; private set; }
     internal int PendingCount => admitted.Count;
+    internal bool ContainsCandidate(long key) => candidateKeys.Contains(key);
     internal int RequestsStarted { get; private set; }
     internal int RebuildCount { get; private set; }
     internal int CurrentWave { get; private set; } = -1;

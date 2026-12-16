@@ -161,6 +161,7 @@ public class LodStorageThread : IDisposable
     bool HasLoadResultCapacity() => loadResults.IsEmpty
         || (loadResults.Count < LoadResultMaxItems && Volatile.Read(ref loadResultBytes) < LoadResultMaxBytes);
 
+    public int PendingLoadRequests => loadRequests.Count;
     public int PendingLoadResults => loadResults.Count;
     public long PendingLoadResultBytes => Math.Max(0, Interlocked.Read(ref loadResultBytes));
     /// <summary>Highest estimated byte total ever waiting in the load-result queue.</summary>
