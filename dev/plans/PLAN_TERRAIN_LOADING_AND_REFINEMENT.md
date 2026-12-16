@@ -1,11 +1,8 @@
 # Faster terrain loading and refinement
 
-**Implementation plan · 2026-12-15 · Proposed · Baseline 0.5.5-dev.8**
+**Implementation plan · 2026-12-15 · Section 6 Steps 0–5 completed (`0.5.5-dev.9`–`dev.17`, [Session 159](../sessions/SESSION_159.md)) · Baseline 0.5.5-dev.8**
 
-The playable baseline is `765a52e` from [Session 158](../sessions/SESSION_158.md). The investigation
-used the source at `766a2bb`. Section 2 separates the isolated prototype results from the
-scheduling model. The remaining design proposals still need implementation and testing.
-No phase has shipped.
+The playable baseline was `765a52e` from [Session 158](../sessions/SESSION_158.md) (source audited at `766a2bb`). All approved Section 6 steps shipped and were verified offline and live in `0.5.5-dev.9` through `0.5.5-dev.17` (`5c02bac`); Piece D, Phase 5B direct descent, and Phase 6 return cache remain deferred as separate owner-approved proposals.
 
 ## 1. What the player should see
 
@@ -523,3 +520,44 @@ supersede the phase order and scope boundaries above while preserving the origin
      multi-child quarter swap) and Phase 6 (finished-geometry side cache). Revisit either only as
      a separate owner-approved plan if measured post-Step-4 ordinary loading still misses the
      5–10 s target.
+
+## 7. Completion ledger (2026-12-15 · Session 159)
+
+All approved Section 6 steps were implemented, verified on Vintage Story `1.22.0` and `1.22.7`
+(`111,011` assertions, `0` failures on `0.5.5-dev.17`), 4-AI reviewed, and owner-tested live:
+
+- **Step 0 (`0.5.5-dev.9`, `8ef2388`):** Publication-time seam recheck, terminal faulted mesh jobs
+  with bounded retries and job-ID release, and adoption-gated load repairs.
+- **Step 1 (`0.5.5-dev.10`, `177c58f`):** Baseline loading telemetry (`LodDrainStopStats`, 4 Hz
+  selected coverage, frozen baseline cell footprint), `LoadingDifferentialChecks` (11 golden
+  SHA-256 digests), and `MeshField` CLI. Baseline stationary join: `3.6 s` first mesh, `80.2 s` to
+  `1,200` meshes.
+- **Step 2 (`0.5.5-dev.11`, `024bdfd`):** Fed existing workers (`4 MiB` install cap, split copy vs
+  `64 MiB` retained ceiling, bounded zero-GPU upload discard drain, bounded storage read-ahead).
+- **Step 3 (`0.5.5-dev.12`, `c5a1121`):** Zero-diff Phase 1 cave-cull and mesher CPU shortcuts
+  (`3.78×` L0 / `5.58×` L1 on 384 real-cache sections) + Frame-1 `(0,0,0)` `CameraPos` sync guard.
+- **Step 4 (`0.5.5-dev.13`, `0c3a744`):** Cooperative `MeshCancellation`, in-sector cardinal side
+  priority, 100 ms soft-preference ready-overtake, 150 ms 1-wave look-ahead with 2-slot reserve,
+  shared `32/8` planner capacity transfer, and 6-worker / 6-schedule scaling (`1,200` meshes in
+  `23.8 s`).
+- **Phase 2A/2B (`0.5.5-dev.14`, `ffcb3b8`):** `LodBlockClassificationCache` (`99.27%` hit rate),
+  `TintSlotOf` caching, and per-frame `PumpReadyLoadInstalls` (`1 ms / 4 MiB / 8 items`,
+  cold-item-only-first, shared `3 ms` ceiling with overrun skip debt, `0/0/0` game tick hitches,
+  `loadQ peak` `16.5 → 7.2 MiB`).
+- **Seam-repair elimination (`0.5.5-dev.15`, `b1ed07e`):** Admission-time async self-reads,
+  single-trip `RenderDirty.Restore(best)`, and decoupled bounded local cardinal side RAM
+  pre-loading (`PumpSidePreloads`). Live stationary join (11,689 cached sections): seam repairs
+  `1,919 → 174` (**-90.9%**), replacements `1,713 → 176` (**-89.7%**), builds/unique section
+  `2.30× → 1.13×`, `first / 100 / 300 / 600 / 1,200` meshes **`2.4 / 5.4 / 9.0 / 14.4 / 18.0 s`**
+  (**4.5× faster**), `any 50%` `2.5 s`, `target 100%` **`19.5 s`**, `0/0/0` tick hitches, `0`
+  settled GC pauses `≥ 10 ms`.
+- **Step 5 / Phase 5A (`0.5.5-dev.16` `59c52f3`, `0.5.5-dev.17` `5c02bac`):** Saturated A–B–A
+  teleport cleanup with uninterpolated `Entity.Pos` + consecutive `≥ 64`-block jump-burst
+  detection (`dev.17`), `RequiredLoads` ownership (`EnsureResident` + centralized `ReleaseInFlight`
+  + monotonic `RequestId`), pre-palette `CancelLoaded` discard, cooperative travel mesh
+  cancellation, and zero-GPU pre-upload rejection preserving live repairs. Live A–B–A–B–A run
+  (12,429 sections, four 2,100-block `/tp` jumps): `4/4` jumps detected on the jump frame
+  (`cancelled 18` jobs + `1` pre-upload reject on the first saturated jump, `1,200` meshes
+  `21.2 → 19.3 s`, `0` queued storage reads, `0/0/0` tick hitches, `0` errors).
+- **Deferred:** Piece D quarter-completion ordering, cold block-classification pre-warm study,
+  Phase 5B direct descent, and Phase 6 finished-geometry return cache.

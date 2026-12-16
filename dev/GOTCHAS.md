@@ -8112,3 +8112,73 @@ Installs stay copy-only (`cp -n`), which kept the owner's installed `dev.68` int
 **Safer action:** Enforce strict copy-on-write immutability on `LodSection.Runs` and `ColumnStart` after publication (`ColumnRuns` returns `ReadOnlySpan<ulong>`, `SetColumn` always allocates new arrays) and share them zero-copy in `LodSaveSnapshot.Of` while keeping `Captured`/snow masks cloned and `EstimatedBytes` conservative (`0.5.5-dev.8`, pinned by `FrozenTerrainArrays` and `InFlightTerrainSnapshot`). Cut offline total process allocations `17–23%` (`-17 to -39 MB/s` pure LOH) and live server main-thread LOH from `74–96 MB/s` down to `36.6–58.0 MB/s` (`7–10` Gen2 GCs/min, slowest-1% frame times `7.3 ms`).
 
 **Found:** 2026-12-14, Session 158 (live `.dlhitch` logs on `dev.7` + 3-AI audit; verified offline and in game on `dev.8`).
+
+### G492 - Missing-side races, faulted mesh jobs, and discarded-load side effects corrupt loading convergence
+
+**Symptom:** A neighbour landing while a mesh was building left its missing-side repair unqueued; a throwing `BuildMesh` permanently stranded its key in `meshJobInFlight`; and a background load that lost to newer live data still credited `PaletteEntriesRepaired` and called `World.MarkChanged`.
+
+**Cause:** Publication recorded `AssumedCoveredSides` verbatim without re-checking RAM; `LodWorker.MeshLoop` swallowed exceptions without emitting a terminal result; and `LodWorld.InstallLoaded` returned `void`.
+
+**Safer action:** Re-check `AssumedCoveredSides` at publication (`RecordPublishedSeamGuesses`), always emit terminal `MeshResult.Failed` with job-ID-gated slot release and `InputRevision`-scoped retry caps (`TryReleaseMeshJob`, `HandleMeshBuildFailure`), and gate load-repair side effects on `bool InstallLoaded` adoption (`0.5.5-dev.9`, pinned in `LoadingCorrectnessChecks`).
+
+**Found:** 2026-12-15, Session 159 (pre-implementation source audit of `766a2bb`; fixed in Step 0 `dev.9`).
+
+### G493 - Unsynced Frame-1 `(0,0,0)` `CameraPos` freezes join coverage telemetry on empty origin
+
+**Symptom:** `Coverage:` join milestones printed `-/-/-/-` for `any 50%` and froze against an empty cell footprint at `(0,0)` instead of the player's spawn coordinates.
+
+**Cause:** On Frame 1 before player data finishes syncing, `Entity.CameraPos` can report `(0,0,0)` while `Entity.Pos` already holds the player's real coordinates.
+
+**Safer action:** Gate join coverage freeze and frame sampling on `playerReady && LodLoadingTelemetry.IsUsableCamera(cam, pos)` (rejecting `(0,0,0)` camera when entity position is non-zero while still permitting genuine `(0,0,0)` spawns; `0.5.5-dev.12`).
+
+**Found:** 2026-12-15, Session 159 (`dev.10`–`dev.11` live logs; fixed in `dev.12`).
+
+### G494 - 20 Hz tick load installation and uncached block classification peg `loadQ` and hitch game ticks
+
+**Symptom:** Even with fast Zstd storage reads and 6 mesh workers, `loadQ` stayed pegged at `16.5 MiB` while `InstallLoadedSections` hit its 2 ms tick cap `285` times (p99 `17.5 ms`).
+
+**Cause:** Installing sections only on the 20 Hz game tick repeated `FlagsFor`, `TintSlotOf` (including duplicate `TryTopSoilColor`), `StableColorOf`, and `ResolveTextureSlot` on every palette entry across every arriving section, and stacked cold atlas/PNG decodes onto warm sections.
+
+**Safer action:** Cache block classification (`LodBlockClassificationCache`, `99.27%` hit rate) and `TintSlotOf` by block ID, and pump ready loads on rendered frames (`PumpReadyLoadInstalls`: `1 ms / 4 MiB / 8 items`, cold-item-only-first including fruit-tree variants, shared 3 ms ceiling with overrun skip-debt, visible paused-frame ownership; `0.5.5-dev.14`, cutting `loadQ peak` `16.5 → 7.2 MiB` and game tick hitches to `0/0/0`).
+
+**Found:** 2026-12-15, Session 159 (`dev.13` live logs; fixed in `dev.14`).
+
+### G495 - Coupling disk reads to mesh backlog and skipping cardinal side pre-loads drives 2.30× seam-repair churn
+
+**Symptom:** After removing the install bottleneck (`dev.14`), 6 workers stayed saturated (`schedule backlog 4,122/5,146` frames) yet built `3,391` snapshots (`539.8 MiB`) for only `1,476` unique sections (`2.30×`) with `1,919` seam repairs.
+
+**Cause:** `TryGetForRender` ran inside `ScheduleMeshJobs` only *after* `worker.PendingMeshes >= maxWorkerMeshBacklog` returned early (stalling disk reads on 80% of frames), `ScheduleMeshJobs` dropped `best` from `RenderDirty` when starting a reload (forcing a second admission trip), and outward cardinal sides were not pre-loaded into RAM so 100 ms soft-wait ready-overtake rarely fired.
+
+**Safer action:** Start exact-row non-resident async reads immediately at admission (`RequestMesh`), retain dirty obligations across reloads with `RenderDirty.Restore(best)`, decouple side-only `LoadsInFlight` from `RadialDemandPending`, and pump bounded local cardinal side RAM pre-loads (`PumpSidePreloads`, excluding synthetic ancestors and `RemoteOnly`) before `ScheduleMeshJobs` (`0.5.5-dev.15`, cutting seam repairs `-90.9%` to `174` and builds/section to `1.13×`).
+
+**Found:** 2026-12-15, Session 159 (`dev.14` live logs; fixed in `dev.15`).
+
+### G496 - Direct `LoadsInFlight.Remove` calls leak `RequiredLoads`, and late local nulls can clobber remote reroutes
+
+**Symptom:** Adding `RequiredLoads` for non-renderer owners (mips, captures, eager fills, imports) can leak entries if remote paths remove `LoadsInFlight` directly, and a late local `null` arriving after `LodRemoteKeySet.Offer` reroutes a key can clear the newer remote attempt and permanently poison `LoadFailed`.
+
+**Cause:** `LodRemoteKeySet` had five direct `world.LoadsInFlight.Remove(key)` calls, `LodWorld.InstallLoaded` checked `section == null` before `Sections.ContainsKey(key)`, and `LodLoadResult` carried no attempt ID.
+
+**Safer action:** Centralize every in-flight removal through `LodWorld.ReleaseInFlight(key)` (pinned repo-wide in `LoadingCorrectnessChecks`), stamp local storage reads with a monotonic `RequestId` so stale local arrivals drop as `StaleAttempt` without touching newer attempts or `LoadFailed`, and check `Sections.ContainsKey(key)` before recording a null miss in `InstallLoaded` (`0.5.5-dev.16`).
+
+**Found:** 2026-12-15, Session 159 (caught during 4-AI Phase 5A design & review; fixed and pinned in `dev.16`).
+
+### G497 - Travel-cancelling live repairs or `arenaUploadFailed` retries strands stale or missing sections on A–B–A return
+
+**Symptom:** Discarding or cancelling an in-flight mesh job for a section with an existing live mesh (`HasAnyMesh`) or an `arenaUploadFailed` retry can either leave an unrefreshed stale mesh on return, trigger a redundant rebuild at B, or strand an `arenaUploadFailed` section permanently terminal to the radial planner.
+
+**Cause:** `LodRadialDemandPlanner` treats `HasAnyMesh` as ready and `arenaUploadFailed` as terminal, so dropping those obligations relies on `RenderDirty` restoration (which the scheduler can then re-pick at B).
+
+**Safer action:** Exempt live-mesh repairs, `opaqueWithheld` backfills, and `arenaUploadFailed` retries from travel cancellation and pre-upload rejection (`IsTravelExemptObligation`) across both mesh jobs and decoded loads (`0.5.5-dev.16`).
+
+**Found:** 2026-12-15, Session 159 (caught by Sol during `dev.16` Round-1 review; fixed and pinned in `dev.16`).
+
+### G498 - Vintage Story's `PlayerCamera` interpolates `CameraPos` across 3–4 frames on `/tp`, hiding teleports from single-frame checks
+
+**Symptom:** Two real in-game 2,100-block `/tp` jumps (`dev.16`) never triggered `CheckLargeJump` (`0` jumps logged) even though `LargeJumpThresholdBlocks = 2048`.
+
+**Cause:** Decompiling `Vintagestory.Client.NoObf.PlayerCamera.OnBeforeRenderFrame3D` showed `CameraPos` linearly interpolates between `prevPos` and `curPos` across each `1/60 s` physics tick (`num2 = physicsUnsimulatedSeconds / (1/60)`). At 175–235 FPS, a 2,100-block `/tp` spans 3–4 rendered frames of ~525–700 blocks each, updating the single-frame `CameraPos` anchor every frame without ever crossing `2,048` in one frame — whereas `Entity.Pos` jumps all 2,100 blocks immediately in `SystemNetworkProcess`.
+
+**Safer action:** Read uninterpolated `playerEntity.Pos.X / .Z` for teleport detection and also accumulate consecutive teleport-scale steps (`≥ 64` blocks/frame) from the pre-jump origin in `LodTravelDemandState` while clearing the burst origin on any normal `< 64`-block frame (`0.5.5-dev.17`, verified `4/4` 2,100-block jumps live).
+
+**Found:** 2026-12-15, Session 159 (live owner `/tp` test on `dev.16` + `ilspycmd` check of `PlayerCamera`; fixed and live-verified in `dev.17`).

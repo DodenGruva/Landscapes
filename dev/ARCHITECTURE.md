@@ -1472,6 +1472,49 @@ live until the exact replacement persistence revision is acknowledged.
     matching `LodMip.CreateJob` and `SectionSnapshot.From` — while keeping `Captured` and snow bitmasks cloned and retaining conservative
     `EstimatedBytes` for backpressure. This eliminates server main-thread Large Object Heap snapshot copies during fast direct import
     (G491) and closes the latent equal-length `SetColumn` race against mip and mesh workers.
+168. **Publication-time seam recheck, terminal faulted mesh outcomes, and adoption-gated load repairs** (`0.5.5-dev.9`, [Session 159](sessions/SESSION_159.md)).
+    When publishing a mesh with non-zero `AssumedCoveredSides`, `RecordPublishedSeamGuesses` clears any side bit whose neighbour is already
+    resident, failed, or absent from `HasDataSet`, and queues one dirty repair if any bit changed — preserving the invariant that every
+    recorded missing-side bit names a neighbour absent from RAM at publication time (G492). `LodWorker.MeshLoop` publishes a terminal
+    `MeshResult.Failed` outcome whenever `BuildMesh` throws, releasing `meshJobInFlight` via job-ID-gated `TryReleaseMeshJob` and bounding
+    retries per `InputRevision` (`HandleMeshBuildFailure`). `LodWorld.InstallLoaded` returns `bool` so `InstallLoadedSections` credits
+    `PaletteEntriesRepaired` and dirties saves/renders only when the arriving section was actually adopted rather than discarded behind newer
+    live data.
+169. **Decoupled worker-feeding budgets, retained-bytes watermark, zero-GPU upload discard drain, and bounded read-ahead** (`0.5.5-dev.11`, [Session 159](sessions/SESSION_159.md)).
+    `ScheduleMeshJobs` splits per-frame copied snapshot bytes from a separate `64 MiB` total retained-bytes ceiling (`OutstandingMeshBytes`),
+    `UploadFinishedMeshes` drains stale/cancelled/failed/wrong-epoch results under a separate bounded zero-GPU discard allowance so discarded
+    work never burns GPU upload slots or bytes, and `LodStorageThread` batches up to `8` reads per pass under `16 MiB / 64`-item result
+    backpressure with wake-on-consume.
+170. **Zero-diff cave-cull and mesher CPU shortcuts gated by an offline differential harness** (`0.5.5-dev.10`, `dev.12`, [Session 159](sessions/SESSION_159.md)).
+    `LodCaveCull` and `LodMesher` accelerate occupancy span/bitset fills, ordinary-side conservative bounds, bulk sky-daylight seeding,
+    directional sweep truncation, and 64-height bitset through-rays (`3.78×` faster L0, `5.58×` faster L1 on 384 real-cache sections) behind
+    `LoadingDifferentialChecks` (11 golden SHA-256 digests comparing both cave fill masks and final mesh outputs). `LodLoadingTelemetry.IsUsableCamera`
+    rejects unsynced Frame-1 `(0,0,0)` `CameraPos` placeholders before freezing join coverage footprints (G493).
+171. **Cooperative mesh cancellation, in-sector cardinal side priority, ready overtake, bounded wave look-ahead, and 6-worker scaling** (`0.5.5-dev.13`, [Session 159](sessions/SESSION_159.md)).
+    In-flight `MeshJob`s carry a lightweight `MeshCancellation` checked before cave culling and meshing; `LodRadialDemandPlanner` prioritizes
+    in-sector same-wave cardinal neighbours, transfers idle slots/starts across foundation and outward planners within the shared `32/8`
+    budget (`PrepareAdmissions`), and allows continuous pending-only 150 ms 1-wave look-ahead with a 2-slot reserve; `ScheduleMeshJobs` lets
+    ready work overtake jobs waiting on `LoadsInFlight` sides under a non-renewing 100 ms deadline; worker count scales to
+    `clamp(ProcessorCount - 4, 1, 6)` with matching 6-schedule pacing.
+172. **Per-frame ready-load install pump with classification caching and decoupled local cardinal side RAM pre-loading** (`0.5.5-dev.14`–`dev.15`, [Session 159](sessions/SESSION_159.md)).
+    Client ready-load installation runs on rendered frames (`PumpReadyLoadInstalls`: `1 ms / 4 MiB / 8 items`, cold-item-only-first including
+    fruit-tree variants, `LodBlockClassificationCache` + `TintSlotOf` caching, G494) under a shared `3 ms` frame ceiling across install,
+    schedule, and upload with 1..4-frame overrun skip debt, a progress-only single-queue-head upload rule, and visible paused-frame ownership
+    preventing minimized-to-visible double-drain. `RequestMesh` starts non-resident exact-row async reads at admission and seeds L0–L3 keys
+    into `PumpSidePreloads` (running before `ScheduleMeshJobs`, decoupled from mesh worker backlogs, excluding synthetic ancestors and
+    `RemoteOnly`, bounded by storage queue/item/byte caps), while `ScheduleMeshJobs` retains dirty obligations across reloads via
+    `RenderDirty.Restore(best)` and `RadialDemandPending` tracks actual mesh obligations only — cutting seam repairs by `91%` and builds
+    per unique section from `2.30×` to `1.13×` (G495).
+173. **Phase 5A teleport cleanup with uninterpolated `Entity.Pos` detection, `RequiredLoads` ownership, and travel-exempt live repairs** (`0.5.5-dev.16`–`dev.17`, [Session 159](sessions/SESSION_159.md)).
+    `LodTravelDemandState` detects large horizontal displacements (`≥ 2,048` blocks) from uninterpolated `Entity.Pos` plus consecutive
+    `≥ 64`-block teleport-step bursts (immune to `PlayerCamera` sub-tick interpolation, G498, and normal flight/wobble), bumping
+    `DemandGeneration` independently of `worldEpoch` and `ContentRevision`. Non-renderer callers (mips, deferred captures, eager fills,
+    direct imports) protect loads via `LodWorld.RequiredLoads` (`RequiredLoads ⊆ LoadsInFlight`, centralized through `ReleaseInFlight` across
+    all local/remote release sites, G496) and monotonic `LodStorageThread` `RequestId` attempt IDs. Pre-jump speculative decoded loads are
+    discarded on the owning thread ahead of cold-palette and byte gates via `CancelLoaded` (never touching `LoadFailed`; live-data-won
+    checked before null-miss recording in `InstallLoaded`), while live-mesh repairs, `opaqueWithheld` backfills, and `arenaUploadFailed`
+    retries are travel-exempt (`IsTravelExemptObligation`, G497) and out-of-range speculative first builds cancel cooperatively or reject
+    pre-upload under the zero-GPU discard allowance.
 
 ## Concurrency invariants
 
