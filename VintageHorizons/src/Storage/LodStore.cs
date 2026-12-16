@@ -7,6 +7,12 @@ using Vintagestory.API.Common;
 namespace VintageHorizons;
 
 /// <summary>
+/// One section row read without decoding (<see cref="LodStore.ReadSectionBlob"/>). The rowid and
+/// open generation let a later corrupt-row delete prove it still targets the same row.
+/// </summary>
+internal readonly record struct LodSectionBlobRead(bool Found, byte[]? Blob, long Rowid, long OpenGeneration);
+
+/// <summary>
 /// Per-world SQLite cache for LOD sections, built on the game's own SQLiteDBConnection
 /// (bundled Microsoft.Data.Sqlite - no external dependencies). One row per
 /// (detail level, section). Palettes store block CODES, not ids - ids are savegame-
@@ -882,6 +888,25 @@ public class LodStore : SQLiteDBConnection
     /// <summary>Test hook invoked after releasing the DB lock and before deserializing a loaded blob.</summary>
     internal Action? BeforeLoadDeserialize;
 
+    // Both read paths hold transactionLock and have checked the connection before binding it.
+    SqliteCommand EnsureLoadOneCommand(int level, int sx, int sz)
+    {
+        if (loadOneCmd == null)
+        {
+            loadOneCmd = sqliteConn!.CreateCommand();
+            loadOneCmd.CommandText = "SELECT rowid, Data FROM Section WHERE Detail=@detail AND SX=@sx AND SZ=@sz";
+            loadOneCmd.Parameters.Add("@detail", SqliteType.Integer);
+            loadOneCmd.Parameters.Add("@sx", SqliteType.Integer);
+            loadOneCmd.Parameters.Add("@sz", SqliteType.Integer);
+            loadOneCmd.Prepare();
+        }
+
+        loadOneCmd.Parameters["@detail"].Value = level;
+        loadOneCmd.Parameters["@sx"].Value = sx;
+        loadOneCmd.Parameters["@sz"].Value = sz;
+        return loadOneCmd;
+    }
+
     /// <summary>Load a single section row, or null if absent/unreadable. Used for demand reload after RAM eviction.</summary>
     /// <param name="resolveBlockIds">
     /// False when called from the storage thread: palette codes are kept on the
@@ -898,21 +923,7 @@ public class LodStore : SQLiteDBConnection
             if (closed || sqliteConn == null || sqliteConn.State != System.Data.ConnectionState.Open)
                 return null;
             generation = openGeneration;
-            if (loadOneCmd == null)
-            {
-                loadOneCmd = sqliteConn.CreateCommand();
-                loadOneCmd.CommandText = "SELECT rowid, Data FROM Section WHERE Detail=@detail AND SX=@sx AND SZ=@sz";
-                loadOneCmd.Parameters.Add("@detail", SqliteType.Integer);
-                loadOneCmd.Parameters.Add("@sx", SqliteType.Integer);
-                loadOneCmd.Parameters.Add("@sz", SqliteType.Integer);
-                loadOneCmd.Prepare();
-            }
-
-            loadOneCmd.Parameters["@detail"].Value = level;
-            loadOneCmd.Parameters["@sx"].Value = sx;
-            loadOneCmd.Parameters["@sz"].Value = sz;
-
-            using SqliteDataReader reader = loadOneCmd.ExecuteReader();
+            using SqliteDataReader reader = EnsureLoadOneCommand(level, sx, sz).ExecuteReader();
             if (!reader.Read() || reader.IsDBNull(1)) return null;
             rowid = reader.GetInt64(0);
             if (reader.GetValue(1) is not byte[] blob) return null;
@@ -956,6 +967,77 @@ public class LodStore : SQLiteDBConnection
             logger.Warning("[Landscapes] Deleting unreadable cached section L{0} {1},{2}", level, sx, sz);
         }
         return null;
+    }
+
+    /// <summary>
+    /// The SQL half of <see cref="LoadSection"/>: the indexed row read under the transaction lock,
+    /// returning the raw blob undecoded. Storage thread only (SQLite stays single-threaded).
+    /// </summary>
+    internal LodSectionBlobRead ReadSectionBlob(long key)
+    {
+        int level = LodWorld.KeyLevel(key), sx = LodWorld.KeySx(key), sz = LodWorld.KeySz(key);
+        lock (transactionLock)
+        {
+            if (closed || sqliteConn == null || sqliteConn.State != System.Data.ConnectionState.Open)
+                return default;
+            long generation = openGeneration;
+            using SqliteDataReader reader = EnsureLoadOneCommand(level, sx, sz).ExecuteReader();
+            if (!reader.Read() || reader.IsDBNull(1)) return new LodSectionBlobRead(false, null, 0, generation);
+            long rowid = reader.GetInt64(0);
+            if (reader.GetValue(1) is not byte[] blob) return new LodSectionBlobRead(false, null, 0, generation);
+            return new LodSectionBlobRead(true, blob, rowid, generation);
+        }
+    }
+
+    /// <summary>
+    /// The decode half of <see cref="LoadSection"/>, stateless and safe on any thread: palette codes
+    /// stay pending (world null). <paramref name="corrupt"/> is true exactly when LoadSection would
+    /// delete the row; codec unavailability and allocation failure keep the row, as there.
+    /// </summary>
+    internal LodSection? DecodeSectionBlob(long key, byte[] blob, out bool corrupt)
+    {
+        BeforeLoadDeserialize?.Invoke();
+        corrupt = false;
+        if (blob.Length > 0 && blob[0] == CurrentBlobFormatVersion && !LodZstdCodec.Available)
+        {
+            if (Interlocked.Exchange(ref loggedZstdUnavailable, 1) == 0)
+            {
+                logger?.Warning(
+                    "[Landscapes] Native Zstd codec is unavailable; skipping cached format-5 sections without deleting them.");
+            }
+            return null;
+        }
+
+        LodSection? section;
+        try
+        {
+            section = Deserialize(blob, null);
+        }
+        catch (OutOfMemoryException e)
+        {
+            logger?.Warning(
+                "[Landscapes] Skipping cached section L{0} {1},{2} after allocation failure ({3}); keeping row on disk.",
+                LodWorld.KeyLevel(key), LodWorld.KeySx(key), LodWorld.KeySz(key), e.Message);
+            return null;
+        }
+        corrupt = section == null;
+        return section;
+    }
+
+    /// <summary>True while the store is still the open session a blob was read from.</summary>
+    internal bool IsOpenGeneration(long generation) => Volatile.Read(ref openGeneration) == generation;
+
+    /// <summary>
+    /// Delete an unreadable row found by <see cref="DecodeSectionBlob"/>. Storage thread only, and
+    /// only while the store is the session that read it and the row is still the exact bytes that
+    /// failed: a reopened database, or a save that replaced the row meanwhile, keeps its row.
+    /// </summary>
+    internal bool DeleteCorruptSectionIfCurrent(long key, long expectedOpenGeneration, long expectedRowid, byte[] expectedBytes)
+    {
+        int level = LodWorld.KeyLevel(key), sx = LodWorld.KeySx(key), sz = LodWorld.KeySz(key);
+        if (!DeleteSectionIfMatching(level, sx, sz, expectedRowid, expectedBytes, expectedOpenGeneration)) return false;
+        logger?.Warning("[Landscapes] Deleting unreadable cached section L{0} {1},{2}", level, sx, sz);
+        return true;
     }
 
     /// <summary>

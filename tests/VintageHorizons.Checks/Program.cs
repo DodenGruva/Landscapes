@@ -81,6 +81,8 @@ public static class Program
         ("pure", "loading telemetry", LoadingTelemetryChecks.Run),
         ("pure", "texture slot backfill", TextureSlotBackfillChecks.Run),
         ("fixture", "persistence acknowledgements", PersistenceChecks.Run),
+        ("fixture", "parallel storage decode", ReusedStorageChecks.Run),
+        ("fixture", "tick install fallback guard", TickAllowanceChecks.Run),
         ("pure", "far distance", FarDistanceChecks.Run),
         ("pure", "crops and bushes", CropBushChecks.Run),
         ("pure", "plant detail", PlantDetailChecks.Run),

@@ -4564,6 +4564,19 @@ public partial class VintageHorizonsModSystem : ModSystem
                 renderer.FrameInstallOverrunSkippedFrames, installTotals.TravelDiscards,
                 joinTimeline.Active ? joinTimeline.SampleCount + " samples so far" : "idle");
 
+            // Its own line too: where background section reads spend their time, SQL row reads
+            // on the storage thread versus decompression on the decode workers (totals).
+            if (pipeline.StorageThread is { } storageForSplit)
+            {
+                (long sqlReads, _, long decodes, _) = storageForSplit.ReadDecodeSplit;
+                Mod.Logger.Detail(
+                    "  storage-split: sql {0} reads/{1:0.0} ms | decode {2} rows/{3:0.0} ms on {4} workers, "
+                    + "in flight {5} | corrupt rows deleted {6}",
+                    sqlReads, storageForSplit.SqlReadMs, decodes, storageForSplit.DecodeMs,
+                    LodStorageThread.DecodeWorkerCount, storageForSplit.DecodesInFlight,
+                    Interlocked.Read(ref storageForSplit.CorruptRowsDeleted));
+            }
+
             Mod.Logger.Detail(
                 "  read-ahead: self {0}, side {1} (stops queue {2}, bytes {3}, count {4}) | "
                 + "assumed sides: inflight {5}, unrequested {6}, remote {7}, non-cand {8}",

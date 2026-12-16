@@ -144,10 +144,16 @@ internal struct LodFrameLoadingBudget
     /// <summary>
     /// Whether the frame's ready-load install pump may run this frame. Returns false while
     /// paying off overrun debt from an earlier cold-block spike and consumes one skip frame.
+    /// Waives the skip debt when there is no downstream work to give the frame to.
     /// </summary>
-    public bool TryConsumeInstallTurn()
+    public bool TryConsumeInstallTurn(bool hasDownstreamWork)
     {
         if (installSkipFrames <= 0) return true;
+        if (!hasDownstreamWork)
+        {
+            installSkipFrames = 0;
+            return true;
+        }
         installSkipFrames--;
         return false;
     }

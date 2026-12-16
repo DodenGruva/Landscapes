@@ -31,6 +31,7 @@ public static class LoadingCorrectnessChecks
         EightWorkerShutdownWithPendingMeshes(c);
         SoftDeferredReadyOvertakeAndSideWait(c);
         MixedUploadAllowances(c);
+        UploadCountTimeAndByteCeilings(c);
         FailureRetriesThenHalts(c);
         FailureAfterNewerRevision(c);
         EditPruneReturnUnhalts(c);
@@ -633,18 +634,23 @@ public static class LoadingCorrectnessChecks
         c.Eq(nearRevBefore, dirty.Revision(nearKey),
             "soft deferral does not advance RenderDirty revision");
 
-        // With no ready work left, soft fallback fills a free worker without building a queue.
-        c.False(scheduler.TryTake(dirty, _ => true, _ => false, examinationBudget: 16,
-            out _, softDeferred: soft.Contains,
-            allowSoftFallback: LodTerrainRenderer.CanUseSoftMeshFallback(8, 8)),
-            "with eight jobs for eight workers, soft-deferred keys remain waiting");
+        // Even with a free worker, keep the hold while meshing or installation can make progress.
+        foreach (var (meshes, results, inFlight) in new[] { (8, 0, 0), (7, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1) })
+        {
+            bool allowFallback = LodTerrainRenderer.CanUseSoftMeshFallback(meshes, results, inFlight);
+            c.False(allowFallback, $"soft fallback disabled with {meshes} meshes, {results} decoded loads and {inFlight} active loads");
+            c.False(scheduler.TryTake(dirty, _ => true, _ => false, examinationBudget: 16,
+                out _, softDeferred: soft.Contains, allowSoftFallback: allowFallback),
+                "deferred sections stay queued while mesh or load work exists");
+        }
+        bool idleFallback = LodTerrainRenderer.CanUseSoftMeshFallback(0, 0, 0);
+        c.True(idleFallback, "fully idle workers with no load work can fall back immediately");
         c.True(scheduler.TryTake(dirty, _ => true, _ => false, examinationBudget: 16,
-            out long fallback, softDeferred: soft.Contains,
-            allowSoftFallback: LodTerrainRenderer.CanUseSoftMeshFallback(7, 8)),
-            "with seven jobs for eight workers, the idle worker may take the nearest soft-deferred key");
+            out long fallback, softDeferred: soft.Contains, allowSoftFallback: idleFallback),
+            "when fully idle, the scheduler can take the nearest soft-deferred section");
         c.Eq(nearKey, fallback, "idle fallback picks the nearest deferred key");
 
-        // 2. ShouldDeferForLoadingSides: L0-L3 resident vs coarse L4, non-resident, 100ms non-renewing, arrival/fail.
+        // 2. Side holds expire after 250 ms and apply only to resident fine sections.
         var world = new LodWorld();
         long center = LodWorld.SectionKey(0, 10, 10);
         long east = LodWorld.NeighborKey(center, 1, 0);
@@ -660,13 +666,13 @@ public static class LoadingCorrectnessChecks
         var waits = new Dictionary<long, long>();
         c.True(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 1000),
             "resident L0 with an in-flight cardinal side defers on first check");
-        c.True(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 1099),
-            "stays deferred at 99 ms (below 100 ms cap)");
-        c.False(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 1100),
-            "expires at 100 ms non-renewing deadline");
+        c.True(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 1249),
+            "stays deferred at 249 ms while the neighbour is still in flight");
+        c.False(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 1250),
+            "expires at the 250 ms non-renewing deadline");
         c.True(waits.ContainsKey(center),
-            "expired timestamp stays recorded through a budget restore so the same obligation cannot restart a 100 ms wait");
-        c.False(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 1105),
+            "expired timestamp stays recorded through a budget restore so the same obligation cannot restart the wait");
+        c.False(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 1255),
             "re-examining after a budget restore stays expired rather than restarting the wait");
         waits.Remove(center); // simulates submission clearing the entry
 
@@ -680,21 +686,66 @@ public static class LoadingCorrectnessChecks
         c.False(LodTerrainRenderer.ShouldDeferForLoadingSides(missing, world, waits, nowMs: 2000),
             "non-resident keys never defer so their own disk read starts immediately");
 
-        // Neighbour arrival or terminal failure immediately clears deferral.
-        c.True(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 2000),
-            "starts a fresh deferral while east is loading");
+        // The scheduler leaves the mesh obligation untouched until the delayed neighbour lands.
+        var delayedDirty = new LodRenderDirtySet();
+        delayedDirty.Add(center);
+        long delayedRevision = delayedDirty.Revision(center);
+        var delayedScheduler = new LodRenderDirtyScheduler();
+        delayedScheduler.Refresh(delayedDirty, 32, 32, 1.0, _ => true);
+        bool TryTakeCenter(long nowMs) => delayedScheduler.TryTake(delayedDirty, _ => true, _ => false,
+            examinationBudget: 16, out _,
+            softDeferred: key => LodTerrainRenderer.ShouldDeferForLoadingSides(key, world, waits, nowMs),
+            allowSoftFallback: LodTerrainRenderer.CanUseSoftMeshFallback(
+                activeOrQueuedMeshes: 0, pendingLoadResults: 0, loadsInFlight: world.LoadsInFlight.Count));
+        c.False(TryTakeCenter(2000), "starts a fresh deferral while east is loading, even with idle mesh workers");
+        c.False(TryTakeCenter(2219), "idle workers still wait after 219 ms while east is loading");
+        c.Eq(delayedRevision, delayedDirty.Revision(center), "the held mesh obligation keeps its revision");
         world.InstallLoaded(east, Fixtures.SolidSection());
         world.LoadsInFlight.Remove(east);
-        c.False(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 2010),
-            "neighbour arrival wakes the section immediately");
+        c.True(TryTakeCenter(2220), "neighbour arrival at 220 ms makes the held section schedulable immediately");
+        c.False(waits.ContainsKey(center), "arrival clears the hold timestamp");
+
         long west = LodWorld.NeighborKey(center, -1, 0);
         world.InstallStoredKey(0, 9, 10, applyToParent: false);
+        c.False(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 2990),
+            "a missing neighbour with no in-flight load does not hold the section");
         world.LoadsInFlight.Add(west);
         c.True(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 3000),
             "defers while west is loading");
         world.LoadFailed.Add(west);
         c.False(LodTerrainRenderer.ShouldDeferForLoadingSides(center, world, waits, nowMs: 3010),
             "failed neighbour immediately clears deferral");
+    }
+
+    static void UploadCountTimeAndByteCeilings(Check c)
+    {
+        long now = 0;
+        long duration = (long)(LodTerrainRenderer.MeshUploadMaxMillisecondsPerFrame * 1000);
+        var budget = new LodDrainBudget(LodTerrainRenderer.MeshUploadMaxBytesPerFrame, 0, duration, () => now);
+
+        bool TryUpload(long bytes) => LodTerrainRenderer.TryStartMeshDrainItem(
+            discard: false, discardBudget: 0, discardTicks: 0,
+            itemBudget: LodTerrainRenderer.MeshUploadsPerFrame - budget.Items,
+            uploadBytes: bytes, ref budget);
+
+        for (int i = 0; i < LodTerrainRenderer.MeshUploadsPerFrame; i++)
+            c.True(TryUpload(4096), $"cheap upload {i + 1} fits inside the frame budget");
+        c.False(TryUpload(4096), "a cheap upload beyond the count cap waits for the next frame");
+
+        budget = new LodDrainBudget(LodTerrainRenderer.MeshUploadMaxBytesPerFrame, 0, duration, () => now);
+        c.True(TryUpload(4096), "the first upload starts before the deadline");
+        now = 1999;
+        c.True(TryUpload(4096), "a cheap upload still starts just before 2 ms");
+        now = 2000; // Fake clock has 1,000 ticks per millisecond.
+        c.False(TryUpload(4096), "the next upload stops at 2 ms with count and bytes to spare");
+        c.Eq(LodDrainRefusal.Time, budget.LastRefusal, "the 2 ms ceiling refused the upload");
+
+        now = 0;
+        budget = new LodDrainBudget(LodTerrainRenderer.MeshUploadMaxBytesPerFrame, 0, duration, () => now);
+        c.True(TryUpload(2L * 1024 * 1024), "the first 2 MiB upload fits");
+        c.True(TryUpload(2L * 1024 * 1024), "the second upload exactly fills the 4 MiB allowance");
+        c.False(TryUpload(1), "the next upload stops at 4 MiB with count and time to spare");
+        c.Eq(LodDrainRefusal.Bytes, budget.LastRefusal, "the 4 MiB ceiling refused the upload");
     }
 
     static void MixedUploadAllowances(Check c)
@@ -1136,6 +1187,8 @@ public static class LoadingCorrectnessChecks
         int uploadBudgetCtor = upload.IndexOf("new LodDrainBudget(", StringComparison.Ordinal);
         c.True(uploadZeroGuard >= 0 && uploadBudgetCtor > uploadZeroGuard,
             "UploadFinishedMeshes gates zero remaining frame time before constructing LodDrainBudget");
+        c.True(upload.Contains("int itemBudget = frameUploadProgressOnly ? 1 : MeshUploadsPerFrame;", StringComparison.Ordinal),
+            "the frame drain uses the mesh upload count ceiling and keeps the single-head progress rule");
 
         c.True(Body(pipeline, "public void Open(string subdir, string suffix = \"\")")
                 .Contains("classifyCache.Clear()", StringComparison.Ordinal)
@@ -1153,8 +1206,8 @@ public static class LoadingCorrectnessChecks
         int tickFillCost = tickBody.IndexOf("FillPumpCost.Add(phaseStart);", StringComparison.Ordinal);
         c.True(tickInstallEnd >= 0 && tickFills > tickInstallEnd && tickFillCost > tickFills,
             "Remote.PumpFills is timed in its own FillPumpCost bucket outside LoadInstallCost");
-        c.True(install.Contains("if (frameInstallPumpRanSinceLastTick)", StringComparison.Ordinal),
-            "tick InstallLoadedSections yields when the per-frame install pump serviced the frame");
+        c.True(install.Contains("if (!TryTakeTickInstallFallback()) return;", StringComparison.Ordinal),
+            "tick InstallLoadedSections yields while the frame pump owns installs");
         c.True(prepare.Contains("wholeParentStandInsThisFrame * 4", StringComparison.Ordinal),
             "stand-in telemetry counts whole-parent stand-in cover as well as partial quarters");
 
@@ -1385,7 +1438,7 @@ public static class LoadingCorrectnessChecks
         var budget = new LodFrameLoadingBudget();
 
         // Warm frame: install runs, zero overrun debt, downstream stages keep full caps.
-        c.True(budget.TryConsumeInstallTurn(), "warm frame allows install");
+        c.True(budget.TryConsumeInstallTurn(hasDownstreamWork: true), "warm frame allows install");
         budget.RecordInstallElapsedMs(0.6);
         c.Eq(0, budget.PendingInstallSkipFrames, "sub-2ms install incurs no skip debt");
         c.True(Math.Abs(LodFrameLoadingBudget.RemainingStageBudgetMs(0.6, 1.0) - 1.0) < 1e-6,
@@ -1405,13 +1458,23 @@ public static class LoadingCorrectnessChecks
         // Next 4 frames yield install so schedule and upload get uncontested full budgets.
         for (int f = 0; f < LodFrameLoadingBudget.DefaultMaxInstallSkipFrames; f++)
         {
-            c.False(budget.TryConsumeInstallTurn(), $"skip frame {f + 1} yields install to downstream stages");
+            c.False(budget.TryConsumeInstallTurn(hasDownstreamWork: true),
+                $"skip frame {f + 1} yields install to downstream stages");
+            c.Eq(LodFrameLoadingBudget.DefaultMaxInstallSkipFrames - f - 1, budget.PendingInstallSkipFrames,
+                "a skipped frame consumes exactly one frame of debt");
             c.True(Math.Abs(LodFrameLoadingBudget.RemainingStageBudgetMs(0.0, 1.0) - 1.0) < 1e-6,
                 "yielded frame gives schedule full 1 ms");
             c.True(Math.Abs(LodFrameLoadingBudget.RemainingStageBudgetMs(0.4, 2.0) - 2.0) < 1e-6,
                 "yielded frame gives upload full 2 ms");
         }
-        c.True(budget.TryConsumeInstallTurn(), "install resumes immediately after skip debt clears");
+        c.True(budget.TryConsumeInstallTurn(hasDownstreamWork: true), "install resumes immediately after skip debt clears");
+
+        budget.RecordInstallElapsedMs(69.0);
+        c.True(budget.TryConsumeInstallTurn(hasDownstreamWork: false),
+            "pending debt never stalls installs when no downstream work exists");
+        c.Eq(0, budget.PendingInstallSkipFrames, "waiving the turn clears the accumulated debt");
+        c.True(budget.TryConsumeInstallTurn(hasDownstreamWork: true),
+            "new downstream work does not revive the waived debt");
 
         // Mild 2.2 ms overrun charges exactly 1 skip frame, and Reset clears pending debt.
         budget.RecordInstallElapsedMs(2.2);
@@ -1531,6 +1594,7 @@ public static class LoadingCorrectnessChecks
         const int maxItems = LodFrameLoadingBudget.DefaultInstallMaxItems;
         long frequency = System.Diagnostics.Stopwatch.Frequency;
         long fakeClock = 0;
+        long frameClockMs = 1000;
         var api = CheckBlockApi.Create((10, "game:rock-granite"), (20, "game:soil-medium-none"),
             (30, "game:rock-basalt"));
         var pipeline = new LodPipeline(api, new CaptureLogger(), (_, _, _, _) => (0, 0),
@@ -1541,6 +1605,7 @@ public static class LoadingCorrectnessChecks
                 fakeClock += b.BlockId == 30 ? 75 * frequency / 1000 : frequency / 2000;
                 return 0x00111111;
             });
+        pipeline.FrameInstallPumpClockMs = () => frameClockMs;
 
         using var store = new LodStore(new CaptureLogger());
         var sectionsByKey = new Dictionary<long, LodSection>();
@@ -1597,7 +1662,7 @@ public static class LoadingCorrectnessChecks
         c.Eq(1L, pipeline.InstallTotals.WarmItems, "reused palette counts as a warm install");
 
         var frameBudget = new LodFrameLoadingBudget();
-        c.True(frameBudget.TryConsumeInstallTurn(), "the slow cold install starts with no skip debt");
+        c.True(frameBudget.TryConsumeInstallTurn(hasDownstreamWork: true), "the slow cold install starts with no skip debt");
         long frameStart = fakeClock;
         installed = pipeline.PumpReadyLoadInstalls(maxBytes, maxMs, maxItems, () => fakeClock);
         frameBudget.RecordInstallElapsedMs((fakeClock - frameStart) * 1000.0 / frequency);
@@ -1611,19 +1676,19 @@ public static class LoadingCorrectnessChecks
             "the 75 ms install charges bounded skip debt");
         for (int f = 0; f < LodFrameLoadingBudget.DefaultMaxInstallSkipFrames; f++)
         {
-            c.False(frameBudget.TryConsumeInstallTurn(), $"skip frame {f + 1} pays down install debt");
+            c.False(frameBudget.TryConsumeInstallTurn(hasDownstreamWork: true), $"skip frame {f + 1} pays down install debt");
             pipeline.MarkFrameInstallPumpSkipped();
             pipeline.Tick(scheduleLiveCaptures: false);
         }
         c.Eq(1, storage.PendingLoadResults, "tick fallback leaves the result queued while paying down debt");
-        c.True(frameBudget.TryConsumeInstallTurn(), "installs resume immediately after debt is paid");
+        c.True(frameBudget.TryConsumeInstallTurn(hasDownstreamWork: true), "installs resume immediately after debt is paid");
         c.Eq(1, pipeline.PumpReadyLoadInstalls(maxBytes, maxMs, maxItems, () => fakeClock),
             "the queued warm result installs on the first eligible frame");
         c.Eq(1L, pipeline.FrameLoadInstallStops.Drained, "draining the queue records a Drained stop");
 
         // Minimized-to-visible paused-frame ownership and tick fallback.
-        // Simulate minimized: a tick runs and clears the frame-pump flag; no frame pump ran.
-        pipeline.Tick(scheduleLiveCaptures: false);
+        // Simulate minimized: no frame pump runs through the tick-fallback window.
+        frameClockMs += LodPipeline.FrameInstallPumpFallbackMs + 1;
         storage.RequestLoad(kPaused1);
         storage.RequestLoad(kPaused2);
         WaitFor(() => storage.PendingLoadResults == 2);
@@ -1635,13 +1700,16 @@ public static class LoadingCorrectnessChecks
             "paused tick does not double-drain when the visible frame claimed ready-load ownership");
         c.Eq(2, storage.PendingLoadResults, "both queued results remain for the visible frame pump");
 
-        // Frame pump drains one (capped at maxItems=1); then window minimizes again so no frame
-        // pump runs before the next two ticks -> tick fallback takes over cleanly.
+        // Frame pump drains one (capped at maxItems=1); then the window minimizes again.
         c.Eq(1, pipeline.PumpReadyLoadInstalls(maxBytes, maxMs, maxItems: 1, () => fakeClock),
             "visible frame pump installs under its own cap");
-        pipeline.Tick(scheduleLiveCaptures: false); // consumes the flag from the frame pump above
+        pipeline.Tick(scheduleLiveCaptures: false);
         c.Eq(1, storage.PendingLoadResults, "tick right after a frame pump skips double-drain");
-        pipeline.Tick(scheduleLiveCaptures: false); // no frame pump ran -> tick fallback installs!
+        frameClockMs += LodPipeline.FrameInstallPumpFallbackMs;
+        pipeline.Tick(scheduleLiveCaptures: false);
+        c.Eq(1, storage.PendingLoadResults, "another tick within the fallback window also leaves the queue alone");
+        frameClockMs++;
+        pipeline.Tick(scheduleLiveCaptures: false);
         c.True(pipeline.World.Sections.ContainsKey(kPaused2),
             "when frame rendering stops (minimized), tick fallback installs the remaining section");
     }
@@ -2269,9 +2337,17 @@ public static class LoadingCorrectnessChecks
         WaitFor(() => storage.PendingLoadResults == 1);
         camX = 1000 * 64 + 32;
         pipeline.World.CurrentDemandGeneration = 4;
-        // Clear frame-pump-ran flag with one no-op tick, then run tick fallback.
+        // Simulate frames stopping and verify that the latch still protects the first tick.
+        var prevClock = pipeline.FrameInstallPumpClockMs;
+        long tickFallbackClockMs = prevClock() + LodPipeline.FrameInstallPumpFallbackMs + 1;
+        pipeline.FrameInstallPumpClockMs = () => tickFallbackClockMs;
+        // The first tick after the frame pump above only consumes the one-shot latch.
         pipeline.Tick(scheduleLiveCaptures: false);
+        c.Eq(1, storage.PendingLoadResults, "the obsolete result remains queued on the latch tick");
+        c.True(pipeline.TickInstallFallbackAllowed,
+            "once the latch tick has run and the window has lapsed, the fallback is allowed");
         pipeline.Tick(scheduleLiveCaptures: false);
+        pipeline.FrameInstallPumpClockMs = prevClock;
         c.False(pipeline.World.Sections.ContainsKey(kTickObsolete), "tick fallback discarded obsolete load");
         c.False(pipeline.World.LoadFailed.Contains(kTickObsolete), "tick fallback did not poison LoadFailed");
         c.Eq(3L, pipeline.TravelDiscardedLoads, "tick fallback incremented TravelDiscardedLoads");

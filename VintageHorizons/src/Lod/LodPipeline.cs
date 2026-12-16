@@ -361,7 +361,48 @@ public class LodPipeline
     readonly LodBlockClassificationCache classifyCache = new();
     readonly System.Func<int, (bool Valid, LodBlockClassification Value)> resolveBlockClassification;
     readonly System.Predicate<int> isBlockClassified;
-    bool frameInstallPumpRanSinceLastTick;
+    /// <summary>
+    /// When a frame install pump last ran or deliberately yielded (milliseconds on
+    /// <see cref="FrameInstallPumpClockMs"/>); 0 means never, which allows the tick fallback at once.
+    /// </summary>
+    long lastFrameInstallPumpTickMs;
+    /// <summary>
+    /// How long after a frame pump ran or yielded the 20 Hz tick fallback stays off. Longer than
+    /// one or two catch-up ticks after a long frame, so they cannot pull a cold install onto the game
+    /// tick; short enough that a paused, minimized or headless client resumes installs promptly.
+    /// </summary>
+    internal const long FrameInstallPumpFallbackMs = 250;
+    /// <summary>Monotonic milliseconds for the fallback guard; replaceable by checks.</summary>
+    internal System.Func<long> FrameInstallPumpClockMs { get; set; } = static () => Environment.TickCount64;
+    /// <summary>
+    /// One-shot latch (1 = set) raised by every frame pump or yield and consumed by the next tick.
+    /// The tick straight after a frame pump always skips, even when a hitch frame made the wall
+    /// clock jump past the fallback window; the timestamp window then covers later catch-up ticks.
+    /// </summary>
+    int frameInstallPumpRanSinceLastTick;
+    void NoteFrameInstallPump()
+    {
+        Volatile.Write(ref lastFrameInstallPumpTickMs, Math.Max(1, FrameInstallPumpClockMs()));
+        Volatile.Write(ref frameInstallPumpRanSinceLastTick, 1);
+    }
+    void ResetFrameInstallPumpGuard()
+    {
+        Volatile.Write(ref lastFrameInstallPumpTickMs, 0);
+        Volatile.Write(ref frameInstallPumpRanSinceLastTick, 0);
+    }
+    /// <summary>Non-consuming view of <see cref="TryTakeTickInstallFallback"/>; checks and diagnostics only.</summary>
+    internal bool TickInstallFallbackAllowed =>
+        Volatile.Read(ref frameInstallPumpRanSinceLastTick) == 0 && FrameInstallPumpWindowElapsed();
+
+    /// <summary>Consume the one-shot skip before checking the window for later catch-up ticks.</summary>
+    internal bool TryTakeTickInstallFallback() =>
+        Interlocked.Exchange(ref frameInstallPumpRanSinceLastTick, 0) == 0 && FrameInstallPumpWindowElapsed();
+
+    bool FrameInstallPumpWindowElapsed()
+    {
+        long last = Volatile.Read(ref lastFrameInstallPumpTickMs);
+        return last == 0 || FrameInstallPumpClockMs() - last > FrameInstallPumpFallbackMs;
+    }
     public int PendingLoadRequests => storageThread?.PendingLoadRequests ?? 0;
     public int PendingLoadResults => storageThread?.PendingLoadResults ?? 0;
     public long PendingLoadResultBytes => storageThread?.PendingLoadResultBytes ?? 0;
@@ -676,7 +717,7 @@ public class LodPipeline
     {
         worldEpoch++;
         classifyCache.Clear();
-        frameInstallPumpRanSinceLastTick = false;
+        ResetFrameInstallPumpGuard();
         LiveOwnership.Reset(worldEpoch);
         ClearStagedClaims();
         textureSlotBackfill.Cancel();
@@ -709,9 +750,10 @@ public class LodPipeline
         nextPersistenceCheckpointMs = persistenceStartedMs + PersistenceCheckpointIntervalMs;
 
         // Background reloads for the render path. The loader runs on the storage
-        // thread; results are installed on the world thread in Tick.
-        storageThread.SetLoader(key => newStore.LoadSection(
-            LodWorld.KeyLevel(key), LodWorld.KeySx(key), LodWorld.KeySz(key), api.World, resolveBlockIds: false));
+        // thread; results are installed on the world thread in Tick. The SQL read stays on the
+        // storage thread, and decompression runs on its two decode workers (palette codes stay
+        // pending, so the block registry is never read off-thread).
+        storageThread.UseParallelStoreDecode();
         // Routing, not just loading: a key the server offered and local disk has never
         // held would come back empty from the store and land in LoadFailed, which is
         // permanent. Those go to the network instead, and the quadtree's own
@@ -1161,11 +1203,9 @@ public class LodPipeline
     /// </summary>
     void InstallLoadedSections(LodPipelineTickBudgets budgets)
     {
-        if (frameInstallPumpRanSinceLastTick)
-        {
-            frameInstallPumpRanSinceLastTick = false;
-            return;
-        }
+        // Frames own installs while they run; the tick takes over only once frames have stopped
+        // pumping for a while (paused, minimized, headless), never on back-to-back catch-up ticks.
+        if (!TryTakeTickInstallFallback()) return;
         if (storageThread == null) return;
 
         var budget = new LodDrainBudget(budgets.LoadInstallMaxBytes, budgets.LoadInstallMaxMs);
@@ -1243,15 +1283,15 @@ public class LodPipeline
     }
 
     /// <summary>Record that the frame install pump deliberately yielded this frame (e.g. overrun debt)
-    /// so the 20 Hz tick fallback does not immediately override that yield.
+    /// so the 20 Hz tick fallback does not override that yield within the fallback window.
     /// </summary>
-    internal void MarkFrameInstallPumpSkipped() => frameInstallPumpRanSinceLastTick = true;
+    internal void MarkFrameInstallPumpSkipped() => NoteFrameInstallPump();
 
     /// <summary>Test seam: attach an isolated store and storage thread without touching disk paths.</summary>
     internal void AttachStorageForChecks(LodStore testStore, LodStorageThread testStorage)
     {
         classifyCache.Clear();
-        frameInstallPumpRanSinceLastTick = false;
+        ResetFrameInstallPumpGuard();
         store = testStore;
         storageThread = testStorage;
         if (VariantLook != null) testStore.ClassifyVariant = VariantLookOf;
@@ -1267,7 +1307,7 @@ public class LodPipeline
         System.Func<long>? timestamp = null)
     {
         if (!Active || storageThread == null || maxItems <= 0 || maxMs <= 0.0) return 0;
-        frameInstallPumpRanSinceLastTick = true;
+        NoteFrameInstallPump();
 
         LodPhaseStart phaseStart = LodPhaseCost.Start(TrackPhaseAllocations);
         long durationTicks = Math.Max(1,
@@ -2508,7 +2548,7 @@ public class LodPipeline
         Active = false;
         worldEpoch++;
         classifyCache.Clear();
-        frameInstallPumpRanSinceLastTick = false;
+        ResetFrameInstallPumpGuard();
         World.LoadFromStore = null;
         World.RequestAsyncLoad = null;
 

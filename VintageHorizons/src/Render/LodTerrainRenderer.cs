@@ -37,12 +37,12 @@ public partial class LodTerrainRenderer : IRenderer
     public int RenderRange => 9999;
 
     const int MeshSchedulesPerFrame = 6;
-    const int MeshUploadsPerFrame = 4;
+    internal const int MeshUploadsPerFrame = 6;
     // Initial frame-local ceilings. Item caps remain as a final safety rail, while live
     // telemetry records enough time/byte/backlog evidence to tune these without guessing.
     internal const long MeshSnapshotMaxBytesPerFrame = 2 * 1024 * 1024;
     internal const double MeshSnapshotMaxMillisecondsPerFrame = 1.0;
-    internal const long SideWaitMaxMilliseconds = 100;
+    internal const long SideWaitMaxMilliseconds = 250;
     internal const long MaxInFlightMeshRetainedBytes = 64L * 1024 * 1024;
     internal const long MeshUploadMaxBytesPerFrame = 4 * 1024 * 1024;
     internal const double MeshUploadMaxMillisecondsPerFrame = 2.0;
@@ -4430,7 +4430,7 @@ public partial class LodTerrainRenderer : IRenderer
         }
 
         // Keep the expired timestamp through any retained-byte or snapshot-budget restore so
-        // the same dirty obligation cannot restart a fresh 100 ms wait; cleared on submission,
+        // the same dirty obligation cannot restart a fresh 250 ms wait; cleared on submission,
         // examination with no loading sides, removal, world reset, or empty LoadsInFlight.
         return nowMs - firstMs < SideWaitMaxMilliseconds;
     }
@@ -4451,9 +4451,10 @@ public partial class LodTerrainRenderer : IRenderer
             && !tints.SectionTintsReady(section);
     }
 
-    // If no ready job can overtake a deferred one, use the deferred job to fill an idle worker.
-    internal static bool CanUseSoftMeshFallback(int activeOrQueuedMeshes, int meshWorkers) =>
-        activeOrQueuedMeshes < meshWorkers;
+    // If no ready job can overtake a deferred one, break the hold only when meshing is
+    // completely idle and there are no queued results or loads that can still deliver a side.
+    internal static bool CanUseSoftMeshFallback(int activeOrQueuedMeshes, int pendingLoadResults, int loadsInFlight) =>
+        activeOrQueuedMeshes == 0 && pendingLoadResults == 0 && loadsInFlight == 0;
 
     void ScheduleMeshJobs()
     {
@@ -4548,10 +4549,13 @@ public partial class LodTerrainRenderer : IRenderer
                 stoppedByPendingCap = true;
                 break;
             }
+            bool allowSoftFallback = sideWaitSoftDefer != null && CanUseSoftMeshFallback(
+                worker.ActiveOrQueuedMeshes, ReadAheadBackpressure?.Invoke().PendingResults ?? 0,
+                world.LoadsInFlight.Count);
             if (!dirtyScheduler.TryTake(world.RenderDirty, keepRenderDirty,
                 renderDirtyBlocked, priorityExaminationBudget, out long best,
                 softDeferred: sideWaitSoftDefer,
-                allowSoftFallback: CanUseSoftMeshFallback(worker.ActiveOrQueuedMeshes, worker.MeshThreads)))
+                allowSoftFallback: allowSoftFallback))
                 break;
 
             // Non-blocking: an evicted section starts a background reload and is
@@ -8743,7 +8747,8 @@ public partial class LodTerrainRenderer : IRenderer
         double frameInstallMs = 0.0;
         if (ReadyLoadInstallPump != null && (!capi.IsGamePaused || ContinueLoadingWhilePaused))
         {
-            if (frameLoadBudget.TryConsumeInstallTurn())
+            if (frameLoadBudget.TryConsumeInstallTurn(hasDownstreamWork:
+                worker.ActiveOrQueuedMeshes > 0 || worker.PendingMeshResults > 0))
             {
                 long installStart = Stopwatch.GetTimestamp();
                 LodHitchMarks.Scope installPart = LodHitchMarks.EnterPart(
