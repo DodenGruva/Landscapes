@@ -138,6 +138,8 @@ public partial class LodTerrainRenderer
     LodTaaCompareMode taaCompareMode = LodTaaCompareMode.Current;
     bool taaCompareResetPending;
     LodTaaDials taaFrameDials = LodTaaDials.Default;
+    float taaFrameNudgeX = LodTaaMath.DefaultNudge;
+    float taaFrameNudgeY = LodTaaMath.DefaultNudge;
     LodTaaAdaptiveState taaAdaptive = LodTaaAdaptiveState.CreateInitial(LodTaaDials.Default);
     LodTaaAdaptiveState taaPendingAdaptive;
     bool taaPendingAdaptiveReady;
@@ -176,7 +178,7 @@ public partial class LodTerrainRenderer
         taaCompareResetPending = true;
         taaCommit.HistoryValid = false;
         if (LodTaaCompare.UsesAdaptiveSchedule(mode))
-            taaAdaptive = LodTaaAdaptiveState.CreateInitial(TaaDials);
+            taaAdaptive = LodTaaAdaptiveState.CreateInitial(TaaDials, LodTaaCompare.UsesMotionNudge(mode));
         reason = "switched to " + LodTaaCompare.ModeName(mode) + " mode (session only).";
         return true;
     }
@@ -430,12 +432,14 @@ public partial class LodTerrainRenderer
         {
             taaCompareResetPending = false;
             taaCommit.ResetForModeSwitch();
-            taaAdaptive = LodTaaAdaptiveState.CreateInitial(TaaDials);
+            taaAdaptive = LodTaaAdaptiveState.CreateInitial(TaaDials, LodTaaCompare.UsesMotionNudge(taaCompareMode));
             NoteTaaReset("comparison mode changed to " + LodTaaCompare.ModeName(taaCompareMode));
         }
 
         // Snapshot effective dials once at frame start so live and saved values stay untouched.
         taaFrameDials = EffectiveTaaDials();
+        taaFrameNudgeX = taaFrameDials.Nudge;
+        taaFrameNudgeY = taaFrameDials.Nudge;
 
         if (!distantAntiAliasing || !taaShaderOk || taaFailure.Length > 0
             || taaResolveProg == null || taaCompositeProg == null
@@ -492,6 +496,7 @@ public partial class LodTerrainRenderer
             }
 
             float[] projection = capi.Render.CurrentProjectionMatrix;
+            taaBlockScale = LodScreenScale.BlockScale(taaHeight, projection[5]);
             if (LodTaaCompare.UsesAdaptiveSchedule(taaCompareMode))
             {
                 // Prepare coherent pending adaptive state BEFORE cached draws so depth prepass,
@@ -501,8 +506,20 @@ public partial class LodTerrainRenderer
                     ? (nowTicks - taaCommit.LastResolvedTimestamp) / (double)Stopwatch.Frequency
                     : 0.0;
                 bool historyUsable = TaaHistoryUsable(projection, dtSec, checkRealTimeGap: true);
-                bool cameraStill = historyUsable && TaaCameraStillAdaptive(capi.Render.CameraMatrixOriginf, dtSec);
-                taaPendingAdaptive = taaAdaptive.Step(TaaDials, historyUsable, cameraStill, dtSec);
+                float[] curView = capi.Render.CameraMatrixOriginf;
+                bool cameraStill = historyUsable && TaaCameraStillAdaptive(curView, dtSec);
+                if (LodTaaCompare.UsesMotionNudge(taaCompareMode))
+                {
+                    (float yawPxPerSec, float pitchPxPerSec) = historyUsable
+                        ? LodTaaCompare.ComputeTurnSpeedPxPerSec(curView, taaPrevView, taaBlockScale, dtSec)
+                        : (0f, 0f);
+                    taaPendingAdaptive = taaAdaptive.StepMotion(
+                        TaaDials, historyUsable, cameraStill, dtSec, yawPxPerSec, pitchPxPerSec);
+                }
+                else
+                {
+                    taaPendingAdaptive = taaAdaptive.Step(TaaDials, historyUsable, cameraStill, dtSec);
+                }
                 taaPendingHistoryUsable = historyUsable;
                 taaPendingTimestamp = nowTicks;
                 int flags = LodTaaCompare.ShaderFlagsFor(taaCompareMode);
@@ -512,13 +529,14 @@ public partial class LodTerrainRenderer
                     : (1f, 1f);
                 taaPendingAdaptiveReady = true;
                 taaFrameDials = taaPendingAdaptive.ToEffectiveDials(TaaDials);
+                taaFrameNudgeX = taaPendingAdaptive.CurrentNudgeX;
+                taaFrameNudgeY = taaPendingAdaptive.CurrentNudgeY;
             }
 
-            taaBlockScale = LodScreenScale.BlockScale(taaHeight, projection[5]);
             taaReachNow = LodTaaMath.SeamReach(taaFrameDials.Reach, taaBlockScale, ApprovedViewDistance());
             (float x, float y) = LodTaaMath.JitterPixels(taaCommit.JitterFrame);
-            taaJitterX = 2f * x * taaFrameDials.Nudge / taaWidth;
-            taaJitterY = 2f * y * taaFrameDials.Nudge / taaHeight;
+            taaJitterX = 2f * x * taaFrameNudgeX / taaWidth;
+            taaJitterY = 2f * y * taaFrameNudgeY / taaHeight;
             copyOk = taaBlockScale > 0f;
         }
         catch (Exception e)

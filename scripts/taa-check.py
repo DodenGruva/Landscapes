@@ -56,6 +56,8 @@ JITTER_SAMPLES = 8
 LEGACY_M4_UNIFORMS = dict(timeScaleK=1.0, motionRateScale=1.0, adaptiveFlags=0, frameSeed=0)
 LEGACY_BASELINE_COMMIT = '06a236c'
 LEGACY_RESOLVE_SHA16 = '2e5af7536702291a'
+RIGID_BASELINE_COMMIT = '4ceebe8'
+RIGID_RESOLVE_SHA16 = 'c40cdf51cc37fc78'
 
 # Documented harness tolerances and conventions (frozen before candidate evaluation)
 PERCENTILE_CONVENTION = 'linear_interpolation_inclusive'
@@ -2027,9 +2029,9 @@ def run_contamination_suite(gl: TaaGL, resolve_prog, composite_prog, scene_prog)
     moving = run_mode(moving=True)
 
     # Multi-distance (1..4 px) foreground contamination check across adaptive-round, adaptive-m4-120,
-    # adaptive-rigid and adaptive-rigid-120 for both an independently moving foreground pillar (425 & 60 FPS)
-    # and pure rotation past a stationary foreground pillar (425 FPS).
-    def run_distance_contam(flags, ref_fps, fps, moving_pillar):
+    # adaptive-rigid, adaptive-rigid-120 and adaptive-motion-120 for both an independently moving
+    # foreground pillar (425 & 60 FPS) and pure rotation past a stationary foreground pillar (425 FPS).
+    def run_distance_contam(flags, ref_fps, fps, moving_pillar, nudge=0.5):
         dt = 1.0 / fps
         k = (dt * ref_fps) if (flags & 1) else 1.0
         rate = 1.0 / k
@@ -2040,6 +2042,7 @@ def run_contamination_suite(gl: TaaGL, resolve_prog, composite_prog, scene_prog)
         pillar_x = -8.0
         max_hist = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0}
         max_disp = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0}
+        counts = {1: 0, 2: 0, 3: 0, 4: 0}
         for f in range(n_frames):
             yaw += 0.003 * (60.0 / fps)
             if moving_pillar:
@@ -2060,7 +2063,7 @@ def run_contamination_suite(gl: TaaGL, resolve_prog, composite_prog, scene_prog)
             gl.blit_depth(t['primary_fb'], t['before_fb'], w, h)
             jx, jy = jitter_pixels(f)
             gl.draw(scene_prog, t['primary_fb'], (w, h), depth_test=True, depth_mask=True,
-                    jitterPx=(jx * 0.5, jy * 0.5), passMode=1, **common)
+                    jitterPx=(jx * nudge, jy * nudge), passMode=1, **common)
             nxt = cur ^ 1
             gl.draw(resolve_prog, t['hist'][nxt][0], (w, h),
                     inputs=dict(sceneColor=t['color_tex'], sceneDepth=t['depth_tex'],
@@ -2102,13 +2105,17 @@ def run_contamination_suite(gl: TaaGL, resolve_prog, composite_prog, scene_prog)
                                 dmin = r
                                 break
                         if 1 <= dmin <= 4:
+                            counts[dmin] += 1
                             eh = max(abs(hr[i + c] - 0.30) for c in range(3)) * 255.0
                             ed = max(abs(dr[i + c] - 0.30) for c in range(3)) * 255.0
                             if eh > max_hist[dmin]: max_hist[dmin] = eh
                             if ed > max_disp[dmin]: max_disp[dmin] = ed
+        for d in (1, 2, 3, 4):
+            assert counts[d] > 0, f'Contamination distance bucket d{d} received zero samples'
         return dict(
             hist={f'd{d}': round(v, 3) for d, v in max_hist.items()},
             disp={f'd{d}': round(v, 3) for d, v in max_disp.items()},
+            counts={f'd{d}': counts[d] for d in (1, 2, 3, 4)},
         )
 
     rigid_contam = {}
@@ -2122,14 +2129,20 @@ def run_contamination_suite(gl: TaaGL, resolve_prog, composite_prog, scene_prog)
             'adaptive-m4-120': run_distance_contam(3, 120.0, fps, mov_p),
             'adaptive-rigid': run_distance_contam(6, 60.0, fps, mov_p),
             'adaptive-rigid-120': run_distance_contam(7, 120.0, fps, mov_p),
+            'adaptive-motion-120': run_distance_contam(15, 120.0, fps, mov_p, nudge=1.0),
         }
         rigid_contam[scen_key] = sc_res
-        for rig_name, base_name in (('adaptive-rigid', 'adaptive-round'), ('adaptive-rigid-120', 'adaptive-m4-120')):
+        for rig_name, base_name in (
+            ('adaptive-rigid', 'adaptive-round'),
+            ('adaptive-rigid-120', 'adaptive-m4-120'),
+            ('adaptive-motion-120', 'adaptive-m4-120'),
+        ):
             for dkey in ('d1', 'd2', 'd3', 'd4'):
-                rv = sc_res[rig_name]['disp'][dkey]
-                bv = sc_res[base_name]['disp'][dkey]
-                assert rv <= bv + 0.5, (
-                    f'Foreground contamination regression in {scen_key} {rig_name} {dkey}: {rv} > {bv}')
+                for part in ('disp', 'hist'):
+                    rv = sc_res[rig_name][part][dkey]
+                    bv = sc_res[base_name][part][dkey]
+                    assert rv <= bv + 0.5, (
+                        f'Foreground contamination regression in {scen_key} {rig_name} {part} {dkey}: {rv} > {bv}')
 
     return dict(status='pass', stationary=stationary, moving=moving, rigid_multi_distance=rigid_contam)
 
@@ -2419,6 +2432,7 @@ void main() {
         mode_results = {}
         for mode_label, fb_val in (('current_0.97', DEFAULT_FEEDBACK), ('trial_0.92', 0.92)):
             prev_vp = None
+            prev_cam = (0.0, 0.0, 0.0)
             yaw = 0.0
             cur = 0
             diff_frames = 0
@@ -2426,6 +2440,8 @@ void main() {
             for f in range(48):
                 if f < 24:
                     yaw += 0.0025
+                cam = (0.0, 0.0, -0.35 * min(f, 24))
+                cdelta = (cam[0] - prev_cam[0], cam[1] - prev_cam[1], cam[2] - prev_cam[2])
                 vw = mat4_view_yaw_pitch(yaw, 0.0)
                 ivw = mat4_inv(vw)
                 vp = mat4_mul(p_proj, vw)
@@ -2433,7 +2449,7 @@ void main() {
                 jx, jy = jitter_pixels(f)
                 common = dict(
                     invProjection=p_inv_proj, invView=ivw, viewProjection=vp,
-                    camPos=(0.0, 0.0, 0.0), resolution=(float(pw), float(ph)),
+                    camPos=cam, resolution=(float(pw), float(ph)),
                     blockScale=p_bscale, startPixels=12.2, fullPixels=6.1,
                     projectionA=p_proj[10], projectionB=p_proj[14],
                     refSamples=16, lightScale=1.0, pillarX=-2000.0,
@@ -2447,7 +2463,7 @@ void main() {
                 nxt = cur ^ 1
                 base_u = dict(
                     invProjection=p_inv_proj, invView=ivw, prevViewProjection=prev_vp if prev_vp else vp,
-                    cameraDelta=(0.0, 0.0, 0.0), projectionA=p_proj[10], projectionB=p_proj[14],
+                    cameraDelta=cdelta, projectionA=p_proj[10], projectionB=p_proj[14],
                     blockScale=p_bscale, startPixels=12.2, fullPixels=6.1,
                     feedback=fb_val, stillFeedback=DEFAULT_STILL_FEEDBACK,
                     stillMotion=STILL_MOTION_PX, movingMotion=MOVING_MOTION_PX,
@@ -2469,11 +2485,87 @@ void main() {
                     diff_frames += 1
                     max_bit_diff = max(max_bit_diff, f_max)
                 prev_vp = vp
+                prev_cam = cam
                 cur = nxt
             assert diff_frames == 0 and max_bit_diff == 0.0, (
                 f'Legacy adaptiveFlags=0 ({mode_label}) diverged from {LEGACY_BASELINE_COMMIT}: '
                 f'{diff_frames}/48 frames differed, max_diff={max_bit_diff}')
             mode_results[mode_label] = dict(frames=48, diff_frames=diff_frames, max_abs_diff=max_bit_diff)
+
+        # Also verify pinned dev.27 (4ceebe8) adaptive-rigid-120 (flags=7) stays bit-identical under translation+rotation
+        try:
+            rigid_fsh = subprocess.check_output(
+                ['git', 'show', f'{RIGID_BASELINE_COMMIT}:VintageHorizons/assets/dodenslandscapes/shaders/lodtaaresolve.fsh'],
+                cwd=REPO_ROOT, text=True)
+        except Exception:
+            rigid_fsh = None
+        if rigid_fsh:
+            r_sha16 = hashlib.sha256(rigid_fsh.encode('ascii')).hexdigest()[:16]
+            assert r_sha16 == RIGID_RESOLVE_SHA16, (
+                f'Pinned rigid shader {RIGID_BASELINE_COMMIT} hash mismatch: {r_sha16} != {RIGID_RESOLVE_SHA16}')
+            rigid_prog = gl.program(vsh_src, rigid_fsh)
+            prev_vp = None
+            prev_cam = (0.0, 0.0, 0.0)
+            yaw = 0.0
+            cur = 0
+            diff_frames = 0
+            max_bit_diff = 0.0
+            for f in range(48):
+                if f < 24:
+                    yaw += 0.0025
+                cam = (0.0, 0.0, -0.35 * min(f, 24))
+                cdelta = (cam[0] - prev_cam[0], cam[1] - prev_cam[1], cam[2] - prev_cam[2])
+                vw = mat4_view_yaw_pitch(yaw, 0.0)
+                ivw = mat4_inv(vw)
+                vp = mat4_mul(p_proj, vw)
+                stillness_v = stillness_value(max(0, f - 23))
+                jx, jy = jitter_pixels(f)
+                common = dict(
+                    invProjection=p_inv_proj, invView=ivw, viewProjection=vp,
+                    camPos=cam, resolution=(float(pw), float(ph)),
+                    blockScale=p_bscale, startPixels=12.2, fullPixels=6.1,
+                    projectionA=p_proj[10], projectionB=p_proj[14],
+                    refSamples=16, lightScale=1.0, pillarX=-2000.0,
+                    saturatedVanilla=0, lineWidth=4.6, ridgeSlope=0.08, leafSeed=42, nearRampBias=0.0,
+                )
+                gl.draw(scene_prog, tp['primary_fb'], (pw, ph), depth_test=False, depth_mask=True,
+                        jitterPx=(0.0, 0.0), passMode=0, **common)
+                gl.blit_depth(tp['primary_fb'], tp['before_fb'], pw, ph)
+                gl.draw(scene_prog, tp['primary_fb'], (pw, ph), depth_test=True, depth_mask=True,
+                        jitterPx=(jx * 0.5, jy * 0.5), passMode=1, **common)
+                nxt = cur ^ 1
+                base_u = dict(
+                    invProjection=p_inv_proj, invView=ivw, prevViewProjection=prev_vp if prev_vp else vp,
+                    cameraDelta=cdelta, projectionA=p_proj[10], projectionB=p_proj[14],
+                    blockScale=p_bscale, startPixels=12.2, fullPixels=6.1,
+                    feedback=0.92, stillFeedback=DEFAULT_STILL_FEEDBACK,
+                    stillMotion=STILL_MOTION_PX, movingMotion=MOVING_MOTION_PX,
+                    fastMotion=FAST_MOTION_PX, fastShare=FAST_SHARE,
+                    stillness=float(stillness_v), clipWidth=DEFAULT_CLIP, historyValid=1 if f > 0 else 0,
+                    timeScaleK=120.0 / 425.0, motionRateScale=425.0 / 120.0, adaptiveFlags=7, frameSeed=f,
+                )
+                gl.draw(rigid_prog, hist_head[nxt][0], (pw, ph),
+                        inputs=dict(sceneColor=tp['color_tex'], sceneDepth=tp['depth_tex'],
+                                    beforeDepth=tp['before_depth_tex'], history=hist_head[cur][1][0]),
+                        **base_u)
+                gl.draw(resolve_prog, hist_new[nxt][0], (pw, ph),
+                        inputs=dict(sceneColor=tp['color_tex'], sceneDepth=tp['depth_tex'],
+                                    beforeDepth=tp['before_depth_tex'], history=hist_new[cur][1][0]),
+                        **base_u)
+                a = gl.read_rgba(hist_head[nxt][0], pw, ph)
+                b = gl.read_rgba(hist_new[nxt][0], pw, ph)
+                f_max = max(abs(x - y) for x, y in zip(a, b))
+                if f_max > 0.0:
+                    diff_frames += 1
+                    max_bit_diff = max(max_bit_diff, f_max)
+                prev_vp = vp
+                prev_cam = cam
+                cur = nxt
+            assert diff_frames == 0 and max_bit_diff == 0.0, (
+                f'adaptive-rigid-120 (flags=7) diverged from {RIGID_BASELINE_COMMIT}: '
+                f'{diff_frames}/48 frames differed, max_diff={max_bit_diff}')
+            mode_results['rigid120_dev27'] = dict(frames=48, diff_frames=diff_frames, max_abs_diff=max_bit_diff)
+
         head_parity = dict(status='pass', baseline_commit=LEGACY_BASELINE_COMMIT,
                            baseline_sha16=actual_sha16, modes=mode_results)
 
@@ -2544,9 +2636,12 @@ class AdaptiveSchedule:
                 self.flags = 6
             elif mode == 'adaptive-rigid-120':
                 self.flags = 7
+            elif mode == 'adaptive-motion-120':
+                self.flags = 15
             else:
                 self.flags = 2
-            self.ref_fps = 120.0 if mode in ('adaptive-m4-120', 'adaptive-rigid-120') else ref_fps
+            self.ref_fps = 120.0 if mode in ('adaptive-m4-120', 'adaptive-rigid-120', 'adaptive-motion-120') else ref_fps
+        self.uses_motion_nudge = (mode == 'adaptive-motion-120')
         self.reset()
 
     def reset(self):
@@ -2558,16 +2653,20 @@ class AdaptiveSchedule:
         self.sh_target = self.move_sharpen
         self.sh_elapsed = 0.0
         self.sh_dur = 0.0
-        self.cur_nx = self.move_nudge_x
-        self.nx_start = self.move_nudge_x
-        self.nx_target = self.move_nudge_x
+        init_nx = self.still_nudge if self.uses_motion_nudge else self.move_nudge_x
+        init_ny = self.still_nudge if self.uses_motion_nudge else self.move_nudge_y
+        self.cur_nx = init_nx
+        self.nx_start = init_nx
+        self.nx_target = init_nx
         self.nx_elapsed = 0.0
         self.nx_dur = 0.0
-        self.cur_ny = self.move_nudge_y
-        self.ny_start = self.move_nudge_y
-        self.ny_target = self.move_nudge_y
+        self.cur_ny = init_ny
+        self.ny_start = init_ny
+        self.ny_target = init_ny
         self.ny_elapsed = 0.0
         self.ny_dur = 0.0
+        self.smooth_yaw_px_s = 0.0
+        self.smooth_pitch_px_s = 0.0
 
     def snapshot(self):
         stillness = clamp(self.still_elapsed / (STILL_EASE_FRAMES / 60.0), 0.0, 1.0) if self.uses_adaptive else stillness_value(self.still_frames)
@@ -2583,7 +2682,8 @@ class AdaptiveSchedule:
             ref_fps=self.ref_fps,
         )
 
-    def step(self, history_usable: bool, camera_still: bool, dt_sec: float):
+    def step(self, history_usable: bool, camera_still: bool, dt_sec: float,
+             yaw_px_s: float = 0.0, pitch_px_s: float = 0.0):
         if not self.uses_adaptive:
             self.still_frames = min(STILL_EASE_FRAMES, self.still_frames + 1) if (history_usable and camera_still) else 0
             return
@@ -2610,6 +2710,36 @@ class AdaptiveSchedule:
             self.cur_sharpen = self.sh_start + (self.sh_target - self.sh_start) * clamp(self.sh_elapsed / self.sh_dur, 0.0, 1.0)
         else:
             self.cur_sharpen = self.sh_target
+
+        if self.uses_motion_nudge:
+            alpha = 1.0 - math.exp(-dt / 0.020)
+            self.smooth_yaw_px_s += (max(0.0, yaw_px_s) - self.smooth_yaw_px_s) * alpha
+            self.smooth_pitch_px_s += (max(0.0, pitch_px_s) - self.smooth_pitch_px_s) * alpha
+            for axis, spd in (('x', self.smooth_yaw_px_s), ('y', self.smooth_pitch_px_s)):
+                cur_attr = f'cur_n{axis}'
+                st_attr = f'n{axis}_start'
+                tg_attr = f'n{axis}_target'
+                el_attr = f'n{axis}_elapsed'
+                du_attr = f'n{axis}_dur'
+                cur_tg = getattr(self, tg_attr)
+                if cur_tg > 0.75:
+                    want_n = self.move_nudge_x if spd >= 12.0 else self.still_nudge
+                else:
+                    want_n = self.still_nudge if spd <= 8.0 else self.move_nudge_x
+                if abs(want_n - cur_tg) > 1e-6:
+                    setattr(self, st_attr, getattr(self, cur_attr))
+                    setattr(self, tg_attr, want_n)
+                    setattr(self, el_attr, 0.0)
+                    setattr(self, du_attr, 0.035 if want_n < cur_tg else 0.075)
+                else:
+                    setattr(self, el_attr, getattr(self, el_attr) + dt)
+                dur = getattr(self, du_attr)
+                if dur > 0.0:
+                    t_r = clamp(getattr(self, el_attr) / dur, 0.0, 1.0)
+                    setattr(self, cur_attr, getattr(self, st_attr) + (getattr(self, tg_attr) - getattr(self, st_attr)) * t_r)
+                else:
+                    setattr(self, cur_attr, getattr(self, tg_attr))
+            return
 
         for axis, move_val in (('x', self.move_nudge_x), ('y', self.move_nudge_y)):
             want_n = self.still_nudge if confirmed else move_val
@@ -3070,11 +3200,16 @@ def run_moire_trial(gl: TaaGL, resolve_prog, composite_prog, mesh_prog, sky_prog
         if prev_cam is not None:
             cam_delta = (fs['cam'][0] - prev_cam[0], fs['cam'][1] - prev_cam[1], fs['cam'][2] - prev_cam[2])
             cam_still = fs['still'] and camera_unchanged(fs['cam'], prev_cam, view, prev_view)
+            f_prev = (-prev_view[2], -prev_view[6], -prev_view[10])
+            dt_turn = max(fs['dt'], 1e-6)
+            yaw_px_s = scene['bscale'] * abs(f_prev[0] * view[0] + f_prev[1] * view[4] + f_prev[2] * view[8]) / dt_turn
+            pitch_px_s = scene['bscale'] * abs(f_prev[0] * view[1] + f_prev[1] * view[5] + f_prev[2] * view[9]) / dt_turn
         else:
             cam_delta = (0.0, 0.0, 0.0)
             cam_still = False
+            yaw_px_s = pitch_px_s = 0.0
 
-        schedule.step(history_usable, cam_still, fs['dt'])
+        schedule.step(history_usable, cam_still, fs['dt'], yaw_px_s, pitch_px_s)
         snap = schedule.snapshot()
         if jitter_seq is not None:
             jx, jy = jitter_seq[jitter_frame % len(jitter_seq)]
@@ -3108,7 +3243,7 @@ def run_moire_trial(gl: TaaGL, resolve_prog, composite_prog, mesh_prog, sky_prog
 
         raw_rgba = gl.read_rgba(t['primary_fb'], w, h) if (measure_raw and f_idx in score_set) else None
 
-        k_val = clamp(fs['dt'] * snap['ref_fps'], 0.05, 15.0) if (snap['flags'] & 1) else 1.0
+        k_val = clamp(fs['dt'] * snap['ref_fps'], 0.05, 30.0) if (snap['flags'] & 1) else 1.0
         rate_scale = 1.0 / k_val
 
         nxt = cur ^ 1
@@ -3266,6 +3401,27 @@ def run_moire_suite(gl: TaaGL, resolve_prog, composite_prog, vsh_src, out_dir=No
     traj_walk = build_moire_trajectory(sc_reveal, kind='walk', speed_px_per_frame=0.40, n_frames=48)
     # Matched angular velocity at 425 FPS (0.25 px/60th = 15 px/s -> 15/425 px/frame over 0.93s)
     traj_425 = build_moire_trajectory(sc_snow, kind='pitch', speed_px_per_frame=15.0 / 425.0, n_frames=396, fps=425.0)
+    # Forward travel toward snowy mountain at 425 FPS (real SeamReach 12.18) with +-2 deg/s yaw steering wobble
+    def build_forward_traj(scene, fwd_blk_s, n_frames=396, fps=425.0, wobble_yaw=False):
+        scale = scene['bscale'] / 935.3
+        vz = -(fwd_blk_s * scale) / fps
+        cx, cy, cz = scene['cam_pos0']
+        dt_f = 1.0 / fps
+        yaw_f = 0.0
+        out_f = []
+        for fi in range(n_frames):
+            if fi > 0 and wobble_yaw:
+                # 32.65 px/s peak horizontal steering (matches +-2 deg/s at 1080p focal length)
+                # so horizontal X hysteresis narrows to 0.50 while vertical Y stays at 1.00.
+                yaw_f += (32.65 / scene['bscale']) * math.sin(2.0 * math.pi * fi / (fps * 0.5)) / fps
+            out_f.append(dict(frame=fi, cam=(cx, cy, cz + fi * vz), yaw=yaw_f, pitch=scene['pitch0'], dt=dt_f, still=False))
+        return out_f
+
+    sc_near = build_staircase_scene(run=0.3, rise=0.3, elev_deg=10.0, target_period_px=1.10,
+                                    top_color=(0.86, 0.87, 0.89), wall_color=(0.13, 0.135, 0.145))
+    near_vao, _, near_vc = gl.make_mesh_vbo(sc_near['verts'])
+    traj_fwd_steer = build_forward_traj(sc_snow, 8.0, n_frames=396, fps=425.0, wobble_yaw=True)
+    traj_near_fwd = build_forward_traj(sc_near, 20.0, n_frames=396, fps=425.0, wobble_yaw=False)
 
     score_move = list(range(40, 56))
     score_stop = list(range(120, 136))
@@ -3306,6 +3462,10 @@ def run_moire_suite(gl: TaaGL, resolve_prog, composite_prog, vsh_src, out_dir=No
                                      pil_vao, pil_vc, traj_walk, score_walk, ref_samples=16)
     refs_425 = render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_snow, snow_vao, snow_vc,
                                     None, 0, traj_425, score_425, ref_samples=16)
+    refs_fwd_steer = render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_snow, snow_vao, snow_vc,
+                                          None, 0, traj_fwd_steer, score_425, ref_samples=16)
+    refs_near_fwd = render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_near, near_vao, near_vc,
+                                         None, 0, traj_near_fwd, score_425, ref_samples=16)
 
     def eval_mode(mode_name):
         p0 = run_moire_trial(gl, resolve_prog, composite_prog, mesh_prog, sky_prog,
@@ -3335,6 +3495,12 @@ def run_moire_suite(gl: TaaGL, resolve_prog, composite_prog, vsh_src, out_dir=No
         f425 = run_moire_trial(gl, resolve_prog, composite_prog, mesh_prog, sky_prog,
                                sc_snow, snow_vao, snow_vc, None, 0, traj_425, refs_425,
                                AdaptiveSchedule(mode_name), score_425, phase=0)
+        fwd_steer = run_moire_trial(gl, resolve_prog, composite_prog, mesh_prog, sky_prog,
+                                    sc_snow, snow_vao, snow_vc, None, 0, traj_fwd_steer, refs_fwd_steer,
+                                    AdaptiveSchedule(mode_name), score_425, phase=0, reach=12.18)
+        near_fwd = run_moire_trial(gl, resolve_prog, composite_prog, mesh_prog, sky_prog,
+                                   sc_near, near_vao, near_vc, None, 0, traj_near_fwd, refs_near_fwd,
+                                   AdaptiveSchedule(mode_name), score_425, phase=0, reach=12.18)
         yaw_res = run_moire_trial(gl, resolve_prog, composite_prog, mesh_prog, sky_prog,
                                   sc_snow, snow_vao, snow_vc, None, 0, traj_yaw, refs_yaw,
                                   AdaptiveSchedule(mode_name), score_move, phase=0)
@@ -3347,20 +3513,26 @@ def run_moire_suite(gl: TaaGL, resolve_prog, composite_prog, vsh_src, out_dir=No
         walk_res = run_moire_trial(gl, resolve_prog, composite_prog, mesh_prog, sky_prog,
                                    sc_reveal, rev_vao, rev_vc, pil_vao, pil_vc, traj_walk, refs_walk,
                                    AdaptiveSchedule(mode_name), score_walk, phase=0)
-        return dict(pitch=pitch_avg, held=held_avg, pitch_425fps=f425, yaw=yaw_res,
-                    grass_pitch=grass_res, stationary=stop_res, walk_reveal=walk_res)
+        return dict(pitch=pitch_avg, held=held_avg, pitch_425fps=f425,
+                    fwd_steer_425fps=fwd_steer, near_fwd_425fps=near_fwd,
+                    yaw=yaw_res, grass_pitch=grass_res, stationary=stop_res, walk_reveal=walk_res)
 
     modes = {}
-    for mname in ('current', 'trial', 'adaptive-round', 'adaptive-m4-120', 'adaptive-rigid', 'adaptive-rigid-120'):
+    for mname in ('current', 'trial', 'adaptive-round', 'adaptive-m4-120',
+                  'adaptive-rigid', 'adaptive-rigid-120', 'adaptive-motion-120'):
         modes[mname] = eval_mode(mname)
         md = modes[mname]
         pd, ph = md['pitch']['display'], md['pitch']['history']
         hd, f4 = md['held']['display'], md['pitch_425fps']['display']
+        f4h = md['pitch_425fps']['history']
+        fs_d = md['fwd_steer_425fps']['display']
+        nf_d = md['near_fwd_425fps']['display']
         yd, gd, sd = md['yaw']['display'], md['grass_pitch']['display'], md['stationary']['display']
-        print(f"  [moire diag] {mname:<18} | pitch bnd={pd['band_rms']:4.2f} rip={pd['band_ripple']:4.2f} bias={pd['signed_bias']:+6.2f} "
-              f"| held bnd={hd['band_rms']:4.2f} rip={hd['band_ripple']:4.2f} "
-              f"| 425fps bnd={f4['band_rms']:4.2f} rip={f4['band_ripple']:4.2f} bias={f4['signed_bias']:+6.2f} "
-              f"| yaw={yd['band_ripple']:4.2f} grass={gd['band_rms']:4.2f} still={sd['band_rms']:4.2f}", flush=True)
+        print(f"  [moire diag] {mname:<19} | pitch {pd['band_rms']:4.2f}/{pd['band_ripple']:4.2f} b={pd['signed_bias']:+5.1f} "
+              f"| 425 {f4['band_rms']:4.2f}/{f4['band_ripple']:4.2f} hClf={f4h['cliff_grad_pct']:5.1f}% "
+              f"| fwdStr {fs_d['band_rms']:4.2f}/{fs_d['band_ripple']:4.2f} "
+              f"| nearFwd {nf_d['band_rms']:4.2f}/{nf_d['band_ripple']:4.2f} b={nf_d['signed_bias']:+5.1f} "
+              f"| yaw={yd['band_ripple']:4.2f} still={sd['band_rms']:4.2f}", flush=True)
 
     # Fidelity gate assertions (must reproduce owner report on baseline modes):
     for mname in ('current', 'trial', 'adaptive-round'):
@@ -3401,6 +3573,24 @@ def run_moire_suite(gl: TaaGL, resolve_prog, composite_prog, vsh_src, out_dir=No
         f'adaptive-rigid-120 did not eliminate 425 FPS snow bias: {rig120_425["signed_bias"]}')
     assert rig_rev4 <= base_rev4 + 1.0, (
         f'adaptive-rigid regressed walk reveal age-4 RMSE: {rig_rev4} vs {base_rev4}')
+
+    # Production adaptive-motion-120 gates: >= 50% lower forward-travel band RMS (including while yaw steering),
+    # near-zero near-cached forward snow bias, history cliff gradient strictly within 97-103%, and
+    # no regression (>5%) vs adaptive-rigid-120 on 425 FPS pitch.
+    mot_fs = modes['adaptive-motion-120']['fwd_steer_425fps']['display']
+    r120_fs = modes['adaptive-rigid-120']['fwd_steer_425fps']['display']
+    mot_nf = modes['adaptive-motion-120']['near_fwd_425fps']['display']
+    r120_nf = modes['adaptive-rigid-120']['near_fwd_425fps']['display']
+    mot_425 = modes['adaptive-motion-120']['pitch_425fps']['display']
+    mot_425_h = modes['adaptive-motion-120']['pitch_425fps']['history']
+    assert mot_fs['band_rms'] <= r120_fs['band_rms'] * 0.50, (
+        f'adaptive-motion-120 did not cut fwd+steer band_rms >= 50%: {mot_fs["band_rms"]} vs {r120_fs["band_rms"]}')
+    assert mot_nf['band_rms'] <= r120_nf['band_rms'] * 0.60 and abs(mot_nf['signed_bias']) < 2.0, (
+        f'adaptive-motion-120 failed near-cached forward gate: {mot_nf} vs {r120_nf}')
+    assert 97.0 <= mot_425_h['cliff_grad_pct'] <= 103.0, (
+        f'adaptive-motion-120 history cliff gradient outside 97-103%: {mot_425_h["cliff_grad_pct"]}')
+    assert mot_425['band_rms'] <= rig120_425['band_rms'] * 1.05 and mot_425['band_ripple'] <= rig120_425['band_ripple'] * 1.05, (
+        f'adaptive-motion-120 regressed 425 FPS pitch vs adaptive-rigid-120: {mot_425} vs {rig120_425}')
 
     return dict(
         status='pass',

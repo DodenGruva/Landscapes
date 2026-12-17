@@ -245,6 +245,7 @@ internal enum LodTaaCompareMode
     AdaptiveM4_120 = 5,
     AdaptiveRigid = 6,
     AdaptiveRigid120 = 7,
+    AdaptiveMotion120 = 8,
 }
 
 /// <summary>
@@ -281,11 +282,23 @@ internal static class LodTaaCompare
     public const int AdaptiveFlagTimeScale = 1;
     public const int AdaptiveFlagRoundHalf = 2;
     public const int AdaptiveFlagRigidClip = 4;
+    public const int AdaptiveFlagMotionRigid = 8;
+
+    /// <summary>Per-axis hysteretic two-target jitter thresholds for adaptive-motion-120.</summary>
+    public const float MotionNudgeEnterPxPerSec = 12f;
+    public const float MotionNudgeExitPxPerSec = 8f;
+    public const double MotionTurnSmoothSec = 0.020;
+    public const double MotionNudgeNarrowSec = 0.035;
+    public const double MotionNudgeWidenSec = 0.075;
 
     public static bool UsesAdaptiveSchedule(LodTaaCompareMode mode) => mode is
         LodTaaCompareMode.Adaptive or LodTaaCompareMode.AdaptiveRound
         or LodTaaCompareMode.AdaptiveM4 or LodTaaCompareMode.AdaptiveM4_120
-        or LodTaaCompareMode.AdaptiveRigid or LodTaaCompareMode.AdaptiveRigid120;
+        or LodTaaCompareMode.AdaptiveRigid or LodTaaCompareMode.AdaptiveRigid120
+        or LodTaaCompareMode.AdaptiveMotion120;
+
+    public static bool UsesMotionNudge(LodTaaCompareMode mode) =>
+        mode == LodTaaCompareMode.AdaptiveMotion120;
 
     public static int ShaderFlagsFor(LodTaaCompareMode mode) => mode switch
     {
@@ -294,14 +307,42 @@ internal static class LodTaaCompare
         LodTaaCompareMode.AdaptiveM4_120 => AdaptiveFlagTimeScale | AdaptiveFlagRoundHalf,
         LodTaaCompareMode.AdaptiveRigid => AdaptiveFlagRoundHalf | AdaptiveFlagRigidClip,
         LodTaaCompareMode.AdaptiveRigid120 => AdaptiveFlagTimeScale | AdaptiveFlagRoundHalf | AdaptiveFlagRigidClip,
+        LodTaaCompareMode.AdaptiveMotion120 => AdaptiveFlagTimeScale | AdaptiveFlagRoundHalf
+            | AdaptiveFlagRigidClip | AdaptiveFlagMotionRigid,
         _ => 0,
     };
 
     public static float ReferenceFpsFor(LodTaaCompareMode mode) => mode switch
     {
-        LodTaaCompareMode.AdaptiveM4_120 or LodTaaCompareMode.AdaptiveRigid120 => ReferenceFps120,
+        LodTaaCompareMode.AdaptiveM4_120 or LodTaaCompareMode.AdaptiveRigid120
+            or LodTaaCompareMode.AdaptiveMotion120 => ReferenceFps120,
         _ => ReferenceFps,
     };
+
+    /// <summary>
+    /// Compute per-axis screen rotation speed (pixels/sec) from the 3x3 rotational parts of
+    /// consecutive column-major view matrices, ignoring camera translation and eye offsets.
+    /// </summary>
+    public static (float YawPxPerSec, float PitchPxPerSec) ComputeTurnSpeedPxPerSec(
+        ReadOnlySpan<float> view, ReadOnlySpan<float> prevView, float blockScale, double dtSec)
+    {
+        if (view.Length < 11 || prevView.Length < 11
+            || !float.IsFinite(blockScale) || !(blockScale > 0f)
+            || !double.IsFinite(dtSec) || !(dtSec > 0.0))
+        {
+            return (0f, 0f);
+        }
+        // Column-major view matrix rows: R = (m[0], m[4], m[8]), U = (m[1], m[5], m[9]),
+        // Back = (m[2], m[6], m[10]) so Forward = -Back.
+        float fx = -prevView[2], fy = -prevView[6], fz = -prevView[10];
+        float dYaw = MathF.Abs(fx * view[0] + fy * view[4] + fz * view[8]);
+        float dPitch = MathF.Abs(fx * view[1] + fy * view[5] + fz * view[9]);
+        double scale = blockScale / dtSec;
+        float yawRate = double.IsFinite(scale) ? (float)(dYaw * scale) : 0f;
+        float pitchRate = double.IsFinite(scale) ? (float)(dPitch * scale) : 0f;
+        return (float.IsFinite(yawRate) ? yawRate : 0f,
+                float.IsFinite(pitchRate) ? pitchRate : 0f);
+    }
 
     /// <summary>
     /// Compute bounded (timeScaleK = dt * refFps, motionRateScale = 1 / timeScaleK) on the CPU for
@@ -365,6 +406,7 @@ internal static class LodTaaCompare
         LodTaaCompareMode.AdaptiveM4_120 => "adaptive-m4-120",
         LodTaaCompareMode.AdaptiveRigid => "adaptive-rigid",
         LodTaaCompareMode.AdaptiveRigid120 => "adaptive-rigid-120",
+        LodTaaCompareMode.AdaptiveMotion120 => "adaptive-motion-120",
         _ => "current",
     };
 
@@ -416,6 +458,11 @@ internal static class LodTaaCompare
             mode = LodTaaCompareMode.AdaptiveRigid120;
             return true;
         }
+        if (value.Equals("adaptive-motion-120", StringComparison.OrdinalIgnoreCase))
+        {
+            mode = LodTaaCompareMode.AdaptiveMotion120;
+            return true;
+        }
         mode = LodTaaCompareMode.Current;
         return false;
     }
@@ -434,6 +481,12 @@ internal static class LodTaaCompare
             Blend = AdaptiveMoveBlend,
             Sharpen = live.Sharpen <= 0f ? 0f : AdaptiveMoveSharpen,
             Nudge = live.Nudge <= 0f ? 0f : AdaptiveMoveNudge,
+        },
+        LodTaaCompareMode.AdaptiveMotion120 => live with
+        {
+            Blend = AdaptiveMoveBlend,
+            Sharpen = live.Sharpen <= 0f ? 0f : AdaptiveMoveSharpen,
+            Nudge = live.Nudge <= 0f ? 0f : AdaptiveStillNudge,
         },
         _ => live,
     };
@@ -458,6 +511,18 @@ internal struct LodTaaAdaptiveState
     public float NudgeTargetValue;
     public double NudgeElapsedSec;
     public double NudgeDurationSec;
+    public float CurrentNudgeX;
+    public float NudgeXStartValue;
+    public float NudgeXTargetValue;
+    public double NudgeXElapsedSec;
+    public double NudgeXDurationSec;
+    public float CurrentNudgeY;
+    public float NudgeYStartValue;
+    public float NudgeYTargetValue;
+    public double NudgeYElapsedSec;
+    public double NudgeYDurationSec;
+    public float SmoothYawPxPerSec;
+    public float SmoothPitchPxPerSec;
 
     public float Stillness =>
         (float)Math.Clamp(StillElapsedSec / LodTaaCompare.AdaptiveStillEaseSec, 0.0, 1.0);
@@ -465,10 +530,12 @@ internal struct LodTaaAdaptiveState
     public bool ConfirmedStop =>
         StillElapsedSec >= LodTaaCompare.AdaptiveStopConfirmSec && ValidStillSamples >= 2;
 
-    public static LodTaaAdaptiveState CreateInitial(LodTaaDials live)
+    public static LodTaaAdaptiveState CreateInitial(LodTaaDials live, bool motionNudge = false)
     {
         float sh = live.Sharpen <= 0f ? 0f : LodTaaCompare.AdaptiveMoveSharpen;
-        float nu = live.Nudge <= 0f ? 0f : LodTaaCompare.AdaptiveMoveNudge;
+        float nu = live.Nudge <= 0f
+            ? 0f
+            : (motionNudge ? LodTaaCompare.AdaptiveStillNudge : LodTaaCompare.AdaptiveMoveNudge);
         return new LodTaaAdaptiveState
         {
             StillElapsedSec = 0.0,
@@ -483,23 +550,24 @@ internal struct LodTaaAdaptiveState
             NudgeTargetValue = nu,
             NudgeElapsedSec = 0.0,
             NudgeDurationSec = 0.0,
+            CurrentNudgeX = nu,
+            NudgeXStartValue = nu,
+            NudgeXTargetValue = nu,
+            NudgeXElapsedSec = 0.0,
+            NudgeXDurationSec = 0.0,
+            CurrentNudgeY = nu,
+            NudgeYStartValue = nu,
+            NudgeYTargetValue = nu,
+            NudgeYElapsedSec = 0.0,
+            NudgeYDurationSec = 0.0,
+            SmoothYawPxPerSec = 0f,
+            SmoothPitchPxPerSec = 0f,
         };
     }
 
-    /// <summary>
-    /// Advance the unified stop clock and anchored-start-time ramps by <paramref name="dtSec"/>,
-    /// returning the next pending state without mutating this instance.
-    /// </summary>
-    public readonly LodTaaAdaptiveState Step(LodTaaDials live, bool historyUsable,
-        bool cameraStill, double dtSec)
+    static void StepStillAndSharpen(ref LodTaaAdaptiveState next, LodTaaDials live,
+        bool cameraStill, double dt)
     {
-        if (!historyUsable) return CreateInitial(live);
-
-        double dt = double.IsFinite(dtSec) && dtSec > 0.0
-            ? Math.Min(dtSec, LodTaaCompare.AdaptiveMaxGapSec)
-            : 0.0;
-
-        LodTaaAdaptiveState next = this;
         if (!cameraStill)
         {
             next.StillElapsedSec = 0.0;
@@ -507,8 +575,8 @@ internal struct LodTaaAdaptiveState
         }
         else
         {
-            next.StillElapsedSec = StillElapsedSec + dt;
-            next.ValidStillSamples = Math.Min(ValidStillSamples + 1, 1024);
+            next.StillElapsedSec += dt;
+            next.ValidStillSamples = Math.Min(next.ValidStillSamples + 1, 1024);
         }
 
         bool confirmed = next.ConfirmedStop;
@@ -537,11 +605,65 @@ internal struct LodTaaAdaptiveState
             : 1f;
         next.CurrentSharpen = next.SharpenStartValue
             + (next.SharpenTargetValue - next.SharpenStartValue) * shT;
+    }
+
+    static void StepMotionAxis(float liveNudge, float smoothedSpeedPxPerSec, double dt,
+        ref float current, ref float start, ref float target, ref double elapsed, ref double duration)
+    {
+        float want;
+        if (liveNudge <= 0f)
+        {
+            want = 0f;
+        }
+        else if (target > 0.75f)
+        {
+            want = smoothedSpeedPxPerSec >= LodTaaCompare.MotionNudgeEnterPxPerSec
+                ? LodTaaCompare.AdaptiveMoveNudge
+                : LodTaaCompare.AdaptiveStillNudge;
+        }
+        else
+        {
+            want = smoothedSpeedPxPerSec <= LodTaaCompare.MotionNudgeExitPxPerSec
+                ? LodTaaCompare.AdaptiveStillNudge
+                : LodTaaCompare.AdaptiveMoveNudge;
+        }
+
+        if (want != target)
+        {
+            start = current;
+            target = want;
+            elapsed = 0.0;
+            duration = want <= 0f ? 0.0
+                : (want < start ? LodTaaCompare.MotionNudgeNarrowSec : LodTaaCompare.MotionNudgeWidenSec);
+        }
+        else
+        {
+            elapsed += dt;
+        }
+        float t = duration > 0.0 ? (float)Math.Clamp(elapsed / duration, 0.0, 1.0) : 1f;
+        current = start + (target - start) * t;
+    }
+
+    /// <summary>
+    /// Advance the unified stop clock and anchored-start-time ramps by <paramref name="dtSec"/>,
+    /// returning the next pending state without mutating this instance.
+    /// </summary>
+    public readonly LodTaaAdaptiveState Step(LodTaaDials live, bool historyUsable,
+        bool cameraStill, double dtSec)
+    {
+        if (!historyUsable) return CreateInitial(live);
+
+        double dt = double.IsFinite(dtSec) && dtSec > 0.0
+            ? Math.Min(dtSec, LodTaaCompare.AdaptiveMaxGapSec)
+            : 0.0;
+
+        LodTaaAdaptiveState next = this;
+        StepStillAndSharpen(ref next, live, cameraStill, dt);
 
         // Gradual parked-nudge growth over 200 ms while still; immediate snap back to 0.50 on motion.
         float wantNudge = live.Nudge <= 0f
             ? 0f
-            : (confirmed ? LodTaaCompare.AdaptiveStillNudge : LodTaaCompare.AdaptiveMoveNudge);
+            : (next.ConfirmedStop ? LodTaaCompare.AdaptiveStillNudge : LodTaaCompare.AdaptiveMoveNudge);
         if (wantNudge != next.NudgeTargetValue)
         {
             next.NudgeStartValue = next.CurrentNudge;
@@ -560,7 +682,43 @@ internal struct LodTaaAdaptiveState
             : 1f;
         next.CurrentNudge = next.NudgeStartValue
             + (next.NudgeTargetValue - next.NudgeStartValue) * nuT;
+        next.CurrentNudgeX = next.CurrentNudge;
+        next.CurrentNudgeY = next.CurrentNudge;
 
+        return next;
+    }
+
+    /// <summary>
+    /// Advance adaptive-motion-120: keeps the existing stop clock and sharpening schedule while
+    /// driving X and Y jitter independently with a hysteretic two-target switch (1.00 <-> 0.50)
+    /// keyed to per-axis rotational screen speed.
+    /// </summary>
+    public readonly LodTaaAdaptiveState StepMotion(LodTaaDials live, bool historyUsable,
+        bool cameraStill, double dtSec, float yawPxPerSec, float pitchPxPerSec)
+    {
+        if (!historyUsable) return CreateInitial(live, motionNudge: true);
+
+        double dt = double.IsFinite(dtSec) && dtSec > 0.0
+            ? Math.Min(dtSec, LodTaaCompare.AdaptiveMaxGapSec)
+            : 0.0;
+
+        LodTaaAdaptiveState next = this;
+        StepStillAndSharpen(ref next, live, cameraStill, dt);
+
+        float yaw = float.IsFinite(yawPxPerSec) && yawPxPerSec > 0f ? yawPxPerSec : 0f;
+        float pitch = float.IsFinite(pitchPxPerSec) && pitchPxPerSec > 0f ? pitchPxPerSec : 0f;
+        float alpha = dt > 0.0 ? (float)(1.0 - Math.Exp(-dt / LodTaaCompare.MotionTurnSmoothSec)) : 0f;
+        next.SmoothYawPxPerSec = next.SmoothYawPxPerSec + (yaw - next.SmoothYawPxPerSec) * alpha;
+        next.SmoothPitchPxPerSec = next.SmoothPitchPxPerSec + (pitch - next.SmoothPitchPxPerSec) * alpha;
+
+        StepMotionAxis(live.Nudge, next.SmoothYawPxPerSec, dt,
+            ref next.CurrentNudgeX, ref next.NudgeXStartValue, ref next.NudgeXTargetValue,
+            ref next.NudgeXElapsedSec, ref next.NudgeXDurationSec);
+        StepMotionAxis(live.Nudge, next.SmoothPitchPxPerSec, dt,
+            ref next.CurrentNudgeY, ref next.NudgeYStartValue, ref next.NudgeYTargetValue,
+            ref next.NudgeYElapsedSec, ref next.NudgeYDurationSec);
+
+        next.CurrentNudge = MathF.Max(next.CurrentNudgeX, next.CurrentNudgeY);
         return next;
     }
 

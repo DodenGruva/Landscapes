@@ -151,6 +151,8 @@ public static class DistantAntiAliasingChecks
             && mode == LodTaaCompareMode.AdaptiveRigid, "compare adaptive-rigid parses cleanly");
         c.True(LodTaaCompare.TryParseMode("adaptive-rigid-120", out mode)
             && mode == LodTaaCompareMode.AdaptiveRigid120, "compare adaptive-rigid-120 parses cleanly");
+        c.True(LodTaaCompare.TryParseMode("adaptive-motion-120", out mode)
+            && mode == LodTaaCompareMode.AdaptiveMotion120, "compare adaptive-motion-120 parses cleanly");
         c.False(LodTaaCompare.TryParseMode("bogus", out _),
             "an unknown compare argument is rejected");
         c.True(LodTaaCompare.AdaptiveAvailable,
@@ -162,8 +164,12 @@ public static class DistantAntiAliasingChecks
                 && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveM4)
                 && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveM4_120)
                 && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveRigid)
-                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveRigid120),
-            "adaptive schedule flag matches the six adaptive compare modes");
+                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveRigid120)
+                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveMotion120),
+            "adaptive schedule flag matches the seven adaptive compare modes");
+        c.True(LodTaaCompare.UsesMotionNudge(LodTaaCompareMode.AdaptiveMotion120)
+                && !LodTaaCompare.UsesMotionNudge(LodTaaCompareMode.AdaptiveRigid120),
+            "per-axis motion nudge is scoped strictly to adaptive-motion-120");
         c.Eq(0, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.Current), "current uses legacy shader path (flags=0)");
         c.Eq(0, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.Trial), "trial uses legacy shader path (flags=0)");
         c.Eq(0, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.Adaptive), "adaptive is CPU-only (flags=0)");
@@ -181,10 +187,15 @@ public static class DistantAntiAliasingChecks
         c.Eq(LodTaaCompare.AdaptiveFlagTimeScale | LodTaaCompare.AdaptiveFlagRoundHalf | LodTaaCompare.AdaptiveFlagRigidClip,
             LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.AdaptiveRigid120),
             "adaptive-rigid-120 enables 120 FPS time scaling, RoundHalf and rigid-rotation clipping (flags=7)");
+        c.Eq(LodTaaCompare.AdaptiveFlagTimeScale | LodTaaCompare.AdaptiveFlagRoundHalf
+                | LodTaaCompare.AdaptiveFlagRigidClip | LodTaaCompare.AdaptiveFlagMotionRigid,
+            LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.AdaptiveMotion120),
+            "adaptive-motion-120 enables time scaling, RoundHalf, rigid clip and motion-rigid bit 3 (flags=15)");
         c.Eq(60f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveM4), "adaptive-m4 anchors at 60 FPS");
         c.Eq(120f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveM4_120), "adaptive-m4-120 anchors at 120 FPS");
         c.Eq(60f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveRigid), "adaptive-rigid anchors at 60 FPS");
         c.Eq(120f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveRigid120), "adaptive-rigid-120 anchors at 120 FPS");
+        c.Eq(120f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveMotion120), "adaptive-motion-120 anchors at 120 FPS");
 
         LodTaaDials live = new(3.5f, 0.7f, 0.85f, 0.95f, 0.98f, 1.9f);
         c.Eq(live, LodTaaCompare.EffectiveDials(live, LodTaaCompareMode.Current),
@@ -369,6 +380,52 @@ public static class DistantAntiAliasingChecks
         float halfStep = LodTaaCompare.ScaleTemporalShare(0.92f, 0.5f);
         c.Near(0.92, halfStep * halfStep, 1e-5,
             "two half-interval time-scaled steps equal one full step");
+
+        // Per-axis turn speed extraction ignores translation/eye offset and separates yaw vs pitch
+        float[] v0 = new float[16];
+        v0[0] = v0[5] = v0[10] = v0[15] = 1f;
+        float[] vTranslated = (float[])v0.Clone();
+        vTranslated[12] = 5f; vTranslated[13] = -1.7f; vTranslated[14] = -3f;
+        c.Eq((0f, 0f), LodTaaCompare.ComputeTurnSpeedPxPerSec(vTranslated, v0, 935f, 1.0 / 60.0),
+            "pure view-matrix translation/eye offset produces zero rotational speed");
+        float ang = 0.01f;
+        float ca = MathF.Cos(ang), sa = MathF.Sin(ang);
+        // Pure yaw rotation: R=(ca,0,sa), U=(0,1,0), B=(-sa,0,ca)
+        float[] vYaw = new float[16];
+        vYaw[0] = ca; vYaw[8] = sa; vYaw[5] = 1f; vYaw[2] = -sa; vYaw[10] = ca; vYaw[15] = 1f;
+        var (ySpd, pSpd) = LodTaaCompare.ComputeTurnSpeedPxPerSec(vYaw, v0, 1000f, 0.5);
+        c.Near(MathF.Sin(ang) * 2000f, ySpd, 1e-3, "pure yaw reports exact horizontal screen speed");
+        c.Near(0f, pSpd, 1e-6, "pure yaw reports zero vertical pitch speed");
+        // Pure pitch rotation: R=(1,0,0), U=(0,ca,sa), B=(0,-sa,ca)
+        float[] vPitch = new float[16];
+        vPitch[0] = 1f; vPitch[5] = ca; vPitch[9] = sa; vPitch[6] = -sa; vPitch[10] = ca; vPitch[15] = 1f;
+        var (ySpd2, pSpd2) = LodTaaCompare.ComputeTurnSpeedPxPerSec(vPitch, v0, 1000f, 0.5);
+        c.Near(0f, ySpd2, 1e-6, "pure pitch reports zero horizontal yaw speed");
+        c.Near(MathF.Sin(ang) * 2000f, pSpd2, 1e-3, "pure pitch reports exact vertical screen speed");
+
+        // Per-axis hysteretic motion nudge (adaptive-motion-120): starts at 1.0/1.0, yaw steering
+        // keeps Y at 1.0, hysteresis holds inside (8, 12) px/s, and user nudge=0 is preserved.
+        LodTaaAdaptiveState mot = LodTaaAdaptiveState.CreateInitial(live, motionNudge: true);
+        c.Eq(1f, mot.CurrentNudgeX, "motion nudge starts wide on X (1.0)");
+        c.Eq(1f, mot.CurrentNudgeY, "motion nudge starts wide on Y (1.0)");
+        // Strong yaw steering (30 px/s) with zero pitch: X narrows to 0.50, Y stays 1.00
+        for (int i = 0; i < 30; i++)
+            mot = mot.StepMotion(live, historyUsable: true, cameraStill: false, dtSec: 0.005, yawPxPerSec: 30f, pitchPxPerSec: 0f);
+        c.Near(0.50, mot.CurrentNudgeX, 1e-4, "sustained yaw steering narrows X nudge to 0.50");
+        c.Near(1.00, mot.CurrentNudgeY, 1e-4, "yaw steering keeps Y nudge at 1.00 for snow coverage");
+        // Drop yaw speed into hysteresis deadband (10 px/s, between 8 and 12): X must stay at 0.50
+        for (int i = 0; i < 30; i++)
+            mot = mot.StepMotion(live, historyUsable: true, cameraStill: false, dtSec: 0.005, yawPxPerSec: 10f, pitchPxPerSec: 10f);
+        c.Near(0.50, mot.CurrentNudgeX, 1e-4, "hysteresis keeps X narrow at 10 px/s");
+        c.Near(1.00, mot.CurrentNudgeY, 1e-4, "hysteresis keeps Y wide at 10 px/s");
+        // Slow down below 8 px/s: X widens smoothly back to 1.00
+        for (int i = 0; i < 40; i++)
+            mot = mot.StepMotion(live, historyUsable: true, cameraStill: false, dtSec: 0.005, yawPxPerSec: 0f, pitchPxPerSec: 0f);
+        c.Near(1.00, mot.CurrentNudgeX, 1e-4, "stopping yaw widens X back to 1.00");
+        LodTaaAdaptiveState motZero = LodTaaAdaptiveState.CreateInitial(noNudge, motionNudge: true)
+            .StepMotion(noNudge, historyUsable: true, cameraStill: false, dtSec: 0.016, yawPxPerSec: 0f, pitchPxPerSec: 0f);
+        c.Eq(0f, motZero.CurrentNudgeX, "user nudge=0 disables X jitter in adaptive-motion-120");
+        c.Eq(0f, motZero.CurrentNudgeY, "user nudge=0 disables Y jitter in adaptive-motion-120");
     }
 
     static void Jitter(Check c)
@@ -563,14 +620,18 @@ public static class DistantAntiAliasingChecks
             "current/trial/adaptive (adaptiveFlags == 0) preserves the exact legacy blend expression");
         c.True(resolve.Contains("(adaptiveFlags & 1) != 0", StringComparison.Ordinal)
                 && resolve.Contains("(adaptiveFlags & 2) != 0", StringComparison.Ordinal)
-                && resolve.Contains("(adaptiveFlags & 4) != 0", StringComparison.Ordinal),
-            "M4+rigid splits time-scaling (bit 0), RoundHalf (bit 1) and rigid-rotation clip (bit 2) independently");
+                && resolve.Contains("(adaptiveFlags & 4) != 0", StringComparison.Ordinal)
+                && resolve.Contains("(adaptiveFlags & 8) != 0", StringComparison.Ordinal),
+            "M4+rigid+motion splits time-scaling (bit 0), RoundHalf (bit 1), rigid clip (bit 2) and motion-rigid (bit 3)");
         c.True(resolve.Contains("float parallaxPx = length(cameraDelta) * blockScale / vz;", StringComparison.Ordinal)
-                && resolve.Contains("clipFactor = max(smoothstep(stillMotion, movingMotion, parallaxRef), edgeGuard);", StringComparison.Ordinal)
+                && resolve.Contains("vec4 rotationClip = previousClip", StringComparison.Ordinal)
+                && resolve.Contains("invView[3].xyz + cameraDelta", StringComparison.Ordinal)
+                && resolve.Contains("clipFactor = max(smoothstep(0.25, 1.0, parallaxPx), edgeGuard);", StringComparison.Ordinal)
+                && resolve.Contains("stored = clamp(stored, max(hMin, vec3(0.0)), max(hMax, vec3(0.0)));", StringComparison.Ordinal)
                 && resolve.Contains("bool rigidOwned = rigidClip && ours && ramp > 0.0 && historyValid == 1;", StringComparison.Ordinal)
                 && resolve.Contains("if (neighbourBefore < 1.0) neighbour = current;", StringComparison.Ordinal)
                 && resolve.Contains("if (texelFetch(history, tap, 0).a == 0.0)", StringComparison.Ordinal),
-            "rigid-rotation clip keys ClipToBox to parallax and 3x3 depth/ownership discontinuities, excludes vanilla from the 3x3 box, and guards the 4x4 Catmull-Rom footprint");
+            "rigid and motion-rigid paths keep legacy rigid clip, projective parallax, 2x2 anti-ringing clamp, vanilla box exclusion and 4x4 footprint guard");
         c.True(resolve.Contains("float temporalShare = mix(stillFeedback, feedback, moving)", StringComparison.Ordinal)
                 && expAt > 0 && spatialAt > expAt,
             "0.4.58+M4: history reaches full share over the first half of the ramp, and spatial ramp stays outside exp2 time scaling");
@@ -630,9 +691,9 @@ public static class DistantAntiAliasingChecks
             && taa.Contains("resolve.Uniform(\"fullPixels\", LodTaaMath.FullPixels(taaReachNow));",
                 StringComparison.Ordinal),
             "the nudge and the blend are both derived from the one reach in force");
-        c.True(taa.Contains("taaJitterX = 2f * x * taaFrameDials.Nudge / taaWidth;", StringComparison.Ordinal)
-                && taa.Contains("taaJitterY = 2f * y * taaFrameDials.Nudge / taaHeight;", StringComparison.Ordinal),
-            "the effective frame nudge dial scales how far terrain moves each frame");
+        c.True(taa.Contains("taaJitterX = 2f * x * taaFrameNudgeX / taaWidth;", StringComparison.Ordinal)
+                && taa.Contains("taaJitterY = 2f * y * taaFrameNudgeY / taaHeight;", StringComparison.Ordinal),
+            "the effective frame X/Y nudge scales how far terrain moves each frame");
         c.True(taa.Contains("LodTaaCommitState.Pending pending = taaCommit.Prepare(", StringComparison.Ordinal)
                 && taa.Contains("if (!taaCommit.TryCommit(in pending, drawSucceeded, restoreSucceeded))", StringComparison.Ordinal),
             "stillness, phase and history commit transactionally only after both draw and restore succeed");

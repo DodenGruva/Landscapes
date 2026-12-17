@@ -63,6 +63,8 @@ uniform int historyValid;
 //   adaptiveFlags bit 0 (1): time-scaled retention + px/s motion thresholds
 //   adaptiveFlags bit 1 (2): bit-exact GLSL 3.30 FP16 stochastic rounding (RoundHalf)
 //   adaptiveFlags bit 2 (4): rotation/parallax-aware ClipToBox with 3x3 depth/ownership edge guard
+//   adaptiveFlags bit 3 (8): projective translation parallax (unscaled per frame) + 2x2 history
+//                            anti-ringing clamp (requires bit 2)
 //   frameSeed: monotonically advancing successful-frame counter (never jitter phase)
 // Legacy modes (current, trial, CPU-only adaptive) pass adaptiveFlags = 0 and run the exact
 // original expression sequence bit-for-bit.
@@ -275,37 +277,88 @@ void main()
                         float clipFactor = 1.0;
                         if (rigidClip)
                         {
-                            // Pure rotation on static distant terrain has exact depth reprojection;
-                            // key ClipToBox strength to translation parallax and 3x3 depth/ownership
-                            // discontinuities so converged snow coverage survives Moire troughs.
-                            float vz = max(-view.z, 1.0);
-                            float parallaxPx = length(cameraDelta) * blockScale / vz;
-                            float parallaxRef = (adaptiveFlags & 1) != 0
-                                ? parallaxPx * motionRateScale
-                                : parallaxPx;
-                            clipFactor = max(smoothstep(stillMotion, movingMotion, parallaxRef), edgeGuard);
+                            bool motionRigid = (adaptiveFlags & 8) != 0;
+                            if (motionRigid)
+                            {
+                                // Exact translation-induced screen displacement comparing full
+                                // reprojection against pure-rotation reprojection around the eye.
+                                // Derived from previousClip so shared reprojection arithmetic stays
+                                // bit-identical across legacy and dev.27 modes. Unscaled per frame.
+                                vec4 rotationClip = previousClip
+                                    - prevViewProjection * vec4(invView[3].xyz + cameraDelta, 1.0);
+                                float parallaxPx = 1e6;
+                                if (rotationClip.w > 0.0)
+                                {
+                                    vec2 rotationUv = rotationClip.xy / rotationClip.w * 0.5 + 0.5;
+                                    parallaxPx = length((previousUv - rotationUv) * vec2(size));
+                                }
+                                clipFactor = max(smoothstep(0.25, 1.0, parallaxPx), edgeGuard);
+                            }
+                            else
+                            {
+                                // Pure rotation on static distant terrain has exact depth reprojection;
+                                // key ClipToBox strength to translation parallax and 3x3 depth/ownership
+                                // discontinuities so converged snow coverage survives Moire troughs.
+                                float vz = max(-view.z, 1.0);
+                                float parallaxPx = length(cameraDelta) * blockScale / vz;
+                                float parallaxRef = (adaptiveFlags & 1) != 0
+                                    ? parallaxPx * motionRateScale
+                                    : parallaxPx;
+                                clipFactor = max(smoothstep(stillMotion, movingMotion, parallaxRef), edgeGuard);
+                            }
                             // If clipping would be relaxed, verify no texel in the 4x4
                             // Catmull-Rom footprint was vanilla (alpha == 0); otherwise a
                             // foreground object moving across distant terrain can bleed
-                            // into history through the outer cubic taps.
+                            // into history through the outer cubic taps. Under bit 3, also
+                            // clamp Catmull-Rom overshoot to the inner 2x2 history texels.
                             if (clipFactor < 1.0)
                             {
                                 ivec2 crBase = ivec2(floor(previousUv * vec2(size) - 0.5));
                                 bool prevVanilla = false;
-                                for (int dy = -1; dy <= 2; dy++)
+                                if (motionRigid)
                                 {
-                                    for (int dx = -1; dx <= 2; dx++)
+                                    vec3 hMin = vec3(1e9);
+                                    vec3 hMax = vec3(-1e9);
+                                    for (int dy = -1; dy <= 2; dy++)
                                     {
-                                        ivec2 tap = clamp(crBase + ivec2(dx, dy), ivec2(0), size - 1);
-                                        if (texelFetch(history, tap, 0).a == 0.0)
+                                        for (int dx = -1; dx <= 2; dx++)
                                         {
-                                            prevVanilla = true;
-                                            break;
+                                            ivec2 tap = clamp(crBase + ivec2(dx, dy), ivec2(0), size - 1);
+                                            vec4 hs = texelFetch(history, tap, 0);
+                                            if (hs.a == 0.0) prevVanilla = true;
+                                            if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1)
+                                            {
+                                                hMin = min(hMin, hs.rgb);
+                                                hMax = max(hMax, hs.rgb);
+                                            }
                                         }
                                     }
-                                    if (prevVanilla) break;
+                                    if (prevVanilla)
+                                    {
+                                        clipFactor = 1.0;
+                                    }
+                                    else
+                                    {
+                                        stored = clamp(stored, max(hMin, vec3(0.0)), max(hMax, vec3(0.0)));
+                                    }
                                 }
-                                if (prevVanilla) clipFactor = 1.0;
+                                else
+                                {
+                                    for (int dy = -1; dy <= 2; dy++)
+                                    {
+                                        for (int dx = -1; dx <= 2; dx++)
+                                        {
+                                            ivec2 tap = clamp(crBase + ivec2(dx, dy), ivec2(0), size - 1);
+                                            if (texelFetch(history, tap, 0).a == 0.0)
+                                            {
+                                                prevVanilla = true;
+                                                break;
+                                            }
+                                        }
+                                        if (prevVanilla) break;
+                                    }
+                                    if (prevVanilla) clipFactor = 1.0;
+                                }
                             }
                         }
                         vec3 previous = mix(stored, ClipToBox(stored, boxLo, boxHi), moving * clipFactor);
