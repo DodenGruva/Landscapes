@@ -436,6 +436,22 @@ public static class DistantAntiAliasingChecks
             .StepMotion(noNudge, historyUsable: true, cameraStill: false, dtSec: 0.016, yawPxPerSec: 0f, pitchPxPerSec: 0f);
         c.Eq(0f, motZero.CurrentNudgeX, "user nudge=0 disables X jitter in adaptive-motion-120");
         c.Eq(0f, motZero.CurrentNudgeY, "user nudge=0 disables Y jitter in adaptive-motion-120");
+
+        // Session-only custom sharpen targets for adaptive compare modes (.dltaa compare sharpen)
+        LodTaaAdaptiveState shDial = LodTaaAdaptiveState.CreateInitial(LodTaaDials.Default, motionNudge: true, moveSharpen: 0.70f);
+        c.Near(0.70f, shDial.CurrentSharpen, 1e-4f, "custom adaptive move sharpen initializes cleanly");
+        shDial = shDial.StepMotion(LodTaaDials.Default, historyUsable: true, cameraStill: true, dtSec: 0.030,
+            yawPxPerSec: 0f, pitchPxPerSec: 0f, moveSharpen: 0.70f, stillSharpen: 0.40f);
+        shDial = shDial.StepMotion(LodTaaDials.Default, historyUsable: true, cameraStill: true, dtSec: 0.030,
+            yawPxPerSec: 0f, pitchPxPerSec: 0f, moveSharpen: 0.70f, stillSharpen: 0.40f);
+        shDial = shDial.StepMotion(LodTaaDials.Default, historyUsable: true, cameraStill: true, dtSec: 0.250,
+            yawPxPerSec: 0f, pitchPxPerSec: 0f, moveSharpen: 0.70f, stillSharpen: 0.40f);
+        c.Near(0.40f, shDial.CurrentSharpen, 1e-4f, "custom adaptive still sharpen settles to requested target");
+        LodTaaDials zeroShLive = LodTaaDials.Default with { Sharpen = 0f };
+        LodTaaAdaptiveState shZero = LodTaaAdaptiveState.CreateInitial(zeroShLive, motionNudge: true, moveSharpen: 0.70f);
+        shZero = shZero.StepMotion(zeroShLive, historyUsable: true, cameraStill: false, dtSec: 0.050,
+            yawPxPerSec: 0f, pitchPxPerSec: 0f, moveSharpen: 0.70f, stillSharpen: 0.40f);
+        c.Eq(0f, shZero.CurrentSharpen, "user sharpen=0 still forces sharpening off even with custom compare sharpen");
     }
 
     static void Jitter(Check c)

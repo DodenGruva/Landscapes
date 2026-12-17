@@ -137,6 +137,8 @@ public partial class LodTerrainRenderer
     /// <summary>Session-only comparison override (`.dltaa compare`). Never saved to disk.</summary>
     LodTaaCompareMode taaCompareMode = LodTaaCompareMode.Current;
     bool taaCompareResetPending;
+    float taaCompareMoveSharpen = LodTaaCompare.AdaptiveMoveSharpen;
+    float taaCompareStillSharpen = LodTaaCompare.AdaptiveStillSharpen;
     LodTaaDials taaFrameDials = LodTaaDials.Default;
     float taaFrameNudgeX = LodTaaMath.DefaultNudge;
     float taaFrameNudgeY = LodTaaMath.DefaultNudge;
@@ -150,6 +152,24 @@ public partial class LodTerrainRenderer
     int taaPendingShaderFlags;
 
     internal LodTaaCompareMode TaaCompareMode => taaCompareMode;
+    internal float TaaCompareMoveSharpen => taaCompareMoveSharpen;
+    internal float TaaCompareStillSharpen => taaCompareStillSharpen;
+
+    /// <summary>
+    /// Adjust session-only adaptive sharpen targets (moving and still, 0 to 1) without
+    /// resetting TAA history or touching saved config.
+    /// </summary>
+    internal void SetTaaCompareSharpen(float moveSharpen, float stillSharpen)
+    {
+        taaCompareMoveSharpen = LodTaaMath.ClampDial(moveSharpen, LodTaaCompare.AdaptiveMoveSharpen, 0f, 1f);
+        taaCompareStillSharpen = LodTaaMath.ClampDial(stillSharpen, LodTaaCompare.AdaptiveStillSharpen, 0f, 1f);
+    }
+
+    internal void ResetTaaCompareSharpen()
+    {
+        taaCompareMoveSharpen = LodTaaCompare.AdaptiveMoveSharpen;
+        taaCompareStillSharpen = LodTaaCompare.AdaptiveStillSharpen;
+    }
 
     /// <summary>Effective dials in force for rendering (live dials with any session compare override).</summary>
     internal LodTaaDials EffectiveTaaDials() => LodTaaCompare.UsesAdaptiveSchedule(taaCompareMode)
@@ -178,7 +198,8 @@ public partial class LodTerrainRenderer
         taaCompareResetPending = true;
         taaCommit.HistoryValid = false;
         if (LodTaaCompare.UsesAdaptiveSchedule(mode))
-            taaAdaptive = LodTaaAdaptiveState.CreateInitial(TaaDials, LodTaaCompare.UsesMotionNudge(mode));
+            taaAdaptive = LodTaaAdaptiveState.CreateInitial(
+                TaaDials, LodTaaCompare.UsesMotionNudge(mode), taaCompareMoveSharpen);
         reason = "switched to " + LodTaaCompare.ModeName(mode) + " mode (session only).";
         return true;
     }
@@ -186,6 +207,7 @@ public partial class LodTerrainRenderer
     /// <summary>Clear any session comparison override before an intentional edit or world exit.</summary>
     internal void ClearTaaCompareOverride()
     {
+        ResetTaaCompareSharpen();
         if (taaCompareMode == LodTaaCompareMode.Current) return;
         taaCompareMode = LodTaaCompareMode.Current;
         taaCompareResetPending = true;
@@ -432,7 +454,8 @@ public partial class LodTerrainRenderer
         {
             taaCompareResetPending = false;
             taaCommit.ResetForModeSwitch();
-            taaAdaptive = LodTaaAdaptiveState.CreateInitial(TaaDials, LodTaaCompare.UsesMotionNudge(taaCompareMode));
+            taaAdaptive = LodTaaAdaptiveState.CreateInitial(
+                TaaDials, LodTaaCompare.UsesMotionNudge(taaCompareMode), taaCompareMoveSharpen);
             NoteTaaReset("comparison mode changed to " + LodTaaCompare.ModeName(taaCompareMode));
         }
 
@@ -514,11 +537,14 @@ public partial class LodTerrainRenderer
                         ? LodTaaCompare.ComputeTurnSpeedPxPerSec(curView, taaPrevView, taaBlockScale, dtSec)
                         : (0f, 0f);
                     taaPendingAdaptive = taaAdaptive.StepMotion(
-                        TaaDials, historyUsable, cameraStill, dtSec, yawPxPerSec, pitchPxPerSec);
+                        TaaDials, historyUsable, cameraStill, dtSec, yawPxPerSec, pitchPxPerSec,
+                        taaCompareMoveSharpen, taaCompareStillSharpen);
                 }
                 else
                 {
-                    taaPendingAdaptive = taaAdaptive.Step(TaaDials, historyUsable, cameraStill, dtSec);
+                    taaPendingAdaptive = taaAdaptive.Step(
+                        TaaDials, historyUsable, cameraStill, dtSec,
+                        taaCompareMoveSharpen, taaCompareStillSharpen);
                 }
                 taaPendingHistoryUsable = historyUsable;
                 taaPendingTimestamp = nowTicks;
@@ -1169,9 +1195,13 @@ public partial class LodTerrainRenderer
                 $"GPU resolve p95 {GpuTaaCost.P95Us:0} us over {GpuTaaCost.Calls} samples, depth "
                 + $"copy p95 {GpuTaaCopyCost.P95Us:0} us over {GpuTaaCopyCost.Calls}")
             : "GPU timing " + gpuTelemetry.DescribeTiming();
+        string sharpenClause = LodTaaCompare.UsesAdaptiveSchedule(taaCompareMode)
+            ? string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $", sharpen target {taaCompareMoveSharpen:0.00} moving / {taaCompareStillSharpen:0.00} still")
+            : "";
         string modeClause = taaCompareMode == LodTaaCompareMode.Current
             ? "compare: current"
-            : $"compare: {LodTaaCompare.ModeName(taaCompareMode)} ({FormatTaaDials(EffectiveTaaDials(), "effective")})";
+            : $"compare: {LodTaaCompare.ModeName(taaCompareMode)} ({FormatTaaDials(EffectiveTaaDials(), "effective")}{sharpenClause})";
         double stillPercent = TaaFramesResolved > 0 ? 100.0 * TaaFramesStill / TaaFramesResolved : 0.0;
         return string.Create(System.Globalization.CultureInfo.InvariantCulture,
             $"distant anti-aliasing {state}; {modeClause}; {DescribeTaaReach()}; {DescribeTaaDials()}; "

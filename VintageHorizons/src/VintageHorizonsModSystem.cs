@@ -7825,7 +7825,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         capi.ChatCommands.Create("dltaa")
             .WithDescription("Distant anti-aliasing: blends distant cached terrain over several frames "
                 + "so it stops shimmering as you move. on | off | show | compare "
-                + "[current|trial|adaptive|adaptive-round|adaptive-m4|adaptive-m4-120|adaptive-rigid|adaptive-rigid-120|adaptive-motion-120|adaptive-probe-120|clear] | "
+                + "[current|trial|adaptive|adaptive-round|adaptive-m4|adaptive-m4-120|adaptive-rigid|adaptive-rigid-120|adaptive-motion-120|adaptive-probe-120|sharpen [0-1] [still 0-1]|clear] | "
                 + "reach [1-32] | nudge [0-1] | sharpen [0-1] | blend [0-0.97] | still [0-0.99] | "
                 + "clip [0.5-4] | reset. reach is the on-screen block width, in pixels, where it begins (larger "
                 + "reaches closer); nudge is how far terrain is moved each frame (lower is crisper "
@@ -7837,11 +7837,15 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "also a switch in .dlconfig; reset puts the dials back. With no argument, reports "
                 + "what it is doing and what it costs, in chat and in the client log.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("mode"),
-                      capi.ChatCommands.Parsers.OptionalWord("value"))
+                      capi.ChatCommands.Parsers.OptionalWord("value"),
+                      capi.ChatCommands.Parsers.OptionalWord("extra"),
+                      capi.ChatCommands.Parsers.OptionalWord("extra2"))
             .HandleWith(args =>
             {
                 string mode = args.Parsers[0].IsMissing ? "" : ((string)args[0]).Trim();
                 string value = args.Parsers[1].IsMissing ? "" : ((string)args[1]).Trim();
+                string extra = args.Parsers[2].IsMissing ? "" : ((string)args[2]).Trim();
+                string extra2 = args.Parsers[3].IsMissing ? "" : ((string)args[3]).Trim();
                 string reply;
 
                 // One tuning dial: clear any session comparison override, set the live dial, save, and reply.
@@ -7862,9 +7866,47 @@ public partial class VintageHorizonsModSystem : ModSystem
                     {
                         reply = "[Landscapes] " + renderer.FormatDistantAntiAliasingStatus();
                     }
+                    else if (value.Equals("sharpen", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (extra.Equals("reset", StringComparison.OrdinalIgnoreCase))
+                        {
+                            renderer.ResetTaaCompareSharpen();
+                            reply = "[Landscapes] adaptive compare sharpen reset to 0.50 moving / 0.25 still (session only). "
+                                + renderer.FormatDistantAntiAliasingStatus();
+                        }
+                        else if (TryParseSetting(extra, out float moveSh))
+                        {
+                            float clampedMove = Math.Clamp(moveSh, 0f, 1f);
+                            float stillSh;
+                            if (extra2.Length == 0)
+                            {
+                                stillSh = clampedMove * 0.5f;
+                            }
+                            else if (TryParseSetting(extra2, out float parsedStill))
+                            {
+                                stillSh = Math.Clamp(parsedStill, 0f, 1f);
+                            }
+                            else
+                            {
+                                reply = "[Landscapes] Use .dltaa compare sharpen [0-1] [still 0-1] or .dltaa compare sharpen reset. "
+                                    + renderer.FormatDistantAntiAliasingStatus();
+                                capi.Logger.Notification(reply);
+                                return TextCommandResult.Success(reply);
+                            }
+                            renderer.SetTaaCompareSharpen(clampedMove, stillSh);
+                            reply = string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                                $"[Landscapes] adaptive compare sharpen set to {renderer.TaaCompareMoveSharpen:0.00} moving / {renderer.TaaCompareStillSharpen:0.00} still (session only, live). ")
+                                + renderer.FormatDistantAntiAliasingStatus();
+                        }
+                        else
+                        {
+                            reply = string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                                $"[Landscapes] adaptive compare sharpen is {renderer.TaaCompareMoveSharpen:0.00} moving / {renderer.TaaCompareStillSharpen:0.00} still. Use .dltaa compare sharpen [0-1] [still 0-1] (one number keeps the 2:1 still ratio; e.g. 0.65 gives 0.65/0.33) or .dltaa compare sharpen reset.");
+                        }
+                    }
                     else if (!LodTaaCompare.TryParseMode(value, out LodTaaCompareMode targetMode))
                     {
-                        reply = "[Landscapes] Use .dltaa compare current|trial|adaptive|adaptive-round|adaptive-m4|adaptive-m4-120|adaptive-rigid|adaptive-rigid-120|adaptive-motion-120|adaptive-probe-120|clear. "
+                        reply = "[Landscapes] Use .dltaa compare current|trial|adaptive|adaptive-round|adaptive-m4|adaptive-m4-120|adaptive-rigid|adaptive-rigid-120|adaptive-motion-120|adaptive-probe-120|sharpen|clear. "
                             + renderer.FormatDistantAntiAliasingStatus();
                     }
                     else

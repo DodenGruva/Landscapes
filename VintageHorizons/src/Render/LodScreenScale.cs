@@ -540,9 +540,11 @@ internal struct LodTaaAdaptiveState
     public bool ConfirmedStop =>
         StillElapsedSec >= LodTaaCompare.AdaptiveStopConfirmSec && ValidStillSamples >= 2;
 
-    public static LodTaaAdaptiveState CreateInitial(LodTaaDials live, bool motionNudge = false)
+    public static LodTaaAdaptiveState CreateInitial(LodTaaDials live, bool motionNudge = false,
+        float moveSharpen = LodTaaCompare.AdaptiveMoveSharpen)
     {
-        float sh = live.Sharpen <= 0f ? 0f : LodTaaCompare.AdaptiveMoveSharpen;
+        float clampedMove = LodTaaMath.ClampDial(moveSharpen, LodTaaCompare.AdaptiveMoveSharpen, 0f, 1f);
+        float sh = live.Sharpen <= 0f ? 0f : clampedMove;
         float nu = live.Nudge <= 0f
             ? 0f
             : (motionNudge ? LodTaaCompare.AdaptiveStillNudge : LodTaaCompare.AdaptiveMoveNudge);
@@ -576,7 +578,7 @@ internal struct LodTaaAdaptiveState
     }
 
     static void StepStillAndSharpen(ref LodTaaAdaptiveState next, LodTaaDials live,
-        bool cameraStill, double dt)
+        bool cameraStill, double dt, float moveSharpen, float stillSharpen)
     {
         if (!cameraStill)
         {
@@ -593,9 +595,11 @@ internal struct LodTaaAdaptiveState
 
         // Zero-sharpen bypass: a user setting of 0 must always keep sharpening off.
         // Anchor transition start on target change without consuming the confirmation frame's dt.
+        float clampedMove = LodTaaMath.ClampDial(moveSharpen, LodTaaCompare.AdaptiveMoveSharpen, 0f, 1f);
+        float clampedStill = LodTaaMath.ClampDial(stillSharpen, LodTaaCompare.AdaptiveStillSharpen, 0f, 1f);
         float wantSharpen = live.Sharpen <= 0f
             ? 0f
-            : (confirmed ? LodTaaCompare.AdaptiveStillSharpen : LodTaaCompare.AdaptiveMoveSharpen);
+            : (confirmed ? clampedStill : clampedMove);
         if (wantSharpen != next.SharpenTargetValue)
         {
             next.SharpenStartValue = next.CurrentSharpen;
@@ -659,16 +663,18 @@ internal struct LodTaaAdaptiveState
     /// returning the next pending state without mutating this instance.
     /// </summary>
     public readonly LodTaaAdaptiveState Step(LodTaaDials live, bool historyUsable,
-        bool cameraStill, double dtSec)
+        bool cameraStill, double dtSec,
+        float moveSharpen = LodTaaCompare.AdaptiveMoveSharpen,
+        float stillSharpen = LodTaaCompare.AdaptiveStillSharpen)
     {
-        if (!historyUsable) return CreateInitial(live);
+        if (!historyUsable) return CreateInitial(live, motionNudge: false, moveSharpen: moveSharpen);
 
         double dt = double.IsFinite(dtSec) && dtSec > 0.0
             ? Math.Min(dtSec, LodTaaCompare.AdaptiveMaxGapSec)
             : 0.0;
 
         LodTaaAdaptiveState next = this;
-        StepStillAndSharpen(ref next, live, cameraStill, dt);
+        StepStillAndSharpen(ref next, live, cameraStill, dt, moveSharpen, stillSharpen);
 
         // Gradual parked-nudge growth over 200 ms while still; immediate snap back to 0.50 on motion.
         float wantNudge = live.Nudge <= 0f
@@ -704,16 +710,18 @@ internal struct LodTaaAdaptiveState
     /// keyed to per-axis rotational screen speed.
     /// </summary>
     public readonly LodTaaAdaptiveState StepMotion(LodTaaDials live, bool historyUsable,
-        bool cameraStill, double dtSec, float yawPxPerSec, float pitchPxPerSec)
+        bool cameraStill, double dtSec, float yawPxPerSec, float pitchPxPerSec,
+        float moveSharpen = LodTaaCompare.AdaptiveMoveSharpen,
+        float stillSharpen = LodTaaCompare.AdaptiveStillSharpen)
     {
-        if (!historyUsable) return CreateInitial(live, motionNudge: true);
+        if (!historyUsable) return CreateInitial(live, motionNudge: true, moveSharpen: moveSharpen);
 
         double dt = double.IsFinite(dtSec) && dtSec > 0.0
             ? Math.Min(dtSec, LodTaaCompare.AdaptiveMaxGapSec)
             : 0.0;
 
         LodTaaAdaptiveState next = this;
-        StepStillAndSharpen(ref next, live, cameraStill, dt);
+        StepStillAndSharpen(ref next, live, cameraStill, dt, moveSharpen, stillSharpen);
 
         float yaw = float.IsFinite(yawPxPerSec) && yawPxPerSec > 0f ? yawPxPerSec : 0f;
         float pitch = float.IsFinite(pitchPxPerSec) && pitchPxPerSec > 0f ? pitchPxPerSec : 0f;
