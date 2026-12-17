@@ -58,6 +58,8 @@ LEGACY_BASELINE_COMMIT = '06a236c'
 LEGACY_RESOLVE_SHA16 = '2e5af7536702291a'
 RIGID_BASELINE_COMMIT = '4ceebe8'
 RIGID_RESOLVE_SHA16 = 'c40cdf51cc37fc78'
+MOTION_BASELINE_COMMIT = 'e6bbe63'
+MOTION_RESOLVE_SHA16 = '6c27e9d274efdcbc'
 
 # Documented harness tolerances and conventions (frozen before candidate evaluation)
 PERCENTILE_CONVENTION = 'linear_interpolation_inclusive'
@@ -2130,12 +2132,14 @@ def run_contamination_suite(gl: TaaGL, resolve_prog, composite_prog, scene_prog)
             'adaptive-rigid': run_distance_contam(6, 60.0, fps, mov_p),
             'adaptive-rigid-120': run_distance_contam(7, 120.0, fps, mov_p),
             'adaptive-motion-120': run_distance_contam(15, 120.0, fps, mov_p, nudge=1.0),
+            'adaptive-probe-120': run_distance_contam(31, 120.0, fps, mov_p, nudge=1.0),
         }
         rigid_contam[scen_key] = sc_res
         for rig_name, base_name in (
             ('adaptive-rigid', 'adaptive-round'),
             ('adaptive-rigid-120', 'adaptive-m4-120'),
             ('adaptive-motion-120', 'adaptive-m4-120'),
+            ('adaptive-probe-120', 'adaptive-m4-120'),
         ):
             for dkey in ('d1', 'd2', 'd3', 'd4'):
                 for part in ('disp', 'hist'):
@@ -2408,166 +2412,118 @@ void main() {
     assert abs(measured_share - expected_share) < 0.005, (
         f'Partial-reach spatial ramp inside exp2 bug! got share={measured_share:.4f}, expected {expected_share:.4f}')
 
-    # 5) Direct pinned-baseline (06a236c) vs updated bit-exact current/trial (adaptiveFlags=0)
-    #    GPU parity over 48 pan-and-stop frames for BOTH feedback=0.97 (current) and 0.92 (trial).
-    head_parity = {'status': 'skipped (not a git repo)'}
-    try:
-        head_fsh = subprocess.check_output(
-            ['git', 'show', f'{LEGACY_BASELINE_COMMIT}:VintageHorizons/assets/dodenslandscapes/shaders/lodtaaresolve.fsh'],
-            cwd=REPO_ROOT, text=True)
-    except Exception:
-        head_fsh = None
-    if head_fsh:
-        actual_sha16 = hashlib.sha256(head_fsh.encode('ascii')).hexdigest()[:16]
-        assert actual_sha16 == LEGACY_RESOLVE_SHA16, (
-            f'Pinned baseline shader {LEGACY_BASELINE_COMMIT} hash mismatch: {actual_sha16} != {LEGACY_RESOLVE_SHA16}')
-        head_prog = gl.program(vsh_src, head_fsh)
-        pw, ph = 96, 72
-        tp = gl.make_primary_targets(pw, ph)
-        hist_head = [gl.make_fbo_color(pw, ph, 1, GL_RGBA16F, GL_LINEAR) for _ in range(2)]
-        hist_new = [gl.make_fbo_color(pw, ph, 1, GL_RGBA16F, GL_LINEAR) for _ in range(2)]
-        p_proj = mat4_perspective(60.0, pw / float(ph), 0.1, 8192.0)
-        p_inv_proj = mat4_inv(p_proj)
-        p_bscale = block_scale(ph, p_proj[5])
-        mode_results = {}
-        for mode_label, fb_val in (('current_0.97', DEFAULT_FEEDBACK), ('trial_0.92', 0.92)):
-            prev_vp = None
-            prev_cam = (0.0, 0.0, 0.0)
-            yaw = 0.0
-            cur = 0
-            diff_frames = 0
-            max_bit_diff = 0.0
-            for f in range(48):
-                if f < 24:
-                    yaw += 0.0025
-                cam = (0.0, 0.0, -0.35 * min(f, 24))
-                cdelta = (cam[0] - prev_cam[0], cam[1] - prev_cam[1], cam[2] - prev_cam[2])
-                vw = mat4_view_yaw_pitch(yaw, 0.0)
-                ivw = mat4_inv(vw)
-                vp = mat4_mul(p_proj, vw)
-                stillness_v = stillness_value(max(0, f - 23))
-                jx, jy = jitter_pixels(f)
-                common = dict(
-                    invProjection=p_inv_proj, invView=ivw, viewProjection=vp,
-                    camPos=cam, resolution=(float(pw), float(ph)),
-                    blockScale=p_bscale, startPixels=12.2, fullPixels=6.1,
-                    projectionA=p_proj[10], projectionB=p_proj[14],
-                    refSamples=16, lightScale=1.0, pillarX=-2000.0,
-                    saturatedVanilla=0, lineWidth=4.6, ridgeSlope=0.08, leafSeed=42, nearRampBias=0.0,
-                )
-                gl.draw(scene_prog, tp['primary_fb'], (pw, ph), depth_test=False, depth_mask=True,
-                        jitterPx=(0.0, 0.0), passMode=0, **common)
-                gl.blit_depth(tp['primary_fb'], tp['before_fb'], pw, ph)
-                gl.draw(scene_prog, tp['primary_fb'], (pw, ph), depth_test=True, depth_mask=True,
-                        jitterPx=(jx * 0.5, jy * 0.5), passMode=1, **common)
-                nxt = cur ^ 1
-                base_u = dict(
-                    invProjection=p_inv_proj, invView=ivw, prevViewProjection=prev_vp if prev_vp else vp,
-                    cameraDelta=cdelta, projectionA=p_proj[10], projectionB=p_proj[14],
-                    blockScale=p_bscale, startPixels=12.2, fullPixels=6.1,
-                    feedback=fb_val, stillFeedback=DEFAULT_STILL_FEEDBACK,
-                    stillMotion=STILL_MOTION_PX, movingMotion=MOVING_MOTION_PX,
-                    fastMotion=FAST_MOTION_PX, fastShare=FAST_SHARE,
-                    stillness=float(stillness_v), clipWidth=DEFAULT_CLIP, historyValid=1 if f > 0 else 0,
-                )
-                gl.draw(head_prog, hist_head[nxt][0], (pw, ph),
-                        inputs=dict(sceneColor=tp['color_tex'], sceneDepth=tp['depth_tex'],
-                                    beforeDepth=tp['before_depth_tex'], history=hist_head[cur][1][0]),
-                        **base_u)
-                gl.draw(resolve_prog, hist_new[nxt][0], (pw, ph),
-                        inputs=dict(sceneColor=tp['color_tex'], sceneDepth=tp['depth_tex'],
-                                    beforeDepth=tp['before_depth_tex'], history=hist_new[cur][1][0]),
-                        **base_u, **LEGACY_M4_UNIFORMS)
-                a = gl.read_rgba(hist_head[nxt][0], pw, ph)
-                b = gl.read_rgba(hist_new[nxt][0], pw, ph)
-                f_max = max(abs(x - y) for x, y in zip(a, b))
-                if f_max > 0.0:
-                    diff_frames += 1
-                    max_bit_diff = max(max_bit_diff, f_max)
-                prev_vp = vp
-                prev_cam = cam
-                cur = nxt
-            assert diff_frames == 0 and max_bit_diff == 0.0, (
-                f'Legacy adaptiveFlags=0 ({mode_label}) diverged from {LEGACY_BASELINE_COMMIT}: '
-                f'{diff_frames}/48 frames differed, max_diff={max_bit_diff}')
-            mode_results[mode_label] = dict(frames=48, diff_frames=diff_frames, max_abs_diff=max_bit_diff)
-
-        # Also verify pinned dev.27 (4ceebe8) adaptive-rigid-120 (flags=7) stays bit-identical under translation+rotation
+    # 5) Direct pinned-baseline bit-exact GPU parity over 48 simultaneous translation+rotation
+    #    frames: current/trial vs 06a236c, adaptive-rigid-120 (flags=7) vs 4ceebe8, and
+    #    adaptive-motion-120 (flags=15) vs e6bbe63. Missing git references fail non-silently.
+    def load_pinned_shader(commit_hash, expected_sha16, label):
         try:
-            rigid_fsh = subprocess.check_output(
-                ['git', 'show', f'{RIGID_BASELINE_COMMIT}:VintageHorizons/assets/dodenslandscapes/shaders/lodtaaresolve.fsh'],
+            fsh = subprocess.check_output(
+                ['git', 'show', f'{commit_hash}:VintageHorizons/assets/dodenslandscapes/shaders/lodtaaresolve.fsh'],
                 cwd=REPO_ROOT, text=True)
-        except Exception:
-            rigid_fsh = None
-        if rigid_fsh:
-            r_sha16 = hashlib.sha256(rigid_fsh.encode('ascii')).hexdigest()[:16]
-            assert r_sha16 == RIGID_RESOLVE_SHA16, (
-                f'Pinned rigid shader {RIGID_BASELINE_COMMIT} hash mismatch: {r_sha16} != {RIGID_RESOLVE_SHA16}')
-            rigid_prog = gl.program(vsh_src, rigid_fsh)
-            prev_vp = None
-            prev_cam = (0.0, 0.0, 0.0)
-            yaw = 0.0
-            cur = 0
-            diff_frames = 0
-            max_bit_diff = 0.0
-            for f in range(48):
-                if f < 24:
-                    yaw += 0.0025
-                cam = (0.0, 0.0, -0.35 * min(f, 24))
-                cdelta = (cam[0] - prev_cam[0], cam[1] - prev_cam[1], cam[2] - prev_cam[2])
-                vw = mat4_view_yaw_pitch(yaw, 0.0)
-                ivw = mat4_inv(vw)
-                vp = mat4_mul(p_proj, vw)
-                stillness_v = stillness_value(max(0, f - 23))
-                jx, jy = jitter_pixels(f)
-                common = dict(
-                    invProjection=p_inv_proj, invView=ivw, viewProjection=vp,
-                    camPos=cam, resolution=(float(pw), float(ph)),
-                    blockScale=p_bscale, startPixels=12.2, fullPixels=6.1,
-                    projectionA=p_proj[10], projectionB=p_proj[14],
-                    refSamples=16, lightScale=1.0, pillarX=-2000.0,
-                    saturatedVanilla=0, lineWidth=4.6, ridgeSlope=0.08, leafSeed=42, nearRampBias=0.0,
-                )
-                gl.draw(scene_prog, tp['primary_fb'], (pw, ph), depth_test=False, depth_mask=True,
-                        jitterPx=(0.0, 0.0), passMode=0, **common)
-                gl.blit_depth(tp['primary_fb'], tp['before_fb'], pw, ph)
-                gl.draw(scene_prog, tp['primary_fb'], (pw, ph), depth_test=True, depth_mask=True,
-                        jitterPx=(jx * 0.5, jy * 0.5), passMode=1, **common)
-                nxt = cur ^ 1
-                base_u = dict(
-                    invProjection=p_inv_proj, invView=ivw, prevViewProjection=prev_vp if prev_vp else vp,
-                    cameraDelta=cdelta, projectionA=p_proj[10], projectionB=p_proj[14],
-                    blockScale=p_bscale, startPixels=12.2, fullPixels=6.1,
-                    feedback=0.92, stillFeedback=DEFAULT_STILL_FEEDBACK,
-                    stillMotion=STILL_MOTION_PX, movingMotion=MOVING_MOTION_PX,
-                    fastMotion=FAST_MOTION_PX, fastShare=FAST_SHARE,
-                    stillness=float(stillness_v), clipWidth=DEFAULT_CLIP, historyValid=1 if f > 0 else 0,
-                    timeScaleK=120.0 / 425.0, motionRateScale=425.0 / 120.0, adaptiveFlags=7, frameSeed=f,
-                )
-                gl.draw(rigid_prog, hist_head[nxt][0], (pw, ph),
-                        inputs=dict(sceneColor=tp['color_tex'], sceneDepth=tp['depth_tex'],
-                                    beforeDepth=tp['before_depth_tex'], history=hist_head[cur][1][0]),
-                        **base_u)
-                gl.draw(resolve_prog, hist_new[nxt][0], (pw, ph),
-                        inputs=dict(sceneColor=tp['color_tex'], sceneDepth=tp['depth_tex'],
-                                    beforeDepth=tp['before_depth_tex'], history=hist_new[cur][1][0]),
-                        **base_u)
-                a = gl.read_rgba(hist_head[nxt][0], pw, ph)
-                b = gl.read_rgba(hist_new[nxt][0], pw, ph)
-                f_max = max(abs(x - y) for x, y in zip(a, b))
-                if f_max > 0.0:
-                    diff_frames += 1
-                    max_bit_diff = max(max_bit_diff, f_max)
-                prev_vp = vp
-                prev_cam = cam
-                cur = nxt
-            assert diff_frames == 0 and max_bit_diff == 0.0, (
-                f'adaptive-rigid-120 (flags=7) diverged from {RIGID_BASELINE_COMMIT}: '
-                f'{diff_frames}/48 frames differed, max_diff={max_bit_diff}')
-            mode_results['rigid120_dev27'] = dict(frames=48, diff_frames=diff_frames, max_abs_diff=max_bit_diff)
+        except Exception as exc:
+            raise RuntimeError(f'Required pinned parity shader {label} ({commit_hash}) unavailable: {exc}') from exc
+        actual_sha16 = hashlib.sha256(fsh.encode('ascii')).hexdigest()[:16]
+        assert actual_sha16 == expected_sha16, (
+            f'Pinned {label} shader {commit_hash} hash mismatch: {actual_sha16} != {expected_sha16}')
+        return gl.program(vsh_src, fsh), actual_sha16
 
-        head_parity = dict(status='pass', baseline_commit=LEGACY_BASELINE_COMMIT,
-                           baseline_sha16=actual_sha16, modes=mode_results)
+    head_prog, actual_sha16 = load_pinned_shader(LEGACY_BASELINE_COMMIT, LEGACY_RESOLVE_SHA16, 'legacy')
+    rigid_prog, rigid_sha16 = load_pinned_shader(RIGID_BASELINE_COMMIT, RIGID_RESOLVE_SHA16, 'rigid120_dev27')
+    motion_prog, motion_sha16 = load_pinned_shader(MOTION_BASELINE_COMMIT, MOTION_RESOLVE_SHA16, 'motion120_dev28')
+
+    pw, ph = 96, 72
+    tp = gl.make_primary_targets(pw, ph)
+    hist_head = [gl.make_fbo_color(pw, ph, 1, GL_RGBA16F, GL_LINEAR) for _ in range(2)]
+    hist_new = [gl.make_fbo_color(pw, ph, 1, GL_RGBA16F, GL_LINEAR) for _ in range(2)]
+    p_proj = mat4_perspective(60.0, pw / float(ph), 0.1, 8192.0)
+    p_inv_proj = mat4_inv(p_proj)
+    p_bscale = block_scale(ph, p_proj[5])
+    mode_results = {}
+
+    def run_pinned_mode(mode_label, ref_prog, fb_val, m4_extra_old, m4_extra_new, commit_tag, nudge_val=0.5):
+        prev_vp = None
+        prev_cam = (0.0, 0.0, 0.0)
+        yaw = 0.0
+        cur = 0
+        diff_frames = 0
+        max_bit_diff = 0.0
+        for f in range(48):
+            if f < 24:
+                yaw += 0.0025
+            # Simultaneous forward + sideways translation and yaw rotation
+            step_t = min(f, 24)
+            cam = (0.25 * step_t, 0.0, -0.35 * step_t)
+            cdelta = (cam[0] - prev_cam[0], cam[1] - prev_cam[1], cam[2] - prev_cam[2])
+            vw = mat4_view_yaw_pitch(yaw, 0.0)
+            ivw = mat4_inv(vw)
+            vp = mat4_mul(p_proj, vw)
+            stillness_v = stillness_value(max(0, f - 23))
+            jx, jy = jitter_pixels(f)
+            common = dict(
+                invProjection=p_inv_proj, invView=ivw, viewProjection=vp,
+                camPos=cam, resolution=(float(pw), float(ph)),
+                blockScale=p_bscale, startPixels=12.2, fullPixels=6.1,
+                projectionA=p_proj[10], projectionB=p_proj[14],
+                refSamples=16, lightScale=1.0, pillarX=-2000.0,
+                saturatedVanilla=0, lineWidth=4.6, ridgeSlope=0.08, leafSeed=42, nearRampBias=0.0,
+            )
+            gl.draw(scene_prog, tp['primary_fb'], (pw, ph), depth_test=False, depth_mask=True,
+                    jitterPx=(0.0, 0.0), passMode=0, **common)
+            gl.blit_depth(tp['primary_fb'], tp['before_fb'], pw, ph)
+            gl.draw(scene_prog, tp['primary_fb'], (pw, ph), depth_test=True, depth_mask=True,
+                    jitterPx=(jx * nudge_val, jy * nudge_val), passMode=1, **common)
+            nxt = cur ^ 1
+            base_u = dict(
+                invProjection=p_inv_proj, invView=ivw, prevViewProjection=prev_vp if prev_vp else vp,
+                cameraDelta=cdelta, projectionA=p_proj[10], projectionB=p_proj[14],
+                blockScale=p_bscale, startPixels=12.2, fullPixels=6.1,
+                feedback=fb_val, stillFeedback=DEFAULT_STILL_FEEDBACK,
+                stillMotion=STILL_MOTION_PX, movingMotion=MOVING_MOTION_PX,
+                fastMotion=FAST_MOTION_PX, fastShare=FAST_SHARE,
+                stillness=float(stillness_v), clipWidth=DEFAULT_CLIP, historyValid=1 if f > 0 else 0,
+            )
+            extra_o = {k: (f if v == '__FRAME__' else v) for k, v in m4_extra_old.items()}
+            extra_n = {k: (f if v == '__FRAME__' else v) for k, v in m4_extra_new.items()}
+            gl.draw(ref_prog, hist_head[nxt][0], (pw, ph),
+                    inputs=dict(sceneColor=tp['color_tex'], sceneDepth=tp['depth_tex'],
+                                beforeDepth=tp['before_depth_tex'], history=hist_head[cur][1][0]),
+                    **base_u, **extra_o)
+            gl.draw(resolve_prog, hist_new[nxt][0], (pw, ph),
+                    inputs=dict(sceneColor=tp['color_tex'], sceneDepth=tp['depth_tex'],
+                                beforeDepth=tp['before_depth_tex'], history=hist_new[cur][1][0]),
+                    **base_u, **extra_n)
+            a = gl.read_rgba(hist_head[nxt][0], pw, ph)
+            b = gl.read_rgba(hist_new[nxt][0], pw, ph)
+            f_max = max(abs(x - y) for x, y in zip(a, b))
+            if f_max > 0.0:
+                diff_frames += 1
+                max_bit_diff = max(max_bit_diff, f_max)
+            prev_vp = vp
+            prev_cam = cam
+            cur = nxt
+        assert diff_frames == 0 and max_bit_diff == 0.0, (
+            f'{mode_label} diverged from {commit_tag}: '
+            f'{diff_frames}/48 frames differed, max_diff={max_bit_diff}')
+        mode_results[mode_label] = dict(frames=48, diff_frames=diff_frames, max_abs_diff=max_bit_diff)
+
+    run_pinned_mode('current_0.97', head_prog, DEFAULT_FEEDBACK, {}, LEGACY_M4_UNIFORMS, LEGACY_BASELINE_COMMIT)
+    run_pinned_mode('trial_0.92', head_prog, 0.92, {}, LEGACY_M4_UNIFORMS, LEGACY_BASELINE_COMMIT)
+    u_rigid = dict(timeScaleK=120.0 / 425.0, motionRateScale=425.0 / 120.0, adaptiveFlags=7, frameSeed='__FRAME__')
+    run_pinned_mode('rigid120_dev27', rigid_prog, 0.92, u_rigid, u_rigid, RIGID_BASELINE_COMMIT)
+    u_motion = dict(timeScaleK=120.0 / 425.0, motionRateScale=425.0 / 120.0, adaptiveFlags=15, frameSeed='__FRAME__')
+    run_pinned_mode('motion120_dev28', motion_prog, 0.92, u_motion, u_motion, MOTION_BASELINE_COMMIT, nudge_val=1.0)
+    assert set(mode_results.keys()) == {'current_0.97', 'trial_0.92', 'rigid120_dev27', 'motion120_dev28'}
+
+    head_parity = dict(
+        status='pass',
+        baseline_commit=LEGACY_BASELINE_COMMIT,
+        baseline_sha16=actual_sha16,
+        rigid_commit=RIGID_BASELINE_COMMIT,
+        rigid_sha16=rigid_sha16,
+        motion_commit=MOTION_BASELINE_COMMIT,
+        motion_sha16=motion_sha16,
+        modes=mode_results,
+    )
 
     return dict(
         status='pass',
@@ -2638,10 +2594,13 @@ class AdaptiveSchedule:
                 self.flags = 7
             elif mode == 'adaptive-motion-120':
                 self.flags = 15
+            elif mode == 'adaptive-probe-120':
+                self.flags = 31
             else:
                 self.flags = 2
-            self.ref_fps = 120.0 if mode in ('adaptive-m4-120', 'adaptive-rigid-120', 'adaptive-motion-120') else ref_fps
-        self.uses_motion_nudge = (mode == 'adaptive-motion-120')
+            self.ref_fps = 120.0 if mode in (
+                'adaptive-m4-120', 'adaptive-rigid-120', 'adaptive-motion-120', 'adaptive-probe-120') else ref_fps
+        self.uses_motion_nudge = mode in ('adaptive-motion-120', 'adaptive-probe-120')
         self.reset()
 
     def reset(self):
@@ -3519,7 +3478,7 @@ def run_moire_suite(gl: TaaGL, resolve_prog, composite_prog, vsh_src, out_dir=No
 
     modes = {}
     for mname in ('current', 'trial', 'adaptive-round', 'adaptive-m4-120',
-                  'adaptive-rigid', 'adaptive-rigid-120', 'adaptive-motion-120'):
+                  'adaptive-rigid', 'adaptive-rigid-120', 'adaptive-motion-120', 'adaptive-probe-120'):
         modes[mname] = eval_mode(mname)
         md = modes[mname]
         pd, ph = md['pitch']['display'], md['pitch']['history']
@@ -3592,11 +3551,341 @@ def run_moire_suite(gl: TaaGL, resolve_prog, composite_prog, vsh_src, out_dir=No
     assert mot_425['band_rms'] <= rig120_425['band_rms'] * 1.05 and mot_425['band_ripple'] <= rig120_425['band_ripple'] * 1.05, (
         f'adaptive-motion-120 regressed 425 FPS pitch vs adaptive-rigid-120: {mot_425} vs {rig120_425}')
 
+    # Production adaptive-probe-120 gates: preserve all adaptive-motion-120 gains + eliminate
+    # strafing snow white-loss + suppress thin cached pole & wide cached ridge disocclusion trails.
+    prb_fs = modes['adaptive-probe-120']['fwd_steer_425fps']['display']
+    prb_nf = modes['adaptive-probe-120']['near_fwd_425fps']['display']
+    prb_425 = modes['adaptive-probe-120']['pitch_425fps']['display']
+    prb_425_h = modes['adaptive-probe-120']['pitch_425fps']['history']
+    assert prb_fs['band_rms'] <= r120_fs['band_rms'] * 0.50, (
+        f'adaptive-probe-120 did not cut fwd+steer band_rms >= 50%: {prb_fs["band_rms"]} vs {r120_fs["band_rms"]}')
+    assert prb_nf['band_rms'] <= r120_nf['band_rms'] * 0.60 and abs(prb_nf['signed_bias']) < 2.0, (
+        f'adaptive-probe-120 failed near-cached forward gate: {prb_nf} vs {r120_nf}')
+    assert 97.0 <= prb_425_h['cliff_grad_pct'] <= 103.0, (
+        f'adaptive-probe-120 history cliff gradient outside 97-103%: {prb_425_h["cliff_grad_pct"]}')
+    assert prb_425['band_rms'] <= rig120_425['band_rms'] * 1.05 and prb_425['band_ripple'] <= rig120_425['band_ripple'] * 1.05, (
+        f'adaptive-probe-120 regressed 425 FPS pitch vs adaptive-rigid-120: {prb_425} vs {rig120_425}')
+
+    # Round 10 strafe snow-retention, thin cached pole, flipped-sign negative control, and
+    # 1080p-scale shallow 3.5deg grazing plain vertical-flight gates.
+    def eval_strafe_snow(mode_name, target_par, fps=284.0, reach=32.0):
+        w, h = sc_snow['w'], sc_snow['h']
+        t = gl.make_primary_targets(w, h, color_fmt=GL_RGBA16F, depth_fmt=GL_DEPTH_COMPONENT24)
+        n_still = int(round(0.42 * fps))
+        n_move = int(round(0.35 * fps))
+        dt = 1.0 / fps
+        spd = target_par * fps * sc_snow['dist_r'] / sc_snow['bscale']
+        half_c = max(8, n_move // 4)
+        cam = list(sc_snow['cam_pos0'])
+        sched = AdaptiveSchedule(mode_name)
+        proj, inv_p, bs = sc_snow['proj'], sc_snow['inv_proj'], sc_snow['bscale']
+        x0, y0, x1, y1 = sc_snow['stair_roi']
+        cur = 0
+        prev_vp = prev_cam = prev_view = None
+        st1 = 0.0
+        m_min = 999.0
+        for fi in range(n_still + n_move):
+            moving = fi >= n_still
+            if moving:
+                sgn = 1.0 if (((fi - n_still) // half_c) % 2 == 0) else -1.0
+                cam[0] += sgn * spd * dt
+            view = mat4_view_yaw_pitch(0.0, sc_snow['pitch0'])
+            inv_v = mat4_inv(view)
+            vp = mat4_mul(proj, view)
+            cd = (0.0, 0.0, 0.0) if prev_cam is None else (
+                cam[0] - prev_cam[0], cam[1] - prev_cam[1], cam[2] - prev_cam[2])
+            cs = (fi > 0) and (not moving) and camera_unchanged(tuple(cam), prev_cam, view, prev_view)
+            sched.step(fi > 0, cs, dt, 0.0, 0.0)
+            snap = sched.snapshot()
+            jx, jy = jitter_pixels(fi)
+            gl.clear_fb(t['primary_fb'], w, h, clear_color=False, clear_depth=True, depth=1.0)
+            gl.draw(sky_prog, t['primary_fb'], (w, h), depth_test=False, depth_mask=True,
+                    invProjection=inv_p, invView=inv_v, resolution=(float(w), float(h)), subpixelPx=(0.0, 0.0))
+            gl.blit_depth(t['primary_fb'], t['before_fb'], w, h)
+            gl.draw_mesh(mesh_prog, t['primary_fb'], (w, h), snow_vao, snow_vc,
+                         depth_test=True, depth_mask=True, cull_back=True,
+                         viewProjection=vp, camPos=tuple(cam), vhTaaBlockScale=bs,
+                         vhTaaStartPixels=reach * 0.75, vhTaaFullPixels=reach * 0.5,
+                         vhTaaJitterX=2.0 * jx * snap['nudge_x'] / w,
+                         vhTaaJitterY=2.0 * jy * snap['nudge_y'] / h,
+                         refSubpixelNdc=(0.0, 0.0), outAlpha=ALPHA_SENTINEL_TERRAIN)
+            k_val = clamp(dt * snap['ref_fps'], 0.05, 30.0)
+            nxt = cur ^ 1
+            gl.draw(resolve_prog, t['hist'][nxt][0], (w, h),
+                    inputs=dict(sceneColor=t['color_tex'], sceneDepth=t['depth_tex'],
+                                beforeDepth=t['before_depth_tex'], history=t['hist'][cur][1][0]),
+                    invProjection=inv_p, invView=inv_v, prevViewProjection=prev_vp if prev_vp else vp,
+                    cameraDelta=cd, projectionA=proj[10], projectionB=proj[14], blockScale=bs,
+                    startPixels=reach, fullPixels=reach * 0.5,
+                    feedback=float(snap['blend']), stillFeedback=float(snap['still_blend']),
+                    stillMotion=STILL_MOTION_PX, movingMotion=MOVING_MOTION_PX,
+                    fastMotion=FAST_MOTION_PX, fastShare=FAST_SHARE,
+                    stillness=float(snap['stillness']), clipWidth=float(snap['clip']),
+                    historyValid=1 if fi > 0 else 0,
+                    timeScaleK=float(k_val), motionRateScale=float(1.0 / k_val),
+                    adaptiveFlags=int(snap['flags']), frameSeed=fi)
+            gl.draw(composite_prog, t['comp_fb'], (w, h),
+                    inputs=dict(resolved=t['hist'][nxt][1][0]), color_mask=(True, True, True, False),
+                    sharpenLobe=MAX_SHARPEN_LOBE * float(snap['sharpen']), showWeight=0)
+            if fi == n_still - 1 or (moving and (fi - n_still) % max(1, n_move // 4) == max(1, n_move // 4) - 1):
+                rgba = gl.read_rgba(t['primary_fb'], w, h)
+                mean_l = sum(
+                    luma(rgba[(y * w + x) * 4], rgba[(y * w + x) * 4 + 1], rgba[(y * w + x) * 4 + 2]) * 255.0
+                    for y in range(y0, y1) for x in range(x0, x1)
+                ) / max((x1 - x0) * (y1 - y0), 1)
+                if fi == n_still - 1:
+                    st1 = mean_l
+                elif mean_l < m_min:
+                    m_min = mean_l
+            cur = nxt
+            prev_vp, prev_cam, prev_view = vp, tuple(cam), view
+        return dict(still=round(st1, 2), move_min=round(m_min, 2), delta=round(m_min - st1, 2))
+
+    def eval_thin_pole(r_prog, flags, ratio, par, fps=284.0, yaw_px_s=0.0, pole_px=1.5,
+                       z_bg=600.0, fov_deg=60.0):
+        w, h = 256, 192
+        proj = mat4_perspective(fov_deg, w / float(h), 0.1, 8192.0)
+        inv_p = mat4_inv(proj)
+        bs = block_scale(h, proj[5])
+        z_fg = z_bg * ratio
+        z_split = 0.5 * (z_fg + z_bg)
+        bg_hw = z_bg * math.tan(math.radians(fov_deg * 0.5)) * (w / float(h)) * 4.0
+        bg_hh = z_bg * math.tan(math.radians(fov_deg * 0.5)) * 2.5
+        pw_blk = pole_px * z_fg / bs
+        ph_blk = z_fg * math.tan(math.radians(fov_deg * 0.5)) * 1.6
+        verts = []
+        _append_quad(verts, (-bg_hw, -bg_hh, -z_bg), (bg_hw, -bg_hh, -z_bg),
+                     (bg_hw, bg_hh, -z_bg), (-bg_hw, bg_hh, -z_bg), (0.50, 0.50, 0.50), 1.0)
+        _append_quad(verts, (-0.5 * pw_blk, -ph_blk, -z_fg), (0.5 * pw_blk, -ph_blk, -z_fg),
+                     (0.5 * pw_blk, ph_blk, -z_fg), (-0.5 * pw_blk, ph_blk, -z_fg), (0.60, 0.35, 0.20), 2.0)
+        p_vao, _, p_vc = gl.make_mesh_vbo(verts)
+        t = gl.make_primary_targets(w, h, color_fmt=GL_RGBA16F, depth_fmt=GL_DEPTH_COMPONENT24)
+        dt = 1.0 / fps
+        spd = par * fps * z_bg / bs
+        # Place occluder slightly right of center so strafing right sweeps it across the frame
+        half_span_fg = z_fg * math.tan(math.radians(fov_deg * 0.5)) * (w / float(h))
+        cam = [-0.45 * half_span_fg, 0.0, 0.0]
+        yaw = 0.0
+        sched = AdaptiveSchedule('adaptive-probe-120')
+        cur = 0
+        prev_vp = prev_cam = prev_view = None
+        max_trail = 0.0
+        samples = 0
+        for fi in range(72):
+            moving = fi >= 24
+            if moving:
+                cam[0] += spd * dt
+                yaw += (yaw_px_s / bs) * dt
+            view = mat4_view_yaw_pitch(yaw, 0.0)
+            inv_v = mat4_inv(view)
+            vp = mat4_mul(proj, view)
+            cd = (0.0, 0.0, 0.0) if prev_cam is None else (
+                cam[0] - prev_cam[0], cam[1] - prev_cam[1], cam[2] - prev_cam[2])
+            cs = (fi > 0) and (not moving) and camera_unchanged(tuple(cam), prev_cam, view, prev_view)
+            sched.step(fi > 0, cs, dt, abs(yaw_px_s) if moving else 0.0, 0.0)
+            snap = sched.snapshot()
+            jx, jy = jitter_pixels(fi)
+            gl.clear_fb(t['primary_fb'], w, h, clear_color=False, clear_depth=True, depth=1.0)
+            gl.draw(sky_prog, t['primary_fb'], (w, h), depth_test=False, depth_mask=True,
+                    invProjection=inv_p, invView=inv_v, resolution=(float(w), float(h)), subpixelPx=(0.0, 0.0))
+            gl.blit_depth(t['primary_fb'], t['before_fb'], w, h)
+            gl.draw_mesh(mesh_prog, t['primary_fb'], (w, h), p_vao, p_vc,
+                         depth_test=True, depth_mask=True, cull_back=True,
+                         viewProjection=vp, camPos=tuple(cam), vhTaaBlockScale=bs,
+                         vhTaaStartPixels=24.0, vhTaaFullPixels=16.0,
+                         vhTaaJitterX=2.0 * jx * snap['nudge_x'] / w,
+                         vhTaaJitterY=2.0 * jy * snap['nudge_y'] / h,
+                         refSubpixelNdc=(0.0, 0.0), outAlpha=ALPHA_SENTINEL_TERRAIN)
+            k_val = clamp(dt * snap['ref_fps'], 0.05, 30.0)
+            nxt = cur ^ 1
+            gl.draw(r_prog, t['hist'][nxt][0], (w, h),
+                    inputs=dict(sceneColor=t['color_tex'], sceneDepth=t['depth_tex'],
+                                beforeDepth=t['before_depth_tex'], history=t['hist'][cur][1][0]),
+                    invProjection=inv_p, invView=inv_v, prevViewProjection=prev_vp if prev_vp else vp,
+                    cameraDelta=cd, projectionA=proj[10], projectionB=proj[14], blockScale=bs,
+                    startPixels=32.0, fullPixels=16.0,
+                    feedback=float(snap['blend']), stillFeedback=float(snap['still_blend']),
+                    stillMotion=STILL_MOTION_PX, movingMotion=MOVING_MOTION_PX,
+                    fastMotion=FAST_MOTION_PX, fastShare=FAST_SHARE,
+                    stillness=float(snap['stillness']), clipWidth=float(snap['clip']),
+                    historyValid=1 if fi > 0 else 0,
+                    timeScaleK=float(k_val), motionRateScale=float(1.0 / k_val),
+                    adaptiveFlags=flags, frameSeed=fi)
+            gl.draw(composite_prog, t['comp_fb'], (w, h),
+                    inputs=dict(resolved=t['hist'][nxt][1][0]), color_mask=(True, True, True, False),
+                    sharpenLobe=MAX_SHARPEN_LOBE * float(snap['sharpen']), showWeight=0)
+            if fi >= 28:
+                db = gl.read_depth(t['primary_fb'], w, h)
+                disp = gl.read_rgba(t['primary_fb'], w, h)
+                for y in range(h // 2 - 20, h // 2 + 20, 4):
+                    row = y * w
+                    pole_xs = [x for x in range(8, w - 8)
+                               if db[row + x] < 1.0 and (proj[14] / (proj[10] + (2.0 * db[row + x] - 1.0))) < z_split]
+                    if not pole_xs:
+                        continue
+                    xl, xr = min(pole_xs), max(pole_xs)
+                    # Score both sides >= 3 px from the foreground boundary (direction-agnostic)
+                    for x in list(range(max(8, xl - 36), max(8, xl - 2))) + list(range(xr + 3, min(w - 8, xr + 36))):
+                        if db[row + x] < 1.0 and (proj[14] / (proj[10] + (2.0 * db[row + x] - 1.0))) >= z_split:
+                            rb = (disp[(row + x) * 4] - disp[(row + x) * 4 + 2]) * 255.0
+                            samples += 1
+                            if rb > max_trail:
+                                max_trail = rb
+            cur = nxt
+            prev_vp, prev_cam, prev_view = vp, tuple(cam), view
+        assert samples > 0, 'Cached-occluder trail gate had zero background trail samples'
+        return round(max_trail, 2)
+
+    def eval_grazing_vertical(mode_name, fps=284.0, vspd=150.0):
+        # 1080p-equivalent angular density (256x192 crop at 11 deg vertical FOV -> bscale ~ 997)
+        w, h = 256, 192
+        proj = mat4_perspective(11.0, w / float(h), 0.1, 8192.0)
+        inv_p = mat4_inv(proj)
+        bs = block_scale(h, proj[5])
+        verts = []
+        for k in range(200):
+            z0 = -600.0 - k * 4.0
+            z1 = z0 - 4.0
+            y0 = k * 0.25
+            if k % 4 == 0:
+                _append_quad(verts, (-400.0, y0, z0), (400.0, y0, z0),
+                             (400.0, y0 + 1.0, z0), (-400.0, y0 + 1.0, z0), (0.14, 0.14, 0.15), 1.0)
+            y_top = y0 + (1.0 if k % 4 == 0 else 0.0)
+            _append_quad(verts, (-400.0, y_top, z0), (400.0, y_top, z0),
+                         (400.0, y_top, z1), (-400.0, y_top, z1), (0.88, 0.89, 0.92), 1.0)
+        g_vao, _, g_vc = gl.make_mesh_vbo(verts)
+        t = gl.make_primary_targets(w, h, color_fmt=GL_RGBA16F, depth_fmt=GL_DEPTH_COMPONENT24)
+        dt = 1.0 / fps
+        cam = [0.0, 55.0, 0.0]
+        pitch0 = -math.radians(3.5)
+        sched = AdaptiveSchedule(mode_name)
+        cur = 0
+        prev_vp = prev_cam = prev_view = None
+        st1 = 0.0
+        m_min = 999.0
+        for fi in range(180):
+            moving = fi >= 90
+            if moving:
+                sgn = 1.0 if (((fi - 90) // 20) % 2 == 0) else -1.0
+                cam[1] += sgn * vspd * dt
+            view = mat4_view_yaw_pitch(0.0, pitch0)
+            inv_v = mat4_inv(view)
+            vp = mat4_mul(proj, view)
+            cd = (0.0, 0.0, 0.0) if prev_cam is None else (
+                cam[0] - prev_cam[0], cam[1] - prev_cam[1], cam[2] - prev_cam[2])
+            cs = (fi > 0) and (not moving) and camera_unchanged(tuple(cam), prev_cam, view, prev_view)
+            sched.step(fi > 0, cs, dt, 0.0, 0.0)
+            snap = sched.snapshot()
+            jx, jy = jitter_pixels(fi)
+            gl.clear_fb(t['primary_fb'], w, h, clear_color=False, clear_depth=True, depth=1.0)
+            gl.draw(sky_prog, t['primary_fb'], (w, h), depth_test=False, depth_mask=True,
+                    invProjection=inv_p, invView=inv_v, resolution=(float(w), float(h)), subpixelPx=(0.0, 0.0))
+            gl.blit_depth(t['primary_fb'], t['before_fb'], w, h)
+            gl.draw_mesh(mesh_prog, t['primary_fb'], (w, h), g_vao, g_vc,
+                         depth_test=True, depth_mask=True, cull_back=True,
+                         viewProjection=vp, camPos=tuple(cam), vhTaaBlockScale=bs,
+                         vhTaaStartPixels=24.0, vhTaaFullPixels=16.0,
+                         vhTaaJitterX=2.0 * jx * snap['nudge_x'] / w,
+                         vhTaaJitterY=2.0 * jy * snap['nudge_y'] / h,
+                         refSubpixelNdc=(0.0, 0.0), outAlpha=ALPHA_SENTINEL_TERRAIN)
+            k_val = clamp(dt * snap['ref_fps'], 0.05, 30.0)
+            nxt = cur ^ 1
+            gl.draw(resolve_prog, t['hist'][nxt][0], (w, h),
+                    inputs=dict(sceneColor=t['color_tex'], sceneDepth=t['depth_tex'],
+                                beforeDepth=t['before_depth_tex'], history=t['hist'][cur][1][0]),
+                    invProjection=inv_p, invView=inv_v, prevViewProjection=prev_vp if prev_vp else vp,
+                    cameraDelta=cd, projectionA=proj[10], projectionB=proj[14], blockScale=bs,
+                    startPixels=32.0, fullPixels=16.0,
+                    feedback=float(snap['blend']), stillFeedback=float(snap['still_blend']),
+                    stillMotion=STILL_MOTION_PX, movingMotion=MOVING_MOTION_PX,
+                    fastMotion=FAST_MOTION_PX, fastShare=FAST_SHARE,
+                    stillness=float(snap['stillness']), clipWidth=float(snap['clip']),
+                    historyValid=1 if fi > 0 else 0,
+                    timeScaleK=float(k_val), motionRateScale=float(1.0 / k_val),
+                    adaptiveFlags=int(snap['flags']), frameSeed=fi)
+            gl.draw(composite_prog, t['comp_fb'], (w, h),
+                    inputs=dict(resolved=t['hist'][nxt][1][0]), color_mask=(True, True, True, False),
+                    sharpenLobe=MAX_SHARPEN_LOBE * float(snap['sharpen']), showWeight=0)
+            if fi == 89 or (moving and (fi - 90) % 15 == 14):
+                rgba = gl.read_rgba(t['primary_fb'], w, h)
+                ml = sum(
+                    luma(rgba[(y * w + x) * 4], rgba[(y * w + x) * 4 + 1], rgba[(y * w + x) * 4 + 2]) * 255.0
+                    for y in range(32, h - 32) for x in range(32, w - 32)
+                ) / max((w - 64) * (h - 64), 1)
+                if fi == 89:
+                    st1 = ml
+                elif ml < m_min:
+                    m_min = ml
+            cur = nxt
+            prev_vp, prev_cam, prev_view = vp, tuple(cam), view
+        return dict(still=round(st1, 2), move_min=round(m_min, 2), delta=round(m_min - st1, 2))
+
+    strafe_snow = {
+        'motion_par035': eval_strafe_snow('adaptive-motion-120', 0.35),
+        'motion_par100': eval_strafe_snow('adaptive-motion-120', 1.00),
+        'probe_par035': eval_strafe_snow('adaptive-probe-120', 0.35),
+        'probe_par100': eval_strafe_snow('adaptive-probe-120', 1.00),
+        'probe_par180': eval_strafe_snow('adaptive-probe-120', 1.80),
+    }
+    assert strafe_snow['motion_par100']['delta'] <= -15.0, (
+        f'Strafe fidelity gate failed: adaptive-motion-120 did not reproduce strafing snow drop: {strafe_snow}')
+    for k in ('probe_par035', 'probe_par100', 'probe_par180'):
+        assert abs(strafe_snow[k]['delta']) <= 1.0, (
+            f'adaptive-probe-120 failed strafing snow retention ({k}): {strafe_snow[k]}')
+
+    resolve_src_live = (SHADER_ROOT / 'lodtaaresolve.fsh').read_text('ascii')
+    flipped_src = resolve_src_live.replace(
+        'vec2 parVecPx = (rotationUv - previousUv) * vec2(size);',
+        'vec2 parVecPx = (previousUv - rotationUv) * vec2(size);', 1)
+    assert flipped_src != resolve_src_live
+    flipped_prog = gl.program(vsh_src, flipped_src)
+
+    # Cached occluder trails: thin 1.5px poles + wide 32px ridges across depth ratios 0.125..0.92
+    # (including Astra Round 11 P1 regressions r=0.125 @ 60fps 1080p-equiv & r=0.92 @ 284fps).
+    thin_pole = {
+        'probe_r045_par120': eval_thin_pole(resolve_prog, 31, 0.45, 1.20, 284.0, 0.0, 1.5),
+        'probe_r020_par180': eval_thin_pole(resolve_prog, 31, 0.20, 1.80, 284.0, 0.0, 1.5),
+        'probe_r020_par015': eval_thin_pole(resolve_prog, 31, 0.20, 0.15, 284.0, 0.0, 1.5),
+        'probe_r020_par009': eval_thin_pole(resolve_prog, 31, 0.20, 0.09, 284.0, 0.0, 1.5),
+        'probe_60fps_yaw300': eval_thin_pole(resolve_prog, 31, 0.45, 1.00, 60.0, 300.0, 1.5),
+        'probe_r0125_pole': eval_thin_pole(resolve_prog, 31, 0.125, 1.25, 60.0, 0.0, 1.5, z_bg=960.0, fov_deg=11.0),
+        'probe_r0125_ridge': eval_thin_pole(resolve_prog, 31, 0.125, 1.25, 60.0, 0.0, 32.0, z_bg=960.0, fov_deg=11.0),
+        'probe_r092_pole': eval_thin_pole(resolve_prog, 31, 0.92, 1.00, 284.0, 0.0, 1.5, z_bg=150.0, fov_deg=60.0),
+        'probe_r092_ridge': eval_thin_pole(resolve_prog, 31, 0.92, 1.00, 284.0, 0.0, 32.0, z_bg=150.0, fov_deg=60.0),
+        'flipped_neg_control': eval_thin_pole(flipped_prog, 31, 0.45, 1.20, 284.0, 0.0, 1.5),
+    }
+    for k, val in thin_pole.items():
+        if k == 'flipped_neg_control':
+            assert val >= 20.0, f'Flipped parDir negative control did not fail as expected: {val}'
+        else:
+            assert val <= 1.0, f'adaptive-probe-120 failed cached-occluder trail gate ({k}): {val}'
+
+    grazing_vertical = {
+        'motion_vert150': eval_grazing_vertical('adaptive-motion-120'),
+        'probe_vert150': eval_grazing_vertical('adaptive-probe-120'),
+    }
+    assert grazing_vertical['motion_vert150']['delta'] <= -10.0, (
+        f'Grazing vertical fidelity gate failed on dev.28: {grazing_vertical}')
+    assert grazing_vertical['probe_vert150']['delta'] >= grazing_vertical['motion_vert150']['delta'] + 8.0 \
+        and abs(grazing_vertical['probe_vert150']['delta']) <= 4.5, (
+        f'adaptive-probe-120 failed 3.5deg grazing vertical-flight gate: {grazing_vertical}')
+
+    print(f"  [probe diag] strafe snow: motion@1.0={strafe_snow['motion_par100']['delta']:+.1f} "
+          f"probe@0.35/1.0/1.8={strafe_snow['probe_par035']['delta']:+.1f}/"
+          f"{strafe_snow['probe_par100']['delta']:+.1f}/{strafe_snow['probe_par180']['delta']:+.1f} "
+          f"| occluder max={max(v for k, v in thin_pole.items() if k != 'flipped_neg_control'):.2f} "
+          f"negCtrl={thin_pole['flipped_neg_control']:.1f} "
+          f"| grazingVert motion={grazing_vertical['motion_vert150']['delta']:+.1f} "
+          f"probe={grazing_vertical['probe_vert150']['delta']:+.1f}", flush=True)
+
     return dict(
         status='pass',
         geometry=sc_snow['measured'],
         ref_16v32_rmse_255=round(ref_conv_rmse, 4),
         modes=modes,
+        strafe_snow=strafe_snow,
+        thin_pole=thin_pole,
+        grazing_vertical=grazing_vertical,
     )
 
 

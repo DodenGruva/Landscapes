@@ -153,6 +153,8 @@ public static class DistantAntiAliasingChecks
             && mode == LodTaaCompareMode.AdaptiveRigid120, "compare adaptive-rigid-120 parses cleanly");
         c.True(LodTaaCompare.TryParseMode("adaptive-motion-120", out mode)
             && mode == LodTaaCompareMode.AdaptiveMotion120, "compare adaptive-motion-120 parses cleanly");
+        c.True(LodTaaCompare.TryParseMode("adaptive-probe-120", out mode)
+            && mode == LodTaaCompareMode.AdaptiveProbe120, "compare adaptive-probe-120 parses cleanly");
         c.False(LodTaaCompare.TryParseMode("bogus", out _),
             "an unknown compare argument is rejected");
         c.True(LodTaaCompare.AdaptiveAvailable,
@@ -165,11 +167,13 @@ public static class DistantAntiAliasingChecks
                 && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveM4_120)
                 && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveRigid)
                 && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveRigid120)
-                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveMotion120),
-            "adaptive schedule flag matches the seven adaptive compare modes");
+                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveMotion120)
+                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveProbe120),
+            "adaptive schedule flag matches the eight adaptive compare modes");
         c.True(LodTaaCompare.UsesMotionNudge(LodTaaCompareMode.AdaptiveMotion120)
+                && LodTaaCompare.UsesMotionNudge(LodTaaCompareMode.AdaptiveProbe120)
                 && !LodTaaCompare.UsesMotionNudge(LodTaaCompareMode.AdaptiveRigid120),
-            "per-axis motion nudge is scoped strictly to adaptive-motion-120");
+            "per-axis motion nudge is scoped strictly to adaptive-motion-120 and adaptive-probe-120");
         c.Eq(0, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.Current), "current uses legacy shader path (flags=0)");
         c.Eq(0, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.Trial), "trial uses legacy shader path (flags=0)");
         c.Eq(0, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.Adaptive), "adaptive is CPU-only (flags=0)");
@@ -191,11 +195,17 @@ public static class DistantAntiAliasingChecks
                 | LodTaaCompare.AdaptiveFlagRigidClip | LodTaaCompare.AdaptiveFlagMotionRigid,
             LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.AdaptiveMotion120),
             "adaptive-motion-120 enables time scaling, RoundHalf, rigid clip and motion-rigid bit 3 (flags=15)");
+        c.Eq(LodTaaCompare.AdaptiveFlagTimeScale | LodTaaCompare.AdaptiveFlagRoundHalf
+                | LodTaaCompare.AdaptiveFlagRigidClip | LodTaaCompare.AdaptiveFlagMotionRigid
+                | LodTaaCompare.AdaptiveFlagDisocclusionProbe,
+            LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.AdaptiveProbe120),
+            "adaptive-probe-120 enables time scaling, RoundHalf, rigid clip, motion-rigid and disocclusion probe bit 4 (flags=31)");
         c.Eq(60f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveM4), "adaptive-m4 anchors at 60 FPS");
         c.Eq(120f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveM4_120), "adaptive-m4-120 anchors at 120 FPS");
         c.Eq(60f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveRigid), "adaptive-rigid anchors at 60 FPS");
         c.Eq(120f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveRigid120), "adaptive-rigid-120 anchors at 120 FPS");
         c.Eq(120f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveMotion120), "adaptive-motion-120 anchors at 120 FPS");
+        c.Eq(120f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveProbe120), "adaptive-probe-120 anchors at 120 FPS");
 
         LodTaaDials live = new(3.5f, 0.7f, 0.85f, 0.95f, 0.98f, 1.9f);
         c.Eq(live, LodTaaCompare.EffectiveDials(live, LodTaaCompareMode.Current),
@@ -621,17 +631,20 @@ public static class DistantAntiAliasingChecks
         c.True(resolve.Contains("(adaptiveFlags & 1) != 0", StringComparison.Ordinal)
                 && resolve.Contains("(adaptiveFlags & 2) != 0", StringComparison.Ordinal)
                 && resolve.Contains("(adaptiveFlags & 4) != 0", StringComparison.Ordinal)
-                && resolve.Contains("(adaptiveFlags & 8) != 0", StringComparison.Ordinal),
-            "M4+rigid+motion splits time-scaling (bit 0), RoundHalf (bit 1), rigid clip (bit 2) and motion-rigid (bit 3)");
+                && resolve.Contains("(adaptiveFlags & 8) != 0", StringComparison.Ordinal)
+                && resolve.Contains("(adaptiveFlags & 16) != 0", StringComparison.Ordinal),
+            "M4+rigid+motion+probe splits time-scaling (bit 0), RoundHalf (bit 1), rigid clip (bit 2), motion-rigid (bit 3) and disocclusion probe (bit 4)");
         c.True(resolve.Contains("float parallaxPx = length(cameraDelta) * blockScale / vz;", StringComparison.Ordinal)
                 && resolve.Contains("vec4 rotationClip = previousClip", StringComparison.Ordinal)
                 && resolve.Contains("invView[3].xyz + cameraDelta", StringComparison.Ordinal)
                 && resolve.Contains("clipFactor = max(smoothstep(0.25, 1.0, parallaxPx), edgeGuard);", StringComparison.Ordinal)
+                && resolve.Contains("int probeCount = min(18, 2 + int(ceil(8.0 * parallaxPx)));", StringComparison.Ordinal)
+                && resolve.Contains("invZTap > 1.05 * invZRef", StringComparison.Ordinal)
                 && resolve.Contains("stored = clamp(stored, max(hMin, vec3(0.0)), max(hMax, vec3(0.0)));", StringComparison.Ordinal)
                 && resolve.Contains("bool rigidOwned = rigidClip && ours && ramp > 0.0 && historyValid == 1;", StringComparison.Ordinal)
                 && resolve.Contains("if (neighbourBefore < 1.0) neighbour = current;", StringComparison.Ordinal)
                 && resolve.Contains("if (texelFetch(history, tap, 0).a == 0.0)", StringComparison.Ordinal),
-            "rigid and motion-rigid paths keep legacy rigid clip, projective parallax, 2x2 anti-ringing clamp, vanilla box exclusion and 4x4 footprint guard");
+            "rigid, motion-rigid and probe paths keep legacy rigid clip, projective parallax, contiguous slope-aware depth probe, 2x2 anti-ringing clamp, vanilla box exclusion and 4x4 footprint guard");
         c.True(resolve.Contains("float temporalShare = mix(stillFeedback, feedback, moving)", StringComparison.Ordinal)
                 && expAt > 0 && spatialAt > expAt,
             "0.4.58+M4: history reaches full share over the first half of the ramp, and spatial ramp stays outside exp2 time scaling");

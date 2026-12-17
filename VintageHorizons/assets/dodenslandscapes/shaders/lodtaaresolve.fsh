@@ -65,6 +65,8 @@ uniform int historyValid;
 //   adaptiveFlags bit 2 (4): rotation/parallax-aware ClipToBox with 3x3 depth/ownership edge guard
 //   adaptiveFlags bit 3 (8): projective translation parallax (unscaled per frame) + 2x2 history
 //                            anti-ringing clamp (requires bit 2)
+//   adaptiveFlags bit 4 (16): contiguous slope-aware downstream depth-disocclusion probe along
+//                             translation parallax vector (requires bits 2 and 3)
 //   frameSeed: monotonically advancing successful-frame counter (never jitter phase)
 // Legacy modes (current, trial, CPU-only adaptive) pass adaptiveFlags = 0 and run the exact
 // original expression sequence bit-for-bit.
@@ -187,10 +189,16 @@ void main()
     // and foreground reveals keep full clipping while smooth distant slopes preserve coverage,
     // and exclude vanilla foreground pixels from the 3x3 colour box so they cannot stain history.
     bool rigidClip = (adaptiveFlags & 4) != 0;
+    bool probeDisocc = (adaptiveFlags & 16) != 0;
     float ramp = ours ? Ramp(depth) : 0.0;
     bool rigidOwned = rigidClip && ours && ramp > 0.0 && historyValid == 1;
     float edgeGuard = sky ? 1.0 : 0.0;
     float centerViewDepth = rigidOwned ? ViewDepth(depth) : 0.0;
+    float invZC = probeDisocc && rigidOwned ? -(projectionA + (2.0 * depth - 1.0)) : 0.0;
+    float invZL = invZC;
+    float invZR = invZC;
+    float invZD = invZC;
+    float invZU = invZC;
     vec3 lo = current;
     vec3 hi = current;
     vec3 sum = vec3(0.0);
@@ -220,6 +228,14 @@ void main()
                         float neighbourViewDepth = ViewDepth(neighbourDepth);
                         if (abs(neighbourViewDepth - centerViewDepth) > 0.10 * max(centerViewDepth, 1.0))
                             edgeGuard = 1.0;
+                        if (probeDisocc)
+                        {
+                            float invZN = -(projectionA + (2.0 * neighbourDepth - 1.0));
+                            if (y == 0 && x == -1) invZL = invZN;
+                            else if (y == 0 && x == 1) invZR = invZN;
+                            else if (x == 0 && y == -1) invZD = invZN;
+                            else if (x == 0 && y == 1) invZU = invZN;
+                        }
                     }
                 }
             }
@@ -286,13 +302,55 @@ void main()
                                 // bit-identical across legacy and dev.27 modes. Unscaled per frame.
                                 vec4 rotationClip = previousClip
                                     - prevViewProjection * vec4(invView[3].xyz + cameraDelta, 1.0);
-                                float parallaxPx = 1e6;
-                                if (rotationClip.w > 0.0)
+                                if (probeDisocc)
                                 {
-                                    vec2 rotationUv = rotationClip.xy / rotationClip.w * 0.5 + 0.5;
-                                    parallaxPx = length((previousUv - rotationUv) * vec2(size));
+                                    // On continuous surfaces cameraDelta reprojection is exact;
+                                    // only clip when a closer occluder sits downstream along the
+                                    // screen-space translation vector. Contiguous 1-px sceneDepth
+                                    // taps catch thin occluders, and the affine 1/z slope trend
+                                    // prevents false triggers on shallow/grazing continuous planes.
+                                    clipFactor = edgeGuard;
+                                    if (rotationClip.w <= 0.0)
+                                    {
+                                        clipFactor = 1.0;
+                                    }
+                                    else if (clipFactor < 1.0)
+                                    {
+                                        vec2 rotationUv = rotationClip.xy / rotationClip.w * 0.5 + 0.5;
+                                        vec2 parVecPx = (rotationUv - previousUv) * vec2(size);
+                                        float parallaxPx = length(parVecPx);
+                                        if (parallaxPx > 0.025)
+                                        {
+                                            vec2 parDir = parVecPx / parallaxPx;
+                                            vec2 invZGrad = vec2(0.5 * (invZR - invZL), 0.5 * (invZU - invZD));
+                                            int probeCount = min(18, 2 + int(ceil(8.0 * parallaxPx)));
+                                            for (int pi = 0; pi < probeCount; pi++)
+                                            {
+                                                ivec2 tap = clamp(
+                                                    texel + ivec2(round(parDir * float(pi + 2))),
+                                                    ivec2(0), size - 1);
+                                                float dTap = texelFetch(sceneDepth, tap, 0).r;
+                                                float invZTap = -(projectionA + (2.0 * dTap - 1.0));
+                                                float invZRef = max(invZC, invZC + dot(invZGrad, vec2(tap - texel)));
+                                                if (invZTap > 1.05 * invZRef)
+                                                {
+                                                    clipFactor = 1.0;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
-                                clipFactor = max(smoothstep(0.25, 1.0, parallaxPx), edgeGuard);
+                                else
+                                {
+                                    float parallaxPx = 1e6;
+                                    if (rotationClip.w > 0.0)
+                                    {
+                                        vec2 rotationUv = rotationClip.xy / rotationClip.w * 0.5 + 0.5;
+                                        parallaxPx = length((previousUv - rotationUv) * vec2(size));
+                                    }
+                                    clipFactor = max(smoothstep(0.25, 1.0, parallaxPx), edgeGuard);
+                                }
                             }
                             else
                             {

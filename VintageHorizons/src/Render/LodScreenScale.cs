@@ -246,6 +246,7 @@ internal enum LodTaaCompareMode
     AdaptiveRigid = 6,
     AdaptiveRigid120 = 7,
     AdaptiveMotion120 = 8,
+    AdaptiveProbe120 = 9,
 }
 
 /// <summary>
@@ -283,6 +284,7 @@ internal static class LodTaaCompare
     public const int AdaptiveFlagRoundHalf = 2;
     public const int AdaptiveFlagRigidClip = 4;
     public const int AdaptiveFlagMotionRigid = 8;
+    public const int AdaptiveFlagDisocclusionProbe = 16;
 
     /// <summary>Per-axis hysteretic two-target jitter thresholds for adaptive-motion-120.</summary>
     public const float MotionNudgeEnterPxPerSec = 12f;
@@ -295,10 +297,10 @@ internal static class LodTaaCompare
         LodTaaCompareMode.Adaptive or LodTaaCompareMode.AdaptiveRound
         or LodTaaCompareMode.AdaptiveM4 or LodTaaCompareMode.AdaptiveM4_120
         or LodTaaCompareMode.AdaptiveRigid or LodTaaCompareMode.AdaptiveRigid120
-        or LodTaaCompareMode.AdaptiveMotion120;
+        or LodTaaCompareMode.AdaptiveMotion120 or LodTaaCompareMode.AdaptiveProbe120;
 
-    public static bool UsesMotionNudge(LodTaaCompareMode mode) =>
-        mode == LodTaaCompareMode.AdaptiveMotion120;
+    public static bool UsesMotionNudge(LodTaaCompareMode mode) => mode is
+        LodTaaCompareMode.AdaptiveMotion120 or LodTaaCompareMode.AdaptiveProbe120;
 
     public static int ShaderFlagsFor(LodTaaCompareMode mode) => mode switch
     {
@@ -309,13 +311,15 @@ internal static class LodTaaCompare
         LodTaaCompareMode.AdaptiveRigid120 => AdaptiveFlagTimeScale | AdaptiveFlagRoundHalf | AdaptiveFlagRigidClip,
         LodTaaCompareMode.AdaptiveMotion120 => AdaptiveFlagTimeScale | AdaptiveFlagRoundHalf
             | AdaptiveFlagRigidClip | AdaptiveFlagMotionRigid,
+        LodTaaCompareMode.AdaptiveProbe120 => AdaptiveFlagTimeScale | AdaptiveFlagRoundHalf
+            | AdaptiveFlagRigidClip | AdaptiveFlagMotionRigid | AdaptiveFlagDisocclusionProbe,
         _ => 0,
     };
 
     public static float ReferenceFpsFor(LodTaaCompareMode mode) => mode switch
     {
         LodTaaCompareMode.AdaptiveM4_120 or LodTaaCompareMode.AdaptiveRigid120
-            or LodTaaCompareMode.AdaptiveMotion120 => ReferenceFps120,
+            or LodTaaCompareMode.AdaptiveMotion120 or LodTaaCompareMode.AdaptiveProbe120 => ReferenceFps120,
         _ => ReferenceFps,
     };
 
@@ -407,6 +411,7 @@ internal static class LodTaaCompare
         LodTaaCompareMode.AdaptiveRigid => "adaptive-rigid",
         LodTaaCompareMode.AdaptiveRigid120 => "adaptive-rigid-120",
         LodTaaCompareMode.AdaptiveMotion120 => "adaptive-motion-120",
+        LodTaaCompareMode.AdaptiveProbe120 => "adaptive-probe-120",
         _ => "current",
     };
 
@@ -463,6 +468,11 @@ internal static class LodTaaCompare
             mode = LodTaaCompareMode.AdaptiveMotion120;
             return true;
         }
+        if (value.Equals("adaptive-probe-120", StringComparison.OrdinalIgnoreCase))
+        {
+            mode = LodTaaCompareMode.AdaptiveProbe120;
+            return true;
+        }
         mode = LodTaaCompareMode.Current;
         return false;
     }
@@ -482,7 +492,7 @@ internal static class LodTaaCompare
             Sharpen = live.Sharpen <= 0f ? 0f : AdaptiveMoveSharpen,
             Nudge = live.Nudge <= 0f ? 0f : AdaptiveMoveNudge,
         },
-        LodTaaCompareMode.AdaptiveMotion120 => live with
+        LodTaaCompareMode.AdaptiveMotion120 or LodTaaCompareMode.AdaptiveProbe120 => live with
         {
             Blend = AdaptiveMoveBlend,
             Sharpen = live.Sharpen <= 0f ? 0f : AdaptiveMoveSharpen,
