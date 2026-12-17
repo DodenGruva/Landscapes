@@ -276,7 +276,7 @@ vec3 ApplyFp16Dither(vec3 val, ivec2 texel, int seed, int mode)
 
     if old_block not in base_source:
         base_source = subprocess.check_output(
-            ['git', 'show', 'HEAD:VintageHorizons/assets/dodenslandscapes/shaders/lodtaaresolve.fsh'],
+            ['git', 'show', f'{tc.LEGACY_BASELINE_COMMIT}:VintageHorizons/assets/dodenslandscapes/shaders/lodtaaresolve.fsh'],
             cwd=REPO_ROOT, text=True)
     # Insert extra uniforms right after historyValid
     src = base_source.replace(
@@ -920,13 +920,416 @@ def run_m4_m5(gl, resolve_prog, composite_prog, scene_prog, sources):
     return dict(fp16=fp16_out, time_scaling=time_out, m5_confidence=m5_out)
 
 
+# ---- Experiment Moire: Moving Snow-Staircase Sweep (Candidates A, B, C & 2xV-SSAA ceiling) ----
+
+def make_resolve_moire_shader(base_source: str) -> str:
+    """Prototype moving-Moire resolve shader built on top of production lodtaaresolve.fsh.
+    Adds experimental uniforms:
+      - rigidClipMin: minimum clip strength during pure rotation (1.0 = baseline, 0.0 = unclipped)
+      - useParallax: 1 = ramp clip strength back to 1.0 with translation parallaxPx
+      - useEdgeGuard: 1 = keep full clip (1.0) on sky, vanilla-adjacent, or >10% depth-jump pixels
+      - historyBilinearMix: 0.0 = pure Catmull-Rom, 0.5 = half, 1.0 = pure bilinear
+    """
+    extra_u = """
+uniform float rigidClipMin;
+uniform int useParallax;
+uniform int useEdgeGuard;
+uniform float historyBilinearMix;
+"""
+    if 'if (sky)\n            {' not in base_source:
+        base_source = subprocess.check_output(
+            ['git', 'show', 'a7bac77:VintageHorizons/assets/dodenslandscapes/shaders/lodtaaresolve.fsh'],
+            cwd=REPO_ROOT, text=True)
+    src = base_source.replace('uniform int frameSeed;', 'uniform int frameSeed;\n' + extra_u)
+    assert extra_u in src, 'Failed to inject Moire prototype uniforms'
+
+    old_loop = """    for (int y = -1; y <= 1; y++)
+    {
+        for (int x = -1; x <= 1; x++)
+        {
+            ivec2 at = clamp(texel + ivec2(x, y), ivec2(0), size - 1);
+            vec3 neighbour = texelFetch(sceneColor, at, 0).rgb;
+            lo = min(lo, neighbour);
+            hi = max(hi, neighbour);
+            sum += neighbour;
+            sumSquares += neighbour * neighbour;
+            if (sky)
+            {
+                float neighbourDepth = texelFetch(sceneDepth, at, 0).r;
+                if (neighbourDepth < texelFetch(beforeDepth, at, 0).r)
+                    ramp = max(ramp, Ramp(neighbourDepth));
+            }
+        }
+    }"""
+
+    new_loop = """    float edgeGuard = sky ? 1.0 : 0.0;
+    float centerViewDepth = ours ? ViewDepth(depth) : 0.0;
+    for (int y = -1; y <= 1; y++)
+    {
+        for (int x = -1; x <= 1; x++)
+        {
+            ivec2 at = clamp(texel + ivec2(x, y), ivec2(0), size - 1);
+            vec3 neighbour = texelFetch(sceneColor, at, 0).rgb;
+            lo = min(lo, neighbour);
+            hi = max(hi, neighbour);
+            sum += neighbour;
+            sumSquares += neighbour * neighbour;
+            if (sky || useEdgeGuard == 1)
+            {
+                float neighbourDepth = texelFetch(sceneDepth, at, 0).r;
+                float neighbourBefore = texelFetch(beforeDepth, at, 0).r;
+                bool neighbourOurs = neighbourDepth < neighbourBefore;
+                if (sky && neighbourOurs)
+                {
+                    ramp = max(ramp, Ramp(neighbourDepth));
+                }
+                if (useEdgeGuard == 1 && ours)
+                {
+                    if (!neighbourOurs)
+                    {
+                        edgeGuard = 1.0;
+                    }
+                    else
+                    {
+                        float nvd = ViewDepth(neighbourDepth);
+                        if (abs(nvd - centerViewDepth) > 0.10 * max(centerViewDepth, 1.0))
+                            edgeGuard = 1.0;
+                    }
+                }
+            }
+        }
+    }"""
+    assert old_loop in src, 'Failed to patch 3x3 loop for Moire prototype'
+    src = src.replace(old_loop, new_loop)
+
+    old_resolve = """                    vec3 stored = max(HistoryCatmullRom(previousUv, vec2(size)), vec3(0.0));
+
+                    if (adaptiveFlags == 0)
+                    {
+                        // Exact legacy expression sequence for bit-identical current/trial parity.
+                        float moving = max(1.0 - stillness,
+                            smoothstep(stillMotion, movingMotion, motion));
+                        vec3 previous = mix(stored, ClipToBox(stored, boxLo, boxHi), moving);
+                        float share = mix(stillFeedback, feedback, moving)
+                            * mix(1.0, fastShare, smoothstep(movingMotion, fastMotion, motion))
+                            * clamp(2.0 * ramp, 0.0, 1.0);
+                        result = mix(current, previous, share);
+                    }
+                    else
+                    {
+                        float motionRef = (adaptiveFlags & 1) != 0 ? motion * motionRateScale : motion;
+                        float moving = max(1.0 - stillness,
+                            smoothstep(stillMotion, movingMotion, motionRef));
+                        vec3 previous = mix(stored, ClipToBox(stored, boxLo, boxHi), moving);"""
+
+    new_resolve = """                    vec3 storedCr = max(HistoryCatmullRom(previousUv, vec2(size)), vec3(0.0));
+                    vec3 stored = historyBilinearMix > 0.0
+                        ? mix(storedCr, max(texture(history, previousUv).rgb, vec3(0.0)), historyBilinearMix)
+                        : storedCr;
+
+                    if (adaptiveFlags == 0)
+                    {
+                        float moving = max(1.0 - stillness,
+                            smoothstep(stillMotion, movingMotion, motion));
+                        vec3 previous = mix(stored, ClipToBox(stored, boxLo, boxHi), moving);
+                        float share = mix(stillFeedback, feedback, moving)
+                            * mix(1.0, fastShare, smoothstep(movingMotion, fastMotion, motion))
+                            * clamp(2.0 * ramp, 0.0, 1.0);
+                        result = mix(current, previous, share);
+                    }
+                    else
+                    {
+                        float motionRef = (adaptiveFlags & 1) != 0 ? motion * motionRateScale : motion;
+                        float moving = max(1.0 - stillness,
+                            smoothstep(stillMotion, movingMotion, motionRef));
+                        float clipFactor = rigidClipMin;
+                        if (useParallax == 1)
+                        {
+                            float vz = max(-view.z, 1.0);
+                            float parallaxPx = length(cameraDelta) * blockScale / vz;
+                            float parallaxRef = (adaptiveFlags & 1) != 0 ? parallaxPx * motionRateScale : parallaxPx;
+                            float pFactor = smoothstep(stillMotion, movingMotion, parallaxRef);
+                            clipFactor = mix(rigidClipMin, 1.0, max(pFactor, edgeGuard));
+                        }
+                        else if (useEdgeGuard == 1)
+                        {
+                            clipFactor = mix(rigidClipMin, 1.0, edgeGuard);
+                        }
+                        vec3 previous = mix(stored, ClipToBox(stored, boxLo, boxHi), moving * clipFactor);"""
+    assert old_resolve in src, 'Failed to patch resolve body for Moire prototype'
+    return src.replace(old_resolve, new_resolve)
+
+
+def run_2x_vertical_ssaa_reference(gl, resolve_prog, composite_prog, mesh_prog, sky_prog, add_prog,
+                                   scene, vao, vcount, frames, refs, score_indices):
+    """Offline ceiling benchmark: 2x vertical supersampling (-0.25, +0.25 px Y) averaged into
+    sceneColor BEFORE standard adaptive-round TAA (Astra Candidate E benchmark)."""
+    w, h = scene['w'], scene['h']
+    t = gl.make_primary_targets(w, h, color_fmt=tc.GL_RGBA16F, depth_fmt=tc.GL_DEPTH_COMPONENT24)
+    sub_t = gl.make_primary_targets(w, h, color_fmt=tc.GL_RGBA16F, depth_fmt=tc.GL_DEPTH_COMPONENT24)
+    sched = tc.AdaptiveSchedule('adaptive-round')
+    cur = 0
+    prev_vp = prev_cam = prev_view = None
+    score_set = set(score_indices)
+    disp_metrics = []
+    tracked = scene['tracked_points']
+    disp_band_tracks = [[] for _ in tracked]
+    x0, y0, x1, y1 = scene['stair_roi']
+    rw, rh = x1 - x0, y1 - y0
+    reach = tc.DEFAULT_REACH
+
+    for f_idx, fs in enumerate(frames):
+        view = tc.mat4_view_yaw_pitch(fs['yaw'], fs['pitch'])
+        inv_view = tc.mat4_inv(view)
+        vp = tc.mat4_mul(scene['proj'], view)
+        snap = sched.snapshot()
+        jx, jy = tc.jitter_pixels(f_idx)
+        jit_x_ndc = 2.0 * jx * snap['nudge_x'] / w
+        jit_y_ndc = 2.0 * jy * snap['nudge_y'] / h
+
+        # Render unjittered sky + depth snapshot on primary_fb
+        gl.clear_fb(t['primary_fb'], w, h, clear_color=True, clear_depth=True, depth=1.0)
+        gl.draw(sky_prog, t['primary_fb'], (w, h), depth_test=False, depth_mask=True,
+                invProjection=scene['inv_proj'], invView=inv_view,
+                resolution=(float(w), float(h)), subpixelPx=(0.0, 0.0))
+        gl.blit_depth(t['primary_fb'], t['before_fb'], w, h)
+        # Render center depth into primary_fb depth buffer, and average 2 vertical samples into primary_fb color
+        gl.draw_mesh(mesh_prog, t['primary_fb'], (w, h), vao, vcount,
+                     depth_test=True, depth_mask=True, cull_back=True,
+                     color_mask=(False, False, False, False),
+                     viewProjection=vp, camPos=fs['cam'],
+                     vhTaaBlockScale=scene['bscale'],
+                     vhTaaStartPixels=reach * 0.75, vhTaaFullPixels=reach * 0.5,
+                     vhTaaJitterX=jit_x_ndc, vhTaaJitterY=jit_y_ndc, refSubpixelNdc=(0.0, 0.0),
+                     outAlpha=tc.ALPHA_SENTINEL_TERRAIN)
+        gl.clear_fb(t['primary_fb'], w, h, color=(0.0, 0.0, 0.0, 0.0), clear_color=True, clear_depth=False)
+        for sub_y in (-0.25, 0.25):
+            gl.clear_fb(sub_t['primary_fb'], w, h, clear_color=False, clear_depth=True, depth=1.0)
+            gl.draw(sky_prog, sub_t['primary_fb'], (w, h), depth_test=False, depth_mask=True,
+                    invProjection=scene['inv_proj'], invView=inv_view,
+                    resolution=(float(w), float(h)), subpixelPx=(0.0, sub_y))
+            gl.draw_mesh(mesh_prog, sub_t['primary_fb'], (w, h), vao, vcount,
+                         depth_test=True, depth_mask=True, cull_back=True,
+                         viewProjection=vp, camPos=fs['cam'],
+                         vhTaaBlockScale=scene['bscale'],
+                         vhTaaStartPixels=reach * 0.75, vhTaaFullPixels=reach * 0.5,
+                         vhTaaJitterX=jit_x_ndc, vhTaaJitterY=jit_y_ndc,
+                         refSubpixelNdc=(0.0, -2.0 * sub_y / h),
+                         outAlpha=tc.ALPHA_SENTINEL_TERRAIN)
+            gl.draw_additive(add_prog, t['primary_fb'], (w, h),
+                             inputs=dict(src=sub_t['color_tex']), weight=0.5)
+
+        history_usable = f_idx > 0
+        cam_delta = (0.0, 0.0, 0.0) if prev_cam is None else (
+            fs['cam'][0] - prev_cam[0], fs['cam'][1] - prev_cam[1], fs['cam'][2] - prev_cam[2])
+        cam_still = history_usable and fs['still'] and tc.camera_unchanged(fs['cam'], prev_cam, view, prev_view)
+        sched.step(history_usable, cam_still, fs['dt'])
+        res_snap = sched.snapshot()
+        nxt = cur ^ 1
+        gl.draw(resolve_prog, t['hist'][nxt][0], (w, h),
+                inputs=dict(sceneColor=t['color_tex'], sceneDepth=t['depth_tex'],
+                            beforeDepth=t['before_depth_tex'], history=t['hist'][cur][1][0]),
+                invProjection=scene['inv_proj'], invView=inv_view,
+                prevViewProjection=prev_vp if prev_vp is not None else vp,
+                cameraDelta=cam_delta, projectionA=scene['proj'][10], projectionB=scene['proj'][14],
+                blockScale=scene['bscale'], startPixels=reach, fullPixels=reach * 0.5,
+                feedback=float(res_snap['blend']), stillFeedback=float(res_snap['still_blend']),
+                stillMotion=tc.STILL_MOTION_PX, movingMotion=tc.MOVING_MOTION_PX,
+                fastMotion=tc.FAST_MOTION_PX, fastShare=tc.FAST_SHARE,
+                stillness=float(res_snap['stillness']), clipWidth=float(res_snap['clip']),
+                historyValid=1 if history_usable else 0,
+                timeScaleK=1.0, motionRateScale=1.0, adaptiveFlags=2, frameSeed=f_idx)
+        gl.draw(composite_prog, t['comp_fb'], (w, h),
+                inputs=dict(resolved=t['hist'][nxt][1][0]),
+                color_mask=(True, True, True, False),
+                sharpenLobe=tc.MAX_SHARPEN_LOBE * float(snap['sharpen']), showWeight=0)
+
+        if f_idx in score_set:
+            disp_cur = gl.read_rgba(t['primary_fb'], w, h)
+            dm, d_bp, _ = tc.compute_moire_frame_metrics(
+                w, h, disp_cur, refs[f_idx], scene['stair_roi'], scene['skyline_roi'], scene['cliff_roi'])
+            disp_metrics.append(dm)
+            for pi, pt in enumerate(tracked):
+                rel = (pt[0] - fs['cam'][0], pt[1] - fs['cam'][1], pt[2] - fs['cam'][2], 1.0)
+                c = tc.mat4_vec4(vp, rel)
+                if c[3] <= 1e-6:
+                    continue
+                fx = (c[0] / c[3] * 0.5 + 0.5) * w - x0
+                fy = (c[1] / c[3] * 0.5 + 0.5) * h - y0
+                if 5.0 <= fx <= rw - 5.0 and 5.0 <= fy <= rh - 5.0:
+                    db = tc._sample_grid_bilinear(d_bp, rw, rh, fx, fy)
+                    if db is not None:
+                        disp_band_tracks[pi].append(db * 255.0)
+        prev_vp, prev_cam, prev_view, cur = vp, fs['cam'], view, nxt
+
+    out = {k: round(statistics.mean(m[k] for m in disp_metrics), 3) for k in disp_metrics[0]}
+    b_stds = [statistics.pstdev(tr) for tr in disp_band_tracks if len(tr) >= 4]
+    out['band_ripple'] = round(math.sqrt(statistics.mean(s * s for s in b_stds)) if b_stds else 0.0, 3)
+    return out
+
+
+def run_moire_experiments(gl, resolve_prog, composite_prog, sources):
+    print('\n=== Moving Moire Sweep (3D Snow Staircases: Candidates A, B, C & 2xV-SSAA Ceiling) ===', flush=True)
+    moire_prog = gl.program(sources['resolve.vsh'], make_resolve_moire_shader(sources['resolve.fsh']))
+    mesh_prog = gl.program(tc.MESH_3D_VSH, tc.MESH_3D_FSH)
+    sky_prog = gl.program(sources['resolve.vsh'], tc.SKY_GRADIENT_FSH)
+    add_prog = gl.program(sources['resolve.vsh'], tc.ADD_SCALED_FSH)
+
+    # 1) Primary tune staircase (1.13px snow/rock) + Held-out generalization staircase (1.50px, 15deg yaw, irregular)
+    #    + Reveal guard (foreground vanilla pillar during sideways walk)
+    sc_main = tc.build_staircase_scene(run=1.0, rise=1.0, elev_deg=10.0, target_period_px=1.10)
+    sc_held = tc.build_staircase_scene(run=2.0, rise=1.0, elev_deg=8.0, target_period_px=1.50,
+                                       terrain_yaw_deg=15.0, irregular=True)
+    sc_rev = tc.build_staircase_scene(run=1.0, rise=1.0, elev_deg=10.0, target_period_px=1.10,
+                                      include_pillar=True)
+
+    main_vao, _, main_vc = gl.make_mesh_vbo(sc_main['verts'])
+    held_vao, _, held_vc = gl.make_mesh_vbo(sc_held['verts'])
+    rev_vao, _, rev_vc = gl.make_mesh_vbo(sc_rev['verts'])
+    pil_vao, _, pil_vc = gl.make_mesh_vbo(sc_rev['pillar_verts'])
+
+    print(f"Primary staircase:  {sc_main['measured']}", flush=True)
+    print(f"Held-out staircase: {sc_held['measured']}", flush=True)
+
+    # Trajectories: slow pitch (0.0625), med pitch (0.25), non-round pitch (0.37), yaw (0.25),
+    # held-out pitch (0.25), walk+reveal (0.40), stop+hold.
+    traj_p_slow = tc.build_moire_trajectory(sc_main, 'pitch', 0.0625, 56)
+    traj_p_med = tc.build_moire_trajectory(sc_main, 'pitch', 0.25, 56)
+    traj_p_irr = tc.build_moire_trajectory(sc_main, 'pitch', 0.37, 56)
+    traj_yaw = tc.build_moire_trajectory(sc_main, 'yaw', 0.25, 56)
+    traj_held = tc.build_moire_trajectory(sc_held, 'pitch', 0.25, 56)
+    traj_walk = tc.build_moire_trajectory(sc_rev, 'walk', 0.40, 48)
+    traj_stop = tc.build_moire_trajectory(sc_main, 'pitch', 0.25, 136, stop_at=32)
+
+    idx_m = list(range(40, 56))
+    idx_w = list(range(24, 48))
+    idx_s = list(range(120, 136))
+
+    print('Precomputing 16x16 Fibonacci GPU references (reused across all candidates)...', flush=True)
+    refs = dict(
+        p_slow=tc.render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_main, main_vao, main_vc, None, 0, traj_p_slow, idx_m, 16),
+        p_med=tc.render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_main, main_vao, main_vc, None, 0, traj_p_med, idx_m, 16),
+        p_irr=tc.render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_main, main_vao, main_vc, None, 0, traj_p_irr, idx_m, 16),
+        yaw=tc.render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_main, main_vao, main_vc, None, 0, traj_yaw, idx_m, 16),
+        held=tc.render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_held, held_vao, held_vc, None, 0, traj_held, idx_m, 16),
+        walk=tc.render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_rev, rev_vao, rev_vc, pil_vao, pil_vc, traj_walk, idx_w, 16),
+        stop=tc.render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_main, main_vao, main_vc, None, 0, traj_stop, idx_s, 16),
+    )
+
+    def eval_candidate(label, clip_min=1.0, use_parallax=0, use_edge=0, bil_mix=0.0,
+                       nx=0.50, ny=0.50, sh=0.50, seq_name='orig_8', mode='adaptive-round',
+                       full_matrix=False):
+        seq = SEQUENCES[seq_name]
+        ex = dict(rigidClipMin=float(clip_min), useParallax=int(use_parallax),
+                  useEdgeGuard=int(use_edge), historyBilinearMix=float(bil_mix))
+
+        def make_sched():
+            return tc.AdaptiveSchedule(mode, move_sharpen=sh, move_nudge_x=nx, move_nudge_y=ny)
+
+        pm = tc.run_moire_trial(gl, moire_prog, composite_prog, mesh_prog, sky_prog,
+                                sc_main, main_vao, main_vc, None, 0, traj_p_med, refs['p_med'],
+                                make_sched(), idx_m, phase=0, jitter_seq=seq,
+                                extra_resolve_uniforms=ex, measure_raw=(label.startswith('BASE')))
+        ps = tc.run_moire_trial(gl, moire_prog, composite_prog, mesh_prog, sky_prog,
+                                sc_main, main_vao, main_vc, None, 0, traj_p_slow, refs['p_slow'],
+                                make_sched(), idx_m, phase=0, jitter_seq=seq, extra_resolve_uniforms=ex)
+        yw = tc.run_moire_trial(gl, moire_prog, composite_prog, mesh_prog, sky_prog,
+                                sc_main, main_vao, main_vc, None, 0, traj_yaw, refs['yaw'],
+                                make_sched(), idx_m, phase=0, jitter_seq=seq, extra_resolve_uniforms=ex)
+        hd = tc.run_moire_trial(gl, moire_prog, composite_prog, mesh_prog, sky_prog,
+                                sc_held, held_vao, held_vc, None, 0, traj_held, refs['held'],
+                                make_sched(), idx_m, phase=0, jitter_seq=seq, extra_resolve_uniforms=ex)
+        wk = tc.run_moire_trial(gl, moire_prog, composite_prog, mesh_prog, sky_prog,
+                                sc_rev, rev_vao, rev_vc, pil_vao, pil_vc, traj_walk, refs['walk'],
+                                make_sched(), idx_w, phase=0, jitter_seq=seq, extra_resolve_uniforms=ex)
+        out = dict(p_med=pm, p_slow=ps, yaw=yw, held=hd, walk=wk)
+        if full_matrix:
+            pi = tc.run_moire_trial(gl, moire_prog, composite_prog, mesh_prog, sky_prog,
+                                    sc_main, main_vao, main_vc, None, 0, traj_p_irr, refs['p_irr'],
+                                    make_sched(), idx_m, phase=0, jitter_seq=seq, extra_resolve_uniforms=ex)
+            st = tc.run_moire_trial(gl, moire_prog, composite_prog, mesh_prog, sky_prog,
+                                    sc_main, main_vao, main_vc, None, 0, traj_stop, refs['stop'],
+                                    make_sched(), idx_s, phase=0, jitter_seq=seq, extra_resolve_uniforms=ex)
+            out['p_irr'] = pi
+            out['stop'] = st
+
+        d, s_d, y_d, h_d = pm['display'], ps['display'], yw['display'], hd['display']
+        rev1 = wk['reveal_age_rmse']['age_1']
+        rev4 = wk['reveal_age_rmse']['age_4']
+        print(f"  {label:<28} | P.25 bnd={d['band_rms']:4.2f} rip={d['band_ripple']:4.2f} bias={d['signed_bias']:+6.2f} grn={d['grain_rms']:5.2f} "
+              f"| P.06 bnd={s_d['band_rms']:4.2f} rip={s_d['band_ripple']:4.2f} "
+              f"| Yaw bnd={y_d['band_rms']:4.2f} rip={y_d['band_ripple']:4.2f} "
+              f"| Held bnd={h_d['band_rms']:4.2f} rip={h_d['band_ripple']:4.2f} "
+              f"| Clf={d['cliff_grad_pct']:5.1f}% Sky={d['skyline_rmse']:4.2f} Rev1/4={rev1:4.1f}/{rev4:4.1f}",
+              flush=True)
+        return out
+
+    results = {}
+    print('\n1) Candidate A — Rotation Clip Strength Sweep & Rigid Parallax + Edge Guard (base adaptive-round):', flush=True)
+    for label, kw in [
+        ('BASE adaptive-round (c=1.0)', dict(clip_min=1.00, full_matrix=True)),
+        ('clip=0.75 fixed',             dict(clip_min=0.75)),
+        ('clip=0.50 fixed',             dict(clip_min=0.50)),
+        ('clip=0.25 fixed',             dict(clip_min=0.25)),
+        ('clip=0.00 fixed (diag)',      dict(clip_min=0.00)),
+        ('rigid c=0.50 +par',           dict(clip_min=0.50, use_parallax=1, use_edge=0)),
+        ('rigid c=0.25 +par',           dict(clip_min=0.25, use_parallax=1, use_edge=0)),
+        ('rigid c=0.00 +par',           dict(clip_min=0.00, use_parallax=1, use_edge=0)),
+        ('rigid c=0.50 +par+edge',      dict(clip_min=0.50, use_parallax=1, use_edge=1)),
+        ('rigid c=0.25 +par+edge',      dict(clip_min=0.25, use_parallax=1, use_edge=1, full_matrix=True)),
+        ('rigid c=0.15 +par+edge',      dict(clip_min=0.15, use_parallax=1, use_edge=1, full_matrix=True)),
+        ('rigid c=0.00 +par+edge',      dict(clip_min=0.00, use_parallax=1, use_edge=1, full_matrix=True)),
+    ]:
+        results[label] = eval_candidate(label, **kw)
+
+    raw_pm = results['BASE adaptive-round (c=1.0)']['p_med']['raw']
+    print(f"  [diag] RAW single-sample raster (no TAA): bnd={raw_pm['band_rms']:.2f} peak={raw_pm['spectral_peak']:.2f} "
+          f"bias={raw_pm['signed_bias']:+.2f} grn={raw_pm['grain_rms']:.2f}", flush=True)
+
+    print('\n2) Candidate B — Moving Jitter (Symmetric & Anisotropic Y) x Sequence paired with rigid +par+edge:', flush=True)
+    for label, kw in [
+        ('c=0.15 orig8 n=(.50,.85)',    dict(clip_min=0.15, use_parallax=1, use_edge=1, nx=0.50, ny=0.85, full_matrix=True)),
+        ('c=0.15 orig8 n=(.50,1.0)',    dict(clip_min=0.15, use_parallax=1, use_edge=1, nx=0.50, ny=1.00, full_matrix=True)),
+        ('c=0.15 orig8 n=(.85,.85)',    dict(clip_min=0.15, use_parallax=1, use_edge=1, nx=0.85, ny=0.85)),
+        ('c=0.15 orig8 n=(1.0,1.0)',    dict(clip_min=0.15, use_parallax=1, use_edge=1, nx=1.00, ny=1.00)),
+        ('c=0.00 orig8 n=(.50,.85)',    dict(clip_min=0.00, use_parallax=1, use_edge=1, nx=0.50, ny=0.85, full_matrix=True)),
+        ('c=0.00 orig8 n=(.50,1.0)',    dict(clip_min=0.00, use_parallax=1, use_edge=1, nx=0.50, ny=1.00, full_matrix=True)),
+        ('c=0.25 orig8 n=(.50,.85)',    dict(clip_min=0.25, use_parallax=1, use_edge=1, nx=0.50, ny=0.85)),
+        ('c=0.15 bal16 n=(.50,.85)',    dict(clip_min=0.15, use_parallax=1, use_edge=1, nx=0.50, ny=0.85, seq_name='balanced_16')),
+        ('c=0.15 r2_16 n=(.50,.85)',    dict(clip_min=0.15, use_parallax=1, use_edge=1, nx=0.50, ny=0.85, seq_name='r2_16')),
+        ('c=0.15 m4-120 n=(.50,.85)',   dict(clip_min=0.15, use_parallax=1, use_edge=1, nx=0.50, ny=0.85, mode='adaptive-m4-120', full_matrix=True)),
+    ]:
+        results[label] = eval_candidate(label, **kw)
+
+    print('\n3) Candidate C — Sharpening & Reconstruction Controls + Offline 2x Vertical SSAA Ceiling:', flush=True)
+    for label, kw in [
+        ('BASE sh=0.25 (clip=1.0)',     dict(clip_min=1.00, sh=0.25)),
+        ('BASE sh=0.00 (clip=1.0)',     dict(clip_min=1.00, sh=0.00)),
+        ('BASE bilinear (clip=1.0)',    dict(clip_min=1.00, bil_mix=1.0)),
+        ('c=0.15 n=(.5,.85) sh=0.25',   dict(clip_min=0.15, use_parallax=1, use_edge=1, nx=0.50, ny=0.85, sh=0.25)),
+        ('c=0.15 n=(.5,.85) bil=0.5',   dict(clip_min=0.15, use_parallax=1, use_edge=1, nx=0.50, ny=0.85, bil_mix=0.5)),
+    ]:
+        results[label] = eval_candidate(label, **kw)
+
+    ssaa_pm = run_2x_vertical_ssaa_reference(gl, resolve_prog, composite_prog, mesh_prog, sky_prog, add_prog,
+                                             sc_main, main_vao, main_vc, traj_p_med, refs['p_med'], idx_m)
+    ssaa_hd = run_2x_vertical_ssaa_reference(gl, resolve_prog, composite_prog, mesh_prog, sky_prog, add_prog,
+                                             sc_held, held_vao, held_vc, traj_held, refs['held'], idx_m)
+    print(f"  {'CEILING 2xV-SSAA + adp-rnd':<28} | P.25 bnd={ssaa_pm['band_rms']:4.2f} rip={ssaa_pm['band_ripple']:4.2f} "
+          f"bias={ssaa_pm['signed_bias']:+6.2f} grn={ssaa_pm['grain_rms']:5.2f} "
+          f"| Held bnd={ssaa_hd['band_rms']:4.2f} rip={ssaa_hd['band_ripple']:4.2f}", flush=True)
+    results['CEILING 2xV-SSAA'] = dict(p_med=ssaa_pm, held=ssaa_hd)
+
+    return results
+
+
 def main():
-    parser = argparse.ArgumentParser(description='Offline GPU experiments for M2, M3, M4/M5')
+    parser = argparse.ArgumentParser(description='Offline GPU experiments for M2, M3, M4/M5, and Moving Moire')
     parser.add_argument('--game', type=Path, default=Path(os.environ.get('APPDATA', '')) / 'Vintagestory')
-    parser.add_argument('--exp', type=str, default='all', help='m2, m3, m4, or all')
+    parser.add_argument('--exp', type=str, default='all', help='m2, m3, m4, moire, or all')
     args = parser.parse_args()
 
-    wanted = {'m2', 'm3', 'm4'} if args.exp == 'all' else {s.strip() for s in args.exp.split(',')}
+    wanted = {'m2', 'm3', 'm4', 'moire'} if args.exp == 'all' else {s.strip() for s in args.exp.split(',')}
     gl = tc.TaaGL(args.game)
     try:
         resolve_prog, composite_prog, sources, hashes = tc.load_production_shaders(gl)
@@ -940,6 +1343,8 @@ def main():
             all_results['m3'] = run_m3(gl, resolve_prog, composite_prog, sources['resolve.vsh'])
         if 'm4' in wanted:
             all_results['m4'] = run_m4_m5(gl, resolve_prog, composite_prog, scene_prog, sources)
+        if 'moire' in wanted:
+            all_results['moire'] = run_moire_experiments(gl, resolve_prog, composite_prog, sources)
 
         OUT_DIR.mkdir(parents=True, exist_ok=True)
         out_path = OUT_DIR / f'results_{args.exp.replace(",", "_")}.json'

@@ -54,6 +54,8 @@ JITTER_SAMPLES = 8
 
 # Legacy resolve uniforms (pass identity values so legacy/parity tests hit exact unmodified path)
 LEGACY_M4_UNIFORMS = dict(timeScaleK=1.0, motionRateScale=1.0, adaptiveFlags=0, frameSeed=0)
+LEGACY_BASELINE_COMMIT = '06a236c'
+LEGACY_RESOLVE_SHA16 = '2e5af7536702291a'
 
 # Documented harness tolerances and conventions (frozen before candidate evaluation)
 PERCENTILE_CONVENTION = 'linear_interpolation_inclusive'
@@ -107,6 +109,13 @@ GL_LESS = 0x0201
 GL_LEQUAL = 0x0203
 GL_ALWAYS = 0x0207
 GL_TRIANGLES = 0x0004
+GL_ARRAY_BUFFER = 0x8892
+GL_STATIC_DRAW = 0x88E4
+GL_CULL_FACE = 0x0B44
+GL_BACK = 0x0405
+GL_BLEND = 0x0BE2
+GL_ONE = 1
+GL_FALSE = 0
 
 
 # ---- Exact C# math mirrors (LodScreenScale.cs) -------------------------------------------------
@@ -393,6 +402,80 @@ class TaaGL:
         for name, val in uniforms.items():
             self.g.uniform(prog, name, val, isinstance(val, int))
         self.call('DrawArrays', GL_TRIANGLES, 0, 3)
+
+    def clear_fb(self, fb, w, h, color=(0.0, 0.0, 0.0, 0.0), depth=1.0,
+                 clear_color=True, clear_depth=True):
+        self.call('BindFramebuffer', GL_FRAMEBUFFER, fb)
+        self.call('Viewport', 0, 0, w, h)
+        mask = 0
+        if clear_color:
+            self.g.fn('ColorMask', None, C.c_ubyte, C.c_ubyte, C.c_ubyte, C.c_ubyte)(1, 1, 1, 1)
+            self.g.fn('ClearColor', None, C.c_float, C.c_float, C.c_float, C.c_float)(*color)
+            mask |= GL_COLOR_BUFFER_BIT
+        if clear_depth:
+            self.g.fn('DepthMask', None, C.c_ubyte)(1)
+            self.g.fn('ClearDepth', None, C.c_double)(depth)
+            mask |= GL_DEPTH_BUFFER_BIT
+        if mask:
+            self.call('Clear', mask)
+
+    def make_mesh_vbo(self, floats_list, stride_floats=7):
+        """Upload interleaved vertex buffer (vec3 pos, vec3 color, float region) into a dedicated VAO."""
+        vao = self.g.make('VertexArrays')
+        vbo = self.g.make('Buffers')
+        self.call('BindVertexArray', vao)
+        self.call('BindBuffer', GL_ARRAY_BUFFER, vbo)
+        arr = (C.c_float * len(floats_list))(*floats_list)
+        self.g.fn('BufferData', None, C.c_uint, C.c_ssize_t, C.c_void_p, C.c_uint)(
+            GL_ARRAY_BUFFER, C.sizeof(arr), arr, GL_STATIC_DRAW)
+        stride_bytes = stride_floats * 4
+        va_ptr = self.g.fn('VertexAttribPointer', None,
+                           C.c_uint, C.c_int, C.c_uint, C.c_ubyte, C.c_int, C.c_void_p)
+        en_va = self.g.fn('EnableVertexAttribArray', None, C.c_uint)
+        en_va(0)
+        va_ptr(0, 3, GL_FLOAT, GL_FALSE, stride_bytes, C.c_void_p(0))
+        en_va(1)
+        va_ptr(1, 3, GL_FLOAT, GL_FALSE, stride_bytes, C.c_void_p(12))
+        en_va(2)
+        va_ptr(2, 1, GL_FLOAT, GL_FALSE, stride_bytes, C.c_void_p(24))
+        self.call('BindBuffer', GL_ARRAY_BUFFER, 0)
+        self.call('BindVertexArray', self.vao)
+        return vao, vbo, len(floats_list) // stride_floats
+
+    def draw_mesh(self, prog, fb, dims, vao, vertex_count, depth_test=True, depth_mask=True,
+                  cull_back=True, color_mask=(True, True, True, True), **uniforms):
+        self.call('UseProgram', prog)
+        self.call('BindFramebuffer', GL_FRAMEBUFFER, fb)
+        self.call('Viewport', 0, 0, dims[0], dims[1])
+        self.call('Disable', GL_BLEND)
+        if depth_test:
+            self.call('Enable', GL_DEPTH_TEST)
+            self.call('DepthFunc', GL_LEQUAL)
+        elif depth_mask:
+            self.call('Enable', GL_DEPTH_TEST)
+            self.call('DepthFunc', GL_ALWAYS)
+        else:
+            self.call('Disable', GL_DEPTH_TEST)
+        if cull_back:
+            self.call('Enable', GL_CULL_FACE)
+            self.call('CullFace', GL_BACK)
+        else:
+            self.call('Disable', GL_CULL_FACE)
+        self.g.fn('DepthMask', None, C.c_ubyte)(1 if depth_mask else 0)
+        self.g.fn('ColorMask', None, C.c_ubyte, C.c_ubyte, C.c_ubyte, C.c_ubyte)(
+            *(1 if c else 0 for c in color_mask))
+        for name, val in uniforms.items():
+            self.g.uniform(prog, name, val, isinstance(val, int))
+        self.call('BindVertexArray', vao)
+        self.call('DrawArrays', GL_TRIANGLES, 0, vertex_count)
+        self.call('BindVertexArray', self.vao)
+        self.call('Disable', GL_CULL_FACE)
+
+    def draw_additive(self, prog, fb, dims, inputs=None, **uniforms):
+        self.call('Enable', GL_BLEND)
+        self.call('BlendFunc', GL_ONE, GL_ONE)
+        self.draw(prog, fb, dims, inputs=inputs, depth_test=False, depth_mask=False, **uniforms)
+        self.call('Disable', GL_BLEND)
 
     def read_rgba(self, fb, w, h):
         self.call('BindFramebuffer', GL_FRAMEBUFFER, fb)
@@ -787,6 +870,68 @@ out vec4 outColor;
 void main() {
     gl_FragDepth = fragDepth;
     outColor = vec4(fillColor, 0.6308593750);
+}'''
+
+MESH_3D_VSH = r'''#version 330 core
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aColor;
+layout(location = 2) in float aRegion;
+uniform mat4 viewProjection;
+uniform vec3 camPos;
+uniform float vhTaaBlockScale;
+uniform float vhTaaStartPixels;
+uniform float vhTaaFullPixels;
+uniform float vhTaaJitterX;
+uniform float vhTaaJitterY;
+uniform vec2 refSubpixelNdc;
+out vec3 vColor;
+out float vRegion;
+void main() {
+    vec3 rel = aPos - camPos;
+    vec4 clip = viewProjection * vec4(rel, 1.0);
+    if (vhTaaBlockScale > 0.0 && clip.w > 0.0) {
+        float bp = vhTaaBlockScale / clip.w;
+        float w = clamp((vhTaaStartPixels - bp) / max(vhTaaStartPixels - vhTaaFullPixels, 0.001), 0.0, 1.0);
+        clip.xy += vec2(vhTaaJitterX, vhTaaJitterY) * (w * clip.w);
+    }
+    clip.xy += refSubpixelNdc * clip.w;
+    gl_Position = clip;
+    vColor = aColor;
+    vRegion = aRegion;
+}'''
+
+MESH_3D_FSH = r'''#version 330 core
+in vec3 vColor;
+in float vRegion;
+uniform float outAlpha;
+layout(location = 0) out vec4 outColor;
+void main() {
+    outColor = vec4(vColor, outAlpha);
+}'''
+
+SKY_GRADIENT_FSH = r'''#version 330 core
+uniform mat4 invProjection;
+uniform mat4 invView;
+uniform vec2 resolution;
+uniform vec2 subpixelPx;
+layout(location = 0) out vec4 outColor;
+void main() {
+    vec2 uv = (gl_FragCoord.xy + subpixelPx) / resolution;
+    vec4 v = invProjection * vec4(uv * 2.0 - 1.0, -1.0, 1.0);
+    vec3 dirV = normalize(v.xyz / v.w);
+    vec3 dirW = normalize((invView * vec4(dirV, 0.0)).xyz);
+    float skyT = clamp(dirW.y * 2.5 + 0.35, 0.0, 1.0);
+    vec3 col = mix(vec3(0.76, 0.84, 0.94), vec3(0.45, 0.64, 0.88), skyT);
+    gl_FragDepth = 1.0;
+    outColor = vec4(col, 0.2900390625);
+}'''
+
+ADD_SCALED_FSH = r'''#version 330 core
+uniform sampler2D src;
+uniform float weight;
+layout(location = 0) out vec4 outColor;
+void main() {
+    outColor = texelFetch(src, ivec2(gl_FragCoord.xy), 0) * weight;
 }'''
 
 LEGACY_METRIC_FSH = r'''#version 330 core
@@ -1880,7 +2025,113 @@ def run_contamination_suite(gl: TaaGL, resolve_prog, composite_prog, scene_prog)
 
     stationary = run_mode(moving=False)
     moving = run_mode(moving=True)
-    return dict(status='pass', stationary=stationary, moving=moving)
+
+    # Multi-distance (1..4 px) foreground contamination check across adaptive-round, adaptive-m4-120,
+    # adaptive-rigid and adaptive-rigid-120 for both an independently moving foreground pillar (425 & 60 FPS)
+    # and pure rotation past a stationary foreground pillar (425 FPS).
+    def run_distance_contam(flags, ref_fps, fps, moving_pillar):
+        dt = 1.0 / fps
+        k = (dt * ref_fps) if (flags & 1) else 1.0
+        rate = 1.0 / k
+        n_frames = 64 if fps > 100 else 32
+        cur = 0
+        prev_vp = None
+        yaw = 0.0
+        pillar_x = -8.0
+        max_hist = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0}
+        max_disp = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0}
+        for f in range(n_frames):
+            yaw += 0.003 * (60.0 / fps)
+            if moving_pillar:
+                pillar_x += 1.5 * (60.0 / fps)
+            view = mat4_view_yaw_pitch(yaw, 0.0)
+            inv_view = mat4_inv(view)
+            vp = mat4_mul(proj, view)
+            common = dict(
+                invProjection=inv_proj, invView=inv_view, viewProjection=vp,
+                camPos=(0.0, 0.0, 0.0), resolution=(float(w), float(h)),
+                blockScale=bscale, startPixels=reach, fullPixels=full_px,
+                projectionA=proj[10], projectionB=proj[14],
+                refSamples=16, lightScale=1.0, pillarX=pillar_x,
+                saturatedVanilla=1, lineWidth=0.65, ridgeSlope=0.04, leafSeed=42, nearRampBias=0.0,
+            )
+            gl.draw(scene_prog, t['primary_fb'], (w, h), depth_test=False, depth_mask=True,
+                    jitterPx=(0.0, 0.0), passMode=0, **common)
+            gl.blit_depth(t['primary_fb'], t['before_fb'], w, h)
+            jx, jy = jitter_pixels(f)
+            gl.draw(scene_prog, t['primary_fb'], (w, h), depth_test=True, depth_mask=True,
+                    jitterPx=(jx * 0.5, jy * 0.5), passMode=1, **common)
+            nxt = cur ^ 1
+            gl.draw(resolve_prog, t['hist'][nxt][0], (w, h),
+                    inputs=dict(sceneColor=t['color_tex'], sceneDepth=t['depth_tex'],
+                                beforeDepth=t['before_depth_tex'], history=t['hist'][cur][1][0]),
+                    invProjection=inv_proj, invView=inv_view,
+                    prevViewProjection=prev_vp if prev_vp is not None else vp,
+                    cameraDelta=(0.0, 0.0, 0.0), projectionA=proj[10], projectionB=proj[14],
+                    blockScale=bscale, startPixels=reach, fullPixels=full_px,
+                    feedback=0.92, stillFeedback=0.99,
+                    stillMotion=STILL_MOTION_PX, movingMotion=MOVING_MOTION_PX,
+                    fastMotion=FAST_MOTION_PX, fastShare=FAST_SHARE,
+                    stillness=0.0, clipWidth=DEFAULT_CLIP,
+                    historyValid=1 if f > 0 else 0,
+                    timeScaleK=k, motionRateScale=rate, adaptiveFlags=flags, frameSeed=f)
+            gl.draw(composite_prog, t['comp_fb'], (w, h),
+                    inputs=dict(resolved=t['hist'][nxt][1][0]),
+                    color_mask=(True, True, True, False),
+                    sharpenLobe=MAX_SHARPEN_LOBE * 0.50, showWeight=0)
+            prev_vp = vp
+            cur = nxt
+            if f >= n_frames - 16:
+                hr = gl.read_rgba(t['hist'][cur][0], w, h)
+                dr = gl.read_rgba(t['primary_fb'], w, h)
+                van = [[hr[(y * w + x) * 4 + 3] == 0.0 for x in range(w)] for y in range(h)]
+                for y in range(12, 44):
+                    for x in range(10, w - 10):
+                        i = (y * w + x) * 4
+                        if hr[i + 3] <= 1.01:
+                            continue
+                        if any(hr[((y + dy) * w + (x + dx)) * 4 + 3] < -0.5
+                               for dy in range(-5, 6) for dx in range(-5, 6)):
+                            continue
+                        dmin = 99
+                        for r in range(1, 5):
+                            found = any(van[y + dy][x + dx]
+                                        for dy in range(-r, r + 1) for dx in range(-r, r + 1)
+                                        if max(abs(dx), abs(dy)) == r)
+                            if found:
+                                dmin = r
+                                break
+                        if 1 <= dmin <= 4:
+                            eh = max(abs(hr[i + c] - 0.30) for c in range(3)) * 255.0
+                            ed = max(abs(dr[i + c] - 0.30) for c in range(3)) * 255.0
+                            if eh > max_hist[dmin]: max_hist[dmin] = eh
+                            if ed > max_disp[dmin]: max_disp[dmin] = ed
+        return dict(
+            hist={f'd{d}': round(v, 3) for d, v in max_hist.items()},
+            disp={f'd{d}': round(v, 3) for d, v in max_disp.items()},
+        )
+
+    rigid_contam = {}
+    for scen_key, mov_p, fps in (
+        ('moving_pillar_425fps', True, 425.0),
+        ('moving_pillar_60fps', True, 60.0),
+        ('static_rotation_425fps', False, 425.0),
+    ):
+        sc_res = {
+            'adaptive-round': run_distance_contam(2, 60.0, fps, mov_p),
+            'adaptive-m4-120': run_distance_contam(3, 120.0, fps, mov_p),
+            'adaptive-rigid': run_distance_contam(6, 60.0, fps, mov_p),
+            'adaptive-rigid-120': run_distance_contam(7, 120.0, fps, mov_p),
+        }
+        rigid_contam[scen_key] = sc_res
+        for rig_name, base_name in (('adaptive-rigid', 'adaptive-round'), ('adaptive-rigid-120', 'adaptive-m4-120')):
+            for dkey in ('d1', 'd2', 'd3', 'd4'):
+                rv = sc_res[rig_name]['disp'][dkey]
+                bv = sc_res[base_name]['disp'][dkey]
+                assert rv <= bv + 0.5, (
+                    f'Foreground contamination regression in {scen_key} {rig_name} {dkey}: {rv} > {bv}')
+
+    return dict(status='pass', stationary=stationary, moving=moving, rigid_multi_distance=rigid_contam)
 
 
 # ---- Suite 6: M0.2 Negative Controls & Reference Convergence -----------------------------------
@@ -2144,15 +2395,19 @@ void main() {
     assert abs(measured_share - expected_share) < 0.005, (
         f'Partial-reach spatial ramp inside exp2 bug! got share={measured_share:.4f}, expected {expected_share:.4f}')
 
-    # 5) Direct HEAD-vs-updated bit-exact current/trial (adaptiveFlags=0) GPU parity over 48 pan-and-stop frames
+    # 5) Direct pinned-baseline (06a236c) vs updated bit-exact current/trial (adaptiveFlags=0)
+    #    GPU parity over 48 pan-and-stop frames for BOTH feedback=0.97 (current) and 0.92 (trial).
     head_parity = {'status': 'skipped (not a git repo)'}
     try:
         head_fsh = subprocess.check_output(
-            ['git', 'show', 'HEAD:VintageHorizons/assets/dodenslandscapes/shaders/lodtaaresolve.fsh'],
+            ['git', 'show', f'{LEGACY_BASELINE_COMMIT}:VintageHorizons/assets/dodenslandscapes/shaders/lodtaaresolve.fsh'],
             cwd=REPO_ROOT, text=True)
     except Exception:
         head_fsh = None
     if head_fsh:
+        actual_sha16 = hashlib.sha256(head_fsh.encode('ascii')).hexdigest()[:16]
+        assert actual_sha16 == LEGACY_RESOLVE_SHA16, (
+            f'Pinned baseline shader {LEGACY_BASELINE_COMMIT} hash mismatch: {actual_sha16} != {LEGACY_RESOLVE_SHA16}')
         head_prog = gl.program(vsh_src, head_fsh)
         pw, ph = 96, 72
         tp = gl.make_primary_targets(pw, ph)
@@ -2161,61 +2416,66 @@ void main() {
         p_proj = mat4_perspective(60.0, pw / float(ph), 0.1, 8192.0)
         p_inv_proj = mat4_inv(p_proj)
         p_bscale = block_scale(ph, p_proj[5])
-        prev_vp = None
-        yaw = 0.0
-        cur = 0
-        diff_frames = 0
-        max_bit_diff = 0.0
-        for f in range(48):
-            if f < 24:
-                yaw += 0.0025
-            vw = mat4_view_yaw_pitch(yaw, 0.0)
-            ivw = mat4_inv(vw)
-            vp = mat4_mul(p_proj, vw)
-            stillness_v = stillness_value(max(0, f - 23))
-            jx, jy = jitter_pixels(f)
-            common = dict(
-                invProjection=p_inv_proj, invView=ivw, viewProjection=vp,
-                camPos=(0.0, 0.0, 0.0), resolution=(float(pw), float(ph)),
-                blockScale=p_bscale, startPixels=12.2, fullPixels=6.1,
-                projectionA=p_proj[10], projectionB=p_proj[14],
-                refSamples=16, lightScale=1.0, pillarX=-2000.0,
-                saturatedVanilla=0, lineWidth=4.6, ridgeSlope=0.08, leafSeed=42, nearRampBias=0.0,
-            )
-            gl.draw(scene_prog, tp['primary_fb'], (pw, ph), depth_test=False, depth_mask=True,
-                    jitterPx=(0.0, 0.0), passMode=0, **common)
-            gl.blit_depth(tp['primary_fb'], tp['before_fb'], pw, ph)
-            gl.draw(scene_prog, tp['primary_fb'], (pw, ph), depth_test=True, depth_mask=True,
-                    jitterPx=(jx * 0.5, jy * 0.5), passMode=1, **common)
-            nxt = cur ^ 1
-            base_u = dict(
-                invProjection=p_inv_proj, invView=ivw, prevViewProjection=prev_vp if prev_vp else vp,
-                cameraDelta=(0.0, 0.0, 0.0), projectionA=p_proj[10], projectionB=p_proj[14],
-                blockScale=p_bscale, startPixels=12.2, fullPixels=6.1,
-                feedback=DEFAULT_FEEDBACK, stillFeedback=DEFAULT_STILL_FEEDBACK,
-                stillMotion=STILL_MOTION_PX, movingMotion=MOVING_MOTION_PX,
-                fastMotion=FAST_MOTION_PX, fastShare=FAST_SHARE,
-                stillness=float(stillness_v), clipWidth=DEFAULT_CLIP, historyValid=1 if f > 0 else 0,
-            )
-            gl.draw(head_prog, hist_head[nxt][0], (pw, ph),
-                    inputs=dict(sceneColor=tp['color_tex'], sceneDepth=tp['depth_tex'],
-                                beforeDepth=tp['before_depth_tex'], history=hist_head[cur][1][0]),
-                    **base_u)
-            gl.draw(resolve_prog, hist_new[nxt][0], (pw, ph),
-                    inputs=dict(sceneColor=tp['color_tex'], sceneDepth=tp['depth_tex'],
-                                beforeDepth=tp['before_depth_tex'], history=hist_new[cur][1][0]),
-                    **base_u, **LEGACY_M4_UNIFORMS)
-            a = gl.read_rgba(hist_head[nxt][0], pw, ph)
-            b = gl.read_rgba(hist_new[nxt][0], pw, ph)
-            f_max = max(abs(x - y) for x, y in zip(a, b))
-            if f_max > 0.0:
-                diff_frames += 1
-                max_bit_diff = max(max_bit_diff, f_max)
-            prev_vp = vp
-            cur = nxt
-        assert diff_frames == 0 and max_bit_diff == 0.0, (
-            f'Legacy adaptiveFlags=0 diverged from HEAD: {diff_frames}/48 frames differed, max_diff={max_bit_diff}')
-        head_parity = dict(status='pass', frames=48, diff_frames=diff_frames, max_abs_diff=max_bit_diff)
+        mode_results = {}
+        for mode_label, fb_val in (('current_0.97', DEFAULT_FEEDBACK), ('trial_0.92', 0.92)):
+            prev_vp = None
+            yaw = 0.0
+            cur = 0
+            diff_frames = 0
+            max_bit_diff = 0.0
+            for f in range(48):
+                if f < 24:
+                    yaw += 0.0025
+                vw = mat4_view_yaw_pitch(yaw, 0.0)
+                ivw = mat4_inv(vw)
+                vp = mat4_mul(p_proj, vw)
+                stillness_v = stillness_value(max(0, f - 23))
+                jx, jy = jitter_pixels(f)
+                common = dict(
+                    invProjection=p_inv_proj, invView=ivw, viewProjection=vp,
+                    camPos=(0.0, 0.0, 0.0), resolution=(float(pw), float(ph)),
+                    blockScale=p_bscale, startPixels=12.2, fullPixels=6.1,
+                    projectionA=p_proj[10], projectionB=p_proj[14],
+                    refSamples=16, lightScale=1.0, pillarX=-2000.0,
+                    saturatedVanilla=0, lineWidth=4.6, ridgeSlope=0.08, leafSeed=42, nearRampBias=0.0,
+                )
+                gl.draw(scene_prog, tp['primary_fb'], (pw, ph), depth_test=False, depth_mask=True,
+                        jitterPx=(0.0, 0.0), passMode=0, **common)
+                gl.blit_depth(tp['primary_fb'], tp['before_fb'], pw, ph)
+                gl.draw(scene_prog, tp['primary_fb'], (pw, ph), depth_test=True, depth_mask=True,
+                        jitterPx=(jx * 0.5, jy * 0.5), passMode=1, **common)
+                nxt = cur ^ 1
+                base_u = dict(
+                    invProjection=p_inv_proj, invView=ivw, prevViewProjection=prev_vp if prev_vp else vp,
+                    cameraDelta=(0.0, 0.0, 0.0), projectionA=p_proj[10], projectionB=p_proj[14],
+                    blockScale=p_bscale, startPixels=12.2, fullPixels=6.1,
+                    feedback=fb_val, stillFeedback=DEFAULT_STILL_FEEDBACK,
+                    stillMotion=STILL_MOTION_PX, movingMotion=MOVING_MOTION_PX,
+                    fastMotion=FAST_MOTION_PX, fastShare=FAST_SHARE,
+                    stillness=float(stillness_v), clipWidth=DEFAULT_CLIP, historyValid=1 if f > 0 else 0,
+                )
+                gl.draw(head_prog, hist_head[nxt][0], (pw, ph),
+                        inputs=dict(sceneColor=tp['color_tex'], sceneDepth=tp['depth_tex'],
+                                    beforeDepth=tp['before_depth_tex'], history=hist_head[cur][1][0]),
+                        **base_u)
+                gl.draw(resolve_prog, hist_new[nxt][0], (pw, ph),
+                        inputs=dict(sceneColor=tp['color_tex'], sceneDepth=tp['depth_tex'],
+                                    beforeDepth=tp['before_depth_tex'], history=hist_new[cur][1][0]),
+                        **base_u, **LEGACY_M4_UNIFORMS)
+                a = gl.read_rgba(hist_head[nxt][0], pw, ph)
+                b = gl.read_rgba(hist_new[nxt][0], pw, ph)
+                f_max = max(abs(x - y) for x, y in zip(a, b))
+                if f_max > 0.0:
+                    diff_frames += 1
+                    max_bit_diff = max(max_bit_diff, f_max)
+                prev_vp = vp
+                cur = nxt
+            assert diff_frames == 0 and max_bit_diff == 0.0, (
+                f'Legacy adaptiveFlags=0 ({mode_label}) diverged from {LEGACY_BASELINE_COMMIT}: '
+                f'{diff_frames}/48 frames differed, max_diff={max_bit_diff}')
+            mode_results[mode_label] = dict(frames=48, diff_frames=diff_frames, max_abs_diff=max_bit_diff)
+        head_parity = dict(status='pass', baseline_commit=LEGACY_BASELINE_COMMIT,
+                           baseline_sha16=actual_sha16, modes=mode_results)
 
     return dict(
         status='pass',
@@ -2224,6 +2484,929 @@ void main() {
         gpu_fast_turn_100ms=gpu_fast_turn,
         partial_ramp_240fps_share=dict(measured=round(measured_share, 4), expected=round(expected_share, 4)),
         head_legacy_bit_parity=head_parity,
+    )
+
+
+# ---- Suite 8: Real 3D Triangle Snow-Staircase Moving Moire Fixture ----------------------------
+
+class AdaptiveSchedule:
+    """Exact Python mirror of C# LodTaaAdaptiveState (LodScreenScale.cs), with optional
+    anisotropic moving nudge (move_nudge_x, move_nudge_y) for offline Moire experiments."""
+
+    def __init__(self, mode='adaptive-round', move_sharpen=0.50, still_sharpen=0.25,
+                 move_nudge_x=0.50, move_nudge_y=0.50, still_nudge=1.00,
+                 move_blend=0.92, still_blend=0.99, clip=2.25,
+                 adaptive_flags=None, ref_fps=60.0):
+        self.mode = mode
+        self.uses_adaptive = mode not in ('current', 'trial')
+        if mode == 'current':
+            self.move_sharpen = DEFAULT_SHARPEN
+            self.still_sharpen = DEFAULT_SHARPEN
+            self.move_nudge_x = DEFAULT_NUDGE
+            self.move_nudge_y = DEFAULT_NUDGE
+            self.still_nudge = DEFAULT_NUDGE
+            self.move_blend = DEFAULT_FEEDBACK
+            self.still_blend = DEFAULT_STILL_FEEDBACK
+            self.clip = DEFAULT_CLIP
+            self.flags = 0
+            self.ref_fps = 60.0
+        elif mode == 'trial':
+            self.move_sharpen = 0.50
+            self.still_sharpen = 0.50
+            self.move_nudge_x = DEFAULT_NUDGE
+            self.move_nudge_y = DEFAULT_NUDGE
+            self.still_nudge = DEFAULT_NUDGE
+            self.move_blend = 0.92
+            self.still_blend = DEFAULT_STILL_FEEDBACK
+            self.clip = DEFAULT_CLIP
+            self.flags = 0
+            self.ref_fps = 60.0
+        else:
+            self.move_sharpen = move_sharpen
+            self.still_sharpen = still_sharpen
+            self.move_nudge_x = move_nudge_x
+            self.move_nudge_y = move_nudge_y
+            self.still_nudge = still_nudge
+            self.move_blend = move_blend
+            self.still_blend = still_blend
+            self.clip = clip
+            if adaptive_flags is not None:
+                self.flags = adaptive_flags
+            elif mode == 'adaptive':
+                self.flags = 0
+            elif mode == 'adaptive-round':
+                self.flags = 2
+            elif mode == 'adaptive-m4':
+                self.flags = 3
+            elif mode == 'adaptive-m4-120':
+                self.flags = 3
+            elif mode == 'adaptive-rigid':
+                self.flags = 6
+            elif mode == 'adaptive-rigid-120':
+                self.flags = 7
+            else:
+                self.flags = 2
+            self.ref_fps = 120.0 if mode in ('adaptive-m4-120', 'adaptive-rigid-120') else ref_fps
+        self.reset()
+
+    def reset(self):
+        self.still_frames = 0
+        self.still_elapsed = 0.0
+        self.valid_still_samples = 0
+        self.cur_sharpen = self.move_sharpen
+        self.sh_start = self.move_sharpen
+        self.sh_target = self.move_sharpen
+        self.sh_elapsed = 0.0
+        self.sh_dur = 0.0
+        self.cur_nx = self.move_nudge_x
+        self.nx_start = self.move_nudge_x
+        self.nx_target = self.move_nudge_x
+        self.nx_elapsed = 0.0
+        self.nx_dur = 0.0
+        self.cur_ny = self.move_nudge_y
+        self.ny_start = self.move_nudge_y
+        self.ny_target = self.move_nudge_y
+        self.ny_elapsed = 0.0
+        self.ny_dur = 0.0
+
+    def snapshot(self):
+        stillness = clamp(self.still_elapsed / (STILL_EASE_FRAMES / 60.0), 0.0, 1.0) if self.uses_adaptive else stillness_value(self.still_frames)
+        return dict(
+            sharpen=self.cur_sharpen,
+            nudge_x=self.cur_nx,
+            nudge_y=self.cur_ny,
+            blend=self.move_blend,
+            still_blend=self.still_blend,
+            clip=self.clip,
+            stillness=stillness,
+            flags=self.flags,
+            ref_fps=self.ref_fps,
+        )
+
+    def step(self, history_usable: bool, camera_still: bool, dt_sec: float):
+        if not self.uses_adaptive:
+            self.still_frames = min(STILL_EASE_FRAMES, self.still_frames + 1) if (history_usable and camera_still) else 0
+            return
+        if not history_usable:
+            self.reset()
+            return
+        dt = min(max(dt_sec, 1e-6), 0.250)
+        if camera_still:
+            self.still_elapsed += dt
+            self.valid_still_samples += 1
+        else:
+            self.still_elapsed = 0.0
+            self.valid_still_samples = 0
+        confirmed = (self.still_elapsed >= 0.050) and (self.valid_still_samples >= 2)
+        want_sh = self.still_sharpen if confirmed else self.move_sharpen
+        if abs(want_sh - self.sh_target) > 1e-6:
+            self.sh_start = self.cur_sharpen
+            self.sh_target = want_sh
+            self.sh_elapsed = 0.0
+            self.sh_dur = 0.200 if confirmed else 0.050
+        else:
+            self.sh_elapsed += dt
+        if self.sh_dur > 0.0:
+            self.cur_sharpen = self.sh_start + (self.sh_target - self.sh_start) * clamp(self.sh_elapsed / self.sh_dur, 0.0, 1.0)
+        else:
+            self.cur_sharpen = self.sh_target
+
+        for axis, move_val in (('x', self.move_nudge_x), ('y', self.move_nudge_y)):
+            want_n = self.still_nudge if confirmed else move_val
+            cur_attr = f'cur_n{axis}'
+            st_attr = f'n{axis}_start'
+            tg_attr = f'n{axis}_target'
+            el_attr = f'n{axis}_elapsed'
+            du_attr = f'n{axis}_dur'
+            if abs(want_n - getattr(self, tg_attr)) > 1e-6:
+                setattr(self, st_attr, getattr(self, cur_attr))
+                setattr(self, tg_attr, want_n)
+                setattr(self, el_attr, 0.0)
+                setattr(self, du_attr, 0.200 if confirmed else 0.0)
+            else:
+                setattr(self, el_attr, getattr(self, el_attr) + dt)
+            dur = getattr(self, du_attr)
+            if dur > 0.0:
+                t_r = clamp(getattr(self, el_attr) / dur, 0.0, 1.0)
+                setattr(self, cur_attr, getattr(self, st_attr) + (getattr(self, tg_attr) - getattr(self, st_attr)) * t_r)
+            else:
+                setattr(self, cur_attr, getattr(self, tg_attr))
+
+
+def _append_quad(verts, p0, p1, p2, p3, color, region):
+    """Append CCW quad (p0, p1, p2, p3) as two triangles (7 floats per vertex)."""
+    r, g, b = color
+    for p in (p0, p1, p2, p0, p2, p3):
+        verts.extend((p[0], p[1], p[2], r, g, b, region))
+
+
+def build_staircase_scene(w=256, h=192, run=1.0, rise=1.0, elev_deg=10.0,
+                          target_period_px=1.10, top_color=(0.86, 0.87, 0.89),
+                          wall_color=(0.13, 0.135, 0.145), terrain_yaw_deg=0.0,
+                          irregular=False, include_pillar=False):
+    """Build real 3D triangle meshes for a distant stepped mountain staircase (region 1),
+    diagonal skyline crest against sky (region 2), resolved 8-block cliff guard on left (region 3),
+    and optional foreground vanilla occluder pillar (separate mesh).
+    Camera looks level toward the horizon (pitch0 = 0) across a snowy mountain slope whose
+    center lies at elev_deg below eye level and whose ridge crest rises above the horizon."""
+    proj = mat4_perspective(60.0, w / float(h), 0.1, 8192.0)
+    bscale = block_scale(h, proj[5])
+    elev = math.radians(elev_deg)
+    sin_e, cos_e = math.sin(elev), math.cos(elev)
+    step_up = run * sin_e + rise * cos_e
+    dist_r = step_up * bscale / target_period_px
+    cam_pos0 = (0.0, dist_r * sin_e, 0.0)
+    z_center = -dist_r * cos_e
+    pitch0 = 0.0
+
+    # Horizontal span at distance dist_r: visible half-width ~ dist_r * tan(30deg) * aspect
+    half_w = dist_r * math.tan(math.radians(30.0)) * (w / float(h))
+    # Staircase covers right ~74% of screen; resolved cliff guard covers left ~22%
+    stair_x0 = -0.44 * half_w
+    stair_x1 = 1.35 * half_w
+    cliff_x0 = -1.25 * half_w
+    cliff_x1 = -0.56 * half_w
+
+    yaw_t = math.radians(terrain_yaw_deg)
+    cy, sy = math.cos(yaw_t), math.sin(yaw_t)
+
+    def rot_stair(x, y, z):
+        dz = z - z_center
+        return (x * cy - dz * sy, y, z_center + x * sy + dz * cy)
+
+    verts = []
+    n_strips = 12
+    dx_strip = (stair_x1 - stair_x0) / n_strips
+    # Center k=0 is at y=0 (elev_deg below camera y=cam_pos0[1]).
+    # Horizon (y = cam_pos0[1]) is at k_hor = cam_pos0[1] / rise; place diagonal ridge ~32 steps above horizon.
+    k_hor = int(round(cam_pos0[1] / max(rise, 1e-4)))
+    k_min = -72
+    k_base_max = k_hor + 36
+    center_step_verts = None
+    tracked_points = []
+
+    for s in range(n_strips):
+        sx0 = stair_x0 + s * dx_strip
+        sx1 = sx0 + dx_strip
+        # Diagonal ridgeline crest rising gently left-to-right above the horizon against sky
+        k_top = k_base_max + int(round((s - n_strips * 0.5) * 1.8))
+        cur_y = k_min * rise
+        cur_z = z_center - k_min * run
+        for k in range(k_min, k_top):
+            if irregular:
+                h_j = ((k * 37 + s * 17) % 5 - 2) * 0.08 * rise
+                step_r = max(0.55 * rise, rise + h_j)
+            else:
+                step_r = rise
+            next_y = cur_y + step_r
+            next_z = cur_z - run
+            reg = 2.0 if k >= k_top - 4 else 1.0
+            tc_col = top_color
+            wc_col = wall_color
+            if irregular and ((k + s) % 7 == 0):
+                wc_col = (wall_color[0] * 1.15, wall_color[1] * 1.15, wall_color[2] * 1.15)
+            # 1) Vertical riser at z = cur_z, y in [cur_y, next_y], normal +Z
+            p0 = rot_stair(sx0, cur_y, cur_z)
+            p1 = rot_stair(sx1, cur_y, cur_z)
+            p2 = rot_stair(sx1, next_y, cur_z)
+            p3 = rot_stair(sx0, next_y, cur_z)
+            _append_quad(verts, p0, p1, p2, p3, wc_col, reg)
+            # 2) Horizontal tread at y = next_y, z in [cur_z, next_z], normal +Y
+            q0 = rot_stair(sx0, next_y, cur_z)
+            q1 = rot_stair(sx1, next_y, cur_z)
+            q2 = rot_stair(sx1, next_y, next_z)
+            q3 = rot_stair(sx0, next_y, next_z)
+            _append_quad(verts, q0, q1, q2, q3, tc_col, reg)
+
+            if s == n_strips // 2 and k == 0:
+                center_step_verts = dict(
+                    riser_bot=rot_stair(0.5 * (sx0 + sx1), cur_y, cur_z),
+                    riser_top=rot_stair(0.5 * (sx0 + sx1), next_y, cur_z),
+                    tread_back=rot_stair(0.5 * (sx0 + sx1), next_y, next_z),
+                )
+            # Track 3D points strictly below horizon (visible treads) inside staircase ROI
+            if (2 <= s <= n_strips - 3) and (-32 <= k <= k_hor - 6) and (k % 4 == 0):
+                tracked_points.append(rot_stair(0.5 * (sx0 + sx1), 0.5 * (cur_y + next_y), cur_z))
+
+            cur_y = next_y
+            cur_z = next_z
+
+    # Resolved 8-block cliff guard on left (region 3): thick rock cliff bands + bold snow cap
+    cliff_z = z_center + 4.0
+    for band in range(-3, 6):
+        by0 = band * 16.0 - 8.0
+        by1 = by0 + 12.0
+        by2 = by0 + 16.0
+        _append_quad(verts,
+                     (cliff_x0, by0, cliff_z), (cliff_x1, by0, cliff_z),
+                     (cliff_x1, by1, cliff_z), (cliff_x0, by1, cliff_z),
+                     (0.14, 0.145, 0.16), 3.0)
+        _append_quad(verts,
+                     (cliff_x0, by1, cliff_z), (cliff_x1, by1, cliff_z),
+                     (cliff_x1, by2, cliff_z), (cliff_x0, by2, cliff_z),
+                     (0.86, 0.88, 0.91), 3.0)
+
+    # Optional foreground vanilla occluder pillar (drawn in pass 0 BEFORE beforeDepth snapshot)
+    pillar_verts = []
+    if include_pillar:
+        pz = -42.0
+        px0, px1 = -3.0, 5.0
+        py0, py1 = cam_pos0[1] - 40.0, cam_pos0[1] + 25.0
+        _append_quad(pillar_verts,
+                     (px0, py0, pz), (px1, py0, pz),
+                     (px1, py1, pz), (px0, py1, pz),
+                     (0.42, 0.24, 0.18), 4.0)
+
+    # Compute exact projected vertex period at initial pose
+    view0 = mat4_view_yaw_pitch(0.0, pitch0)
+    vp0 = mat4_mul(proj, view0)
+
+    def project_pt(pt, vp, cam):
+        rel = (pt[0] - cam[0], pt[1] - cam[1], pt[2] - cam[2], 1.0)
+        c = mat4_vec4(vp, rel)
+        if c[3] <= 1e-6:
+            return None
+        return ((c[0] / c[3] * 0.5 + 0.5) * w, (c[1] / c[3] * 0.5 + 0.5) * h, c[3])
+
+    rb = project_pt(center_step_verts['riser_bot'], vp0, cam_pos0)
+    rt = project_pt(center_step_verts['riser_top'], vp0, cam_pos0)
+    tb = project_pt(center_step_verts['tread_back'], vp0, cam_pos0)
+    measured_riser_px = rt[1] - rb[1]
+    measured_tread_px = tb[1] - rt[1]
+    measured_period_px = tb[1] - rb[1]
+
+    # Measure actual projected ridge crest Y at center to place skyline_roi accurately
+    crest_pt = rot_stair(0.5 * (stair_x0 + stair_x1), k_base_max * rise, z_center - k_base_max * run)
+    crest_proj = project_pt(crest_pt, vp0, cam_pos0)
+    crest_y = int(round(crest_proj[1])) if crest_proj else int(h * 0.72)
+
+    # Horizon is at h/2 (pitch0 = 0); staircase ROI sits strictly below horizon where treads are visible
+    y_horizon = h * 0.5
+    roi_y1 = int(y_horizon) - 10
+    roi_y0 = max(14, roi_y1 - 72)
+    stair_roi = (int(w * 0.34), roi_y0, int(w * 0.90), roi_y1)
+    skyline_roi = (int(w * 0.34), max(int(y_horizon) + 4, crest_y - 18),
+                   int(w * 0.90), min(h - 6, crest_y + 18))
+    cliff_roi = (12, 24, int(w * 0.20), h - 24)
+
+    return dict(
+        w=w, h=h, proj=proj, inv_proj=mat4_inv(proj), bscale=bscale,
+        cam_pos0=cam_pos0, pitch0=pitch0, elev_deg=elev_deg, dist_r=dist_r,
+        verts=verts, pillar_verts=pillar_verts, tracked_points=tracked_points,
+        stair_roi=stair_roi, skyline_roi=skyline_roi, cliff_roi=cliff_roi,
+        measured=dict(
+            period_px=round(measured_period_px, 4),
+            tread_px=round(measured_tread_px, 4),
+            riser_px=round(measured_riser_px, 4),
+            top_coverage_frac=round(measured_tread_px / max(measured_period_px, 1e-6), 4),
+            block_pixels=round(bscale / rt[2], 4),
+            horizon_y=round(y_horizon, 2),
+        ),
+    )
+
+
+def build_moire_trajectory(scene, kind='pitch', speed_px_per_frame=0.25, n_frames=64,
+                           fps=60.0, stop_at=None):
+    """Generate exact camera trajectory for pure pitch, pure yaw, sideways walk, or pitch+stop."""
+    cam0 = scene['cam_pos0']
+    pitch0 = scene['pitch0']
+    bscale = scene['bscale']
+    # Angular rate (rad/frame) that moves screen center by exactly speed_px_per_frame pixels:
+    rad_per_px = 1.0 / bscale
+    dt = 1.0 / fps
+    frames = []
+    yaw = 0.0
+    pitch = pitch0
+    cx, cy, cz = cam0
+    for f in range(n_frames):
+        moving = (stop_at is None) or (f < stop_at)
+        if f > 0 and moving:
+            if kind == 'pitch':
+                pitch += speed_px_per_frame * rad_per_px
+            elif kind == 'yaw':
+                yaw += speed_px_per_frame * rad_per_px
+            elif kind == 'walk':
+                # Sideways translation producing ~speed_px_per_frame at staircase depth AND large parallax on pillar!
+                cx += speed_px_per_frame * scene['dist_r'] / bscale
+        frames.append(dict(
+            frame=f, cam=(cx, cy, cz), yaw=yaw, pitch=pitch,
+            dt=dt, still=(not moving),
+        ))
+    return frames
+
+
+def _box_blur_2d(grid, w, h, radius):
+    """Fast O(W*H) separable 2D box blur via sliding sums (pure Python, exact edge clamping)."""
+    if radius <= 0:
+        return grid
+    span = 2 * radius + 1
+    inv = 1.0 / span
+    tmp = [0.0] * (w * h)
+    for y in range(h):
+        row = y * w
+        acc = sum(grid[row + max(0, min(w - 1, x))] for x in range(-radius, radius + 1))
+        tmp[row] = acc * inv
+        for x in range(1, w):
+            acc += grid[row + min(w - 1, x + radius)] - grid[row + max(0, x - radius - 1)]
+            tmp[row + x] = acc * inv
+    out = [0.0] * (w * h)
+    for x in range(w):
+        acc = sum(tmp[max(0, min(h - 1, y)) * w + x] for y in range(-radius, radius + 1))
+        out[x] = acc * inv
+        for y in range(1, h):
+            acc += tmp[min(h - 1, y + radius) * w + x] - tmp[max(0, y - radius - 1) * w + x]
+            out[y * w + x] = acc * inv
+    return out
+
+
+def compute_moire_frame_metrics(w, h, out_rgba, ref_rgba, stair_roi, skyline_roi, cliff_roi):
+    """Compute Moire-specific metrics on a single frame:
+    - band_rms_255: 2-16 px band-pass spatial Moire residual RMS
+    - spectral_peak_255: dominant Hann-windowed vertical DFT residual peak (wavelengths 3-32 px)
+    - grain_rms_255: high-frequency pixel grain (residual minus low-pass)
+    - signed_bias_255: mean signed luminance error (catches snow erasure or wall whitening)
+    - total_rmse_255: raw interior ROI RMSE
+    - cliff_grad_pct: resolved cliff vertical gradient contrast (% of reference)
+    - skyline_rmse_255: diagonal ridge-against-sky RMSE
+    """
+    x0, y0, x1, y1 = stair_roi
+    rw, rh = x1 - x0, y1 - y0
+    err = [0.0] * (rw * rh)
+    sq_tot = 0.0
+    sum_signed = 0.0
+    for j in range(rh):
+        yy = (y0 + j) * w
+        row = j * rw
+        for i in range(rw):
+            idx = (yy + x0 + i) * 4
+            e = luma(out_rgba[idx], out_rgba[idx + 1], out_rgba[idx + 2]) - luma(
+                ref_rgba[idx], ref_rgba[idx + 1], ref_rgba[idx + 2])
+            err[row + i] = e
+            sq_tot += e * e
+            sum_signed += e
+    n = rw * rh
+    # Band-pass: blur(r=1, 2 passes -> sigma ~ 1.15px) minus blur(r=5, 2 passes -> sigma ~ 4.5px)
+    lp_small = _box_blur_2d(_box_blur_2d(err, rw, rh, 1), rw, rh, 1)
+    lp_large = _box_blur_2d(_box_blur_2d(err, rw, rh, 5), rw, rh, 5)
+    # Exclude 4-px blur boundary when scoring band-pass & grain
+    bp_sq = 0.0
+    gr_sq = 0.0
+    bn = 0
+    for j in range(4, rh - 4):
+        row = j * rw
+        for i in range(4, rw - 4):
+            k = row + i
+            bp = lp_small[k] - lp_large[k]
+            gr = err[k] - lp_small[k]
+            bp_sq += bp * bp
+            gr_sq += gr * gr
+            bn += 1
+    band_rms = 255.0 * math.sqrt(bp_sq / max(bn, 1))
+    grain_rms = 255.0 * math.sqrt(gr_sq / max(bn, 1))
+    total_rmse = 255.0 * math.sqrt(sq_tot / max(n, 1))
+    signed_bias = 255.0 * (sum_signed / max(n, 1))
+
+    # Hann-windowed vertical 1D DFT peak over wavelengths 3..32 px (averaged power over every 4th column)
+    hann = [0.5 * (1.0 - math.cos(2.0 * math.pi * j / max(rh - 1, 1))) for j in range(rh)]
+    hann_norm = sum(v * v for v in hann) * rh
+    k_lo = max(2, int(math.floor(rh / 32.0)))
+    k_hi = min(rh // 3, int(math.ceil(rh / 3.0)))
+    cols = list(range(4, rw - 4, 4))
+    best_pow = 0.0
+    for freq_k in range(k_lo, k_hi + 1):
+        w_ang = 2.0 * math.pi * freq_k / rh
+        cs = [math.cos(w_ang * j) * hann[j] for j in range(rh)]
+        sn = [math.sin(w_ang * j) * hann[j] for j in range(rh)]
+        p_sum = 0.0
+        for ci in cols:
+            re = im = 0.0
+            for j in range(rh):
+                v = err[j * rw + ci]
+                re += v * cs[j]
+                im += v * sn[j]
+            p_sum += (re * re + im * im)
+        mean_pow = (p_sum / max(len(cols), 1)) * 2.0 / max(hann_norm, 1e-9)
+        if mean_pow > best_pow:
+            best_pow = mean_pow
+    spectral_peak = 255.0 * math.sqrt(best_pow)
+
+    # Resolved cliff contrast guard
+    cx0, cy0, cx1, cy1 = cliff_roi
+    g_out = g_ref = 0.0
+    for y in range(cy0 + 1, cy1 - 1):
+        for x in range(cx0, cx1):
+            i0 = (y * w + x) * 4
+            i1 = ((y + 1) * w + x) * 4
+            g_out += abs(luma(out_rgba[i1], out_rgba[i1 + 1], out_rgba[i1 + 2])
+                         - luma(out_rgba[i0], out_rgba[i0 + 1], out_rgba[i0 + 2]))
+            g_ref += abs(luma(ref_rgba[i1], ref_rgba[i1 + 1], ref_rgba[i1 + 2])
+                         - luma(ref_rgba[i0], ref_rgba[i0 + 1], ref_rgba[i0 + 2]))
+    cliff_grad_pct = 100.0 * g_out / max(g_ref, 1e-9)
+
+    # Diagonal skyline guard
+    sx0, sy0, sx1, sy1 = skyline_roi
+    sky_sq = 0.0
+    sky_n = 0
+    for y in range(sy0, sy1):
+        for x in range(sx0, sx1):
+            idx = (y * w + x) * 4
+            d = luma(out_rgba[idx], out_rgba[idx + 1], out_rgba[idx + 2]) - luma(
+                ref_rgba[idx], ref_rgba[idx + 1], ref_rgba[idx + 2])
+            sky_sq += d * d
+            sky_n += 1
+    skyline_rmse = 255.0 * math.sqrt(sky_sq / max(sky_n, 1))
+
+    return dict(
+        band_rms=band_rms,
+        spectral_peak=spectral_peak,
+        grain_rms=grain_rms,
+        signed_bias=signed_bias,
+        total_rmse=total_rmse,
+        cliff_grad_pct=cliff_grad_pct,
+        skyline_rmse=skyline_rmse,
+    ), [lp_small[k] - lp_large[k] for k in range(rw * rh)], err
+
+
+def _sample_grid_bilinear(grid, rw, rh, fx, fy):
+    x = fx - 0.5
+    y = fy - 0.5
+    x0 = int(math.floor(x))
+    y0 = int(math.floor(y))
+    tx = x - x0
+    ty = y - y0
+    if x0 < 0 or y0 < 0 or x0 + 1 >= rw or y0 + 1 >= rh:
+        return None
+    a = grid[y0 * rw + x0] * (1.0 - tx) + grid[y0 * rw + x0 + 1] * tx
+    b = grid[(y0 + 1) * rw + x0] * (1.0 - tx) + grid[(y0 + 1) * rw + x0 + 1] * tx
+    return a * (1.0 - ty) + b * ty
+
+
+def render_3d_references(gl: TaaGL, mesh_prog, sky_prog, add_prog, scene, vao, vcount,
+                         pillar_vao, pillar_vcount, frames, score_indices, ref_samples=16):
+    """Render exact N x N R2 GPU-rasterized supersampled references for the scored frames."""
+    w, h = scene['w'], scene['h']
+    sample_t = gl.make_primary_targets(w, h, color_fmt=GL_RGBA32F)
+    accum_fb, accum_texs = gl.make_fbo_color(w, h, 1, internal_format=GL_RGBA32F, filt=GL_NEAREST)
+    total_s = ref_samples * ref_samples
+    inv_n = 1.0 / float(total_s)
+    # Precompute 2D Fibonacci-lattice subpixel offsets in [-0.5, +0.5):
+    # exact 1/N^2 stratified Y coverage for thin horizontal treads + golden-ratio X for diagonals.
+    offsets = [((((s + 0.5) * 0.6180339887498949) % 1.0) - 0.5,
+                ((s + 0.5) / float(total_s)) - 0.5) for s in range(total_s)]
+    refs = {}
+    for f_idx in sorted(set(score_indices)):
+        fs = frames[f_idx]
+        view = mat4_view_yaw_pitch(fs['yaw'], fs['pitch'])
+        inv_view = mat4_inv(view)
+        vp = mat4_mul(scene['proj'], view)
+        gl.clear_fb(accum_fb, w, h, color=(0.0, 0.0, 0.0, 0.0), clear_color=True, clear_depth=False)
+        for ox, oy in offsets:
+            gl.clear_fb(sample_t['primary_fb'], w, h, clear_color=False, clear_depth=True, depth=1.0)
+            gl.draw(sky_prog, sample_t['primary_fb'], (w, h), depth_test=False, depth_mask=True,
+                    invProjection=scene['inv_proj'], invView=inv_view,
+                    resolution=(float(w), float(h)), subpixelPx=(ox, oy))
+            ndc_off = (-2.0 * ox / w, -2.0 * oy / h)
+            if pillar_vao is not None and pillar_vcount > 0:
+                gl.draw_mesh(mesh_prog, sample_t['primary_fb'], (w, h), pillar_vao, pillar_vcount,
+                             depth_test=True, depth_mask=True, cull_back=False,
+                             viewProjection=vp, camPos=fs['cam'],
+                             vhTaaBlockScale=0.0, vhTaaStartPixels=2.5, vhTaaFullPixels=1.25,
+                             vhTaaJitterX=0.0, vhTaaJitterY=0.0, refSubpixelNdc=ndc_off,
+                             outAlpha=ALPHA_SENTINEL_VANILLA)
+            gl.draw_mesh(mesh_prog, sample_t['primary_fb'], (w, h), vao, vcount,
+                         depth_test=True, depth_mask=True, cull_back=True,
+                         viewProjection=vp, camPos=fs['cam'],
+                         vhTaaBlockScale=0.0, vhTaaStartPixels=2.5, vhTaaFullPixels=1.25,
+                         vhTaaJitterX=0.0, vhTaaJitterY=0.0, refSubpixelNdc=ndc_off,
+                         outAlpha=ALPHA_SENTINEL_TERRAIN)
+            gl.draw_additive(add_prog, accum_fb, (w, h),
+                             inputs=dict(src=sample_t['color_tex']), weight=inv_n)
+        refs[f_idx] = gl.read_rgba(accum_fb, w, h)
+    return refs
+
+
+def run_moire_trial(gl: TaaGL, resolve_prog, composite_prog, mesh_prog, sky_prog,
+                    scene, vao, vcount, pillar_vao, pillar_vcount, frames, refs,
+                    schedule: AdaptiveSchedule, score_indices, phase=0,
+                    jitter_seq=None, reach=DEFAULT_REACH, extra_resolve_uniforms=None,
+                    measure_raw=False, out_crop_path=None):
+    """Run one production-parity 3D triangle trial and score history & display Moire metrics."""
+    w, h = scene['w'], scene['h']
+    t = gl.make_primary_targets(w, h, color_fmt=GL_RGBA16F, depth_fmt=GL_DEPTH_COMPONENT24)
+    schedule.reset()
+    cur = 0
+    prev_vp = None
+    prev_cam = None
+    prev_view = None
+    frame_seed = 0
+    jitter_frame = phase
+    score_set = set(score_indices)
+    hist_metrics = []
+    disp_metrics = []
+    raw_metrics = []
+    # Exact 3D world-locked point residual tracks for fractional motion-aligned ripple
+    tracked = scene['tracked_points']
+    hist_band_tracks = [[] for _ in tracked]
+    disp_band_tracks = [[] for _ in tracked]
+    hist_raw_tracks = [[] for _ in tracked]
+    disp_raw_tracks = [[] for _ in tracked]
+    # Exposure-age tracking for foreground vanilla occluder reveal guard
+    was_vanilla = [False] * (w * h)
+    reveal_age = [-1] * (w * h)
+    reveal_age_sq = {1: [0.0, 0], 2: [0.0, 0], 4: [0.0, 0], 8: [0.0, 0]}
+
+    x0, y0, x1, y1 = scene['stair_roi']
+    extra_u = extra_resolve_uniforms or {}
+    saved_disp = None
+
+    for f_idx, fs in enumerate(frames):
+        view = mat4_view_yaw_pitch(fs['yaw'], fs['pitch'])
+        inv_view = mat4_inv(view)
+        vp = mat4_mul(scene['proj'], view)
+
+        # Production order (LodTerrainRenderer.Taa.cs:505-521): step adaptive state BEFORE
+        # snapshotting effective dials so cached draws, resolve and composite share the exact same frame state.
+        history_usable = (f_idx > 0)
+        if prev_cam is not None:
+            cam_delta = (fs['cam'][0] - prev_cam[0], fs['cam'][1] - prev_cam[1], fs['cam'][2] - prev_cam[2])
+            cam_still = fs['still'] and camera_unchanged(fs['cam'], prev_cam, view, prev_view)
+        else:
+            cam_delta = (0.0, 0.0, 0.0)
+            cam_still = False
+
+        schedule.step(history_usable, cam_still, fs['dt'])
+        snap = schedule.snapshot()
+        if jitter_seq is not None:
+            jx, jy = jitter_seq[jitter_frame % len(jitter_seq)]
+        else:
+            jx, jy = jitter_pixels(jitter_frame)
+        jit_x_ndc = 2.0 * jx * snap['nudge_x'] / w
+        jit_y_ndc = 2.0 * jy * snap['nudge_y'] / h
+
+        # Pass 0: sky + foreground vanilla pillar (unjittered)
+        gl.clear_fb(t['primary_fb'], w, h, clear_color=False, clear_depth=True, depth=1.0)
+        gl.draw(sky_prog, t['primary_fb'], (w, h), depth_test=False, depth_mask=True,
+                invProjection=scene['inv_proj'], invView=inv_view,
+                resolution=(float(w), float(h)), subpixelPx=(0.0, 0.0))
+        if pillar_vao is not None and pillar_vcount > 0:
+            gl.draw_mesh(mesh_prog, t['primary_fb'], (w, h), pillar_vao, pillar_vcount,
+                         depth_test=True, depth_mask=True, cull_back=False,
+                         viewProjection=vp, camPos=fs['cam'],
+                         vhTaaBlockScale=0.0, vhTaaStartPixels=reach * 0.75, vhTaaFullPixels=reach * 0.5,
+                         vhTaaJitterX=0.0, vhTaaJitterY=0.0, refSubpixelNdc=(0.0, 0.0),
+                         outAlpha=ALPHA_SENTINEL_VANILLA)
+        gl.blit_depth(t['primary_fb'], t['before_fb'], w, h)
+
+        # Pass 1: real 3D cached terrain mesh with exact per-vertex jitter
+        gl.draw_mesh(mesh_prog, t['primary_fb'], (w, h), vao, vcount,
+                     depth_test=True, depth_mask=True, cull_back=True,
+                     viewProjection=vp, camPos=fs['cam'],
+                     vhTaaBlockScale=scene['bscale'],
+                     vhTaaStartPixels=reach * 0.75, vhTaaFullPixels=reach * 0.5,
+                     vhTaaJitterX=jit_x_ndc, vhTaaJitterY=jit_y_ndc, refSubpixelNdc=(0.0, 0.0),
+                     outAlpha=ALPHA_SENTINEL_TERRAIN)
+
+        raw_rgba = gl.read_rgba(t['primary_fb'], w, h) if (measure_raw and f_idx in score_set) else None
+
+        k_val = clamp(fs['dt'] * snap['ref_fps'], 0.05, 15.0) if (snap['flags'] & 1) else 1.0
+        rate_scale = 1.0 / k_val
+
+        nxt = cur ^ 1
+        gl.draw(resolve_prog, t['hist'][nxt][0], (w, h),
+                inputs=dict(sceneColor=t['color_tex'], sceneDepth=t['depth_tex'],
+                            beforeDepth=t['before_depth_tex'], history=t['hist'][cur][1][0]),
+                invProjection=scene['inv_proj'], invView=inv_view,
+                prevViewProjection=prev_vp if prev_vp is not None else vp,
+                cameraDelta=cam_delta, projectionA=scene['proj'][10], projectionB=scene['proj'][14],
+                blockScale=scene['bscale'], startPixels=reach, fullPixels=reach * 0.5,
+                feedback=float(snap['blend']), stillFeedback=float(snap['still_blend']),
+                stillMotion=STILL_MOTION_PX, movingMotion=MOVING_MOTION_PX,
+                fastMotion=FAST_MOTION_PX, fastShare=FAST_SHARE,
+                stillness=float(snap['stillness']), clipWidth=float(snap['clip']),
+                historyValid=1 if history_usable else 0,
+                timeScaleK=float(k_val), motionRateScale=float(rate_scale),
+                adaptiveFlags=int(snap['flags']), frameSeed=int(frame_seed),
+                **extra_u)
+
+        gl.draw(composite_prog, t['comp_fb'], (w, h),
+                inputs=dict(resolved=t['hist'][nxt][1][0]),
+                color_mask=(True, True, True, False),
+                sharpenLobe=MAX_SHARPEN_LOBE * float(snap['sharpen']), showWeight=0)
+
+        # Update vanilla-occluder exposure age when pillar is present
+        if pillar_vao is not None and pillar_vcount > 0:
+            hist_cur = gl.read_rgba(t['hist'][nxt][0], w, h)
+            disp_cur = gl.read_rgba(t['primary_fb'], w, h) if f_idx in score_set else None
+            for y in range(y0, y1):
+                row = y * w
+                for x in range(x0, x1):
+                    idx = row + x
+                    is_van = abs(hist_cur[idx * 4 + 3]) < 0.5
+                    if is_van:
+                        reveal_age[idx] = 0
+                    elif was_vanilla[idx]:
+                        reveal_age[idx] = 1
+                    elif reveal_age[idx] > 0:
+                        reveal_age[idx] += 1
+                    was_vanilla[idx] = is_van
+                    if f_idx in score_set and reveal_age[idx] in reveal_age_sq:
+                        age = reveal_age[idx]
+                        ref_f = refs[f_idx]
+                        d = luma(disp_cur[idx * 4], disp_cur[idx * 4 + 1], disp_cur[idx * 4 + 2]) - luma(
+                            ref_f[idx * 4], ref_f[idx * 4 + 1], ref_f[idx * 4 + 2])
+                        reveal_age_sq[age][0] += d * d
+                        reveal_age_sq[age][1] += 1
+        else:
+            hist_cur = None
+            disp_cur = None
+
+        if f_idx in score_set:
+            if hist_cur is None:
+                hist_cur = gl.read_rgba(t['hist'][nxt][0], w, h)
+            if disp_cur is None:
+                disp_cur = gl.read_rgba(t['primary_fb'], w, h)
+            ref_cur = refs[f_idx]
+            hm, h_bp, h_err = compute_moire_frame_metrics(
+                w, h, hist_cur, ref_cur, scene['stair_roi'], scene['skyline_roi'], scene['cliff_roi'])
+            dm, d_bp, d_err = compute_moire_frame_metrics(
+                w, h, disp_cur, ref_cur, scene['stair_roi'], scene['skyline_roi'], scene['cliff_roi'])
+            hist_metrics.append(hm)
+            disp_metrics.append(dm)
+            if raw_rgba is not None:
+                rm, _, _ = compute_moire_frame_metrics(
+                    w, h, raw_rgba, ref_cur, scene['stair_roi'], scene['skyline_roi'], scene['cliff_roi'])
+                raw_metrics.append(rm)
+            if out_crop_path is not None and f_idx == max(score_indices):
+                saved_disp = disp_cur
+
+            # Sample world-locked 3D staircase points with exact fractional coordinates
+            rw, rh = x1 - x0, y1 - y0
+            for pi, pt in enumerate(tracked):
+                rel = (pt[0] - fs['cam'][0], pt[1] - fs['cam'][1], pt[2] - fs['cam'][2], 1.0)
+                c = mat4_vec4(vp, rel)
+                if c[3] <= 1e-6:
+                    continue
+                fx = (c[0] / c[3] * 0.5 + 0.5) * w - x0
+                fy = (c[1] / c[3] * 0.5 + 0.5) * h - y0
+                if 5.0 <= fx <= rw - 5.0 and 5.0 <= fy <= rh - 5.0:
+                    hb = _sample_grid_bilinear(h_bp, rw, rh, fx, fy)
+                    db = _sample_grid_bilinear(d_bp, rw, rh, fx, fy)
+                    hr = _sample_grid_bilinear(h_err, rw, rh, fx, fy)
+                    dr = _sample_grid_bilinear(d_err, rw, rh, fx, fy)
+                    if hb is not None and db is not None:
+                        hist_band_tracks[pi].append(hb * 255.0)
+                        disp_band_tracks[pi].append(db * 255.0)
+                        hist_raw_tracks[pi].append(hr * 255.0)
+                        disp_raw_tracks[pi].append(dr * 255.0)
+
+        prev_vp = vp
+        prev_cam = fs['cam']
+        prev_view = view
+        cur = nxt
+        frame_seed += 1
+        jitter_frame += 1
+
+    if out_crop_path is not None and saved_disp is not None:
+        save_rgba_png(gl.helper, out_crop_path, w, h, saved_disp)
+
+    def summarize(ms, band_tracks, raw_tracks):
+        out = {k: round(statistics.mean(m[k] for m in ms), 3) for k in ms[0].keys()}
+        b_stds = [statistics.pstdev(tr) for tr in band_tracks if len(tr) >= 4]
+        r_stds = [statistics.pstdev(tr) for tr in raw_tracks if len(tr) >= 4]
+        out['band_ripple'] = round(math.sqrt(statistics.mean(s * s for s in b_stds)) if b_stds else 0.0, 3)
+        out['aligned_ripple'] = round(math.sqrt(statistics.mean(s * s for s in r_stds)) if r_stds else 0.0, 3)
+        return out
+
+    result = dict(
+        history=summarize(hist_metrics, hist_band_tracks, hist_raw_tracks),
+        display=summarize(disp_metrics, disp_band_tracks, disp_raw_tracks),
+    )
+    if raw_metrics:
+        result['raw'] = {k: round(statistics.mean(m[k] for m in raw_metrics), 3) for k in raw_metrics[0].keys()}
+    if pillar_vao is not None and pillar_vcount > 0:
+        for age, (_, cnt) in reveal_age_sq.items():
+            assert cnt > 0, f'Reveal exposure bucket age_{age} had zero samples'
+        result['reveal_age_rmse'] = {
+            f'age_{age}': round(255.0 * math.sqrt(sq / cnt), 3)
+            for age, (sq, cnt) in reveal_age_sq.items()
+        }
+    return result
+
+
+def run_moire_suite(gl: TaaGL, resolve_prog, composite_prog, vsh_src, out_dir=None):
+    """Real 3D triangle snow-staircase Moire suite + fidelity gates (Round 4 design)."""
+    mesh_prog = gl.program(MESH_3D_VSH, MESH_3D_FSH)
+    sky_prog = gl.program(vsh_src, SKY_GRADIENT_FSH)
+    add_prog = gl.program(vsh_src, ADD_SCALED_FSH)
+
+    # 1) Build primary snow staircase (1.10 px period), held-out snow staircase (1.50 px, 15deg yaw, irregular),
+    #    grass/dirt control (identical 1.10 px geometry), and foreground vanilla pillar reveal guard.
+    sc_snow = build_staircase_scene(run=1.0, rise=1.0, elev_deg=10.0, target_period_px=1.10,
+                                    top_color=(0.86, 0.87, 0.89), wall_color=(0.13, 0.135, 0.145))
+    sc_held = build_staircase_scene(run=2.0, rise=1.0, elev_deg=8.0, target_period_px=1.50,
+                                    top_color=(0.86, 0.87, 0.89), wall_color=(0.13, 0.135, 0.145),
+                                    terrain_yaw_deg=15.0, irregular=True)
+    sc_grass = build_staircase_scene(run=1.0, rise=1.0, elev_deg=10.0, target_period_px=1.10,
+                                     top_color=(0.45, 0.50, 0.34), wall_color=(0.20, 0.18, 0.16))
+    sc_reveal = build_staircase_scene(run=1.0, rise=1.0, elev_deg=10.0, target_period_px=1.10,
+                                      top_color=(0.86, 0.87, 0.89), wall_color=(0.13, 0.135, 0.145),
+                                      include_pillar=True)
+
+    snow_vao, _, snow_vc = gl.make_mesh_vbo(sc_snow['verts'])
+    held_vao, _, held_vc = gl.make_mesh_vbo(sc_held['verts'])
+    grass_vao, _, grass_vc = gl.make_mesh_vbo(sc_grass['verts'])
+    rev_vao, _, rev_vc = gl.make_mesh_vbo(sc_reveal['verts'])
+    pil_vao, _, pil_vc = gl.make_mesh_vbo(sc_reveal['pillar_verts'])
+
+    # Trajectories (decoupled starting jitter phases 0 and 3; matched-duration 425 FPS check)
+    traj_pitch = build_moire_trajectory(sc_snow, kind='pitch', speed_px_per_frame=0.25, n_frames=56)
+    traj_held = build_moire_trajectory(sc_held, kind='pitch', speed_px_per_frame=0.25, n_frames=56)
+    traj_yaw = build_moire_trajectory(sc_snow, kind='yaw', speed_px_per_frame=0.25, n_frames=56)
+    traj_stop = build_moire_trajectory(sc_snow, kind='pitch', speed_px_per_frame=0.25, n_frames=136, stop_at=32)
+    traj_walk = build_moire_trajectory(sc_reveal, kind='walk', speed_px_per_frame=0.40, n_frames=48)
+    # Matched angular velocity at 425 FPS (0.25 px/60th = 15 px/s -> 15/425 px/frame over 0.93s)
+    traj_425 = build_moire_trajectory(sc_snow, kind='pitch', speed_px_per_frame=15.0 / 425.0, n_frames=396, fps=425.0)
+
+    score_move = list(range(40, 56))
+    score_stop = list(range(120, 136))
+    score_walk = list(range(24, 48))
+    # Matched elapsed time window (~0.67s..0.93s, sampled every 7 frames = 16 evenly spaced poses)
+    score_425 = list(range(284, 396, 7))
+
+    # Validate 16x16 vs 32x32 R2 reference convergence on snow staircase pose
+    ref16_chk = render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_snow, snow_vao, snow_vc,
+                                     None, 0, traj_pitch, [48], ref_samples=16)[48]
+    ref32_chk = render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_snow, snow_vao, snow_vc,
+                                     None, 0, traj_pitch, [48], ref_samples=32)[48]
+    x0, y0, x1, y1 = sc_snow['stair_roi']
+    sq_conv = 0.0
+    n_conv = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            i = (y * sc_snow['w'] + x) * 4
+            d = luma(ref16_chk[i], ref16_chk[i + 1], ref16_chk[i + 2]) - luma(
+                ref32_chk[i], ref32_chk[i + 1], ref32_chk[i + 2])
+            sq_conv += d * d
+            n_conv += 1
+    ref_conv_rmse = 255.0 * math.sqrt(sq_conv / max(n_conv, 1))
+    assert ref_conv_rmse <= REF_CONVERGENCE_TOLERANCE, (
+        f'3D staircase 16x16 vs 32x32 reference did not converge: {ref_conv_rmse:.3f}/255')
+
+    refs_pitch = render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_snow, snow_vao, snow_vc,
+                                      None, 0, traj_pitch, score_move, ref_samples=16)
+    refs_held = render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_held, held_vao, held_vc,
+                                     None, 0, traj_held, score_move, ref_samples=16)
+    refs_yaw = render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_snow, snow_vao, snow_vc,
+                                    None, 0, traj_yaw, score_move, ref_samples=16)
+    refs_grass = render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_grass, grass_vao, grass_vc,
+                                      None, 0, traj_pitch, score_move, ref_samples=16)
+    refs_stop = render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_snow, snow_vao, snow_vc,
+                                     None, 0, traj_stop, score_stop, ref_samples=16)
+    refs_walk = render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_reveal, rev_vao, rev_vc,
+                                     pil_vao, pil_vc, traj_walk, score_walk, ref_samples=16)
+    refs_425 = render_3d_references(gl, mesh_prog, sky_prog, add_prog, sc_snow, snow_vao, snow_vc,
+                                    None, 0, traj_425, score_425, ref_samples=16)
+
+    def eval_mode(mode_name):
+        p0 = run_moire_trial(gl, resolve_prog, composite_prog, mesh_prog, sky_prog,
+                             sc_snow, snow_vao, snow_vc, None, 0, traj_pitch, refs_pitch,
+                             AdaptiveSchedule(mode_name), score_move, phase=0,
+                             measure_raw=(mode_name == 'adaptive-round'),
+                             out_crop_path=(out_dir / f'moire_{mode_name}_pitch.png') if out_dir else None)
+        p3 = run_moire_trial(gl, resolve_prog, composite_prog, mesh_prog, sky_prog,
+                             sc_snow, snow_vao, snow_vc, None, 0, traj_pitch, refs_pitch,
+                             AdaptiveSchedule(mode_name), score_move, phase=3)
+        pitch_avg = {
+            part: {k: round(0.5 * (p0[part][k] + p3[part][k]), 3) for k in p0[part]}
+            for part in ('history', 'display')
+        }
+        if 'raw' in p0:
+            pitch_avg['raw'] = p0['raw']
+        h0 = run_moire_trial(gl, resolve_prog, composite_prog, mesh_prog, sky_prog,
+                             sc_held, held_vao, held_vc, None, 0, traj_held, refs_held,
+                             AdaptiveSchedule(mode_name), score_move, phase=0)
+        h3 = run_moire_trial(gl, resolve_prog, composite_prog, mesh_prog, sky_prog,
+                             sc_held, held_vao, held_vc, None, 0, traj_held, refs_held,
+                             AdaptiveSchedule(mode_name), score_move, phase=3)
+        held_avg = {
+            part: {k: round(0.5 * (h0[part][k] + h3[part][k]), 3) for k in h0[part]}
+            for part in ('history', 'display')
+        }
+        f425 = run_moire_trial(gl, resolve_prog, composite_prog, mesh_prog, sky_prog,
+                               sc_snow, snow_vao, snow_vc, None, 0, traj_425, refs_425,
+                               AdaptiveSchedule(mode_name), score_425, phase=0)
+        yaw_res = run_moire_trial(gl, resolve_prog, composite_prog, mesh_prog, sky_prog,
+                                  sc_snow, snow_vao, snow_vc, None, 0, traj_yaw, refs_yaw,
+                                  AdaptiveSchedule(mode_name), score_move, phase=0)
+        grass_res = run_moire_trial(gl, resolve_prog, composite_prog, mesh_prog, sky_prog,
+                                    sc_grass, grass_vao, grass_vc, None, 0, traj_pitch, refs_grass,
+                                    AdaptiveSchedule(mode_name), score_move, phase=0)
+        stop_res = run_moire_trial(gl, resolve_prog, composite_prog, mesh_prog, sky_prog,
+                                   sc_snow, snow_vao, snow_vc, None, 0, traj_stop, refs_stop,
+                                   AdaptiveSchedule(mode_name), score_stop, phase=0)
+        walk_res = run_moire_trial(gl, resolve_prog, composite_prog, mesh_prog, sky_prog,
+                                   sc_reveal, rev_vao, rev_vc, pil_vao, pil_vc, traj_walk, refs_walk,
+                                   AdaptiveSchedule(mode_name), score_walk, phase=0)
+        return dict(pitch=pitch_avg, held=held_avg, pitch_425fps=f425, yaw=yaw_res,
+                    grass_pitch=grass_res, stationary=stop_res, walk_reveal=walk_res)
+
+    modes = {}
+    for mname in ('current', 'trial', 'adaptive-round', 'adaptive-m4-120', 'adaptive-rigid', 'adaptive-rigid-120'):
+        modes[mname] = eval_mode(mname)
+        md = modes[mname]
+        pd, ph = md['pitch']['display'], md['pitch']['history']
+        hd, f4 = md['held']['display'], md['pitch_425fps']['display']
+        yd, gd, sd = md['yaw']['display'], md['grass_pitch']['display'], md['stationary']['display']
+        print(f"  [moire diag] {mname:<18} | pitch bnd={pd['band_rms']:4.2f} rip={pd['band_ripple']:4.2f} bias={pd['signed_bias']:+6.2f} "
+              f"| held bnd={hd['band_rms']:4.2f} rip={hd['band_ripple']:4.2f} "
+              f"| 425fps bnd={f4['band_rms']:4.2f} rip={f4['band_ripple']:4.2f} bias={f4['signed_bias']:+6.2f} "
+              f"| yaw={yd['band_ripple']:4.2f} grass={gd['band_rms']:4.2f} still={sd['band_rms']:4.2f}", flush=True)
+
+    # Fidelity gate assertions (must reproduce owner report on baseline modes):
+    for mname in ('current', 'trial', 'adaptive-round'):
+        pd = modes[mname]['pitch']['display']
+        yd = modes[mname]['yaw']['display']
+        gd = modes[mname]['grass_pitch']['display']
+        sd = modes[mname]['stationary']['display']
+        assert pd['band_rms'] >= 4.0 and pd['spectral_peak'] >= 3.5, (
+            f'Fidelity gate failed: {mname} pitch did not show clear Moire bands: {pd}')
+        assert pd['band_ripple'] > yd['band_ripple'] * 1.25, (
+            f'Fidelity gate failed: {mname} pitch band_ripple ({pd["band_ripple"]}) not worse than yaw ({yd["band_ripple"]})')
+        assert pd['band_rms'] > gd['band_rms'] * 2.0, (
+            f'Fidelity gate failed: {mname} snow ({pd["band_rms"]}) not >> grass ({gd["band_rms"]})')
+        assert sd['band_ripple'] < pd['band_ripple'] * 0.25, (
+            f'Fidelity gate failed: {mname} stationary ripple ({sd["band_ripple"]}) did not settle vs moving ({pd["band_ripple"]})')
+    assert modes['adaptive-round']['stationary']['display']['band_rms'] < modes['adaptive-round']['pitch']['display']['band_rms'] * 0.45, (
+        'Fidelity gate failed: adaptive-round stationary bands did not converge')
+    # Production adaptive-rigid gates: primary, held-out irregular staircase, matched-duration 425 FPS, and walk reveal.
+    base_p = modes['adaptive-round']['pitch']['display']
+    rig_p = modes['adaptive-rigid']['pitch']['display']
+    base_h = modes['adaptive-round']['held']['display']
+    rig_h = modes['adaptive-rigid']['held']['display']
+    base_425 = modes['adaptive-round']['pitch_425fps']['display']
+    rig120_425 = modes['adaptive-rigid-120']['pitch_425fps']['display']
+    base_rev4 = modes['adaptive-round']['walk_reveal']['reveal_age_rmse']['age_4']
+    rig_rev4 = modes['adaptive-rigid']['walk_reveal']['reveal_age_rmse']['age_4']
+    assert rig_p['band_rms'] <= base_p['band_rms'] * 0.70, (
+        f'adaptive-rigid did not cut primary band_rms >= 30%: {rig_p["band_rms"]} vs {base_p["band_rms"]}')
+    assert rig_p['band_ripple'] <= base_p['band_ripple'] * 0.40, (
+        f'adaptive-rigid did not cut primary band_ripple >= 60%: {rig_p["band_ripple"]} vs {base_p["band_ripple"]}')
+    assert abs(rig_p['signed_bias']) < 2.0, (
+        f'adaptive-rigid did not eliminate primary snow erasure bias: {rig_p["signed_bias"]}')
+    assert rig_h['band_rms'] <= base_h['band_rms'] * 0.70 and rig_h['band_ripple'] <= base_h['band_ripple'] * 0.70, (
+        f'adaptive-rigid did not cut held-out band/ripple >= 30%: {rig_h} vs {base_h}')
+    assert rig120_425['band_rms'] <= base_425['band_rms'] * 0.55 and rig120_425['band_ripple'] <= base_425['band_ripple'] * 0.40, (
+        f'adaptive-rigid-120 did not pass 425 FPS gate: {rig120_425} vs {base_425}')
+    assert abs(rig120_425['signed_bias']) < 2.0, (
+        f'adaptive-rigid-120 did not eliminate 425 FPS snow bias: {rig120_425["signed_bias"]}')
+    assert rig_rev4 <= base_rev4 + 1.0, (
+        f'adaptive-rigid regressed walk reveal age-4 RMSE: {rig_rev4} vs {base_rev4}')
+
+    return dict(
+        status='pass',
+        geometry=sc_snow['measured'],
+        ref_16v32_rmse_255=round(ref_conv_rmse, 4),
+        modes=modes,
     )
 
 
@@ -2273,12 +3456,12 @@ def main():
     parser.add_argument('--out', type=Path, default=None,
                         help='Optional local directory to write JSON, CSV and native-pixel PNG crops')
     parser.add_argument('--suite', type=str, default='all',
-                        help='Comma-separated subset: parity,legacy,perspective,fp16,contamination,controls,m4 or all')
+                        help='Comma-separated subset: parity,legacy,perspective,fp16,contamination,controls,m4,moire or all')
     parser.add_argument('--split', type=str, default='all', choices=['tune', 'eval', 'all'],
                         help='Perspective scene split to run')
     args = parser.parse_args()
 
-    suites = {'parity', 'legacy', 'perspective', 'fp16', 'contamination', 'controls', 'm4'} if args.suite == 'all' else {
+    suites = {'parity', 'legacy', 'perspective', 'fp16', 'contamination', 'controls', 'm4', 'moire'} if args.suite == 'all' else {
         s.strip() for s in args.suite.split(',') if s.strip()}
 
     gl = TaaGL(args.game)
@@ -2380,6 +3563,25 @@ def main():
                   f"gpu_fast_100ms={res['gpu_fast_turn_100ms']} | "
                   f"partial_ramp_240fps={res['partial_ramp_240fps_share']} | "
                   f"head_parity={hp}", flush=True)
+
+        if 'moire' in suites:
+            res = run_moire_suite(gl, resolve_prog, composite_prog, sources['resolve.vsh'], out_dir=args.out)
+            report['results']['moire'] = res
+            g = res['geometry']
+            print(f"[PASS] moire 3D staircase (period={g['period_px']}px, tread={g['tread_px']}px, "
+                  f"f_top={g['top_coverage_frac']:.2f}, ref16v32={res['ref_16v32_rmse_255']:.4f}/255):", flush=True)
+            for mname, md in res['modes'].items():
+                pd = md['pitch']['display']
+                ph = md['pitch']['history']
+                yd = md['yaw']['display']
+                gd = md['grass_pitch']['display']
+                sd = md['stationary']['display']
+                wr = md['walk_reveal']['reveal_age_rmse']
+                print(f"       {mname:<15} | pitch disp band={pd['band_rms']:5.2f} peak={pd['spectral_peak']:5.2f} "
+                      f"ripple={pd['aligned_ripple']:5.2f} bias={pd['signed_bias']:+6.2f} grain={pd['grain_rms']:5.2f} "
+                      f"(hist band={ph['band_rms']:5.2f}) | yaw={yd['band_rms']:4.2f} grass={gd['band_rms']:4.2f} "
+                      f"still={sd['band_rms']:4.2f} | cliff={pd['cliff_grad_pct']:5.1f}% rev1={wr['age_1']:5.2f}",
+                      flush=True)
 
         if args.out is not None:
             args.out.mkdir(parents=True, exist_ok=True)

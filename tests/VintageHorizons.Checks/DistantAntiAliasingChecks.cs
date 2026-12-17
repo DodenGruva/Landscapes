@@ -147,6 +147,10 @@ public static class DistantAntiAliasingChecks
             && mode == LodTaaCompareMode.AdaptiveM4, "compare adaptive-m4 parses cleanly");
         c.True(LodTaaCompare.TryParseMode("adaptive-m4-120", out mode)
             && mode == LodTaaCompareMode.AdaptiveM4_120, "compare adaptive-m4-120 parses cleanly");
+        c.True(LodTaaCompare.TryParseMode("adaptive-rigid", out mode)
+            && mode == LodTaaCompareMode.AdaptiveRigid, "compare adaptive-rigid parses cleanly");
+        c.True(LodTaaCompare.TryParseMode("adaptive-rigid-120", out mode)
+            && mode == LodTaaCompareMode.AdaptiveRigid120, "compare adaptive-rigid-120 parses cleanly");
         c.False(LodTaaCompare.TryParseMode("bogus", out _),
             "an unknown compare argument is rejected");
         c.True(LodTaaCompare.AdaptiveAvailable,
@@ -156,8 +160,10 @@ public static class DistantAntiAliasingChecks
                 && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.Adaptive)
                 && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveRound)
                 && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveM4)
-                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveM4_120),
-            "adaptive schedule flag matches the four adaptive compare modes");
+                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveM4_120)
+                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveRigid)
+                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveRigid120),
+            "adaptive schedule flag matches the six adaptive compare modes");
         c.Eq(0, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.Current), "current uses legacy shader path (flags=0)");
         c.Eq(0, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.Trial), "trial uses legacy shader path (flags=0)");
         c.Eq(0, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.Adaptive), "adaptive is CPU-only (flags=0)");
@@ -169,8 +175,16 @@ public static class DistantAntiAliasingChecks
         c.Eq(LodTaaCompare.AdaptiveFlagTimeScale | LodTaaCompare.AdaptiveFlagRoundHalf,
             LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.AdaptiveM4_120),
             "adaptive-m4-120 enables time scaling and RoundHalf (flags=3)");
+        c.Eq(LodTaaCompare.AdaptiveFlagRoundHalf | LodTaaCompare.AdaptiveFlagRigidClip,
+            LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.AdaptiveRigid),
+            "adaptive-rigid enables RoundHalf and rigid-rotation clipping (flags=6)");
+        c.Eq(LodTaaCompare.AdaptiveFlagTimeScale | LodTaaCompare.AdaptiveFlagRoundHalf | LodTaaCompare.AdaptiveFlagRigidClip,
+            LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.AdaptiveRigid120),
+            "adaptive-rigid-120 enables 120 FPS time scaling, RoundHalf and rigid-rotation clipping (flags=7)");
         c.Eq(60f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveM4), "adaptive-m4 anchors at 60 FPS");
         c.Eq(120f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveM4_120), "adaptive-m4-120 anchors at 120 FPS");
+        c.Eq(60f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveRigid), "adaptive-rigid anchors at 60 FPS");
+        c.Eq(120f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveRigid120), "adaptive-rigid-120 anchors at 120 FPS");
 
         LodTaaDials live = new(3.5f, 0.7f, 0.85f, 0.95f, 0.98f, 1.9f);
         c.Eq(live, LodTaaCompare.EffectiveDials(live, LodTaaCompareMode.Current),
@@ -548,8 +562,15 @@ public static class DistantAntiAliasingChecks
                 && resolve.Contains("result = mix(current, previous, share);", StringComparison.Ordinal),
             "current/trial/adaptive (adaptiveFlags == 0) preserves the exact legacy blend expression");
         c.True(resolve.Contains("(adaptiveFlags & 1) != 0", StringComparison.Ordinal)
-                && resolve.Contains("(adaptiveFlags & 2) != 0", StringComparison.Ordinal),
-            "M4 splits time-scaling (bit 0) and RoundHalf (bit 1) independently");
+                && resolve.Contains("(adaptiveFlags & 2) != 0", StringComparison.Ordinal)
+                && resolve.Contains("(adaptiveFlags & 4) != 0", StringComparison.Ordinal),
+            "M4+rigid splits time-scaling (bit 0), RoundHalf (bit 1) and rigid-rotation clip (bit 2) independently");
+        c.True(resolve.Contains("float parallaxPx = length(cameraDelta) * blockScale / vz;", StringComparison.Ordinal)
+                && resolve.Contains("clipFactor = max(smoothstep(stillMotion, movingMotion, parallaxRef), edgeGuard);", StringComparison.Ordinal)
+                && resolve.Contains("bool rigidOwned = rigidClip && ours && ramp > 0.0 && historyValid == 1;", StringComparison.Ordinal)
+                && resolve.Contains("if (neighbourBefore < 1.0) neighbour = current;", StringComparison.Ordinal)
+                && resolve.Contains("if (texelFetch(history, tap, 0).a == 0.0)", StringComparison.Ordinal),
+            "rigid-rotation clip keys ClipToBox to parallax and 3x3 depth/ownership discontinuities, excludes vanilla from the 3x3 box, and guards the 4x4 Catmull-Rom footprint");
         c.True(resolve.Contains("float temporalShare = mix(stillFeedback, feedback, moving)", StringComparison.Ordinal)
                 && expAt > 0 && spatialAt > expAt,
             "0.4.58+M4: history reaches full share over the first half of the ramp, and spatial ramp stays outside exp2 time scaling");

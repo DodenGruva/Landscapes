@@ -7825,7 +7825,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         capi.ChatCommands.Create("dltaa")
             .WithDescription("Distant anti-aliasing: blends distant cached terrain over several frames "
                 + "so it stops shimmering as you move. on | off | show | compare "
-                + "[current|trial|adaptive|adaptive-round|adaptive-m4|adaptive-m4-120|clear] | "
+                + "[current|trial|adaptive|adaptive-round|adaptive-m4|adaptive-m4-120|adaptive-rigid|adaptive-rigid-120|clear] | "
                 + "reach [1-32] | nudge [0-1] | sharpen [0-1] | blend [0-0.97] | still [0-0.99] | "
                 + "clip [0.5-4] | reset. reach is the on-screen block width, in pixels, where it begins (larger "
                 + "reaches closer); nudge is how far terrain is moved each frame (lower is crisper "
@@ -7833,7 +7833,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 + "and still are the memory while turning and once the camera is still (higher is "
                 + "steadier but smears more); clip is the safety check's width (lower smears less "
                 + "but flickers more). On by default and everything is saved; compare is session-only "
-                + "(adaptive modes override live sharpen/blend/nudge unless set to 0); "
+                + "(adaptive modes set blend to 0.92 and override live sharpen/nudge unless set to 0); "
                 + "also a switch in .dlconfig; reset puts the dials back. With no argument, reports "
                 + "what it is doing and what it costs, in chat and in the client log.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("mode"),
@@ -7864,7 +7864,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                     }
                     else if (!LodTaaCompare.TryParseMode(value, out LodTaaCompareMode targetMode))
                     {
-                        reply = "[Landscapes] Use .dltaa compare current|trial|adaptive|adaptive-round|adaptive-m4|adaptive-m4-120|clear. "
+                        reply = "[Landscapes] Use .dltaa compare current|trial|adaptive|adaptive-round|adaptive-m4|adaptive-m4-120|adaptive-rigid|adaptive-rigid-120|clear. "
                             + renderer.FormatDistantAntiAliasingStatus();
                     }
                     else

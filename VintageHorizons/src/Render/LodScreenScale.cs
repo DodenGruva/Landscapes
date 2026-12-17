@@ -243,6 +243,8 @@ internal enum LodTaaCompareMode
     AdaptiveRound = 3,
     AdaptiveM4 = 4,
     AdaptiveM4_120 = 5,
+    AdaptiveRigid = 6,
+    AdaptiveRigid120 = 7,
 }
 
 /// <summary>
@@ -278,22 +280,26 @@ internal static class LodTaaCompare
     public const float MaxTimeScaleK = 15.0f;
     public const int AdaptiveFlagTimeScale = 1;
     public const int AdaptiveFlagRoundHalf = 2;
+    public const int AdaptiveFlagRigidClip = 4;
 
     public static bool UsesAdaptiveSchedule(LodTaaCompareMode mode) => mode is
         LodTaaCompareMode.Adaptive or LodTaaCompareMode.AdaptiveRound
-        or LodTaaCompareMode.AdaptiveM4 or LodTaaCompareMode.AdaptiveM4_120;
+        or LodTaaCompareMode.AdaptiveM4 or LodTaaCompareMode.AdaptiveM4_120
+        or LodTaaCompareMode.AdaptiveRigid or LodTaaCompareMode.AdaptiveRigid120;
 
     public static int ShaderFlagsFor(LodTaaCompareMode mode) => mode switch
     {
         LodTaaCompareMode.AdaptiveRound => AdaptiveFlagRoundHalf,
         LodTaaCompareMode.AdaptiveM4 => AdaptiveFlagTimeScale | AdaptiveFlagRoundHalf,
         LodTaaCompareMode.AdaptiveM4_120 => AdaptiveFlagTimeScale | AdaptiveFlagRoundHalf,
+        LodTaaCompareMode.AdaptiveRigid => AdaptiveFlagRoundHalf | AdaptiveFlagRigidClip,
+        LodTaaCompareMode.AdaptiveRigid120 => AdaptiveFlagTimeScale | AdaptiveFlagRoundHalf | AdaptiveFlagRigidClip,
         _ => 0,
     };
 
     public static float ReferenceFpsFor(LodTaaCompareMode mode) => mode switch
     {
-        LodTaaCompareMode.AdaptiveM4_120 => ReferenceFps120,
+        LodTaaCompareMode.AdaptiveM4_120 or LodTaaCompareMode.AdaptiveRigid120 => ReferenceFps120,
         _ => ReferenceFps,
     };
 
@@ -357,6 +363,8 @@ internal static class LodTaaCompare
         LodTaaCompareMode.AdaptiveRound => "adaptive-round",
         LodTaaCompareMode.AdaptiveM4 => "adaptive-m4",
         LodTaaCompareMode.AdaptiveM4_120 => "adaptive-m4-120",
+        LodTaaCompareMode.AdaptiveRigid => "adaptive-rigid",
+        LodTaaCompareMode.AdaptiveRigid120 => "adaptive-rigid-120",
         _ => "current",
     };
 
@@ -398,6 +406,16 @@ internal static class LodTaaCompare
             mode = LodTaaCompareMode.AdaptiveM4_120;
             return true;
         }
+        if (value.Equals("adaptive-rigid", StringComparison.OrdinalIgnoreCase))
+        {
+            mode = LodTaaCompareMode.AdaptiveRigid;
+            return true;
+        }
+        if (value.Equals("adaptive-rigid-120", StringComparison.OrdinalIgnoreCase))
+        {
+            mode = LodTaaCompareMode.AdaptiveRigid120;
+            return true;
+        }
         mode = LodTaaCompareMode.Current;
         return false;
     }
@@ -410,7 +428,8 @@ internal static class LodTaaCompare
     {
         LodTaaCompareMode.Trial => live with { Sharpen = TrialSharpen, Blend = TrialBlend },
         LodTaaCompareMode.Adaptive or LodTaaCompareMode.AdaptiveRound
-            or LodTaaCompareMode.AdaptiveM4 or LodTaaCompareMode.AdaptiveM4_120 => live with
+            or LodTaaCompareMode.AdaptiveM4 or LodTaaCompareMode.AdaptiveM4_120
+            or LodTaaCompareMode.AdaptiveRigid or LodTaaCompareMode.AdaptiveRigid120 => live with
         {
             Blend = AdaptiveMoveBlend,
             Sharpen = live.Sharpen <= 0f ? 0f : AdaptiveMoveSharpen,

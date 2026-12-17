@@ -58,10 +58,11 @@ uniform float stillness;
 uniform float clipWidth;
 uniform int historyValid;
 
-// Adaptive time normalization and precision control:
+// Adaptive time normalization, precision control and rigid-rotation clipping:
 //   timeScaleK = dt * refFps, motionRateScale = 1 / timeScaleK
 //   adaptiveFlags bit 0 (1): time-scaled retention + px/s motion thresholds
 //   adaptiveFlags bit 1 (2): bit-exact GLSL 3.30 FP16 stochastic rounding (RoundHalf)
+//   adaptiveFlags bit 2 (4): rotation/parallax-aware ClipToBox with 3x3 depth/ownership edge guard
 //   frameSeed: monotonically advancing successful-frame counter (never jitter phase)
 // Legacy modes (current, trial, CPU-only adaptive) pass adaptiveFlags = 0 and run the exact
 // original expression sequence bit-for-bit.
@@ -179,8 +180,15 @@ void main()
     }
 
     // One pass over the 3x3: the colours history is held to while moving, and for a sky pixel
-    // the strongest ramp among the cached-terrain pixels beside it.
+    // the strongest ramp among the cached-terrain pixels beside it. When rigid-rotation clipping
+    // is enabled (bit 2), also flag sky/vanilla boundaries and >10% depth jumps so silhouettes
+    // and foreground reveals keep full clipping while smooth distant slopes preserve coverage,
+    // and exclude vanilla foreground pixels from the 3x3 colour box so they cannot stain history.
+    bool rigidClip = (adaptiveFlags & 4) != 0;
     float ramp = ours ? Ramp(depth) : 0.0;
+    bool rigidOwned = rigidClip && ours && ramp > 0.0 && historyValid == 1;
+    float edgeGuard = sky ? 1.0 : 0.0;
+    float centerViewDepth = rigidOwned ? ViewDepth(depth) : 0.0;
     vec3 lo = current;
     vec3 hi = current;
     vec3 sum = vec3(0.0);
@@ -191,16 +199,32 @@ void main()
         {
             ivec2 at = clamp(texel + ivec2(x, y), ivec2(0), size - 1);
             vec3 neighbour = texelFetch(sceneColor, at, 0).rgb;
+            if (sky || rigidOwned)
+            {
+                float neighbourDepth = texelFetch(sceneDepth, at, 0).r;
+                float neighbourBefore = texelFetch(beforeDepth, at, 0).r;
+                bool neighbourOurs = neighbourDepth < neighbourBefore;
+                if (sky && neighbourOurs)
+                    ramp = max(ramp, Ramp(neighbourDepth));
+                if (rigidOwned)
+                {
+                    if (!neighbourOurs)
+                    {
+                        edgeGuard = 1.0;
+                        if (neighbourBefore < 1.0) neighbour = current;
+                    }
+                    else
+                    {
+                        float neighbourViewDepth = ViewDepth(neighbourDepth);
+                        if (abs(neighbourViewDepth - centerViewDepth) > 0.10 * max(centerViewDepth, 1.0))
+                            edgeGuard = 1.0;
+                    }
+                }
+            }
             lo = min(lo, neighbour);
             hi = max(hi, neighbour);
             sum += neighbour;
             sumSquares += neighbour * neighbour;
-            if (sky)
-            {
-                float neighbourDepth = texelFetch(sceneDepth, at, 0).r;
-                if (neighbourDepth < texelFetch(beforeDepth, at, 0).r)
-                    ramp = max(ramp, Ramp(neighbourDepth));
-            }
         }
     }
 
@@ -248,7 +272,43 @@ void main()
                         float motionRef = (adaptiveFlags & 1) != 0 ? motion * motionRateScale : motion;
                         float moving = max(1.0 - stillness,
                             smoothstep(stillMotion, movingMotion, motionRef));
-                        vec3 previous = mix(stored, ClipToBox(stored, boxLo, boxHi), moving);
+                        float clipFactor = 1.0;
+                        if (rigidClip)
+                        {
+                            // Pure rotation on static distant terrain has exact depth reprojection;
+                            // key ClipToBox strength to translation parallax and 3x3 depth/ownership
+                            // discontinuities so converged snow coverage survives Moire troughs.
+                            float vz = max(-view.z, 1.0);
+                            float parallaxPx = length(cameraDelta) * blockScale / vz;
+                            float parallaxRef = (adaptiveFlags & 1) != 0
+                                ? parallaxPx * motionRateScale
+                                : parallaxPx;
+                            clipFactor = max(smoothstep(stillMotion, movingMotion, parallaxRef), edgeGuard);
+                            // If clipping would be relaxed, verify no texel in the 4x4
+                            // Catmull-Rom footprint was vanilla (alpha == 0); otherwise a
+                            // foreground object moving across distant terrain can bleed
+                            // into history through the outer cubic taps.
+                            if (clipFactor < 1.0)
+                            {
+                                ivec2 crBase = ivec2(floor(previousUv * vec2(size) - 0.5));
+                                bool prevVanilla = false;
+                                for (int dy = -1; dy <= 2; dy++)
+                                {
+                                    for (int dx = -1; dx <= 2; dx++)
+                                    {
+                                        ivec2 tap = clamp(crBase + ivec2(dx, dy), ivec2(0), size - 1);
+                                        if (texelFetch(history, tap, 0).a == 0.0)
+                                        {
+                                            prevVanilla = true;
+                                            break;
+                                        }
+                                    }
+                                    if (prevVanilla) break;
+                                }
+                                if (prevVanilla) clipFactor = 1.0;
+                            }
+                        }
+                        vec3 previous = mix(stored, ClipToBox(stored, boxLo, boxHi), moving * clipFactor);
                         float temporalShare = mix(stillFeedback, feedback, moving)
                             * mix(1.0, fastShare, smoothstep(movingMotion, fastMotion, motionRef));
                         if ((adaptiveFlags & 1) != 0 && temporalShare > 0.0)
