@@ -1572,6 +1572,21 @@ live until the exact replacement persistence revision is acknowledged.
     batch units up to `1.0 ms/frame` while blocking (`!initialized || HasUnreadySlots`), keep startup tint+climate publication coupled
     (deferring the final sweep when sampling exhausts the budget), publish caught-up tints early if a late slot arrives mid-periodic-pass,
     and keep non-blocking periodic refreshes at 1 unit/frame (G508).
+181. **Distant anti-aliasing session comparison infrastructure, transactional commit, CPU adaptive schedule, and bit-exact `RoundHalf` (`0.5.5-dev.26`, Session 162):**
+    `LodTaaCommitState` prepares pending TAA slot, stillness, jitter phase, and timestamps before drawing and commits atomically via
+    `TryCommit` only after both the GPU draw and GL state restoration succeed. Session-only `.dltaa compare` supports `current`, `trial`,
+    `adaptive` (CPU-only M2+M3 schedule: Original 8 Halton, moving `sharpen 0.50 / nudge 0.50 / blend 0.92`, `50 ms` confirmed stop on a
+    unified per-second clock, anchored `200 ms` ramps to settled `sharpen 0.25 / parked nudge 1.00`, `50 ms` sharpen return / instant `0.50`
+    nudge snap on motion, preserving `0` user sharpen/nudge bypass), `adaptive-round` (M2+M3 + `RoundHalfRgb` only), `adaptive-m4` (60 FPS
+    anchor), and `adaptive-m4-120` (120 FPS anchor), cleared on intentional dial edits, `OnLeaveWorld()`, and `Dispose()` and never saved to
+    disk; `FormatDistantAntiAliasingStatus()` formats status without arming delayed GPU timers. `lodtaaresolve.fsh` preserves the exact
+    legacy expression sequence inside `if (adaptiveFlags == 0)` for bit-exact `current`/`trial` parity (G511) and splits `adaptiveFlags`
+    into bit `0` (`px/s` motion scaling + `exp2(k * log2(share))` before spatial ramp) and bit `1` (bit-exact GLSL 3.30 `RoundHalfRgb` with
+    three independent RGB salts and monotonic `FramesResolved` seed fixing AMD RDNA4 `RGBA16F` truncation latching, G510). GPU capture spans
+    (`HitchLodTaaCopy` and inner `HitchLodTaa` with outer `timeGpu: false`) plus `taaDiagnostics` and per-frame `taa` validity records keep
+    `.dlframe` analysis isolated and paired strictly by submitted `frame` ID. Based on owner live playtest of `dev.26`, `adaptive-round` is
+    the working base (`adaptive-m4-120` retained as challenger; 60 FPS `adaptive-m4` ruled out as too slow to settle at ~425 FPS) ahead of
+    moving snow-staircase Moiré mitigation (G513).
 
 ## Concurrency invariants
 

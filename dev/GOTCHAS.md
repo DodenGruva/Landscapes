@@ -8292,3 +8292,43 @@ Installs stay copy-only (`cp -n`), which kept the owner's installed `dev.68` int
 **Safer action:** Use explicit split `TintSlot` and `ClimateRow` cursors (`LodSeasonalRefreshStepper`) with atomic `Reset()` on calendar jumps and world clears, advance readiness monotonically only through the sampled prefix (`CompleteRefresh(int sampledUpTo)`), clear `slotReferenceTaken` inside `InvalidateReadiness()`, and sample idle late-slot suffixes at the current camera `(int)camPos.X, (int)camPos.Z` (`0.5.5-dev.25`).
 
 **Found:** 2026-12-16, Session 161 (`dev.25` design and peer review with Opus 5.5 and Sol 6.2; fixed in `dev.25`).
+
+### G510 - AMD RDNA4 `RGBA16F` ROP truncates toward zero, causing TAA history latching and asymmetric dither drift
+
+**Symptom:** On RX 9070 XT, an upward brightness step (`0.75 → 0.80`) into `RGBA16F` TAA history latched `-12.38/255` short even at 60 FPS (`stillFeedback = 0.99`) and froze 100% (`-12.75/255`) at 240 FPS time-scaled weight (`0.9975`); naive symmetric `(-0.5, +0.5)` ULP stochastic dither drifted `-23.77/255` downward on the same ROP.
+
+**Cause:** RDNA4's `RGBA16F` blend/writeout unit truncates (round-toward-zero) instead of round-to-nearest-even, so any positive increment smaller than 1 FP16 ULP (`1/2048` around `0.75`) is discarded on every frame, while symmetric `(-0.5, +0.5)` dither only crosses the next FP16 boundary upward with 0% probability when below `+0.5` ULP and drops 1 ULP downward 50% of the time.
+
+**Safer action:** Emit exact representable IEEE-754 FP16 values in the shader via bit-exact GLSL 3.30 stochastic rounding (`RoundHalf` / `RoundHalfRgb` with three independent per-channel hash salts and monotonic `FramesResolved` seed), which produces identical unbiased convergence on both truncating (AMD) and RNE (NVIDIA/Intel) ROPs with `0.000000` drift on exact FP16 constants (`0.5.5-dev.26`, `+3.76 µs` p95 on RX 9070 XT).
+
+**Found:** 2026-12-16, Session 162 (`scripts/taa-check.py` / `scripts/taa-experiments.py` on RX 9070 XT; fixed in `0.5.5-dev.26`).
+
+### G511 - Algebraically equivalent GLSL blend rewrites break bit-exact TAA legacy parity
+
+**Symptom:** Replacing `mix(current, previous, share)` with `previous + (current - previous) * (1.0 - share)` (or multiplying `motion * 1.0`) inside `lodtaaresolve.fsh` caused `99/144` frames to differ by up to `0.249/255` on RX 9070 XT even when `adaptiveFlags == 0`.
+
+**Cause:** Different floating-point rounding order in FMA/interpolation changes the final mantissa bits right at AMD's `RGBA16F` truncation threshold, which accumulates across temporal feedback frames.
+
+**Safer action:** Keep `if (adaptiveFlags == 0)` executing the exact original expression sequence (`float moving` through `result = mix(current, previous, share);`) and verify bit-exact `0/48` frame equality on the GPU against the unmodified baseline shader (`0.5.5-dev.26`).
+
+**Found:** 2026-12-16, Session 162 (Round 2 review with Astra 6.3; fixed and verified in `0.5.5-dev.26`).
+
+### G512 - OpenGL `glDisable(GL_DEPTH_TEST)` suppresses depth writes and `glDepthMask(False)` ignores depth clears
+
+**Symptom:** Full-screen depth-writing passes in offline OpenGL harnesses (`scripts/taa-check.py`) left the `GL_DEPTH_COMPONENT24` attachment untouched at `1.0`, or subsequent `glClear(GL_DEPTH_BUFFER_BIT)` calls failed to reset depth between trials.
+
+**Cause:** Per the OpenGL specification, disabling `GL_DEPTH_TEST` disables both depth testing and depth buffer updates regardless of `glDepthMask(True)`, and `glClear(GL_DEPTH_BUFFER_BIT)` is masked out whenever `glDepthMask(False)` is active from an earlier pass.
+
+**Safer action:** For unconditional depth-writing full-screen passes, keep `GL_DEPTH_TEST` enabled with `glDepthFunc(GL_ALWAYS)` and `glDepthMask(True)`, and explicitly set `glDepthMask(True)` before every `glClear(GL_DEPTH_BUFFER_BIT)` (`0.5.5-dev.26`).
+
+**Found:** 2026-12-16, Session 162 (M0.1 `scripts/taa-check.py` harness bring-up).
+
+### G513 - Distant snow-staircase Moiré persists during pure camera rotation because `ClipToBox` keys 100% clipping to `1 - stillness`
+
+**Symptom:** Even after lowering sharpen (`0.50 → 0.25`), widening parked nudge (`1.00`), and fixing `RGBA16F` truncation latching, snow-capped hillsides (`white top ~0.86` over `dark wall ~0.13`) still show strong rolling Moiré waves whenever the camera rotates or pitches in place.
+
+**Cause:** Viewed at grazing angles, distant snow tops foreshorten to `0.1–0.4 px` tall on a `~1–3 px` staircase period, aliasing under single-sample rasterization into broad 10–20 px waves. Because `lodtaaresolve.fsh` drives `moving = max(1.0 - stillness, ...)` from any camera rotation, every pure rotation triggers 100% hard `3×3` `ClipToBox` even though rigid rotation creates zero disocclusion on static distant terrain; in Moiré dark troughs where all 9 pixels miss the thin snow tops, `boxLo ≈ boxHi = wall`, destroying valid accumulated coverage (and widening jitter alone without relaxing rotation clipping can worsen beat amplitude at 0.5 px/frame).
+
+**Safer action:** Do not raise `clipWidth` (clamped by `3×3` `lo..hi`) or blindly widen moving jitter alone; instead decouple history clipping from temporal blend weight by keying clip strength to translation parallax and local depth/sky discontinuities (`adaptive-rigid`), validated on a real 3D triangle snow-staircase fixture (`--suite moire`) before considering terrain-shader sub-pixel pre-filtering.
+
+**Found:** 2026-12-16, Session 162 (owner live playtest of `0.5.5-dev.26` + Round 4 3-AI analysis with Opus 5.5 and Astra 6.3).
