@@ -1068,27 +1068,20 @@ uniform int vanillaOitRevealageBeforeReady;
 #ifdef VH_WATER_OIT
 // The opaque scene's depth, so the bed behind cached water. It stays attached to the
 // transparent framebuffer, read here with depth writes off as chunkliquid.fsh reads depthTex.
-// The near and far planes go under our own names: fogandlight.fsh's zNear and zFar keep their
-// defaults in these programs, and the accepted underwater murk is built on those.
+// ShaderProgramBase.Use() uploads zNear/zFar because fogandlight.fsh is included recursively, so
+// linearDepth() uses the live projection planes directly; multiplying the signed depth gap by
+// zFar / VH_VANILLA_ZFAR (3000.0) keeps shore foam and the 0.001 foreground guard at vanilla's
+// true block depth regardless of how far the camera far plane is pushed.
 uniform sampler2D vhShoreDepth;
-uniform float vhZNear;
-uniform float vhZFar;
 
-// fogandlight.fsh's linearDepth: distance along the view as a share of the far plane. Vanilla's
-// 1500 is in those units, so shore foam reaches further the further the far plane stands. This
-// keeps that same scale, because vanilla's water beside us is drawn on it.
-float vhLinearDepth(float depthSample)
-{
-    depthSample = 2.0 * depthSample - 1.0;
-    return 2.0 * vhZNear / (vhZFar + vhZNear - depthSample * (vhZFar - vhZNear));
-}
-
-// One sample of chunkliquid.fsh's depth difference. Scene depth nearer than the water by more
-// than vanilla's 0.001 is something in front of it, such as grass, and does not count.
+// One sample of chunkliquid.fsh's depth difference, normalized to vanilla's 3000-block far plane.
+// Scene depth nearer than the water by more than vanilla's 0.001 (3.0 blocks) is something in
+// front of it, such as grass, and does not count.
 float vhShoreGap(float ownDepth, ivec2 pixel, ivec2 lastPixel)
 {
     float scene = texelFetch(vhShoreDepth, clamp(pixel, ivec2(0), lastPixel), 0).r;
-    float gap = ownDepth - vhLinearDepth(scene);
+    float depthScale = vhWaterDepthNorm != 0 ? zFar / VH_VANILLA_ZFAR : 1.0;
+    float gap = (ownDepth - linearDepth(scene)) * depthScale;
     return gap < 0.001 ? abs(gap) : 0.0;
 }
 #endif

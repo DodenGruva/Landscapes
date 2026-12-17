@@ -169,7 +169,10 @@ public partial class LodTerrainRenderer
         ClearLowSunShadowSun();
         lowSunHold.ResetWithoutWrite();
         lowSunCalendarSwap.ResetWithoutWrite();
-        vanillaShadowPatcher = new VanillaShadowShaderPatcher();
+        vanillaShadowPatcher = new VanillaShadowShaderPatcher
+        {
+            WaterDepthNormalized = WaterDepthNormalized
+        };
         if (!vanillaShadowPatcher.Install(capi.Logger, BindVanillaWorldShadows))
         {
             vanillaShadowPatcher.Dispose();

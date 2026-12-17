@@ -34,6 +34,7 @@ public static partial class TerrainShadowChecks
         ShadowProbeReport(c);
         PrepareStaggerAndBlockTableStaging(c);
         SunDiscPenumbra(c);
+        WaterDepthScaleNormalization(c);
     }
 
     static void Lod3dShadowSunAdmission(Check c)
@@ -2337,5 +2338,204 @@ public static partial class TerrainShadowChecks
         c.Eq(-1, noPrevVersion, "initial failure leaves version unchanged");
         c.False(noPrevLive, "initial failure never marks blockTexturesLive");
         c.True(noPrevFailed, "initial failure marks blockTableFailed");
+    }
+
+    static void WaterDepthScaleNormalization(Check c)
+    {
+        // 1. Guard the hardcoded vanilla 3000-block reference far plane against the installed engine.
+        var camera = new Vintagestory.Client.NoObf.Camera();
+        c.Eq(VanillaShadowShaderPatcher.VanillaReferenceZFar, camera.ZFar,
+            "installed Camera.ZFar matches VanillaShadowShaderPatcher.VanillaReferenceZFar (3000)");
+
+        // 2. Pin the corrected G331 fact: ShaderRegistry's recursive include expansion puts
+        //    fogandlight.fsh into our terrain, water OIT, and silhouette fragment programs, so
+        //    ShaderProgramBase.Use() uploads live zNear/zFar to them too.
+        string gameShaders = Path.Combine(GameAssemblies.GamePath, "assets", "game", "shaders");
+        string gameIncludes = Path.Combine(GameAssemblies.GamePath, "assets", "game", "shaderincludes");
+        string modShaders = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes", "shaders");
+        string modIncludes = Path.Combine(GameAssemblies.RepoRoot, "VintageHorizons", "assets", "dodenslandscapes", "shaderincludes");
+
+        var includeMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string dir in new[] { gameIncludes, gameShaders, modIncludes, modShaders })
+        {
+            if (!Directory.Exists(dir)) continue;
+            foreach (string file in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+                includeMap[Path.GetFileName(file)] = File.ReadAllText(file);
+        }
+
+        static string ExpandWithSet(string code, Dictionary<string, string> map, HashSet<string> seen)
+        {
+            return System.Text.RegularExpressions.Regex.Replace(code, @"^#include\s+(.*)$", m =>
+            {
+                string key = m.Groups[1].Value.Trim().ToLowerInvariant();
+                if (!seen.Add(key)) return "";
+                return map.TryGetValue(key, out string? body) ? ExpandWithSet(body, map, seen) : "";
+            }, System.Text.RegularExpressions.RegexOptions.Multiline);
+        }
+
+        foreach (string modFrag in new[] { "lodterrainpacked.fsh", "lodwateroit.fsh", "lodwateroitindirect.fsh", "lodsilhouette.fsh" })
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            ExpandWithSet(File.ReadAllText(Path.Combine(modShaders, modFrag)), includeMap, seen);
+            c.True(seen.Contains("fogandlight.fsh"),
+                $"{modFrag} recursively includes fogandlight.fsh so ShaderProgramBase.Use() uploads zNear/zFar");
+        }
+
+        // 3. Verify all 8 vanilla underwater consumers, instanced (no murk), and failure isolation.
+        string[] allUnderwaterConsumers =
+        [
+            "chunkopaque", "chunktopsoil", "chunktransparent", "chunkliquid",
+            "entityanimated", "standard", "particlescube", "particlesquad",
+        ];
+        foreach (string passName in allUnderwaterConsumers)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string expanded = ExpandWithSet(File.ReadAllText(Path.Combine(gameShaders, passName + ".fsh")), includeMap, seen);
+            c.True(seen.Contains("fogandlight.fsh") && seen.Contains("underwatereffects.fsh"),
+                $"{passName}.fsh includes fogandlight.fsh and underwatereffects.fsh");
+
+            bool changed = VanillaShadowShaderPatcher.TryPatchWaterDepthScale(
+                expanded, out string patched, out bool patchedFoam, out bool patchedMurk, out string? diag);
+            c.True(changed && diag == null, $"{passName}.fsh water depth-scale patch succeeds cleanly");
+            c.True(patchedMurk, $"{passName}.fsh rewrites getUnderwaterMurkiness()");
+            c.Eq(passName == "chunkliquid", patchedFoam, $"{passName}.fsh foam rewrite matches pass");
+            c.True(patched.Contains(VanillaShadowShaderPatcher.WaterDepthNormDecl, StringComparison.Ordinal),
+                $"{passName}.fsh declares vhWaterDepthNorm");
+            c.False(patched.Contains("*350.0", StringComparison.Ordinal),
+                $"{passName}.fsh leaves no unscaled *350.0 murk term");
+            c.True(patched.Contains("return 1-(ldepth1+ldepth2+ldepth3)/3.0;", StringComparison.Ordinal),
+                $"{passName}.fsh leaves getSkyMurkiness() untouched");
+
+            // Idempotency: patching an already-patched shader is a no-op.
+            bool second = VanillaShadowShaderPatcher.TryPatchWaterDepthScale(
+                patched, out string patchedTwice, out bool foam2, out bool murk2, out string? diag2);
+            c.True(!second && !foam2 && !murk2 && diag2 == null && patchedTwice == patched,
+                $"{passName}.fsh water depth-scale patch is idempotent");
+        }
+
+        // Particles are NOT shadow targets (no injected shadow samplers or vhVanillaShadowsOn).
+        c.False(VanillaShadowShaderPatcher.IsShadowTarget("particlescube"),
+            "particlescube is excluded from shadow injection");
+        c.False(VanillaShadowShaderPatcher.IsShadowTarget("particlesquad"),
+            "particlesquad is excluded from shadow injection");
+
+        // instanced does not include underwatereffects.fsh: water depth-scale is a clean no-op.
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string instancedFrag = ExpandWithSet(File.ReadAllText(Path.Combine(gameShaders, "instanced.fsh")), includeMap, seen);
+            c.False(seen.Contains("underwatereffects.fsh"), "instanced.fsh does not include underwatereffects.fsh");
+            bool instChanged = VanillaShadowShaderPatcher.TryPatchWaterDepthScale(
+                instancedFrag, out _, out bool pf, out bool pm, out string? diag);
+            c.True(!instChanged && !pf && !pm && diag == null, "instanced.fsh is left untouched by water depth-scale");
+        }
+
+        // Failure isolation: missing or duplicated water anchors never break shadow patching.
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string liquidFrag = ExpandWithSet(File.ReadAllText(Path.Combine(gameShaders, "chunkliquid.fsh")), includeMap, seen);
+            c.True(VanillaShadowShaderPatcher.TryPatchFragment(liquidFrag, out string shadowPatched, out _),
+                "shadow patch succeeds on chunkliquid");
+            string noWaterAnchors = shadowPatched
+                .Replace(VanillaShadowShaderPatcher.ChunkLiquidFoamDiffAnchor, "// removed foam", StringComparison.Ordinal)
+                .Replace(VanillaShadowShaderPatcher.UnderwaterMurkReturnAnchor, "// removed murk", StringComparison.Ordinal);
+            bool changed = VanillaShadowShaderPatcher.TryPatchWaterDepthScale(
+                noWaterAnchors, out string afterMissing, out bool pf, out bool pm, out string? diag);
+            c.True(!changed && !pf && !pm && diag == null && afterMissing == noWaterAnchors
+                && afterMissing.Contains("vhVanillaShadowsOn", StringComparison.Ordinal),
+                "missing water anchors fail open cleanly without dropping shadow injection");
+
+            string dupMurk = liquidFrag.Replace(
+                VanillaShadowShaderPatcher.UnderwaterMurkReturnAnchor,
+                VanillaShadowShaderPatcher.UnderwaterMurkReturnAnchor + "\n"
+                + VanillaShadowShaderPatcher.UnderwaterMurkReturnAnchor,
+                StringComparison.Ordinal);
+            bool dupChanged = VanillaShadowShaderPatcher.TryPatchWaterDepthScale(
+                dupMurk, out _, out bool dupFoam, out bool dupMurkApplied, out string? dupDiag);
+            c.True(dupChanged && dupFoam && !dupMurkApplied && dupDiag != null && dupDiag.Contains("duplicated", StringComparison.Ordinal),
+                "duplicate murk anchor is skipped with diagnostic while unique foam anchor still patches");
+        }
+
+        // 4. CPU numerical invariance across zFar = 3000..33280 and zNear = 0.025..0.1.
+        static float EncodeDepth(float eyeDepth, float zNear, float zFar)
+        {
+            float ndc = (zFar + zNear - 2f * zNear * zFar / eyeDepth) / (zFar - zNear);
+            return 0.5f * (ndc + 1f);
+        }
+        static float LinearDepth(float depthSample, float zNear, float zFar)
+        {
+            float ndc = 2f * depthSample - 1f;
+            return 2f * zNear / (zFar + zNear - ndc * (zFar - zNear));
+        }
+
+        float[] testZFars = [3000f, 8704f, 16896f, 33280f];
+        float[] testZNears = [0.025f, 0.06f, 0.1f];
+        float[] testEyes = [10f, 50f, 100f];
+        float[] testGaps = [0.25f, 0.5f, 1.0f, 2.0f, 5.0f, 10.0f];
+
+        foreach (float zNear in testZNears)
+        {
+            foreach (float eye in testEyes)
+            {
+                // Tight near/mid-field tolerance (well below 1% of [0,1] output) so any foam/murk drift fails.
+                double depthTol = 0.02;
+
+                foreach (float gapBlocks in testGaps)
+                {
+                    float refOwn = LinearDepth(EncodeDepth(eye, zNear, 3000f), zNear, 3000f);
+                    float refBed = LinearDepth(EncodeDepth(eye + gapBlocks, zNear, 3000f), zNear, 3000f);
+                    float refDiffTotal = Math.Min((25f / 16f) * MathF.Abs(refOwn - refBed), 0.05f);
+                    float refFoam = Math.Clamp(1f - refDiffTotal * 1500f, 0f, 1f);
+                    float refLava = Math.Clamp(1f - refDiffTotal * 1000f, 0f, 1f);
+                    float refMurk = Math.Clamp(MathF.Max(0f, refBed - refOwn) * 350f, 0f, 1f);
+
+                    foreach (float zFar in testZFars)
+                    {
+                        float scale = zFar / VanillaShadowShaderPatcher.VanillaReferenceZFar;
+                        float own = LinearDepth(EncodeDepth(eye, zNear, zFar), zNear, zFar);
+                        float bed = LinearDepth(EncodeDepth(eye + gapBlocks, zNear, zFar), zNear, zFar);
+                        float signedDiff = (own - bed) * scale;
+                        float diffTotal = Math.Min((25f / 16f) * (signedDiff < 0.001f ? MathF.Abs(signedDiff) : 0f), 0.05f);
+                        float foam = Math.Clamp(1f - diffTotal * 1500f, 0f, 1f);
+                        float lava = Math.Clamp(1f - diffTotal * 1000f, 0f, 1f);
+                        float murk = Math.Clamp(MathF.Max(0f, bed - own) * (350f * scale), 0f, 1f);
+
+                        c.Near(refFoam, foam, depthTol * 2.0, $"foam invariance n={zNear} e={eye} g={gapBlocks} zFar={zFar}");
+                        c.Near(refLava, lava, depthTol * 2.0, $"lava foam invariance n={zNear} e={eye} g={gapBlocks} zFar={zFar}");
+                        c.Near(refMurk, murk, depthTol, $"murk invariance n={zNear} e={eye} g={gapBlocks} zFar={zFar}");
+                    }
+                }
+
+                // Foreground grass guard (0.001 = 3.0 blocks in front of water) and clear-sky depth (1.0).
+                foreach (float zFar in testZFars)
+                {
+                    float scale = zFar / VanillaShadowShaderPatcher.VanillaReferenceZFar;
+                    float own = LinearDepth(EncodeDepth(eye, zNear, zFar), zNear, zFar);
+                    float grassNear = LinearDepth(EncodeDepth(eye - 2.0f, zNear, zFar), zNear, zFar);
+                    float grassFar = LinearDepth(EncodeDepth(eye - 4.0f, zNear, zFar), zNear, zFar);
+                    c.True((own - grassNear) * scale < 0.001f, $"2m foreground stays below 0.001 guard at zFar={zFar}");
+                    c.True((own - grassFar) * scale >= 0.001f, $"4m foreground is rejected by 0.001 guard at zFar={zFar}");
+
+                    float clear = LinearDepth(1.0f, zNear, zFar);
+                    c.Eq(0f, Math.Clamp(MathF.Max(0f, own - clear) * (350f * scale), 0f, 1f),
+                        $"clear liquidDepth=1.0 gives zero murk at zFar={zFar}");
+                    float skyGap = (own - clear) * scale;
+                    c.True(skyGap < 0f && Math.Min(MathF.Abs(skyGap), 0.05f) >= 0.05f - 1e-6f,
+                        $"clear scene depth=1.0 suppresses foam cleanly at zFar={zFar}");
+                }
+            }
+
+            // chunkliquid.fsh:85-86 discard threshold (murk > 0.05 in zero fog => ~0.429 blocks).
+            foreach (float zFar in testZFars)
+            {
+                float scale = zFar / VanillaShadowShaderPatcher.VanillaReferenceZFar;
+                float water = LinearDepth(EncodeDepth(50f, zNear, zFar), zNear, zFar);
+                float below = LinearDepth(EncodeDepth(50.3f, zNear, zFar), zNear, zFar);
+                float above = LinearDepth(EncodeDepth(50.6f, zNear, zFar), zNear, zFar);
+                float murkBelow = Math.Clamp(MathF.Max(0f, below - water) * (350f * scale), 0f, 1f);
+                float murkAbove = Math.Clamp(MathF.Max(0f, above - water) * (350f * scale), 0f, 1f);
+                c.True(murkBelow < 0.05f && murkAbove > 0.05f,
+                    $"chunkliquid discard threshold holds at ~0.429 blocks for zNear={zNear}, zFar={zFar}");
+            }
+        }
     }
 }

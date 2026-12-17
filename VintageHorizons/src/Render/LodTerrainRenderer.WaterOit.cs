@@ -250,8 +250,6 @@ public partial class LodTerrainRenderer
                     // shader: this framebuffer shares it, and GL.DepthMask(false) above stands.
                     prog.BindTexture2D("vhShoreDepth", capi.Render.FrameBuffers[(int)EnumFrameBuffer.Primary].DepthTextureId,
                         LodTerrainSamplerLayout.ShoreDepth);
-                    prog.Uniform("vhZNear", capi.Render.ShaderUniforms.ZNear);
-                    prog.Uniform("vhZFar", capi.Render.ShaderUniforms.ZFar);
                 }
                 finally { uniformsPart.Leave(); }
 

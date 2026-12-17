@@ -65,18 +65,36 @@ float vhLiquidDepthAt(vec2 pixel)
     return min(vhVanillaWaterDepthAt(pixel), cached);
 }
 
-// underwatereffects.fsh's getUnderwaterMurkiness, reading the exact picture.
+// Vanilla Camera.ZFar is 3000.0; fogandlight.fsh's linearDepth() returns eyeDepth / zFar.
+// Rescaling depth differences by zFar / 3000.0 keeps underwater murkiness and shore foam at
+// vanilla's true block depth regardless of extended LOD/Farseer far planes.
+// 1 = normalized to vanilla 3000 (default); 0 = legacy unscaled A/B (.dlwater depthscale off).
+const float VH_VANILLA_ZFAR = 3000.0;
+uniform int vhWaterDepthNorm = 1;
+
+// underwatereffects.fsh's getUnderwaterMurkiness, reading the exact picture (or falling back to
+// liquidDepth) with both paths normalized to vanilla's 3000-block reference far plane.
 float vhUnderwaterMurkiness()
 {
-    if (vhExactWaterDepth == 0) return getUnderwaterMurkiness();
     if (cameraUnderwater > 0.7) return 0.0;
-    float d0 = vhLiquidDepthAt(gl_FragCoord.xy);
-    if (d0 >= 1.0) return 0.0;
-    float ldepth = linearDepth(max(
-        d0,
-        vhLiquidDepthAt(gl_FragCoord.xy + vec2(0.0, 3.0))));
+    float ldepth;
+    if (vhExactWaterDepth == 0)
+    {
+        ldepth = linearDepth(max(
+            texture(liquidDepth, gl_FragCoord.xy / frameSize.xy).r,
+            texture(liquidDepth, (gl_FragCoord.xy + vec2(0.0, 3.0)) / frameSize.xy).r));
+    }
+    else
+    {
+        float d0 = vhLiquidDepthAt(gl_FragCoord.xy);
+        if (d0 >= 1.0) return 0.0;
+        ldepth = linearDepth(max(
+            d0,
+            vhLiquidDepthAt(gl_FragCoord.xy + vec2(0.0, 3.0))));
+    }
     float fdepth = linearDepth(gl_FragCoord.z);
-    return clamp(max(0.0, fdepth - ldepth) * 350.0, 0.0, 1.0);
+    float depthScale = vhWaterDepthNorm != 0 ? zFar / VH_VANILLA_ZFAR : 1.0;
+    return clamp(max(0.0, fdepth - ldepth) * (350.0 * depthScale), 0.0, 1.0);
 }
 
 // underwatereffects.fsh's getSkyMurkiness, reading the exact picture.

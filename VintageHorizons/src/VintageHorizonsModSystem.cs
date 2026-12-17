@@ -7291,6 +7291,19 @@ public partial class VintageHorizonsModSystem : ModSystem
                         return TextCommandResult.Success(
                             $"[Landscapes] shore foam {renderer.WaterShoreFoam:0.00}. Look now.");
 
+                    case "depthscale":
+                        if (value != "on" && value != "off")
+                        {
+                            return TextCommandResult.Success(
+                                $"[Landscapes] water depth scale {(renderer.WaterDepthNormalized ? "on (vanilla 3000)" : "off (stretched ZFar)")}. "
+                                + "On locks vanilla and cached shore foam and underwater murkiness to vanilla's "
+                                + "3000-block far plane; off restores the stretched far-plane scale for A/B comparison. "
+                                + "This session only.");
+                        }
+                        renderer.WaterDepthNormalized = value == "on";
+                        return TextCommandResult.Success(
+                            $"[Landscapes] water depth scale {(renderer.WaterDepthNormalized ? "on (vanilla 3000)" : "off (stretched ZFar)")}. Look now.");
+
                     case "depth":
                         if (value != "on" && value != "off")
                             return TextCommandResult.Success(

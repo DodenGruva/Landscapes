@@ -129,9 +129,10 @@ public static class WaterDepthPassChecks
             "dry frames with zero cached water draws skip the full-res vhCachedWaterDepth texelFetch cleanly");
         c.True(murk.Contains("if (d < 1.0)") && murk.Contains("textureLod(liquidDepth, pixel / frameSize.xy, 0.0).r"),
             "vanilla-side water junction pixels read combined repaired liquidDepth so filtering never blends with 1.0 across the chunk edge");
-        c.True(murk.Contains("if (vhExactWaterDepth == 0) return getUnderwaterMurkiness();")
+        c.True(murk.Contains("if (vhExactWaterDepth == 0)")
+            && murk.Contains("texture(liquidDepth, gl_FragCoord.xy / frameSize.xy).r")
             && murk.Contains("if (vhExactWaterDepth == 0) return getSkyMurkiness();"),
-            "without this frame's images the engine's own helpers answer, as before");
+            "without this frame's images the fallback reads the engine's liquidDepth (with normalized depth scale) and sky helper");
         c.True(!finish.Contains("getUnderwaterMurkiness()") && !finish.Contains("getSkyMurkiness()")
             && !farseer.Contains("getSkyMurkiness()"),
             "cached ground, its fade to the sky and Farseer all read the exact picture");

@@ -394,7 +394,7 @@
                 // spread across the same footprint keep that scale for a fifth of the reads.
                 ivec2 pixel = ivec2(gl_FragCoord.xy);
                 ivec2 lastPixel = textureSize(vhShoreDepth, 0) - ivec2(1);
-                float ownDepth = vhLinearDepth(gl_FragCoord.z);
+                float ownDepth = linearDepth(gl_FragCoord.z);
                 float gapTotal = vhShoreGap(ownDepth, pixel, lastPixel)
                     + vhShoreGap(ownDepth, pixel + ivec2(2, 0), lastPixel)
                     + vhShoreGap(ownDepth, pixel + ivec2(-2, 0), lastPixel)

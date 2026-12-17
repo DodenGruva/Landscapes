@@ -58,6 +58,13 @@ DAY_BOOST_LINE = extract_cs_string("DayBoostLine")
 NORMAL_FLOOR_EXPR = extract_cs_string("NormalFloorExpr")
 WATER_SPECULAR_EXPR = extract_cs_string("WaterSpecularExpr")
 GROUND_FLASH_LINE = extract_cs_string("GroundFlashLine")
+WATER_DEPTH_ZFAR_ANCHOR = extract_cs_string("WaterDepthZFarDeclAnchor")
+WATER_DEPTH_NORM_DECL = extract_cs_string("WaterDepthNormDecl")
+WATER_DEPTH_SCALE_EXPR = extract_cs_string("WaterDepthScaleExpr")
+WATER_DEPTH_FOAM_ANCHOR = extract_cs_string("ChunkLiquidFoamDiffAnchor")
+WATER_DEPTH_FOAM_REPL = extract_cs_string("ChunkLiquidFoamDiffReplacement")
+WATER_DEPTH_MURK_ANCHOR = extract_cs_string("UnderwaterMurkReturnAnchor")
+WATER_DEPTH_MURK_REPL = extract_cs_string("UnderwaterMurkReturnReplacement")
 
 
 INJECTED_BASE_MATCH = re.search(r"internal const int InjectedSamplerUnitBase\s*=\s*(\d+);", patcher_cs)
@@ -300,6 +307,27 @@ def patch_fragment(source):
     return s
 
 
+def patch_water_depth_scale(source):
+    if WATER_DEPTH_NORM_DECL in source:
+        return source, False, False
+    assert source.count(WATER_DEPTH_ZFAR_ANCHOR) == 1, "expected unique zFar declaration"
+    foam_count = source.count(WATER_DEPTH_FOAM_ANCHOR)
+    murk_count = source.count(WATER_DEPTH_MURK_ANCHOR)
+    assert foam_count <= 1 and murk_count <= 1, f"duplicate water depth anchors: foam={foam_count}, murk={murk_count}"
+    s = source
+    patched_foam = False
+    patched_murk = False
+    if foam_count == 1:
+        s = s.replace(WATER_DEPTH_FOAM_ANCHOR, WATER_DEPTH_FOAM_REPL, 1)
+        patched_foam = True
+    if murk_count == 1:
+        s = s.replace(WATER_DEPTH_MURK_ANCHOR, WATER_DEPTH_MURK_REPL, 1)
+        patched_murk = True
+    if patched_foam or patched_murk:
+        s = s.replace(WATER_DEPTH_ZFAR_ANCHOR, WATER_DEPTH_ZFAR_ANCHOR + "\n" + WATER_DEPTH_NORM_DECL, 1)
+    return s, patched_foam, patched_murk
+
+
 def load_includes(assets):
     table = {}
     for folder in (assets / "shaderincludes", assets / "shaders"):
@@ -331,10 +359,10 @@ def with_prefix(code, prefix, version=None):
     return (f"#version {version}\n" if version else "") + prefix + code
 
 
-def engine_prefix(shadow_quality, use_ssbo=0, oit=0):
+def engine_prefix(shadow_quality, use_ssbo=0, oit=0, foam_effect=1):
     return (
         f"#define FXAA 1\n#define SSAOLEVEL 1\n#define NORMALVIEW 0\n#define BLOOM 1\n"
-        f"#define GODRAYS 1\n#define FOAMEFFECT 1\n#define SHINYEFFECT 1\n"
+        f"#define GODRAYS 1\n#define FOAMEFFECT {foam_effect}\n#define SHINYEFFECT 1\n"
         f"#define SHADOWQUALITY {shadow_quality}\n#define DYNLIGHTS 8\n#define USEOIT {oit}\n"
         f"#define USESSBO {use_ssbo}\n#define WAVINGSTUFF 1\n#define MINBRIGHT 0.0\n"
         f"#define MAXANIMATEDELEMENTS 46\n"
@@ -485,11 +513,18 @@ try:
         raw_f = expand_includes((game_assets / "shaders" / f"{name}.fsh").read_text(encoding="utf-8"), includes)
         pv = patch_vertex(raw_v)
         pf = patch_fragment(raw_f)
+        pf, patched_foam, patched_murk = patch_water_depth_scale(pf)
+        assert patched_foam == (name == "chunkliquid"), f"{name}: unexpected foam patch={patched_foam}"
+        assert patched_murk == (name != "instanced"), f"{name}: unexpected murk patch={patched_murk}"
         for oit in target_oits[name]:
             for sq in (2, 1, 0):
                 pref = engine_prefix(sq, use_ssbo=0, oit=oit)
                 p_id = gl.program(with_prefix(pv, pref), with_prefix(pf, pref))
                 compiled += 1
+                if name == "chunkliquid" and sq == 2:
+                    pref_nofoam = engine_prefix(sq, use_ssbo=0, oit=oit, foam_effect=0)
+                    gl.program(with_prefix(pv, pref_nofoam), with_prefix(pf, pref_nofoam))
+                    compiled += 1
 
                 # Self-proving negative control (dev.65 bug): without link-time seeding, evicted standard
                 # leaves sampler2DArray/sampler2DShadow on unit 0 alongside tex (sampler2D).
@@ -544,8 +579,27 @@ try:
             sampler_checked += 1
 
     assert self_check_proved, "unseeded standard negative control did not run"
+
+    # Murk-only particle shaders: must compile cleanly with vhWaterDepthNorm active and ZERO shadow samplers.
+    for pname in ("particlescube", "particlesquad"):
+        raw_v = expand_includes((game_assets / "shaders" / f"{pname}.vsh").read_text(encoding="utf-8"), includes)
+        raw_f = expand_includes((game_assets / "shaders" / f"{pname}.fsh").read_text(encoding="utf-8"), includes)
+        pf, p_foam, p_murk = patch_water_depth_scale(raw_f)
+        assert not p_foam and p_murk, f"{pname}: expected murk-only patch, got foam={p_foam}, murk={p_murk}"
+        assert "vhVanillaShadowsOn" not in pf, f"{pname} must not receive shadow injection"
+        p_oit = 1 if pname == "particlesquad" else 0
+        for sq in (2, 0):
+            pref = engine_prefix(sq, use_ssbo=0, oit=p_oit)
+            p_id = gl.program(with_prefix(raw_v, pref), with_prefix(pf, pref))
+            compiled += 1
+            norm_loc = gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(p_id, b"vhWaterDepthNorm")
+            assert norm_loc >= 0, f"{pname} [sq={sq}] missing active vhWaterDepthNorm uniform"
+            for inj in INJECTED_SAMPLER_NAMES:
+                inj_loc = gl.fn("GetUniformLocation", C.c_int, C.c_uint, C.c_char_p)(p_id, inj.encode("ascii"))
+                assert inj_loc < 0, f"{pname} [sq={sq}] unexpectedly contains shadow sampler {inj}"
+
     print(
-        f"compiled and linked {compiled} patched vanilla world shader variants ({sampler_checked} sampler-unit "
+        f"compiled and linked {compiled} patched vanilla world + particle shader variants ({sampler_checked} sampler-unit "
         f"checks passed, unseeded negative control proved) and the LOD depth pair on {game.name}"
     )
 
@@ -688,9 +742,9 @@ void main() {
         ])[2]
         return out[0]
 
-    def check(label, got, expected):
+    def check(label, got, expected, tol=2e-3):
         print(f"{label:<52} got {got:.3f}  expected {expected:.3f}")
-        assert abs(got - expected) < 2e-3, f"{label}: got {got}, expected {expected}"
+        assert abs(got - expected) < tol, f"{label}: got {got}, expected {expected}"
 
     check("sunlit under distant hill", eval_shadow(), 0.5)
     check("vanilla shadow under distant hill (no 2x)", eval_shadow(vanilla_b=0.5), 0.5)
@@ -1506,6 +1560,185 @@ void main() {
     assert r_bolt_open > 0.05 and r_bolt_hill < r_bolt_open * 0.2, (
         f"bolt hill shadow should block flash: open={r_bolt_open}, hill={r_bolt_hill}"
     )
-    print("all unified vanilla shadow checks passed")
+
+    # 7. GPU invariance check for ZFar-normalized shore foam, lava foam, foreground guard,
+    #    underwater murkiness (vanilla + real lodwatermurk.fsh exact/fallback), and liquid discard.
+    raw_water_base = expand_includes(
+        "#version 330 core\n#define SHADOWQUALITY 0\nconst vec4 rgbaFog = vec4(0.0);\n#include fogandlight.fsh\n#include underwatereffects.fsh\n",
+        includes,
+    )
+    mod_includes = load_includes(repo / "VintageHorizons" / "assets" / "dodenslandscapes")
+    lod_water_murk_src = mod_includes["lodwatermurk.fsh"]
+    patched_water_base, _, base_murk_ok = patch_water_depth_scale(raw_water_base)
+    assert base_murk_ok, "water GPU fixture failed to patch underwatereffects.fsh"
+    assert "return 1-(ldepth1+ldepth2+ldepth3)/3.0;" in patched_water_base, "sky murkiness must stay untouched"
+
+    water_fixture_vert = """#version 330 core
+uniform float testNdcZ = 0.0;
+void main() {
+    vec2 c = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    gl_Position = vec4(c * 2.0 - 1.0, testNdcZ, 1.0);
+}
+"""
+    water_fixture_frag = (
+        patched_water_base
+        + "\nuniform sampler2D depthTex;\nuniform float testOwnZ;\n"
+        + "uniform int testMode;\n"
+        + "out vec4 outCol;\n"
+        + "void main() {\n"
+        + "    if (testMode == 0) {\n"
+        + "        // Vanilla patched shore-foam gap + foreground guard (chunkliquid.fsh:175-188).\n"
+        + "        float ownDepth = linearDepth(testOwnZ);\n"
+        + "        float x = gl_FragCoord.x / frameSize.x;\n"
+        + "        float y = gl_FragCoord.y / frameSize.y;\n"
+        + "        float diffTotal = 0.0;\n"
+        + "        int range = 2;\n"
+        + "        for (int dx = -range; dx <= range; dx++) {\n"
+        + "            for (int dy = -range; dy <= range; dy++) {\n"
+        + "                " + WATER_DEPTH_FOAM_REPL + "\n"
+        + "                if (diff < 0.001) diffTotal += abs(diff);\n"
+        + "            }\n"
+        + "        }\n"
+        + "        diffTotal /= (4.0 * float(range * range));\n"
+        + "        diffTotal = min(diffTotal, 0.05);\n"
+        + "        float waterFoam = clamp(1.0 - diffTotal * 1500.0, 0.0, 1.0);\n"
+        + "        float lavaFoam = clamp(1.0 - diffTotal * 1000.0, 0.0, 1.0);\n"
+        + "        outCol = vec4(waterFoam, lavaFoam, diffTotal * 20.0, 1.0);\n"
+        + "    } else if (testMode == 1) {\n"
+        + "        // Real patched getUnderwaterMurkiness() + getSkyMurkiness() using real gl_FragCoord.z.\n"
+        + "        float murk = getUnderwaterMurkiness();\n"
+        + "        float skyMurk = getSkyMurkiness();\n"
+        + "        float discarded = max(0.0, murk) > 0.05 ? 1.0 : 0.0;\n"
+        + "        outCol = vec4(murk, skyMurk, discarded, 1.0);\n"
+        + "    } else {\n"
+        + "        // Cached vhShoreGap normalization check (lodfragmentinputs.fsh).\n"
+        + "        float ownDepth = linearDepth(testOwnZ);\n"
+        + "        float scene = texelFetch(depthTex, ivec2(0), 0).r;\n"
+        + "        float depthScale = vhWaterDepthNorm != 0 ? zFar / 3000.0 : 1.0;\n"
+        + "        float gap = (ownDepth - linearDepth(scene)) * depthScale;\n"
+        + "        float posGap = gap < 0.001 ? abs(gap) : 0.0;\n"
+        + "        float cachedFoam = clamp(1.0 - min(posGap * 25.0 / 16.0, 0.05) * 1500.0, 0.0, 1.0);\n"
+        + "        outCol = vec4(cachedFoam, posGap * 20.0, 0.0, 1.0);\n"
+        + "    }\n"
+        + "}\n"
+    )
+    water_prog = gl.program(water_fixture_vert, water_fixture_frag)
+
+    cached_murk_frag = (
+        raw_water_base
+        + "\n"
+        + lod_water_murk_src
+        + "\nout vec4 outCol;\nvoid main() { outCol = vec4(vhUnderwaterMurkiness(), vhSkyMurkiness(), 0.0, 1.0); }\n"
+    )
+    cached_murk_prog = gl.program(water_fixture_vert, cached_murk_frag)
+
+    def encode_ndc_z(eye, zn, zf):
+        return (zf + zn - 2.0 * zn * zf / eye) / (zf - zn)
+
+    def encode_z(eye, zn, zf):
+        return 0.5 * (encode_ndc_z(eye, zn, zf) + 1.0)
+
+    def eval_water(mode, zn, zf, own_z, bed_ndc_z, depth_tex_val, liq_tex_val=1.0, norm=1, cam_uw=0.0):
+        gl.fn("UseProgram", None, C.c_uint)(water_prog)
+        gl.uniform(water_prog, "testNdcZ", bed_ndc_z)
+        gl.uniform(water_prog, "zNear", zn)
+        gl.uniform(water_prog, "zFar", zf)
+        gl.uniform(water_prog, "frameSize", (4.0, 4.0))
+        gl.uniform(water_prog, "cameraUnderwater", cam_uw)
+        gl.uniform(water_prog, "testOwnZ", own_z)
+        gl.uniform(water_prog, "testMode", mode, integer=True)
+        gl.uniform(water_prog, "vhWaterDepthNorm", norm, integer=True)
+        return gl.render_target(
+            water_prog, 4, 4,
+            [("depthTex", 4, 4, [depth_tex_val] * 64), ("liquidDepth", 4, 4, [liq_tex_val] * 64)],
+        )[2]
+
+    def eval_cached_murk(zn, zf, bed_ndc_z, liq_val, exact_flag, norm=1, cam_uw=0.0):
+        gl.fn("UseProgram", None, C.c_uint)(cached_murk_prog)
+        gl.uniform(cached_murk_prog, "testNdcZ", bed_ndc_z)
+        gl.uniform(cached_murk_prog, "zNear", zn)
+        gl.uniform(cached_murk_prog, "zFar", zf)
+        gl.uniform(cached_murk_prog, "frameSize", (4.0, 4.0))
+        gl.uniform(cached_murk_prog, "cameraUnderwater", cam_uw)
+        gl.uniform(cached_murk_prog, "vhWaterDepthNorm", norm, integer=True)
+        gl.uniform(cached_murk_prog, "vhExactWaterDepth", exact_flag, integer=True)
+        gl.uniform(cached_murk_prog, "vhVanillaWaterLinear", 0, integer=True)
+        gl.uniform(cached_murk_prog, "vhCachedWaterHasCoverage", 1, integer=True)
+        return gl.render_target(
+            cached_murk_prog, 4, 4,
+            [
+                ("liquidDepth", 4, 4, [liq_val] * 64),
+                ("vanillaWaterDepth", 4, 4, [1.0] * 64),
+                ("vhCachedWaterDepth", 4, 4, [liq_val] * 64),
+            ],
+        )[2]
+
+    for zn in (0.025, 0.1):
+        ref_foam = eval_water(0, zn, 3000.0, encode_z(50.0, zn, 3000.0), 0.0, encode_z(50.8, zn, 3000.0), norm=1)
+        ref_murk = eval_water(1, zn, 3000.0, 0.0, encode_ndc_z(53.0, zn, 3000.0), 1.0, encode_z(50.0, zn, 3000.0), norm=1)
+        ref_cached = eval_water(2, zn, 3000.0, encode_z(50.0, zn, 3000.0), 0.0, encode_z(50.8, zn, 3000.0), norm=1)
+        assert 0.3 < ref_foam[0] < 0.45, f"expected partial vanilla foam at 0.8m gap, got {ref_foam[0]}"
+        assert 0.3 < ref_murk[0] < 0.4, f"expected ~0.35 vanilla murk at 3.0m gap, got {ref_murk[0]}"
+
+        for zf in (3000.0, 8704.0, 16896.0, 33280.0):
+            own_z = encode_z(50.0, zn, zf)
+            bed08_z = encode_z(50.8, zn, zf)
+            bed30_ndc = encode_ndc_z(53.0, zn, zf)
+            got_foam = eval_water(0, zn, zf, own_z, 0.0, bed08_z, norm=1)
+            got_murk = eval_water(1, zn, zf, 0.0, bed30_ndc, 1.0, own_z, norm=1)
+            got_cached = eval_water(2, zn, zf, own_z, 0.0, bed08_z, norm=1)
+            check(f"GPU water foam invariant zn={zn} zf={zf}", got_foam[0], ref_foam[0], 0.015)
+            check(f"GPU lava foam invariant zn={zn} zf={zf}", got_foam[1], ref_foam[1], 0.015)
+            check(f"GPU cached shore foam matches vanilla zn={zn} zf={zf}", got_cached[0], ref_cached[0], 0.015)
+            check(f"GPU vanilla murkiness invariant zn={zn} zf={zf}", got_murk[0], ref_murk[0], 0.015)
+
+            for exact_flag in (0, 1):
+                got_cm = eval_cached_murk(zn, zf, bed30_ndc, own_z, exact_flag, norm=1)
+                check(f"GPU lodwatermurk.fsh exact={exact_flag} invariant zn={zn} zf={zf}", got_cm[0], ref_murk[0], 0.015)
+
+            # Foreground grass rejection at 3.0m threshold (2m passes, 4m rejected).
+            fg_near = eval_water(0, zn, zf, own_z, 0.0, encode_z(48.0, zn, zf), norm=1)
+            fg_far = eval_water(0, zn, zf, own_z, 0.0, encode_z(46.0, zn, zf), norm=1)
+            assert fg_near[2] > 0.01 and fg_far[2] < 1e-5, (
+                f"foreground 3m guard failed zn={zn} zf={zf}: near={fg_near[2]}, far={fg_far[2]}"
+            )
+
+            # Clear depth (1.0): zero murk, unmodified sky murk (never blown up by zFar/3000), zero foam.
+            clr_murk = eval_water(1, zn, zf, 0.0, bed30_ndc, 1.0, 1.0, norm=1)
+            clr_murk_unnorm = eval_water(1, zn, zf, 0.0, bed30_ndc, 1.0, 1.0, norm=0)
+            clr_foam = eval_water(0, zn, zf, own_z, 0.0, 1.0, norm=1)
+            check(f"GPU clear liquidDepth murk==0 zn={zn} zf={zf}", clr_murk[0], 0.0, 1e-5)
+            check(f"GPU clear liquidDepth skyMurk untouched zn={zn} zf={zf}", clr_murk[1], clr_murk_unnorm[1], 1e-5)
+            check(f"GPU clear sceneDepth foam==0 zn={zn} zf={zf}", clr_foam[0], 0.0, 1e-5)
+            for exact_flag in (0, 1):
+                clr_cm = eval_cached_murk(zn, zf, bed30_ndc, 1.0, exact_flag, norm=1)
+                check(f"GPU lodwatermurk.fsh exact={exact_flag} clear murk==0 zn={zn} zf={zf}", clr_cm[0], 0.0, 1e-5)
+                check(f"GPU lodwatermurk.fsh exact={exact_flag} clear skyMurk untouched zn={zn} zf={zf}", clr_cm[1], clr_murk_unnorm[1], 1e-5)
+
+            # Submerged camera guard returns 0 murkiness.
+            uw_murk = eval_water(1, zn, zf, 0.0, bed30_ndc, 1.0, own_z, norm=1, cam_uw=1.0)
+            check(f"GPU submerged camera murk==0 zn={zn} zf={zf}", uw_murk[0], 0.0, 1e-5)
+
+            # chunkliquid.fsh:85-86 discard threshold (~0.429m in zero fog).
+            disc_below = eval_water(1, zn, zf, 0.0, encode_ndc_z(50.3, zn, zf), 1.0, own_z, norm=1)
+            disc_above = eval_water(1, zn, zf, 0.0, encode_ndc_z(50.6, zn, zf), 1.0, own_z, norm=1)
+            check(f"GPU discard below 0.43m zn={zn} zf={zf}", disc_below[2], 0.0, 1e-5)
+            check(f"GPU discard above 0.43m zn={zn} zf={zf}", disc_above[2], 1.0, 1e-5)
+
+        # Negative control / A/B toggle: vhWaterDepthNorm == 0 reproduces legacy stretched foam & murk at zFar=16896.
+        own_16k = encode_z(50.0, zn, 16896.0)
+        deep_16k = encode_z(54.0, zn, 16896.0)
+        norm_deep_foam = eval_water(0, zn, 16896.0, own_16k, 0.0, deep_16k, norm=1)[0]
+        unnorm_deep_foam = eval_water(0, zn, 16896.0, own_16k, 0.0, deep_16k, norm=0)[0]
+        assert norm_deep_foam < 0.001 and unnorm_deep_foam > 0.4, (
+            f"4m deep water A/B failed zn={zn}: norm={norm_deep_foam}, legacy={unnorm_deep_foam}"
+        )
+        norm_cm = eval_cached_murk(zn, 16896.0, encode_ndc_z(53.0, zn, 16896.0), own_16k, 1, norm=1)[0]
+        unnorm_cm = eval_cached_murk(zn, 16896.0, encode_ndc_z(53.0, zn, 16896.0), own_16k, 1, norm=0)[0]
+        assert norm_cm > 0.30 and unnorm_cm < 0.08, (
+            f"cached murk A/B failed zn={zn}: norm={norm_cm}, legacy={unnorm_cm}"
+        )
+
+    print("all unified vanilla shadow and water depth-scale checks passed")
 finally:
     gl.close()

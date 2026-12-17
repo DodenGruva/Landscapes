@@ -163,9 +163,13 @@ public static class StaticAssetChecks
             "the shared helper uses screen-space water depth and the engine's submerged-camera guard");
         c.True(fragment.Contains("#include underwatereffects.fsh")
             && fragment.Contains("groundMurk = vhUnderwaterMurkiness();")
-            && fragment.Contains("if (vhExactWaterDepth == 0) return getUnderwaterMurkiness();")
-            && fragment.Contains("return clamp(max(0.0, fdepth - ldepth) * 350.0, 0.0, 1.0);"),
-            "cached ground uses the engine helper's own formula instead of approximating optical depth");
+            && fragment.Contains("const float VH_VANILLA_ZFAR = 3000.0;")
+            && fragment.Contains("uniform int vhWaterDepthNorm = 1;")
+            && fragment.Contains("float depthScale = vhWaterDepthNorm != 0 ? zFar / VH_VANILLA_ZFAR : 1.0;")
+            && fragment.Contains("return clamp(max(0.0, fdepth - ldepth) * (350.0 * depthScale), 0.0, 1.0);"),
+            "cached ground uses vanilla's underwater murkiness formula normalized to vanilla's 3000-block reference far plane on both exact and fallback paths");
+        c.True(!fragment.Contains("if (vhExactWaterDepth == 0) return getUnderwaterMurkiness();", StringComparison.Ordinal),
+            "fallback exact-depth path flows through the same normalized murk calculation instead of bypassing it");
         c.True(fragment.Contains("if (!translucent && waterGroundMurk == 1)\n    {\n        groundMurk = vhUnderwaterMurkiness();"),
             "the extra depth reads apply to ground alone and remain independently switchable");
         c.True(fragment.Contains("groundFog = clamp(fogAmount - 50.0 * groundMurk, 0.0, 1.0);"),
@@ -3543,10 +3547,16 @@ public static class StaticAssetChecks
         c.True(water.Contains("surfaceLight * diff * 0.3 * waterAmount", StringComparison.Ordinal)
             && water.Contains("bright * grain / 10.0 * foamAmount", StringComparison.Ordinal),
             "shore foam scales by the light, as vanilla's rgba does, and the accepted 1.6 stays on the grain");
-        c.True(water.Contains("uniform float vhZFar;", StringComparison.Ordinal)
-            && water.Contains("float ownDepth = vhLinearDepth(gl_FragCoord.z);", StringComparison.Ordinal)
-            && !water.Contains("ownDepth = linearDepth(", StringComparison.Ordinal),
-            "shore foam takes its planes under its own names and leaves the accepted murk's alone");
+        c.True(water.Contains("float ownDepth = linearDepth(gl_FragCoord.z);", StringComparison.Ordinal)
+            && water.Contains("float depthScale = vhWaterDepthNorm != 0 ? zFar / VH_VANILLA_ZFAR : 1.0;", StringComparison.Ordinal)
+            && water.Contains("float gap = (ownDepth - linearDepth(scene)) * depthScale;", StringComparison.Ordinal)
+            && !water.Contains("uniform float vhZFar;", StringComparison.Ordinal)
+            && !water.Contains("vhLinearDepth(", StringComparison.Ordinal),
+            "shore foam uses fogandlight's live linearDepth and normalizes signed depth gaps to vanilla's 3000-block far plane");
+        c.True(rend.Contains("public bool WaterDepthNormalized", StringComparison.Ordinal)
+            && rend.Contains("prog.Uniform(\"vhWaterDepthNorm\", WaterDepthNormalized ? 1 : 0);", StringComparison.Ordinal)
+            && mod.Contains("case \"depthscale\":", StringComparison.Ordinal),
+            "the session-only .dlwater depthscale A/B toggles vhWaterDepthNorm across cached and patched vanilla shaders");
         c.True(rend.Contains("float waterShoreFoam = 1f;", StringComparison.Ordinal)
             && mod.Contains("shore [0-2]", StringComparison.Ordinal),
             "vanilla's own strength is the default and a live switch compares it");

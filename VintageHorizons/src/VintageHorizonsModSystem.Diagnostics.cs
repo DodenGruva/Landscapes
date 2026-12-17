@@ -233,6 +233,7 @@ public partial class VintageHorizonsModSystem
         Entry(lines, ".dlwater foam", Number(renderer.WaterFoam, "0.00"));
         Entry(lines, ".dlwater shore", Number(renderer.WaterShoreFoam, "0.00"));
         Entry(lines, ".dlwater shore paint", renderer.WaterShorePaint ? "on" : "off");
+        Entry(lines, ".dlwater depthscale", renderer.WaterDepthNormalized);
         Entry(lines, ".dlwater depth", renderer.WaterDepthShading);
         Entry(lines, ".dlwater alpha", Number(renderer.WaterMaxAlpha, "0.00"));
         Entry(lines, ".dlwater clarity", Number(renderer.WaterClarity, "0.0") + " blocks");

@@ -31,18 +31,28 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
     readonly List<MethodBase> patchedMethods = new();
     readonly HashSet<int> activeProgramIds = new();
     readonly Dictionary<(string PassName, bool Oit), int> activeByKey = new();
+    readonly ConditionalWeakTable<ShaderProgramBase, object> waterDepthPrograms = new();
+    static readonly object WaterDepthMarker = new();
     readonly HashSet<string> failedPasses = new(StringComparer.Ordinal);
+    readonly HashSet<string> waterDepthLoggedPasses = new(StringComparer.Ordinal);
     readonly ConditionalWeakTable<ShaderProgram, OriginalSources> pendingOriginals = new();
 
     Action<ShaderProgramBase>? onShaderUse;
     ILogger? logger;
+    int waterDepthNormalized = 1;
     bool installed;
     bool recovering;
 
-    sealed class OriginalSources(string vertexCode, string fragmentCode)
+    sealed class OriginalSources(
+        string vertexCode,
+        string fragmentCode,
+        bool shadowsPatched,
+        bool waterDepthPatched)
     {
         public string VertexCode { get; } = vertexCode;
         public string FragmentCode { get; } = fragmentCode;
+        public bool ShadowsPatched { get; } = shadowsPatched;
+        public bool WaterDepthPatched { get; } = waterDepthPatched;
     }
 
     internal static readonly string[] TargetPrograms =
@@ -136,6 +146,12 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
     internal int FailedPassCount => failedPasses.Count;
     internal bool Installed => installed;
 
+    internal bool WaterDepthNormalized
+    {
+        get => Volatile.Read(ref waterDepthNormalized) != 0;
+        set => Volatile.Write(ref waterDepthNormalized, value ? 1 : 0);
+    }
+
     internal bool Install(ILogger log, Action<ShaderProgramBase> bindCallback)
     {
         if (installed) return true;
@@ -207,35 +223,81 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
 
     void OnLoadShaderProgram(ShaderProgram program)
     {
-        if (recovering || program == null) return;
+        if (recovering || program == null || program.FragmentShader == null) return;
         string? passName = program.PassName;
-        if (!IsShadowTarget(passName) || failedPasses.Contains(passName!)) return;
-        if (!string.IsNullOrEmpty(program.AssetDomain)
-            && !string.Equals(program.AssetDomain, "game", StringComparison.OrdinalIgnoreCase))
-            return;
-        if (program.VertexShader == null || program.FragmentShader == null) return;
-        if (!program.includes.Contains("fogandlight.fsh")
-            || !program.includes.Contains("fogandlight.vsh")
-            || !program.includes.Contains("shadowcoords.vsh"))
+        if (string.Equals(program.AssetDomain, "dodenslandscapes", StringComparison.OrdinalIgnoreCase))
             return;
 
-        string originalVert = program.VertexShader.Code;
+        bool isGameDomain = string.IsNullOrEmpty(program.AssetDomain)
+            || string.Equals(program.AssetDomain, "game", StringComparison.OrdinalIgnoreCase);
+
+        string originalVert = program.VertexShader?.Code ?? "";
         string originalFrag = program.FragmentShader.Code;
-        if (!TryPatchVertex(originalVert, out string patchedVert, out string vertReason))
+        string nextVert = originalVert;
+        string nextFrag = originalFrag;
+        bool shadowsPatched = false;
+        bool waterDepthPatched = false;
+
+        // 1. Unified vanilla shadow injection (game-domain world shaders with shadowcoords.vsh).
+        if (isGameDomain && IsShadowTarget(passName) && !failedPasses.Contains(passName!)
+            && program.VertexShader != null
+            && program.includes.Contains("fogandlight.fsh")
+            && program.includes.Contains("fogandlight.vsh")
+            && program.includes.Contains("shadowcoords.vsh"))
         {
-            FailPass(passName!, "vertex anchor missing: " + vertReason);
-            return;
+            if (!TryPatchVertex(originalVert, out string patchedVert, out string vertReason))
+            {
+                FailPass(passName!, "vertex anchor missing: " + vertReason);
+            }
+            else if (!TryPatchFragment(originalFrag, out string patchedFrag, out string fragReason))
+            {
+                FailPass(passName!, "fragment anchor missing: " + fragReason);
+            }
+            else
+            {
+                nextVert = patchedVert;
+                nextFrag = patchedFrag;
+                shadowsPatched = true;
+            }
         }
-        if (!TryPatchFragment(originalFrag, out string patchedFrag, out string fragReason))
+
+        // 2. ZFar-invariant water shore foam and underwater murkiness (independent of shadow gate
+        //    so particles and shadow-fallback passes still normalize depth differences to vanilla's
+        //    3,000-block reference far plane, and a missing water anchor never drops shadows).
+        bool expectsFoam = string.Equals(passName, "chunkliquid", StringComparison.Ordinal);
+        bool expectsMurk = program.includes.Contains("underwatereffects.fsh");
+        if (program.includes.Contains("fogandlight.fsh") && (expectsFoam || expectsMurk))
         {
-            FailPass(passName!, "fragment anchor missing: " + fragReason);
-            return;
+            if (TryPatchWaterDepthScale(
+                    nextFrag, out string waterPatchedFrag, out bool patchedFoam, out bool patchedMurk,
+                    out string? waterDiagnostic))
+            {
+                nextFrag = waterPatchedFrag;
+                waterDepthPatched = true;
+            }
+
+            string label = passName ?? "unknown";
+            if (waterDiagnostic != null)
+            {
+                LogWaterDepthWarningOnce(label, waterDiagnostic);
+            }
+            else
+            {
+                if (expectsFoam && !patchedFoam)
+                    LogWaterDepthWarningOnce(label + ":foam", "shore-foam depth anchor missing");
+                if (expectsMurk && !patchedMurk)
+                    LogWaterDepthWarningOnce(label + ":murk", "underwater-murkiness anchor missing");
+            }
         }
+
+        if (!shadowsPatched && !waterDepthPatched) return;
 
         pendingOriginals.Remove(program);
-        pendingOriginals.Add(program, new OriginalSources(originalVert, originalFrag));
-        program.VertexShader.Code = patchedVert;
-        program.FragmentShader.Code = patchedFrag;
+        pendingOriginals.Add(program, new OriginalSources(
+            originalVert, originalFrag, shadowsPatched, waterDepthPatched));
+        if (shadowsPatched && program.VertexShader != null)
+            program.VertexShader.Code = nextVert;
+        program.FragmentShader.Code = nextFrag;
     }
 
     void OnAfterCompile(ShaderProgram program, ref bool result)
@@ -246,43 +308,60 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
 
         string passName = program.PassName ?? "unknown";
         var key = (passName, program.Oit);
-        if (result && !program.LoadError && program.ProgramId > 0
-            && program.HasUniform("vhVanillaShadowsOn"))
+        bool shadowsOk = !originals.ShadowsPatched || program.HasUniform("vhVanillaShadowsOn");
+        if (result && !program.LoadError && program.ProgramId > 0 && shadowsOk)
         {
-            AssignNonCollidingSamplerUnits(program.textureLocations);
-            // Seed every patched link's injected sampler units immediately at link time so programs
-            // evicted from activeByKey (same-name mod shaders such as standard, entityanimated and
-            // instanced) never leave sampler2DArray/sampler2DShadow uniforms on unit 0 alongside
-            // engine sampler2D uniforms (0.5.4-dev.66).
-            int seeded = SeedInjectedSamplerUnits(program);
-            bool replaced = activeByKey.TryGetValue(key, out int previousId);
-            if (replaced)
+            if (originals.ShadowsPatched)
             {
-                activeProgramIds.Remove(previousId);
-                activeByKey.Remove(key);
+                AssignNonCollidingSamplerUnits(program.textureLocations);
+                // Seed every patched link's injected sampler units immediately at link time so programs
+                // evicted from activeByKey (same-name mod shaders such as standard, entityanimated and
+                // instanced) never leave sampler2DArray/sampler2DShadow uniforms on unit 0 alongside
+                // engine sampler2D uniforms (0.5.4-dev.66).
+                int seeded = SeedInjectedSamplerUnits(program);
+                bool replaced = activeByKey.TryGetValue(key, out int previousId);
+                if (replaced)
+                {
+                    activeProgramIds.Remove(previousId);
+                    activeByKey.Remove(key);
+                }
+                activeByKey[key] = program.ProgramId;
+                activeProgramIds.Add(program.ProgramId);
+                try
+                {
+                    logger?.Detail(
+                        "[Landscapes] vanilla shadow shader '{0}' (oit={1}, id={2}): seeded {3}/{4} injected sampler units{5}.",
+                        passName, program.Oit, program.ProgramId, seeded, InjectedSamplerNames.Length,
+                        replaced ? $"; replaced previous hooked id={previousId}" : "");
+                }
+                catch
+                {
+                }
             }
-            activeByKey[key] = program.ProgramId;
-            activeProgramIds.Add(program.ProgramId);
-            try
+
+            if (originals.WaterDepthPatched
+                && program.uniformLocations.TryGetValue("vhWaterDepthNorm", out int normLoc)
+                && normLoc >= 0)
             {
-                logger?.Detail(
-                    "[Landscapes] vanilla shadow shader '{0}' (oit={1}, id={2}): seeded {3}/{4} injected sampler units{5}.",
-                    passName, program.Oit, program.ProgramId, seeded, InjectedSamplerNames.Length,
-                    replaced ? $"; replaced previous hooked id={previousId}" : "");
+                waterDepthPrograms.Remove(program);
+                waterDepthPrograms.Add(program, WaterDepthMarker);
             }
-            catch
-            {
-            }
+
             return;
         }
 
         // Fail open: restore untouched vanilla shader code and recompile cleanly.
-        FailPass(passName, "injected shader failed to compile; restored vanilla shader");
+        if (originals.ShadowsPatched)
+            FailPass(passName, "injected shader failed to compile; restored vanilla shader");
+        else
+            LogWaterDepthWarningOnce(passName, "water depth-scale shader failed to compile; restored vanilla shader");
+
         recovering = true;
         try
         {
             program.LoadError = false;
-            program.VertexShader.Code = originals.VertexCode;
+            if (originals.ShadowsPatched && program.VertexShader != null)
+                program.VertexShader.Code = originals.VertexCode;
             program.FragmentShader.Code = originals.FragmentCode;
             program.uniformLocations.Clear();
             program.textureLocations.Clear();
@@ -329,15 +408,32 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
 
     void OnAfterShaderUse(ShaderProgramBase program)
     {
-        if (program == null || !activeProgramIds.Contains(program.ProgramId)) return;
-        try
+        if (program == null) return;
+        int programId = program.ProgramId;
+        if (activeProgramIds.Contains(programId))
         {
-            onShaderUse?.Invoke(program);
+            try
+            {
+                onShaderUse?.Invoke(program);
+            }
+            catch (Exception e)
+            {
+                activeProgramIds.Remove(programId);
+                FailPass(program.PassName ?? "unknown", "uniform bind failed: " + e.Message);
+            }
         }
-        catch (Exception e)
+
+        if (waterDepthPrograms.TryGetValue(program, out _))
         {
-            activeProgramIds.Remove(program.ProgramId);
-            FailPass(program.PassName ?? "unknown", "uniform bind failed: " + e.Message);
+            try
+            {
+                program.Uniform("vhWaterDepthNorm", Volatile.Read(ref waterDepthNormalized));
+            }
+            catch (Exception e)
+            {
+                waterDepthPrograms.Remove(program);
+                LogWaterDepthWarningOnce(program.PassName ?? "unknown", "depth-scale bind failed: " + e.Message);
+            }
         }
     }
 
@@ -353,11 +449,24 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
         }
     }
 
+    void LogWaterDepthWarningOnce(string key, string reason)
+    {
+        if (!waterDepthLoggedPasses.Add(key)) return;
+        try
+        {
+            logger?.Warning("[Landscapes] vanilla water depth-scale skipped '{0}' ({1}).", key, reason);
+        }
+        catch
+        {
+        }
+    }
+
     public void Dispose()
     {
         Interlocked.CompareExchange(ref active, null, this);
         activeProgramIds.Clear();
         activeByKey.Clear();
+        waterDepthPrograms.Clear();
         if (!installed) return;
         try
         {
@@ -923,6 +1032,90 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
     /// </summary>
     internal const string GroundFlashLine =
         "if (vhGroundFlashCount > 0) rgbaPixel.rgb += vhGroundFlash(rgbaPixel.rgb);\n\t";
+
+    // ---- ZFar-invariant water shore foam & underwater murkiness (0.5.5-dev.32) ----
+    // Vanilla Camera.ZFar is 3000.0; fogandlight.fsh's linearDepth() returns eyeDepth / zFar.
+    // Lifting MainCamera.ZFar for distant terrain and Farseer silhouettes shrinks linearDepth()
+    // by 3000 / zFar, inflating chunkliquid's shore-foam depth cutoff and weakening
+    // underwatereffects.fsh's underwater murkiness by the same factor. Rescaling only those two
+    // depth-difference call sites preserves getSkyMurkiness() (where depthSample == 1.0 must stay
+    // 1.0) and stays synchronized with zFar with an A/B toggle (vhWaterDepthNorm, default 1).
+    internal const float VanillaReferenceZFar = 3000f;
+    internal const string WaterDepthZFarDeclAnchor = "uniform float zFar = 1500.0;";
+    internal const string WaterDepthNormDecl = "uniform int vhWaterDepthNorm = 1;";
+    internal const string WaterDepthScaleExpr = "(vhWaterDepthNorm != 0 ? zFar / 3000.0 : 1.0)";
+    internal const string ChunkLiquidFoamDiffAnchor =
+        "float diff = ownDepth - linearDepth(texture(depthTex, vec2(x + dx/frameSize.x, y + dy/frameSize.y)).x);";
+    internal const string ChunkLiquidFoamDiffReplacement =
+        "float diff = (ownDepth - linearDepth(texture(depthTex, vec2(x + dx/frameSize.x, y + dy/frameSize.y)).x)) * "
+        + WaterDepthScaleExpr + ";";
+    internal const string UnderwaterMurkReturnAnchor =
+        "return clamp(max(0.0, fdepth - ldepth)*350.0, 0.0, 1.0);";
+    internal const string UnderwaterMurkReturnReplacement =
+        "return clamp(max(0.0, fdepth - ldepth) * (350.0 * " + WaterDepthScaleExpr + "), 0.0, 1.0);";
+
+    internal static bool TryPatchWaterDepthScale(
+        string source,
+        out string patched,
+        out bool patchedFoam,
+        out bool patchedMurk,
+        out string? diagnostic)
+    {
+        patched = source;
+        patchedFoam = false;
+        patchedMurk = false;
+        diagnostic = null;
+
+        if (source.Contains(WaterDepthNormDecl, StringComparison.Ordinal))
+            return false;
+
+        int zFarDeclCount = CountOccurrences(source, WaterDepthZFarDeclAnchor);
+        if (zFarDeclCount != 1)
+        {
+            diagnostic = zFarDeclCount == 0 ? "zFar declaration missing" : "zFar declaration duplicated";
+            return false;
+        }
+
+        int foamCount = CountOccurrences(source, ChunkLiquidFoamDiffAnchor);
+        int murkCount = CountOccurrences(source, UnderwaterMurkReturnAnchor);
+        if (foamCount > 1)
+            diagnostic = "shore-foam depth anchor duplicated";
+        if (murkCount > 1)
+            diagnostic = diagnostic == null
+                ? "underwater-murkiness anchor duplicated"
+                : diagnostic + "; underwater-murkiness anchor duplicated";
+
+        string s = source;
+        if (foamCount == 1)
+        {
+            s = ReplaceOnce(s, ChunkLiquidFoamDiffAnchor, ChunkLiquidFoamDiffReplacement);
+            patchedFoam = true;
+        }
+        if (murkCount == 1)
+        {
+            s = ReplaceOnce(s, UnderwaterMurkReturnAnchor, UnderwaterMurkReturnReplacement);
+            patchedMurk = true;
+        }
+
+        if (!patchedFoam && !patchedMurk)
+            return false;
+
+        s = ReplaceOnce(s, WaterDepthZFarDeclAnchor, WaterDepthZFarDeclAnchor + "\n" + WaterDepthNormDecl);
+        patched = s;
+        return true;
+    }
+
+    static int CountOccurrences(string source, string target)
+    {
+        int count = 0;
+        int idx = 0;
+        while ((idx = source.IndexOf(target, idx, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            idx += target.Length;
+        }
+        return count;
+    }
 
     static string InjectDebugAfterAnchor(string source, string fnAnchor)
     {

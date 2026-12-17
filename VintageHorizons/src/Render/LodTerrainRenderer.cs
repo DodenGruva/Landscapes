@@ -1269,6 +1269,23 @@ public partial class LodTerrainRenderer : IRenderer
     public bool WaterShorePaint { get; set; }
 
     /// <summary>
+    /// Normalize water shore-foam and underwater-murkiness depth differences from the extended
+    /// camera far plane back to vanilla's 3,000-block reference plane on both vanilla and cached
+    /// shaders. Session-only diagnostic A/B (<c>.dlwater depthscale on|off</c>); default on.
+    /// </summary>
+    public bool WaterDepthNormalized
+    {
+        get => waterDepthNormalized;
+        set
+        {
+            waterDepthNormalized = value;
+            if (vanillaShadowPatcher != null)
+                vanillaShadowPatcher.WaterDepthNormalized = value;
+        }
+    }
+    bool waterDepthNormalized = true;
+
+    /// <summary>
     /// The highest pre-texture Fresnel alpha cached water may reach, 0.05 to 2. Vanilla clamps
     /// this exact intermediate value to 2 before climate-mapped texture alpha and foam reduce or
     /// raise it into the final 0..1 material alpha. Lower values deliberately expose more of the
@@ -9248,6 +9265,7 @@ public partial class LodTerrainRenderer : IRenderer
         prog.Uniform("waterGlint", waterGlint);
         prog.Uniform("waterFoam", waterFoam);
         prog.Uniform("waterShoreFoam", WaterShorePaint ? -1f : waterShoreFoam);
+        prog.Uniform("vhWaterDepthNorm", WaterDepthNormalized ? 1 : 0);
         prog.Uniform("waterMaxAlpha", Math.Clamp(WaterMaxAlpha, 0.05f, 2f));
 
         // Everything the engine's own liquid shader reads, under mod-owned names so no
