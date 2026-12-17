@@ -132,90 +132,47 @@ public static class DistantAntiAliasingChecks
 
     static void CompareAndCommit(Check c)
     {
-        // Session comparison mode parsing & effective dial isolation (M1.1)
+        // Session comparison mode parsing & effective dial isolation (M6: Current = promoted probe-120, Legacy = 0.5.4)
         c.True(LodTaaCompare.TryParseMode("current", out LodTaaCompareMode mode)
             && mode == LodTaaCompareMode.Current, "compare current parses to Current");
         c.True(LodTaaCompare.TryParseMode("clear", out mode)
             && mode == LodTaaCompareMode.Current, "compare clear maps to Current");
-        c.True(LodTaaCompare.TryParseMode("TRIAL", out mode)
-            && mode == LodTaaCompareMode.Trial, "compare trial parses case-insensitively");
-        c.True(LodTaaCompare.TryParseMode("adaptive", out mode)
-            && mode == LodTaaCompareMode.Adaptive, "compare adaptive parses cleanly");
-        c.True(LodTaaCompare.TryParseMode("adaptive-round", out mode)
-            && mode == LodTaaCompareMode.AdaptiveRound, "compare adaptive-round parses cleanly");
-        c.True(LodTaaCompare.TryParseMode("adaptive-m4", out mode)
-            && mode == LodTaaCompareMode.AdaptiveM4, "compare adaptive-m4 parses cleanly");
-        c.True(LodTaaCompare.TryParseMode("adaptive-m4-120", out mode)
-            && mode == LodTaaCompareMode.AdaptiveM4_120, "compare adaptive-m4-120 parses cleanly");
-        c.True(LodTaaCompare.TryParseMode("adaptive-rigid", out mode)
-            && mode == LodTaaCompareMode.AdaptiveRigid, "compare adaptive-rigid parses cleanly");
-        c.True(LodTaaCompare.TryParseMode("adaptive-rigid-120", out mode)
-            && mode == LodTaaCompareMode.AdaptiveRigid120, "compare adaptive-rigid-120 parses cleanly");
-        c.True(LodTaaCompare.TryParseMode("adaptive-motion-120", out mode)
-            && mode == LodTaaCompareMode.AdaptiveMotion120, "compare adaptive-motion-120 parses cleanly");
-        c.True(LodTaaCompare.TryParseMode("adaptive-probe-120", out mode)
-            && mode == LodTaaCompareMode.AdaptiveProbe120, "compare adaptive-probe-120 parses cleanly");
+        c.True(LodTaaCompare.TryParseMode("LEGACY", out mode)
+            && mode == LodTaaCompareMode.Legacy, "compare legacy parses case-insensitively");
+        c.False(LodTaaCompare.TryParseMode("trial", out _),
+            "retired trial compare argument is rejected");
+        c.False(LodTaaCompare.TryParseMode("adaptive-probe-120", out _),
+            "retired development compare argument is rejected");
         c.False(LodTaaCompare.TryParseMode("bogus", out _),
             "an unknown compare argument is rejected");
         c.True(LodTaaCompare.AdaptiveAvailable,
-            "CPU-only M2+M3 adaptive comparison mode is wired and available");
-        c.True(!LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.Current)
-                && !LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.Trial)
-                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.Adaptive)
-                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveRound)
-                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveM4)
-                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveM4_120)
-                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveRigid)
-                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveRigid120)
-                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveMotion120)
-                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveProbe120),
-            "adaptive schedule flag matches the eight adaptive compare modes");
-        c.True(LodTaaCompare.UsesMotionNudge(LodTaaCompareMode.AdaptiveMotion120)
-                && LodTaaCompare.UsesMotionNudge(LodTaaCompareMode.AdaptiveProbe120)
-                && !LodTaaCompare.UsesMotionNudge(LodTaaCompareMode.AdaptiveRigid120),
-            "per-axis motion nudge is scoped strictly to adaptive-motion-120 and adaptive-probe-120");
-        c.Eq(0, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.Current), "current uses legacy shader path (flags=0)");
-        c.Eq(0, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.Trial), "trial uses legacy shader path (flags=0)");
-        c.Eq(0, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.Adaptive), "adaptive is CPU-only (flags=0)");
-        c.Eq(LodTaaCompare.AdaptiveFlagRoundHalf, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.AdaptiveRound),
-            "adaptive-round enables RoundHalf only (flags=2)");
-        c.Eq(LodTaaCompare.AdaptiveFlagTimeScale | LodTaaCompare.AdaptiveFlagRoundHalf,
-            LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.AdaptiveM4),
-            "adaptive-m4 enables time scaling and RoundHalf (flags=3)");
-        c.Eq(LodTaaCompare.AdaptiveFlagTimeScale | LodTaaCompare.AdaptiveFlagRoundHalf,
-            LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.AdaptiveM4_120),
-            "adaptive-m4-120 enables time scaling and RoundHalf (flags=3)");
-        c.Eq(LodTaaCompare.AdaptiveFlagRoundHalf | LodTaaCompare.AdaptiveFlagRigidClip,
-            LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.AdaptiveRigid),
-            "adaptive-rigid enables RoundHalf and rigid-rotation clipping (flags=6)");
-        c.Eq(LodTaaCompare.AdaptiveFlagTimeScale | LodTaaCompare.AdaptiveFlagRoundHalf | LodTaaCompare.AdaptiveFlagRigidClip,
-            LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.AdaptiveRigid120),
-            "adaptive-rigid-120 enables 120 FPS time scaling, RoundHalf and rigid-rotation clipping (flags=7)");
-        c.Eq(LodTaaCompare.AdaptiveFlagTimeScale | LodTaaCompare.AdaptiveFlagRoundHalf
-                | LodTaaCompare.AdaptiveFlagRigidClip | LodTaaCompare.AdaptiveFlagMotionRigid,
-            LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.AdaptiveMotion120),
-            "adaptive-motion-120 enables time scaling, RoundHalf, rigid clip and motion-rigid bit 3 (flags=15)");
-        c.Eq(LodTaaCompare.AdaptiveFlagTimeScale | LodTaaCompare.AdaptiveFlagRoundHalf
-                | LodTaaCompare.AdaptiveFlagRigidClip | LodTaaCompare.AdaptiveFlagMotionRigid
-                | LodTaaCompare.AdaptiveFlagDisocclusionProbe,
-            LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.AdaptiveProbe120),
-            "adaptive-probe-120 enables time scaling, RoundHalf, rigid clip, motion-rigid and disocclusion probe bit 4 (flags=31)");
-        c.Eq(60f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveM4), "adaptive-m4 anchors at 60 FPS");
-        c.Eq(120f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveM4_120), "adaptive-m4-120 anchors at 120 FPS");
-        c.Eq(60f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveRigid), "adaptive-rigid anchors at 60 FPS");
-        c.Eq(120f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveRigid120), "adaptive-rigid-120 anchors at 120 FPS");
-        c.Eq(120f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveMotion120), "adaptive-motion-120 anchors at 120 FPS");
-        c.Eq(120f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveProbe120), "adaptive-probe-120 anchors at 120 FPS");
+            "promoted adaptive distant AA path is wired and available");
+        c.True(LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.Current)
+                && !LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.Legacy),
+            "adaptive schedule is enabled on Current and disabled on Legacy");
+        c.True(LodTaaCompare.UsesMotionNudge(LodTaaCompareMode.Current)
+                && !LodTaaCompare.UsesMotionNudge(LodTaaCompareMode.Legacy),
+            "per-axis motion nudge is enabled on Current and disabled on Legacy");
+        c.Eq(LodTaaCompare.DefaultShaderFlags, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.Current),
+            "current uses full promoted shader flags (31: timeScale + roundHalf + rigid + motion + probe)");
+        c.Eq(31, LodTaaCompare.DefaultShaderFlags, "promoted default shader flags equal 31");
+        c.Eq(0, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.Legacy),
+            "legacy uses frozen 0.5.4 shader path (flags=0)");
+        c.Eq(120f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.Current),
+            "current anchors time scaling at 120 FPS");
+        c.Eq(60f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.Legacy),
+            "legacy anchors at 60 FPS");
+        c.Eq("current-m6", LodTaaCompare.CaptureVariantName(LodTaaCompareMode.Current),
+            "current capture variant is distinct from pre-M6 baseline captures");
+        c.Eq("legacy", LodTaaCompare.CaptureVariantName(LodTaaCompareMode.Legacy),
+            "legacy capture variant reports legacy");
 
-        LodTaaDials live = new(3.5f, 0.7f, 0.85f, 0.95f, 0.98f, 1.9f);
+        LodTaaDials live = new(3.5f, 0.8f, 0.80f, 0.85f, 0.98f, 1.9f);
         c.Eq(live, LodTaaCompare.EffectiveDials(live, LodTaaCompareMode.Current),
             "current mode passes live dials through unchanged");
-        LodTaaDials trial = LodTaaCompare.EffectiveDials(live, LodTaaCompareMode.Trial);
-        c.Eq(LodTaaCompare.TrialSharpen, trial.Sharpen, "trial overrides effective sharpen to B");
-        c.Eq(LodTaaCompare.TrialBlend, trial.Blend, "trial overrides effective turning memory to B");
-        c.True(trial.Reach == live.Reach && trial.Nudge == live.Nudge
-                && trial.Still == live.Still && trial.Clip == live.Clip,
-            "trial leaves reach, nudge, still memory and smear guard untouched on the live copy");
+        LodTaaDials legacy = LodTaaCompare.EffectiveDials(live, LodTaaCompareMode.Legacy);
+        c.Eq(LodTaaDials.Legacy with { Reach = live.Reach, Clip = live.Clip }, legacy,
+            "legacy mode uses frozen 0.5.4 blend/sharpen/nudge/still while preserving live reach and clip");
 
         // Transactional commit state: draw + restore must BOTH succeed (M1.1)
         var commit = new LodTaaCommitState
@@ -280,82 +237,100 @@ public static class DistantAntiAliasingChecks
         c.Eq(0L, commit.JitterFrame, "mode switch resets sample phase");
         c.Eq(0L, commit.LastResolvedTimestamp, "mode switch resets last timestamp");
 
-        // CPU-only M2+M3 adaptive schedule (unified monotonic clock, anchored ramps, zero bypass)
-        LodTaaAdaptiveState adp = LodTaaAdaptiveState.CreateInitial(live);
-        c.Eq(LodTaaCompare.AdaptiveMoveSharpen, adp.CurrentSharpen,
-            "adaptive starts at moving sharpen (0.50)");
-        c.Eq(LodTaaCompare.AdaptiveMoveNudge, adp.CurrentNudge,
-            "adaptive starts at moving nudge (0.50)");
-        c.False(adp.ConfirmedStop, "adaptive does not confirm stop before still time elapses");
+        // Promoted adaptive schedule (live dials drive sharpen, blend, and nudge directly)
+        LodTaaDials defDials = LodTaaDials.Default;
+        LodTaaAdaptiveState defInit = LodTaaAdaptiveState.CreateInitial(defDials);
+        c.Near(0.70f, defInit.CurrentSharpen, 1e-5f,
+            "default adaptive starts at promoted moving sharpen (0.70)");
+        c.Near(1.00f, defInit.CurrentNudge, 1e-5f,
+            "default adaptive starts at promoted wide nudge (1.00)");
+        c.False(defInit.ConfirmedStop, "adaptive does not confirm stop before still time elapses");
+        c.False(defInit.NarrowX || defInit.NarrowY, "adaptive starts wide on both axes");
+
+        // Live Blend and Sharpen pass-through on ToEffectiveDials
+        LodTaaAdaptiveState custom = LodTaaAdaptiveState.CreateInitial(live, motionNudge: true);
+        LodTaaDials effMove = custom.ToEffectiveDials(live);
+        c.Near(live.Blend, effMove.Blend, 1e-6f, "custom live Blend (0.85) passes through unchanged");
+        c.Near(live.Sharpen, effMove.Sharpen, 1e-6f, "custom live Sharpen (0.80) passes through while moving");
+        c.Near(live.Nudge, effMove.Nudge, 1e-6f, "custom live Nudge (0.80) passes through while wide");
+        for (int i = 0; i < 18; i++)
+            custom = custom.StepMotion(live, historyUsable: true, cameraStill: true, dtSec: 1.0 / 60.0, 0f, 0f);
+        LodTaaDials effStill = custom.ToEffectiveDials(live);
+        c.Near(live.Blend, effStill.Blend, 1e-6f, "custom live Blend remains untouched when still");
+        c.Near(live.Sharpen * 0.5f, effStill.Sharpen, 1e-4f,
+            "custom live Sharpen (0.80) settles to half (0.40) once still");
 
         // At 60 FPS and 240 FPS, identical elapsed real time reaches the same ramp endpoints
-        LodTaaAdaptiveState s60 = adp;
+        LodTaaAdaptiveState s60 = LodTaaAdaptiveState.CreateInitial(defDials, motionNudge: false);
         for (int i = 0; i < 18; i++) // 300 ms at 60 FPS (50 ms confirm + 200 ms ramp + 50 ms margin)
-            s60 = s60.Step(live, historyUsable: true, cameraStill: true, dtSec: 1.0 / 60.0);
-        LodTaaAdaptiveState s240 = adp;
+            s60 = s60.Step(defDials, historyUsable: true, cameraStill: true, dtSec: 1.0 / 60.0);
+        LodTaaAdaptiveState s240 = LodTaaAdaptiveState.CreateInitial(defDials, motionNudge: false);
         for (int i = 0; i < 72; i++) // 300 ms at 240 FPS
-            s240 = s240.Step(live, historyUsable: true, cameraStill: true, dtSec: 1.0 / 240.0);
+            s240 = s240.Step(defDials, historyUsable: true, cameraStill: true, dtSec: 1.0 / 240.0);
         c.True(s60.ConfirmedStop && s240.ConfirmedStop,
             "both 60 and 240 FPS confirm stop after identical real time");
-        c.Near(LodTaaCompare.AdaptiveStillSharpen, s60.CurrentSharpen, 1e-4,
-            "60 FPS settles sharpen to 0.25 after 250+ ms");
-        c.Near(LodTaaCompare.AdaptiveStillSharpen, s240.CurrentSharpen, 1e-4,
-            "240 FPS settles sharpen to 0.25 at the same real time");
-        c.Near(LodTaaCompare.AdaptiveStillNudge, s60.CurrentNudge, 1e-4,
+        c.Near(0.35f, s60.CurrentSharpen, 1e-4,
+            "60 FPS settles default sharpen to 0.35 after 250+ ms");
+        c.Near(0.35f, s240.CurrentSharpen, 1e-4,
+            "240 FPS settles default sharpen to 0.35 at the same real time");
+        c.Near(1.00f, s60.CurrentNudge, 1e-4,
             "60 FPS settles parked nudge to 1.00 after 250+ ms");
-        c.Near(LodTaaCompare.AdaptiveStillNudge, s240.CurrentNudge, 1e-4,
+        c.Near(1.00f, s240.CurrentNudge, 1e-4,
             "240 FPS settles parked nudge to 1.00 at the same real time");
         c.Near(1.0, s60.Stillness, 1e-4, "60 FPS stillness reaches 1.0 after 267+ ms");
         c.Near(1.0, s240.Stillness, 1e-4, "240 FPS stillness reaches 1.0 at the same real time");
 
         // Anchored-start-time linearity & mid-transition reversal check:
         // Step 50 ms to confirm (confirmation frame anchors ramp at t=0 without consuming its dt),
-        // then +100 ms halfway down -> exact 0.375 sharpen and 0.750 nudge.
-        LodTaaAdaptiveState mid = adp;
+        // then +100 ms halfway down -> exact 0.525 sharpen (midpoint of 0.70 -> 0.35) and 0.750 nudge.
+        LodTaaAdaptiveState mid = LodTaaAdaptiveState.CreateInitial(defDials, motionNudge: false);
         for (int i = 0; i < 3; i++) // 50 ms at 60 FPS
-            mid = mid.Step(live, historyUsable: true, cameraStill: true, dtSec: 1.0 / 60.0);
+            mid = mid.Step(defDials, historyUsable: true, cameraStill: true, dtSec: 1.0 / 60.0);
         c.True(mid.ConfirmedStop, "50 ms at 60 FPS confirms stop");
-        c.Near(LodTaaCompare.AdaptiveMoveSharpen, mid.CurrentSharpen, 1e-5,
-            "confirmation frame anchors sharpen ramp at 0.50 without prematurely consuming dt");
-        c.Near(LodTaaCompare.AdaptiveMoveNudge, mid.CurrentNudge, 1e-5,
+        c.Near(0.70f, mid.CurrentSharpen, 1e-5,
+            "confirmation frame anchors sharpen ramp at 0.70 without prematurely consuming dt");
+        c.Near(0.50f, mid.CurrentNudge, 1e-5,
             "confirmation frame anchors parked-nudge ramp at 0.50 without prematurely consuming dt");
         for (int i = 0; i < 6; i++) // +100 ms -> exact half of 200 ms ramp
-            mid = mid.Step(live, historyUsable: true, cameraStill: true, dtSec: 1.0 / 60.0);
-        c.Near(0.375, mid.CurrentSharpen, 1e-4,
-            "sharpen reaches exact 0.375 midpoint 100 ms after stop confirmation");
+            mid = mid.Step(defDials, historyUsable: true, cameraStill: true, dtSec: 1.0 / 60.0);
+        c.Near(0.525, mid.CurrentSharpen, 1e-4,
+            "sharpen reaches exact 0.525 midpoint 100 ms after stop confirmation");
         c.Near(0.750, mid.CurrentNudge, 1e-4,
             "parked nudge reaches exact 0.750 midpoint 100 ms after stop confirmation");
         // Resume motion mid-ramp: nudge snaps back to 0.50 immediately; sharpen anchors then ramps over 50 ms
-        LodTaaAdaptiveState rev0 = mid.Step(live, historyUsable: true, cameraStill: false, dtSec: 0.025);
-        c.Eq(LodTaaCompare.AdaptiveMoveNudge, rev0.CurrentNudge,
+        LodTaaAdaptiveState rev0 = mid.Step(defDials, historyUsable: true, cameraStill: false, dtSec: 0.025);
+        c.Eq(0.50f, rev0.CurrentNudge,
             "resuming motion immediately restores moving nudge 0.50");
         c.Near(mid.CurrentSharpen, rev0.CurrentSharpen, 1e-5,
             "first motion frame anchors sharpen return smoothly without jumping");
-        LodTaaAdaptiveState rev1 = rev0.Step(live, historyUsable: true, cameraStill: false, dtSec: 0.025);
-        c.Near((mid.CurrentSharpen + LodTaaCompare.AdaptiveMoveSharpen) * 0.5, rev1.CurrentSharpen, 1e-4,
+        LodTaaAdaptiveState rev1 = rev0.Step(defDials, historyUsable: true, cameraStill: false, dtSec: 0.025);
+        c.Near((mid.CurrentSharpen + 0.70f) * 0.5, rev1.CurrentSharpen, 1e-4,
             "resuming motion mid-ramp reaches exact sharpen midpoint at 25 ms");
-        LodTaaAdaptiveState rev2 = rev1.Step(live, historyUsable: true, cameraStill: false, dtSec: 0.025);
-        c.Near(LodTaaCompare.AdaptiveMoveSharpen, rev2.CurrentSharpen, 1e-4,
-            "sharpen completes return to 0.50 after 50 ms");
+        LodTaaAdaptiveState rev2 = rev1.Step(defDials, historyUsable: true, cameraStill: false, dtSec: 0.025);
+        c.Near(0.70f, rev2.CurrentSharpen, 1e-4,
+            "sharpen completes return to 0.70 after 50 ms");
 
         // Zero-sharpen and zero-nudge user bypass invariants
         LodTaaDials noSharpen = live with { Sharpen = 0f };
         LodTaaAdaptiveState zeroSh = LodTaaAdaptiveState.CreateInitial(noSharpen);
-        zeroSh = zeroSh.Step(noSharpen, historyUsable: true, cameraStill: true, dtSec: 0.1);
+        zeroSh = zeroSh.StepMotion(noSharpen, historyUsable: true, cameraStill: true, dtSec: 0.1, 0f, 0f);
         c.Eq(0f, zeroSh.CurrentSharpen, "user sharpen=0 always bypasses sharpening in adaptive mode");
         LodTaaDials noNudge = live with { Nudge = 0f };
         LodTaaAdaptiveState zeroNu = LodTaaAdaptiveState.CreateInitial(noNudge);
-        zeroNu = zeroNu.Step(noNudge, historyUsable: true, cameraStill: true, dtSec: 0.1);
+        zeroNu = zeroNu.StepMotion(noNudge, historyUsable: true, cameraStill: true, dtSec: 0.1, 0f, 0f);
         c.Eq(0f, zeroNu.CurrentNudge, "user nudge=0 always disables jitter in adaptive mode");
 
         // History invalidation resets adaptive state cleanly; non-finite/negative dt cannot produce NaN
-        LodTaaAdaptiveState badDt = s60.Step(live, historyUsable: true, cameraStill: true, dtSec: double.NaN);
-        c.True(float.IsFinite(badDt.CurrentSharpen) && float.IsFinite(badDt.CurrentNudge),
+        LodTaaAdaptiveState badDt = s60.StepMotion(defDials, historyUsable: true, cameraStill: true,
+            dtSec: double.NaN, 0f, 0f);
+        c.True(float.IsFinite(badDt.CurrentSharpen) && float.IsFinite(badDt.CurrentNudgeX)
+                && float.IsFinite(badDt.CurrentNudgeY),
             "non-finite dt keeps adaptive dials finite");
-        LodTaaAdaptiveState inv = s60.Step(live, historyUsable: false, cameraStill: true, dtSec: 0.016);
+        LodTaaAdaptiveState inv = s60.StepMotion(defDials, historyUsable: false, cameraStill: true,
+            dtSec: 0.016, 0f, 0f);
         c.Eq(0.0, inv.StillElapsedSec, "invalidated history resets adaptive stop clock");
-        c.Eq(LodTaaCompare.AdaptiveMoveSharpen, inv.CurrentSharpen,
-            "invalidated history restores moving sharpen");
+        c.Near(defDials.Sharpen, inv.CurrentSharpen, 1e-5f,
+            "invalidated history restores live moving sharpen");
 
         // Per-second camera stillness check detects slow creep at 240 FPS while tolerating idle float noise
         float[] id = new float[16];
@@ -413,45 +388,115 @@ public static class DistantAntiAliasingChecks
         c.Near(0f, ySpd2, 1e-6, "pure pitch reports zero horizontal yaw speed");
         c.Near(MathF.Sin(ang) * 2000f, pSpd2, 1e-3, "pure pitch reports exact vertical screen speed");
 
-        // Per-axis hysteretic motion nudge (adaptive-motion-120): starts at 1.0/1.0, yaw steering
-        // keeps Y at 1.0, hysteresis holds inside (8, 12) px/s, and user nudge=0 is preserved.
-        LodTaaAdaptiveState mot = LodTaaAdaptiveState.CreateInitial(live, motionNudge: true);
-        c.Eq(1f, mot.CurrentNudgeX, "motion nudge starts wide on X (1.0)");
-        c.Eq(1f, mot.CurrentNudgeY, "motion nudge starts wide on Y (1.0)");
-        // Strong yaw steering (30 px/s) with zero pitch: X narrows to 0.50, Y stays 1.00
-        for (int i = 0; i < 30; i++)
-            mot = mot.StepMotion(live, historyUsable: true, cameraStill: false, dtSec: 0.005, yawPxPerSec: 30f, pitchPxPerSec: 0f);
-        c.Near(0.50, mot.CurrentNudgeX, 1e-4, "sustained yaw steering narrows X nudge to 0.50");
-        c.Near(1.00, mot.CurrentNudgeY, 1e-4, "yaw steering keeps Y nudge at 1.00 for snow coverage");
-        // Drop yaw speed into hysteresis deadband (10 px/s, between 8 and 12): X must stay at 0.50
-        for (int i = 0; i < 30; i++)
-            mot = mot.StepMotion(live, historyUsable: true, cameraStill: false, dtSec: 0.005, yawPxPerSec: 10f, pitchPxPerSec: 10f);
-        c.Near(0.50, mot.CurrentNudgeX, 1e-4, "hysteresis keeps X narrow at 10 px/s");
-        c.Near(1.00, mot.CurrentNudgeY, 1e-4, "hysteresis keeps Y wide at 10 px/s");
-        // Slow down below 8 px/s: X widens smoothly back to 1.00
-        for (int i = 0; i < 40; i++)
-            mot = mot.StepMotion(live, historyUsable: true, cameraStill: false, dtSec: 0.005, yawPxPerSec: 0f, pitchPxPerSec: 0f);
-        c.Near(1.00, mot.CurrentNudgeX, 1e-4, "stopping yaw widens X back to 1.00");
-        LodTaaAdaptiveState motZero = LodTaaAdaptiveState.CreateInitial(noNudge, motionNudge: true)
-            .StepMotion(noNudge, historyUsable: true, cameraStill: false, dtSec: 0.016, yawPxPerSec: 0f, pitchPxPerSec: 0f);
-        c.Eq(0f, motZero.CurrentNudgeX, "user nudge=0 disables X jitter in adaptive-motion-120");
-        c.Eq(0f, motZero.CurrentNudgeY, "user nudge=0 disables Y jitter in adaptive-motion-120");
+        // Per-axis hysteretic motion nudge across all live nudge settings (including <= 0.75)
+        foreach (float nudgeDial in new[] { 0.0f, 0.30f, 0.60f, 0.75f, 1.00f })
+        {
+            LodTaaDials d = defDials with { Nudge = nudgeDial };
+            LodTaaAdaptiveState mot = LodTaaAdaptiveState.CreateInitial(d, motionNudge: true);
+            c.Near(nudgeDial, mot.CurrentNudgeX, 1e-5f, $"nudge={nudgeDial:0.00} starts wide on X");
+            c.Near(nudgeDial, mot.CurrentNudgeY, 1e-5f, $"nudge={nudgeDial:0.00} starts wide on Y");
 
-        // Session-only custom sharpen targets for adaptive compare modes (.dltaa compare sharpen)
-        LodTaaAdaptiveState shDial = LodTaaAdaptiveState.CreateInitial(LodTaaDials.Default, motionNudge: true, moveSharpen: 0.70f);
-        c.Near(0.70f, shDial.CurrentSharpen, 1e-4f, "custom adaptive move sharpen initializes cleanly");
-        shDial = shDial.StepMotion(LodTaaDials.Default, historyUsable: true, cameraStill: true, dtSec: 0.030,
-            yawPxPerSec: 0f, pitchPxPerSec: 0f, moveSharpen: 0.70f, stillSharpen: 0.40f);
-        shDial = shDial.StepMotion(LodTaaDials.Default, historyUsable: true, cameraStill: true, dtSec: 0.030,
-            yawPxPerSec: 0f, pitchPxPerSec: 0f, moveSharpen: 0.70f, stillSharpen: 0.40f);
-        shDial = shDial.StepMotion(LodTaaDials.Default, historyUsable: true, cameraStill: true, dtSec: 0.250,
-            yawPxPerSec: 0f, pitchPxPerSec: 0f, moveSharpen: 0.70f, stillSharpen: 0.40f);
-        c.Near(0.40f, shDial.CurrentSharpen, 1e-4f, "custom adaptive still sharpen settles to requested target");
-        LodTaaDials zeroShLive = LodTaaDials.Default with { Sharpen = 0f };
-        LodTaaAdaptiveState shZero = LodTaaAdaptiveState.CreateInitial(zeroShLive, motionNudge: true, moveSharpen: 0.70f);
-        shZero = shZero.StepMotion(zeroShLive, historyUsable: true, cameraStill: false, dtSec: 0.050,
-            yawPxPerSec: 0f, pitchPxPerSec: 0f, moveSharpen: 0.70f, stillSharpen: 0.40f);
-        c.Eq(0f, shZero.CurrentSharpen, "user sharpen=0 still forces sharpening off even with custom compare sharpen");
+            // Sustained yaw steering (30 px/s, pitch 0): X narrows to 0.5 * nudge, Y stays wide
+            for (int i = 0; i < 30; i++)
+                mot = mot.StepMotion(d, historyUsable: true, cameraStill: false, dtSec: 0.005,
+                    yawPxPerSec: 30f, pitchPxPerSec: 0f);
+            float expectedNarrow = nudgeDial * 0.5f;
+            c.Near(expectedNarrow, mot.CurrentNudgeX, 1e-4f,
+                $"nudge={nudgeDial:0.00}: yaw steering narrows X to half");
+            c.Near(nudgeDial, mot.CurrentNudgeY, 1e-4f,
+                $"nudge={nudgeDial:0.00}: yaw steering keeps Y wide");
+            c.Eq(nudgeDial > 0f, mot.NarrowX, $"nudge={nudgeDial:0.00}: NarrowX tracks state explicitly");
+            c.False(mot.NarrowY, $"nudge={nudgeDial:0.00}: NarrowY stays false during pure yaw");
+
+            // Drop both axes into hysteresis deadband (10 px/s, between 8 and 12): X stays narrow, Y stays wide
+            for (int i = 0; i < 30; i++)
+                mot = mot.StepMotion(d, historyUsable: true, cameraStill: false, dtSec: 0.005,
+                    yawPxPerSec: 10f, pitchPxPerSec: 10f);
+            c.Near(expectedNarrow, mot.CurrentNudgeX, 1e-4f,
+                $"nudge={nudgeDial:0.00}: hysteresis keeps X narrow at 10 px/s");
+            c.Near(nudgeDial, mot.CurrentNudgeY, 1e-4f,
+                $"nudge={nudgeDial:0.00}: hysteresis keeps Y wide at 10 px/s");
+
+            // Slow yaw below 8 px/s and turn pitch fast (30 px/s): X widens, Y narrows independently
+            for (int i = 0; i < 40; i++)
+                mot = mot.StepMotion(d, historyUsable: true, cameraStill: false, dtSec: 0.005,
+                    yawPxPerSec: 0f, pitchPxPerSec: 30f);
+            c.Near(nudgeDial, mot.CurrentNudgeX, 1e-4f,
+                $"nudge={nudgeDial:0.00}: stopping yaw widens X back to live dial");
+            c.Near(expectedNarrow, mot.CurrentNudgeY, 1e-4f,
+                $"nudge={nudgeDial:0.00}: sustained pitch narrows Y to half independently");
+            c.False(mot.NarrowX, $"nudge={nudgeDial:0.00}: NarrowX clears below 8 px/s");
+            c.Eq(nudgeDial > 0f, mot.NarrowY, $"nudge={nudgeDial:0.00}: NarrowY latches during pitch");
+        }
+
+        // Live nudge dial change while an axis is narrowed scales smoothly without breaking hysteresis
+        LodTaaAdaptiveState liveNudgeChange = LodTaaAdaptiveState.CreateInitial(defDials, motionNudge: true);
+        for (int i = 0; i < 30; i++)
+            liveNudgeChange = liveNudgeChange.StepMotion(defDials, historyUsable: true, cameraStill: false,
+                dtSec: 0.005, yawPxPerSec: 30f, pitchPxPerSec: 0f);
+        LodTaaDials lowered = defDials with { Nudge = 0.60f };
+        for (int i = 0; i < 30; i++)
+            liveNudgeChange = liveNudgeChange.StepMotion(lowered, historyUsable: true, cameraStill: false,
+                dtSec: 0.005, yawPxPerSec: 10f, pitchPxPerSec: 10f);
+        c.True(liveNudgeChange.NarrowX && !liveNudgeChange.NarrowY,
+            "changing live Nudge to 0.60 while in deadband preserves explicit NarrowX/NarrowY latches");
+        c.Near(0.30f, liveNudgeChange.CurrentNudgeX, 1e-4f,
+            "narrowed X rescales smoothly to half of the new live Nudge (0.30)");
+        c.Near(0.60f, liveNudgeChange.CurrentNudgeY, 1e-4f,
+            "wide Y rescales smoothly to the new live Nudge (0.60)");
+
+        // One-time config migration (pre-0.5.5 TaaModel < 2 -> promoted adaptive defaults)
+        // 1. Missing model (0) with old 0.5.4 defaults upgrades all three dials once
+        int m1 = 0; float b1 = 0.97f, sh1 = 1.00f, nu1 = 0.50f;
+        c.True(LodTaaCompare.MigrateConfigDials(ref m1, ref b1, ref sh1, ref nu1),
+            "old config (TaaModel=0) with 0.5.4 defaults runs one-time migration");
+        c.Eq(LodTaaCompare.CurrentTaaModel, m1, "migration stamps CurrentTaaModel");
+        c.Near(0.92f, b1, 1e-5f, "old default turning memory 0.97 upgrades to 0.92");
+        c.Near(0.70f, sh1, 1e-5f, "old default sharpen 1.00 upgrades to 0.70");
+        c.Near(1.00f, nu1, 1e-5f, "old default nudge 0.50 upgrades to 1.00");
+
+        // 2. Mixed config preserves customized Blend while upgrading untouched old defaults
+        int m2 = 0; float b2 = 0.85f, sh2 = 1.00f, nu2 = 0.50f;
+        c.True(LodTaaCompare.MigrateConfigDials(ref m2, ref b2, ref sh2, ref nu2),
+            "mixed pre-0.5.5 config migrates untouched old defaults");
+        c.Near(0.85f, b2, 1e-5f, "custom turning memory 0.85 is preserved");
+        c.Near(0.70f, sh2, 1e-5f, "untouched sharpen 1.00 upgrades to 0.70");
+        c.Near(1.00f, nu2, 1e-5f, "untouched nudge 0.50 upgrades to 1.00");
+
+        // 3. Explicit zeroes are respected and never overwritten
+        int m3 = 0; float b3 = 0f, sh3 = 0f, nu3 = 0f;
+        c.True(LodTaaCompare.MigrateConfigDials(ref m3, ref b3, ref sh3, ref nu3),
+            "explicit-zero config stamps model without clobbering zeroes");
+        c.Eq(0f, b3, "explicit blend=0 is preserved");
+        c.Eq(0f, sh3, "explicit sharpen=0 is preserved");
+        c.Eq(0f, nu3, "explicit nudge=0 is preserved");
+
+        // 4. Custom non-default values above/below promoted defaults are preserved verbatim
+        int m4 = 0; float b4 = 0.95f, sh4 = 0.40f, nu4 = 0.80f;
+        c.True(LodTaaCompare.MigrateConfigDials(ref m4, ref b4, ref sh4, ref nu4),
+            "fully customized pre-0.5.5 config stamps model without changing values");
+        c.Near(0.95f, b4, 1e-5f, "custom blend 0.95 is preserved");
+        c.Near(0.40f, sh4, 1e-5f, "custom sharpen 0.40 is preserved");
+        c.Near(0.80f, nu4, 1e-5f, "custom nudge 0.80 is preserved");
+
+        // 5. Legacy model=1 also migrates to model=2
+        int m5 = 1; float b5 = 0.97f, sh5 = 1.00f, nu5 = 0.50f;
+        c.True(LodTaaCompare.MigrateConfigDials(ref m5, ref b5, ref sh5, ref nu5),
+            "TaaModel=1 upgrades cleanly to CurrentTaaModel");
+        c.Eq(LodTaaCompare.CurrentTaaModel, m5, "TaaModel=1 advances to 2");
+
+        // 6. Idempotence: already-migrated config (model=2) never rewrites player edits back to new defaults
+        int m6 = LodTaaCompare.CurrentTaaModel; float b6 = 0.97f, sh6 = 1.00f, nu6 = 0.50f;
+        c.False(LodTaaCompare.MigrateConfigDials(ref m6, ref b6, ref sh6, ref nu6),
+            "already-migrated config does not run migration again");
+        c.True(b6 == 0.97f && sh6 == 1.00f && nu6 == 0.50f,
+            "player who intentionally chooses 0.97/1.00/0.50 after migration keeps them");
+
+        // 7. Future model (> CurrentTaaModel) is untouched
+        int m7 = LodTaaCompare.CurrentTaaModel + 1; float b7 = 0.97f, sh7 = 1.00f, nu7 = 0.50f;
+        c.False(LodTaaCompare.MigrateConfigDials(ref m7, ref b7, ref sh7, ref nu7),
+            "future TaaModel is never downgraded or modified");
+        c.Eq(LodTaaCompare.CurrentTaaModel + 1, m7, "future TaaModel number stays intact");
     }
 
     static void Jitter(Check c)
@@ -543,11 +588,15 @@ public static class DistantAntiAliasingChecks
             "aiming at the default on-screen size");
         c.Eq(LodTaaMath.DefaultReachPixels, config.TaaReachPixels,
             "anti-aliasing begins at the default reach unless the player says otherwise");
-        // 0.4.61: the owner tuned these by eye in the settings tab on 2026-09-12 and asked for
-        // them as the defaults. A change here changes what every fresh install looks like.
-        c.True(LodTaaDials.Default == new LodTaaDials(2.5f, 0.5f, 1f, 0.97f, 0.99f, 2.25f),
-            "the defaults are the owner's tuning: reach 2.5, nudge 0.5, sharpen 1, memory 0.97 "
-            + "turning and 0.99 still, safety check 2.25");
+        // 0.5.5 M6: promoted adaptive-probe-120 defaults tuned by eye on 2026-12-17.
+        // A change here changes what every fresh install looks like.
+        c.Eq(0, config.TaaModel,
+            "fresh config leaves TaaModel uninitialized (0) so pre-0.5.5 JSON files missing the key migrate");
+        c.True(LodTaaDials.Default == new LodTaaDials(2.5f, 1f, 0.70f, 0.92f, 0.99f, 2.25f),
+            "the defaults are the promoted 0.5.5 adaptive tuning: reach 2.5, nudge 1.0, sharpen 0.70, "
+            + "memory 0.92 turning and 0.99 still, safety check 2.25");
+        c.True(LodTaaDials.Legacy == new LodTaaDials(2.5f, 0.5f, 1f, 0.97f, 0.99f, 2.25f),
+            "frozen 0.5.4 legacy defaults remain pinned for compare legacy and migration");
         c.True(config.TaaBlend == LodTaaMath.DefaultFeedback
                 && config.TaaStillBlend == LodTaaMath.DefaultStillFeedback
                 && config.TaaNudge == LodTaaMath.DefaultNudge
@@ -760,6 +809,11 @@ public static class DistantAntiAliasingChecks
             "the composite never writes alpha");
         c.True(renderer.Contains("UpdateAutoThresholds();", StringComparison.Ordinal),
             "automatic thresholds are re-evaluated every prepared frame");
+        c.True(mod.Contains("ResetOutdatedTaaDials(configLoaded);", StringComparison.Ordinal),
+            "client startup runs one-time TAA dial migration for pre-0.5.5 configs");
+        c.True(Source("Render", "LodFrameCapture.cs").Contains("effectiveNudgeX", StringComparison.Ordinal)
+                && Source("Render", "LodFrameCapture.cs").Contains("effectiveNudgeY", StringComparison.Ordinal),
+            "frame captures record effective per-axis X and Y nudge");
         c.True(mod.Contains("if (!renderer.AutoLodThresholds)", StringComparison.Ordinal),
             "saving with automatic thresholds on keeps the player's own distances in the file");
         foreach ((string saved, string live) in new[]

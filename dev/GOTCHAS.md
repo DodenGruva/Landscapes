@@ -8332,3 +8332,33 @@ Installs stay copy-only (`cp -n`), which kept the owner's installed `dev.68` int
 **Safer action:** Do not raise `clipWidth` (clamped by `3×3` `lo..hi`) or blindly widen moving jitter alone; instead decouple history clipping from temporal blend weight by keying clip strength to translation parallax and local depth/sky discontinuities (`adaptive-rigid`), validated on a real 3D triangle snow-staircase fixture (`--suite moire`) before considering terrain-shader sub-pixel pre-filtering.
 
 **Found:** 2026-12-16, Session 162 (owner live playtest of `0.5.5-dev.26` + Round 4 3-AI analysis with Opus 5.5 and Astra 6.3).
+
+### G514 - Keying `ClipToBox` directly to `parallaxPx` causes sideways strafing to erase distant snow brightness
+
+**Symptom:** Even with rigid-rotation clipping and forward-travel projective parallax (`0.5.5-dev.28`), strafing sideways at ~284 FPS with large `Reach` made continuous snowy hills lose `-17` to `-37/255` of white brightness while moving and flash back white on stop.
+
+**Cause:** `smoothstep(0.25, 1.0, parallaxPx)` treated every pixel with horizontal translation parallax as a potential disocclusion and applied blanket `ClipToBox` across continuous hillsides; in dark inter-step troughs where the 3×3 neighborhood sees only rock walls, compounding at high frame rates repeatedly clipped valid accumulated snow history downward.
+
+**Safer action:** Reserve translation-parallax clipping for genuine depth disocclusions detected by a contiguous downstream depth probe (`adaptiveFlags` bit 4 / `16`), keeping continuous sloping terrain unclipped during strafing while still clipping occluded boundaries (`0.5.5-dev.29`: strafe snow delta `-36.7 → -0.3/255`).
+
+**Found:** 2026-12-17, Session 163 (owner Radeon ReLive replay on `0.5.5-dev.28` + Round 10–11 analysis with Opus 5.5 and Astra 6.3; fixed in `0.5.5-dev.29`).
+
+### G515 - Fixed-radius or flat-depth disocclusion probes miss fast-moving cached occluders and false-trigger on grazing slopes
+
+**Symptom:** A short fixed-step probe left `41–97/255` color trails behind thin `1.5 px` cached poles or wide cached ridges at `r = 0.125` (60 FPS) and `r = 0.92` (284 FPS), while comparing probe depth directly against center depth false-triggered on shallow 3.5° grazing plains during vertical flight.
+
+**Cause:** An occluder at depth ratio `r` sweeps `(1/r - 1) * parallaxPx` pixels relative to background in one frame (exceeding a short fixed probe), whereas a flat-depth threshold confuses the smooth depth gradient of a continuous grazing plane with a foreground occluder.
+
+**Safer action:** Scale the contiguous 1-px `sceneDepth`-only downstream probe count to `min(18, 2 + int(ceil(8.0 * parallaxPx)))` and compare reciprocal depth `invZ = -(projectionA + (2.0 * d - 1.0))` against the center's zero-extra-fetch affine slope trend `invZTap > 1.05 * max(invZC, invZC + dot(invZGrad, vec2(tap - texel)))` (`0.5.5-dev.29`: all 9 pole/ridge cases `<= 0.25/255`, flipped-sign negative control `76.5/255`, 3.5° grazing vertical flight `-15.3 → -3.5/255`).
+
+**Found:** 2026-12-17, Session 163 (Round 11 Astra 6.3 occluder regressions & Opus 5.5 slope-trend refinement; verified in `0.5.5-dev.29`).
+
+### G516 - Inferring hysteresis state from a scaled target breaks whenever the user lowers `Nudge` at or below the midpoint
+
+**Symptom:** Checking `target > 0.75f` to decide whether per-axis motion nudge was wide or narrow broke whenever a player set `live.Nudge <= 0.75f` (e.g. `0.60`): wide `0.60` looked `<= 0.75`, so moderate turning inside the `(8, 12) px/s` dead-band narrowed the axis without crossing the `12 px/s` entry threshold.
+
+**Cause:** The hysteresis state machine was encoded implicitly in the post-scale numeric target instead of an explicit boolean state.
+
+**Safer action:** Store explicit `bool NarrowX` / `NarrowY` latches on `LodTaaAdaptiveState`, update them strictly against `12 / 8 px/s`, and scale the output target (`narrow ? 0.5f * clampedLive : clampedLive`) afterward (`0.5.5-dev.31`, verified across `Nudge in {0.0, 0.30, 0.60, 0.75, 1.00}`).
+
+**Found:** 2026-12-17, Session 163 (Round 13 Opus 5.5 & Astra 6.3 M6 review; fixed in `0.5.5-dev.31`).

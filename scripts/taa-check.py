@@ -2033,7 +2033,7 @@ def run_contamination_suite(gl: TaaGL, resolve_prog, composite_prog, scene_prog)
     # Multi-distance (1..4 px) foreground contamination check across adaptive-round, adaptive-m4-120,
     # adaptive-rigid, adaptive-rigid-120 and adaptive-motion-120 for both an independently moving
     # foreground pillar (425 & 60 FPS) and pure rotation past a stationary foreground pillar (425 FPS).
-    def run_distance_contam(flags, ref_fps, fps, moving_pillar, nudge=0.5):
+    def run_distance_contam(flags, ref_fps, fps, moving_pillar, nudge=0.5, sharpen=0.50):
         dt = 1.0 / fps
         k = (dt * ref_fps) if (flags & 1) else 1.0
         rate = 1.0 / k
@@ -2083,7 +2083,7 @@ def run_contamination_suite(gl: TaaGL, resolve_prog, composite_prog, scene_prog)
             gl.draw(composite_prog, t['comp_fb'], (w, h),
                     inputs=dict(resolved=t['hist'][nxt][1][0]),
                     color_mask=(True, True, True, False),
-                    sharpenLobe=MAX_SHARPEN_LOBE * 0.50, showWeight=0)
+                    sharpenLobe=MAX_SHARPEN_LOBE * sharpen, showWeight=0)
             prev_vp = vp
             cur = nxt
             if f >= n_frames - 16:
@@ -2129,10 +2129,12 @@ def run_contamination_suite(gl: TaaGL, resolve_prog, composite_prog, scene_prog)
         sc_res = {
             'adaptive-round': run_distance_contam(2, 60.0, fps, mov_p),
             'adaptive-m4-120': run_distance_contam(3, 120.0, fps, mov_p),
+            'adaptive-m4-120-sh70': run_distance_contam(3, 120.0, fps, mov_p, sharpen=0.70),
             'adaptive-rigid': run_distance_contam(6, 60.0, fps, mov_p),
             'adaptive-rigid-120': run_distance_contam(7, 120.0, fps, mov_p),
             'adaptive-motion-120': run_distance_contam(15, 120.0, fps, mov_p, nudge=1.0),
             'adaptive-probe-120': run_distance_contam(31, 120.0, fps, mov_p, nudge=1.0),
+            'promoted-m6': run_distance_contam(31, 120.0, fps, mov_p, nudge=1.0, sharpen=0.70),
         }
         rigid_contam[scen_key] = sc_res
         for rig_name, base_name in (
@@ -2140,6 +2142,7 @@ def run_contamination_suite(gl: TaaGL, resolve_prog, composite_prog, scene_prog)
             ('adaptive-rigid-120', 'adaptive-m4-120'),
             ('adaptive-motion-120', 'adaptive-m4-120'),
             ('adaptive-probe-120', 'adaptive-m4-120'),
+            ('promoted-m6', 'adaptive-m4-120-sh70'),
         ):
             for dkey in ('d1', 'd2', 'd3', 'd4'):
                 for part in ('disp', 'hist'):
@@ -2569,6 +2572,17 @@ class AdaptiveSchedule:
             self.clip = DEFAULT_CLIP
             self.flags = 0
             self.ref_fps = 60.0
+        elif mode == 'promoted-m6':
+            self.move_sharpen = 0.70
+            self.still_sharpen = 0.35
+            self.move_nudge_x = 0.50
+            self.move_nudge_y = 0.50
+            self.still_nudge = 1.00
+            self.move_blend = 0.92
+            self.still_blend = 0.99
+            self.clip = 2.25
+            self.flags = 31 if adaptive_flags is None else adaptive_flags
+            self.ref_fps = 120.0
         else:
             self.move_sharpen = move_sharpen
             self.still_sharpen = still_sharpen
@@ -2600,7 +2614,7 @@ class AdaptiveSchedule:
                 self.flags = 2
             self.ref_fps = 120.0 if mode in (
                 'adaptive-m4-120', 'adaptive-rigid-120', 'adaptive-motion-120', 'adaptive-probe-120') else ref_fps
-        self.uses_motion_nudge = mode in ('adaptive-motion-120', 'adaptive-probe-120')
+        self.uses_motion_nudge = mode in ('adaptive-motion-120', 'adaptive-probe-120', 'promoted-m6')
         self.reset()
 
     def reset(self):
@@ -2614,6 +2628,8 @@ class AdaptiveSchedule:
         self.sh_dur = 0.0
         init_nx = self.still_nudge if self.uses_motion_nudge else self.move_nudge_x
         init_ny = self.still_nudge if self.uses_motion_nudge else self.move_nudge_y
+        self.narrow_x = False
+        self.narrow_y = False
         self.cur_nx = init_nx
         self.nx_start = init_nx
         self.nx_target = init_nx
@@ -2680,11 +2696,15 @@ class AdaptiveSchedule:
                 tg_attr = f'n{axis}_target'
                 el_attr = f'n{axis}_elapsed'
                 du_attr = f'n{axis}_dur'
+                nr_attr = f'narrow_{axis}'
                 cur_tg = getattr(self, tg_attr)
-                if cur_tg > 0.75:
-                    want_n = self.move_nudge_x if spd >= 12.0 else self.still_nudge
-                else:
-                    want_n = self.still_nudge if spd <= 8.0 else self.move_nudge_x
+                narrow = getattr(self, nr_attr)
+                if not narrow and spd >= 12.0:
+                    narrow = True
+                elif narrow and spd <= 8.0:
+                    narrow = False
+                setattr(self, nr_attr, narrow)
+                want_n = self.move_nudge_x if narrow else self.still_nudge
                 if abs(want_n - cur_tg) > 1e-6:
                     setattr(self, st_attr, getattr(self, cur_attr))
                     setattr(self, tg_attr, want_n)
@@ -3478,7 +3498,8 @@ def run_moire_suite(gl: TaaGL, resolve_prog, composite_prog, vsh_src, out_dir=No
 
     modes = {}
     for mname in ('current', 'trial', 'adaptive-round', 'adaptive-m4-120',
-                  'adaptive-rigid', 'adaptive-rigid-120', 'adaptive-motion-120', 'adaptive-probe-120'):
+                  'adaptive-rigid', 'adaptive-rigid-120', 'adaptive-motion-120',
+                  'adaptive-probe-120', 'promoted-m6'):
         modes[mname] = eval_mode(mname)
         md = modes[mname]
         pd, ph = md['pitch']['display'], md['pitch']['history']
@@ -3566,6 +3587,33 @@ def run_moire_suite(gl: TaaGL, resolve_prog, composite_prog, vsh_src, out_dir=No
     assert prb_425['band_rms'] <= rig120_425['band_rms'] * 1.05 and prb_425['band_ripple'] <= rig120_425['band_ripple'] * 1.05, (
         f'adaptive-probe-120 regressed 425 FPS pitch vs adaptive-rigid-120: {prb_425} vs {rig120_425}')
 
+    # Promoted M6 default gates (adaptive-probe-120 @ 0.70 moving / 0.35 still sharpen):
+    # history must be bit-identical to adaptive-probe-120 (sharpening never enters history), and
+    # display bands/bias must preserve all motion/probe gains at the promoted 0.70/0.35 sharpen.
+    m6_fs = modes['promoted-m6']['fwd_steer_425fps']['display']
+    m6_nf = modes['promoted-m6']['near_fwd_425fps']['display']
+    m6_425 = modes['promoted-m6']['pitch_425fps']['display']
+    m6_425_h = modes['promoted-m6']['pitch_425fps']['history']
+    assert m6_425_h == prb_425_h, (
+        f'promoted-m6 history diverged from adaptive-probe-120 (sharpening leaked into history?): {m6_425_h} vs {prb_425_h}')
+    assert m6_fs['band_rms'] <= r120_fs['band_rms'] * 0.55, (
+        f'promoted-m6 did not cut fwd+steer band_rms >= 45%: {m6_fs["band_rms"]} vs {r120_fs["band_rms"]}')
+    assert m6_nf['band_rms'] <= r120_nf['band_rms'] * 0.65 and abs(m6_nf['signed_bias']) < 2.0, (
+        f'promoted-m6 failed near-cached forward gate: {m6_nf} vs {r120_nf}')
+    assert 97.0 <= m6_425_h['cliff_grad_pct'] <= 103.0, (
+        f'promoted-m6 history cliff gradient outside 97-103%: {m6_425_h["cliff_grad_pct"]}')
+    assert m6_425['band_rms'] <= rig120_425['band_rms'] * 1.15 and m6_425['band_ripple'] <= rig120_425['band_ripple'] * 1.15, (
+        f'promoted-m6 regressed 425 FPS pitch vs adaptive-rigid-120: {m6_425} vs {rig120_425}')
+
+    # Bit-exact parity between promoted-m6 and adaptive-probe-120 configured at 0.70/0.35 sharpen
+    m6_ref_pitch = run_moire_trial(
+        gl, resolve_prog, composite_prog, mesh_prog, sky_prog,
+        sc_snow, snow_vao, snow_vc, None, 0, traj_425, refs_425,
+        AdaptiveSchedule('adaptive-probe-120', move_sharpen=0.70, still_sharpen=0.35),
+        score_425, phase=0)
+    assert m6_ref_pitch == modes['promoted-m6']['pitch_425fps'], (
+        f'promoted-m6 diverged from adaptive-probe-120 @ 0.70/0.35: {modes["promoted-m6"]["pitch_425fps"]} vs {m6_ref_pitch}')
+
     # Round 10 strafe snow-retention, thin cached pole, flipped-sign negative control, and
     # 1080p-scale shallow 3.5deg grazing plain vertical-flight gates.
     def eval_strafe_snow(mode_name, target_par, fps=284.0, reach=32.0):
@@ -3642,7 +3690,7 @@ def run_moire_suite(gl: TaaGL, resolve_prog, composite_prog, vsh_src, out_dir=No
         return dict(still=round(st1, 2), move_min=round(m_min, 2), delta=round(m_min - st1, 2))
 
     def eval_thin_pole(r_prog, flags, ratio, par, fps=284.0, yaw_px_s=0.0, pole_px=1.5,
-                       z_bg=600.0, fov_deg=60.0):
+                       z_bg=600.0, fov_deg=60.0, mode_name='adaptive-probe-120'):
         w, h = 256, 192
         proj = mat4_perspective(fov_deg, w / float(h), 0.1, 8192.0)
         inv_p = mat4_inv(proj)
@@ -3666,7 +3714,7 @@ def run_moire_suite(gl: TaaGL, resolve_prog, composite_prog, vsh_src, out_dir=No
         half_span_fg = z_fg * math.tan(math.radians(fov_deg * 0.5)) * (w / float(h))
         cam = [-0.45 * half_span_fg, 0.0, 0.0]
         yaw = 0.0
-        sched = AdaptiveSchedule('adaptive-probe-120')
+        sched = AdaptiveSchedule(mode_name)
         cur = 0
         prev_vp = prev_cam = prev_view = None
         max_trail = 0.0
@@ -3826,12 +3874,16 @@ def run_moire_suite(gl: TaaGL, resolve_prog, composite_prog, vsh_src, out_dir=No
         'probe_par035': eval_strafe_snow('adaptive-probe-120', 0.35),
         'probe_par100': eval_strafe_snow('adaptive-probe-120', 1.00),
         'probe_par180': eval_strafe_snow('adaptive-probe-120', 1.80),
+        'm6_reach25_par100': eval_strafe_snow('promoted-m6', 1.00, reach=2.5),
+        'm6_reach195_par100': eval_strafe_snow('promoted-m6', 1.00, reach=19.5),
+        'm6_reach32_par180': eval_strafe_snow('promoted-m6', 1.80, reach=32.0),
     }
     assert strafe_snow['motion_par100']['delta'] <= -15.0, (
         f'Strafe fidelity gate failed: adaptive-motion-120 did not reproduce strafing snow drop: {strafe_snow}')
-    for k in ('probe_par035', 'probe_par100', 'probe_par180'):
+    for k in ('probe_par035', 'probe_par100', 'probe_par180',
+              'm6_reach25_par100', 'm6_reach195_par100', 'm6_reach32_par180'):
         assert abs(strafe_snow[k]['delta']) <= 1.0, (
-            f'adaptive-probe-120 failed strafing snow retention ({k}): {strafe_snow[k]}')
+            f'adaptive-probe-120 / promoted-m6 failed strafing snow retention ({k}): {strafe_snow[k]}')
 
     resolve_src_live = (SHADER_ROOT / 'lodtaaresolve.fsh').read_text('ascii')
     flipped_src = resolve_src_live.replace(
@@ -3852,6 +3904,9 @@ def run_moire_suite(gl: TaaGL, resolve_prog, composite_prog, vsh_src, out_dir=No
         'probe_r0125_ridge': eval_thin_pole(resolve_prog, 31, 0.125, 1.25, 60.0, 0.0, 32.0, z_bg=960.0, fov_deg=11.0),
         'probe_r092_pole': eval_thin_pole(resolve_prog, 31, 0.92, 1.00, 284.0, 0.0, 1.5, z_bg=150.0, fov_deg=60.0),
         'probe_r092_ridge': eval_thin_pole(resolve_prog, 31, 0.92, 1.00, 284.0, 0.0, 32.0, z_bg=150.0, fov_deg=60.0),
+        'm6_r045_pole': eval_thin_pole(resolve_prog, 31, 0.45, 1.20, 284.0, 0.0, 1.5, mode_name='promoted-m6'),
+        'm6_r0125_ridge': eval_thin_pole(resolve_prog, 31, 0.125, 1.25, 60.0, 0.0, 32.0, z_bg=960.0, fov_deg=11.0, mode_name='promoted-m6'),
+        'm6_r092_ridge': eval_thin_pole(resolve_prog, 31, 0.92, 1.00, 284.0, 0.0, 32.0, z_bg=150.0, fov_deg=60.0, mode_name='promoted-m6'),
         'flipped_neg_control': eval_thin_pole(flipped_prog, 31, 0.45, 1.20, 284.0, 0.0, 1.5),
     }
     for k, val in thin_pole.items():
@@ -3863,12 +3918,14 @@ def run_moire_suite(gl: TaaGL, resolve_prog, composite_prog, vsh_src, out_dir=No
     grazing_vertical = {
         'motion_vert150': eval_grazing_vertical('adaptive-motion-120'),
         'probe_vert150': eval_grazing_vertical('adaptive-probe-120'),
+        'm6_vert150': eval_grazing_vertical('promoted-m6'),
     }
     assert grazing_vertical['motion_vert150']['delta'] <= -10.0, (
         f'Grazing vertical fidelity gate failed on dev.28: {grazing_vertical}')
-    assert grazing_vertical['probe_vert150']['delta'] >= grazing_vertical['motion_vert150']['delta'] + 8.0 \
-        and abs(grazing_vertical['probe_vert150']['delta']) <= 4.5, (
-        f'adaptive-probe-120 failed 3.5deg grazing vertical-flight gate: {grazing_vertical}')
+    for gk in ('probe_vert150', 'm6_vert150'):
+        assert grazing_vertical[gk]['delta'] >= grazing_vertical['motion_vert150']['delta'] + 8.0 \
+            and abs(grazing_vertical[gk]['delta']) <= 4.5, (
+            f'adaptive-probe-120 / promoted-m6 failed 3.5deg grazing vertical-flight gate ({gk}): {grazing_vertical}')
 
     print(f"  [probe diag] strafe snow: motion@1.0={strafe_snow['motion_par100']['delta']:+.1f} "
           f"probe@0.35/1.0/1.8={strafe_snow['probe_par035']['delta']:+.1f}/"

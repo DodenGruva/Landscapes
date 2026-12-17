@@ -329,6 +329,8 @@ internal sealed class LodFrameCapture(
             json.WriteNumber("effectiveBlend", taaEnd.EffectiveDials.Blend);
             json.WriteNumber("effectiveStill", taaEnd.EffectiveDials.Still);
             json.WriteNumber("effectiveNudge", taaEnd.EffectiveDials.Nudge);
+            json.WriteNumber("effectiveNudgeX", taaEnd.EffectiveNudgeX);
+            json.WriteNumber("effectiveNudgeY", taaEnd.EffectiveNudgeY);
             json.WriteNumber("effectiveClip", taaEnd.EffectiveDials.Clip);
             json.WriteNumber("framesResolvedDelta", taaEnd.FramesResolved - taaStart.FramesResolved);
             json.WriteNumber("historyResetsDelta", taaEnd.HistoryResets - taaStart.HistoryResets);

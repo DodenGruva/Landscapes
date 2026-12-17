@@ -42,25 +42,27 @@ internal static class LodTaaSliders
             "0.0", " px", d => d.Reach, (d, v) => d with { Reach = v }),
 
         new("taa-nudge", "Nudge",
-            "How far distant terrain is moved each frame so it can be smoothed. Lower is "
-            + "crisper, but the shimmer comes back. (.dltaa nudge)",
+            "How far distant terrain is moved each frame so thin details can be smoothed. Fast "
+            + "turns automatically narrow each axis to half of this setting; 0 turns nudging off. "
+            + "(.dltaa nudge)",
             0, 100, 5, 100, "0.00", "", d => d.Nudge, (d, v) => d with { Nudge = v }),
 
         new("taa-sharpen", "Sharpen",
-            "Restores the contrast that smoothing takes away. It is applied only on the way to "
-            + "the screen, so it cannot bring the shimmer back; too high looks crunchy. "
+            "Restores contrast on the way to the screen, so it cannot bring shimmer back. Moving "
+            + "views use this setting and settled still views ease to half of it; 0 is off. "
             + "(.dltaa sharpen)",
             0, 100, 5, 100, "0.00", "", d => d.Sharpen, (d, v) => d with { Sharpen = v }),
 
         new("taa-blend", "Memory While Turning",
-            "How much of earlier frames is kept while the camera moves. Higher is steadier but "
-            + "smears when you turn. (.dltaa blend)",
+            "How much of earlier frames is kept while the camera moves, timed consistently across "
+            + "frame rates (120 FPS reference). Higher is steadier but smears more. (.dltaa blend)",
             0, At(LodTaaMath.MaxFeedback, 100), 1, 100, "0.00", "",
             d => d.Blend, (d, v) => d with { Blend = v }),
 
         new("taa-still", "Memory When Still",
-            "How much of earlier frames is kept once the camera holds still. Higher is steadier; "
-            + "lower settles faster after anything changes. (.dltaa still)",
+            "How much of earlier frames is kept once the camera holds still, timed consistently "
+            + "across frame rates (120 FPS reference). Higher is steadier; lower settles faster. "
+            + "(.dltaa still)",
             0, At(LodTaaMath.MaxStillFeedback, 100), 1, 100, "0.00", "",
             d => d.Still, (d, v) => d with { Still = v }),
 
