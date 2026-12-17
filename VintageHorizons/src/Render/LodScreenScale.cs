@@ -234,6 +234,399 @@ internal readonly record struct LodTaaDials(
         LodTaaMath.DefaultFeedback, LodTaaMath.DefaultStillFeedback, LodTaaMath.DefaultClip);
 }
 
+/// <summary>Session-only A/B comparison mode for distant anti-aliasing (`.dltaa compare`).</summary>
+internal enum LodTaaCompareMode
+{
+    Current = 0,
+    Trial = 1,
+    Adaptive = 2,
+    AdaptiveRound = 3,
+    AdaptiveM4 = 4,
+    AdaptiveM4_120 = 5,
+}
+
+/// <summary>
+/// Pure comparison-mode rules and transactional frame-commit state for distant anti-aliasing.
+/// Engine-free so the check tier can exercise mode switching, effective-dial isolation and
+/// injected draw/restore failures directly.
+/// </summary>
+internal static class LodTaaCompare
+{
+    /// <summary>Control B: lower sharpening and slightly shorter turning memory.</summary>
+    public const float TrialSharpen = 0.50f;
+    public const float TrialBlend = 0.92f;
+
+    /// <summary>
+    /// CPU-only M2+M3 adaptive candidate (zero shader changes):
+    /// Original 8-position Halton, turning memory 0.92, moving sharpen 0.50 -> settled 0.25 over
+    /// 200 ms (50 ms resume), moving nudge 0.50 -> parked 1.00 over 200 ms after 50 ms confirmed
+    /// stop on a unified monotonic time clock.
+    /// </summary>
+    public const float AdaptiveMoveBlend = 0.92f;
+    public const float AdaptiveMoveSharpen = 0.50f;
+    public const float AdaptiveStillSharpen = 0.25f;
+    public const float AdaptiveMoveNudge = 0.50f;
+    public const float AdaptiveStillNudge = 1.00f;
+    public const double AdaptiveStopConfirmSec = 0.050;
+    public const double AdaptiveRampDownSec = 0.200;
+    public const double AdaptiveResumeRampSec = 0.050;
+    public const double AdaptiveStillEaseSec = LodTaaMath.StillEaseFrames / 60.0;
+    public const double AdaptiveMaxGapSec = 0.250;
+    public const float ReferenceFps = 60f;
+    public const float ReferenceFps120 = 120f;
+    public const float MinTimeScaleK = 0.05f;
+    public const float MaxTimeScaleK = 15.0f;
+    public const int AdaptiveFlagTimeScale = 1;
+    public const int AdaptiveFlagRoundHalf = 2;
+
+    public static bool UsesAdaptiveSchedule(LodTaaCompareMode mode) => mode is
+        LodTaaCompareMode.Adaptive or LodTaaCompareMode.AdaptiveRound
+        or LodTaaCompareMode.AdaptiveM4 or LodTaaCompareMode.AdaptiveM4_120;
+
+    public static int ShaderFlagsFor(LodTaaCompareMode mode) => mode switch
+    {
+        LodTaaCompareMode.AdaptiveRound => AdaptiveFlagRoundHalf,
+        LodTaaCompareMode.AdaptiveM4 => AdaptiveFlagTimeScale | AdaptiveFlagRoundHalf,
+        LodTaaCompareMode.AdaptiveM4_120 => AdaptiveFlagTimeScale | AdaptiveFlagRoundHalf,
+        _ => 0,
+    };
+
+    public static float ReferenceFpsFor(LodTaaCompareMode mode) => mode switch
+    {
+        LodTaaCompareMode.AdaptiveM4_120 => ReferenceFps120,
+        _ => ReferenceFps,
+    };
+
+    /// <summary>
+    /// Compute bounded (timeScaleK = dt * refFps, motionRateScale = 1 / timeScaleK) on the CPU for
+    /// `lodtaaresolve.fsh`. Non-finite or non-positive intervals fall back to identity.
+    /// </summary>
+    public static (float TimeScaleK, float MotionRateScale) ComputeTimeScale(
+        double dtSec, float referenceFps = ReferenceFps)
+    {
+        if (!double.IsFinite(dtSec) || dtSec <= 0.0 || !float.IsFinite(referenceFps) || referenceFps <= 0f)
+            return (1f, 1f);
+        float maxK = (float)(AdaptiveMaxGapSec * referenceFps);
+        float k = Math.Clamp((float)(dtSec * referenceFps), MinTimeScaleK, Math.Max(MaxTimeScaleK, maxK));
+        return (k, 1f / k);
+    }
+
+    /// <summary>Reference mirror of the shader's time-scaled temporal retention (before spatial ramp).</summary>
+    public static float ScaleTemporalShare(float baseShare, float timeScaleK)
+    {
+        if (!(baseShare > 0f) || !float.IsFinite(baseShare)) return 0f;
+        if (baseShare >= 1f) return 1f;
+        float k = float.IsFinite(timeScaleK) && timeScaleK > 0f ? timeScaleK : 1f;
+        return MathF.Pow(2f, k * MathF.Log2(baseShare));
+    }
+
+    /// <summary>Per-second whole-camera stillness thresholds matching 60 FPS defaults with float-noise floors.</summary>
+    public const double StillStepBlocksPerSec = LodTaaMath.StillStepBlocks * 60.0;
+    public const double StillStepNoiseFloor = 1e-4;
+    public const float StillTurnPerSec = LodTaaMath.StillTurn * 60f;
+    public const float StillTurnNoiseFloor = 5e-6f;
+
+    /// <summary>True once the CPU-only M2+M3 adaptive candidate is wired for `.dltaa compare adaptive`.</summary>
+    public static bool AdaptiveAvailable => true;
+
+    /// <summary>
+    /// Rate-consistent whole-camera stillness check using per-second movement and turn rates
+    /// with a small float-noise floor, replacing per-frame tolerances in adaptive mode.
+    /// </summary>
+    public static bool IsCameraStillPerSecond(
+        double dx, double dy, double dz,
+        ReadOnlySpan<float> view, ReadOnlySpan<float> prevView,
+        double dtSec)
+    {
+        double dt = double.IsFinite(dtSec) && dtSec > 0.0 ? dtSec : (1.0 / 60.0);
+        double posTol = Math.Max(StillStepNoiseFloor, StillStepBlocksPerSec * dt);
+        if (dx * dx + dy * dy + dz * dz > posTol * posTol) return false;
+        float turnTol = (float)Math.Max(StillTurnNoiseFloor, StillTurnPerSec * dt);
+        int len = Math.Min(view.Length, prevView.Length);
+        for (int i = 0; i < len; i++)
+        {
+            if (Math.Abs(view[i] - prevView[i]) > turnTol) return false;
+        }
+        return true;
+    }
+
+    public static string ModeName(LodTaaCompareMode mode) => mode switch
+    {
+        LodTaaCompareMode.Trial => "trial",
+        LodTaaCompareMode.Adaptive => "adaptive",
+        LodTaaCompareMode.AdaptiveRound => "adaptive-round",
+        LodTaaCompareMode.AdaptiveM4 => "adaptive-m4",
+        LodTaaCompareMode.AdaptiveM4_120 => "adaptive-m4-120",
+        _ => "current",
+    };
+
+    /// <summary>
+    /// Parse a `.dltaa compare` argument. Returns false for unrecognized words without mutating
+    /// any mode. `clear` maps to <see cref="LodTaaCompareMode.Current"/>.
+    /// </summary>
+    public static bool TryParseMode(string? text, out LodTaaCompareMode mode)
+    {
+        string value = (text ?? "").Trim();
+        if (value.Equals("current", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("clear", StringComparison.OrdinalIgnoreCase))
+        {
+            mode = LodTaaCompareMode.Current;
+            return true;
+        }
+        if (value.Equals("trial", StringComparison.OrdinalIgnoreCase))
+        {
+            mode = LodTaaCompareMode.Trial;
+            return true;
+        }
+        if (value.Equals("adaptive", StringComparison.OrdinalIgnoreCase))
+        {
+            mode = LodTaaCompareMode.Adaptive;
+            return true;
+        }
+        if (value.Equals("adaptive-round", StringComparison.OrdinalIgnoreCase))
+        {
+            mode = LodTaaCompareMode.AdaptiveRound;
+            return true;
+        }
+        if (value.Equals("adaptive-m4", StringComparison.OrdinalIgnoreCase))
+        {
+            mode = LodTaaCompareMode.AdaptiveM4;
+            return true;
+        }
+        if (value.Equals("adaptive-m4-120", StringComparison.OrdinalIgnoreCase))
+        {
+            mode = LodTaaCompareMode.AdaptiveM4_120;
+            return true;
+        }
+        mode = LodTaaCompareMode.Current;
+        return false;
+    }
+
+    /// <summary>
+    /// Apply the active session comparison override to a copy of the live dials. Saved and live
+    /// player dials remain untouched.
+    /// </summary>
+    public static LodTaaDials EffectiveDials(LodTaaDials live, LodTaaCompareMode mode) => mode switch
+    {
+        LodTaaCompareMode.Trial => live with { Sharpen = TrialSharpen, Blend = TrialBlend },
+        LodTaaCompareMode.Adaptive or LodTaaCompareMode.AdaptiveRound
+            or LodTaaCompareMode.AdaptiveM4 or LodTaaCompareMode.AdaptiveM4_120 => live with
+        {
+            Blend = AdaptiveMoveBlend,
+            Sharpen = live.Sharpen <= 0f ? 0f : AdaptiveMoveSharpen,
+            Nudge = live.Nudge <= 0f ? 0f : AdaptiveMoveNudge,
+        },
+        _ => live,
+    };
+}
+
+/// <summary>
+/// Pure value-type state for the CPU-only M2+M3 adaptive schedule (unified monotonic stop clock,
+/// anchored-start-time sharpen ramp, gradual parked-nudge ramp). Prepared once in BeginTaaFrame
+/// without mutating live state and committed transactionally only after draw and restore succeed.
+/// </summary>
+internal struct LodTaaAdaptiveState
+{
+    public double StillElapsedSec;
+    public int ValidStillSamples;
+    public float CurrentSharpen;
+    public float SharpenStartValue;
+    public float SharpenTargetValue;
+    public double SharpenElapsedSec;
+    public double SharpenDurationSec;
+    public float CurrentNudge;
+    public float NudgeStartValue;
+    public float NudgeTargetValue;
+    public double NudgeElapsedSec;
+    public double NudgeDurationSec;
+
+    public float Stillness =>
+        (float)Math.Clamp(StillElapsedSec / LodTaaCompare.AdaptiveStillEaseSec, 0.0, 1.0);
+
+    public bool ConfirmedStop =>
+        StillElapsedSec >= LodTaaCompare.AdaptiveStopConfirmSec && ValidStillSamples >= 2;
+
+    public static LodTaaAdaptiveState CreateInitial(LodTaaDials live)
+    {
+        float sh = live.Sharpen <= 0f ? 0f : LodTaaCompare.AdaptiveMoveSharpen;
+        float nu = live.Nudge <= 0f ? 0f : LodTaaCompare.AdaptiveMoveNudge;
+        return new LodTaaAdaptiveState
+        {
+            StillElapsedSec = 0.0,
+            ValidStillSamples = 0,
+            CurrentSharpen = sh,
+            SharpenStartValue = sh,
+            SharpenTargetValue = sh,
+            SharpenElapsedSec = 0.0,
+            SharpenDurationSec = 0.0,
+            CurrentNudge = nu,
+            NudgeStartValue = nu,
+            NudgeTargetValue = nu,
+            NudgeElapsedSec = 0.0,
+            NudgeDurationSec = 0.0,
+        };
+    }
+
+    /// <summary>
+    /// Advance the unified stop clock and anchored-start-time ramps by <paramref name="dtSec"/>,
+    /// returning the next pending state without mutating this instance.
+    /// </summary>
+    public readonly LodTaaAdaptiveState Step(LodTaaDials live, bool historyUsable,
+        bool cameraStill, double dtSec)
+    {
+        if (!historyUsable) return CreateInitial(live);
+
+        double dt = double.IsFinite(dtSec) && dtSec > 0.0
+            ? Math.Min(dtSec, LodTaaCompare.AdaptiveMaxGapSec)
+            : 0.0;
+
+        LodTaaAdaptiveState next = this;
+        if (!cameraStill)
+        {
+            next.StillElapsedSec = 0.0;
+            next.ValidStillSamples = 0;
+        }
+        else
+        {
+            next.StillElapsedSec = StillElapsedSec + dt;
+            next.ValidStillSamples = Math.Min(ValidStillSamples + 1, 1024);
+        }
+
+        bool confirmed = next.ConfirmedStop;
+
+        // Zero-sharpen bypass: a user setting of 0 must always keep sharpening off.
+        // Anchor transition start on target change without consuming the confirmation frame's dt.
+        float wantSharpen = live.Sharpen <= 0f
+            ? 0f
+            : (confirmed ? LodTaaCompare.AdaptiveStillSharpen : LodTaaCompare.AdaptiveMoveSharpen);
+        if (wantSharpen != next.SharpenTargetValue)
+        {
+            next.SharpenStartValue = next.CurrentSharpen;
+            next.SharpenTargetValue = wantSharpen;
+            next.SharpenElapsedSec = 0.0;
+            next.SharpenDurationSec = wantSharpen <= 0f ? 0.0
+                : (wantSharpen < next.SharpenStartValue
+                    ? LodTaaCompare.AdaptiveRampDownSec
+                    : LodTaaCompare.AdaptiveResumeRampSec);
+        }
+        else
+        {
+            next.SharpenElapsedSec += dt;
+        }
+        float shT = next.SharpenDurationSec > 0.0
+            ? (float)Math.Clamp(next.SharpenElapsedSec / next.SharpenDurationSec, 0.0, 1.0)
+            : 1f;
+        next.CurrentSharpen = next.SharpenStartValue
+            + (next.SharpenTargetValue - next.SharpenStartValue) * shT;
+
+        // Gradual parked-nudge growth over 200 ms while still; immediate snap back to 0.50 on motion.
+        float wantNudge = live.Nudge <= 0f
+            ? 0f
+            : (confirmed ? LodTaaCompare.AdaptiveStillNudge : LodTaaCompare.AdaptiveMoveNudge);
+        if (wantNudge != next.NudgeTargetValue)
+        {
+            next.NudgeStartValue = next.CurrentNudge;
+            next.NudgeTargetValue = wantNudge;
+            next.NudgeElapsedSec = 0.0;
+            next.NudgeDurationSec = wantNudge > next.NudgeStartValue
+                ? LodTaaCompare.AdaptiveRampDownSec
+                : 0.0;
+        }
+        else
+        {
+            next.NudgeElapsedSec += dt;
+        }
+        float nuT = next.NudgeDurationSec > 0.0
+            ? (float)Math.Clamp(next.NudgeElapsedSec / next.NudgeDurationSec, 0.0, 1.0)
+            : 1f;
+        next.CurrentNudge = next.NudgeStartValue
+            + (next.NudgeTargetValue - next.NudgeStartValue) * nuT;
+
+        return next;
+    }
+
+    public readonly LodTaaDials ToEffectiveDials(LodTaaDials live) => live with
+    {
+        Blend = LodTaaCompare.AdaptiveMoveBlend,
+        Sharpen = CurrentSharpen,
+        Nudge = CurrentNudge,
+    };
+}
+
+/// <summary>
+/// Transactional per-frame TAA commit state. Pending values are prepared before drawing and
+/// committed atomically only after both the GPU draw and GL state restoration succeed.
+/// </summary>
+internal struct LodTaaCommitState
+{
+    public int CurrentSlot;
+    public bool HistoryValid;
+    public int StillFrames;
+    public long JitterFrame;
+    public long LastResolvedFrame;
+    public long LastResolvedTimestamp;
+    public long HistoryEpoch;
+    public long FramesResolved;
+    public long FramesStill;
+
+    public readonly record struct Pending(
+        int NextSlot,
+        int StillFrames,
+        float Stillness,
+        long FrameCounter,
+        long Timestamp,
+        long WorldEpoch);
+
+    public Pending Prepare(bool historyUsable, bool cameraUnchanged, long frameCounter,
+        long timestamp, long worldEpoch)
+    {
+        int nextStill = historyUsable && cameraUnchanged
+            ? Math.Min(StillFrames + 1, LodTaaMath.StillEaseFrames)
+            : 0;
+        return new Pending(
+            CurrentSlot ^ 1,
+            nextStill,
+            LodTaaMath.Stillness(nextStill),
+            frameCounter,
+            timestamp,
+            worldEpoch);
+    }
+
+    /// <summary>
+    /// Commit the pending snapshot only when both draw and GL state restoration succeeded.
+    /// On any failure, history is invalidated and phase/stillness/counters are not advanced.
+    /// </summary>
+    public bool TryCommit(in Pending pending, bool drawSucceeded, bool restoreSucceeded)
+    {
+        if (!drawSucceeded || !restoreSucceeded)
+        {
+            HistoryValid = false;
+            return false;
+        }
+
+        CurrentSlot = pending.NextSlot;
+        HistoryValid = true;
+        StillFrames = pending.StillFrames;
+        LastResolvedFrame = pending.FrameCounter;
+        LastResolvedTimestamp = pending.Timestamp;
+        HistoryEpoch = pending.WorldEpoch;
+        JitterFrame++;
+        FramesResolved++;
+        if (pending.Stillness >= 1f) FramesStill++;
+        return true;
+    }
+
+    /// <summary>Reset history, sample phase, stillness and timestamp together at a mode boundary.</summary>
+    public void ResetForModeSwitch()
+    {
+        HistoryValid = false;
+        StillFrames = 0;
+        JitterFrame = 0;
+        LastResolvedFrame = long.MinValue;
+        LastResolvedTimestamp = 0;
+    }
+}
+
 /// <summary>
 /// L1-L6 chosen from the screen rather than typed in blocks.
 ///

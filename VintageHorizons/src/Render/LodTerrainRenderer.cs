@@ -8581,6 +8581,7 @@ public partial class LodTerrainRenderer : IRenderer
     const string HitchLodWater = "vh:lod water";
     const string HitchLodClassify = "vh:lod classify";
     const string HitchLodTaa = "vh:lod anti-aliasing";
+    const string HitchLodTaaCopy = "vh:lod anti-aliasing depth copy";
     const string HitchLodFarseer = "vh:lod farseer";
 
     // CPU-only sub-parts of vh:prepare so flying/join hitches name the exact culprit without
@@ -9115,9 +9116,13 @@ public partial class LodTerrainRenderer : IRenderer
         rapi.GlEnableCullFace();
         if (legacyProgActive) prog.Stop();
 
-        // After thin cover as well as opaque ground: both are drawn by the terrain program, so
-        // both were nudged, and both have to be blended back or they would wobble.
-        part = LodHitchMarks.EnterPart(HitchLodBetween, HitchLodTaa);
+        // After opaque cached ground and opaque cutout foliage have drawn: both use the terrain
+        // program and were nudged, so both are blended back here. Default OIT water and
+        // translucent thin cover submit later unjittered; optional explicit opaque water blends
+        // without depth writes and is excluded by the depth snapshot. The outer hitch scope is
+        // CPU-only so .dlframe GPU timestamps bracket only the actual resolve/composite draws
+        // inside ResolveTaa (without CaptureTaaPipeline/RestoreTaaPipeline GL.Get* gaps).
+        part = LodHitchMarks.EnterPart(HitchLodBetween, HitchLodTaa, timeGpu: false);
         try { ResolveTaa(); }
         finally { part.Leave(); }
     }

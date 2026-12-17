@@ -15,7 +15,8 @@ namespace VintageHorizons;
 internal sealed class LodFrameCapture(
     ICoreClientAPI api,
     ILogger logger,
-    Func<LodTerrainRenderer.WaterCaptureSnapshot>? waterDiagnostics = null)
+    Func<LodTerrainRenderer.WaterCaptureSnapshot>? waterDiagnostics = null,
+    Func<LodTerrainRenderer.TaaCaptureSnapshot>? taaDiagnostics = null)
 {
     const string PatchId = "dodenslandscapes.framecapture";
     const int MaxFrames = 8192;
@@ -38,6 +39,14 @@ internal sealed class LodFrameCapture(
         public float StampMs;
         public LodFrameGpuQueries.Span[]? Gpu;
         public long GpuReadFrame;
+        public bool HasTaa;
+        public string? TaaVariant;
+        public int TaaWidth;
+        public int TaaHeight;
+        public bool TaaActive;
+        public bool TaaResolved;
+        public long TaaResets;
+        public long TaaPhase;
     }
 
     sealed class Run(string path, DateTimeOffset utc, int seconds, bool gpu, FrameProfilerUtil profiler)
@@ -55,6 +64,7 @@ internal sealed class LodFrameCapture(
         public string? GpuError;
         public int LostGpuFrames;
         public int LostGpuSpans;
+        public int OmittedGpuSpans;
         public int PendingGpuFrames;
         public int Count;
         public int Writing = -1;
@@ -64,6 +74,8 @@ internal sealed class LodFrameCapture(
         public ProfileEntryRange? PreviousRoot;
         public LodTerrainRenderer.WaterCaptureSnapshot? WaterStart;
         public LodTerrainRenderer.WaterCaptureSnapshot? WaterEnd;
+        public LodTerrainRenderer.TaaCaptureSnapshot? TaaStart;
+        public LodTerrainRenderer.TaaCaptureSnapshot? TaaEnd;
     }
 
     Run? run;
@@ -87,6 +99,7 @@ internal sealed class LodFrameCapture(
             run = new Run(Path.Combine(directory, filename), now, seconds, gpu, profiler)
             {
                 WaterStart = waterDiagnostics?.Invoke(),
+                TaaStart = taaDiagnostics?.Invoke(),
             };
             active = this;
             return $"Recording frames for {seconds}s ({(gpu ? "CPU + GPU" : "CPU only")}). Use .dlframe stop to finish early.";
@@ -162,6 +175,7 @@ internal sealed class LodFrameCapture(
             {
                 current.TailStart = current.Sequence;
                 current.WaterEnd ??= waterDiagnostics?.Invoke();
+                current.TaaEnd ??= taaDiagnostics?.Invoke();
             }
             long tailFrames = current.Sequence - current.TailStart;
             if ((tailFrames >= 2 && (current.Queries?.PendingCount ?? 0) == 0) || tailFrames >= 20)
@@ -216,6 +230,7 @@ internal sealed class LodFrameCapture(
         if (ReferenceEquals(active, this)) active = null;
         run = null;
         current.WaterEnd ??= waterDiagnostics?.Invoke();
+        current.TaaEnd ??= taaDiagnostics?.Invoke();
         StopGpu(current);
         if (current.Count == 0) return;
         writer = Task.Run(() => Save(current, reason));
@@ -233,6 +248,7 @@ internal sealed class LodFrameCapture(
         current.PendingGpuFrames += queries.PendingCount;
         current.LostGpuFrames += queries.DroppedFrames;
         current.LostGpuSpans += queries.DroppedSpans;
+        current.OmittedGpuSpans += queries.OmittedSpans;
         current.GpuError = error?.Message;
         current.Queries = null;
         queries.Dispose();
@@ -272,6 +288,7 @@ internal sealed class LodFrameCapture(
         json.WriteBoolean("gpuRequested", current.GpuRequested);
         json.WriteNumber("gpuFramesDropped", current.LostGpuFrames);
         json.WriteNumber("gpuSpansDropped", current.LostGpuSpans);
+        json.WriteNumber("gpuSpansOmitted", current.OmittedGpuSpans);
         json.WriteNumber("gpuFramesStillPending", current.PendingGpuFrames);
         if (current.GpuError != null) json.WriteString("gpuError", current.GpuError);
         if (current.WaterEnd is { } waterEnd)
@@ -296,6 +313,27 @@ internal sealed class LodFrameCapture(
             json.WriteNumber("oceanityEmptyMapMissesDelta", waterEnd.OceanityEmptyMapMisses - waterStart.OceanityEmptyMapMisses);
             json.WriteNumber("oceanityCooldownSuppressedDelta", waterEnd.OceanityCooldownSuppressed - waterStart.OceanityCooldownSuppressed);
             json.WriteNumber("oceanityExceptionsDelta", waterEnd.OceanityExceptions - waterStart.OceanityExceptions);
+            json.WriteEndObject();
+        }
+        if (current.TaaEnd is { } taaEnd)
+        {
+            LodTerrainRenderer.TaaCaptureSnapshot taaStart = current.TaaStart ?? taaEnd;
+            json.WriteStartObject("taaDiagnostics");
+            json.WriteBoolean("enabled", taaEnd.Enabled);
+            json.WriteString("variantStart", taaStart.Variant ?? "current");
+            json.WriteString("variantEnd", taaEnd.Variant ?? "current");
+            json.WriteNumber("width", taaEnd.Width);
+            json.WriteNumber("height", taaEnd.Height);
+            json.WriteNumber("reachNow", taaEnd.ReachNow);
+            json.WriteNumber("effectiveSharpen", taaEnd.EffectiveDials.Sharpen);
+            json.WriteNumber("effectiveBlend", taaEnd.EffectiveDials.Blend);
+            json.WriteNumber("effectiveStill", taaEnd.EffectiveDials.Still);
+            json.WriteNumber("effectiveNudge", taaEnd.EffectiveDials.Nudge);
+            json.WriteNumber("effectiveClip", taaEnd.EffectiveDials.Clip);
+            json.WriteNumber("framesResolvedDelta", taaEnd.FramesResolved - taaStart.FramesResolved);
+            json.WriteNumber("historyResetsDelta", taaEnd.HistoryResets - taaStart.HistoryResets);
+            json.WriteString("lastResetReason", taaEnd.LastResetReason ?? "");
+            json.WriteString("failure", taaEnd.Failure ?? "");
             json.WriteEndObject();
         }
         json.WriteString("timingNotes", "Times are milliseconds. CPU phase values follow cpuPhaseNames. "
@@ -343,6 +381,18 @@ internal sealed class LodFrameCapture(
                 }
                 json.WriteEndArray();
             }
+            if (frame.HasTaa)
+            {
+                json.WriteStartObject("taa");
+                json.WriteString("variant", frame.TaaVariant ?? "current");
+                json.WriteNumber("w", frame.TaaWidth);
+                json.WriteNumber("h", frame.TaaHeight);
+                json.WriteBoolean("active", frame.TaaActive);
+                json.WriteBoolean("resolved", frame.TaaResolved);
+                json.WriteNumber("resets", frame.TaaResets);
+                json.WriteNumber("phase", frame.TaaPhase);
+                json.WriteEndObject();
+            }
             json.WriteEndObject();
         }
         json.WriteEndArray();
@@ -351,6 +401,8 @@ internal sealed class LodFrameCapture(
 
     internal readonly struct Scope(LodFrameCapture? owner, int frame, int index)
     {
+        public bool IsActive => owner != null;
+
         public void End()
         {
             if (owner?.run is not { } current || current.Writing != frame) return;
@@ -359,6 +411,22 @@ internal sealed class LodFrameCapture(
             catch (Exception error) { StopGpu(current, error); }
             current.Frames[frame].StampMs += (float)Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         }
+    }
+
+    internal static void RecordTaaFrame(string variant, int width, int height, bool activeThisFrame,
+        bool resolved, long resets, long phase)
+    {
+        LodFrameCapture? owner = active;
+        if (owner?.run is not { Writing: >= 0 } current) return;
+        ref Frame frame = ref current.Frames[current.Writing];
+        frame.HasTaa = true;
+        frame.TaaVariant = variant;
+        frame.TaaWidth = width;
+        frame.TaaHeight = height;
+        frame.TaaActive = activeThisFrame;
+        frame.TaaResolved = resolved;
+        frame.TaaResets = resets;
+        frame.TaaPhase = phase;
     }
 
     internal static Scope BeginGpu(string name)

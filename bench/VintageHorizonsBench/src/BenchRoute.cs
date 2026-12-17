@@ -25,6 +25,14 @@ public class BenchWaypoint
     /// </summary>
     public string Command = "";
 
+    /// <summary>
+    /// Chat commands to run on measured laps at the exact moment settling finishes and
+    /// measurement begins (delimited by '@' in the route file). Distinct from <see cref="Command"/>
+    /// so captures such as `.dlframe 10 gpu` coincide with the actual trajectory and stop hold
+    /// rather than expiring during the settle wait.
+    /// </summary>
+    public string MeasureCommand = "";
+
     public double XAt(double progress) => Lerp(X, EndX, progress);
     public double YAt(double progress) => Lerp(Y, EndY, progress);
     public double ZAt(double progress) => Lerp(Z, EndZ, progress);
@@ -73,16 +81,37 @@ public class BenchRoute
             string line = rawLine.Trim();
             if (line.Length == 0 || line.StartsWith('#')) continue;
 
-            // An optional trailing "! <command>" turns a waypoint into a configuration
-            // change as well as a viewpoint, so one route can walk a whole A/B matrix in
-            // a single client session. Split off before the arity checks below, which
-            // count positional fields and know nothing about it.
+            // Optional "! <command>" runs before settling (e.g. `.dltaa compare trial`) and
+            // "@ <command>" runs once settling completes and measurement starts (e.g. `.dlframe 10 gpu`).
+            // Split whichever marker appears first so ordering never silently swallows the other.
             string command = "";
+            string measureCommand = "";
             int bang = line.IndexOf('!');
-            if (bang >= 0)
+            int at = line.IndexOf('@');
+            if (bang >= 0 && at >= 0)
+            {
+                if (bang < at)
+                {
+                    command = line[(bang + 1)..at].Trim();
+                    measureCommand = line[(at + 1)..].Trim();
+                    line = line[..bang].Trim();
+                }
+                else
+                {
+                    measureCommand = line[(at + 1)..bang].Trim();
+                    command = line[(bang + 1)..].Trim();
+                    line = line[..at].Trim();
+                }
+            }
+            else if (bang >= 0)
             {
                 command = line[(bang + 1)..].Trim();
                 line = line[..bang].Trim();
+            }
+            else if (at >= 0)
+            {
+                measureCommand = line[(at + 1)..].Trim();
+                line = line[..at].Trim();
             }
 
             string[] parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
@@ -120,6 +149,7 @@ public class BenchRoute
                 EndYaw = hasTrajectory ? Deg(parts[10]) : yaw,
                 EndPitch = hasTrajectory ? Deg(parts[11]) : pitch,
                 Command = command,
+                MeasureCommand = measureCommand,
             });
         }
 

@@ -12,6 +12,7 @@ param(
     [double]$Settle = 20,
     [double]$SettleMax = 90,
     [double]$Measure = 10,
+    [double]$StopHold = 0,
     [int]$Laps = 1,
     [int]$WarmupLaps = 1,
     [double]$Cooldown = 0,
@@ -1195,6 +1196,7 @@ $clientEnvironment = @{
     VHBENCH_SETTLE = $Settle.ToString([Globalization.CultureInfo]::InvariantCulture)
     VHBENCH_SETTLE_MAX = ([Math]::Max($Settle, $SettleMax)).ToString([Globalization.CultureInfo]::InvariantCulture)
     VHBENCH_MEASURE = $Measure.ToString([Globalization.CultureInfo]::InvariantCulture)
+    VHBENCH_STOP_HOLD = ([Math]::Max(0, $StopHold)).ToString([Globalization.CultureInfo]::InvariantCulture)
     VHBENCH_LAPS = ([Math]::Max(1, $Laps)).ToString()
     VHBENCH_WARMUP_LAPS = ([Math]::Max(0, $WarmupLaps)).ToString()
     VHBENCH_COOLDOWN = ([Math]::Max(0, $Cooldown)).ToString([Globalization.CultureInfo]::InvariantCulture)

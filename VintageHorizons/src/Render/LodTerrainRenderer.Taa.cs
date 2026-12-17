@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using OpenTK.Graphics.OpenGL4;
 using Vintagestory.API.Client;
 using Vintagestory.API.MathTools;
@@ -53,7 +54,7 @@ public partial class LodTerrainRenderer
         {
             if (distantAntiAliasing == value) return;
             distantAntiAliasing = value;
-            taaHistoryValid = false;
+            taaCommit.HistoryValid = false;
         }
     }
     bool distantAntiAliasing = true;
@@ -131,10 +132,63 @@ public partial class LodTerrainRenderer
     public float ScreenBlockScale => LodScreenScale.BlockScale(screenRenderHeight, screenYScale);
 
     /// <summary>Resolved frames with the still memory fully in force, for the report.</summary>
-    public long TaaFramesStill { get; private set; }
+    public long TaaFramesStill => taaCommit.FramesStill;
 
-    /// <summary>Consecutive frames the whole camera has held still, up to the ease-in length.</summary>
-    int taaStillFrames;
+    /// <summary>Session-only comparison override (`.dltaa compare`). Never saved to disk.</summary>
+    LodTaaCompareMode taaCompareMode = LodTaaCompareMode.Current;
+    bool taaCompareResetPending;
+    LodTaaDials taaFrameDials = LodTaaDials.Default;
+    LodTaaAdaptiveState taaAdaptive = LodTaaAdaptiveState.CreateInitial(LodTaaDials.Default);
+    LodTaaAdaptiveState taaPendingAdaptive;
+    bool taaPendingAdaptiveReady;
+    bool taaPendingHistoryUsable;
+    long taaPendingTimestamp;
+    float taaPendingTimeScaleK = 1f;
+    float taaPendingMotionRateScale = 1f;
+    int taaPendingShaderFlags;
+
+    internal LodTaaCompareMode TaaCompareMode => taaCompareMode;
+
+    /// <summary>Effective dials in force for rendering (live dials with any session compare override).</summary>
+    internal LodTaaDials EffectiveTaaDials() => LodTaaCompare.UsesAdaptiveSchedule(taaCompareMode)
+        ? taaAdaptive.ToEffectiveDials(TaaDials)
+        : LodTaaCompare.EffectiveDials(TaaDials, taaCompareMode);
+
+    /// <summary>
+    /// Switch or clear the session-only comparison override. Repeating the active mode is a
+    /// harmless no-op. Changing modes schedules a clean history, phase and clock reset at the
+    /// next frame boundary so one variant's history is never mixed into another.
+    /// </summary>
+    internal bool TrySetTaaCompareMode(LodTaaCompareMode mode, out string reason)
+    {
+        if (LodTaaCompare.UsesAdaptiveSchedule(mode) && !LodTaaCompare.AdaptiveAvailable)
+        {
+            reason = "adaptive comparison mode is not available in this build; keeping "
+                + LodTaaCompare.ModeName(taaCompareMode) + ".";
+            return false;
+        }
+        if (mode == taaCompareMode)
+        {
+            reason = "already using " + LodTaaCompare.ModeName(mode) + " mode.";
+            return true;
+        }
+        taaCompareMode = mode;
+        taaCompareResetPending = true;
+        taaCommit.HistoryValid = false;
+        if (LodTaaCompare.UsesAdaptiveSchedule(mode))
+            taaAdaptive = LodTaaAdaptiveState.CreateInitial(TaaDials);
+        reason = "switched to " + LodTaaCompare.ModeName(mode) + " mode (session only).";
+        return true;
+    }
+
+    /// <summary>Clear any session comparison override before an intentional edit or world exit.</summary>
+    internal void ClearTaaCompareOverride()
+    {
+        if (taaCompareMode == LodTaaCompareMode.Current) return;
+        taaCompareMode = LodTaaCompareMode.Current;
+        taaCompareResetPending = true;
+        taaCommit.HistoryValid = false;
+    }
 
     /// <summary>
     /// Saved. Where anti-aliasing begins, as the on-screen width of one block in pixels; it is
@@ -208,8 +262,32 @@ public partial class LodTerrainRenderer
     /// <summary>GPU time of the before-terrain depth snapshot.</summary>
     public LodPhaseCost GpuTaaCopyCost => gpuTelemetry.TaaCopyGpuCost;
 
-    public long TaaFramesResolved { get; private set; }
+    public long TaaFramesResolved => taaCommit.FramesResolved;
     public long TaaHistoryResets { get; private set; }
+
+    internal readonly record struct TaaCaptureSnapshot(
+        bool Enabled,
+        string Variant,
+        int Width,
+        int Height,
+        float ReachNow,
+        LodTaaDials EffectiveDials,
+        long FramesResolved,
+        long HistoryResets,
+        string LastResetReason,
+        string Failure);
+
+    internal TaaCaptureSnapshot CaptureTaaDiagnostics() => new(
+        Enabled: distantAntiAliasing && taaShaderOk && taaFailure.Length == 0,
+        Variant: LodTaaCompare.ModeName(taaCompareMode),
+        Width: taaWidth,
+        Height: taaHeight,
+        ReachNow: taaReachNow,
+        EffectiveDials: EffectiveTaaDials(),
+        FramesResolved: taaCommit.FramesResolved,
+        HistoryResets: TaaHistoryResets,
+        LastResetReason: taaLastResetReason,
+        Failure: taaFailure);
 
     // ---- Programs and targets ---------------------------------------------------------------
 
@@ -247,11 +325,11 @@ public partial class LodTerrainRenderer
     float taaBlockScale;
     float taaJitterX;
     float taaJitterY;
-    int taaCurrent;
-    bool taaHistoryValid;
-    long taaJitterFrame;
-    long taaLastResolvedFrame = long.MinValue;
-    long taaHistoryEpoch = long.MinValue;
+    LodTaaCommitState taaCommit = new()
+    {
+        LastResolvedFrame = long.MinValue,
+        HistoryEpoch = long.MinValue,
+    };
     double taaPrevCamX;
     double taaPrevCamY;
     double taaPrevCamZ;
@@ -305,7 +383,7 @@ public partial class LodTerrainRenderer
         // A reload is a fresh chance, as it is for the water repair: a failure on a
         // half-registered include table usually compiles on the reload that follows.
         taaFailure = "";
-        taaHistoryValid = false;
+        taaCommit.HistoryValid = false;
         taaErrorChecksLeft = TaaErrorCheckFrames;
         if (!taaShaderOk)
             capi.Logger.Warning(
@@ -342,20 +420,41 @@ public partial class LodTerrainRenderer
     void BeginTaaFrame()
     {
         taaActiveThisFrame = false;
+        taaPendingAdaptiveReady = false;
+        taaPendingShaderFlags = 0;
+        taaPendingTimeScaleK = 1f;
+        taaPendingMotionRateScale = 1f;
         taaBlockScale = 0f;
         taaJitterX = taaJitterY = 0f;
+        if (taaCompareResetPending)
+        {
+            taaCompareResetPending = false;
+            taaCommit.ResetForModeSwitch();
+            taaAdaptive = LodTaaAdaptiveState.CreateInitial(TaaDials);
+            NoteTaaReset("comparison mode changed to " + LodTaaCompare.ModeName(taaCompareMode));
+        }
+
+        // Snapshot effective dials once at frame start so live and saved values stay untouched.
+        taaFrameDials = EffectiveTaaDials();
+
         if (!distantAntiAliasing || !taaShaderOk || taaFailure.Length > 0
             || taaResolveProg == null || taaCompositeProg == null
             || taaResolveProg.LoadError || taaCompositeProg.LoadError)
         {
-            taaHistoryValid = false;
+            taaCommit.HistoryValid = false;
+            LodFrameCapture.RecordTaaFrame(LodTaaCompare.ModeName(taaCompareMode),
+                taaWidth, taaHeight, activeThisFrame: false, resolved: false,
+                TaaHistoryResets, taaCommit.JitterFrame);
             return;
         }
 
         FrameBufferRef? primary = PrimaryFrameBuffer();
         if (primary == null)
         {
-            taaHistoryValid = false;
+            taaCommit.HistoryValid = false;
+            LodFrameCapture.RecordTaaFrame(LodTaaCompare.ModeName(taaCompareMode),
+                0, 0, activeThisFrame: false, resolved: false,
+                TaaHistoryResets, taaCommit.JitterFrame);
             return;
         }
 
@@ -366,12 +465,17 @@ public partial class LodTerrainRenderer
         LodGlStateSnapshot state = LodGlStateGuard.Capture(taaStateApi,
             LodGlStateMask.Framebuffers | LodGlStateMask.Texture2DUnit0);
         bool scissor = GL.IsEnabled(EnableCap.ScissorTest);
+        bool copyOk = false;
         try
         {
             EnsureTaaResources(primary);
+            ThrowOnTaaError("anti-aliasing target allocation");
 
             // A blit honours the scissor test and nothing else in the fragment pipeline.
             if (scissor) GL.Disable(EnableCap.ScissorTest);
+            LodFrameCapture.Scope copyGpu = LodFrameCapture.BeginGpu(HitchLodTaaCopy);
+            if (taaErrorChecksLeft > 0 && copyGpu.IsActive)
+                DrainPendingGlErrors("after anti-aliasing copy capture timestamp", ref taaReportedPendingError);
             bool timed = gpuTelemetry.BeginTaaCopy();
             try
             {
@@ -379,19 +483,43 @@ public partial class LodTerrainRenderer
                 GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer, taaBeforeDepthFramebuffer);
                 GL.BlitFramebuffer(0, 0, taaWidth, taaHeight, 0, 0, taaWidth, taaHeight,
                     ClearBufferMask.DepthBufferBit, BlitFramebufferFilter.Nearest);
+                ThrowOnTaaError("the anti-aliasing depth snapshot");
             }
             finally
             {
                 if (timed) gpuTelemetry.EndTaaCopy();
+                copyGpu.End();
             }
-            ThrowOnTaaError("the anti-aliasing depth snapshot");
 
-            taaBlockScale = LodScreenScale.BlockScale(taaHeight, capi.Render.CurrentProjectionMatrix[5]);
-            taaReachNow = LodTaaMath.SeamReach(taaReachPixels, taaBlockScale, ApprovedViewDistance());
-            (float x, float y) = LodTaaMath.JitterPixels(taaJitterFrame);
-            taaJitterX = 2f * x * taaNudge / taaWidth;
-            taaJitterY = 2f * y * taaNudge / taaHeight;
-            taaActiveThisFrame = taaBlockScale > 0f;
+            float[] projection = capi.Render.CurrentProjectionMatrix;
+            if (LodTaaCompare.UsesAdaptiveSchedule(taaCompareMode))
+            {
+                // Prepare coherent pending adaptive state BEFORE cached draws so depth prepass,
+                // opaque color and resolve share the exact same jitter amplitude and dials.
+                long nowTicks = Stopwatch.GetTimestamp();
+                double dtSec = taaCommit.LastResolvedTimestamp > 0
+                    ? (nowTicks - taaCommit.LastResolvedTimestamp) / (double)Stopwatch.Frequency
+                    : 0.0;
+                bool historyUsable = TaaHistoryUsable(projection, dtSec, checkRealTimeGap: true);
+                bool cameraStill = historyUsable && TaaCameraStillAdaptive(capi.Render.CameraMatrixOriginf, dtSec);
+                taaPendingAdaptive = taaAdaptive.Step(TaaDials, historyUsable, cameraStill, dtSec);
+                taaPendingHistoryUsable = historyUsable;
+                taaPendingTimestamp = nowTicks;
+                int flags = LodTaaCompare.ShaderFlagsFor(taaCompareMode);
+                taaPendingShaderFlags = flags;
+                (taaPendingTimeScaleK, taaPendingMotionRateScale) = (flags & LodTaaCompare.AdaptiveFlagTimeScale) != 0
+                    ? LodTaaCompare.ComputeTimeScale(dtSec, LodTaaCompare.ReferenceFpsFor(taaCompareMode))
+                    : (1f, 1f);
+                taaPendingAdaptiveReady = true;
+                taaFrameDials = taaPendingAdaptive.ToEffectiveDials(TaaDials);
+            }
+
+            taaBlockScale = LodScreenScale.BlockScale(taaHeight, projection[5]);
+            taaReachNow = LodTaaMath.SeamReach(taaFrameDials.Reach, taaBlockScale, ApprovedViewDistance());
+            (float x, float y) = LodTaaMath.JitterPixels(taaCommit.JitterFrame);
+            taaJitterX = 2f * x * taaFrameDials.Nudge / taaWidth;
+            taaJitterY = 2f * y * taaFrameDials.Nudge / taaHeight;
+            copyOk = taaBlockScale > 0f;
         }
         catch (Exception e)
         {
@@ -401,12 +529,24 @@ public partial class LodTerrainRenderer
         {
             if (scissor) GL.Enable(EnableCap.ScissorTest);
             if (!LodGlStateGuard.TryRestore(taaStateApi, state, out string restoreFailure))
+            {
+                copyOk = false;
                 StopTaa("state restore after the depth snapshot failed: " + restoreFailure);
+            }
+        }
+        taaActiveThisFrame = copyOk;
+        if (!taaActiveThisFrame)
+        {
+            taaJitterX = taaJitterY = 0f;
+            LodFrameCapture.RecordTaaFrame(LodTaaCompare.ModeName(taaCompareMode),
+                taaWidth, taaHeight, activeThisFrame: false, resolved: false,
+                TaaHistoryResets, taaCommit.JitterFrame);
         }
     }
 
     /// <summary>
-    /// Last thing in the opaque callback, after cached terrain and thin cover have drawn.
+    /// Last thing in the opaque callback, after opaque cached terrain and opaque cutout foliage
+    /// have drawn (default OIT water and translucent thin cover submit later unjittered).
     /// Blends into the private history, then writes the result back over our own distant pixels.
     /// </summary>
     void ResolveTaa()
@@ -414,11 +554,14 @@ public partial class LodTerrainRenderer
         if (!taaActiveThisFrame) return;
         taaActiveThisFrame = false;
 
+        string variant = LodTaaCompare.ModeName(taaCompareMode);
         FrameBufferRef? primary = PrimaryFrameBuffer();
         if (primary == null || primary.Width != taaWidth || primary.Height != taaHeight
             || primary.DepthTextureId != taaSourceDepthTexture)
         {
-            taaHistoryValid = false;
+            taaCommit.HistoryValid = false;
+            LodFrameCapture.RecordTaaFrame(variant, taaWidth, taaHeight, activeThisFrame: true,
+                resolved: false, TaaHistoryResets, taaCommit.JitterFrame);
             return;
         }
 
@@ -428,33 +571,46 @@ public partial class LodTerrainRenderer
             || Mat4f.Invert(taaInvView, view) == null)
         {
             // A degenerate matrix for one frame. Nothing to blend against; try again next frame.
-            taaHistoryValid = false;
+            taaCommit.HistoryValid = false;
+            LodFrameCapture.RecordTaaFrame(variant, taaWidth, taaHeight, activeThisFrame: true,
+                resolved: false, TaaHistoryResets, taaCommit.JitterFrame);
             return;
         }
 
-        bool historyUsable = TaaHistoryUsable(projection);
+        bool adaptiveActive = LodTaaCompare.UsesAdaptiveSchedule(taaCompareMode) && taaPendingAdaptiveReady;
+        int shaderFlags = adaptiveActive ? taaPendingShaderFlags : 0;
+        bool historyUsable = adaptiveActive
+            ? taaPendingHistoryUsable
+            : TaaHistoryUsable(projection, 0.0, checkRealTimeGap: false);
         if (historyUsable)
             Mat4f.Multiply(taaPrevViewProjection, taaPrevProjection, taaPrevView);
 
-        // The still memory waits until the whole camera has held still for a few frames: not
-        // while walking, which barely moves distant ground on screen, and not the instant a turn
-        // stops, while the history still carries the turn's blur.
-        taaStillFrames = historyUsable && TaaCameraUnchanged(view)
-            ? Math.Min(taaStillFrames + 1, LodTaaMath.StillEaseFrames) : 0;
-        float stillness = LodTaaMath.Stillness(taaStillFrames);
+        // Prepare one pending snapshot without mutating live stillness, slot or phase until
+        // BOTH the draw and GL state restoration succeed.
+        long resolveTimestamp = adaptiveActive ? taaPendingTimestamp : Stopwatch.GetTimestamp();
+        LodTaaCommitState.Pending pending = taaCommit.Prepare(
+            historyUsable, TaaCameraUnchanged(view), frameCounter,
+            resolveTimestamp, currentWorldEpoch());
+        if (adaptiveActive)
+        {
+            // Adaptive mode uses its unified monotonic time clock for stillness.
+            pending = pending with { Stillness = taaPendingAdaptive.Stillness };
+        }
         taaCameraDelta.X = (float)(camPos.X - taaPrevCamX);
         taaCameraDelta.Y = (float)(camPos.Y - taaPrevCamY);
         taaCameraDelta.Z = (float)(camPos.Z - taaPrevCamZ);
 
-        int previous = taaCurrent;
-        int next = taaCurrent ^ 1;
+        int previous = taaCommit.CurrentSlot;
+        int next = pending.NextSlot;
+        LodTaaDials dials = taaFrameDials;
 
         LodGlStateSnapshot state = LodGlStateGuard.Capture(taaStateApi,
             LodGlStateMask.Program | LodGlStateMask.Framebuffers | LodGlStateMask.Texture2DUnit0
             | LodGlStateMask.VertexArray);
         IShaderProgram? incoming = ShaderProgramBase.CurrentShaderProgram;
         CaptureTaaPipeline();
-        bool resolved = false;
+        bool drawSucceeded = false;
+        bool restoreSucceeded = false;
         try
         {
             DrainPendingTaaErrors("before distant anti-aliasing");
@@ -462,6 +618,9 @@ public partial class LodTerrainRenderer
             // Use() and Stop() are a pair: the engine keeps its own record of the program in
             // use, which the state guard knows nothing about (see LodGpuDepthPyramid).
             incoming?.Stop();
+            LodFrameCapture.Scope resolveGpu = LodFrameCapture.BeginGpu(HitchLodTaa);
+            if (taaErrorChecksLeft > 0 && resolveGpu.IsActive)
+                DrainPendingGlErrors("after anti-aliasing resolve capture timestamp", ref taaReportedPendingError);
             bool timed = gpuTelemetry.BeginTaa();
             try
             {
@@ -494,15 +653,20 @@ public partial class LodTerrainRenderer
                     resolve.Uniform("blockScale", taaBlockScale);
                     resolve.Uniform("startPixels", taaReachNow);
                     resolve.Uniform("fullPixels", LodTaaMath.FullPixels(taaReachNow));
-                    resolve.Uniform("feedback", taaFeedback);
-                    resolve.Uniform("stillFeedback", taaStillFeedback);
+                    resolve.Uniform("feedback", dials.Blend);
+                    resolve.Uniform("stillFeedback", dials.Still);
                     resolve.Uniform("stillMotion", LodTaaMath.StillMotionPixels);
                     resolve.Uniform("movingMotion", LodTaaMath.MovingMotionPixels);
                     resolve.Uniform("fastMotion", LodTaaMath.FastMotionPixels);
                     resolve.Uniform("fastShare", LodTaaMath.FastShare);
-                    resolve.Uniform("stillness", stillness);
-                    resolve.Uniform("clipWidth", taaClip);
+                    resolve.Uniform("stillness", pending.Stillness);
+                    resolve.Uniform("clipWidth", dials.Clip);
                     resolve.Uniform("historyValid", historyUsable ? 1 : 0);
+                    resolve.Uniform("timeScaleK", adaptiveActive ? taaPendingTimeScaleK : 1f);
+                    resolve.Uniform("motionRateScale", adaptiveActive ? taaPendingMotionRateScale : 1f);
+                    resolve.Uniform("adaptiveFlags", shaderFlags);
+                    resolve.Uniform("frameSeed", (shaderFlags & LodTaaCompare.AdaptiveFlagRoundHalf) != 0
+                        ? (int)(taaCommit.FramesResolved & 0x7FFFFFFF) : 0);
                     GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
                 }
                 finally
@@ -522,7 +686,7 @@ public partial class LodTerrainRenderer
                 try
                 {
                     composite.BindTexture2D("resolved", taaHistoryTexture[next], 0);
-                    composite.Uniform("sharpenLobe", taaSharpen * LodTaaMath.MaxSharpenLobe);
+                    composite.Uniform("sharpenLobe", dials.Sharpen * LodTaaMath.MaxSharpenLobe);
                     composite.Uniform("showWeight", TaaShowWeight ? 1 : 0);
                     GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
                 }
@@ -530,13 +694,14 @@ public partial class LodTerrainRenderer
                 {
                     composite.Stop();
                 }
+                ThrowOnTaaError("distant anti-aliasing");
+                drawSucceeded = true;
             }
             finally
             {
                 if (timed) gpuTelemetry.EndTaa();
+                resolveGpu.End();
             }
-            ThrowOnTaaError("distant anti-aliasing");
-            resolved = true;
         }
         catch (Exception e)
         {
@@ -545,7 +710,8 @@ public partial class LodTerrainRenderer
         finally
         {
             RestoreTaaPipeline();
-            if (!LodGlStateGuard.TryRestore(taaStateApi, state, out string restoreFailure))
+            restoreSucceeded = LodGlStateGuard.TryRestore(taaStateApi, state, out string restoreFailure);
+            if (!restoreSucceeded)
                 StopTaa("state restore after the resolve failed: " + restoreFailure);
             if (incoming != null && ShaderProgramBase.CurrentShaderProgram != incoming)
             {
@@ -554,21 +720,23 @@ public partial class LodTerrainRenderer
                 if (ReferenceEquals(incoming, prog)) RebindOwnSamplers(prog!);
             }
         }
-        if (!resolved) return;
 
-        taaCurrent = next;
-        taaHistoryValid = true;
-        taaLastResolvedFrame = frameCounter;
-        taaHistoryEpoch = currentWorldEpoch();
+        if (!taaCommit.TryCommit(in pending, drawSucceeded, restoreSucceeded))
+        {
+            LodFrameCapture.RecordTaaFrame(variant, taaWidth, taaHeight, activeThisFrame: true,
+                resolved: false, TaaHistoryResets, taaCommit.JitterFrame);
+            return;
+        }
+        if (adaptiveActive) taaAdaptive = taaPendingAdaptive;
+
         Array.Copy(projection, taaPrevProjection, 16);
         Array.Copy(view, taaPrevView, 16);
         taaPrevCamX = camPos.X;
         taaPrevCamY = camPos.Y;
         taaPrevCamZ = camPos.Z;
-        taaJitterFrame++;
-        TaaFramesResolved++;
-        if (stillness >= 1f) TaaFramesStill++;
         if (taaErrorChecksLeft > 0) taaErrorChecksLeft--;
+        LodFrameCapture.RecordTaaFrame(variant, taaWidth, taaHeight, activeThisFrame: true,
+            resolved: true, TaaHistoryResets, taaCommit.JitterFrame - 1);
     }
 
     /// <summary>
@@ -589,14 +757,21 @@ public partial class LodTerrainRenderer
         return true;
     }
 
+    bool TaaCameraStillAdaptive(float[] view, double dtSec) =>
+        LodTaaCompare.IsCameraStillPerSecond(
+            camPos.X - taaPrevCamX, camPos.Y - taaPrevCamY, camPos.Z - taaPrevCamZ,
+            view, taaPrevView, dtSec);
+
     /// <summary>Whether last frame's result can be blended in, and if not, why not.</summary>
-    bool TaaHistoryUsable(float[] projection)
+    bool TaaHistoryUsable(float[] projection, double dtSec, bool checkRealTimeGap)
     {
-        if (!taaHistoryValid) return false;
+        if (!taaCommit.HistoryValid) return false;
 
         string? reason = null;
-        if (taaHistoryEpoch != currentWorldEpoch()) reason = "the world changed";
-        else if (frameCounter - taaLastResolvedFrame > TaaMaxFrameGap) reason = "frames were skipped";
+        if (taaCommit.HistoryEpoch != currentWorldEpoch()) reason = "the world changed";
+        else if (frameCounter - taaCommit.LastResolvedFrame > TaaMaxFrameGap) reason = "frames were skipped";
+        else if (checkRealTimeGap && (!double.IsFinite(dtSec) || dtSec < 0.0 || dtSec > LodTaaCompare.AdaptiveMaxGapSec))
+            reason = "too much real time elapsed";
         else if (Math.Abs(projection[0] - taaPrevProjection[0]) > 1e-4f * Math.Abs(projection[0])
             || Math.Abs(projection[5] - taaPrevProjection[5]) > 1e-4f * Math.Abs(projection[5]))
             reason = "the field of view or window shape changed";
@@ -610,7 +785,7 @@ public partial class LodTerrainRenderer
         }
         if (reason == null) return true;
 
-        taaHistoryValid = false;
+        taaCommit.HistoryValid = false;
         NoteTaaReset(reason);
         return false;
     }
@@ -657,7 +832,7 @@ public partial class LodTerrainRenderer
         taaCompositeFramebuffer = GL.GenFramebuffer();
         taaCompositeAttached = 0;
 
-        taaHistoryValid = false;
+        taaCommit.HistoryValid = false;
         taaErrorChecksLeft = TaaErrorCheckFrames;
         taaReportedPendingError = false;
         NoteTaaReset("the render target was (re)allocated");
@@ -767,7 +942,7 @@ public partial class LodTerrainRenderer
     void StopTaa(string reason)
     {
         taaActiveThisFrame = false;
-        taaHistoryValid = false;
+        taaCommit.HistoryValid = false;
         if (taaFailure.Length > 0) return;
         taaFailure = reason;
         capi.Logger.Error(
@@ -790,11 +965,15 @@ public partial class LodTerrainRenderer
         taaCompositeAttached = 0;
         taaWidth = taaHeight = 0;
         taaSourceDepthTexture = 0;
-        taaHistoryValid = false;
+        taaCommit.HistoryValid = false;
     }
 
     void DisposeTaaResources()
     {
+        taaCompareMode = LodTaaCompareMode.Current;
+        taaCompareResetPending = false;
+        taaPendingAdaptiveReady = false;
+        taaAdaptive = LodTaaAdaptiveState.CreateInitial(LodTaaDials.Default);
         try
         {
             DisposeTaaTargets();
@@ -948,17 +1127,19 @@ public partial class LodTerrainRenderer
     }
 
     /// <summary>The tuning dials in one clause, for the report and every dial command's reply.</summary>
-    public string DescribeTaaDials() => string.Create(System.Globalization.CultureInfo.InvariantCulture,
-        $"dials: nudge {taaNudge:0.00}, sharpen {taaSharpen:0.00}, blend {taaFeedback:0.00} while "
-        + $"turning, still {taaStillFeedback:0.00}, clip {taaClip:0.00}");
+    public string DescribeTaaDials() => FormatTaaDials(TaaDials, "dials");
 
-    /// <summary>One line for chat and the log: state, reach, dials, activity and GPU cost.</summary>
-    public string DescribeDistantAntiAliasing()
+    static string FormatTaaDials(LodTaaDials d, string prefix) => string.Create(
+        System.Globalization.CultureInfo.InvariantCulture,
+        $"{prefix}: nudge {d.Nudge:0.00}, sharpen {d.Sharpen:0.00}, blend {d.Blend:0.00} while "
+        + $"turning, still {d.Still:0.00}, clip {d.Clip:0.00}");
+
+    /// <summary>
+    /// Status formatting without arming delayed GPU timers, used by `.dltaa compare` so a
+    /// print-only status never turns diagnostic timers on.
+    /// </summary>
+    public string FormatDistantAntiAliasingStatus()
     {
-        // Arms the delayed timers from now on, so the next report carries a real cost rather
-        // than a zero that reads like "free" (G72).
-        gpuTelemetry.RequestTiming();
-
         string state = !distantAntiAliasing ? "off"
             : taaFailure.Length > 0 ? "on but STOPPED this session: " + taaFailure
             : !taaShaderOk ? "on but its shaders are unavailable"
@@ -970,12 +1151,22 @@ public partial class LodTerrainRenderer
                 $"GPU resolve p95 {GpuTaaCost.P95Us:0} us over {GpuTaaCost.Calls} samples, depth "
                 + $"copy p95 {GpuTaaCopyCost.P95Us:0} us over {GpuTaaCopyCost.Calls}")
             : "GPU timing " + gpuTelemetry.DescribeTiming();
-        // How often the still memory was in force: near 0 with the camera parked would mean an
-        // idle camera still moves a little every frame and never counts as still.
+        string modeClause = taaCompareMode == LodTaaCompareMode.Current
+            ? "compare: current"
+            : $"compare: {LodTaaCompare.ModeName(taaCompareMode)} ({FormatTaaDials(EffectiveTaaDials(), "effective")})";
         double stillPercent = TaaFramesResolved > 0 ? 100.0 * TaaFramesStill / TaaFramesResolved : 0.0;
         return string.Create(System.Globalization.CultureInfo.InvariantCulture,
-            $"distant anti-aliasing {state}; {DescribeTaaReach()}; {DescribeTaaDials()}; "
+            $"distant anti-aliasing {state}; {modeClause}; {DescribeTaaReach()}; {DescribeTaaDials()}; "
             + $"{TaaFramesResolved} frames resolved, {stillPercent:0}% of them with the camera "
             + $"fully still, {TaaHistoryResets} history resets{resets}; {cost}.");
+    }
+
+    /// <summary>One line for chat and the log: state, reach, dials, activity and GPU cost.</summary>
+    public string DescribeDistantAntiAliasing()
+    {
+        // Arms the delayed timers from now on, so the next report carries a real cost rather
+        // than a zero that reads like "free" (G72).
+        gpuTelemetry.RequestTiming();
+        return FormatDistantAntiAliasingStatus();
     }
 }

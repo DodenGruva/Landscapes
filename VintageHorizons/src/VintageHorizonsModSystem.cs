@@ -4833,6 +4833,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         renderer.LoadingTelemetry.Reset();
         joinTimeline.Reset();
         frameCapture?.Close("leaving the world");
+        renderer.ClearTaaCompareOverride();
         settingsIntegration?.CancelActivePage();
         configDialog?.TryClose();
         assist?.Reset();
@@ -5280,7 +5281,8 @@ public partial class VintageHorizonsModSystem : ModSystem
             .HandleWith(args =>
             {
                 frameCapture ??= new LodFrameCapture(capi, Mod.Logger,
-                    () => renderer != null ? renderer.CaptureWaterDiagnostics() : default);
+                    () => renderer != null ? renderer.CaptureWaterDiagnostics() : default,
+                    () => renderer != null ? renderer.CaptureTaaDiagnostics() : default);
                 string first = args.Parsers[0].IsMissing ? "" : ((string)args[0]).ToLowerInvariant();
                 string mode = args.Parsers[1].IsMissing ? "gpu" : ((string)args[1]).ToLowerInvariant();
                 if (first == "status") return TextCommandResult.Success("[Landscapes] " + frameCapture.Status());
@@ -7822,16 +7824,18 @@ public partial class VintageHorizonsModSystem : ModSystem
 
         capi.ChatCommands.Create("dltaa")
             .WithDescription("Distant anti-aliasing: blends distant cached terrain over several frames "
-                + "so it stops shimmering as you move. on | off | show | reach [1-32] | "
-                + "nudge [0-1] | sharpen [0-1] | blend [0-0.97] | still [0-0.99] | clip [0.5-4] | "
-                + "reset. reach is the on-screen block width, in pixels, where it begins (larger "
+                + "so it stops shimmering as you move. on | off | show | compare "
+                + "[current|trial|adaptive|adaptive-round|adaptive-m4|adaptive-m4-120|clear] | "
+                + "reach [1-32] | nudge [0-1] | sharpen [0-1] | blend [0-0.97] | still [0-0.99] | "
+                + "clip [0.5-4] | reset. reach is the on-screen block width, in pixels, where it begins (larger "
                 + "reaches closer); nudge is how far terrain is moved each frame (lower is crisper "
                 + "but shimmers more); sharpen restores contrast on the way to the screen; blend "
                 + "and still are the memory while turning and once the camera is still (higher is "
                 + "steadier but smears more); clip is the safety check's width (lower smears less "
-                + "but flickers more). On by default and everything is saved; also a switch in "
-                + ".dlconfig; reset puts the dials back. With no argument, reports what it is doing "
-                + "and what it costs, in chat and in the client log.")
+                + "but flickers more). On by default and everything is saved; compare is session-only "
+                + "(adaptive modes override live sharpen/blend/nudge unless set to 0); "
+                + "also a switch in .dlconfig; reset puts the dials back. With no argument, reports "
+                + "what it is doing and what it costs, in chat and in the client log.")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("mode"),
                       capi.ChatCommands.Parsers.OptionalWord("value"))
             .HandleWith(args =>
@@ -7840,20 +7844,40 @@ public partial class VintageHorizonsModSystem : ModSystem
                 string value = args.Parsers[1].IsMissing ? "" : ((string)args[1]).Trim();
                 string reply;
 
-                // One tuning dial: set it when a value was given, save, and reply with them all.
+                // One tuning dial: clear any session comparison override, set the live dial, save, and reply.
                 string Dial(string name, string range, Action<float> set)
                 {
                     if (!TryParseSetting(value, out float setting))
                         return $"[Landscapes] give .dltaa {name} a value from {range}. "
                             + renderer.DescribeTaaDials() + ".";
+                    renderer.ClearTaaCompareOverride();
                     set(setting);
                     SaveConfig();
                     return "[Landscapes] " + renderer.DescribeTaaDials() + ". Saved.";
                 }
 
-                if (mode.Equals("on", StringComparison.OrdinalIgnoreCase)
+                if (mode.Equals("compare", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (value.Length == 0)
+                    {
+                        reply = "[Landscapes] " + renderer.FormatDistantAntiAliasingStatus();
+                    }
+                    else if (!LodTaaCompare.TryParseMode(value, out LodTaaCompareMode targetMode))
+                    {
+                        reply = "[Landscapes] Use .dltaa compare current|trial|adaptive|adaptive-round|adaptive-m4|adaptive-m4-120|clear. "
+                            + renderer.FormatDistantAntiAliasingStatus();
+                    }
+                    else
+                    {
+                        renderer.TrySetTaaCompareMode(targetMode, out string changeNote);
+                        reply = "[Landscapes] " + changeNote + " "
+                            + renderer.FormatDistantAntiAliasingStatus();
+                    }
+                }
+                else if (mode.Equals("on", StringComparison.OrdinalIgnoreCase)
                     || mode.Equals("off", StringComparison.OrdinalIgnoreCase))
                 {
+                    renderer.ClearTaaCompareOverride();
                     renderer.DistantAntiAliasing = mode.Equals("on", StringComparison.OrdinalIgnoreCase);
                     SaveConfig();
                     reply = "[Landscapes] " + renderer.DescribeDistantAntiAliasing() + " Saved.";
@@ -7879,6 +7903,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                     reply = Dial("clip", "0.5 to 4", v => renderer.TaaClip = v);
                 else if (mode.Equals("reset", StringComparison.OrdinalIgnoreCase))
                 {
+                    renderer.ClearTaaCompareOverride();
                     renderer.ResetTaaDials();
                     SaveConfig();
                     reply = "[Landscapes] anti-aliasing back to its defaults: "
@@ -7888,6 +7913,7 @@ public partial class VintageHorizonsModSystem : ModSystem
                 {
                     if (TryParseSetting(value, out float reach))
                     {
+                        renderer.ClearTaaCompareOverride();
                         renderer.TaaReachPixels = reach;
                         SaveConfig();
                         reply = "[Landscapes] " + renderer.DescribeTaaReach() + ". Saved.";
@@ -7956,7 +7982,10 @@ public partial class VintageHorizonsModSystem : ModSystem
             if (!autoThresholds) LodWorld.SetLevelThresholds(normalized);
             renderer.FarViewDistanceCap = farViewDistanceCap;
             renderer.ContinueLoadingWhilePaused = loadWhilePaused;
+            bool aaEdited = renderer.TaaDials != taaDials
+                || renderer.DistantAntiAliasing != visuals.DistantAntiAliasing;
             ApplyVisualSettings(visuals);
+            if (aaEdited) renderer.ClearTaaCompareOverride();
             renderer.TaaDials = taaDials;
             ApplySilhouetteSettings(silhouetteSettings);
         }
@@ -7980,6 +8009,7 @@ public partial class VintageHorizonsModSystem : ModSystem
     void PreviewTaaTuning(LodTaaDials dials, bool show)
     {
         if (renderer == null) return;
+        if (renderer.TaaDials != dials) renderer.ClearTaaCompareOverride();
         renderer.TaaDials = dials;
         renderer.TaaShowWeight = show;
     }
@@ -8514,6 +8544,7 @@ public partial class VintageHorizonsModSystem : ModSystem
             hitches.Dispose();
             hitches = null;
         });
+        Quietly(() => renderer?.ClearTaaCompareOverride());
         Quietly(() => renderer?.Dispose());
         Quietly(DisposeDiagnostics);
     }

@@ -25,6 +25,7 @@ namespace VintageHorizonsBench;
 ///   VHBENCH_SETTLE  MINIMUM seconds to wait at each waypoint before measuring (default 20)
 ///   VHBENCH_SETTLE_MAX  give up waiting for stability after this many seconds (default 90)
 ///   VHBENCH_MEASURE seconds to measure at each waypoint (default 10)
+///   VHBENCH_STOP_HOLD extra seconds to hold stationary at a trajectory endpoint during measurement (default 0)
 ///   VHBENCH_LAPS    MEASURED laps of the route, aggregated per waypoint (default 1)
 ///   VHBENCH_WARMUP_LAPS  laps walked first and thrown away (default 1)
 ///   VHBENCH_COOLDOWN seconds to hold the final endpoint before completion (default 0)
@@ -69,6 +70,7 @@ public class BenchModSystem : ModSystem, IRenderer
     double settleSec = 20;
     double settleMaxSec = 90;
     double measureSec = 10;
+    double stopHoldSec;
     double cooldownSec;
     int laps = 1;
     int warmupLaps = 1;
@@ -151,6 +153,7 @@ public class BenchModSystem : ModSystem, IRenderer
         outDir = Environment.GetEnvironmentVariable("VHBENCH_OUT") ?? Path.Combine(GamePaths.DataPath, "bench");
         settleSec = ReadDouble("VHBENCH_SETTLE", 20);
         measureSec = ReadDouble("VHBENCH_MEASURE", 10);
+        stopHoldSec = Math.Max(0, ReadDouble("VHBENCH_STOP_HOLD", 0));
         cooldownSec = Math.Max(0, ReadDouble("VHBENCH_COOLDOWN", 0));
         laps = Math.Max(1, (int)ReadDouble("VHBENCH_LAPS", 1));
 
@@ -180,9 +183,9 @@ public class BenchModSystem : ModSystem, IRenderer
         Directory.CreateDirectory(outDir);
         Mod.Logger.Notification(
             "Bench armed: label '{0}', {1} route entries ({8} moving) x ({2} warm-up + {3} measured) laps, "
-            + "settle {4}-{5}s, measure {6}s, cooldown {9}s, out {7}",
+            + "settle {4}-{5}s, measure {6}s (+ {10}s stop hold), cooldown {9}s, out {7}",
             label, route.Waypoints.Count, warmupLaps, laps, settleSec, settleMaxSec,
-            measureSec, outDir, route.Waypoints.Count(wp => wp.HasTrajectory), cooldownSec);
+            measureSec, outDir, route.Waypoints.Count(wp => wp.HasTrajectory), cooldownSec, stopHoldSec);
 
         capi.Event.LevelFinalize += OnLevelFinalize;
         capi.Event.RegisterRenderer(this, EnumRenderStage.Done, "dodenslandscapesbench");
@@ -404,13 +407,22 @@ public class BenchModSystem : ModSystem, IRenderer
                 frameMs.Clear();
                 phase = Phase.Measuring;
                 phaseStartedAt = nowSec;
+                if (Measuring && wp.MeasureCommand.Length > 0)
+                {
+                    double totalCaptureSec = measureSec + (wp.HasTrajectory ? stopHoldSec : 0);
+                    WarnIfCaptureShorterThanWindow(wp.Name, wp.MeasureCommand, totalCaptureSec);
+                    RunCommandList(wp.Name, "measure-start", wp.MeasureCommand);
+                }
             }
             return;
         }
 
-        frameMs.Add(deltaTime * 1000.0);
+        // Keep moving-window frameMs uncontaminated by stationary stop-hold frames.
+        double holdSec = wp.HasTrajectory ? stopHoldSec : 0;
+        if (elapsed <= measureSec)
+            frameMs.Add(deltaTime * 1000.0);
 
-        if (elapsed >= measureSec)
+        if (elapsed >= measureSec + holdSec)
         {
             RecordWaypoint(wp);
             // One screenshot per waypoint, from the first MEASURED lap: a warm-up lap can
@@ -530,16 +542,35 @@ public class BenchModSystem : ModSystem, IRenderer
     /// success. The same trap is documented on the mod's own auto-command hook.
     /// </para>
     /// </summary>
-    void RunWaypointCommands(BenchWaypoint wp)
-    {
-        if (wp.Command.Length == 0) return;
+    void RunWaypointCommands(BenchWaypoint wp) => RunCommandList(wp.Name, "setup", wp.Command);
 
-        foreach (string raw in wp.Command.Split(';', StringSplitOptions.RemoveEmptyEntries))
+    void WarnIfCaptureShorterThanWindow(string waypointName, string commands, double windowSec)
+    {
+        foreach (string raw in commands.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string[] parts = raw.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2 && parts[0].Equals(".dlframe", StringComparison.OrdinalIgnoreCase)
+                && double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double capSec)
+                && capSec + 0.01 < windowSec)
+            {
+                Mod.Logger.Warning(
+                    "Bench waypoint '{0}': .dlframe {1:0.##}s is shorter than measure+hold window {2:0.##}s; "
+                    + "trailing stop-hold frames will be omitted from the capture.",
+                    waypointName, capSec, windowSec);
+            }
+        }
+    }
+
+    void RunCommandList(string waypointName, string stage, string commands)
+    {
+        if (commands.Length == 0) return;
+
+        foreach (string raw in commands.Split(';', StringSplitOptions.RemoveEmptyEntries))
         {
             string command = raw.Trim();
             if (command.Length == 0) continue;
 
-            Mod.Logger.Notification("Bench waypoint '{0}' command: {1}", wp.Name, command);
+            Mod.Logger.Notification("Bench waypoint '{0}' ({1}) command: {2}", waypointName, stage, command);
 
             if (command.StartsWith('.'))
             {

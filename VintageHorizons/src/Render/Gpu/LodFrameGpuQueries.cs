@@ -32,6 +32,7 @@ internal sealed class LodFrameGpuQueries : IDisposable
     public int PendingCount => pending.Count;
     public int DroppedFrames { get; private set; }
     public int DroppedSpans { get; private set; }
+    public int OmittedSpans { get; private set; }
 
     public void BeginFrame(int frame, long sequence)
     {
@@ -100,10 +101,17 @@ internal sealed class LodFrameGpuQueries : IDisposable
         int count = 0;
         for (int i = 0; i < slot.Count; i++)
         {
-            if (!slot.Closed[i]) continue;
+            if (!slot.Closed[i])
+            {
+                OmittedSpans++;
+                continue;
+            }
             if (!Read(slot.Queries[i * 2], out long begin)
                 || !Read(slot.Queries[i * 2 + 1], out long end) || end < begin)
+            {
+                OmittedSpans++;
                 continue;
+            }
             spans[count++] = new Span(slot.Names[i]!, begin, end);
         }
         if (count != spans.Length) Array.Resize(ref spans, count);

@@ -58,6 +58,18 @@ uniform float stillness;
 uniform float clipWidth;
 uniform int historyValid;
 
+// Adaptive time normalization and precision control:
+//   timeScaleK = dt * refFps, motionRateScale = 1 / timeScaleK
+//   adaptiveFlags bit 0 (1): time-scaled retention + px/s motion thresholds
+//   adaptiveFlags bit 1 (2): bit-exact GLSL 3.30 FP16 stochastic rounding (RoundHalf)
+//   frameSeed: monotonically advancing successful-frame counter (never jitter phase)
+// Legacy modes (current, trial, CPU-only adaptive) pass adaptiveFlags = 0 and run the exact
+// original expression sequence bit-for-bit.
+uniform float timeScaleK;
+uniform float motionRateScale;
+uniform int adaptiveFlags;
+uniform int frameSeed;
+
 layout(location = 0) out vec4 outResolved;
 
 // View depth from a stored depth value, with the projection's own two depth terms.
@@ -114,6 +126,40 @@ vec3 ClipToBox(vec3 colour, vec3 lo, vec3 hi)
     vec3 ratio = abs(fromMiddle) / extent;
     float largest = max(ratio.x, max(ratio.y, ratio.z));
     return largest > 1.0 ? middle + fromMiddle / largest : colour;
+}
+
+uint TaaHashU32(ivec2 p, int seed, uint salt)
+{
+    uint h = uint(p.x) * 1664525u ^ uint(p.y) * 1013904223u ^ uint(seed) * 374761393u ^ salt;
+    h = (h ^ (h >> 16u)) * 2246822519u;
+    h = (h ^ (h >> 15u)) * 3266489917u;
+    return h ^ (h >> 16u);
+}
+
+// Bit-exact GLSL 3.30 stochastic half-float rounding: emits an exact representable IEEE-754
+// fp16 value so both truncating (AMD RDNA4) and round-to-nearest-even (NVIDIA/Intel) RGBA16F
+// render targets store identical bits with zero dead zone and bit-exact constant preservation.
+float RoundHalf(float x, uint hash)
+{
+    x = clamp(x, 0.0, 65504.0);
+    if (x < 0.00006103515625)
+    {
+        float q = x * 16777216.0;
+        float u = float(hash >> 8u) * (1.0 / 16777216.0);
+        return (floor(q) + float(u < fract(q))) / 16777216.0;
+    }
+    uint b = floatBitsToUint(x);
+    uint remainder = b & 8191u;
+    uint rounded = (b & ~8191u) + ((hash >> 19u) < remainder ? 8192u : 0u);
+    return uintBitsToFloat(rounded);
+}
+
+vec3 RoundHalfRgb(vec3 val, ivec2 texel, int seed)
+{
+    uint h0 = TaaHashU32(texel, seed, 0x9E3779B9u);
+    uint h1 = TaaHashU32(texel, seed, 0x85EBCA6Bu);
+    uint h2 = TaaHashU32(texel, seed, 0xC2B2AE35u);
+    return vec3(RoundHalf(val.r, h0), RoundHalf(val.g, h1), RoundHalf(val.b, h2));
 }
 
 void main()
@@ -179,27 +225,44 @@ void main()
                 // terrain or a creature, and blending it in would leave a trail behind it.
                 if (abs(texelFetch(history, previousTexel, 0).a) >= 1.0)
                 {
-                    // How far this ground moved on screen since last frame, in pixels, and how
-                    // much of the moving behaviour applies: all of it until the whole camera has
-                    // held still for a moment, and again wherever the ground itself moved.
                     float motion = length((previousUv - uv) * vec2(size));
-                    float moving = max(1.0 - stillness,
-                        smoothstep(stillMotion, movingMotion, motion));
-
-                    // The safety check: while moving, history may only say what this frame's
-                    // neighbourhood could also say - within clipWidth standard deviations of its
-                    // mean colour, and never outside the colours actually present.
                     vec3 mean = sum / 9.0;
                     vec3 deviation = sqrt(max(sumSquares / 9.0 - mean * mean, vec3(0.0)));
                     vec3 boxLo = max(lo, mean - clipWidth * deviation);
                     vec3 boxHi = min(hi, mean + clipWidth * deviation);
-
                     vec3 stored = max(HistoryCatmullRom(previousUv, vec2(size)), vec3(0.0));
-                    vec3 previous = mix(stored, ClipToBox(stored, boxLo, boxHi), moving);
-                    float share = mix(stillFeedback, feedback, moving)
-                        * mix(1.0, fastShare, smoothstep(movingMotion, fastMotion, motion))
-                        * clamp(2.0 * ramp, 0.0, 1.0);
-                    result = mix(current, previous, share);
+
+                    if (adaptiveFlags == 0)
+                    {
+                        // Exact legacy expression sequence for bit-identical current/trial parity.
+                        float moving = max(1.0 - stillness,
+                            smoothstep(stillMotion, movingMotion, motion));
+                        vec3 previous = mix(stored, ClipToBox(stored, boxLo, boxHi), moving);
+                        float share = mix(stillFeedback, feedback, moving)
+                            * mix(1.0, fastShare, smoothstep(movingMotion, fastMotion, motion))
+                            * clamp(2.0 * ramp, 0.0, 1.0);
+                        result = mix(current, previous, share);
+                    }
+                    else
+                    {
+                        float motionRef = (adaptiveFlags & 1) != 0 ? motion * motionRateScale : motion;
+                        float moving = max(1.0 - stillness,
+                            smoothstep(stillMotion, movingMotion, motionRef));
+                        vec3 previous = mix(stored, ClipToBox(stored, boxLo, boxHi), moving);
+                        float temporalShare = mix(stillFeedback, feedback, moving)
+                            * mix(1.0, fastShare, smoothstep(movingMotion, fastMotion, motionRef));
+                        if ((adaptiveFlags & 1) != 0 && temporalShare > 0.0)
+                        {
+                            temporalShare = exp2(timeScaleK * log2(temporalShare));
+                        }
+                        float share = temporalShare * clamp(2.0 * ramp, 0.0, 1.0);
+                        result = previous + (current - previous) * (1.0 - share);
+                        if ((adaptiveFlags & 2) != 0)
+                        {
+                            if (any(isnan(result)) || any(isinf(result))) result = current;
+                            result = RoundHalfRgb(result, texel, frameSeed);
+                        }
+                    }
                 }
             }
         }

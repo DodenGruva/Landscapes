@@ -1892,6 +1892,18 @@ public static class GpuRendererChecks
         c.True(ring.TryRead(54, out frame, out spans), "retired slots can be reused");
         c.Eq(99, frame, "reused timestamps have the new frame identity");
         c.Eq(LodFrameGpuQueries.MaxSpans, spans.Length, "all in-budget spans survive");
+
+        // Unclosed or reversed timestamp pairs must be counted in OmittedSpans rather than silently lost
+        ring.BeginFrame(100, 55);
+        api.NextTimestamp = 100;
+        ring.Begin("unclosed");
+        int reversed = ring.Begin("reversed");
+        api.NextTimestamp = 50;
+        ring.End(reversed);
+        ring.EndFrame();
+        c.True(ring.TryRead(58, out frame, out spans), "frame with omitted spans still retires");
+        c.Eq(0, spans.Length, "unclosed and reversed spans are excluded from samples");
+        c.Eq(2, ring.OmittedSpans, "OmittedSpans explicitly counts unclosed and malformed pairs");
     }
 
     static LodGpuCapabilityFacts FullCapabilities(

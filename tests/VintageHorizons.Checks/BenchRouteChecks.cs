@@ -159,5 +159,34 @@ public static class BenchRouteChecks
         c.Near(movingRoute.Waypoints[0].X, last.EndX, 0.001, "route loop closes on X");
         c.Near(movingRoute.Waypoints[0].Y, last.EndY, 0.001, "route loop closes on Y");
         c.Near(movingRoute.Waypoints[0].Z, last.EndZ, 0.001, "route loop closes on Z");
+
+        // Post-settle measurement-start command ('@') separated from pre-settle setup ('!')
+        string tempRoute = Path.Combine(Path.GetTempPath(), $"vh-bench-route-{Guid.NewGuid():N}.txt");
+        try
+        {
+            File.WriteAllText(tempRoute,
+                "# AA synchronized capture syntax\n"
+                + "aa-pan 512000 180 512000 0 -10 -> 512000 180 512000 45 -10 ! .dltaa compare trial @ .dlframe 10 gpu\n"
+                + "aa-still 512000 180 512000 45 -10 @ .dlframe 5 gpu\n"
+                + "aa-rev 512000 180 512000 45 -10 @ .dlframe 12 gpu ! .dltaa compare current\n");
+            BenchRoute parsed = BenchRoute.Load(tempRoute);
+            c.Eq(3, parsed.Waypoints.Count, "route with @ measure commands loads cleanly");
+            c.True(parsed.Waypoints[0].HasTrajectory, "trajectory preserved before ! and @ commands");
+            c.Eq(".dltaa compare trial", parsed.Waypoints[0].Command,
+                "pre-settle setup command stays in Command");
+            c.Eq(".dlframe 10 gpu", parsed.Waypoints[0].MeasureCommand,
+                "post-settle capture trigger parses into MeasureCommand");
+            c.Eq("", parsed.Waypoints[1].Command, "waypoint with only @ has empty pre-settle Command");
+            c.Eq(".dlframe 5 gpu", parsed.Waypoints[1].MeasureCommand,
+                "waypoint with only @ parses MeasureCommand");
+            c.Eq(".dltaa compare current", parsed.Waypoints[2].Command,
+                "setup command still parses cleanly when written after @");
+            c.Eq(".dlframe 12 gpu", parsed.Waypoints[2].MeasureCommand,
+                "measure command does not swallow trailing ! setup command");
+        }
+        finally
+        {
+            if (File.Exists(tempRoute)) File.Delete(tempRoute);
+        }
     }
 }

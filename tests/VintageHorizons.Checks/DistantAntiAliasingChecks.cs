@@ -20,6 +20,7 @@ public static class DistantAntiAliasingChecks
         ScreenScale(c);
         Ramp(c);
         Dials(c);
+        CompareAndCommit(c);
         Jitter(c);
         AutomaticThresholds(c);
         Defaults(c);
@@ -127,6 +128,233 @@ public static class DistantAntiAliasingChecks
             "and is fully in force once the camera has held still long enough");
         c.True(LodTaaMath.StillStepBlocks < 0.004,
             "a camera sneaking along at a thousand frames a second still counts as moving");
+    }
+
+    static void CompareAndCommit(Check c)
+    {
+        // Session comparison mode parsing & effective dial isolation (M1.1)
+        c.True(LodTaaCompare.TryParseMode("current", out LodTaaCompareMode mode)
+            && mode == LodTaaCompareMode.Current, "compare current parses to Current");
+        c.True(LodTaaCompare.TryParseMode("clear", out mode)
+            && mode == LodTaaCompareMode.Current, "compare clear maps to Current");
+        c.True(LodTaaCompare.TryParseMode("TRIAL", out mode)
+            && mode == LodTaaCompareMode.Trial, "compare trial parses case-insensitively");
+        c.True(LodTaaCompare.TryParseMode("adaptive", out mode)
+            && mode == LodTaaCompareMode.Adaptive, "compare adaptive parses cleanly");
+        c.True(LodTaaCompare.TryParseMode("adaptive-round", out mode)
+            && mode == LodTaaCompareMode.AdaptiveRound, "compare adaptive-round parses cleanly");
+        c.True(LodTaaCompare.TryParseMode("adaptive-m4", out mode)
+            && mode == LodTaaCompareMode.AdaptiveM4, "compare adaptive-m4 parses cleanly");
+        c.True(LodTaaCompare.TryParseMode("adaptive-m4-120", out mode)
+            && mode == LodTaaCompareMode.AdaptiveM4_120, "compare adaptive-m4-120 parses cleanly");
+        c.False(LodTaaCompare.TryParseMode("bogus", out _),
+            "an unknown compare argument is rejected");
+        c.True(LodTaaCompare.AdaptiveAvailable,
+            "CPU-only M2+M3 adaptive comparison mode is wired and available");
+        c.True(!LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.Current)
+                && !LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.Trial)
+                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.Adaptive)
+                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveRound)
+                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveM4)
+                && LodTaaCompare.UsesAdaptiveSchedule(LodTaaCompareMode.AdaptiveM4_120),
+            "adaptive schedule flag matches the four adaptive compare modes");
+        c.Eq(0, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.Current), "current uses legacy shader path (flags=0)");
+        c.Eq(0, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.Trial), "trial uses legacy shader path (flags=0)");
+        c.Eq(0, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.Adaptive), "adaptive is CPU-only (flags=0)");
+        c.Eq(LodTaaCompare.AdaptiveFlagRoundHalf, LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.AdaptiveRound),
+            "adaptive-round enables RoundHalf only (flags=2)");
+        c.Eq(LodTaaCompare.AdaptiveFlagTimeScale | LodTaaCompare.AdaptiveFlagRoundHalf,
+            LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.AdaptiveM4),
+            "adaptive-m4 enables time scaling and RoundHalf (flags=3)");
+        c.Eq(LodTaaCompare.AdaptiveFlagTimeScale | LodTaaCompare.AdaptiveFlagRoundHalf,
+            LodTaaCompare.ShaderFlagsFor(LodTaaCompareMode.AdaptiveM4_120),
+            "adaptive-m4-120 enables time scaling and RoundHalf (flags=3)");
+        c.Eq(60f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveM4), "adaptive-m4 anchors at 60 FPS");
+        c.Eq(120f, LodTaaCompare.ReferenceFpsFor(LodTaaCompareMode.AdaptiveM4_120), "adaptive-m4-120 anchors at 120 FPS");
+
+        LodTaaDials live = new(3.5f, 0.7f, 0.85f, 0.95f, 0.98f, 1.9f);
+        c.Eq(live, LodTaaCompare.EffectiveDials(live, LodTaaCompareMode.Current),
+            "current mode passes live dials through unchanged");
+        LodTaaDials trial = LodTaaCompare.EffectiveDials(live, LodTaaCompareMode.Trial);
+        c.Eq(LodTaaCompare.TrialSharpen, trial.Sharpen, "trial overrides effective sharpen to B");
+        c.Eq(LodTaaCompare.TrialBlend, trial.Blend, "trial overrides effective turning memory to B");
+        c.True(trial.Reach == live.Reach && trial.Nudge == live.Nudge
+                && trial.Still == live.Still && trial.Clip == live.Clip,
+            "trial leaves reach, nudge, still memory and smear guard untouched on the live copy");
+
+        // Transactional commit state: draw + restore must BOTH succeed (M1.1)
+        var commit = new LodTaaCommitState
+        {
+            LastResolvedFrame = long.MinValue,
+            HistoryEpoch = long.MinValue,
+        };
+
+        // First valid frame commits atomically
+        var p1 = commit.Prepare(historyUsable: false, cameraUnchanged: true,
+            frameCounter: 10, timestamp: 1000, worldEpoch: 1);
+        c.Eq(0, p1.StillFrames, "first frame without history starts with zero stillness");
+        c.True(commit.TryCommit(in p1, drawSucceeded: true, restoreSucceeded: true),
+            "valid draw and restore commit frame 1");
+        c.Eq(1, commit.CurrentSlot, "slot flips on successful commit");
+        c.True(commit.HistoryValid, "history becomes valid after successful commit");
+        c.Eq(1L, commit.JitterFrame, "jitter phase advances on successful commit");
+        c.Eq(1L, commit.FramesResolved, "resolved counter advances on successful commit");
+
+        // Second valid frame while camera is still advances stillness without mutating pre-commit
+        var p2 = commit.Prepare(historyUsable: true, cameraUnchanged: true,
+            frameCounter: 11, timestamp: 2000, worldEpoch: 1);
+        c.Eq(0, commit.StillFrames, "Prepare does not mutate live StillFrames before commit");
+        c.Eq(1, p2.StillFrames, "pending snapshot computes next stillness");
+
+        // Injected resolve/composite failure: nothing advances and history invalidates
+        c.False(commit.TryCommit(in p2, drawSucceeded: false, restoreSucceeded: true),
+            "failed resolve or composite draw rejects commit");
+        c.False(commit.HistoryValid, "failed draw invalidates history");
+        c.Eq(1, commit.CurrentSlot, "failed draw does not flip history slot");
+        c.Eq(0, commit.StillFrames, "failed draw does not advance StillFrames");
+        c.Eq(1L, commit.JitterFrame, "failed draw does not advance sample phase");
+        c.Eq(1L, commit.FramesResolved, "failed draw does not increment resolved count");
+
+        // Re-establish valid history, then inject GL state restore failure (pre-M1.1 bug!)
+        var p3 = commit.Prepare(historyUsable: false, cameraUnchanged: true,
+            frameCounter: 12, timestamp: 3000, worldEpoch: 1);
+        c.True(commit.TryCommit(in p3, drawSucceeded: true, restoreSucceeded: true),
+            "clean frame restores valid history");
+        var p4 = commit.Prepare(historyUsable: true, cameraUnchanged: true,
+            frameCounter: 13, timestamp: 4000, worldEpoch: 1);
+        c.False(commit.TryCommit(in p4, drawSucceeded: true, restoreSucceeded: false),
+            "failed GL state restore rejects commit even when the draw succeeded");
+        c.False(commit.HistoryValid, "failed restore invalidates history");
+        c.Eq(0, commit.CurrentSlot, "failed restore does not flip history slot");
+        c.Eq(0, commit.StillFrames, "failed restore does not advance StillFrames");
+        c.Eq(2L, commit.JitterFrame, "failed restore does not advance sample phase");
+        c.Eq(2L, commit.FramesResolved, "failed restore does not increment resolved count");
+
+        // Mode switch resets history, phase, stillness and timestamps together
+        var p5 = commit.Prepare(historyUsable: false, cameraUnchanged: true,
+            frameCounter: 14, timestamp: 5000, worldEpoch: 1);
+        commit.TryCommit(in p5, drawSucceeded: true, restoreSucceeded: true);
+        var p6 = commit.Prepare(historyUsable: true, cameraUnchanged: true,
+            frameCounter: 15, timestamp: 6000, worldEpoch: 1);
+        commit.TryCommit(in p6, drawSucceeded: true, restoreSucceeded: true);
+        c.True(commit.HistoryValid && commit.StillFrames == 1 && commit.JitterFrame == 4L,
+            "state advances cleanly before mode switch");
+        commit.ResetForModeSwitch();
+        c.False(commit.HistoryValid, "mode switch invalidates history");
+        c.Eq(0, commit.StillFrames, "mode switch resets stillness");
+        c.Eq(0L, commit.JitterFrame, "mode switch resets sample phase");
+        c.Eq(0L, commit.LastResolvedTimestamp, "mode switch resets last timestamp");
+
+        // CPU-only M2+M3 adaptive schedule (unified monotonic clock, anchored ramps, zero bypass)
+        LodTaaAdaptiveState adp = LodTaaAdaptiveState.CreateInitial(live);
+        c.Eq(LodTaaCompare.AdaptiveMoveSharpen, adp.CurrentSharpen,
+            "adaptive starts at moving sharpen (0.50)");
+        c.Eq(LodTaaCompare.AdaptiveMoveNudge, adp.CurrentNudge,
+            "adaptive starts at moving nudge (0.50)");
+        c.False(adp.ConfirmedStop, "adaptive does not confirm stop before still time elapses");
+
+        // At 60 FPS and 240 FPS, identical elapsed real time reaches the same ramp endpoints
+        LodTaaAdaptiveState s60 = adp;
+        for (int i = 0; i < 18; i++) // 300 ms at 60 FPS (50 ms confirm + 200 ms ramp + 50 ms margin)
+            s60 = s60.Step(live, historyUsable: true, cameraStill: true, dtSec: 1.0 / 60.0);
+        LodTaaAdaptiveState s240 = adp;
+        for (int i = 0; i < 72; i++) // 300 ms at 240 FPS
+            s240 = s240.Step(live, historyUsable: true, cameraStill: true, dtSec: 1.0 / 240.0);
+        c.True(s60.ConfirmedStop && s240.ConfirmedStop,
+            "both 60 and 240 FPS confirm stop after identical real time");
+        c.Near(LodTaaCompare.AdaptiveStillSharpen, s60.CurrentSharpen, 1e-4,
+            "60 FPS settles sharpen to 0.25 after 250+ ms");
+        c.Near(LodTaaCompare.AdaptiveStillSharpen, s240.CurrentSharpen, 1e-4,
+            "240 FPS settles sharpen to 0.25 at the same real time");
+        c.Near(LodTaaCompare.AdaptiveStillNudge, s60.CurrentNudge, 1e-4,
+            "60 FPS settles parked nudge to 1.00 after 250+ ms");
+        c.Near(LodTaaCompare.AdaptiveStillNudge, s240.CurrentNudge, 1e-4,
+            "240 FPS settles parked nudge to 1.00 at the same real time");
+        c.Near(1.0, s60.Stillness, 1e-4, "60 FPS stillness reaches 1.0 after 267+ ms");
+        c.Near(1.0, s240.Stillness, 1e-4, "240 FPS stillness reaches 1.0 at the same real time");
+
+        // Anchored-start-time linearity & mid-transition reversal check:
+        // Step 50 ms to confirm (confirmation frame anchors ramp at t=0 without consuming its dt),
+        // then +100 ms halfway down -> exact 0.375 sharpen and 0.750 nudge.
+        LodTaaAdaptiveState mid = adp;
+        for (int i = 0; i < 3; i++) // 50 ms at 60 FPS
+            mid = mid.Step(live, historyUsable: true, cameraStill: true, dtSec: 1.0 / 60.0);
+        c.True(mid.ConfirmedStop, "50 ms at 60 FPS confirms stop");
+        c.Near(LodTaaCompare.AdaptiveMoveSharpen, mid.CurrentSharpen, 1e-5,
+            "confirmation frame anchors sharpen ramp at 0.50 without prematurely consuming dt");
+        c.Near(LodTaaCompare.AdaptiveMoveNudge, mid.CurrentNudge, 1e-5,
+            "confirmation frame anchors parked-nudge ramp at 0.50 without prematurely consuming dt");
+        for (int i = 0; i < 6; i++) // +100 ms -> exact half of 200 ms ramp
+            mid = mid.Step(live, historyUsable: true, cameraStill: true, dtSec: 1.0 / 60.0);
+        c.Near(0.375, mid.CurrentSharpen, 1e-4,
+            "sharpen reaches exact 0.375 midpoint 100 ms after stop confirmation");
+        c.Near(0.750, mid.CurrentNudge, 1e-4,
+            "parked nudge reaches exact 0.750 midpoint 100 ms after stop confirmation");
+        // Resume motion mid-ramp: nudge snaps back to 0.50 immediately; sharpen anchors then ramps over 50 ms
+        LodTaaAdaptiveState rev0 = mid.Step(live, historyUsable: true, cameraStill: false, dtSec: 0.025);
+        c.Eq(LodTaaCompare.AdaptiveMoveNudge, rev0.CurrentNudge,
+            "resuming motion immediately restores moving nudge 0.50");
+        c.Near(mid.CurrentSharpen, rev0.CurrentSharpen, 1e-5,
+            "first motion frame anchors sharpen return smoothly without jumping");
+        LodTaaAdaptiveState rev1 = rev0.Step(live, historyUsable: true, cameraStill: false, dtSec: 0.025);
+        c.Near((mid.CurrentSharpen + LodTaaCompare.AdaptiveMoveSharpen) * 0.5, rev1.CurrentSharpen, 1e-4,
+            "resuming motion mid-ramp reaches exact sharpen midpoint at 25 ms");
+        LodTaaAdaptiveState rev2 = rev1.Step(live, historyUsable: true, cameraStill: false, dtSec: 0.025);
+        c.Near(LodTaaCompare.AdaptiveMoveSharpen, rev2.CurrentSharpen, 1e-4,
+            "sharpen completes return to 0.50 after 50 ms");
+
+        // Zero-sharpen and zero-nudge user bypass invariants
+        LodTaaDials noSharpen = live with { Sharpen = 0f };
+        LodTaaAdaptiveState zeroSh = LodTaaAdaptiveState.CreateInitial(noSharpen);
+        zeroSh = zeroSh.Step(noSharpen, historyUsable: true, cameraStill: true, dtSec: 0.1);
+        c.Eq(0f, zeroSh.CurrentSharpen, "user sharpen=0 always bypasses sharpening in adaptive mode");
+        LodTaaDials noNudge = live with { Nudge = 0f };
+        LodTaaAdaptiveState zeroNu = LodTaaAdaptiveState.CreateInitial(noNudge);
+        zeroNu = zeroNu.Step(noNudge, historyUsable: true, cameraStill: true, dtSec: 0.1);
+        c.Eq(0f, zeroNu.CurrentNudge, "user nudge=0 always disables jitter in adaptive mode");
+
+        // History invalidation resets adaptive state cleanly; non-finite/negative dt cannot produce NaN
+        LodTaaAdaptiveState badDt = s60.Step(live, historyUsable: true, cameraStill: true, dtSec: double.NaN);
+        c.True(float.IsFinite(badDt.CurrentSharpen) && float.IsFinite(badDt.CurrentNudge),
+            "non-finite dt keeps adaptive dials finite");
+        LodTaaAdaptiveState inv = s60.Step(live, historyUsable: false, cameraStill: true, dtSec: 0.016);
+        c.Eq(0.0, inv.StillElapsedSec, "invalidated history resets adaptive stop clock");
+        c.Eq(LodTaaCompare.AdaptiveMoveSharpen, inv.CurrentSharpen,
+            "invalidated history restores moving sharpen");
+
+        // Per-second camera stillness check detects slow creep at 240 FPS while tolerating idle float noise
+        float[] id = new float[16];
+        id[0] = id[5] = id[10] = id[15] = 1f;
+        float[] tinyNoise = (float[])id.Clone();
+        tinyNoise[0] += 1e-6f;
+        c.True(LodTaaCompare.IsCameraStillPerSecond(2e-5, 0, 0, tinyNoise, id, 1.0 / 240.0),
+            "idle float noise counts as still at 240 FPS");
+        c.False(LodTaaCompare.IsCameraStillPerSecond(2e-4, 0, 0, id, id, 1.0 / 240.0),
+            "slow 0.048 blocks/s creep at 240 FPS is detected as moving");
+
+        // M4 time-scaling math: rate-consistent half-life across 30/60/120/240 FPS
+        c.Eq((1f, 1f), LodTaaCompare.ComputeTimeScale(0.0), "zero dt falls back to 60 FPS identity");
+        c.Eq((1f, 1f), LodTaaCompare.ComputeTimeScale(double.NaN), "NaN dt falls back to 60 FPS identity");
+        c.Eq((1f, 1f), LodTaaCompare.ComputeTimeScale(-0.01), "negative dt falls back to 60 FPS identity");
+        var (k240, r240) = LodTaaCompare.ComputeTimeScale(1.0 / 240.0);
+        c.Near(0.25, k240, 1e-5, "240 FPS at 60 FPS anchor has timeScaleK = 0.25");
+        c.Near(4.0, r240, 1e-4, "240 FPS at 60 FPS anchor has motionRateScale = 4.0");
+        var (k240_120, r240_120) = LodTaaCompare.ComputeTimeScale(1.0 / 240.0, LodTaaCompare.ReferenceFps120);
+        c.Near(0.50, k240_120, 1e-5, "240 FPS at 120 FPS anchor has timeScaleK = 0.50");
+        c.Near(2.0, r240_120, 1e-4, "240 FPS at 120 FPS anchor has motionRateScale = 2.0");
+        float baseFast = LodTaaCompare.AdaptiveMoveBlend * LodTaaMath.FastShare;
+        float ref100ms = MathF.Pow(baseFast, 6);
+        foreach (int fps in new[] { 30, 60, 120, 240 })
+        {
+            var (k, _) = LodTaaCompare.ComputeTimeScale(1.0 / fps);
+            float perFrame = LodTaaCompare.ScaleTemporalShare(baseFast, k);
+            int frames100ms = fps / 10;
+            c.Near(ref100ms, MathF.Pow(perFrame, frames100ms), 1e-4,
+                $"{fps} FPS fast-turn 100 ms retention matches 60 FPS reference");
+        }
+        float halfStep = LodTaaCompare.ScaleTemporalShare(0.92f, 0.5f);
+        c.Near(0.92, halfStep * halfStep, 1e-5,
+            "two half-interval time-scaled steps equal one full step");
     }
 
     static void Jitter(Check c)
@@ -314,9 +542,20 @@ public static class DistantAntiAliasingChecks
             "the check holds history while anything moves and lets it settle once still");
         c.True(resolve.Contains("float moving = max(1.0 - stillness,", StringComparison.Ordinal),
             "0.4.59: and still means the whole camera, eased in, not just this pixel's ground");
-        c.True(resolve.Contains("float share = mix(stillFeedback, feedback, moving)", StringComparison.Ordinal)
-                && resolve.Contains("* clamp(2.0 * ramp, 0.0, 1.0);", StringComparison.Ordinal),
-            "0.4.58: history reaches full share over the first half of the ramp, before the nudge");
+        int expAt = resolve.IndexOf("temporalShare = exp2(timeScaleK * log2(temporalShare));", StringComparison.Ordinal);
+        int spatialAt = resolve.IndexOf("float share = temporalShare * clamp(2.0 * ramp, 0.0, 1.0);", StringComparison.Ordinal);
+        c.True(resolve.Contains("if (adaptiveFlags == 0)", StringComparison.Ordinal)
+                && resolve.Contains("result = mix(current, previous, share);", StringComparison.Ordinal),
+            "current/trial/adaptive (adaptiveFlags == 0) preserves the exact legacy blend expression");
+        c.True(resolve.Contains("(adaptiveFlags & 1) != 0", StringComparison.Ordinal)
+                && resolve.Contains("(adaptiveFlags & 2) != 0", StringComparison.Ordinal),
+            "M4 splits time-scaling (bit 0) and RoundHalf (bit 1) independently");
+        c.True(resolve.Contains("float temporalShare = mix(stillFeedback, feedback, moving)", StringComparison.Ordinal)
+                && expAt > 0 && spatialAt > expAt,
+            "0.4.58+M4: history reaches full share over the first half of the ramp, and spatial ramp stays outside exp2 time scaling");
+        c.True(resolve.Contains("float RoundHalf(float x, uint hash)", StringComparison.Ordinal)
+                && resolve.Contains("uint remainder = b & 8191u;", StringComparison.Ordinal),
+            "M4: resolve includes bit-exact GLSL 3.30 stochastic half-float rounding");
         c.False(resolve.Contains("sharpenLobe", StringComparison.Ordinal),
             "0.4.59: sharpening never reaches the history, so it cannot build up frame on frame");
         c.True(composite.Contains("vec3 lobe = -amount * (sharpenLobe * ramp);", StringComparison.Ordinal),
@@ -370,12 +609,42 @@ public static class DistantAntiAliasingChecks
             && taa.Contains("resolve.Uniform(\"fullPixels\", LodTaaMath.FullPixels(taaReachNow));",
                 StringComparison.Ordinal),
             "the nudge and the blend are both derived from the one reach in force");
-        c.True(taa.Contains("taaJitterX = 2f * x * taaNudge / taaWidth;", StringComparison.Ordinal)
-                && taa.Contains("taaJitterY = 2f * y * taaNudge / taaHeight;", StringComparison.Ordinal),
-            "the nudge dial scales how far terrain moves each frame");
-        c.True(taa.Contains("taaStillFrames = historyUsable && TaaCameraUnchanged(view)",
+        c.True(taa.Contains("taaJitterX = 2f * x * taaFrameDials.Nudge / taaWidth;", StringComparison.Ordinal)
+                && taa.Contains("taaJitterY = 2f * y * taaFrameDials.Nudge / taaHeight;", StringComparison.Ordinal),
+            "the effective frame nudge dial scales how far terrain moves each frame");
+        c.True(taa.Contains("LodTaaCommitState.Pending pending = taaCommit.Prepare(", StringComparison.Ordinal)
+                && taa.Contains("if (!taaCommit.TryCommit(in pending, drawSucceeded, restoreSucceeded))", StringComparison.Ordinal),
+            "stillness, phase and history commit transactionally only after both draw and restore succeed");
+        int formatStart = taa.IndexOf("public string FormatDistantAntiAliasingStatus()", StringComparison.Ordinal);
+        int describeStart = taa.IndexOf("public string DescribeDistantAntiAliasing()", StringComparison.Ordinal);
+        string formatBody = formatStart >= 0 && describeStart > formatStart
+            ? taa[formatStart..describeStart] : "";
+        c.True(formatBody.Length > 0 && !formatBody.Contains("RequestTiming(", StringComparison.Ordinal),
+            "print-only TAA status formatting never arms delayed GPU timers");
+        c.True(describeStart > 0 && taa[describeStart..].Contains("gpuTelemetry.RequestTiming();", StringComparison.Ordinal),
+            "bare .dltaa still arms delayed GPU timers on demand");
+        c.True(renderer.Contains("LodHitchMarks.EnterPart(HitchLodBetween, HitchLodTaa, timeGpu: false);",
                 StringComparison.Ordinal),
-            "stillness is counted from the whole camera, frame by frame");
+            "outer HitchLodTaa scope is CPU-only so GPU spans bracket only resolve/composite draws");
+        c.True(taa.Contains("LodFrameCapture.BeginGpu(HitchLodTaaCopy);", StringComparison.Ordinal)
+                && taa.Contains("LodFrameCapture.BeginGpu(HitchLodTaa);", StringComparison.Ordinal),
+            "capture GPU spans tightly bracket the depth snapshot and resolve/composite draws");
+        c.True(taa.Contains("resolve.Uniform(\"frameSeed\", (shaderFlags & LodTaaCompare.AdaptiveFlagRoundHalf) != 0",
+                StringComparison.Ordinal)
+                && taa.Contains("? (int)(taaCommit.FramesResolved & 0x7FFFFFFF) : 0);", StringComparison.Ordinal),
+            "M4 frameSeed advances monotonically from FramesResolved whenever RoundHalf is enabled");
+        int compareStart = mod.IndexOf("if (mode.Equals(\"compare\", StringComparison.OrdinalIgnoreCase))", StringComparison.Ordinal);
+        int compareEnd = compareStart >= 0 ? mod.IndexOf("else if (mode.Equals(\"on\"", compareStart, StringComparison.Ordinal) : -1;
+        string compareBlock = compareStart >= 0 && compareEnd > compareStart ? mod[compareStart..compareEnd] : "";
+        c.True(compareBlock.Contains("FormatDistantAntiAliasingStatus()", StringComparison.Ordinal)
+                && !compareBlock.Contains("DescribeDistantAntiAliasing()", StringComparison.Ordinal)
+                && !compareBlock.Contains("SaveConfig()", StringComparison.Ordinal),
+            ".dltaa compare uses timer-free status formatting and never saves trial values to disk");
+        int leaveStart = mod.IndexOf("void OnLeaveWorld()", StringComparison.Ordinal);
+        int leaveEnd = leaveStart >= 0 ? mod.IndexOf("void ClearFruitLooks()", leaveStart, StringComparison.Ordinal) : -1;
+        string leaveBlock = leaveStart >= 0 && leaveEnd > leaveStart ? mod[leaveStart..leaveEnd] : "";
+        c.True(leaveBlock.Contains("renderer.ClearTaaCompareOverride();", StringComparison.Ordinal),
+            "ordinary world exit (OnLeaveWorld) clears any active session comparison override");
         c.True(taa.Contains("GL.ColorMask(true, true, true, false);", StringComparison.Ordinal),
             "the composite never writes alpha");
         c.True(renderer.Contains("UpdateAutoThresholds();", StringComparison.Ordinal),
