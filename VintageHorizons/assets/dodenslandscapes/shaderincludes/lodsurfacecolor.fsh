@@ -1,5 +1,5 @@
-    // Flat-shaded facet normal from position derivatives - no normals in the mesh.
-    vec3 normal = normalize(cross(dFdx(worldPos.xyz), dFdy(worldPos.xyz)));
+    // Flat-shaded facet normal from pre-discard position derivatives - no normals in the mesh.
+    vec3 normal = normalize(cross(vhWorldDx, vhWorldDy));
 
     // sunPosition arrives as Calendar.SunPositionNormalized, so it is already a unit
     // vector. The call below passes it to getSkyColorAt unnormalized for the same reason.
@@ -205,10 +205,8 @@
     vec3 vhSyncedSeason = vec3(0.0);
 
 #ifndef VH_NO_SEAM
-    // Compute continuous sectionLocal derivatives outside dynamic branches so 2x2 helper lanes
-    // never diverge when driving textureGrad on the mipmapped seasonal atlas.
-    vec3 vhDslDx = dFdx(sectionLocal);
-    vec3 vhDslDy = dFdy(sectionLocal);
+    // vhDslDx / vhDslDy were hoisted before lodownershiptest.fsh in lodterrainbody.fsh so 2x2
+    // helper lanes never diverge after ownership discard when driving seasonal textureGrad.
     // Restrict exact 3-corner vanilla noise to the inner seam band (vhInSeamBand at L0, which
     // includes the first cache-owned cell even under .dlband width 8, inner 0): outer L0
     // (VH_NO_SEAM) compiles this block out completely (zero outer ALU cost and zero float32
@@ -460,8 +458,8 @@
             vec2 atlasPixel = 1.0 / max(blockAtlasSize, vec2(1.0));
             vec2 inset = min(atlasPixel / max(rectSize, atlasPixel), vec2(0.49));
             localUv = clamp(localUv, inset, vec2(1.0) - inset);
-            vec2 dx = dFdx(tile) * rectSize;
-            vec2 dy = dFdy(tile) * rectSize;
+            vec2 dx = vhTerrainPosDx * rectSize;
+            vec2 dy = vhTerrainPosDy * rectSize;
             vec4 forwardTexel = textureGrad(
                 blockAtlas, waterRect.xy + localUv * rectSize, dx, dy);
             vec4 reverseTexel = textureGrad(

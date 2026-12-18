@@ -320,7 +320,7 @@
     // forests between a bolt and the ground (the terrain shadow height map) hold its light back.
     if (vhGroundFlashCount > 0)
     {
-        vec3 vhFace = normalize(cross(dFdx(worldPos.xyz), dFdy(worldPos.xyz)));
+        vec3 vhFace = normal;
         if (dot(vhFace, worldPos.xyz) > 0.0) vhFace = -vhFace;
         float vhFlashLit = 0.0;
         for (int vhFlash = 0; vhFlash < vhGroundFlashCount; vhFlash++)
@@ -404,7 +404,7 @@
 
                 // The fine noise is finer than a block, so it can only sparkle once a pixel
                 // covers one. Keyed to the pixel's size in the world, never to a distance.
-                float pixelBlocks = max(length(dFdx(worldPos.xz)), length(dFdy(worldPos.xz)));
+                float pixelBlocks = max(length(vhWorldDx.xz), length(vhWorldDy.xz));
                 float fineNoise = (noise2 - noise1) / 2.0
                     * (1.0 - smoothstep(0.25, 1.0, pixelBlocks));
                 diff = upness * clamp(1.0 - gap * 1500.0 + fineNoise, 0.0, 1.0)

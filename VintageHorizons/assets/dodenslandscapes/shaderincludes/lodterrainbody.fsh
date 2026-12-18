@@ -84,6 +84,31 @@ vec4 vhPoolPicture(int run, uint index)
 #endif
 void main()
 {
+#ifndef VH_WATER_DEPTH
+    // Hoist screen-space derivatives into uniform control flow before any discard in
+    // lodownershiptest.fsh or foliage cutouts. Computing dFdx/dFdy after a per-pixel discard
+    // leaves surviving 2x2 quad partners reading killed helper lanes (GLSL 6.4/8.14), which
+    // tilted seam normals on odd scanlines/columns and turned land dark and water opaque.
+    vec3 vhWorldDx = dFdx(worldPos.xyz);
+    vec3 vhWorldDy = dFdy(worldPos.xyz);
+#ifndef VH_NO_SEAM
+    vec3 vhDslDx = dFdx(sectionLocal);
+    vec3 vhDslDy = dFdy(sectionLocal);
+#endif
+#ifndef VH_PACKED
+    vec2 vhTerrainPosDx = dFdx(terrainPos.xz);
+    vec2 vhTerrainPosDy = dFdy(terrainPos.xz);
+#endif
+#ifndef VH_PURE_SOLID
+    vec2 vhPlaneUvDx = vec2(0.0);
+    vec2 vhPlaneUvDy = vec2(0.0);
+    if (vhFaceAxis >= 4)
+    {
+        vhPlaneUvDx = dFdx(vhPlaneUv);
+        vhPlaneUvDy = dFdy(vhPlaneUv);
+    }
+#endif
+#endif
 #ifdef VH_NO_SEAM
     int ownershipBand = 0;
     float bandWeight = 0.0;
@@ -121,10 +146,8 @@ void main()
         // dissolves between 30 and 14 degrees, in a pattern the anti-aliasing smooths over.
         if (vhFaceAxis == 6)
         {
-            vec2 vhAcross = dFdx(vhPlaneUv);
-            vec2 vhDown = dFdy(vhPlaneUv);
-            float vhFacing = abs(vhAcross.x * vhDown.y - vhAcross.y * vhDown.x)
-                / max(max(dot(vhAcross, vhAcross), dot(vhDown, vhDown)), 1e-9);
+            float vhFacing = abs(vhPlaneUvDx.x * vhPlaneUvDy.y - vhPlaneUvDx.y * vhPlaneUvDy.x)
+                / max(max(dot(vhPlaneUvDx, vhPlaneUvDx), dot(vhPlaneUvDy, vhPlaneUvDy)), 1e-9);
             float vhDither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
             if (vhFacing < mix(0.25, 0.5, vhDither)) discard;
         }
@@ -151,7 +174,7 @@ void main()
         if (vhSheet.z > vhSheet.x)
         {
             vec2 vhSheetSize = vhSheet.zw - vhSheet.xy;
-            vec2 vhSheetFootprint = max(abs(dFdx(vhPlaneUv)), abs(dFdy(vhPlaneUv)))
+            vec2 vhSheetFootprint = max(abs(vhPlaneUvDx), abs(vhPlaneUvDy))
                 * vhSheetSize * blockAtlasSize;
             float vhSheetMip = log2(max(max(vhSheetFootprint.x, vhSheetFootprint.y), 1.0));
             // Past three levels a tile starts to borrow its neighbours in the shared atlas.
@@ -262,27 +285,32 @@ void main()
             bool vhOutward = !vhWall ? normal.y > 0.0 : (vhAlongX ? normal.x > 0.0 : normal.z > 0.0);
             ivec3 vhCell = ivec3(floor(sectionLocal));
             vec2 vhAcross;
+            vec2 vhAcrossDx;
+            vec2 vhAcrossDy;
             if (!vhWall)
             {
                 float vhPlane = snapToPlane(sectionLocal.y, 1.0);
                 vhCell.y = vhOutward ? int(ceil(vhPlane)) - 1 : int(floor(vhPlane));
                 vhAcross = sectionLocal.xz;
+                vhAcrossDx = vhDslDx.xz;
+                vhAcrossDy = vhDslDy.xz;
             }
             else if (vhAlongX)
             {
                 float vhPlane = snapToPlane(sectionLocal.x, 1.0);
                 vhCell.x = vhOutward ? int(ceil(vhPlane)) - 1 : int(floor(vhPlane));
                 vhAcross = sectionLocal.zy;
+                vhAcrossDx = vhDslDx.zy;
+                vhAcrossDy = vhDslDy.zy;
             }
             else
             {
                 float vhPlane = snapToPlane(sectionLocal.z, 1.0);
                 vhCell.z = vhOutward ? int(ceil(vhPlane)) - 1 : int(floor(vhPlane));
                 vhAcross = sectionLocal.xy;
+                vhAcrossDx = vhDslDx.xy;
+                vhAcrossDy = vhDslDy.xy;
             }
-            // Before any branch on the block's variants, so every pixel of a quad takes them.
-            vec2 vhAcrossDx = dFdx(vhAcross);
-            vec2 vhAcrossDy = dFdy(vhAcross);
             ivec3 vhBlock = ivec3(maskSectionOriginX * 32 + vhCell.x, vhCell.y,
                 maskSectionOriginZ * 32 + vhCell.z);
             // Snow sits one block above the supporting block (game:snowlayer-1 at y + 1),

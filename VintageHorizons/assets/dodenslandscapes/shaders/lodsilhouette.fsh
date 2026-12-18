@@ -62,6 +62,11 @@ bool vhSilhouetteReplaced(ivec2 cell)
 
 void main()
 {
+    // Hoist derivatives before dist / replacement discards so 2x2 quad partners at
+    // silhouette-to-LOD edges keep valid ridge normals.
+    vec3 vhWorldDx = dFdx(worldPos.xyz);
+    vec3 vhWorldDy = dFdy(worldPos.xyz);
+
     if (dist > 1.0) discard;
 
     // A bit exists only where vanilla has committed render readiness or the finest resident LOD
@@ -73,7 +78,7 @@ void main()
     // Camera-independent geometric light separates overlapping ridges. Derivatives recover the
     // height-field normal from the mesh itself; the shallow distance term keeps nearer ridges a
     // little darker than farther ones before atmospheric fog is applied.
-    vec3 surfaceNormal = normalize(cross(dFdx(worldPos.xyz), dFdy(worldPos.xyz)));
+    vec3 surfaceNormal = normalize(cross(vhWorldDx, vhWorldDy));
     if (surfaceNormal.y < 0.0) surfaceNormal = -surfaceNormal;
     vec3 ridgeLight = normalize(vec3(
         sunPosition.x, max(0.35, abs(sunPosition.y)), sunPosition.z));

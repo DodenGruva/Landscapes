@@ -44,6 +44,7 @@ public static class StaticAssetChecks
         EveryDocumentedSwitchIsReachable(c);
         TopFaceOverlayComesFromTheStrip(c);
         ClimateStorageIsWiredInTheRightOrder(c);
+        FragmentDerivativesPrecedeDiscard(c);
     }
 
     /// <summary>
@@ -3791,5 +3792,62 @@ public static class StaticAssetChecks
 
         c.True(scanned > 0, "found source files to scan for control characters");
         c.SeqEq(Array.Empty<string>(), offenders, $"none of {scanned} source files contain a control character");
+    }
+
+    /// <summary>
+    /// Every screen-space derivative (dFdx, dFdy, fwidth) in our terrain, water, depth-prepass,
+    /// and silhouette fragment shaders must execute before any per-fragment discard. Calling
+    /// derivatives after lodownershiptest.fsh or cutout discards reads killed 2x2 quad helper
+    /// lanes on AMD OpenGL, tilting seam normals on odd scanlines/columns (dark 1-px land dashes
+    /// and 100%-opaque cyan water dashes).
+    /// </summary>
+    static void FragmentDerivativesPrecedeDiscard(Check c)
+    {
+        string shaderDir = Path.Combine(GameAssemblies.RepoRoot,
+            "VintageHorizons", "assets", "dodenslandscapes", "shaders");
+        string[] programs =
+        {
+            "lodterrain.fsh",
+            "lodterrainindirect.fsh",
+            "lodterrainpacked.fsh",
+            "lodterrainpackedearlyz.fsh",
+            "lodterrainpackedouter.fsh",
+            "lodterrainpackedouterearlyz.fsh",
+            "lodterrainpackedsolid.fsh",
+            "lodterrainpackeddepth.fsh",
+            "lodterrainpackedouterdepth.fsh",
+            "lodwater.fsh",
+            "lodwateroit.fsh",
+            "lodwateroitindirect.fsh",
+            "lodsilhouette.fsh",
+        };
+
+        var stripComments = new Regex(@"//[^\n]*|/\*[\s\S]*?\*/", RegexOptions.Compiled);
+        var mainRegex = new Regex(@"\bvoid\s+main\s*\(\s*\)", RegexOptions.Compiled);
+        var discardRegex = new Regex(@"\bdiscard\s*;", RegexOptions.Compiled);
+        var derivRegex = new Regex(@"\b(?:dFdx|dFdy|fwidth)(?:Fine|Coarse)?\s*\(", RegexOptions.Compiled);
+
+        foreach (string name in programs)
+        {
+            string expanded = ModShaderSource.Read(Path.Combine(shaderDir, name));
+            string code = stripComments.Replace(expanded, " ");
+            Match mainMatch = mainRegex.Match(code);
+            c.True(mainMatch.Success, $"{name}: expanded shader has void main()");
+            if (!mainMatch.Success) continue;
+
+            string beforeMain = code[..mainMatch.Index];
+            c.False(derivRegex.IsMatch(beforeMain),
+                $"{name}: no screen-space derivatives in helper functions outside main()");
+
+            string mainBody = code[mainMatch.Index..];
+            Match firstDiscard = discardRegex.Match(mainBody);
+            Match firstDeriv = derivRegex.Match(mainBody);
+            c.True(firstDeriv.Success, $"{name}: expanded shader computes hoisted derivatives");
+            if (!firstDiscard.Success) continue;
+
+            Match postDiscardDeriv = derivRegex.Match(mainBody, firstDiscard.Index + firstDiscard.Length);
+            c.False(postDiscardDeriv.Success,
+                $"{name}: no dFdx/dFdy/fwidth after first discard (offset {firstDiscard.Index})");
+        }
     }
 }

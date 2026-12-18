@@ -47,6 +47,13 @@ const int TINT_SLOTS = 64;
 
 void main()
 {
+    vec2 vhPlaneUvDx = vec2(0.0);
+    vec2 vhPlaneUvDy = vec2(0.0);
+    if (vhFaceAxis >= 4)
+    {
+        vhPlaneUvDx = dFdx(vhPlaneUv);
+        vhPlaneUvDy = dFdy(vhPlaneUv);
+    }
 #include lodownershiptest.fsh
 
     if (vhFaceAxis >= 4)
@@ -54,10 +61,8 @@ void main()
         vec2 vhSheetUv = vhFaceAxis >= 5 ? fract(vhPlaneUv) : vhPlaneUv;
         if (vhFaceAxis == 6)
         {
-            vec2 vhAcross = dFdx(vhPlaneUv);
-            vec2 vhDown = dFdy(vhPlaneUv);
-            float vhFacing = abs(vhAcross.x * vhDown.y - vhAcross.y * vhDown.x)
-                / max(max(dot(vhAcross, vhAcross), dot(vhDown, vhDown)), 1e-9);
+            float vhFacing = abs(vhPlaneUvDx.x * vhPlaneUvDy.y - vhPlaneUvDx.y * vhPlaneUvDy.x)
+                / max(max(dot(vhPlaneUvDx, vhPlaneUvDx), dot(vhPlaneUvDy, vhPlaneUvDy)), 1e-9);
             float vhDither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
             if (vhFacing < mix(0.25, 0.5, vhDither)) discard;
         }
@@ -79,7 +84,7 @@ void main()
         if (vhSheet.z > vhSheet.x)
         {
             vec2 vhSheetSize = vhSheet.zw - vhSheet.xy;
-            vec2 vhSheetFootprint = max(abs(dFdx(vhPlaneUv)), abs(dFdy(vhPlaneUv)))
+            vec2 vhSheetFootprint = max(abs(vhPlaneUvDx), abs(vhPlaneUvDy))
                 * vhSheetSize * blockAtlasSize;
             float vhSheetMip = log2(max(max(vhSheetFootprint.x, vhSheetFootprint.y), 1.0));
             float vhSheetLod = min(max(vhSheetMip - blockTextureDetail, 0.0), 3.0);
