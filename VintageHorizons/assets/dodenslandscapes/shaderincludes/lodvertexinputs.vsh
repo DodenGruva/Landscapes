@@ -46,6 +46,8 @@ uniform float vhTaaJitterX;
 uniform float vhTaaJitterY;
 uniform float vhTaaStartPixels;
 uniform float vhTaaFullPixels;
+uniform float vhTaaSolidStartPixels;
+uniform float vhTaaSolidFullPixels;
 
 // The packed path knows a quad's exact axis-aligned face before it does any material,
 // tint, warp, fog or projection work. Fixed-function back-face culling happens after the

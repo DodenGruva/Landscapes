@@ -208,11 +208,15 @@ public static class LodMesher
     /// </summary>
     readonly record struct HFace(short Cx, short Cz, short Y, short Pid, bool Bottom,
         bool Water, bool Thin, bool SnowCovered, short YBottom, short Submerged, short SeamCell,
-        bool LeafTop = false, byte Profile = 0, bool Snowable = false, bool SnowObserved = false);
+        bool LeafTop = false, byte Profile = 0, bool Snowable = false, bool SnowObserved = false,
+        bool LowerWaterTop = false);
 
     /// <summary>One exposed wall segment on a column edge. YTop and YBottom are half blocks.</summary>
     readonly record struct VFace(byte Dir, short Fixed, short Along, short YTop, short YBottom, short Pid, bool Water,
-        short Submerged, byte Profile = 0);
+        short Submerged, byte Profile = 0, bool LowerWaterTop = false, bool LowerWaterBottom = false);
+
+    /// <summary>Vanilla level-7 exposed liquid top sits 1/8 block below the cell ceiling (7/8).</summary>
+    const float LoweredWaterInsetBlocks = 0.125f;
 
     /// <summary>A pass's finished output: rented when the result is pooled, exact otherwise.</summary>
     static T[] Output<T>(List<T> list, bool pooled) =>
@@ -643,6 +647,8 @@ public static class LodMesher
                         job.WaterAbsorption == null || isTranslucent || waterSurface == short.MinValue
                             ? (short)0
                             : SubmergedBlocks(waterSurface - yTop);
+                    bool lowerWaterTop = isTranslucent && !topCovered && IsWaterRun(self, run)
+                        && self.IsLoweredWater(pid);
                     if (!topCovered)
                     {
                         bool snowable = !isTranslucent && r == topSurfaceRun && self.AllowsSnow(pid);
@@ -650,7 +656,8 @@ public static class LodMesher
                         hf.Add(new HFace((short)cx, (short)cz, (short)yTop, (short)pid, false,
                             isTranslucent, false, r == snowSurfaceRun, 0, submerged,
                             SeamCellFor(cx, cz, job.WaterSeamStripBlocks, step, isTranslucent),
-                            Snowable: snowable, SnowObserved: snowObserved));
+                            Snowable: snowable, SnowObserved: snowObserved,
+                            LowerWaterTop: lowerWaterTop));
                         if (!isTranslucent)
                         {
                             int coverageBit = col;
@@ -729,18 +736,26 @@ public static class LodMesher
                     {
                         sideBottom = yBottom - 1;
                     }
+                    bool hasLiquidBelow = isTranslucent && r + 1 < runs.Length
+                        && LodSection.RunYTop(runs[r + 1]) * 2 == sideBottom
+                        && (IsTranslucentRun(self, runs[r + 1])
+                            || self.WetWater(LodSection.RunPaletteId(runs[r + 1])) >= 0);
                     CollectSide(vf, job, self, cave, W, cx, cz, cx - 1, cz,
                         yTop, sideBottom, pid, isTranslucent, solidCoverOnly, half, surfaceHalfOnly,
-                        cutoutsCover, waterSurface, seamFaces);
+                        cutoutsCover, waterSurface, seamFaces, lowerWaterTop: lowerWaterTop,
+                        hasLiquidBelow: hasLiquidBelow);
                     CollectSide(vf, job, self, cave, E, cx, cz, cx + 1, cz,
                         yTop, sideBottom, pid, isTranslucent, solidCoverOnly, half, surfaceHalfOnly,
-                        cutoutsCover, waterSurface, seamFaces);
+                        cutoutsCover, waterSurface, seamFaces, lowerWaterTop: lowerWaterTop,
+                        hasLiquidBelow: hasLiquidBelow);
                     CollectSide(vf, job, self, cave, N, cx, cz, cx, cz - 1,
                         yTop, sideBottom, pid, isTranslucent, solidCoverOnly, half, surfaceHalfOnly,
-                        cutoutsCover, waterSurface, seamFaces);
+                        cutoutsCover, waterSurface, seamFaces, lowerWaterTop: lowerWaterTop,
+                        hasLiquidBelow: hasLiquidBelow);
                     CollectSide(vf, job, self, cave, S, cx, cz, cx, cz + 1,
                         yTop, sideBottom, pid, isTranslucent, solidCoverOnly, half, surfaceHalfOnly,
-                        cutoutsCover, waterSurface, seamFaces);
+                        cutoutsCover, waterSurface, seamFaces, lowerWaterTop: lowerWaterTop,
+                        hasLiquidBelow: hasLiquidBelow);
                     if (step == 1 && self.IsResinLog(pid)) AddResinMarkers(opaque, cx, cz, run);
 
                     // A slab at the waterline: its liquid fills the top half, as vanilla's does.
@@ -756,24 +771,26 @@ public static class LodMesher
                             && !IsCutoutRun(self, runs[r - 1], cutoutsCover)
                             && !IsSubBlockRun(self, runs[r - 1])
                             && IsTranslucentRun(self, runs[r - 1]);
+                        bool lowerWetTop = !wetTopCovered && self.IsLoweredWater(wetPid);
                         if (!wetTopCovered)
                         {
                             hf.Add(new HFace((short)cx, (short)cz, (short)wetSurface, (short)wetPid, false,
                                 true, false, false, 0, 0,
-                                SeamCellFor(cx, cz, job.WaterSeamStripBlocks, step, true)));
+                                SeamCellFor(cx, cz, job.WaterSeamStripBlocks, step, true),
+                                LowerWaterTop: lowerWetTop));
                         }
                         CollectSide(vf, job, self, cave, W, cx, cz, cx - 1, cz,
                             wetSurface, yTop, wetPid, true, false, half, surfaceHalfOnly,
-                            cutoutsCover, waterSurface, seamFaces);
+                            cutoutsCover, waterSurface, seamFaces, lowerWaterTop: lowerWetTop);
                         CollectSide(vf, job, self, cave, E, cx, cz, cx + 1, cz,
                             wetSurface, yTop, wetPid, true, false, half, surfaceHalfOnly,
-                            cutoutsCover, waterSurface, seamFaces);
+                            cutoutsCover, waterSurface, seamFaces, lowerWaterTop: lowerWetTop);
                         CollectSide(vf, job, self, cave, N, cx, cz, cx, cz - 1,
                             wetSurface, yTop, wetPid, true, false, half, surfaceHalfOnly,
-                            cutoutsCover, waterSurface, seamFaces);
+                            cutoutsCover, waterSurface, seamFaces, lowerWaterTop: lowerWetTop);
                         CollectSide(vf, job, self, cave, S, cx, cz, cx, cz + 1,
                             wetSurface, yTop, wetPid, true, false, half, surfaceHalfOnly,
-                            cutoutsCover, waterSurface, seamFaces);
+                            cutoutsCover, waterSurface, seamFaces, lowerWaterTop: lowerWetTop);
 
                         // A slab in the water beneath it, drawn half a block tall: the water fills
                         // the half-block gap between the two, walled like any water.
@@ -907,6 +924,8 @@ public static class LodMesher
         if (c != 0) return c;
         c = a.SnowObserved.CompareTo(b.SnowObserved);
         if (c != 0) return c;
+        c = a.LowerWaterTop.CompareTo(b.LowerWaterTop);
+        if (c != 0) return c;
         c = a.Cz.CompareTo(b.Cz);
         return c != 0 ? c : a.Cx.CompareTo(b.Cx);
     }
@@ -928,6 +947,10 @@ public static class LodMesher
         c = a.Submerged.CompareTo(b.Submerged);
         if (c != 0) return c;
         c = a.Profile.CompareTo(b.Profile);
+        if (c != 0) return c;
+        c = a.LowerWaterTop.CompareTo(b.LowerWaterTop);
+        if (c != 0) return c;
+        c = a.LowerWaterBottom.CompareTo(b.LowerWaterBottom);
         return c != 0 ? c : a.Along.CompareTo(b.Along);
     }
 
@@ -971,7 +994,8 @@ public static class LodMesher
                 && faces[end].LeafTop == first.LeafTop
                 && faces[end].Profile == first.Profile
                 && faces[end].Snowable == first.Snowable
-                && faces[end].SnowObserved == first.SnowObserved)
+                && faces[end].SnowObserved == first.SnowObserved
+                && faces[end].LowerWaterTop == first.LowerWaterTop)
             {
                 end++;
             }
@@ -1038,7 +1062,8 @@ public static class LodMesher
                 // Y is absolute (half blocks) and is NOT scaled by step, so neither is
                 // the offset; the halving back to world blocks happens here.
                 float top = first.Y * 0.5f;
-                float y = first.Thin ? Math.Min(first.YBottom * 0.5f + 0.25f, top) : top;
+                float y = first.Thin ? Math.Min(first.YBottom * 0.5f + 0.25f, top)
+                    : (first.LowerWaterTop ? top - LoweredWaterInsetBlocks : top);
 
                 // Counter-clockwise from outside the run, matching OpenGL's front-face
                 // default. The renderer may then reject opaque back faces without losing
@@ -1091,6 +1116,8 @@ public static class LodMesher
                 if (next.Dir != seg.Dir || next.Fixed != seg.Fixed || next.YTop != seg.YTop
                     || next.YBottom != seg.YBottom || next.Pid != seg.Pid
                     || next.Submerged != seg.Submerged || next.Profile != seg.Profile
+                    || next.LowerWaterTop != seg.LowerWaterTop
+                    || next.LowerWaterBottom != seg.LowerWaterBottom
                     || next.Along != alongEnd)
                 {
                     break;
@@ -1119,8 +1146,13 @@ public static class LodMesher
             float a0 = seg.Along * step;
             float a1 = alongEnd * step;
             // Half blocks back to world blocks. Y is absolute and is NOT scaled by step.
-            float yTop = seg.YTop * 0.5f;
-            float yBottom = seg.YBottom * 0.5f;
+            float yTop = seg.LowerWaterTop ? seg.YTop * 0.5f - LoweredWaterInsetBlocks : seg.YTop * 0.5f;
+            float yBottom = seg.LowerWaterBottom ? seg.YBottom * 0.5f - LoweredWaterInsetBlocks : seg.YBottom * 0.5f;
+            if (yTop <= yBottom)
+            {
+                i = j;
+                continue;
+            }
 
             // What cover left of a part-height box's wall may lie wholly outside the box: nothing
             // would be drawn, so emit nothing (the vertex stage would collapse it to a line).
@@ -1471,11 +1503,79 @@ public static class LodMesher
     /// slab beside a full block leaves the top half of that block's wall exposed instead
     /// of culling it and opening a see-through notch into the ground.
     /// </summary>
+    /// <summary>
+    /// Whether the neighbour run at <paramref name="runIndex"/> presents an exposed level-7 liquid
+    /// surface lowered by 1/8 block at <paramref name="topHalf"/> (in half blocks). Used to keep
+    /// adjacent water walls watertight across terraced steps and mixed liquid heights.
+    /// </summary>
+    static bool NeighborHasExposedLoweredWaterTop(SectionSnapshot neighbor, Span<ulong> runs,
+        int runIndex, int topHalf, bool half, bool surfaceHalfOnly, bool cutoutsCover,
+        LodCaveCull.Prepared cave, int ncx, int ncz)
+    {
+        if ((topHalf & 1) != 0) return false;
+        ulong run = runs[runIndex];
+        int pid = LodSection.RunPaletteId(run);
+        if (IsWaterRun(neighbor, run))
+        {
+            if (LodSection.RunYTop(run) * 2 != topHalf || !neighbor.IsLoweredWater(pid))
+                return false;
+            bool covered = runIndex > 0
+                && BottomHalf(runs[runIndex - 1]) == topHalf
+                && !IsThinRun(neighbor, runs[runIndex - 1])
+                && !IsSnowLayerRun(neighbor, runs[runIndex - 1])
+                && !IsCutoutRun(neighbor, runs[runIndex - 1], cutoutsCover)
+                && !IsSubBlockRun(neighbor, runs[runIndex - 1])
+                && (IsTranslucentRun(neighbor, runs[runIndex - 1])
+                    || neighbor.WetWater(LodSection.RunPaletteId(runs[runIndex - 1])) >= 0);
+            return !covered;
+        }
+        if (WetTop(neighbor, runs, runIndex, half, surfaceHalfOnly, cave, ncx, ncz) == topHalf)
+        {
+            int wetPid = neighbor.WetWater(pid);
+            if (!neighbor.IsLoweredWater(wetPid)) return false;
+            bool covered = runIndex > 0
+                && BottomHalf(runs[runIndex - 1]) == topHalf
+                && !IsThinRun(neighbor, runs[runIndex - 1])
+                && !IsSnowLayerRun(neighbor, runs[runIndex - 1])
+                && !IsCutoutRun(neighbor, runs[runIndex - 1], cutoutsCover)
+                && !IsSubBlockRun(neighbor, runs[runIndex - 1])
+                && IsTranslucentRun(neighbor, runs[runIndex - 1]);
+            return !covered;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Whether the neighbour column holds an exposed lowered level-7 liquid top at
+    /// <paramref name="topHalf"/> (in half blocks), used when a shallow upper water run ends
+    /// exactly on that integer ceiling so the terminal wall meets the lowered surface below.
+    /// </summary>
+    static bool NeighborHasExposedLoweredWaterAt(SectionSnapshot? neighbor, Span<ulong> neighborRuns,
+        int topHalf, bool half, bool surfaceHalfOnly, bool cutoutsCover,
+        LodCaveCull.Prepared cave, int ncx, int ncz)
+    {
+        if (neighbor == null || neighborRuns.Length == 0 || topHalf <= 0 || (topHalf & 1) != 0)
+            return false;
+        for (int i = 0; i < neighborRuns.Length; i++)
+        {
+            int runTop = LodSection.RunYTop(neighborRuns[i]) * 2;
+            if (runTop > topHalf) continue;
+            if (runTop < topHalf) break;
+            if (NeighborHasExposedLoweredWaterTop(neighbor, neighborRuns, i, topHalf,
+                    half, surfaceHalfOnly, cutoutsCover, cave, ncx, ncz))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static void CollectSide(List<VFace> vf, MeshJob job, SectionSnapshot self,
         LodCaveCull.Prepared cave, int dir, int cx, int cz, int ncx, int ncz,
         int yTop, int yBottom, int pid, bool isTranslucent, bool solidCoverOnly, bool half,
-        bool surfaceHalfOnly, bool cutoutsCover, int waterSurface, bool seamFaces, byte profile = 0)
+        bool surfaceHalfOnly, bool cutoutsCover, int waterSurface, bool seamFaces, byte profile = 0,
+        bool lowerWaterTop = false, bool hasLiquidBelow = false)
     {
         var (nb, ncol) = NeighborColumn(job, self, ncx, ncz);
 
@@ -1549,7 +1649,8 @@ public static class LodMesher
             {
                 CollectSideWithCaveCoverage(vf, cave, original, job.Self, dir, fix, along,
                     ncx, ncz, yTop, yBottom, pid, isTranslucent, solidCoverOnly, half,
-                    surfaceHalfOnly, cutoutsCover, waterSurface, seamPlane, profile);
+                    surfaceHalfOnly, cutoutsCover, waterSurface, seamPlane, profile, lowerWaterTop,
+                    hasLiquidBelow);
                 return;
             }
         }
@@ -1557,7 +1658,8 @@ public static class LodMesher
         {
             CollectSideWithCaveCoverage(vf, cave, neighborRuns, nb!, dir, fix, along,
                 ncx, ncz, yTop, yBottom, pid, isTranslucent, solidCoverOnly, half,
-                surfaceHalfOnly, cutoutsCover, waterSurface, seamPlane, profile);
+                surfaceHalfOnly, cutoutsCover, waterSurface, seamPlane, profile, lowerWaterTop,
+                hasLiquidBelow);
             return;
         }
 
@@ -1615,18 +1717,37 @@ public static class LodMesher
             if (nBottom >= cur) continue;
 
             int coverTop = Math.Min(nTop, cur);
+            bool lowerCoverBottom = isTranslucent && coverTop == nTop
+                && NeighborHasExposedLoweredWaterTop(nb!, neighborRuns, i, nTop,
+                    half, surfaceHalfOnly, cutoutsCover, cave, ncx, ncz);
             if (coverTop < cur)
             {
                 vf.Add(new VFace((byte)dir, fix, along, (short)cur, (short)coverTop, (short)pid, isTranslucent,
-                    WallSubmerged(isTranslucent, waterSurface, cur), profile));
+                    WallSubmerged(isTranslucent, waterSurface, cur), profile,
+                    LowerWaterTop: lowerWaterTop && cur == yTop,
+                    LowerWaterBottom: lowerCoverBottom));
+            }
+            else if (isTranslucent && !lowerWaterTop && cur == yTop && lowerCoverBottom)
+            {
+                // Non-lowered liquid at the same cell height beside lowered level-7 liquid:
+                // close the 1/8-block vertical lip between 1.0 and 0.875.
+                vf.Add(new VFace((byte)dir, fix, along, (short)cur, (short)cur, (short)pid, true,
+                    WallSubmerged(true, waterSurface, cur), profile,
+                    LowerWaterTop: false,
+                    LowerWaterBottom: true));
             }
             cur = Math.Max(nBottom, yBottom);
         }
 
         if (cur > yBottom)
         {
+            bool lowerTerminalBottom = isTranslucent && !hasLiquidBelow
+                && NeighborHasExposedLoweredWaterAt(nb, neighborRuns, yBottom,
+                    half, surfaceHalfOnly, cutoutsCover, cave, ncx, ncz);
             vf.Add(new VFace((byte)dir, fix, along, (short)cur, (short)yBottom, (short)pid, isTranslucent,
-                WallSubmerged(isTranslucent, waterSurface, cur), profile));
+                WallSubmerged(isTranslucent, waterSurface, cur), profile,
+                LowerWaterTop: lowerWaterTop && cur == yTop,
+                LowerWaterBottom: lowerTerminalBottom));
         }
     }
 
@@ -1640,7 +1761,8 @@ public static class LodMesher
         Span<ulong> neighborRuns, SectionSnapshot neighbor, int dir, short fix, short along,
         int ncx, int ncz, int yTop, int yBottom, int pid, bool isTranslucent,
         bool solidCoverOnly, bool half, bool surfaceHalfOnly, bool cutoutsCover,
-        int waterSurface, bool seamPlane, byte profile = 0)
+        int waterSurface, bool seamPlane, byte profile = 0, bool lowerWaterTop = false,
+        bool hasLiquidBelow = false)
     {
         LodSubBlockProfiles.Box own = profile == 0 ? FullCell : LodSubBlockProfiles.Get(profile);
         (int along0, int along1) = dir is W or E ? (own.MinZ, own.MaxZ) : (own.MinX, own.MaxX);
@@ -1670,6 +1792,7 @@ public static class LodMesher
             // Where the neighbour's cover reaches inside this cell, or -1 for none. Cover
             // always starts at the cell floor, so one number describes it.
             int coverTop = -1;
+            bool coveredByLoweredWater = false;
             if (runAt < neighborRuns.Length)
             {
                 ulong run = neighborRuns[runAt];
@@ -1694,6 +1817,12 @@ public static class LodMesher
                             || seamPlane)
                         ? y * 2 + 1
                         : y * 2 + 2;
+                    if (isTranslucent && coverTop == y * 2 + 2)
+                    {
+                        coveredByLoweredWater = NeighborHasExposedLoweredWaterTop(
+                            neighbor, neighborRuns, runAt, coverTop, half, surfaceHalfOnly,
+                            cutoutsCover, cave, ncx, ncz);
+                    }
                 }
             }
 
@@ -1713,12 +1842,23 @@ public static class LodMesher
             if (openBottom >= cellTop)
             {
                 // Fully covered: close whatever was open above it.
+                bool lowerBottom = coveredByLoweredWater && cellTop == y * 2 + 2;
                 if (openTop >= 0)
                 {
                     vf.Add(new VFace((byte)dir, fix, along,
                         (short)openTop, (short)cellTop, (short)pid, isTranslucent,
-                        WallSubmerged(isTranslucent, waterSurface, openTop), profile));
+                        WallSubmerged(isTranslucent, waterSurface, openTop), profile,
+                        LowerWaterTop: lowerWaterTop && openTop == yTop,
+                        LowerWaterBottom: lowerBottom));
                     openTop = -1;
+                }
+                else if (isTranslucent && !lowerWaterTop && cellTop == yTop && lowerBottom)
+                {
+                    vf.Add(new VFace((byte)dir, fix, along,
+                        (short)cellTop, (short)cellTop, (short)pid, true,
+                        WallSubmerged(true, waterSurface, cellTop), profile,
+                        LowerWaterTop: false,
+                        LowerWaterBottom: true));
                 }
                 continue;
             }
@@ -1727,15 +1867,21 @@ public static class LodMesher
             if (openTop < 0) openTop = cellTop;
             vf.Add(new VFace((byte)dir, fix, along,
                 (short)openTop, (short)openBottom, (short)pid, isTranslucent,
-                WallSubmerged(isTranslucent, waterSurface, openTop), profile));
+                WallSubmerged(isTranslucent, waterSurface, openTop), profile,
+                LowerWaterTop: lowerWaterTop && openTop == yTop));
             openTop = -1;
         }
 
         if (openTop >= 0)
         {
+            bool lowerTerminalBottom = isTranslucent && !hasLiquidBelow
+                && NeighborHasExposedLoweredWaterAt(neighbor, neighborRuns, yBottom,
+                    half, surfaceHalfOnly, cutoutsCover, cave, ncx, ncz);
             vf.Add(new VFace((byte)dir, fix, along,
                 (short)openTop, (short)yBottom, (short)pid, isTranslucent,
-                WallSubmerged(isTranslucent, waterSurface, openTop), profile));
+                WallSubmerged(isTranslucent, waterSurface, openTop), profile,
+                LowerWaterTop: lowerWaterTop && openTop == yTop,
+                LowerWaterBottom: lowerTerminalBottom));
         }
     }
 

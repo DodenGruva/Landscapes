@@ -26,6 +26,7 @@ public static class WetSlabChecks
         MergeKeepsTheLiquid(c);
         StorageKeepsBoth(c);
         LiquidUnknown(c);
+        LoweredWaterSurface(c);
     }
 
     static readonly IReadOnlyDictionary<string, int> Liquids = LodWetSlab.LiquidIds(Variants());
@@ -381,4 +382,148 @@ public static class WetSlabChecks
     }
 
     static bool Near(float a, float b) => Math.Abs(a - b) < 0.001f;
+
+    /// <summary>
+    /// 0.5.5-dev.33: exposed level-7 liquids sit at vanilla's 7/8 block height (0.875) while
+    /// keeping shoreline walls, wet slabs, mixed-height neighbours, terraced water steps,
+    /// section boundaries, cave-covered scans and L0 WetAsWater watertight.
+    /// </summary>
+    static void LoweredWaterSurface(Check c)
+    {
+        var lowered = new bool[CropId + 1];
+        lowered[WaterId] = true;
+        // Intentionally mark a non-water block too; SectionSnapshot must require FlagWater.
+        lowered[PackedId] = true;
+
+        // 1. Snapshot allocation with ONLY loweredWater passed (every other canopy table null).
+        LodSection lone = Shore((10, 10, Deeper()));
+        SectionSnapshot onlyLowered = SectionSnapshot.Of(lone, loweredWater: lowered);
+        c.True(onlyLowered.IsLoweredWater(Water),
+            "PaletteCanopy allocates and stores CanopyLoweredWater when only loweredWater is supplied");
+        c.False(onlyLowered.IsLoweredWater(SaltWater),
+            "unlisted liquid stays unlowered");
+        c.False(onlyLowered.IsLoweredWater(Packed),
+            "solid block never receives CanopyLoweredWater even if its block id is set in the table");
+
+        SectionSnapshot SnapLowered(LodSection s) =>
+            SectionSnapshot.Of(s, wetLiquids: Liquids,
+                crossedShapes: id => id == VineId ? LodBlockPolicy.CrossedShapeVineNorth : (byte)0,
+                loweredWater: lowered);
+
+        MeshResult MeshLowered(LodSection s, int halfLevels = 1, SectionSnapshot? west = null, int caveReach = 0) =>
+            LodMesher.BuildMesh(new MeshJob
+            {
+                CaveCullReach = caveReach,
+                Key = LodWorld.SectionKey(0, 0, 0),
+                Self = SnapLowered(s),
+                Neighbors = new SectionSnapshot?[] { west, null, null, null },
+                HalfBlockLevels = halfLevels,
+                SurfaceHalfBlocksOnly = true,
+            });
+
+        // 2. Ordinary level-7 water + shoreline wall + wet slab + dry slab + low ground.
+        LodSection shore = Shore((10, 10, WetCell()), (9, 10, Land()), (11, 10, Deeper()),
+            (10, 11, DryCell()), (10, 9, Low()));
+        MeshResult m = MeshLowered(shore);
+        c.Eq(1, OpaqueTopsOver(m, 10, 10, 100.5f), "wet slab solid stays at 0.5");
+        c.Eq(1, WaterTopsOver(m, 10, 10, 100.875f), "wet slab level-7 water sits at 7/8 (100.875)");
+        c.Eq(0, WaterTopsOver(m, 10, 10, 101f), "wet slab no longer emits an integer 101.0 water top");
+        c.Eq(1, WaterTopsOver(m, 11, 10, 100.875f), "ordinary exposed level-7 water sits at 7/8");
+        c.Eq(0, WaterWallsOverlapping(m, 0, 11f, 10f, 100.5f, 101f),
+            "no water wall between adjacent equal-height lowered wet slab and lowered water");
+        c.Eq(1, WaterWallsCovering(m, 2, 11f, 10f, 100.5f, 100.875f),
+            "wet slab water wall against dry slab lowers its top to 100.875");
+        c.Eq(1, WaterWallsCovering(m, 2, 10f, 10f, 100.5f, 100.875f),
+            "wet slab water wall over low ground lowers its top to 100.875");
+        c.Eq(1, WaterWallsCovering(m, 0, 12f, 10f, 99f, 100.875f),
+            "exposed ordinary water shoreline wall lowers its top from 101 to 100.875");
+
+        // 3. HalfBlockLevels = 0 (WetAsWater on L0) preserves the lowered water bit.
+        MeshResult noHalf = MeshLowered(Shore((10, 10, WetCell()), (11, 10, Deeper())), halfLevels: 0);
+        c.Eq(1, WaterTopsOver(noHalf, 10, 10, 100.875f),
+            "WetAsWater preserves CanopyLoweredWater so L0 with half blocks off stays at 7/8");
+        c.Eq(1, WaterTopsOver(noHalf, 11, 10, 100.875f),
+            "adjacent ordinary water matches at 7/8");
+
+        // 4. Stacked water (covered lower run) does not lower its covered boundary.
+        ulong[] stackedLiquid = { LodSection.PackRun(SaltWater, 102, 101), LodSection.PackRun(Water, 101, 99),
+            LodSection.PackRun(Packed, 99, 0) };
+        MeshResult stackedM = MeshLowered(Shore((10, 10, stackedLiquid)));
+        c.Eq(0, WaterTopsOver(stackedM, 10, 10, 100.875f), "covered lower water emits no exposed 7/8 top");
+        c.Eq(1, WaterTopsOver(stackedM, 10, 10, 102f), "unlowered upper salt water stays at 102.0");
+        c.Eq(1, WaterWallsCovering(stackedM, 0, 11f, 10f, 99f, 101f),
+            "covered lower water wall keeps its exact integer 101.0 top");
+
+        // 5. Equal-height mixed liquid variants (unlowered 101.0 beside lowered 100.875):
+        // bridging wall closes [100.875, 101.0] both internally and across a section boundary,
+        // under both ordinary and cave-coverage side scanners.
+        ulong[] saltCol = { LodSection.PackRun(SaltWater, 101, 99), LodSection.PackRun(Packed, 99, 0) };
+        foreach (int caveReach in new[] { 0, 1 })
+        {
+            MeshResult mixed = MeshLowered(Shore((10, 10, saltCol), (11, 10, Deeper())), caveReach: caveReach);
+            c.Eq(1, WaterWallsCovering(mixed, 0, 11f, 10f, 100.875f, 101f),
+                $"equal-height mixed liquid closes the 1/8 lip (internal, caveReach={caveReach})");
+
+            SectionSnapshot westLowered = SnapLowered(Shore((63, 10, Deeper())));
+            MeshResult edgeMixed = MeshLowered(Shore((0, 10, saltCol)), west: westLowered, caveReach: caveReach);
+            c.Eq(1, WaterWallsCovering(edgeMixed, 0, 0f, 10f, 100.875f, 101f),
+                $"equal-height mixed liquid closes the 1/8 lip across section edge (caveReach={caveReach})");
+        }
+
+        // 6. Terraced 1-block water step (lowered 101.875 beside lowered 100.875):
+        // taller water wall extends its bottom down to 100.875 so no 1/8 gap opens at the step.
+        ulong[] highWater = { LodSection.PackRun(Water, 102, 99), LodSection.PackRun(Packed, 99, 0) };
+        foreach (int caveReach in new[] { 0, 1 })
+        {
+            MeshResult step = MeshLowered(Shore((10, 10, highWater), (11, 10, Deeper())), caveReach: caveReach);
+            c.Eq(1, WaterTopsOver(step, 10, 10, 101.875f),
+                $"upper terrace sits at 101.875 (caveReach={caveReach})");
+            c.Eq(1, WaterTopsOver(step, 11, 10, 100.875f),
+                $"lower terrace sits at 100.875 (caveReach={caveReach})");
+            c.Eq(1, WaterWallsCovering(step, 0, 11f, 10f, 100.875f, 101.875f),
+                $"terraced step wall spans [100.875, 101.875] with zero gap (internal, caveReach={caveReach})");
+
+            SectionSnapshot westLow = SnapLowered(Shore((63, 10, Deeper())));
+            MeshResult edgeStep = MeshLowered(Shore((0, 10, highWater)), west: westLow, caveReach: caveReach);
+            c.Eq(1, WaterWallsCovering(edgeStep, 0, 0f, 10f, 100.875f, 101.875f),
+                $"terraced step wall spans [100.875, 101.875] across section edge (caveReach={caveReach})");
+
+            // Terraced step beside a lowered wet waterline slab at 100.875.
+            MeshResult stepWet = MeshLowered(Shore((10, 10, highWater), (11, 10, WetCell())), caveReach: caveReach);
+            c.Eq(1, WaterWallsCovering(stepWet, 0, 11f, 10f, 100.875f, 101.875f),
+                $"terraced step wall meets lowered wet slab at 100.875 (caveReach={caveReach})");
+        }
+
+        // 7. Shallow terraced water step (upper water [101, 102] over solid bed [0, 101], ending
+        // right on the lower water's original integer surface 101): terminal wall extends its
+        // bottom down to 100.875 beside both ordinary water and wet slabs, internally and across
+        // section edges, under both cave-cull modes.
+        ulong[] shallowHighWater = { LodSection.PackRun(Water, 102, 101), LodSection.PackRun(Packed, 101, 0) };
+        foreach (int caveReach in new[] { 0, 1 })
+        {
+            MeshResult shallowOrd = MeshLowered(Shore((10, 10, shallowHighWater), (11, 10, Deeper())), caveReach: caveReach);
+            c.Eq(1, WaterWallsCovering(shallowOrd, 0, 11f, 10f, 100.875f, 101.875f),
+                $"shallow terrace wall closes [100.875, 101.875] beside ordinary water (internal, caveReach={caveReach})");
+
+            MeshResult shallowWet = MeshLowered(Shore((10, 10, shallowHighWater), (11, 10, WetCell())), caveReach: caveReach);
+            c.Eq(1, WaterWallsCovering(shallowWet, 0, 11f, 10f, 100.875f, 101.875f),
+                $"shallow terrace wall closes [100.875, 101.875] beside wet slab (internal, caveReach={caveReach})");
+
+            SectionSnapshot westOrd = SnapLowered(Shore((63, 10, Deeper())));
+            MeshResult edgeShallowOrd = MeshLowered(Shore((0, 10, shallowHighWater)), west: westOrd, caveReach: caveReach);
+            c.Eq(1, WaterWallsCovering(edgeShallowOrd, 0, 0f, 10f, 100.875f, 101.875f),
+                $"shallow terrace wall closes [100.875, 101.875] beside ordinary water across section edge (caveReach={caveReach})");
+
+            SectionSnapshot westWet = SnapLowered(Shore((63, 10, WetCell())));
+            MeshResult edgeShallowWet = MeshLowered(Shore((0, 10, shallowHighWater)), west: westWet, caveReach: caveReach);
+            c.Eq(1, WaterWallsCovering(edgeShallowWet, 0, 0f, 10f, 100.875f, 101.875f),
+                $"shallow terrace wall closes [100.875, 101.875] beside wet slab across section edge (caveReach={caveReach})");
+
+            // Stacked liquid directly above another liquid run must NOT emit a duplicate bridging lip
+            // on the upper run when the lower liquid run already spans the boundary.
+            MeshResult stackedBesideLow = MeshLowered(Shore((10, 10, stackedLiquid), (11, 10, Deeper())), caveReach: caveReach);
+            c.Eq(1, WaterWallsCovering(stackedBesideLow, 0, 11f, 10f, 101f, 102f),
+                $"stacked upper liquid keeps exact [101, 102] without overlapping the lower liquid run (caveReach={caveReach})");
+        }
+    }
 }

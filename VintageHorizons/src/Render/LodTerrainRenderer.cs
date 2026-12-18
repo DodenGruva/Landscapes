@@ -743,6 +743,7 @@ public partial class LodTerrainRenderer : IRenderer
     bool[]? bushTable;
     bool[]? nonTerrainShadowTable;
     bool[]? snowableBlockTable;
+    bool[]? loweredWaterTable;
     bool[]? seeThroughGlacierTable;
     // This renderer's world's wet-slab liquids (LodWetSlab), built where its other tables are.
     IReadOnlyDictionary<string, int>? wetLiquidTable;
@@ -4556,6 +4557,7 @@ public partial class LodTerrainRenderer : IRenderer
             : null;
         nonTerrainShadowTable ??= LodBlockPolicy.NonTerrainShadowTable(capi.World.Blocks);
         snowableBlockTable ??= LodBlockPolicy.SnowableTable(capi.World.Blocks);
+        loweredWaterTable ??= LodBlockPolicy.LoweredWaterTable(capi.World.Blocks);
         seeThroughGlacierTable ??= LodBlockPolicy.SeeThroughGlacierIceTable(capi.World.Blocks);
         if (wetLiquidTable == null && capi.World.Blocks.Count > 0)
         {
@@ -4730,7 +4732,8 @@ public partial class LodTerrainRenderer : IRenderer
                         seeThroughInVanilla: d < 4 ? seeThroughGlacier : null, wetLiquids: wetLiquidTable,
                         subBlocks: d < 4 ? subBlocksHere : null,
                         seasonal: FruitSeason?.ResolverFor(neighborKey, neighborSections[d]!,
-                            world.ContentRevision(neighborKey)));
+                            world.ContentRevision(neighborKey)),
+                        loweredWater: d < 4 ? loweredWaterTable : null);
                     neighbors[d] = neighbor;
                     estimatedBytes = SectionSnapshot.SaturatingAdd(estimatedBytes, neighbor.EstimatedRetainedBytes);
                     jobCopiedBytes = SectionSnapshot.SaturatingAdd(jobCopiedBytes, neighbor.EstimatedCopiedBytes);
@@ -4743,7 +4746,7 @@ public partial class LodTerrainRenderer : IRenderer
                 LodWorld.KeyLevel(best) <= LodShadowHeightField.Coarse.MaxLevel ? nonTerrainShadowTable : null,
                 seeThroughGlacier, wetLiquidTable, subBlocksHere,
                 FruitSeason?.ResolverFor(best, section, contentRevision),
-                snowableBlockTable);
+                snowableBlockTable, loweredWaterTable);
             estimatedBytes = SectionSnapshot.SaturatingAdd(estimatedBytes, self.EstimatedRetainedBytes);
             jobCopiedBytes = SectionSnapshot.SaturatingAdd(jobCopiedBytes, self.EstimatedCopiedBytes);
             // Seasonal run clones and lazy palette arrays are known once the snapshot exists.
@@ -9239,6 +9242,8 @@ public partial class LodTerrainRenderer : IRenderer
         prog.Uniform("vhTaaJitterY", taaJitterY);
         prog.Uniform("vhTaaStartPixels", LodTaaMath.NudgeStartPixels(taaReachNow));
         prog.Uniform("vhTaaFullPixels", LodTaaMath.FullPixels(taaReachNow));
+        prog.Uniform("vhTaaSolidStartPixels", taaSolidStartPixels);
+        prog.Uniform("vhTaaSolidFullPixels", taaSolidFullPixels);
         // Per-cell ownership supersedes the radius entirely: the mask knows which
         // individual cells vanilla owns, so leaving a radius active would suppress cached
         // terrain the mask says is still ours. With the mask off, the measured radius (or
@@ -10584,6 +10589,8 @@ public partial class LodTerrainRenderer : IRenderer
         target.Uniform("vhTaaJitterY", taaJitterY);
         target.Uniform("vhTaaStartPixels", LodTaaMath.NudgeStartPixels(taaReachNow));
         target.Uniform("vhTaaFullPixels", LodTaaMath.FullPixels(taaReachNow));
+        target.Uniform("vhTaaSolidStartPixels", taaSolidStartPixels);
+        target.Uniform("vhTaaSolidFullPixels", taaSolidFullPixels);
         DefaultShaderUniforms engineUniforms = rapi.ShaderUniforms;
         prepassPlayerPos.Set(
             (float)engineUniforms.playerReferencePos.X,
@@ -10605,6 +10612,8 @@ public partial class LodTerrainRenderer : IRenderer
         target.Uniform("vhTaaJitterY", taaJitterY);
         target.Uniform("vhTaaStartPixels", LodTaaMath.NudgeStartPixels(taaReachNow));
         target.Uniform("vhTaaFullPixels", LodTaaMath.FullPixels(taaReachNow));
+        target.Uniform("vhTaaSolidStartPixels", taaSolidStartPixels);
+        target.Uniform("vhTaaSolidFullPixels", taaSolidFullPixels);
         DefaultShaderUniforms engineUniforms = rapi.ShaderUniforms;
         prepassPlayerPos.Set(
             (float)engineUniforms.playerReferencePos.X,
@@ -11298,6 +11307,8 @@ public partial class LodTerrainRenderer : IRenderer
         target.Uniform("vhTaaJitterY", taaJitterY);
         target.Uniform("vhTaaStartPixels", LodTaaMath.NudgeStartPixels(taaReachNow));
         target.Uniform("vhTaaFullPixels", LodTaaMath.FullPixels(taaReachNow));
+        target.Uniform("vhTaaSolidStartPixels", taaSolidStartPixels);
+        target.Uniform("vhTaaSolidFullPixels", taaSolidFullPixels);
 
         bool maskOwnsPixels = readinessMaskActive && readinessMask != null;
         target.Uniform("cacheHandoffDistance", maskOwnsPixels
@@ -13855,6 +13866,7 @@ public partial class LodTerrainRenderer : IRenderer
         snowField.Clear();
         ClimateMemory.Clear();
         snowableBlockTable = null;
+        loweredWaterTable = null;
         calendarBaselineInitialized = false;
         firstSnowStepWallMs = long.MinValue;
         lastObservedCalendarDays = double.NaN;

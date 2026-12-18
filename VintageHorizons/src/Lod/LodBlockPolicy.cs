@@ -517,6 +517,23 @@ public static class LodBlockPolicy
     }
 
     /// <summary>
+    /// Whether vanilla's liquid tessellator draws an exposed top of this block one eighth of a
+    /// block below the cell ceiling (<c>ChunkTesselator.waterLevels[7] == 0.875f</c>).
+    /// </summary>
+    public static bool IsLoweredWaterSurface(Block block) =>
+        block.BlockMaterial is EnumBlockMaterial.Water or EnumBlockMaterial.Lava
+        && block.LiquidLevel == 7;
+
+    /// <summary>Which block ids are exposed level-7 liquids whose vanilla surface sits at 7/8.</summary>
+    public static bool[] LoweredWaterTable(IList<Block> blocks)
+    {
+        var table = new bool[blocks.Count];
+        for (int id = 0; id < table.Length; id++)
+            table[id] = blocks[id] is { } block && IsLoweredWaterSurface(block);
+        return table;
+    }
+
+    /// <summary>
     /// The sheets the game draws a crop's own planes with, in order of preference. Each is one
     /// picture of the plant. Crops built from parts - cabbage, cassava - hold none.
     /// </summary>

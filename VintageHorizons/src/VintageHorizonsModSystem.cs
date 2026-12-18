@@ -7840,7 +7840,8 @@ public partial class VintageHorizonsModSystem : ModSystem
 
         capi.ChatCommands.Create("dltaa")
             .WithDescription("Distant anti-aliasing: blends distant cached terrain over several frames "
-                + "so it stops shimmering as you move. on | off | show | compare [current|legacy|clear] | "
+                + "so it stops shimmering as you move. on | off | show | solidseam [on|off] | "
+                + "compare [current|legacy|clear] | "
                 + "reach [1-32] | nudge [0-1] | sharpen [0-1] | blend [0-0.97] | still [0-0.99] | "
                 + "clip [0.5-4] | reset. reach is the on-screen block width, in pixels, where it begins (larger "
                 + "reaches closer); nudge is how far terrain is moved each frame (fast turns narrow each axis "
@@ -7904,6 +7905,25 @@ public partial class VintageHorizonsModSystem : ModSystem
                             ? "tinted magenta by strength; nothing else is touched. "
                             : "shown normally. ")
                         + "Session only.";
+                }
+                else if (mode.Equals("solidseam", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (value.Equals("on", StringComparison.OrdinalIgnoreCase)
+                        || value.Equals("off", StringComparison.OrdinalIgnoreCase))
+                    {
+                        renderer.TaaSolidSeamHold = value.Equals("on", StringComparison.OrdinalIgnoreCase);
+                        reply = "[Landscapes] solid-terrain seam jitter hold "
+                            + (renderer.TaaSolidSeamHold
+                                ? "on (solid ground stays un-nudged across the vanilla handoff; foliage keeps full SeamReach). "
+                                : "off (solid ground shares foliage SeamReach jitter). ")
+                            + "Session only.";
+                    }
+                    else
+                    {
+                        reply = "[Landscapes] solid-terrain seam jitter hold is "
+                            + (renderer.TaaSolidSeamHold ? "on" : "off")
+                            + ". Use .dltaa solidseam on|off (session only).";
+                    }
                 }
                 else if (mode.Equals("nudge", StringComparison.OrdinalIgnoreCase))
                     reply = Dial("nudge", "0 to 1", v => renderer.TaaNudge = v);

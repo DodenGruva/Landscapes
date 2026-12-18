@@ -40,7 +40,8 @@ public class SectionSnapshot
         ? PaletteCrossedShapes[pid]
         : LodBlockPolicy.CrossedShapeByFlags;
 
-    const byte CanopyKindMask = 0x3F;
+    const byte CanopyKindMask = 0x1F;
+    const byte CanopyLoweredWater = 0x20;
     const byte CanopyAllowSnow = 0x40;
     const byte CanopySkipTerrainShadow = 0x80;
     const byte CanopyLeaf = 1;
@@ -68,6 +69,7 @@ public class SectionSnapshot
     public bool IsNonTerrainShadow(int pid) => (uint)pid < (uint)PaletteCanopy.Length && (PaletteCanopy[pid] & CanopySkipTerrainShadow) != 0;
 
     public bool AllowsSnow(int pid) => (uint)pid < (uint)PaletteCanopy.Length && (PaletteCanopy[pid] & CanopyAllowSnow) != 0;
+    public bool IsLoweredWater(int pid) => (uint)pid < (uint)PaletteCanopy.Length && (PaletteCanopy[pid] & CanopyLoweredWater) != 0;
 
     /// <summary>
     /// Which palette entries the game draws see-through while this mod draws them as solid cubes
@@ -176,7 +178,8 @@ public class SectionSnapshot
         bool[]? canopyWood = null, bool[]? resinLogs = null, bool[]? bushSheets = null,
         bool[]? nonTerrainShadow = null, bool[]? seeThroughInVanilla = null,
         IReadOnlyDictionary<string, int>? wetLiquids = null, ushort[]? subBlocks = null,
-        ISeasonalLooks? seasonal = null, bool[]? snowableBlocks = null)
+        ISeasonalLooks? seasonal = null, bool[]? snowableBlocks = null,
+        bool[]? loweredWater = null)
     {
         // A distant fruit tree's crown in the season's look (LodFruitSeasonView), asked per slot:
         // the vanilla chunk column it stands in and whether that run was seen there, as each was
@@ -195,7 +198,7 @@ public class SectionSnapshot
         int[] wallZ = wallColors != null ? new int[count] : Array.Empty<int>();
         byte[] shapes = crossedShapes != null ? new byte[count] : Array.Empty<byte>();
         byte[] canopy = leafPlanes != null || resinLogs != null || bushSheets != null
-            || nonTerrainShadow != null || snowableBlocks != null
+            || nonTerrainShadow != null || snowableBlocks != null || loweredWater != null
             ? new byte[count]
             : Array.Empty<byte>();
         bool[] seeThrough = Array.Empty<bool>();
@@ -284,6 +287,13 @@ public class SectionSnapshot
                 && snowableBlocks[entry.BlockId])
             {
                 canopy[i] |= CanopyAllowSnow;
+            }
+            if (loweredWater != null
+                && (flags[i] & LodPaletteEntry.FlagWater) != 0
+                && (uint)entry.BlockId < (uint)loweredWater.Length
+                && loweredWater[entry.BlockId])
+            {
+                canopy[i] |= CanopyLoweredWater;
             }
         }
         return new SectionSnapshot
