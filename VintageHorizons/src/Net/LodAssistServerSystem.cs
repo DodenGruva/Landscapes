@@ -149,10 +149,7 @@ public class LodAssistServerSystem : ModSystem
                 return TextCommandResult.Success(string.Join(Environment.NewLine, lines));
             });
 
-        Mod.Logger.Notification(
-            "Doden's Landscapes {0} server assist listening. Players without the mod are "
-            + "unaffected and do not need to install anything.",
-            Mod.Info.Version);
+        Mod.Logger.Notification("Doden's Landscapes {0} server assist active.", Mod.Info.Version);
     }
 
     /// <summary>
@@ -169,7 +166,7 @@ public class LodAssistServerSystem : ModSystem
             return;
         }
 
-        Mod.Logger.Debug("Doden's Landscapes: assist hello from {0} (client {1}, protocol {2})",
+        Mod.Logger.VerboseDebug("Doden's Landscapes: assist hello from {0} (client {1}, protocol {2})",
             fromPlayer.PlayerName, msg.ModVersion, msg.Protocol);
 
         // Answered from the main thread, one tick later, rather than from here. Message
@@ -419,8 +416,9 @@ public class LodAssistServerSystem : ModSystem
 
         if (told == 0) return;
         manifestDeltasSent += told;
-        Mod.Logger.Debug("Doden's Landscapes: offered {0} newly cached sections to {1} player(s)",
-            delta.Length, told);
+        if (allocationTelemetryEnabled)
+            Mod.Logger.Debug("Doden's Landscapes: offered {0} newly cached sections to {1} player(s)",
+                delta.Length, told);
     }
 
     /// <summary>
@@ -491,18 +489,15 @@ public class LodAssistServerSystem : ModSystem
         if (result.From < 0)
         {
             fromZeroSpansSent++;
-            Mod.Logger.Notification(
-                "Doden's Landscapes: {0} has no record of this server's LOD cache (a first join since "
-                + "section versions, or the cache was rebuilt since). Sent all {1} level-0 sections, "
-                + "cache version {2}: the client re-checks every one it holds, in the background.",
+            Mod.Logger.Detail(
+                "Doden's Landscapes: {0} full sync ({1} L0 sections, cache v{2}).",
                 player.PlayerName, result.Keys.Length, result.To);
         }
         else
         {
-            Mod.Logger.Notification(
-                "Doden's Landscapes: {0} was caught up to cache version {1}; {2} level-0 sections "
-                + "changed since, up to version {3}.",
-                player.PlayerName, result.From, result.Keys.Length, result.To);
+            Mod.Logger.Detail(
+                "Doden's Landscapes: {0} delta sync v{1}..v{2} ({3} L0 sections).",
+                player.PlayerName, result.From, result.To, result.Keys.Length);
         }
     }
 
@@ -529,7 +524,7 @@ public class LodAssistServerSystem : ModSystem
         }
 
         refreshManifestsSent += told;
-        if (told > 0)
+        if (told > 0 && allocationTelemetryEnabled)
             Mod.Logger.Debug("Doden's Landscapes: offered {0} refreshed L0 sections to {1} player(s)",
                 result.Keys.Length, told);
     }
@@ -1261,8 +1256,9 @@ public class LodAssistServerSystem : ModSystem
             }, player);
         }
 
-        Mod.Logger.Debug("Doden's Landscapes: sent {0} keys to {1} in {2} chunks",
-            keys.Length, player.PlayerName, sequence);
+        if (allocationTelemetryEnabled)
+            Mod.Logger.Debug("Doden's Landscapes: sent {0} keys to {1} in {2} chunks",
+                keys.Length, player.PlayerName, sequence);
     }
 
     public override void Dispose()
@@ -1350,9 +1346,9 @@ public class LodAssistServerSystem : ModSystem
         if (config.SilhouetteUseAccelerators)
         {
             accelerator = LodHeightAccelerators.Preferred(LodHeightAccelerators.Find(sapi));
-            Mod.Logger.Notification(accelerator == null
-                ? "Horizon silhouettes: no supported height accelerator is installed; using engine previews."
-                : "Horizon silhouettes: selected {0}; Watersheds is preferred when both supported samplers are installed.",
+            Mod.Logger.Detail(accelerator == null
+                ? "Horizon silhouettes: using engine previews (no height accelerator installed)."
+                : "Horizon silhouettes: using {0}.",
                 accelerator?.Name ?? "");
             silhouetteHeightSource = accelerator == null
                 ? EnumSilhouetteHeightSource.EnginePreviews
@@ -1360,7 +1356,7 @@ public class LodAssistServerSystem : ModSystem
         }
         else
         {
-            Mod.Logger.Notification("Horizon silhouettes: optional height accelerators are disabled in the server config; using engine previews.");
+            Mod.Logger.Detail("Horizon silhouettes: height accelerators disabled in server config; using engine previews.");
             silhouetteHeightSource = EnumSilhouetteHeightSource.AcceleratorsOff;
         }
         silhouettes = new LodSilhouetteBuilder(sapi, Mod.Logger,

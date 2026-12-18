@@ -225,7 +225,7 @@ public sealed class LodAssistClient
         catch (Exception e)
         {
             Status = "unavailable (handshake failed)";
-            logger.Warning("Doden's Landscapes: server assist handshake failed, continuing without it: {0}", e);
+            logger.Warning("Doden's Landscapes: server assist handshake failed: {0}", e.Message);
         }
     }
 
@@ -252,7 +252,7 @@ public sealed class LodAssistClient
             Status = reason.Length > 0
                 ? $"server has Doden's Landscapes but the assist is off ({reason})"
                 : "server has Doden's Landscapes but the assist is off";
-            logger.Notification("Doden's Landscapes: {0}", Status);
+            logger.Detail("Doden's Landscapes: {0}", Status);
             return;
         }
 
@@ -268,7 +268,7 @@ public sealed class LodAssistClient
 
         NegotiatedProtocol = negotiated;
         Status = $"connected to server {version} (protocol {negotiated})";
-        logger.Notification("Doden's Landscapes: server assist {0}", Status);
+        logger.Detail("Doden's Landscapes: server assist {0}", Status);
     }
 
     internal void OnWorldGenStatus(AssistWorldGenStatus status) =>
@@ -419,7 +419,7 @@ public sealed class LodAssistClient
         }
         catch (Exception e)
         {
-            logger.Warning("Doden's Landscapes: Generate World request failed: {0}", e);
+            logger.Warning("Doden's Landscapes: Generate World request failed: {0}", e.Message);
             OnWorldGenStatus(new AssistWorldGenStatus
             {
                 RequestId = requestId,
@@ -559,7 +559,7 @@ public sealed class LodAssistClient
         catch (Exception e)
         {
             foreach (long key in sent) inFlight.Remove(key);
-            logger.Warning("Doden's Landscapes: section request failed: {0}", e);
+            logger.Warning("Doden's Landscapes: section request failed: {0}", e.Message);
             return Array.Empty<long>();
         }
     }
@@ -699,11 +699,11 @@ public sealed class LodAssistClient
                     // Announced vs applied: a mismatch means keys were captured or evicted
                     // mid-send, expected on a live server and worth seeing rather than silently
                     // tolerating once transfer starts trusting this set.
-                    logger.Notification(
-                        "Doden's Landscapes: server key manifest complete - {0} keys received{1}",
+                    logger.Detail(
+                        "Doden's Landscapes: server key manifest complete ({0} keys{1})",
                         RemoteKeys.Count,
                         ManifestExpected > 0 && ManifestExpected != RemoteKeys.Count
-                            ? $" (server announced {ManifestExpected})" : "");
+                            ? $", server announced {ManifestExpected}" : "");
                 }
             }
         }

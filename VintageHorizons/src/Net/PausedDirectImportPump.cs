@@ -176,8 +176,7 @@ public static class PausedDirectImportPump
             // Never take the server loop down: stop pumping, which is the game's own behaviour.
             if (Interlocked.Exchange(ref failed, 1) == 0)
             {
-                logger?.Error("[Landscapes] The paused savegame import failed and is off for this session; "
-                    + "the import carries on when the game is unpaused. {0}", e);
+                logger?.Error("[Landscapes] Paused savegame import disabled for this session: {0}", e.Message);
             }
         }
     }

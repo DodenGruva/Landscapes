@@ -26,8 +26,6 @@ uniform float vhTaaJitterX;
 uniform float vhTaaJitterY;
 uniform float vhTaaStartPixels;
 uniform float vhTaaFullPixels;
-uniform float vhTaaSolidStartPixels;
-uniform float vhTaaSolidFullPixels;
 
 uniform int packedBackfaceCull;
 // The eye the view is drawn from, relative to the game's CameraPos (the player's feet).
@@ -52,7 +50,6 @@ out float dist;
 #include vertexflagbits.ash
 #include vertexwarp.vsh
 #include lodsubblock.vsh
-#include lodtaajitter.vsh
 
 void main()
 {
@@ -274,7 +271,13 @@ void main()
     vec4 camPos = viewMatrix * worldPos;
     gl_Position = projectionMatrix * camPos;
 
-    vhApplyTaaJitter(gl_Position, vhFace < 6u);
+    if (vhTaaBlockScale > 0.0 && gl_Position.w > 0.0)
+    {
+        float vhBlockPixels = vhTaaBlockScale / gl_Position.w;
+        float vhTaaWeight = clamp((vhTaaStartPixels - vhBlockPixels)
+            / max(vhTaaStartPixels - vhTaaFullPixels, 0.001), 0.0, 1.0);
+        gl_Position.xy += vec2(vhTaaJitterX, vhTaaJitterY) * (vhTaaWeight * gl_Position.w);
+    }
 
     vhColumnBlocks = vhRecordNoise.z;
     vhMaskSectionOrigin = vhRecordMask.xy;

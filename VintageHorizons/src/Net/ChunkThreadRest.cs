@@ -119,11 +119,7 @@ public static class ChunkThreadRest
             resting = restOn;
             NotInstalledReason = null;
             Volatile.Write(ref patched, scan);
-            log.Notification(
-                "Chunk thread rest installed and {0}: after a pass over its queue "
-                + "that found nothing to do, the game's chunk thread sleeps as its other threads do "
-                + "instead of going straight round again. Generation itself is unchanged. '/dlchunkrest {1}' "
-                + "switches it {1} for this session.",
+            log.Detail("Chunk thread rest {0} ('/dlchunkrest {1}' to toggle).",
                 restOn ? "on" : "off", restOn ? "off" : "on");
             return true;
         }
@@ -268,9 +264,7 @@ public static class ChunkThreadRest
             resting = false;
             if (Interlocked.Exchange(ref failed, 1) == 0)
             {
-                logger?.Error(
-                    "The chunk thread rest failed and is off for this session; "
-                    + "the game's chunk thread runs as it always has. {0}", e);
+                logger?.Error("[Landscapes] The chunk thread rest failed and is off for this session: {0}", e.Message);
             }
         }
     }

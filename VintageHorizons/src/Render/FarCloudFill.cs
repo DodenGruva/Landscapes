@@ -472,8 +472,7 @@ internal static class FarCloudFill
         if (Interlocked.Exchange(ref failLogged, 1) != 0) return;
         try
         {
-            logger?.Error("[Landscapes] Far Clouds' far-weather fill failed and is off for this session; "
-                + "the game's clouds carry on as they are without it. {0}", e);
+            logger?.Error("[Landscapes] Far-weather cloud fill disabled for this session: {0}", e.Message);
         }
         catch
         {

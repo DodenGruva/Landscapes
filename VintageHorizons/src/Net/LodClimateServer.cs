@@ -172,11 +172,10 @@ internal sealed class LodClimateServer : IDisposable
 
         if (now >= nextStatsMs)
         {
-            nextStatsMs = now + 60_000;
+            nextStatsMs = now + 300_000;
             if (servedHeld + servedGenerated + servedNotYet + servedUnknown > 0)
             {
-                log.Debug("[Landscapes] far climate last minute: {0} regions from held maps, {1} generated "
-                    + "({2:0.0} ms in all), {3} not yet, {4} unknown; generator {5}: {6} matching, {7} differing.",
+                log.Debug("[Landscapes] far climate: {0} held, {1} generated ({2:0.0} ms), {3} pending, {4} unknown ({5}: {6} ok, {7} diff).",
                     servedHeld, servedGenerated, generateTicks * 1000.0 / Stopwatch.Frequency, servedNotYet,
                     servedUnknown, source.Name, Volatile.Read(ref matches), Volatile.Read(ref mismatches));
             }
@@ -296,7 +295,7 @@ internal sealed class LodClimateServer : IDisposable
         catch (Exception e)
         {
             // Never let this thread take the server down; the feature simply stops answering.
-            log.Error("[Landscapes] far climate's worker stopped: {0}", e);
+            log.Error("[Landscapes] Far climate worker stopped: {0}", e.Message);
         }
     }
 

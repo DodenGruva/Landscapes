@@ -234,19 +234,16 @@ public sealed class LodSavegameIndex : IDisposable
             // Deliberately does not claim a probe count: the sweep owns its own radius, and
             // an earlier version of this line quoted the column count as though it were the
             // number of probes replaced, which it is not.
-            logger.Notification(
-                "[Landscapes] Read the savegame directly in {0:0.0}s: {1} columns exist, "
-                + "{2} fingerprinted. Reading the file replaces probing the engine one position "
-                + "at a time through the thread that also loads terrain for players.",
+            logger.Detail(
+                "[Landscapes] Savegame index read in {0:0.0}s: {1} columns ({2} fingerprinted).",
                 finishedResult.ElapsedSeconds, exists.Count, prints.Count);
 
             ServeAudits(scan);
         }
         catch (Exception e)
         {
-            logger.Notification(
-                "[Landscapes] Reading the savegame directly did not finish ({0}). "
-                + "The sweep falls back to probing the engine, exactly as before.", e.Message);
+            logger.Detail(
+                "[Landscapes] Savegame index read failed ({0}); falling back to engine probing.", e.Message);
             Fail();
         }
         finally

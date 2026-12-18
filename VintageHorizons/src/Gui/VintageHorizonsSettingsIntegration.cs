@@ -110,7 +110,7 @@ internal sealed class VintageHorizonsSettingsIntegration : IDisposable
         }
 
         installed = true;
-        logger.Notification(
+        logger.Detail(
             "Doden's Landscapes is available from the in-game Settings header and .dlconfig");
         return true;
     }

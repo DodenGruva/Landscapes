@@ -2887,7 +2887,7 @@ public partial class LodTerrainRenderer : IRenderer
         gpuTelemetry = new LodGpuTelemetry(
             gpuTimingRequested,
             LodRenderPathPolicy.RequestsRuntimeValidation(gpuRendererPreference),
-            message => capi.Logger.Notification("{0}", message),
+            message => capi.Logger.Detail("{0}", message),
             message => capi.Logger.Warning("{0}", message),
             GpuFrameSize);
         gpuShadow = new LodGpuShadowRenderPath();
@@ -3207,7 +3207,7 @@ public partial class LodTerrainRenderer : IRenderer
         if (shaderOk && !reportedShadersOk)
         {
             reportedShadersOk = true;
-            capi.Logger.Notification(
+            capi.Logger.Detail(
                 "[Landscapes] shaders ready after {0} attempt(s): distant terrain {1}, "
                 + "packed path {2}, indirect path {3}, depth pyramid {4}.",
                 shaderLoadAttempts,
@@ -9242,8 +9242,6 @@ public partial class LodTerrainRenderer : IRenderer
         prog.Uniform("vhTaaJitterY", taaJitterY);
         prog.Uniform("vhTaaStartPixels", LodTaaMath.NudgeStartPixels(taaReachNow));
         prog.Uniform("vhTaaFullPixels", LodTaaMath.FullPixels(taaReachNow));
-        prog.Uniform("vhTaaSolidStartPixels", taaSolidStartPixels);
-        prog.Uniform("vhTaaSolidFullPixels", taaSolidFullPixels);
         // Per-cell ownership supersedes the radius entirely: the mask knows which
         // individual cells vanilla owns, so leaving a radius active would suppress cached
         // terrain the mask says is still ours. With the mask off, the measured radius (or
@@ -10589,8 +10587,6 @@ public partial class LodTerrainRenderer : IRenderer
         target.Uniform("vhTaaJitterY", taaJitterY);
         target.Uniform("vhTaaStartPixels", LodTaaMath.NudgeStartPixels(taaReachNow));
         target.Uniform("vhTaaFullPixels", LodTaaMath.FullPixels(taaReachNow));
-        target.Uniform("vhTaaSolidStartPixels", taaSolidStartPixels);
-        target.Uniform("vhTaaSolidFullPixels", taaSolidFullPixels);
         DefaultShaderUniforms engineUniforms = rapi.ShaderUniforms;
         prepassPlayerPos.Set(
             (float)engineUniforms.playerReferencePos.X,
@@ -10612,8 +10608,6 @@ public partial class LodTerrainRenderer : IRenderer
         target.Uniform("vhTaaJitterY", taaJitterY);
         target.Uniform("vhTaaStartPixels", LodTaaMath.NudgeStartPixels(taaReachNow));
         target.Uniform("vhTaaFullPixels", LodTaaMath.FullPixels(taaReachNow));
-        target.Uniform("vhTaaSolidStartPixels", taaSolidStartPixels);
-        target.Uniform("vhTaaSolidFullPixels", taaSolidFullPixels);
         DefaultShaderUniforms engineUniforms = rapi.ShaderUniforms;
         prepassPlayerPos.Set(
             (float)engineUniforms.playerReferencePos.X,
@@ -11307,8 +11301,6 @@ public partial class LodTerrainRenderer : IRenderer
         target.Uniform("vhTaaJitterY", taaJitterY);
         target.Uniform("vhTaaStartPixels", LodTaaMath.NudgeStartPixels(taaReachNow));
         target.Uniform("vhTaaFullPixels", LodTaaMath.FullPixels(taaReachNow));
-        target.Uniform("vhTaaSolidStartPixels", taaSolidStartPixels);
-        target.Uniform("vhTaaSolidFullPixels", taaSolidFullPixels);
 
         bool maskOwnsPixels = readinessMaskActive && readinessMask != null;
         target.Uniform("cacheHandoffDistance", maskOwnsPixels

@@ -84,7 +84,8 @@ internal sealed class LodSilhouetteBuilder
     public const int SoftTileCap = 2048;
 
     const double TickWorkBudgetMs = 1.0;
-    const long StatusLogIntervalMs = 30_000;
+    const long StatusLogIntervalMs = 300_000;
+    string? lastLoggedSummary;
     const int MaxSkipsPerProbe = 4096;
 
     readonly ICoreServerAPI sapi;
@@ -256,7 +257,7 @@ internal sealed class LodSilhouetteBuilder
         if (!request.Enabled)
         {
             if (Forget(player.PlayerUID))
-                logger.Notification("Horizon silhouettes: {0} switched them off; their demand is dropped.",
+                logger.Detail("Horizon silhouettes: {0} switched them off; demand dropped.",
                     player.PlayerName);
             return;
         }
@@ -306,16 +307,13 @@ internal sealed class LodSilhouetteBuilder
         Recentre(demand, force: true);
         demand.ManifestPending = demand.TransportVersion >= LodAssist.SilhouetteTransportVersion;
         string source = accelerator == null
-            ? "using one engine preview in each 512-block region"
-            : $"sampling every {LodSilhouetteAcceleratorSampling.CoarseSpacingBlocks} blocks with "
-                + $"{accelerator.Name} on one background caller, with engine previews for low and coastal ground";
-        logger.Notification(
-            "Horizon silhouettes: {0} asked for a {1:N0}-block reach, {2}, nearest first, heights "
-            + "only; nothing is written to the savegame.",
+            ? "engine previews"
+            : $"{accelerator.Name} ({LodSilhouetteAcceleratorSampling.CoarseSpacingBlocks}-block grid)";
+        logger.Detail("Horizon silhouettes: {0} requested {1:N0}-block reach ({2}).",
             player.PlayerName, reach, source);
         if (reach != askedReach)
-            logger.Notification("Horizon silhouettes: {0}'s requested reach was clamped from {1:N0} "
-                + "to this server's {2:N0}-block ceiling.", player.PlayerName, askedReach, reach);
+            logger.Detail("Horizon silhouettes: {0}'s reach clamped from {1:N0} to {2:N0} blocks.",
+                player.PlayerName, askedReach, reach);
         EnsureListening();
     }
 
@@ -458,7 +456,7 @@ internal sealed class LodSilhouetteBuilder
         if (now >= nextStatusLogMs)
         {
             nextStatusLogMs = now + StatusLogIntervalMs;
-            LogStatus("working");
+            LogStatus("working", skipIfUnchanged: true);
         }
     }
 
@@ -594,8 +592,7 @@ internal sealed class LodSilhouetteBuilder
     /// <summary>The first few admission lines go to the main log, the rest to the debug log.</summary>
     void LogAdmission(int occurrence, string format, params object[] args)
     {
-        if (occurrence <= 5) logger.Notification(format, args);
-        else logger.Detail(format, args);
+        logger.Detail(format, args);
     }
 
     /// <summary>What the builder is waiting on, for the pause lines: an observation, not a cause.</summary>
@@ -1026,8 +1023,6 @@ internal sealed class LodSilhouetteBuilder
         if (!demand.Exhausted)
         {
             demand.Exhausted = true;
-            LogStatus($"every lattice position within {demand.ReachBlocks:N0} blocks of "
-                + $"{demand.Player.PlayerName} has been requested");
         }
         return EnumProbeStep.Exhausted;
     }
@@ -1148,9 +1143,8 @@ internal sealed class LodSilhouetteBuilder
             // P0.1: the heights are source-traced as populated with the owner's worldgen mods;
             // this line is the runtime confirmation, and ForestMap is the later canopy's input.
             firstPeekReported = true;
-            logger.Notification(
-                "Horizon silhouettes: first preview landed (chunk {0},{1}): {2} of 1,024 worldgen "
-                + "terrain heights are zero (expect 0); map region forest map {3}.",
+            logger.Detail(
+                "Horizon silhouettes: first preview landed (chunk {0},{1}): {2}/1024 zero heights, forest {3}.",
                 cx, cz, zeros, forestMap ? "present" : "absent");
         }
 
@@ -1223,8 +1217,7 @@ internal sealed class LodSilhouetteBuilder
         // Checked again first: the player may have explored the column meanwhile.
         foreach (LodPreviewCandidate retry in retries) deferredProbes.Enqueue(retry);
         if (!listening || errorBrake.Tripped) ReleaseWaitingWork();
-        logger.Notification("Horizon silhouettes: {0} previews never called back within {1} min; {2} "
-            + "will be asked for once more and {3} were let go ({4} retried, {5} let go this session).",
+        logger.Detail("Horizon silhouettes: {0} previews timed out ({1}m); {2} retried, {3} dropped ({4} total retried, {5} dropped).",
             expired, LodPreviewQueue.ExpiryMs / 60_000, expired - released.Count, released.Count,
             previews.Retried, previews.GivenUp);
         released.Clear();
@@ -1471,67 +1464,89 @@ internal sealed class LodSilhouetteBuilder
     public string Describe()
     {
         var culture = System.Globalization.CultureInfo.InvariantCulture;
-        string text = string.Format(culture,
-            "{0} player(s), {1} tiles in memory; heights from {2} loaded or previewed columns ({3} "
-            + "matched their rain heights, like an old save's copy or bare ground); {4} lattice probes ({5} already hold terrain); previews {6} "
-            + "issued, {7} landed, {8} without heights, {9} let go after two expiries, {10} in flight, {11} asked "
-            + "again after expiring; held {12} ticks for a generation job, {13} for the game's own chunks, "
-            + "{14} for server load, {15} for the distant-terrain cache; "
-            + "{16} tile messages sent ({17:0.0} KB)",
-            demands.Count, tiles.Count, CapturedColumns, RainColumns, Probed, Existing, Peeked, Landed,
-            Empty, previews.GivenUp, previews.InFlightCount, previews.Retried,
-            yieldTicks[(int)EnumSilhouetteYield.GenerationJob],
-            yieldTicks[(int)EnumSilhouetteYield.EngineChunks],
-            yieldTicks[(int)EnumSilhouetteYield.ServerLoad],
-            yieldTicks[(int)EnumSilhouetteYield.CacheBacklog],
-            TilesSent, BytesSent / 1024.0);
-        text += string.Format(culture,
-            "; delivery {0} manifests, {1} tile requests, {2} explicit refusals, {3} retryable",
-            ManifestsSent, TilesRequested, TilesRefused, TilesRetryable);
+        var sb = new System.Text.StringBuilder(256);
+        sb.Append(string.Format(culture, "{0} player(s), {1} tiles, {2} cols",
+            demands.Count, tiles.Count, CapturedColumns));
+        if (RainColumns > 0) sb.Append(string.Format(culture, " ({0} rain-matched)", RainColumns));
+        if (Probed > 0) sb.Append(string.Format(culture, "; {0} probes ({1} existing)", Probed, Existing));
+        if (Peeked > 0 || Landed > 0 || previews.InFlightCount > 0 || previews.GivenUp > 0)
+        {
+            sb.Append(string.Format(culture, "; previews {0}/{1}", Landed, Peeked));
+            if (previews.InFlightCount > 0) sb.Append(string.Format(culture, " ({0} in flight)", previews.InFlightCount));
+            if (Empty > 0) sb.Append(string.Format(culture, ", {0} empty", Empty));
+            if (previews.Retried > 0) sb.Append(string.Format(culture, ", {0} retried", previews.Retried));
+            if (previews.GivenUp > 0) sb.Append(string.Format(culture, ", {0} dropped", previews.GivenUp));
+        }
+        long heldGen = yieldTicks[(int)EnumSilhouetteYield.GenerationJob];
+        long heldEng = yieldTicks[(int)EnumSilhouetteYield.EngineChunks];
+        long heldSrv = yieldTicks[(int)EnumSilhouetteYield.ServerLoad];
+        long heldCache = yieldTicks[(int)EnumSilhouetteYield.CacheBacklog];
+        if (heldGen + heldEng + heldSrv + heldCache > 0)
+        {
+            sb.Append(string.Format(culture, "; held ticks gen={0}/eng={1}/srv={2}/cache={3}",
+                heldGen, heldEng, heldSrv, heldCache));
+        }
+        sb.Append(string.Format(culture, "; sent {0} tiles ({1:0.0} KB), {2} manifests",
+            TilesSent, BytesSent / 1024.0, ManifestsSent));
+        if (TilesRefused > 0 || TilesRetryable > 0)
+            sb.Append(string.Format(culture, ", {0} refused, {1} retryable", TilesRefused, TilesRetryable));
         if (accelerator != null)
         {
-            text += string.Format(culture,
-                "; accelerator {0}: {1} tiles issued, {2} landed ({3:N0} cells), {4} in flight, "
-                + "{5} low/coastal previews, {6}", accelerator.Name, AcceleratorTilesIssued,
-                AcceleratorTilesLanded, AcceleratorCells, acceleratorInFlight.Count, CoastPreviews,
-                acceleratorFailed ? "FAILED, previews took over" : "active (one background caller)");
+            sb.Append(string.Format(culture, "; accel {0} ({1})",
+                accelerator.Name, acceleratorFailed ? "FAILED" : "ok"));
+            if (AcceleratorTilesIssued > 0 || AcceleratorTilesLanded > 0 || acceleratorInFlight.Count > 0)
+            {
+                sb.Append(string.Format(culture, " {0}/{1} tiles ({2:N0} cells",
+                    AcceleratorTilesLanded, AcceleratorTilesIssued, AcceleratorCells));
+                if (acceleratorInFlight.Count > 0) sb.Append(string.Format(culture, ", {0} in flight", acceleratorInFlight.Count));
+                if (CoastPreviews > 0) sb.Append(string.Format(culture, ", {0} coast", CoastPreviews));
+                sb.Append(')');
+            }
         }
         if (store == null)
         {
-            text += openStore != null
-                ? "; no tile store yet: this world gets one the first time a player asks for silhouettes"
-                : "; no tile store, so nothing is kept after this session";
+            sb.Append(openStore != null ? "; store pending" : "; store off");
         }
         else
         {
-            text += string.Format(culture,
-                "; tile store {0}: {1} tiles stored, {2} read back, {3} saves this session ({4} waiting for "
-                + "the next world save, {5} being written), {6} let go from memory, {7:0.0} MiB on disk{8}",
-                store.OpenFailed ? "FAILED to open" : "open",
-                Math.Max(store.StoredTiles, storedBeforeSession?.Count ?? 0), StoreReads, TilesSaved,
-                dirtyTiles.Count, store.PendingSaves, Evicted, store.FileBytes / (1024.0 * 1024.0),
-                store.SaveErrors + store.ReadErrors + store.Undecodable == 0 ? ""
-                    : string.Format(culture, ", {0} save errors, {1} read errors, {2} undecodable rows",
-                        store.SaveErrors, store.ReadErrors, store.Undecodable));
+            sb.Append(string.Format(culture, "; store {0}: {1} stored, {2} read, {3} saved, {4:0.0} MiB",
+                store.OpenFailed ? "FAILED" : "open",
+                Math.Max(store.StoredTiles, storedBeforeSession?.Count ?? 0),
+                StoreReads, TilesSaved, store.FileBytes / (1024.0 * 1024.0)));
+            if (dirtyTiles.Count > 0 || store.PendingSaves > 0)
+                sb.Append(string.Format(culture, " ({0} dirty, {1} writing)", dirtyTiles.Count, store.PendingSaves));
+            if (Evicted > 0) sb.Append(string.Format(culture, ", {0} evicted", Evicted));
+            if (store.SaveErrors + store.ReadErrors + store.Undecodable > 0)
+                sb.Append(string.Format(culture, ", errors save={0}/read={1}/bad={2}",
+                    store.SaveErrors, store.ReadErrors, store.Undecodable));
         }
         if (errorBrake.Tripped)
         {
-            text += string.Format(culture, "; previews STOPPED for this session: the server logged {0} "
-                + "errors while they were being generated", errorBrake.ErrorsDuringPreviews);
+            sb.Append(string.Format(culture, "; previews STOPPED ({0} server errors)",
+                errorBrake.ErrorsDuringPreviews));
         }
         else if (errorBrake.ErrorsDuringPreviews > 0)
         {
-            text += string.Format(culture, "; {0} server errors logged during previews so far",
-                errorBrake.ErrorsDuringPreviews);
+            sb.Append(string.Format(culture, "; {0} server errors during previews",
+                errorBrake.ErrorsDuringPreviews));
         }
-        if (admission.Pauses == 0) return text;
-        return text + string.Format(culture,
-            "; previews {0}: paused {1} times for a silent world generator, {2} recovery checks ({3} unanswered "
-            + "in time), {4} pending",
-            admission.IsOpen ? "open" : "PAUSED", admission.Pauses, admission.ChecksSent, admission.ChecksTimedOut,
-            previews.PendingCount + deferredProbes.Count + coastProbes.Count + delayedProbes.Count);
+        if (admission.Pauses > 0)
+        {
+            sb.Append(string.Format(culture,
+                "; previews {0}: {1} pauses, {2} checks ({3} timed out), {4} pending",
+                admission.IsOpen ? "open" : "PAUSED", admission.Pauses, admission.ChecksSent,
+                admission.ChecksTimedOut,
+                previews.PendingCount + deferredProbes.Count + coastProbes.Count + delayedProbes.Count));
+        }
+        return sb.ToString();
     }
 
-    void LogStatus(string phase) =>
-        logger.Detail("Horizon silhouettes ({0}): {1}.", phase, Describe());
+    void LogStatus(string phase, bool skipIfUnchanged = false)
+    {
+        string summary = Describe();
+        if (skipIfUnchanged && string.Equals(summary, lastLoggedSummary, StringComparison.Ordinal))
+            return;
+        lastLoggedSummary = summary;
+        logger.Detail("Horizon silhouettes ({0}): {1}.", phase, summary);
+    }
 }

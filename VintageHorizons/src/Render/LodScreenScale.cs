@@ -175,36 +175,6 @@ internal static class LodTaaMath
     /// </summary>
     public static float NudgeStartPixels(float reach) => ClampReach(reach) * 0.75f;
 
-    /// <summary>
-    /// Extra distance past vanilla's draw range before solid terrain may begin sub-pixel jitter.
-    /// Exceeds the 64 * sqrt(2) ~= 90.5-block horizontal diagonal of an L0 section so even a
-    /// greedy quad crossing the vanilla chunk handoff stays un-nudged at every corner.
-    /// </summary>
-    public const float SolidSeamMarginBlocks = 96f;
-
-    /// <summary>
-    /// Sub-pixel vertex-jitter thresholds for solid terrain (faces 0..5). Solid ground keeps the
-    /// player's normal reach rather than <see cref="SeamReach"/> and is additionally capped so
-    /// jitter stays strictly zero across vanilla's horizontal handoff plus
-    /// <see cref="SolidSeamMarginBlocks"/> (without re-clamping to <see cref="MinReachPixels"/>
-    /// at high view distances or low scales). Note: the shader compares 3D view depth against
-    /// this horizontal bound, so extreme high-altitude steep downward views where 3D distance
-    /// far exceeds the horizontal handoff can still begin partial jitter.
-    /// </summary>
-    public static (float StartPixels, float FullPixels) SolidJitterThresholds(
-        float reach, float blockScale, float handoffBlocks)
-    {
-        float effective = ClampReach(reach);
-        if (blockScale > 0f && handoffBlocks > 0f
-            && float.IsFinite(blockScale) && float.IsFinite(handoffBlocks))
-        {
-            float seamCap = blockScale / (handoffBlocks + SolidSeamMarginBlocks);
-            if (float.IsFinite(seamCap) && seamCap > 0f && seamCap < effective)
-                effective = seamCap;
-        }
-        return (effective * 0.75f, effective * 0.5f);
-    }
-
     /// <summary>0 where a block is the reach or wider on screen, 1 at half the reach or narrower.</summary>
     public static float Ramp(float blockScale, float viewDepth, float reach)
     {

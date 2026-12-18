@@ -1306,14 +1306,8 @@ public class LodSavegameSweep
                 FallbackRadiusChunks * GlobalConstants.ChunkSize);
         }
 
-        logger.Notification(
-            "Sweeping the savegame for terrain that already exists: every explored column, "
-            + "nearest a player first, or nearest spawn while nobody is online. Nothing is "
-            + "generated: engine loads require a complete 9×9 neighbourhood. Set SweepSavegame "
-            + "to false to disable. Progress every 10%. Afterward, {0}.",
-            AutomaticSnowRefresh
-                ? $"snow changes will start finite regional refreshes at up to {refreshPerSecond}/s"
-                : "automatic snow refresh is disabled");
+        logger.Detail("Savegame sweep started (snow refresh {0}).",
+            AutomaticSnowRefresh ? $"up to {refreshPerSecond}/s" : "off");
 
         listenerId = sapi.Event.RegisterGameTickListener(
             LodHitchActivity.Measured("savegame sweep tick", _ => Step()), LodTickAllowance.TickMilliseconds);
@@ -1658,8 +1652,8 @@ public class LodSavegameSweep
     void ReportLoadProgress()
     {
         int percent = loadOrder.Total == 0 ? 100 : loadOrder.Visited * 100 / loadOrder.Total;
-        if (percent < reported + 10) return;
-        reported = percent - percent % 10;
+        if (percent < reported + 25) return;
+        reported = percent - percent % 25;
         logger.Detail("Savegame sweep: loaded {0}% ({1} columns, {2} skipped as edge)",
             reported, Loaded, SkippedEdge);
     }
@@ -1808,15 +1802,14 @@ public class LodSavegameSweep
             : "nothing generated";
 
         logger.Notification(
-            "Savegame sweep finished: {0} columns loaded from terrain that already existed, "
-            + "{1} skipped on the frontier, {2}. {3}. Capture continues in the background; "
-            + "the cache is complete once no columns remain queued. {4}",
-            Loaded, SkippedEdge, generationDescription, absenceDescription,
+            "Savegame sweep finished: {0} columns loaded, {1} skipped on frontier, {2}.",
+            Loaded, SkippedEdge, generationDescription);
+        logger.Detail(
+            "Savegame sweep detail: {0}. Snow refresh: {1}.",
+            absenceDescription,
             AutomaticSnowRefresh
-                ? $"Automatic snow refresh is watching {snowRefresh.Count} existing columns "
-                    + $"in {snowRefresh.RegionCount} map regions; weather changes create finite "
-                    + $"regional campaigns at up to {refreshPerSecond}/s."
-                : "Automatic snow refresh is disabled.");
+                ? $"watching {snowRefresh.Count} columns in {snowRefresh.RegionCount} regions (up to {refreshPerSecond}/s)"
+                : "off");
         if (DirectImport is { AllowFrontier: true } direct)
             logger.Detail("Savegame sweep frontier recovery: {0}; {1}", FrontierRecoveryStatus, direct.Status);
 

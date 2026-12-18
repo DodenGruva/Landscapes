@@ -210,7 +210,7 @@ public sealed class LodHitchRecorder : IRenderer
     public double RenderOrder => 0;
     public int RenderRange => 0;
 
-    bool enabled = true;
+    bool enabled = false;
     bool armed;
     bool legendLogged;
     FrameProfilerUtil? profiler;
@@ -342,6 +342,7 @@ public sealed class LodHitchRecorder : IRenderer
     /// <summary>The world is being left: write what this world's last minute held.</summary>
     public void Flush(string reason)
     {
+        if (!enabled || !armed) return;
         EndWindow(reason, inBackground: false);
         pendingRoot = null;
         warmup = 0;
@@ -374,8 +375,8 @@ public sealed class LodHitchRecorder : IRenderer
             // hand the profiler back as it was found, and stay off for the session.
             enabled = false;
             logger.Error(
-                "[Landscapes] The hitch recorder failed and has switched itself off for this "
-                + "session; the game itself is unaffected. '.dlhitch on' tries again. {0}", e);
+                "[Landscapes] Hitch recorder stopped ('.dlhitch on' to retry): {0}", e.Message);
+            logger.Detail("[Landscapes] Hitch recorder failure detail: {0}", e);
             Disarm();
         }
         finally
@@ -431,19 +432,9 @@ public sealed class LodHitchRecorder : IRenderer
         {
             legendLogged = true;
             logger.Detail(
-                "[Landscapes] Hitch recorder on. Once a minute this log gets the frame-time "
-                + "lows and, for the slowest 1% of frames, what was unusually slow in them. Names are "
-                + "the game's own frame-profiler steps plus this mod's: 'vh:*' is this mod's drawing "
-                + "and 'before vh:*' the vanilla work just ahead of it; 'gametick' is every tick "
-                + "handler, the game's and all mods'; 'doneMTT' main-thread tasks; "
-                + "'doneRender2Default' post-processing; 'end' the buffer swap, where the CPU waits "
-                + "for the graphics card; 'sleep' the FPS limiter; 'between frames' time outside the "
-                + "profiled frame; 'gc pause' .NET garbage collection, which stops every thread and in "
-                + "singleplayer is driven by the server half too. Each report also says who allocated: "
-                + "per thread (threads named dodenslandscapes-* are this mod's), per kind of object, "
-                + "why each collection ran, and exactly what this mod's own jobs allocated. "
-                + "'.dlhitch off' stops it; '.dlhitch' writes the current minute now.");
-            logger.Notification("[Landscapes] Garbage collector in this process: {0}", DescribeCollector());
+                "[Landscapes] Hitch recorder on (minute summaries to client-main.log, details to client-debug.log; "
+                + "'.dlhitch off' to stop, '.dlhitch' to flush now).");
+            logger.Detail("[Landscapes] Garbage collector in this process: {0}", DescribeCollector());
         }
     }
 
@@ -843,7 +834,7 @@ public sealed class LodHitchRecorder : IRenderer
         }
         catch (Exception e)
         {
-            logger.Warning("[Landscapes] The hitch report could not be written: {0}", e);
+            logger.Warning("[Landscapes] Hitch report write failed: {0}", e.Message);
         }
         finally
         {

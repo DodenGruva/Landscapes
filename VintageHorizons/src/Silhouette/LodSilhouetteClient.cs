@@ -786,7 +786,7 @@ internal sealed class LodSilhouetteClient : IDisposable
                 catch (Exception e)
                 {
                     if (Interlocked.Increment(ref MeshFailures) == 1)
-                        logger.Error("Horizon silhouettes: a tile mesh failed to build: {0}", e);
+                        logger.Error("Horizon silhouettes: tile mesh build failed: {0}", e.Message);
                 }
                 finally
                 {

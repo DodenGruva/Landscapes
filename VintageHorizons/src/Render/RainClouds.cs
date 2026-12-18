@@ -608,8 +608,7 @@ internal static class RainClouds
         if (Interlocked.Exchange(ref failLogged, 1) != 0) return;
         try
         {
-            logger?.Error("[Landscapes] rain clouds stopped for this session; the game's clouds carry on without "
-                + "them. {0}", e);
+            logger?.Error("[Landscapes] Rain clouds disabled for this session: {0}", e.Message);
         }
         catch
         {

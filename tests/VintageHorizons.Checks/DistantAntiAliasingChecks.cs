@@ -22,7 +22,6 @@ public static class DistantAntiAliasingChecks
         Dials(c);
         CompareAndCommit(c);
         Jitter(c);
-        SolidSeamJitter(c);
         AutomaticThresholds(c);
         Defaults(c);
         ShaderWiring(c);
@@ -626,35 +625,14 @@ public static class DistantAntiAliasingChecks
     static void ShaderWiring(Check c)
     {
         string body = Asset("shaderincludes", "lodterrainbody.vsh");
-        string jitter = Asset("shaderincludes", "lodtaajitter.vsh");
         int surface = body.IndexOf("#include lodvertexsurface.vsh", StringComparison.Ordinal);
-        int nudge = body.IndexOf("vhApplyTaaJitter(gl_Position, vhTaaSolid);",
+        int nudge = body.IndexOf("gl_Position.xy += vec2(vhTaaJitterX, vhTaaJitterY)",
             StringComparison.Ordinal);
-        c.True(surface >= 0 && nudge > surface && body.Contains("#include lodtaajitter.vsh", StringComparison.Ordinal),
-            "the terrain body nudges the finished position through the shared jitter helper, after the shared surface code sets it");
-        c.True(jitter.Contains("vhTaaBlockScale / clipPos.w", StringComparison.Ordinal)
-                && jitter.Contains("(vhStart - vhBlockPixels)", StringComparison.Ordinal)
-                && jitter.Contains("isSolid ? vhTaaSolidStartPixels : vhTaaStartPixels", StringComparison.Ordinal)
-                && jitter.Contains("isSolid ? vhTaaSolidFullPixels : vhTaaFullPixels", StringComparison.Ordinal)
-                && jitter.Contains("clipPos.xy += vec2(vhTaaJitterX, vhTaaJitterY)", StringComparison.Ordinal),
-            "the shared jitter helper scales by on-screen block width and separates solid terrain from foliage SeamReach");
-
-        // All three packed depth prepasses must share the exact same jitter helper so GL_EQUAL
-        // colour and depth passes cannot drift apart.
-        foreach ((string file, string call) in new[]
-        {
-            ("lodterrainpackeddepth.vsh", "vhApplyTaaJitter(gl_Position, vhFace < 6u);"),
-            ("lodterrainpackedouterdepth.vsh", "vhApplyTaaJitter(gl_Position, vhFace < 6u);"),
-            ("lodterrainpackedsoliddepth.vsh", "vhApplyTaaJitter(gl_Position, true);"),
-        })
-        {
-            string vsh = Asset("shaders", file);
-            c.True(vsh.Contains("#include lodtaajitter.vsh", StringComparison.Ordinal)
-                    && vsh.Contains(call, StringComparison.Ordinal)
-                    && vsh.Contains("uniform float vhTaaSolidStartPixels;", StringComparison.Ordinal)
-                    && vsh.Contains("uniform float vhTaaSolidFullPixels;", StringComparison.Ordinal),
-                $"{file} shares lodtaajitter.vsh with matching solid-vs-foliage classification and uniforms");
-        }
+        c.True(surface >= 0 && nudge > surface,
+            "the terrain body nudges the finished position, after the shared surface code sets it");
+        c.True(body.Contains("vhTaaBlockScale / gl_Position.w", StringComparison.Ordinal)
+                && body.Contains("(vhTaaStartPixels - vhBlockPixels)", StringComparison.Ordinal),
+            "and only in proportion to how small a block is on screen at that vertex");
 
         foreach (string shared in new[] { "lodvertexsurface.vsh", "lodwaterbody.vsh" })
         {
@@ -674,7 +652,7 @@ public static class DistantAntiAliasingChecks
             .Select(match => match.Groups["name"].Value)
             .Distinct()
             .ToArray();
-        c.Eq(7, uploaded.Length, "the frame upload sets all seven nudge uniforms (including solid seam thresholds)");
+        c.Eq(5, uploaded.Length, "the frame upload sets all five nudge uniforms");
         foreach (string name in uploaded)
         {
             c.True(inputs.Contains($"uniform float {name};", StringComparison.Ordinal),
@@ -682,10 +660,6 @@ public static class DistantAntiAliasingChecks
         }
         c.False(inputs.Contains("gl_Position.xy += vec2(vhTaaJitterX", StringComparison.Ordinal),
             "and the shared inputs only declare them; the nudge is the terrain body's alone");
-        c.Eq(3, System.Text.RegularExpressions.Regex.Matches(rendererSource, @"target\.Uniform\(""vhTaaSolidStartPixels""").Count,
-            "all three packed depth-prepass upload paths set vhTaaSolidStartPixels");
-        c.Eq(3, System.Text.RegularExpressions.Regex.Matches(rendererSource, @"target\.Uniform\(""vhTaaSolidFullPixels""").Count,
-            "all three packed depth-prepass upload paths set vhTaaSolidFullPixels");
 
         string resolve = Asset("shaders", "lodtaaresolve.fsh");
         string composite = Asset("shaders", "lodtaacomposite.fsh");
@@ -906,89 +880,5 @@ public static class DistantAntiAliasingChecks
         c.True(mod.Contains("renderer.TaaDials = taaDials;", StringComparison.Ordinal)
                 && mod.Contains("WriteTaaDials(taaDials);", StringComparison.Ordinal),
             "and they reach the renderer, or the file while another LOD mod is drawing");
-    }
-
-    /// <summary>
-    /// 0.5.5-dev.33: solid terrain keeps zero sub-pixel jitter across the vanilla chunk handoff
-    /// (including a 96-block allowance for crossing greedy quads) at every view distance and
-    /// render scale, while foliage sheets keep full SeamReach jitter.
-    /// </summary>
-    static void SolidSeamJitter(Check c)
-    {
-        static float Weight(float blockScale, float depth, float start, float full)
-        {
-            float bp = blockScale / depth;
-            return Math.Clamp((start - bp) / MathF.Max(start - full, 0.001f), 0f, 1f);
-        }
-
-        // 1080p @ 70 deg FOV, 161-block vanilla edge (owner's measured session).
-        float scale1080 = LodScreenScale.BlockScale(1080, YScale(70));
-        var (start161, full161) = LodTaaMath.SolidJitterThresholds(
-            LodTaaMath.DefaultReachPixels, scale1080, 161f);
-        c.Eq(0f, Weight(scale1080, 161f, start161, full161),
-            "solid terrain has zero jitter at a 161-block vanilla edge");
-        c.Eq(0f, Weight(scale1080, 161f + LodTaaMath.SolidSeamMarginBlocks, start161, full161),
-            "and still zero across the 96-block L0 crossing-quad margin");
-        c.Eq(1f, Weight(scale1080, 1200f, start161, full161),
-            "distant solid terrain still reaches full TAA jitter far from the seam");
-
-        // Foliage keeps full SeamReach right at 161 blocks across all 8 Halton phases.
-        float seam161 = LodTaaMath.SeamReach(LodTaaMath.DefaultReachPixels, scale1080, 161f);
-        float foliageWeight = Weight(scale1080, 161f,
-            LodTaaMath.NudgeStartPixels(seam161), LodTaaMath.FullPixels(seam161));
-        c.Eq(1f, foliageWeight, "foliage sheets keep full SeamReach jitter at the 161-block edge");
-        for (int phase = 0; phase < LodTaaMath.JitterSamples; phase++)
-        {
-            var (jx, jy) = LodTaaMath.JitterPixels(phase);
-            c.True(Math.Abs(jx) > 0f || Math.Abs(jy) > 0f, $"Halton phase {phase} is non-zero");
-            c.Eq(0f, jx * Weight(scale1080, 161f, start161, full161),
-                $"phase {phase} produces zero solid X offset at the 161-block edge");
-        }
-
-        // Low render scale + large view distance (blockScale=360, VD=512): thresholds must NOT
-        // be re-clamped up to MinReachPixels=1, or solid jitter leaks back into the seam.
-        var (startLow, fullLow) = LodTaaMath.SolidJitterThresholds(
-            LodTaaMath.DefaultReachPixels, 360f, 512f);
-        c.True(startLow < 0.5f && fullLow < startLow && fullLow > 0f,
-            "low-scale / high-VD solid thresholds drop below MinReachPixels without re-clamping");
-        c.Eq(0f, Weight(360f, 512f, startLow, fullLow),
-            "solid jitter stays strictly zero at 512 blocks under low render scale");
-        c.Eq(0f, Weight(360f, 512f + LodTaaMath.SolidSeamMarginBlocks, startLow, fullLow),
-            "and across the 96-block crossing-quad margin at 512 blocks");
-
-        // Sweep view distances 128..1024 at both 1080p and half scale.
-        foreach (float scale in new[] { scale1080, 360f })
-        {
-            foreach (float vd in new[] { 128f, 161f, 256f, 384f, 512f, 768f, 1024f })
-            {
-                var (s, f) = LodTaaMath.SolidJitterThresholds(LodTaaMath.DefaultReachPixels, scale, vd);
-                c.Eq(0f, Weight(scale, vd, s, f),
-                    $"solid jitter is zero at VD={vd} (scale={scale:0})");
-                c.Eq(0f, Weight(scale, vd + LodTaaMath.SolidSeamMarginBlocks, s, f),
-                    $"solid jitter is zero at VD+96={vd + LodTaaMath.SolidSeamMarginBlocks} (scale={scale:0})");
-                c.True(Weight(scale, (vd + LodTaaMath.SolidSeamMarginBlocks) * 3f, s, f) > 0.99f,
-                    $"solid jitter ramps to full far beyond VD={vd} (scale={scale:0})");
-            }
-        }
-
-        // Server-capped client draw range: client culler draws further than approved VD.
-        var serverCapped = new VanillaDrawRangeState(0, 0, 512 * 512, 0f, 0.0);
-        c.Eq(512f, LodTerrainRenderer.ComputeVanillaHandoffRangeBlocks(160f, serverCapped),
-            "handoff range takes the client culler's ViewDistanceSq when larger than server-approved VD");
-        var lod0Bias = new VanillaDrawRangeState(0, 0, 128 * 128, 200f * 200f, 0.0);
-        c.True(LodTerrainRenderer.ComputeVanillaHandoffRangeBlocks(128f, lod0Bias) > 200f,
-            "handoff range honours Lod0BiasSq + 1024 when larger than ViewDistanceSq");
-        c.Eq(256f, LodTerrainRenderer.ComputeVanillaHandoffRangeBlocks(256f, default),
-            "falls back to server-approved VD when the engine draw range is unavailable");
-
-        // Steep high-altitude downward view (horizontal 128, vertical 300 -> 3D depth ~326.2):
-        // documents the bounded scope of the horizontal handoff cap at extreme elevation.
-        var (startHighAlt, fullHighAlt) = LodTaaMath.SolidJitterThresholds(
-            LodTaaMath.DefaultReachPixels, 360f, 128f);
-        float steepDepth = MathF.Sqrt(128f * 128f + 300f * 300f);
-        c.Eq(0f, Weight(360f, 128f + LodTaaMath.SolidSeamMarginBlocks, startHighAlt, fullHighAlt),
-            "horizontal handoff + 96-block margin stays un-nudged at VD=128");
-        c.True(Weight(360f, steepDepth, startHighAlt, fullHighAlt) > 0f,
-            "extreme high-altitude 3D depth beyond onset can still begin partial solid jitter");
     }
 }

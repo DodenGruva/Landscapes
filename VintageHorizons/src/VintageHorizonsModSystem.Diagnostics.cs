@@ -272,7 +272,6 @@ public partial class VintageHorizonsModSystem
         Entry(lines, ".dlhzb taapad", renderer.TwoPassTaaPad);
         Entry(lines, ".dltaa", renderer.DistantAntiAliasing);
         Entry(lines, ".dltaa show", renderer.TaaShowWeight);
-        Entry(lines, ".dltaa solidseam", renderer.TaaSolidSeamHold);
         Entry(lines, ".dltaa reach", Number(renderer.TaaReachPixels, "0.#") + " px");
         Entry(lines, ".dltaa nudge", Number(renderer.TaaNudge, "0.00"));
         Entry(lines, ".dltaa sharpen", Number(renderer.TaaSharpen, "0.00"));

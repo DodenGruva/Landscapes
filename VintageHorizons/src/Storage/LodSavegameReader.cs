@@ -155,10 +155,8 @@ public sealed class LodSavegameReader : IDisposable
                 }
 
                 State = EnumSavegameReadState.Ready;
-                logger.Notification(
-                    "[Landscapes] Savegame read path open ({0} journal, change counter {1}). "
-                    + "Read-only, on its own thread, and never a prerequisite: any failure turns "
-                    + "it off for the session and the sweep behaves as it did before.",
+                logger.Detail(
+                    "[Landscapes] Savegame read path open ({0} journal, change counter {1}).",
                     JournalMode.Length == 0 ? "unknown" : JournalMode,
                     ReadChangeCounter()?.ToString() ?? "unreadable");
                 return true;

@@ -22,7 +22,7 @@ namespace VintageHorizons.Net;
 public class LodServerCaptureSystem : ModSystem
 {
     const string ConfigFile = "dodenslandscapes-server.json";
-    const long ActiveWorkStatusLogIntervalMs = 60_000;
+    const long ActiveWorkStatusLogIntervalMs = 300_000;
 
     ICoreServerAPI sapi = null!;
     LodPipeline? pipeline;
@@ -215,9 +215,7 @@ public class LodServerCaptureSystem : ModSystem
 
         if (!Config.EnableCapture)
         {
-            Mod.Logger.Notification(
-                "Server LOD capture disabled in {0}. Clients are unaffected and keep using "
-                + "their own captures, exactly as on a server without this mod.", ConfigFile);
+            Mod.Logger.Notification("Server LOD capture disabled in {0}.", ConfigFile);
             return;
         }
 
@@ -389,13 +387,9 @@ public class LodServerCaptureSystem : ModSystem
             pipeline.AfterCaptureApply = import.ApplyReady;
             pipeline.DirectClaimsCommitted = import.OnClaimsCommitted;
             pipeline.DirectClaimInvalidated = import.OnClaimInvalidated;
-            Mod.Logger.Notification("[Landscapes] Direct savegame import: {0}. Dormant columns with a "
-                + "complete neighbourhood are read from the savegame on a private worker{1}; the live "
-                + "game keeps every column it touches.{2}", mode.ToString().ToLowerInvariant(),
-                mode == EnumDirectImportMode.Shadow
-                    ? ", measured and discarded, and still loaded through the game"
-                    : " and claimed in the same transaction as their cached row",
-                import.AllowFrontier ? " Frontier recovery is on for finished columns via read-only import." : "");
+            Mod.Logger.Detail("[Landscapes] Direct savegame import: {0}{1}.",
+                mode.ToString().ToLowerInvariant(),
+                import.AllowFrontier ? " (frontier recovery on)" : "");
             return import;
         }
         catch (Exception e)
@@ -540,8 +534,10 @@ public class LodServerCaptureSystem : ModSystem
             statsListenerId = sapi.Event.RegisterGameTickListener(_ => LogStats(), 15000);
         }
 
-        Mod.Logger.Notification("Server LOD capture active ({0} sections from cache). {1}",
-            pipeline.CachedSectionsLoaded, Config.Describe());
+        Mod.Logger.Notification("Server LOD capture active ({0} cached sections, radius {1}).",
+            pipeline.CachedSectionsLoaded,
+            Config.ServeRadiusBlocks > 0 ? Config.ServeRadiusBlocks + " blocks" : "unlimited");
+        Mod.Logger.Detail("[Landscapes] Server config: {0}", Config.Describe());
         return pipeline;
     }
 
@@ -1635,23 +1631,14 @@ public class LodServerCaptureSystem : ModSystem
         {
             if (now < nextActiveWorkStatusLogMs) return;
             Mod.Logger.Detail("{0}", CacheWorkStatusLine);
-            // The sweep's own numbers belong here rather than behind the allocation
-            // telemetry switch. The owner cannot copy text out of game chat, so anything
-            // needed to answer "what was the mod doing while that happened?" has to reach
-            // the log by default. This is one line a minute and only while work is running;
-            // the p95/p99 phase dump stays development-only.
-            //
-            // Including after the sweep finishes, while its audit or snow refresh are still
-            // moving: those two only begin at that moment, and printing nothing from there on
-            // is how both ran unobserved on the owner's world.
-            if (sweep != null) Mod.Logger.Detail("  {0}", sweep.Status);
+            if (sweep != null && (allocationTelemetryEnabled || !sweep.Done))
+                Mod.Logger.Detail("  {0}", sweep.Status);
             lastBackgroundSweepSignature = sweep?.BackgroundWorkSignature ?? 0;
-            nextActiveWorkStatusLogMs = now + ActiveWorkStatusLogIntervalMs;
+            nextActiveWorkStatusLogMs = now + (allocationTelemetryEnabled ? 60_000 : ActiveWorkStatusLogIntervalMs);
         }
         else
         {
-            // A later job gets a full minute before its first coarse progress line.
-            nextActiveWorkStatusLogMs = now + ActiveWorkStatusLogIntervalMs;
+            nextActiveWorkStatusLogMs = now + (allocationTelemetryEnabled ? 60_000 : ActiveWorkStatusLogIntervalMs);
         }
     }
 

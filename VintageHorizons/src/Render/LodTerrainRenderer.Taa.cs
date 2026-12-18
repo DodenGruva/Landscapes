@@ -62,23 +62,6 @@ public partial class LodTerrainRenderer
     /// <summary>Session diagnostic: tint every anti-aliased pixel magenta by its strength.</summary>
     public bool TaaShowWeight { get; set; }
 
-    /// <summary>
-    /// Session A/B switch (on by default): keep solid terrain un-nudged across the vanilla chunk
-    /// handoff while see-through foliage sheets keep full <see cref="LodTaaMath.SeamReach"/>.
-    /// `.dltaa solidseam off` restores uniform SeamReach jitter on solid faces for comparison.
-    /// </summary>
-    public bool TaaSolidSeamHold
-    {
-        get => taaSolidSeamHold;
-        set
-        {
-            if (taaSolidSeamHold == value) return;
-            taaSolidSeamHold = value;
-            taaCommit.HistoryValid = false;
-        }
-    }
-    bool taaSolidSeamHold = true;
-
     // The tuning dials. All saved and all set by .dltaa; LodTaaMath says what each one trades.
 
     /// <summary>Memory while the view turns. `.dltaa blend`.</summary>
@@ -223,23 +206,6 @@ public partial class LodTerrainRenderer
 
     /// <summary>This frame's reach, which vanilla's edge can raise (<see cref="LodTaaMath.SeamReach"/>).</summary>
     float taaReachNow = LodTaaMath.DefaultReachPixels;
-    float taaSolidStartPixels = LodTaaMath.NudgeStartPixels(LodTaaMath.DefaultReachPixels);
-    float taaSolidFullPixels = LodTaaMath.FullPixels(LodTaaMath.DefaultReachPixels);
-
-    /// <summary>
-    /// Largest horizontal draw range vanilla can submit chunks to, combining the client culler's
-    /// live range (all LOD pools) with the server-approved view distance fallback.
-    /// </summary>
-    internal static float ComputeVanillaHandoffRangeBlocks(
-        float approvedViewDistance, VanillaDrawRangeState range)
-    {
-        float handoff = float.IsFinite(approvedViewDistance) && approvedViewDistance > 0f
-            ? approvedViewDistance : 0f;
-        double widest = range.WidestDrawBoundBlocks();
-        if (widest > 0.0 && double.IsFinite(widest))
-            handoff = MathF.Max(handoff, (float)widest);
-        return handoff;
-    }
 
     /// <summary>Saved. Choose L1-L6 from the screen; see <see cref="LodAutoThresholds"/>.</summary>
     public bool AutoLodThresholds
@@ -572,19 +538,7 @@ public partial class LodTerrainRenderer
                 taaFrameNudgeY = taaPendingAdaptive.CurrentNudgeY;
             }
 
-            float approvedView = ApprovedViewDistance();
-            taaReachNow = LodTaaMath.SeamReach(taaFrameDials.Reach, taaBlockScale, approvedView);
-            if (TaaSolidSeamHold)
-            {
-                float solidHandoff = ComputeVanillaHandoffRangeBlocks(approvedView, drawRange);
-                (taaSolidStartPixels, taaSolidFullPixels) = LodTaaMath.SolidJitterThresholds(
-                    taaFrameDials.Reach, taaBlockScale, solidHandoff);
-            }
-            else
-            {
-                taaSolidStartPixels = LodTaaMath.NudgeStartPixels(taaReachNow);
-                taaSolidFullPixels = LodTaaMath.FullPixels(taaReachNow);
-            }
+            taaReachNow = LodTaaMath.SeamReach(taaFrameDials.Reach, taaBlockScale, ApprovedViewDistance());
             (float x, float y) = LodTaaMath.JitterPixels(taaCommit.JitterFrame);
             taaJitterX = 2f * x * taaFrameNudgeX / taaWidth;
             taaJitterY = 2f * y * taaFrameNudgeY / taaHeight;
@@ -1191,8 +1145,7 @@ public partial class LodTerrainRenderer
         return string.Create(System.Globalization.CultureInfo.InvariantCulture,
             $"anti-aliasing reach {taaReachPixels:0.#} px: it fades in where a block is "
             + $"{taaReachPixels:0.#} px wide on screen and is full strength at {full:0.#} px{blocks}; "
-            + $"always full strength from vanilla's edge outward for foliage ({taaReachNow:0.#} px in force), "
-            + $"solid seam hold {(TaaSolidSeamHold ? "on" : "off")}; "
+            + $"always full strength from vanilla's edge outward ({taaReachNow:0.#} px in force); "
             + $"cached terrain only, vanilla terrain is never touched");
     }
 

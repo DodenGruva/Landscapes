@@ -30,6 +30,8 @@ public static class HitchRecorderChecks
         NamesTheCollector(c);
         WritesCorrelatedCpuFrames(c);
         BlamesNestedPrepareSubPart(c);
+        c.False(new LodHitchRecorder(null, new CaptureLogger()).Enabled,
+            "hitch recorder defaults to off");
     }
 
     static void WritesCorrelatedCpuFrames(Check c)

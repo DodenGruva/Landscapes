@@ -907,9 +907,8 @@ public partial class VintageHorizonsModSystem : ModSystem
             PumpClimateFeed();
         }, 1000);
 
-        // On by default while the 1% low is being chased: the owner cannot keep count of
-        // hitches by eye, and a report he had to remember to start would miss the ones
-        // that matter. '.dlhitch off' removes it and restores the profiler.
+        // Off by default so normal sessions avoid per-minute log output and profiler overhead.
+        // '.dlhitch on' starts it for a session; '.dlhitch off' restores the profiler.
         hitches = new LodHitchRecorder(capi, Mod.Logger);
         capi.Event.RegisterRenderer(hitches, EnumRenderStage.Before, "dodenslandscapes-hitches");
 
@@ -1250,7 +1249,7 @@ public partial class VintageHorizonsModSystem : ModSystem
 
         phaseStart = LodPhaseCost.Start(allocationTelemetryEnabled);
         var pos = capi.World.Player.Entity.Pos;
-        if (pipeline.MaybeEvictAround(pos.X, pos.Z))
+        if (pipeline.MaybeEvictAround(pos.X, pos.Z) && allocationTelemetryEnabled)
         {
             LodWorld world = pipeline.World;
             Mod.Logger.Detail("Evict sweep at {0},{1}: checked {2}, pinned {3}, cold {4}, total evicted {5}",
@@ -1631,7 +1630,7 @@ public partial class VintageHorizonsModSystem : ModSystem
     /// the client log once a minute - the cadence the server half uses for its cache work.
     /// Game chat cannot be copied and the stats report fires once (G72).
     /// </summary>
-    const long FillProgressLogIntervalMs = 60_000;
+    const long FillProgressLogIntervalMs = 300_000;
     long nextFillProgressLogMs;
     long fillMergesAtLastLog;
 
@@ -2610,7 +2609,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         }
         catch (Exception e)
         {
-            Mod.Logger.Notification("Could not read the cap of '{0}'; it keeps the ordinary colour. {1}",
+            Mod.Logger.Detail("Could not read cap of '{0}'; using fallback colour: {1}",
                 block.Code, e.Message);
             return false;
         }
@@ -3320,9 +3319,8 @@ public partial class VintageHorizonsModSystem : ModSystem
         }
         catch (Exception e)
         {
-            Mod.Logger.Notification(
-                "Could not read the model of '{0}' to colour its tinted and untinted parts; it keeps "
-                + "the ordinary colour. {1}", block.Code, e.Message);
+            Mod.Logger.Detail("Could not read model of '{0}'; using fallback colour: {1}",
+                block.Code, e.Message);
             return null;
         }
     }
@@ -3588,6 +3586,12 @@ public partial class VintageHorizonsModSystem : ModSystem
     bool TryReadTextureMean(AssetLocation loc, bool rightHalf, out TextureMean mean)
     {
         mean = default;
+        // Synthetic dense-leaf and bush-sheet textures are added with Origin == null and cleared
+        // after atlas baking; calling Assets.TryGet on them later throws NullReferenceException.
+        if (loc.Domain == Mod.Info.ModID
+            && (loc.Path.StartsWith("textures/block/denseleaves/", StringComparison.Ordinal)
+                || loc.Path.StartsWith("textures/block/bushsheets/", StringComparison.Ordinal)))
+            return false;
         try
         {
             IAsset? asset = capi.Assets.TryGet(loc);
@@ -3631,8 +3635,7 @@ public partial class VintageHorizonsModSystem : ModSystem
         }
         catch (Exception e)
         {
-            Mod.Logger.Notification(
-                "Could not read texture '{0}' for its true average; using the atlas estimate instead. {1}",
+            Mod.Logger.Detail("Could not read texture '{0}'; using atlas estimate: {1}",
                 loc, e.Message);
             return false;
         }
@@ -3951,7 +3954,17 @@ public partial class VintageHorizonsModSystem : ModSystem
 
     void FlushJoinTimeline(string reason)
     {
-        foreach (string line in joinTimeline.Flush(reason)) Mod.Logger.Detail("{0}", line);
+        IReadOnlyList<string> lines = joinTimeline.Flush(reason);
+        if (lines.Count == 0) return;
+        if (allocationTelemetryEnabled)
+        {
+            foreach (string line in lines) Mod.Logger.Detail("{0}", line);
+        }
+        else
+        {
+            // Keep only the single summary line in normal sessions; full 250ms timeline needs VINTAGEHORIZONS_STATS=1.
+            Mod.Logger.Detail("{0}", lines[lines.Count - 1]);
+        }
     }
 
     void ReportFillIn()
@@ -4256,6 +4269,27 @@ public partial class VintageHorizonsModSystem : ModSystem
             world.MipDirty.Count, world.MipInFlightCount, world.RenderDirty.Count, world.SaveDirty.Count,
             renderer.LastTraversalCulledCount, renderer.SeamRepairsQueued,
             pipeline.CaptureDropsUnloaded);
+
+        if (!allocationTelemetryEnabled)
+        {
+            if (storageThread?.FirstSaveError != null && !loggedFirstSaveError)
+            {
+                loggedFirstSaveError = true;
+                Mod.Logger.Warning("First storage-write error was: {0}", storageThread.FirstSaveError);
+            }
+            pipeline.ResetStorageStats();
+            pipeline.ResetPhaseCosts();
+            assist?.ResetPumpStats();
+            localOfferItemsProcessed = 0;
+            localOfferBytesProcessed = 0;
+            totalTickCost.Reset();
+            assistTickCost.Reset();
+            localOfferTickCost.Reset();
+            pipelineTickCost.Reset();
+            residentEvictTickCost.Reset();
+            renderer?.ResetPhaseCosts();
+            return;
+        }
 
         // The amplification between real changes and mesh rebuilds, counted rather than
         // inferred. A stationary run previously had to estimate it from 64 changed
@@ -5197,10 +5231,10 @@ public partial class VintageHorizonsModSystem : ModSystem
                 };
             }
         }
-        Mod.Logger.Notification(
-            "[Landscapes] All-cores garbage collection: {0} in this mod's settings, {1} in this session; {2}.",
+        Mod.Logger.Detail(
+            "[Landscapes] All-cores GC: setting {0}, session {1} ({2}).",
             config.AllCoresGarbageCollection ? "on" : "off",
-            GameCollectorSetting.InEffect ? "running" : "not running", file);
+            GameCollectorSetting.InEffect ? "active" : "inactive", file);
     }
 
     /// <summary>
@@ -5254,9 +5288,7 @@ public partial class VintageHorizonsModSystem : ModSystem
     {
         // Every answer also goes to the client log (G72): the owner cannot copy game chat.
         capi.ChatCommands.Create("dlhitch")
-            .WithDescription("Hitch recorder: once a minute it writes the frame-time lows and what was "
-                + "unusually slow in the slowest frames to the client log. on | off; with nothing, "
-                + "writes the current minute now.")
+            .WithDescription("Hitch recorder (off by default): on | off | (blank to flush now).")
             .WithArgs(capi.ChatCommands.Parsers.OptionalWord("onoff"))
             .HandleWith(args =>
             {
@@ -5325,41 +5357,61 @@ public partial class VintageHorizonsModSystem : ModSystem
             .HandleWith(_ => TextCommandResult.Success(ShaderTableGrowth.Describe()));
 
         capi.ChatCommands.Create("dlinfo")
-            .WithDescription("Doden's Landscapes status. Also written to the client log, which is the only "
-                + "copy long enough to read.")
-            .HandleWith(_ => TextCommandResult.Success(
-                LogAndReturn("status",
-                $"[Landscapes] sections: {pipeline.World.Sections.Count} [{pipeline.World.DescribeLevels()}] " +
-                $"({pipeline.CachedSectionsLoaded} from cache), meshes: {renderer.MeshCount}, " +
-                $"drawn: {renderer.LastDrawCount} [{renderer.DescribeDrawnLevels()}] " +
-                $"({renderer.LastTraversalCulledCount} subtrees traversal-culled, " +
-                $"{renderer.LastCulledCount} selected nodes draw-culled), " +
-                $"columns captured: {pipeline.ColumnsCaptured}, pending: {pipeline.PendingColumns}, " +
-                $"unloaded-before-capture drops: {pipeline.CaptureDropsUnloaded}, " +
-                $"capture errors: {pipeline.CaptureErrors}, " +
-                $"worker: {pipeline.Worker.PendingCaptures}c/{pipeline.Worker.PendingMeshes}m/" +
-                $"{pipeline.Worker.PendingMeshResults}u/{pipeline.Worker.PendingMips}p, " +
-                $"awaiting mip: {pipeline.World.MipDirty.Count} ({pipeline.World.MipInFlightCount} in flight), " +
-                $"unsaved: {pipeline.World.SaveDirty.Count}, persistence: {(pipeline.Persisting ? "on" : "off")}, " +
-                $"render distance: {(renderer.FarViewDistanceCap > 0 ? renderer.FarViewDistanceCap + " (capped)" : "unlimited")}, " +
-                $"current far edge: {(int)renderer.EffectiveFarDistance}, " +
-                $"radial demand: {renderer.DescribeRadialDemand()}, " +
-                $"tints: {renderer.DescribeTintReadiness()}, " +
-                $"LOD thresholds: {string.Join('/', LodWorld.GetLevelThresholds())} (.dlconfig to change), " +
-                $"occlusion order: {renderer.DescribeOcclusionCulling()}, " +
-                $"delayed occlusion: {renderer.DescribeTemporalOcclusion()}, " +
-                $"readiness: {renderer.DescribeReadiness()}, " +
-                $"server assist: {assist?.Status ?? "off"}" +
-                (assist != null && assist.RemoteKeys.Count > 0
-                    ? $", server offers {assist.RemoteKeys.Count} sections " +
-                      $"({pipeline.RemoteOnly.Count} not held locally, {pipeline.ForeignSectionsInstalled} fetched, " +
-                      $"{assist.InFlight} in flight, {assist.SectionsRefused} declined)" +
-                      (assist.ManifestComplete ? "" : " (manifest still arriving)")
-                    : "") +
-                (localOffers != null || pipeline.PendingFills > 0 || pipeline.ForeignMerges > 0
-                    ? $", held sections: {pipeline.DescribeFills()}; {DescribeSiblingScanner()}"
-                    : "") +
-                (serverSync.Active ? $", server sync: {serverSync.Describe()}" : ""))));
+            .WithDescription("Doden's Landscapes status summary. Use '.dlinfo full' for detailed counters.")
+            .WithArgs(capi.ChatCommands.Parsers.OptionalWord("mode"))
+            .HandleWith(args =>
+            {
+                bool full = !args.Parsers[0].IsMissing
+                    && ((string)args[0]).Equals("full", StringComparison.OrdinalIgnoreCase);
+                if (!full)
+                {
+                    string summary =
+                        $"[Landscapes] sections: {pipeline.World.Sections.Count} ({pipeline.CachedSectionsLoaded} cached), " +
+                        $"meshes: {renderer.MeshCount}, drawn: {renderer.LastDrawCount} [{renderer.DescribeDrawnLevels()}]\n" +
+                        $"  range: {(renderer.FarViewDistanceCap > 0 ? renderer.FarViewDistanceCap + " blocks" : "unlimited")} " +
+                        $"(far edge {(int)renderer.EffectiveFarDistance}), " +
+                        $"LODs: {string.Join('/', LodWorld.GetLevelThresholds())}\n" +
+                        $"  captured: {pipeline.ColumnsCaptured} (pending {pipeline.PendingColumns}, errors {pipeline.CaptureErrors}), " +
+                        $"unsaved: {pipeline.World.SaveDirty.Count}, assist: {assist?.Status ?? "off"}. " +
+                        "Use .dlinfo full for detailed counters.";
+                    Mod.Logger.Detail("{0}", summary.Replace("\n", " | "));
+                    return TextCommandResult.Success(summary);
+                }
+
+                return TextCommandResult.Success(
+                    LogAndReturn("status",
+                    $"[Landscapes] sections: {pipeline.World.Sections.Count} [{pipeline.World.DescribeLevels()}] " +
+                    $"({pipeline.CachedSectionsLoaded} from cache), meshes: {renderer.MeshCount}, " +
+                    $"drawn: {renderer.LastDrawCount} [{renderer.DescribeDrawnLevels()}] " +
+                    $"({renderer.LastTraversalCulledCount} subtrees traversal-culled, " +
+                    $"{renderer.LastCulledCount} selected nodes draw-culled), " +
+                    $"columns captured: {pipeline.ColumnsCaptured}, pending: {pipeline.PendingColumns}, " +
+                    $"unloaded-before-capture drops: {pipeline.CaptureDropsUnloaded}, " +
+                    $"capture errors: {pipeline.CaptureErrors}, " +
+                    $"worker: {pipeline.Worker.PendingCaptures}c/{pipeline.Worker.PendingMeshes}m/" +
+                    $"{pipeline.Worker.PendingMeshResults}u/{pipeline.Worker.PendingMips}p, " +
+                    $"awaiting mip: {pipeline.World.MipDirty.Count} ({pipeline.World.MipInFlightCount} in flight), " +
+                    $"unsaved: {pipeline.World.SaveDirty.Count}, persistence: {(pipeline.Persisting ? "on" : "off")}, " +
+                    $"render distance: {(renderer.FarViewDistanceCap > 0 ? renderer.FarViewDistanceCap + " (capped)" : "unlimited")}, " +
+                    $"current far edge: {(int)renderer.EffectiveFarDistance}, " +
+                    $"radial demand: {renderer.DescribeRadialDemand()}, " +
+                    $"tints: {renderer.DescribeTintReadiness()}, " +
+                    $"LOD thresholds: {string.Join('/', LodWorld.GetLevelThresholds())} (.dlconfig to change), " +
+                    $"occlusion order: {renderer.DescribeOcclusionCulling()}, " +
+                    $"delayed occlusion: {renderer.DescribeTemporalOcclusion()}, " +
+                    $"readiness: {renderer.DescribeReadiness()}, " +
+                    $"server assist: {assist?.Status ?? "off"}" +
+                    (assist != null && assist.RemoteKeys.Count > 0
+                        ? $", server offers {assist.RemoteKeys.Count} sections " +
+                          $"({pipeline.RemoteOnly.Count} not held locally, {pipeline.ForeignSectionsInstalled} fetched, " +
+                          $"{assist.InFlight} in flight, {assist.SectionsRefused} declined)" +
+                          (assist.ManifestComplete ? "" : " (manifest still arriving)")
+                        : "") +
+                    (localOffers != null || pipeline.PendingFills > 0 || pipeline.ForeignMerges > 0
+                        ? $", held sections: {pipeline.DescribeFills()}; {DescribeSiblingScanner()}"
+                        : "") +
+                    (serverSync.Active ? $", server sync: {serverSync.Describe()}" : "")));
+            });
 
         capi.ChatCommands.Create("dlconfig")
             .WithDescription("Open the Doden's Landscapes settings window, optionally on one tab: "
@@ -7840,8 +7892,7 @@ public partial class VintageHorizonsModSystem : ModSystem
 
         capi.ChatCommands.Create("dltaa")
             .WithDescription("Distant anti-aliasing: blends distant cached terrain over several frames "
-                + "so it stops shimmering as you move. on | off | show | solidseam [on|off] | "
-                + "compare [current|legacy|clear] | "
+                + "so it stops shimmering as you move. on | off | show | compare [current|legacy|clear] | "
                 + "reach [1-32] | nudge [0-1] | sharpen [0-1] | blend [0-0.97] | still [0-0.99] | "
                 + "clip [0.5-4] | reset. reach is the on-screen block width, in pixels, where it begins (larger "
                 + "reaches closer); nudge is how far terrain is moved each frame (fast turns narrow each axis "
@@ -7905,25 +7956,6 @@ public partial class VintageHorizonsModSystem : ModSystem
                             ? "tinted magenta by strength; nothing else is touched. "
                             : "shown normally. ")
                         + "Session only.";
-                }
-                else if (mode.Equals("solidseam", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (value.Equals("on", StringComparison.OrdinalIgnoreCase)
-                        || value.Equals("off", StringComparison.OrdinalIgnoreCase))
-                    {
-                        renderer.TaaSolidSeamHold = value.Equals("on", StringComparison.OrdinalIgnoreCase);
-                        reply = "[Landscapes] solid-terrain seam jitter hold "
-                            + (renderer.TaaSolidSeamHold
-                                ? "on (solid ground stays un-nudged across the vanilla handoff; foliage keeps full SeamReach). "
-                                : "off (solid ground shares foliage SeamReach jitter). ")
-                            + "Session only.";
-                    }
-                    else
-                    {
-                        reply = "[Landscapes] solid-terrain seam jitter hold is "
-                            + (renderer.TaaSolidSeamHold ? "on" : "off")
-                            + ". Use .dltaa solidseam on|off (session only).";
-                    }
                 }
                 else if (mode.Equals("nudge", StringComparison.OrdinalIgnoreCase))
                     reply = Dial("nudge", "0 to 1", v => renderer.TaaNudge = v);

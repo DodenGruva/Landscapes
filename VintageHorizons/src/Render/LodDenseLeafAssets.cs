@@ -251,8 +251,7 @@ internal sealed class LodDenseLeafAssets : IDisposable
             block.Textures[TextureKey] = new CompositeTexture(dense);
             given++;
         }
-        capi.Logger.Notification("[Landscapes] Dense Leaves: {0} pictures made, {1} leaf blocks given one; "
-            + "bush sheets: {2} pictures made, {3} bush blocks given one; {4} fruit tree barks, blossoms and twigs reserved.",
+        capi.Logger.Detail("[Landscapes] Dense Leaves: {0} leaf sheets ({1} blocks), {2} bush sheets ({3} blocks), {4} fruit textures.",
             denseBySource.Count, given, bushByFolder.Count, bushes, fruitPictures.Count);
     }
 

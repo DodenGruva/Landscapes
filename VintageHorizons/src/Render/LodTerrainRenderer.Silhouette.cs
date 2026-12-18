@@ -555,8 +555,7 @@ public partial class LodTerrainRenderer
             {
                 next?.Dispose();
                 if (++silhouetteUploadFailures == 1)
-                    capi.Logger.Error("[Landscapes] a horizon silhouette upload failed; "
-                        + "the previous complete tile remains: {0}", e);
+                    capi.Logger.Error("[Landscapes] Horizon silhouette upload failed: {0}", e.Message);
                 continue;
             }
 

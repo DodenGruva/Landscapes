@@ -1,9 +1,7 @@
 #include lodvertexinputs.vsh
 #include lodsubblock.vsh
-#include lodtaajitter.vsh
 void main()
 {
-    bool vhTaaSolid = true;
 #ifdef VH_PACKED
     uint vhQuad = uint(gl_VertexID) / 4u;
     uint vhLogicalCorner = uint(gl_VertexID) % 4u;
@@ -17,7 +15,6 @@ void main()
     float vhZ0 = float((vhGeometry >> 14u) & 127u) * vhRecordNoise.z;
     float vhZ1 = float((vhGeometry >> 21u) & 127u) * vhRecordNoise.z;
     uint vhFace = (vhGeometry >> 28u) & 7u;
-    vhTaaSolid = vhFace < 6u;
 #ifndef VH_PURE_SOLID
     vhFaceAxis = vhFace < 2u ? 1 : (vhFace < 4u ? 2 : (vhFace < 6u ? 3 : 4));
     vhPlaneUv = vec2(0.0);
@@ -318,9 +315,15 @@ void main()
         : vec2(mod(vhLightTileIndex, 32.0), floor(vhLightTileIndex / 32.0)) * 64.0;
 
     // Distant anti-aliasing: move the finished position by this frame's sub-pixel offset,
-    // weighted by how many pixels one block spans here. Solid terrain stays un-nudged across
-    // the vanilla chunk handoff while foliage sheets and markers keep full SeamReach jitter.
-    vhApplyTaaJitter(gl_Position, vhTaaSolid);
+    // weighted by how many pixels one block spans here. gl_Position.w is the view depth. This
+    // ramp is the second half of the resolve's, where history is already at full share.
+    if (vhTaaBlockScale > 0.0 && gl_Position.w > 0.0)
+    {
+        float vhBlockPixels = vhTaaBlockScale / gl_Position.w;
+        float vhTaaWeight = clamp((vhTaaStartPixels - vhBlockPixels)
+            / max(vhTaaStartPixels - vhTaaFullPixels, 0.001), 0.0, 1.0);
+        gl_Position.xy += vec2(vhTaaJitterX, vhTaaJitterY) * (vhTaaWeight * gl_Position.w);
+    }
 
 #ifdef VH_INDIRECT
     vhColumnBlocks = vhRecordNoise.z;

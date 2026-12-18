@@ -824,7 +824,7 @@ public partial class LodTerrainRenderer
             if (liveBytes > SilhouetteFogPeakTextureBytes) SilhouetteFogPeakTextureBytes = liveBytes;
             if (!nextReused || (residual != null && !residualReused))
             {
-                capi.Logger.Debug(
+                capi.Logger.VerboseDebug(
                     "[Landscapes] seam-fog field published {0}x{1} (backing {2}x{3}, {4:0.0} KiB){5}; "
                     + "pool {6} alloc / {7} reuse, peak {8:0.0} MiB.",
                     arrays.Width, arrays.Height, next.CapWidth, next.CapHeight, mainBytes / 1024.0,

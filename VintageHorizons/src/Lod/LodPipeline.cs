@@ -787,7 +787,7 @@ public class LodPipeline
         // them again. Always empty on the server half, which never merges.
         int mergeRecords = store.LoadSiblingMerges(Remote.AddMergeRecord);
         Active = true;
-        logger.Notification("LOD cache: {0} ({1} persisted mip obligations)",
+        logger.Detail("LOD cache: {0} ({1} persisted mip obligations)",
             dbPath, World.MipDirty.Count);
         if (mergeRecords > 0)
             logger.Detail("LOD cache: {0} server-cache rows already merged into this cache",
@@ -1557,8 +1557,7 @@ public class LodPipeline
         {
             if (Interlocked.Increment(ref chiselCollectErrors) == 1)
             {
-                logger.Warning("Could not read a chiselled block's contents; that column records its "
-                    + "chisels as plain blocks. {0}", e);
+                logger.Warning("[Landscapes] Chisel capture fallback (plain blocks): {0}", e.Message);
             }
             return null;
         }
@@ -1578,8 +1577,7 @@ public class LodPipeline
         {
             if (Interlocked.Increment(ref foliageCollectErrors) == 1)
             {
-                logger.Warning("Could not read a fruit tree's species; that column records its trees "
-                    + "without one. {0}", e);
+                logger.Warning("[Landscapes] Fruit tree capture fallback: {0}", e.Message);
             }
             return null;
         }

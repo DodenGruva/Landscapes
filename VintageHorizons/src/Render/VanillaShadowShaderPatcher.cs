@@ -327,15 +327,18 @@ internal sealed class VanillaShadowShaderPatcher : IDisposable
                 }
                 activeByKey[key] = program.ProgramId;
                 activeProgramIds.Add(program.ProgramId);
-                try
+                if (seeded != InjectedSamplerNames.Length)
                 {
-                    logger?.Detail(
-                        "[Landscapes] vanilla shadow shader '{0}' (oit={1}, id={2}): seeded {3}/{4} injected sampler units{5}.",
-                        passName, program.Oit, program.ProgramId, seeded, InjectedSamplerNames.Length,
-                        replaced ? $"; replaced previous hooked id={previousId}" : "");
-                }
-                catch
-                {
+                    try
+                    {
+                        logger?.Detail(
+                            "[Landscapes] vanilla shadow shader '{0}' (oit={1}, id={2}): seeded {3}/{4} injected sampler units{5}.",
+                            passName, program.Oit, program.ProgramId, seeded, InjectedSamplerNames.Length,
+                            replaced ? $"; replaced previous hooked id={previousId}" : "");
+                    }
+                    catch
+                    {
+                    }
                 }
             }
 
