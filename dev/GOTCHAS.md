@@ -6082,19 +6082,15 @@ faint one.
 
 **Found:** 2026-11-02, Session 123 (0.5.2-dev.23, fixed in dev.24).
 
-### G331 - `linearDepth` is a share of the far plane, and our programs keep fogandlight's default planes
+### G331 - `linearDepth` is a share of the far plane (revised Session 164: mod programs DO receive live `zNear`/`zFar`)
 
 **Trigger:** reading depth in a mod shader, or comparing a depth-scaled vanilla effect with the mod installed.
 
-**Trap:** `fogandlight.fsh`'s `linearDepth` returns distance as a share of `zFar`, so its constants (foam's 1500, murk's
-350) shrink in blocks as the far plane grows. The mod lifts it from 3,000 to about 8,700 blocks, so vanilla's own foam
-fades at about 3.7 blocks of depth instead of 1.3, and it changes with Cache distance. Separately, our programs never
-upload `zNear`/`zFar`, so they keep the include's defaults, 0.3 and 1500, and the accepted underwater murk is tuned on that.
+**Trap:** `fogandlight.fsh`'s `linearDepth` returns `eyeDepth / zFar`, so hardcoded constants tuned for vanilla `Camera.ZFar = 3000f` (foam's `1500`, lava's `1000`, grass guard `0.001`, murk's `350`) stretch in blocks by `zFar / 3000` when the mod lifts the far plane to `8,704–33,280` blocks. **Correction (Session 164, `0.5.5-dev.32`):** Session 123's second claim ("our programs never upload `zNear`/`zFar` and keep `0.3` / `1500` defaults") was wrong — decompiling `VintagestoryLib.dll` proved `ShaderRegistry.InsertIncludedFile` populates `program.includes` recursively, so `ShaderProgramBase.Use()` automatically uploads live `ZNear`/`ZFar` to every mod program that includes `fogandlight.fsh` (`lodterrain*`, `lodwater*`, `lodsilhouette`), stretching both vanilla and cached murkiness identically.
 
-**Safer action:** a new depth reader takes the planes under its own names (`vhZNear`, `vhZFar`). Never upload the real
-values to the shared names: that would change the accepted murk.
+**Safer action:** use `fogandlight.fsh`'s live `linearDepth()` directly and rescale only the depth-difference call sites (shore foam and underwater murkiness) by `zFar / 3000.0` (decision 183, `0.5.5-dev.32`). Never rescale `linearDepth()` globally: empty sky depth `1.0` would map to `zFar / 3000 > 1.0`, driving `getSkyMurkiness()` negative and breaking unclamped `mix()` in `celestialobject.fsh` and `nightsky.fsh`.
 
-**Found:** 2026-11-02, Session 123.
+**Found:** 2026-11-02, Session 123; reversed/normalized 2026-12-17, Session 164 (`0.5.5-dev.32`).
 
 ### G332 - The quarter-size liquid depth takes each texel from its centre
 
@@ -8362,3 +8358,23 @@ Installs stay copy-only (`cp -n`), which kept the owner's installed `dev.68` int
 **Safer action:** Store explicit `bool NarrowX` / `NarrowY` latches on `LodTaaAdaptiveState`, update them strictly against `12 / 8 px/s`, and scale the output target (`narrow ? 0.5f * clampedLive : clampedLive`) afterward (`0.5.5-dev.31`, verified across `Nudge in {0.0, 0.30, 0.60, 0.75, 1.00}`).
 
 **Found:** 2026-12-17, Session 163 (Round 13 Opus 5.5 & Astra 6.3 M6 review; fixed in `0.5.5-dev.31`).
+
+### G517 - Restoring vanilla 3,000-block water depth scale exposes `D24` depth-buffer quantization shimmer on distant/angled water beds
+
+**Symptom:** After normalizing shore foam and underwater murkiness back to vanilla's `3,000`-block far-plane scale (`0.5.5-dev.32`), at certain viewing angles the bottom of some water beds can appear overly bright or shimmer.
+
+**Cause:** With standard `D24` perspective depth and `zNear` down to `0.025–0.1`, eye-depth quantization grows as `~e² / (n · 2²⁴)` (`~0.6` blocks at 1,000 m, `~2.4` blocks at 2,000 m; an independent GPU probe measured foam flipping between `0.068`, `0.534`, `0.000`, and `1.000` at 1,000–2,000 m). Previously the 3–11× far-plane stretch hid those steps inside a 25–95 block murk ramp; restoring full vanilla strength (`1.28`-block foam, `8.57`-block murk) makes quantized `fdepth - ldepth` and shore-gap steps visible at distance/grazing angles.
+
+**Safer action:** Do not regress back to stretched vanilla foam; investigate targeted distance/angle quantization mitigation (e.g. distance-aware floor or clamped/filtered murk/foam transition on distant cached beds, plus `.dlwater depthscale on|off` paired shots at the affected angles) as tracked in `dev/TODO.md`.
+
+**Found:** 2026-12-17, Session 164 (predicted by Opus 5.5 & Astra 6.3 GPU probe, confirmed by owner playtest of `0.5.5-dev.32`).
+
+### G518 - `ShaderProgramBase.HasUniform` checks dictionary membership rather than active GL location, and `(PassName, Oit)` tracking evicts earlier same-name shader instances
+
+**Symptom:** Tracking patched vanilla shaders by `(PassName, Oit)` drops earlier instances when built-in systems re-register `"standard"` or `"entityanimated"` (G479), so a live toggle like `.dlwater depthscale off` misses evicted programs; separately, gating per-use binds on `HasUniform(...)` still runs on sky-only shaders (`sky`, `clouds`, `nightsky`, `celestialobject`) because GLSL-stripped uniforms remain in `uniformLocations` with value `-1`.
+
+**Cause:** `ShaderProgram.collectUniformNames` records every declared uniform name regardless of link-time dead-code elimination, and `ShaderProgramBase.HasUniform` checks key presence rather than `location >= 0`.
+
+**Safer action:** For independent per-instance uniform binds (such as `vhWaterDepthNorm`), track programs in a `ConditionalWeakTable<ShaderProgramBase, object>` (which preserves every live same-name instance and releases reloaded programs on GC) and gate registration on `program.uniformLocations.TryGetValue(name, out int loc) && loc >= 0` (`0.5.5-dev.32`).
+
+**Found:** 2026-12-17, Session 164 (Round 2 Astra 6.3 review of `0.5.5-dev.32`).
