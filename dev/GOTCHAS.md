@@ -8378,3 +8378,33 @@ Installs stay copy-only (`cp -n`), which kept the owner's installed `dev.68` int
 **Safer action:** For independent per-instance uniform binds (such as `vhWaterDepthNorm`), track programs in a `ConditionalWeakTable<ShaderProgramBase, object>` (which preserves every live same-name instance and releases reloaded programs on GC) and gate registration on `program.uniformLocations.TryGetValue(name, out int loc) && loc >= 0` (`0.5.5-dev.32`).
 
 **Found:** 2026-12-17, Session 164 (Round 2 Astra 6.3 review of `0.5.5-dev.32`).
+
+### G519 - Post-`discard` `dFdx`/`dFdy`/`fwidth` corrupts AMD OpenGL 2×2 pixel quads and creates odd/even parity 1-px seam lines
+
+**Symptom:** A crisp 1-pixel seam appears right along the vanilla-to-LOD chunk boundary — dark horizontal/vertical lines on land (~33% darker) and bright opaque cyan dashes on water (`revealage = 0.000`) — unaffected by `.dltaa nudge 0` or `.dlband sink 0`. Raw `.dlwater capture` buffers show an exact 2×2 screen-coordinate parity split (`60.9%` odd vs `0.0%` even dark ground rows; `98.3%` odd vs `0.0%` even opaque cyan water rows).
+
+**Cause:** Fragment shaders ran `#include lodownershiptest.fsh` (which calls `discard;` on vanilla-owned pixels) *before* computing `dFdx`/`dFdy(worldPos.xyz)` and other screen-space derivatives. On AMD OpenGL (`RX 9070 XT` / RDNA4), `discard;` disables the discarded pixel's EXEC lane inside its 2×2 quad, corrupting `dFdx`/`dFdy` for the surviving LOD neighbor pixel: `normal.y` collapses so `flatTopLight` stops firing on land and `waterVn = max(0.0, 0.9 - upness)` jumps to `0.9` on water, driving `terraColor.a` to `1.0`.
+
+**Safer action:** Hoist **all** `dFdx`/`dFdy`/`fwidth` calls (and swizzle/reuse derived gradients rather than recomputing after `discard`) to the very top of `main()`, strictly before any `discard;` (`0.5.5-dev.34`, permanently guarded across all 13 expanded fragment shaders by `StaticAssetChecks.FragmentDerivativesPrecedeDiscard`). Also ensure single-level shadow/depth samplers stay mipmap-free (`MinFilter == MagFilter`) so implicit `texture()` lookups do not depend on 2×2 derivatives.
+
+**Found:** 2026-12-18, Session 165 (raw `.dlwater capture` `20261218-061830-141-56c73b26` on RX 9070 XT; fixed and owner-verified in `0.5.5-dev.34`).
+
+### G520 - Synthetic `Asset(..., origin: null)` entries throw `NullReferenceException` when `Assets.TryGet` runs after atlas baking clears `Data`
+
+**Symptom:** `client-main.log` logs `"Could not read texture 'dodenslandscapes:textures/block/denseleaves/...' ... Object reference not set to an instance of an object."` for every dense-leaf tree species (`pine1`, `maple1`, `oak1`, `birch1`, `walnut1`, `greenspirecypress1`, `baldcypress1`, …).
+
+**Cause:** `LodDenseLeafAssets` registers synthetic in-memory PNGs via `capi.Assets.Add(loc, new Asset(bytes, loc, null))` with `origin: null`. Once Vintage Story finishes baking the block atlas, it clears `asset.Data = null` to free memory; later calls to `capi.Assets.TryGet(loc)` see `Data == null` and call `asset.Origin.LoadAsset(asset)`, throwing `NullReferenceException`.
+
+**Safer action:** In `VintageHorizonsModSystem.TryReadTextureMean`, skip `Assets.TryGet` for our synthetic `dodenslandscapes:textures/block/denseleaves/` and `textures/block/bushsheets/` paths (falling through cleanly to `AtlasMean`) and keep texture/cap/model fallback notices at `Detail` level rather than `Notification` (`0.5.5-dev.35`).
+
+**Found:** 2026-12-18, Session 165 (live `client-main.log` audit; fixed in `0.5.5-dev.35`).
+
+### G521 - `GL.PolygonOffset(1.0f, 2.0f)` plus `bandSinkBlocks` shifts unprojected depth-buffer values at the seam without moving geometry
+
+**Symptom:** Unprojecting `03-ground-depth.f32` vs `02b-before-cached-ground-depth.f32` from `.dlwater capture` shows an apparent `~0.29–0.33` block vertical offset between cached ground and vanilla ground right across the handoff edge, even though the mesh vertices align and `.dlband sink 0` does not change visual seam lines.
+
+**Cause:** Cached terrain renders with `GL.PolygonOffset(1.0f, 2.0f)` (+17 ULPs in `D24` depth) on top of `bandSinkBlocks = 1/16` (+7 ULPs), shifting stored depth-buffer values away from the camera without displacing world-space vertex positions.
+
+**Safer action:** Do not treat unprojected `03-ground-depth.f32` vertical deltas as geometric step errors without subtracting polygon offset and `bandSinkBlocks`; inspect color/revealage buffers (`04`, `05a`/`05b`, `06`) and screen-coordinate parity directly when diagnosing seam artifacts.
+
+**Found:** 2026-12-18, Session 165 (raw `.dlwater capture` analysis on `0.5.5-dev.33`).
